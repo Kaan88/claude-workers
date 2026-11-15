@@ -1,0 +1,240 @@
+//! fake-claude: a stand-in for the Claude Code CLI, for kweb-bridge's integration tests only.
+//!
+//! It behaves like `claude -p --output-format stream-json --include-partial-messages` as seen on
+//! CLI 2.1.325: it reads the prompt from standard input, writes stream-json lines, and when it
+//! is given an MCP config it talks JSON-RPC to that HTTP server the way the CLI does
+//! (`server/discover`, `initialize`, `notifications/initialized`, a GET, `tools/list`, then one
+//! `tools/call` at a time with `_meta."claudecode/toolUseId"`).
+//!
+//! What it does is scripted. The script is `$CLAUDE_CONFIG_DIR/script.json` (the bridge passes
+//! `CLAUDE_CONFIG_DIR` on, as the real CLI needs it to find its login):
+//!
+//! ```json
+//! {"scenarios": [{"when": "text in the prompt", "steps": [
+//!     {"text": "Hello"},
+//!     {"tools": [{"name": "search_mail", "input": {"query": "x"}}]},
+//!     {"echo": true},            // writes "name=result;" for each result of the last tools step
+//!                                // ("name!=result;" when the bridge marked it an error)
+//!     {"sleep_ms": 100}, {"hang_ms": 30000}, {"error": "message"}, {"exit": 3}
+//! ]}]}
+//! ```
+//!
+//! Each run writes what it saw (arguments, environment names, prompt, MCP secret, results) to
+//! `$CLAUDE_CONFIG_DIR/run-<pid>.json` for the tests to check.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) else {
+        return ExitCode::from(3);
+    };
+    let mut prompt = String::new();
+    if std::io::stdin().read_to_string(&mut prompt).is_err() {
+        return ExitCode::from(4);
+    }
+    let script: Value = std::fs::read_to_string(dir.join("script.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let scenarios = script["scenarios"].as_array().cloned().unwrap_or_default();
+    let scenario = scenarios
+        .iter()
+        .find(|s| s["when"].as_str().is_some_and(|w| prompt.contains(w)))
+        .cloned()
+        .unwrap_or(json!({"steps": [{"text": "no scenario matched"}]}));
+
+    let mut env: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+    env.sort();
+    let cwd = std::env::current_dir().ok();
+    let cwd_entries = cwd.as_ref().and_then(|c| std::fs::read_dir(c).ok()).map(|d| d.count()).unwrap_or(999);
+    let mut record = json!({
+        "pid": std::process::id(),
+        "args": args,
+        "env": env,
+        "mcp_tool_timeout": std::env::var("MCP_TOOL_TIMEOUT").ok(),
+        "prompt": prompt,
+        "cwd_entries": cwd_entries,
+        "calls": [],
+    });
+
+    let mcp = arg_after(&args, "--mcp-config").and_then(|path| {
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        let app = &config["mcpServers"]["app"];
+        Some((app["url"].as_str()?.to_string(), app["headers"]["Authorization"].as_str()?.to_string()))
+    });
+    if let Some((url, auth)) = &mcp {
+        record["mcp_url"] = json!(url);
+        record["mcp_secret"] = json!(auth.strip_prefix("Bearer ").unwrap_or(auth));
+        record["handshake"] = json!(handshake(url, auth));
+        let listed = rpc(url, auth, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let names: Vec<Value> = listed.1["result"]["tools"]
+            .as_array()
+            .map(|t| t.iter().map(|t| t["name"].clone()).collect())
+            .unwrap_or_default();
+        record["tools"] = json!(names);
+    }
+    save(&dir, &record);
+
+    let mut out = std::io::stdout().lock();
+    let mut line = |v: Value| {
+        let _ = writeln!(out, "{v}");
+        let _ = out.flush();
+    };
+    line(json!({"type": "system", "subtype": "init", "tools": [], "model": "fake"}));
+    let mut answer = String::new();
+    let mut last_results: Vec<(String, String)> = Vec::new();
+    let mut next_id = 2u64;
+    let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
+    for step in steps {
+        if let Some(text) = step["text"].as_str() {
+            text_deltas(&mut line, text);
+            answer.push_str(text);
+        } else if step["echo"].as_bool() == Some(true) {
+            let text: String = last_results.iter().map(|(n, r)| format!("{n}={r};")).collect();
+            text_deltas(&mut line, &text);
+            answer.push_str(&text);
+        } else if let Some(calls) = step["tools"].as_array() {
+            let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
+            let pid = std::process::id();
+            let ids: Vec<String> = (0..calls.len()).map(|i| format!("toolu_fake{pid}x{next_id}x{i}")).collect();
+            line(json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start"}}));
+            for (i, call) in calls.iter().enumerate() {
+                let name = format!("mcp__app__{}", call["name"].as_str().unwrap_or(""));
+                let input = call["input"].to_string();
+                let (a, b) = input.split_at(input.len() / 2);
+                line(event(json!({"type": "content_block_start", "index": i,
+                    "content_block": {"type": "tool_use", "id": ids[i], "name": name, "input": {}}})));
+                for part in ["", a, b] {
+                    line(event(json!({"type": "content_block_delta", "index": i,
+                        "delta": {"type": "input_json_delta", "partial_json": part}})));
+                }
+                line(event(json!({"type": "content_block_stop", "index": i})));
+            }
+            line(event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 7}})));
+            line(event(json!({"type": "message_stop"})));
+            // One call at a time, as the CLI does.
+            last_results.clear();
+            for (i, call) in calls.iter().enumerate() {
+                let name = call["name"].as_str().unwrap_or("").to_string();
+                let request = json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call", "params": {
+                    "name": name, "arguments": call["input"],
+                    "_meta": {"claudecode/toolUseId": ids[i], "progressToken": next_id}}});
+                next_id += 1;
+                let (status, reply) = rpc(url, auth, request);
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+                let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
+                if let Some(list) = record["calls"].as_array_mut() {
+                    list.push(
+                        json!({"name": name, "id": ids[i], "status": status, "text": text, "is_error": is_error}),
+                    );
+                }
+                save(&dir, &record);
+                // An error result echoes as `name!=text;`.
+                last_results.push((if is_error { format!("{name}!") } else { name }, text));
+            }
+        } else if let Some(ms) = step["sleep_ms"].as_u64().or(step["hang_ms"].as_u64()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        } else if let Some(message) = step["error"].as_str() {
+            line(json!({"type": "result", "subtype": "error", "is_error": true, "result": message}));
+            return ExitCode::from(1);
+        } else if let Some(code) = step["exit"].as_u64() {
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+    }
+    line(event(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+        "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3, "output_tokens": 9}})));
+    line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
+    ExitCode::SUCCESS
+}
+
+fn event(e: Value) -> Value {
+    json!({"type": "stream_event", "parent_tool_use_id": null, "event": e})
+}
+
+fn text_deltas(line: &mut impl FnMut(Value), text: &str) {
+    let mid = text.char_indices().nth(text.chars().count() / 2).map(|(i, _)| i).unwrap_or(0);
+    for part in [&text[..mid], &text[mid..]] {
+        if !part.is_empty() {
+            line(event(
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}}),
+            ));
+        }
+    }
+}
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1))
+}
+
+fn save(dir: &Path, record: &Value) {
+    let path = dir.join(format!("run-{}.json", std::process::id()));
+    let tmp = dir.join(format!("run-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, record.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// The CLI's start-up exchange; returns the statuses seen.
+fn handshake(url: &str, auth: &str) -> Vec<u16> {
+    let mut statuses = Vec::new();
+    let discover =
+        json!({"jsonrpc": "2.0", "id": "server-discover-probe-1", "method": "server/discover", "params": {}});
+    statuses.push(rpc(url, auth, discover).0);
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "0"}}});
+    statuses.push(rpc(url, auth, init).0);
+    statuses.push(rpc(url, auth, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).0);
+    statuses.push(http(url, "GET", auth, None).0);
+    statuses
+}
+
+fn rpc(url: &str, auth: &str, body: Value) -> (u16, Value) {
+    let (status, body) = http(url, "POST", auth, Some(body.to_string()));
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+/// A minimal HTTP/1.1 exchange over a fresh connection.
+fn http(url: &str, method: &str, auth: &str, body: Option<String>) -> (u16, String) {
+    let Some(rest) = url.strip_prefix("http://") else { return (0, String::new()) };
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let Ok(mut stream) = TcpStream::connect(host) else { return (0, String::new()) };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    let body = body.unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return (0, String::new());
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else { return (0, String::new()) };
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body =
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
+    (status, body)
+}
+
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        body = rest[n..].strip_prefix("\r\n").unwrap_or(&rest[n..]);
+    }
+    out
+}

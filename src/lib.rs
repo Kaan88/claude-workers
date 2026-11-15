@@ -1,0 +1,26 @@
+//! kweb-bridge: the Claude Code CLI behind the OpenAI chat-completions and the Anthropic Messages
+//! protocols, for kweb mail.
+//!
+//! The phone sends a request of either protocol; each one becomes (or continues) a run of
+//! `claude -p` with every built-in tool switched off. When the request offers tools, the bridge is
+//! itself the only MCP server of that run: the CLI's tool calls are handed to the phone as the
+//! protocol's tool calls, the run is parked, and the phone's next request (carrying the tool
+//! results) resumes it. See README.md.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod anthropic;
+pub mod auth;
+pub mod cli;
+pub mod config;
+pub mod http;
+pub mod log;
+pub mod mcp;
+pub mod openai;
+pub mod run;
+pub mod secret;
+pub mod server;
+pub mod state;
+pub mod stream;
+pub mod unit;

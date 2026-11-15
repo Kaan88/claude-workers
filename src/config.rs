@@ -1,0 +1,638 @@
+//! Flags, the config file, environment and the rules for where the bridge may listen.
+
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::secret::Secret;
+
+/// The models every bridge offers; `--model` adds more.
+pub const BUILTIN_MODELS: [&str; 4] = ["default", "haiku", "sonnet", "opus"];
+
+/// The effort levels the CLI takes (`claude --effort`); nothing else reaches its command line.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Most keys one key file may hold.
+pub const MAX_KEYS: usize = 16;
+
+/// Largest config file that is read.
+const MAX_CONFIG: u64 = 64 * 1024;
+
+pub const HELP: &str = "\
+kweb-bridge: the Claude Code CLI behind the OpenAI chat-completions and the Anthropic Messages
+protocols, for kweb mail.
+
+USAGE
+    kweb-bridge [OPTIONS]                serve
+    kweb-bridge keygen                   print a fresh random key (put it in a file for --key-file)
+    kweb-bridge systemd-unit [OPTIONS]   print a systemd user unit that serves with these options
+
+The app is set to \"OpenAI-compatible\" or \"Anthropic\" with the address
+http://<host>:<port>/v1 and the key.
+
+Every request runs `claude -p` with all built-in tools off, no settings, no session, in an empty
+temporary directory, with the conversation on standard input. When a request offers tools, the
+bridge itself is the run's only MCP server (on a separate loopback-only port): the model's tool
+calls go back to the app as tool calls and the run waits for the app's results.
+Nothing of a request or an answer is ever logged.
+
+ROUTES
+    POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage)
+    POST /v1/messages           Anthropic Messages (stream or whole, tools, usage)
+    GET  /v1/models[/<id>]      the models offered (read by both kinds of client)
+    GET  /health                204, no body, no key needed
+
+OPTIONS
+    --host <ip>                 address to listen on [default: 127.0.0.1]. A loopback address
+                                needs no key. A private address (10/8, 172.16/12, 192.168/16,
+                                fc00::/7, fe80::/10), e.g. a WireGuard one, needs a key. Any
+                                other address needs a key and --allow-public.
+    --port <n>                  port for the app [default: 18090]
+    --mcp-port <n>              loopback port of the bridge's own MCP endpoint [default: 0 = any]
+    --allow-public              allow a non-private --host (a key is still required)
+    --key-file <path>           file holding the key the app must send (as a bearer token or as
+                                x-api-key), or several keys, one per line (at most 16; empty
+                                lines and lines starting with # are skipped). On Unix it must
+                                not be readable by group or others (chmod 600). A single key can
+                                also come from the environment variable KWEB_BRIDGE_KEY. A key
+                                is never accepted on the command line or in the config file.
+    --config <path>             read options from this file first: one `name = value` per line,
+                                the long option names without the dashes (for example
+                                `host = 192.168.1.3`, `model = claude-haiku-5-5`,
+                                `allow-public = true`); # starts a comment line. Options on the
+                                command line come after the file's and win.
+    --claude <path>             the Claude CLI to run [default: claude]
+    --model <name>              also offer this model name (repeatable); the built-in names are
+                                default, haiku, sonnet and opus
+    --effort <level>            effort for requests that name none: low, medium, high, xhigh or
+                                max [default: none, the CLI's own]
+    --max-runs <n>              CLI runs at the same time, waiting ones included [default: 2].
+                                When all are taken, a new request ends the run with the same key
+                                that has waited longest for tool results; if the app comes back
+                                for that one, its conversation goes on in a fresh run.
+    --max-body <bytes>          largest request body [default: 2097152]
+    --max-messages <n>          most messages in one request [default: 2048]
+    --max-tools <n>             most tools in one request [default: 128]
+    --max-schema <bytes>        largest description + parameters of one tool [default: 65536]
+    --max-system <bytes>        longest system prompt [default: 262144]
+    --max-calls <n>             most tool calls in one model turn [default: 64]
+    --max-rounds <n>            most tool rounds in one run [default: 100]
+    --followup-timeout <secs>   how long a run waits for the app's tool results [default: 120]
+    --run-timeout <secs>        longest a run may live in all [default: 1800]
+    --auth-failures <n>         wrong keys from one address before it is locked out [default: 5]
+    --lockout <secs>            how long such an address is locked out [default: 300]
+    --heartbeat <secs>          keep-alive interval on streams [default: 15]
+    -h, --help                  this text
+    -V, --version               the version
+
+ENVIRONMENT
+    KWEB_BRIDGE_KEY             the key (instead of --key-file)
+    ANTHROPIC_API_KEY           passed on to the CLI if set (the safe choice for a server)
+    CLAUDE_CODE_OAUTH_TOKEN     passed on to the CLI if set and ANTHROPIC_API_KEY is not
+    Otherwise the CLI uses the login of the user the bridge runs as. The CLI gets no other
+    variables than PATH, the home and temp directories and the few it needs to find its login.
+";
+
+/// What the command line asks for.
+#[derive(Debug)]
+pub enum Command {
+    Serve(Box<Config>),
+    /// Print a systemd user unit for this config; the arguments as given (after `systemd-unit`).
+    Unit(Box<Config>, Vec<OsString>),
+    Keygen,
+    Help,
+    Version,
+}
+
+/// How the CLI is signed in, when the bridge passes a credential on.
+#[derive(Debug, Clone)]
+pub enum Credential {
+    ApiKey(Secret),
+    OauthToken(Secret),
+}
+
+/// Limits that protect the host and the service. They are resource bounds, not rules for the
+/// model: the app decides what its assistant may do, and each default is looser than the app's
+/// own limit of the same kind.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_runs: usize,
+    pub max_body: usize,
+    pub max_messages: usize,
+    pub max_tools: usize,
+    pub max_schema: usize,
+    pub max_system: usize,
+    pub max_calls: usize,
+    pub max_rounds: u32,
+    pub followup_timeout: Duration,
+    pub run_timeout: Duration,
+    pub auth_failures: u32,
+    pub lockout: Duration,
+    pub heartbeat: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_runs: 2,
+            max_body: 2 * 1024 * 1024,
+            max_messages: 2048,
+            max_tools: 128,
+            max_schema: 64 * 1024,
+            max_system: 256 * 1024,
+            max_calls: 64,
+            max_rounds: 100,
+            followup_timeout: Duration::from_secs(120),
+            run_timeout: Duration::from_secs(1800),
+            auth_failures: 5,
+            lockout: Duration::from_secs(300),
+            heartbeat: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub host: IpAddr,
+    pub port: u16,
+    pub mcp_port: u16,
+    pub allow_public: bool,
+    /// The keys the app may send; empty means none is asked for (loopback only).
+    pub keys: Vec<Secret>,
+    /// The key came from `KWEB_BRIDGE_KEY` (a unit file would not carry it).
+    pub key_from_env: bool,
+    pub claude: PathBuf,
+    pub models: Vec<String>,
+    /// The effort for requests that name none.
+    pub effort: Option<String>,
+    pub limits: Limits,
+    pub credential: Option<Credential>,
+}
+
+/// Where an address sits, for the bind rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressKind {
+    Loopback,
+    Private,
+    Public,
+}
+
+pub fn address_kind(ip: IpAddr) -> AddressKind {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => AddressKind::Loopback,
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+                AddressKind::Private
+            } else {
+                AddressKind::Public
+            }
+        }
+        IpAddr::V6(v6) if v6.is_loopback() => AddressKind::Loopback,
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            if first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 {
+                AddressKind::Private
+            } else {
+                AddressKind::Public
+            }
+        }
+    }
+}
+
+/// Whether the bridge may listen on `ip`.
+pub fn check_bind(ip: IpAddr, allow_public: bool, has_key: bool) -> Result<(), String> {
+    match address_kind(ip) {
+        AddressKind::Loopback => Ok(()),
+        _ if !has_key => Err(format!(
+            "refusing to listen on {ip} without a key: set one with --key-file or KWEB_BRIDGE_KEY \
+             (kweb-bridge keygen makes one)"
+        )),
+        AddressKind::Private => Ok(()),
+        AddressKind::Public if allow_public => Ok(()),
+        AddressKind::Public => Err(format!(
+            "{ip} is not a loopback or private address; pass --allow-public if it really should be reachable"
+        )),
+    }
+}
+
+/// A model name given with `--model`: it ends up on the CLI's command line, so it must look like
+/// a model name and never like a flag.
+pub fn valid_model_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-[]".contains(&b))
+}
+
+fn valid_key(key: &str) -> bool {
+    (32..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn is_key_flag(flag: &str) -> bool {
+    matches!(flag, "--key" | "--api-key" | "--token") || flag.starts_with("--key=")
+}
+
+/// Parses the command line. `env` reads the environment (injected for tests). Errors never
+/// contain a flag's value, so a key put on the command line by mistake is not echoed.
+pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<Command, String> {
+    let unit = match args.first().and_then(|a| a.to_str()) {
+        Some("keygen") => {
+            return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
+        }
+        Some("systemd-unit") => {
+            args.remove(0);
+            true
+        }
+        _ => false,
+    };
+    let given = args.clone();
+    let (config_file, rest) = take_config(args)?;
+    let mut all = match &config_file {
+        Some(path) => read_config(path)?,
+        None => Vec::new(),
+    };
+    all.extend(rest);
+    match parse_serve(all, env)? {
+        Command::Serve(config) if unit => Ok(Command::Unit(config, given)),
+        other => Ok(other),
+    }
+}
+
+/// Takes `--config <path>` out of the arguments.
+fn take_config(args: Vec<OsString>) -> Result<(Option<PathBuf>, Vec<OsString>), String> {
+    let mut config = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--config" {
+            let path = it.next().ok_or("--config needs a value")?;
+            if config.replace(PathBuf::from(path)).is_some() {
+                return Err("--config may be given once".into());
+            }
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((config, rest))
+}
+
+/// The config file as arguments, in its order. Errors name the line, never its text.
+fn read_config(path: &Path) -> Result<Vec<OsString>, String> {
+    let meta = std::fs::metadata(path).map_err(|_| "the config file cannot be read".to_string())?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG {
+        return Err("the config file is not a file of at most 64 KiB".into());
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|_| "the config file cannot be read (is it UTF-8?)".to_string())?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("line {n} of the config file is not `name = value`"));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        let flag = format!("--{name}");
+        if is_key_flag(&flag) {
+            return Err(format!("line {n} of the config file: a key is never taken from it; use key-file"));
+        }
+        match name {
+            "config" | "help" | "version" | "h" | "V" => {
+                return Err(format!("line {n} of the config file names an option that cannot be set there"));
+            }
+            "allow-public" => match value {
+                "true" | "yes" | "1" => out.push(OsString::from(flag)),
+                "false" | "no" | "0" => {}
+                _ => return Err(format!("line {n} of the config file: allow-public is true or false")),
+            },
+            _ if name.is_empty() || value.is_empty() => {
+                return Err(format!("line {n} of the config file has no name or no value"));
+            }
+            _ => {
+                out.push(OsString::from(flag));
+                out.push(OsString::from(value));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let mut host: IpAddr = IpAddr::from([127, 0, 0, 1]);
+    let mut port = 18090u16;
+    let mut mcp_port = 0u16;
+    let mut allow_public = false;
+    let mut key_file: Option<PathBuf> = None;
+    let mut claude = PathBuf::from("claude");
+    let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
+    let mut effort: Option<String> = None;
+    let mut limits = Limits::default();
+
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str().map(str::to_owned) else {
+            return Err("an argument is not valid text".into());
+        };
+        let mut value =
+            |name: &str| -> Result<OsString, String> { args.next().ok_or_else(|| format!("{name} needs a value")) };
+        let text = |v: OsString, name: &str| -> Result<String, String> {
+            v.into_string().map_err(|_| format!("the value of {name} is not valid text"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "--host" => {
+                host =
+                    text(value("--host")?, "--host")?.parse().map_err(|_| "--host must be an IP address".to_string())?
+            }
+            "--port" => port = number(value("--port")?, "--port")?,
+            "--mcp-port" => mcp_port = number(value("--mcp-port")?, "--mcp-port")?,
+            "--allow-public" => allow_public = true,
+            "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
+            "--claude" => claude = PathBuf::from(value("--claude")?),
+            "--model" => {
+                let name = text(value("--model")?, "--model")?;
+                if !valid_model_name(&name) {
+                    return Err("a --model name may hold letters, digits and . _ : - [ ] (at most 64)".into());
+                }
+                if !models.contains(&name) {
+                    models.push(name);
+                }
+            }
+            "--effort" => {
+                let level = text(value("--effort")?, "--effort")?;
+                if !EFFORTS.contains(&level.as_str()) {
+                    return Err("--effort is one of low, medium, high, xhigh, max".into());
+                }
+                effort = Some(level);
+            }
+            "--max-runs" => limits.max_runs = positive(value("--max-runs")?, "--max-runs")?,
+            "--max-body" => limits.max_body = positive(value("--max-body")?, "--max-body")?,
+            "--max-messages" => limits.max_messages = positive(value("--max-messages")?, "--max-messages")?,
+            "--max-tools" => limits.max_tools = positive(value("--max-tools")?, "--max-tools")?,
+            "--max-schema" => limits.max_schema = positive(value("--max-schema")?, "--max-schema")?,
+            "--max-system" => limits.max_system = positive(value("--max-system")?, "--max-system")?,
+            "--max-calls" => limits.max_calls = positive(value("--max-calls")?, "--max-calls")?,
+            "--max-rounds" => limits.max_rounds = positive(value("--max-rounds")?, "--max-rounds")?,
+            "--followup-timeout" => limits.followup_timeout = secs(value("--followup-timeout")?, "--followup-timeout")?,
+            "--run-timeout" => limits.run_timeout = secs(value("--run-timeout")?, "--run-timeout")?,
+            "--auth-failures" => limits.auth_failures = positive(value("--auth-failures")?, "--auth-failures")?,
+            "--lockout" => limits.lockout = secs(value("--lockout")?, "--lockout")?,
+            "--heartbeat" => limits.heartbeat = secs(value("--heartbeat")?, "--heartbeat")?,
+            other if is_key_flag(other) => {
+                return Err("a key is never taken on the command line (it would show in the process list); \
+                     use --key-file or KWEB_BRIDGE_KEY"
+                    .into())
+            }
+            _ => return Err("unknown argument (see --help)".into()),
+        }
+    }
+
+    let mut key_from_env = false;
+    let keys = match key_file {
+        Some(path) => read_key_file(&path)?,
+        None => match env("KWEB_BRIDGE_KEY") {
+            Some(k) if !k.trim().is_empty() => {
+                let k = k.trim().to_string();
+                if !valid_key(&k) {
+                    return Err("KWEB_BRIDGE_KEY must be 32 to 512 printable characters without spaces".into());
+                }
+                key_from_env = true;
+                vec![Secret::new(k)]
+            }
+            _ => Vec::new(),
+        },
+    };
+    check_bind(host, allow_public, !keys.is_empty())?;
+
+    let credential = match (env("ANTHROPIC_API_KEY"), env("CLAUDE_CODE_OAUTH_TOKEN")) {
+        (Some(k), _) if !k.is_empty() => Some(Credential::ApiKey(Secret::new(k))),
+        (_, Some(t)) if !t.is_empty() => Some(Credential::OauthToken(Secret::new(t))),
+        _ => None,
+    };
+
+    Ok(Command::Serve(Box::new(Config {
+        host,
+        port,
+        mcp_port,
+        allow_public,
+        keys,
+        key_from_env,
+        claude,
+        models,
+        effort,
+        limits,
+        credential,
+    })))
+}
+
+fn read_key_file(path: &Path) -> Result<Vec<Secret>, String> {
+    let meta = std::fs::metadata(path).map_err(|_| "the key file cannot be read".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("the key file is readable by group or others; chmod 600 it".into());
+        }
+    }
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err("the key file is not a file of at most 64 KiB".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| "the key file cannot be read".to_string())?;
+    let mut keys = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if !valid_key(line) {
+            return Err("each key in the key file must be 32 to 512 printable characters without spaces".into());
+        }
+        keys.push(Secret::new(line.to_string()));
+    }
+    if keys.is_empty() || keys.len() > MAX_KEYS {
+        return Err("the key file must hold 1 to 16 keys, one per line".into());
+    }
+    Ok(keys)
+}
+
+fn number<T: std::str::FromStr>(v: OsString, name: &str) -> Result<T, String> {
+    v.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| format!("{name} must be a number"))
+}
+
+fn positive<T: std::str::FromStr + PartialOrd + Default>(v: OsString, name: &str) -> Result<T, String> {
+    let n: T = number(v, name)?;
+    if n <= T::default() {
+        return Err(format!("{name} must be more than 0"));
+    }
+    Ok(n)
+}
+
+fn secs(v: OsString, name: &str) -> Result<Duration, String> {
+    let n: u64 = positive(v, name)?;
+    Ok(Duration::from_secs(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn serve(list: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Box<Config> {
+        match parse(args(list), env) {
+            Ok(Command::Serve(cfg)) => cfg,
+            other => panic!("expected serve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_addresses() {
+        let kind = |s: &str| address_kind(s.parse().unwrap());
+        assert_eq!(kind("127.0.0.1"), AddressKind::Loopback);
+        assert_eq!(kind("127.8.9.10"), AddressKind::Loopback);
+        assert_eq!(kind("::1"), AddressKind::Loopback);
+        assert_eq!(kind("::ffff:127.0.0.1"), AddressKind::Loopback);
+        assert_eq!(kind("10.8.0.1"), AddressKind::Private);
+        assert_eq!(kind("172.16.0.1"), AddressKind::Private);
+        assert_eq!(kind("172.31.255.1"), AddressKind::Private);
+        assert_eq!(kind("172.32.0.1"), AddressKind::Public);
+        assert_eq!(kind("192.168.1.10"), AddressKind::Private);
+        assert_eq!(kind("fd00::1"), AddressKind::Private);
+        assert_eq!(kind("fe80::1"), AddressKind::Private);
+        assert_eq!(kind("0.0.0.0"), AddressKind::Public);
+        assert_eq!(kind("::"), AddressKind::Public);
+        assert_eq!(kind("8.8.8.8"), AddressKind::Public);
+        assert_eq!(kind("2001:db8::1"), AddressKind::Public);
+        assert_eq!(kind("100.64.0.1"), AddressKind::Public);
+    }
+
+    #[test]
+    fn bind_rules() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(check_bind(ip("127.0.0.1"), false, false).is_ok());
+        assert!(check_bind(ip("10.8.0.1"), false, false).is_err());
+        assert!(check_bind(ip("10.8.0.1"), false, true).is_ok());
+        assert!(check_bind(ip("0.0.0.0"), false, true).is_err());
+        assert!(check_bind(ip("0.0.0.0"), true, false).is_err());
+        assert!(check_bind(ip("0.0.0.0"), true, true).is_ok());
+    }
+
+    #[test]
+    fn parses_flags_and_env_key() {
+        let env = |name: &str| (name == "KWEB_BRIDGE_KEY").then(|| KEY.to_string());
+        let cfg = serve(&["--host", "10.8.0.1", "--model", "claude-haiku-5-5", "--effort", "high"], &env);
+        assert_eq!(cfg.keys.len(), 1);
+        assert!(cfg.key_from_env);
+        assert!(cfg.models.contains(&"claude-haiku-5-5".to_string()));
+        assert_eq!(cfg.effort.as_deref(), Some("high"));
+        assert!(!format!("{cfg:?}").contains(KEY));
+        assert!(parse(args(&["--effort", "--dangerously-skip-permissions"]), &no_env).is_err());
+        assert!(parse(args(&["--effort", "turbo"]), &no_env).is_err());
+    }
+
+    #[test]
+    fn refuses_keys_on_the_command_line_without_echoing_them() {
+        let err = parse(args(&["--key", KEY]), &no_env).unwrap_err();
+        assert!(!err.contains(KEY));
+        let err = parse(args(&[&format!("--key={KEY}")]), &no_env).unwrap_err();
+        assert!(!err.contains(KEY));
+        let err = parse(args(&[KEY]), &no_env).unwrap_err();
+        assert!(!err.contains(KEY));
+    }
+
+    #[test]
+    fn refuses_private_without_key_and_bad_model_names() {
+        assert!(parse(args(&["--host", "192.168.1.10"]), &no_env).is_err());
+        assert!(parse(args(&["--model", "--dangerously-skip-permissions"]), &no_env).is_err());
+        assert!(parse(args(&["--model", "a b"]), &no_env).is_err());
+        assert!(matches!(parse(args(&["keygen"]), &no_env), Ok(Command::Keygen)));
+        assert!(matches!(parse(args(&["systemd-unit", "--port", "1"]), &no_env), Ok(Command::Unit(..))));
+    }
+
+    #[test]
+    fn prefers_the_api_key() {
+        let env = |name: &str| match name {
+            "ANTHROPIC_API_KEY" => Some("api".to_string()),
+            "CLAUDE_CODE_OAUTH_TOKEN" => Some("oauth".to_string()),
+            _ => None,
+        };
+        let cfg = serve(&[], &env);
+        assert!(matches!(cfg.credential, Some(Credential::ApiKey(_))));
+    }
+
+    fn temp_file(tag: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("kweb-bridge-cfgtest-{}-{tag}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn reads_a_key_file_with_one_or_several_keys() {
+        let good = temp_file("one", &format!("{KEY}\n"));
+        let keys = read_key_file(&good).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].matches(KEY.as_bytes()));
+        let two = temp_file("two", &format!("# phone\n{KEY}\n\n# laptop\n{KEY}xyz\n"));
+        assert_eq!(read_key_file(&two).unwrap().len(), 2);
+        let short = temp_file("short", "short");
+        assert!(read_key_file(&short).is_err());
+        let empty = temp_file("empty", "# nothing\n");
+        assert!(read_key_file(&empty).is_err());
+        for p in [good, two, short, empty] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn reads_a_config_file_and_the_command_line_wins() {
+        let file = temp_file(
+            "cfg",
+            "# the bridge\nport = 18091\nmodel = claude-haiku-5-5\neffort = low\nallow-public = false\n\
+             max-runs = 3\n",
+        );
+        let path = file.to_str().unwrap();
+        let cfg = serve(&["--config", path, "--port", "18092"], &no_env);
+        assert_eq!(cfg.port, 18092);
+        assert_eq!(cfg.limits.max_runs, 3);
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+        assert!(cfg.models.contains(&"claude-haiku-5-5".to_string()));
+        let _ = std::fs::remove_file(file);
+
+        let with_key = temp_file("cfgkey", &format!("key = {KEY}\n"));
+        let err = parse(args(&["--config", with_key.to_str().unwrap()]), &no_env).unwrap_err();
+        assert!(!err.contains(KEY) && err.contains("line 1"), "{err}");
+        let _ = std::fs::remove_file(with_key);
+        let bad = temp_file("cfgbad", "port 18090\n");
+        assert!(parse(args(&["--config", bad.to_str().unwrap()]), &no_env).unwrap_err().contains("line 1"));
+        let _ = std::fs::remove_file(bad);
+        assert!(parse(args(&["--config", "/no/such/file"]), &no_env).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_key_file_others_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("open", &format!("{KEY}{KEY}"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_key_file(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+}

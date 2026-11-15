@@ -1,0 +1,115 @@
+//! The bridge's own MCP endpoint: the only MCP server of each CLI run that has tools.
+//!
+//! It listens on loopback only, on its own port, at `/mcp/<run id>`, and answers nothing (an
+//! empty 401) unless the request carries that run's random secret. It speaks just enough
+//! JSON-RPC over plain `application/json` for the CLI: `initialize`, `tools/list` with the app's
+//! tools, and `tools/call`, which waits for the app's result. The result is passed to the CLI
+//! unchanged as the tool's text content (marked as an error when the app says it is one); the
+//! bridge adds nothing to it.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use http_body_util::{BodyExt, Limited};
+use hyper::body::Incoming;
+use hyper::header::AUTHORIZATION;
+use hyper::{Method, Request, Response};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use crate::http::{self, Body};
+use crate::run::McpCall;
+use crate::state::State;
+
+pub async fn handle(state: Arc<State>, _peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
+    let start = Instant::now();
+    let method = http::method_name(req.method());
+    let resp = dispatch(&state, req).await;
+    http::logged(resp, "mcp", method, "/mcp", start)
+}
+
+fn unauthorized() -> Response<Body> {
+    http::response(401, None, Body::empty())
+}
+
+async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
+    let Some(run_id) = req.uri().path().strip_prefix("/mcp/") else { return unauthorized() };
+    let Some(run) = state.registry.run(run_id) else { return unauthorized() };
+    let authorized = req.headers().get(AUTHORIZATION).is_some_and(|h| run.authorizes(h.as_bytes()));
+    if !authorized {
+        return unauthorized();
+    }
+    if req.method() != Method::POST {
+        return http::response(405, None, Body::empty());
+    }
+    let limit = state.config.limits.max_body + 64 * 1024;
+    let body = match Limited::new(req.into_body(), limit).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return http::response(413, None, Body::empty()),
+    };
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return rpc(Value::Null, Err((-32700, "parse error")));
+    };
+    let Some(id) = message.get("id").cloned() else {
+        // A notification (such as notifications/initialized): accepted, no answer.
+        return http::response(202, None, Body::empty());
+    };
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => {
+            let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
+            rpc(
+                id,
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "kweb-bridge", "version": env!("CARGO_PKG_VERSION")},
+                })),
+            )
+        }
+        Some("ping") => rpc(id, Ok(json!({}))),
+        Some("tools/list") => {
+            let tools: Vec<Value> = run
+                .tools
+                .iter()
+                .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.parameters}))
+                .collect();
+            rpc(id, Ok(json!({ "tools": tools })))
+        }
+        Some("tools/call") => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let tool_use_id = params
+                .get("_meta")
+                .and_then(|m| m.get("claudecode/toolUseId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let Some(tool_use_id) = tool_use_id else {
+                return rpc(id, Ok(tool_error("the call carries no tool use id")));
+            };
+            let (reply, answer) = oneshot::channel();
+            if !run.call(McpCall { tool_use_id, name, reply }).await {
+                return rpc(id, Ok(tool_error("the run has ended")));
+            }
+            match answer.await {
+                Ok(reply) => {
+                    rpc(id, Ok(json!({"content": [{"type": "text", "text": reply.text}], "isError": reply.is_error})))
+                }
+                Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
+            }
+        }
+        _ => rpc(id, Err((-32601, "method not found"))),
+    }
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
+fn rpc(id: Value, result: Result<Value, (i64, &'static str)>) -> Response<Body> {
+    let body = match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+    };
+    http::json(200, body.to_string())
+}
