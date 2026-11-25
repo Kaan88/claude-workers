@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::Frame;
 use serde_json::{json, Value};
 
@@ -787,8 +787,106 @@ fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
+/// The colours of the screen: one accent, and green, yellow and red only where they mean something.
+fn dim() -> Style {
+    Style::new().fg(Color::DarkGray)
+}
+
+fn accent() -> Style {
+    Style::new().fg(Color::Cyan)
+}
+
+fn good() -> Style {
+    Style::new().fg(Color::Green)
+}
+
+fn warn() -> Style {
+    Style::new().fg(Color::Yellow)
+}
+
+fn bad() -> Style {
+    Style::new().fg(Color::Red)
+}
+
+fn header() -> Style {
+    accent().add_modifier(Modifier::BOLD)
+}
+
 fn selected() -> Style {
-    Style::new().add_modifier(Modifier::REVERSED)
+    Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+}
+
+/// A framed area: a quiet border, a bold accent title and a little air inside.
+fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+    framed(title, dim())
+}
+
+fn framed<'a>(title: impl Into<Line<'a>>, border: Style) -> Block<'a> {
+    let title: Line<'a> = title.into();
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(title.spans);
+    spans.push(Span::raw(" "));
+    Block::bordered().border_style(border).padding(Padding::horizontal(1)).title(Line::from(spans).style(header()))
+}
+
+/// "label value   label value ...": the labels quiet, each value in its own style.
+fn fields(items: Vec<(&'static str, String, Style)>) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (label, value, style)) in items.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(label, dim()));
+        spans.push(Span::styled(value, style));
+    }
+    Line::from(spans)
+}
+
+/// The tunnel line in the colour of its state: green when public requests are let in, red when refused.
+fn tunnel_style(line: &str) -> Style {
+    if line.starts_with("Tunnel: ON") {
+        good().add_modifier(Modifier::BOLD)
+    } else if line.starts_with("Tunnel: OFF") {
+        bad().add_modifier(Modifier::BOLD)
+    } else {
+        dim()
+    }
+}
+
+/// The keys of a hint line stand out, their words stay quiet. The text is the hint's, unchanged.
+fn hint_line(hint: &str) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, item) in hint.split("  ").enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        match item.split_once(' ') {
+            Some((key, words)) => {
+                spans.push(Span::styled(key.to_string(), header()));
+                spans.push(Span::styled(format!(" {words}"), dim()));
+            }
+            None => spans.push(Span::styled(item.to_string(), header())),
+        }
+    }
+    Line::from(spans)
+}
+
+/// A log line: the time quiet, trouble in red, a warning in yellow.
+fn log_line(text: &str) -> Line<'static> {
+    let lower = text.to_ascii_lowercase();
+    let style = if ["error", "failed", "refused", "locked out", "panicked"].iter().any(|w| lower.contains(w)) {
+        bad()
+    } else if ["warn", " 429", "busy", "draining", "timeout", "timed out", "cancel"].iter().any(|w| lower.contains(w)) {
+        warn()
+    } else {
+        Style::new()
+    };
+    match text.split_once(' ') {
+        Some((time, rest)) => {
+            Line::from(vec![Span::styled(time.to_string(), dim()), Span::styled(format!(" {rest}"), style)])
+        }
+        None => Line::from(Span::styled(text.to_string(), style)),
+    }
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -805,18 +903,32 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
     let [top, body, bottom] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
     let state = if app.online {
-        format!(
-            "bridge {} up {}",
-            app.status["version"].as_str().unwrap_or(""),
-            duration(n(&app.status["stats"]["uptime_secs"]))
+        Span::styled(
+            format!(
+                "bridge {} up {}",
+                app.status["version"].as_str().unwrap_or(""),
+                duration(n(&app.status["stats"]["uptime_secs"]))
+            ),
+            good(),
         )
     } else {
-        "no bridge answers".to_string()
+        Span::styled("no bridge answers", bad().add_modifier(Modifier::BOLD))
     };
-    let titles: Vec<String> = TABS.iter().enumerate().map(|(i, t)| format!("{} {t}", i + 1)).collect();
+    let titles: Vec<Line> = TABS
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Line::from(vec![Span::styled((i + 1).to_string(), dim()), Span::raw(format!(" {t}"))]))
+        .collect();
     let [tabs_area, state_area] = Layout::horizontal([Constraint::Min(10), Constraint::Length(30)]).areas(top);
-    f.render_widget(Tabs::new(titles).select(app.tab).highlight_style(selected()), tabs_area);
-    f.render_widget(Paragraph::new(state).right_aligned(), state_area);
+    f.render_widget(
+        Tabs::new(titles)
+            .select(app.tab)
+            .highlight_style(selected())
+            .divider(Span::styled("|", dim()))
+            .padding(" ", " "),
+        tabs_area,
+    );
+    f.render_widget(Paragraph::new(Line::from(state)).right_aligned(), state_area);
     match app.tab {
         0 => draw_status(f, app, body),
         1 => draw_usage(f, app, body),
@@ -833,7 +945,11 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
         4 => "v version  t text test  T tool test",
         _ => "up/down scroll",
     };
-    let line = if app.message.is_empty() { format!("{hint}  ? help  q quit") } else { app.message.clone() };
+    let line = if app.message.is_empty() {
+        hint_line(&format!("{hint}  ? help  q quit"))
+    } else {
+        Line::from(Span::styled(app.message.clone(), warn().add_modifier(Modifier::BOLD)))
+    };
     f.render_widget(Paragraph::new(line), bottom);
     draw_popup(f, app, body);
 }
@@ -853,12 +969,12 @@ fn draw_key(f: &mut Frame, app: &App, area: Rect, secret: &Secret, label: &str) 
     };
     let lines: Vec<Line> = if area.width >= needed {
         vec![
-            Line::from(key.to_string()),
+            Line::from(Span::styled(key.to_string(), good().add_modifier(Modifier::BOLD))),
             Line::from(""),
             Line::from(format!("The key for \"{label}\". Copy it now: it is kept only as a hash and")),
-            Line::from("cannot be shown again."),
+            Line::from(Span::styled("cannot be shown again.", warn())),
             Line::from(""),
-            Line::from(format!("{close}{more}")),
+            Line::from(Span::styled(format!("{close}{more}"), dim())),
         ]
     } else {
         vec![
@@ -871,7 +987,10 @@ fn draw_key(f: &mut Frame, app: &App, area: Rect, secret: &Secret, label: &str) 
     };
     let rect = centered(area, area.width, lines.len() as u16 + 2);
     f.render_widget(Clear, rect);
-    let block = Block::new().borders(Borders::TOP | Borders::BOTTOM).title("New key, shown only now");
+    let block = Block::new()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(good())
+        .title(Line::from("New key, shown only now").style(good().add_modifier(Modifier::BOLD)));
     f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
@@ -920,7 +1039,7 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
                     let width = text.lines().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
                     let rect = centered(area, width.max(40), 8);
                     f.render_widget(Clear, rect);
-                    let block = Block::bordered().title("Tunnel off");
+                    let block = framed("Tunnel off", warn());
                     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), rect);
                     return;
                 }
@@ -941,14 +1060,15 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
     let width = text.lines().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
     let rect = centered(area, width.max(40), height + 2);
     f.render_widget(Clear, rect);
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title(title)), rect);
+    let border = if title == "Confirm" { warn() } else { accent() };
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(framed(title, border)), rect);
 }
 
 fn offline(f: &mut Frame, area: Rect, what: &str) {
     let text = format!(
         "No bridge answers on the admin channel.\n\n{what}\n\nStart the bridge (with the same --state-dir) and this screen fills in."
     );
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered()), area);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(framed("Not connected", bad())), area);
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -960,46 +1080,58 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Layout::vertical([Constraint::Length(8), Constraint::Min(4), Constraint::Length(5)]).areas(area);
     let draining = if s["draining"] == true { "  DRAINING" } else { "" };
     let keys = &s["keys"];
+    let used = n(&s["slots"]["max"]).saturating_sub(n(&s["slots"]["free"]));
+    let max = n(&s["slots"]["max"]);
+    let tunnel = app.tunnel_line();
+    let more = |count: u64, style: Style| if count > 0 { style } else { Style::new() };
     let head_text = vec![
-        Line::from(app.tunnel_line()).style(bold()),
-        Line::from(format!("listen {}   pid {}{draining}", s["listen"].as_str().unwrap_or(""), n(&s["pid"]))),
-        Line::from(format!(
-            "runs {} of {}   waiting for tool results {}   locked-out addresses {}",
-            n(&s["slots"]["max"]).saturating_sub(n(&s["slots"]["free"])),
-            n(&s["slots"]["max"]),
-            n(&s["parked"]),
-            n(&s["locked_addresses"])
-        )),
-        Line::from(format!(
-            "requests {}   runs started {}   busy (429) {}",
-            n(&s["stats"]["requests"]),
-            n(&s["stats"]["runs_started"]),
-            n(&s["stats"]["busy_429"])
-        )),
-        Line::from(format!(
-            "keys {}   {} unnamed, {} named live",
-            if keys["required"] == true { "required" } else { "not asked (loopback)" },
-            n(&keys["unnamed"]),
-            n(&keys["named_live"])
-        )),
-        Line::from(format!(
-            "routes {}",
-            s["routes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
-        )),
+        Line::from(Span::styled(tunnel.clone(), tunnel_style(&tunnel))),
+        Line::from(vec![
+            Span::styled("listen ", dim()),
+            Span::styled(s["listen"].as_str().unwrap_or("").to_string(), accent()),
+            Span::styled("   pid ", dim()),
+            Span::raw(n(&s["pid"]).to_string()),
+            Span::styled(draining.to_string(), bad().add_modifier(Modifier::BOLD)),
+        ]),
+        fields(vec![
+            ("runs ", format!("{used} of {max}"), if max > 0 && used >= max { warn() } else { Style::new() }),
+            ("waiting for tool results ", n(&s["parked"]).to_string(), more(n(&s["parked"]), warn())),
+            ("locked-out addresses ", n(&s["locked_addresses"]).to_string(), more(n(&s["locked_addresses"]), bad())),
+        ]),
+        fields(vec![
+            ("requests ", n(&s["stats"]["requests"]).to_string(), Style::new()),
+            ("runs started ", n(&s["stats"]["runs_started"]).to_string(), Style::new()),
+            ("busy (429) ", n(&s["stats"]["busy_429"]).to_string(), more(n(&s["stats"]["busy_429"]), warn())),
+        ]),
+        Line::from(vec![
+            Span::styled("keys ", dim()),
+            if keys["required"] == true {
+                Span::styled("required", good())
+            } else {
+                Span::styled("not asked (loopback)", warn())
+            },
+            Span::raw(format!("   {} unnamed, {} named live", n(&keys["unnamed"]), n(&keys["named_live"]))),
+        ]),
+        Line::from(vec![
+            Span::styled("routes ", dim()),
+            Span::raw(
+                s["routes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            ),
+        ]),
     ];
-    f.render_widget(Paragraph::new(head_text).block(Block::bordered().title("Bridge")), head);
+    f.render_widget(Paragraph::new(head_text).block(panel("Bridge")), head);
     let rows: Vec<Row> = app
         .runs()
         .iter()
         .map(|r| {
             Row::new(vec![
-                r["id"].as_str().unwrap_or("").to_string(),
-                r["model"].as_str().unwrap_or("").to_string(),
-                r["route"].as_str().unwrap_or("").to_string(),
-                r["protocol"].as_str().unwrap_or("").to_string(),
-                r["key"].as_str().unwrap_or("").to_string(),
-                duration(n(&r["age_secs"])),
-                r["parked_secs"].as_u64().map(duration).unwrap_or_default(),
+                Cell::from(Span::styled(r["id"].as_str().unwrap_or("").to_string(), dim())),
+                Cell::from(r["model"].as_str().unwrap_or("").to_string()),
+                Cell::from(Span::styled(r["route"].as_str().unwrap_or("").to_string(), dim())),
+                Cell::from(Span::styled(r["protocol"].as_str().unwrap_or("").to_string(), dim())),
+                Cell::from(Span::styled(r["key"].as_str().unwrap_or("").to_string(), accent())),
+                Cell::from(duration(n(&r["age_secs"]))),
+                Cell::from(Span::styled(r["parked_secs"].as_u64().map(duration).unwrap_or_default(), warn())),
             ])
         })
         .collect();
@@ -1013,9 +1145,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(8),
     ];
     let table = Table::new(rows, widths)
-        .header(Row::new(vec!["run", "model", "route", "protocol", "key", "age", "waiting"]).style(bold()))
+        .header(Row::new(vec!["run", "model", "route", "protocol", "key", "age", "waiting"]).style(header()))
         .row_highlight_style(selected())
-        .block(Block::bordered().title("Runs"));
+        .block(panel("Runs"));
     let mut ts = TableState::default().with_selected((!app.runs().is_empty()).then_some(app.run_sel));
     f.render_stateful_widget(table, runs_area, &mut ts);
     let join = |v: &Value| -> String {
@@ -1024,40 +1156,44 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "none".to_string())
     };
+    let errors = join(&s["stats"]["errors"]);
+    let errors_style = if errors == "none" { good() } else { bad() };
     let side_text = vec![
-        Line::from(format!("errors: {}", join(&s["stats"]["errors"]))),
-        Line::from(format!("run ends: {}", join(&s["stats"]["run_ends"]))),
-        Line::from(format!(
-            "runs by model: {}",
-            s["stats"]["runs_by_model"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| format!("{} {}", m["name"].as_str().unwrap_or(""), n(&m["runs"])))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        Line::from(vec![Span::styled("errors: ", dim()), Span::styled(errors, errors_style)]),
+        Line::from(vec![Span::styled("run ends: ", dim()), Span::raw(join(&s["stats"]["run_ends"]))]),
+        Line::from(vec![
+            Span::styled("runs by model: ", dim()),
+            Span::raw(
+                s["stats"]["runs_by_model"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| format!("{} {}", m["name"].as_str().unwrap_or(""), n(&m["runs"])))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        ]),
     ];
-    f.render_widget(Paragraph::new(side_text).wrap(Wrap { trim: true }).block(Block::bordered().title("Counts")), side);
+    f.render_widget(Paragraph::new(side_text).wrap(Wrap { trim: true }).block(panel("Counts")), side);
 }
 
 fn count_cells(name: &str, c: &Value) -> Row<'static> {
     Row::new(vec![
-        name.to_string(),
-        n(&c["requests"]).to_string(),
-        n(&c["runs"]).to_string(),
-        n(&c["errors"]).to_string(),
-        n(&c["input"]).to_string(),
-        n(&c["output"]).to_string(),
-        n(&c["cache_read"]).to_string(),
-        format!("{}s", n(&c["millis"]) / 1000),
+        Cell::from(name.to_string()),
+        Cell::from(n(&c["requests"]).to_string()),
+        Cell::from(n(&c["runs"]).to_string()),
+        Cell::from(Span::styled(n(&c["errors"]).to_string(), if n(&c["errors"]) > 0 { bad() } else { dim() })),
+        Cell::from(n(&c["input"]).to_string()),
+        Cell::from(n(&c["output"]).to_string()),
+        Cell::from(Span::styled(n(&c["cache_read"]).to_string(), dim())),
+        Cell::from(format!("{}s", n(&c["millis"]) / 1000)),
     ])
 }
 
 fn draw_usage(f: &mut Frame, app: &App, area: Rect) {
     let (title, key) = GROUPS[app.group.min(GROUPS.len() - 1)];
     let from = if app.usage_live { "live" } else { "from the usage file" };
-    let mut rows = vec![count_cells("total", &app.usage["total"])];
+    let mut rows = vec![count_cells("total", &app.usage["total"]).style(bold())];
     for row in app.usage[key].as_array().into_iter().flatten() {
         rows.push(count_cells(row["name"].as_str().unwrap_or(""), row));
     }
@@ -1072,8 +1208,10 @@ fn draw_usage(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(9),
     ];
     let table = Table::new(rows, widths)
-        .header(Row::new(vec![title, "requests", "runs", "errors", "input", "output", "cached", "time"]).style(bold()))
-        .block(Block::bordered().title(format!("Usage, the last {} days (UTC), {from}", app.days)));
+        .header(
+            Row::new(vec![title, "requests", "runs", "errors", "input", "output", "cached", "time"]).style(header()),
+        )
+        .block(panel(format!("Usage, the last {} days (UTC), {from}", app.days)));
     f.render_widget(table, area);
 }
 
@@ -1088,11 +1226,21 @@ fn keys_note(app: &App) -> &'static str {
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
-    let rows: Vec<Row> = app.keys.iter().map(|k| Row::new(vec![key_line(k)])).collect();
+    let rows: Vec<Row> = app
+        .keys
+        .iter()
+        .map(|k| {
+            let line = key_line(k);
+            let style = if line.contains("revoked") || line.contains("expired") { dim() } else { Style::new() };
+            Row::new(vec![Cell::from(Span::styled(line, style))])
+        })
+        .collect();
     let empty = app.keys.is_empty();
-    let table = Table::new(rows, [Constraint::Min(10)])
-        .row_highlight_style(selected())
-        .block(Block::bordered().title(format!("Keys in {}{}", places.keys_path.display(), keys_note(app))));
+    let table = Table::new(rows, [Constraint::Min(10)]).row_highlight_style(selected()).block(panel(format!(
+        "Keys in {}{}",
+        places.keys_path.display(),
+        keys_note(app)
+    )));
     if empty {
         let text = format!(
             "No named keys yet in {}{}.\n\nn makes one. The bridge uses the file when started with --keys {}.\n\
@@ -1101,7 +1249,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
             keys_note(app),
             places.keys_path.display()
         );
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title("Keys")), area);
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(panel("Keys")), area);
         return;
     }
     let mut ts = TableState::default().with_selected(Some(app.key_sel));
@@ -1119,14 +1267,19 @@ fn draw_control(f: &mut Frame, app: &App, area: Rect) {
         (true, true) => "p switches it off: every request through the trusted proxy is refused (asks y)".to_string(),
         (true, false) => "p switches it on again (asks y)".to_string(),
     };
-    let lines = vec![Line::from(app.tunnel_line()).style(bold()), Line::from(how)];
-    f.render_widget(Paragraph::new(lines).block(Block::bordered().title("Tunnel (public access)")), tunnel);
-    let rows: Vec<Row> = app.live_limits().into_iter().map(|(name, v)| Row::new(vec![name, v])).collect();
+    let line = app.tunnel_line();
+    let lines = vec![Line::from(Span::styled(line.clone(), tunnel_style(&line))), Line::from(Span::styled(how, dim()))];
+    f.render_widget(Paragraph::new(lines).block(panel("Tunnel (public access)")), tunnel);
+    let rows: Vec<Row> = app
+        .live_limits()
+        .into_iter()
+        .map(|(name, v)| Row::new(vec![Cell::from(Span::styled(name, accent())), Cell::from(Span::styled(v, bold()))]))
+        .collect();
     let draining = if app.status["draining"] == true { "draining" } else { "taking new runs" };
     let table = Table::new(rows, [Constraint::Length(26), Constraint::Min(8)])
-        .header(Row::new(vec!["limit (live)", "value"]).style(bold()))
+        .header(Row::new(vec!["limit (live)", "value"]).style(header()))
         .row_highlight_style(selected())
-        .block(Block::bordered().title(format!("Control: {draining}; times are in seconds")));
+        .block(panel(format!("Control: {draining}; times are in seconds")));
     let mut ts = TableState::default().with_selected(Some(app.limit_sel));
     f.render_stateful_widget(table, area, &mut ts);
 }
@@ -1153,24 +1306,41 @@ fn draw_health(f: &mut Frame, app: &App, area: Rect) {
     let h = &app.health;
     let t = &app.selftest;
     let mut lines = vec![
-        Line::from(format!("CLI {}", s["config"]["claude"].as_str().unwrap_or(""))),
-        Line::from(format!("login: {}", s["config"]["credential"].as_str().unwrap_or(""))),
-        Line::from(format!("version: {}", h["cli_version"].as_str().unwrap_or("(v asks)"))),
+        Line::from(vec![
+            Span::styled("CLI ", dim()),
+            Span::raw(s["config"]["claude"].as_str().unwrap_or("").to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled("login: ", dim()),
+            Span::raw(s["config"]["credential"].as_str().unwrap_or("").to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled("version: ", dim()),
+            Span::raw(h["cli_version"].as_str().unwrap_or("(v asks)").to_string()),
+        ]),
     ];
-    lines.push(Line::from(if t.is_null() {
-        "self-test: not run (t: text, T: tools, which also checks the tool id round trip)".to_string()
+    lines.push(if t.is_null() {
+        Line::from(Span::styled(
+            "self-test: not run (t: text, T: tools, which also checks the tool id round trip)",
+            dim(),
+        ))
     } else {
-        format!(
-            "self-test: {} with {} in {} ms ({})",
-            if t["pass"] == true { "passed" } else { "FAILED" },
-            t["model"].as_str().unwrap_or(""),
-            n(&t["millis"]),
-            t["why"].as_str().unwrap_or("")
-        )
-    }));
-    f.render_widget(Paragraph::new(lines).block(Block::bordered().title("Health")), checks);
+        let (word, style) =
+            if t["pass"] == true { ("passed", good()) } else { ("FAILED", bad().add_modifier(Modifier::BOLD)) };
+        Line::from(vec![
+            Span::styled("self-test: ", dim()),
+            Span::styled(word, style),
+            Span::raw(format!(
+                " with {} in {} ms ({})",
+                t["model"].as_str().unwrap_or(""),
+                n(&t["millis"]),
+                t["why"].as_str().unwrap_or("")
+            )),
+        ])
+    });
+    f.render_widget(Paragraph::new(lines).block(panel("Health")), checks);
     let listen = s["listen"].as_str().unwrap_or("http://127.0.0.1:8787/v1");
-    f.render_widget(Paragraph::new(snippets(listen)).block(Block::bordered().title("Connect")), snip);
+    f.render_widget(Paragraph::new(snippets(listen)).block(panel("Connect")), snip);
     let c = &s["config"];
     let limits =
         s["limits"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("  "));
@@ -1191,7 +1361,7 @@ fn draw_health(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(limits.unwrap_or_default()),
     ]);
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::bordered().title("Config")), conf);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(panel("Config")), conf);
 }
 
 fn draw_log(f: &mut Frame, app: &App, area: Rect) {
@@ -1201,10 +1371,10 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
     let height = area.height.saturating_sub(2) as usize;
     let end = app.logs.len().saturating_sub(app.log_back);
     let start = end.saturating_sub(height);
-    let lines: Vec<Line> = app.logs[start..end].iter().map(|(_, t)| Line::from(t.clone())).collect();
+    let lines: Vec<Line> = app.logs[start..end].iter().map(|(_, t)| log_line(t)).collect();
     let title =
         if app.log_back == 0 { "Log (following)".to_string() } else { format!("Log ({} lines up)", app.log_back) };
-    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title)), area);
+    f.render_widget(Paragraph::new(lines).block(panel(title)), area);
 }
 
 #[cfg(test)]
