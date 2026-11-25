@@ -15,9 +15,14 @@
 //!     {"tools": [{"name": "search_mail", "input": {"query": "x"}}]},
 //!     {"echo": true},            // writes "name=result;" for each result of the last tools step
 //!                                // ("name!=result;" when the bridge marked it an error)
-//!     {"sleep_ms": 100}, {"hang_ms": 30000}, {"error": "message"}, {"exit": 3}
+//!     {"sleep_ms": 100}, {"hang_ms": 30000}, {"error": "message"}, {"exit": 3},
+//!     {"max_tokens": true}       // a turn cut at the token limit, then (as the CLI does) a
+//!                                // resumed turn whose text the bridge must never pass on
 //! ]}]}
 //! ```
+//!
+//! With `--input-format stream-json` it reads the lines as the CLI does, matches the scenario on
+//! the text blocks of the user messages, and records the lines as it got them (`stdin_json`).
 //!
 //! Each run writes what it saw (arguments, environment names, prompt, MCP secret, results) to
 //! `$CLAUDE_CONFIG_DIR/run-<pid>.json` for the tests to check.
@@ -38,6 +43,20 @@ fn main() -> ExitCode {
     let mut prompt = String::new();
     if std::io::stdin().read_to_string(&mut prompt).is_err() {
         return ExitCode::from(4);
+    }
+    let stream_json = arg_after(&args, "--input-format").is_some_and(|f| f == "stream-json");
+    let mut stdin_json = Vec::new();
+    if stream_json {
+        let raw = std::mem::take(&mut prompt);
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return ExitCode::from(6) };
+            for block in v["message"]["content"].as_array().into_iter().flatten() {
+                if let Some(t) = block["text"].as_str() {
+                    prompt.push_str(t);
+                }
+            }
+            stdin_json.push(v);
+        }
     }
     let script: Value = std::fs::read_to_string(dir.join("script.json"))
         .ok()
@@ -60,6 +79,9 @@ fn main() -> ExitCode {
         "env": env,
         "mcp_tool_timeout": std::env::var("MCP_TOOL_TIMEOUT").ok(),
         "prompt": prompt,
+        "stdin_json": stdin_json,
+        "system": arg_after(&args, "--system-prompt-file").and_then(|p| std::fs::read_to_string(p).ok()),
+        "max_output_tokens": std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").ok(),
         "cwd_entries": cwd_entries,
         "calls": [],
     });
@@ -144,6 +166,17 @@ fn main() -> ExitCode {
             std::thread::sleep(Duration::from_millis(ms));
         } else if let Some(message) = step["error"].as_str() {
             line(json!({"type": "result", "subtype": "error", "is_error": true, "result": message}));
+            return ExitCode::from(1);
+        } else if step["max_tokens"].as_bool() == Some(true) {
+            line(event(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"input_tokens": 5, "output_tokens": 12}})));
+            line(event(json!({"type": "message_stop"})));
+            line(json!({"type": "user", "message": {"role": "user", "content": [{"type": "text",
+                "text": "Output token limit hit. Resume directly."}]}}));
+            text_deltas(&mut line, "AFTER-LIMIT");
+            line(event(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"input_tokens": 5, "output_tokens": 12}})));
+            line(json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error"}));
             return ExitCode::from(1);
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));

@@ -36,9 +36,78 @@ pub enum Event {
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
     ToolCalls(Vec<OutCall>, Usage),
-    Done(Usage),
+    Done(Usage, Finish),
     /// A fixed sentence of the bridge's; never the CLI's own text.
     Error(&'static str),
+}
+
+/// How an answer without tool calls ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finish {
+    /// The model ended its turn.
+    Stop,
+    /// A model turn reached the request's token limit.
+    Length,
+    /// The answer's text reached this stop sequence (left out of the text).
+    StopSequence(String),
+}
+
+impl Finish {
+    /// OpenAI's `finish_reason`.
+    pub fn openai(&self) -> &'static str {
+        match self {
+            Finish::Length => "length",
+            Finish::Stop | Finish::StopSequence(_) => "stop",
+        }
+    }
+}
+
+/// Holds back the end of the answer's text while it could be the start of a stop sequence, and
+/// cuts the text where one appears.
+#[derive(Debug, Default)]
+pub struct StopFilter {
+    stops: Vec<String>,
+    held: String,
+}
+
+impl StopFilter {
+    pub fn new(stops: Vec<String>) -> Self {
+        StopFilter { stops, held: String::new() }
+    }
+
+    /// The text that can go out now, and the stop sequence if one was reached (then nothing
+    /// after it goes out).
+    pub fn push(&mut self, text: &str) -> (String, Option<String>) {
+        if self.stops.is_empty() {
+            return (text.to_string(), None);
+        }
+        self.held.push_str(text);
+        let hit =
+            self.stops.iter().filter_map(|s| self.held.find(s.as_str()).map(|at| (at, s))).min_by_key(|(at, _)| *at);
+        if let Some((at, stop)) = hit {
+            let before = self.held[..at].to_string();
+            self.held.clear();
+            return (before, Some(stop.clone()));
+        }
+        let len = self.held.len();
+        let keep = (1..len.min(self.longest()).saturating_add(1))
+            .rev()
+            .find(|&k| {
+                self.held.is_char_boundary(len - k) && self.stops.iter().any(|s| s.starts_with(&self.held[len - k..]))
+            })
+            .unwrap_or(0);
+        let rest = self.held.split_off(len - keep);
+        (std::mem::replace(&mut self.held, rest), None)
+    }
+
+    /// What is held back, at the end of the text.
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+
+    fn longest(&self) -> usize {
+        self.stops.iter().map(String::len).max().unwrap_or(0)
+    }
 }
 
 pub const CLI_ERROR: &str = "the Claude CLI reported an error";
@@ -51,6 +120,10 @@ pub const INTERNAL: &str = "the bridge failed";
 
 /// The answer to a client's follow-up that left a call of the turn out.
 pub const NO_RESULT: &str = "the client sent no result for this call";
+
+/// The answer to the further calls of a turn when the client takes one call at a time.
+pub const ONE_AT_A_TIME: &str =
+    "the client takes one tool call at a time; make this call again after the first one's result";
 
 /// What a held `tools/call` is answered with: the app's result text (an error if the app says
 /// so), or one of the bridge's fixed sentences as an error.
@@ -327,7 +400,17 @@ pub async fn start(
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
-    let (system, prompt) = openai::flatten(&req.messages, &nonce);
+    let (mut system, prompt) = openai::flatten(&req.messages, &nonce);
+    for note in req.notes() {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&note);
+    }
+    // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
+    let stream_json = prompt.images() > 0;
+    let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+    drop(prompt);
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let mcp_config = if req.tools.is_empty() {
@@ -353,6 +436,7 @@ pub async fn start(
             req.effort.as_deref().or(state.config.effort.as_deref()),
             system_arg,
             mcp_config.as_deref(),
+            stream_json,
         ))
         .env_clear()
         .envs(state.child_env.iter().cloned())
@@ -361,6 +445,11 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some(n) = req.max_tokens {
+        // Each model turn stops there; the bridge ends the answer at the first such turn (the
+        // CLI would otherwise ask the model to go on).
+        command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", n.to_string());
+    }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -397,7 +486,7 @@ pub async fn start(
     };
     // Written from its own task, so a long prompt cannot block reading the answer.
     tokio::spawn(async move {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.write_all(input.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
 
@@ -416,6 +505,9 @@ pub async fn start(
         streamed: false,
         turn: Turn::default(),
         tool_names: req.tools.iter().map(|t| t.name.clone()).collect(),
+        stop: StopFilter::new(req.stop.clone()),
+        cut_at_length: req.max_tokens.is_some(),
+        one_call: !req.parallel_calls,
         expected: HashMap::new(),
         held: HashMap::new(),
         waiting: HashMap::new(),
@@ -438,6 +530,8 @@ enum End {
     Refused,
     Evicted,
     Limit,
+    /// A stop sequence or the token limit was reached; the answer is complete.
+    Cut,
     Shutdown,
     Internal,
 }
@@ -454,6 +548,7 @@ impl End {
             End::Refused => "a follow-up did not match",
             End::Evicted => "it waited for tool results and a new request needed its slot",
             End::Limit => "a tool limit was exceeded",
+            End::Cut => "the answer reached a stop sequence or its token limit",
             End::Shutdown => "the bridge is shutting down",
             End::Internal => "internal failure",
         }
@@ -480,6 +575,11 @@ struct Actor {
     streamed: bool,
     turn: Turn,
     tool_names: HashSet<String>,
+    stop: StopFilter,
+    /// The request set a token limit: a turn that reaches it ends the answer.
+    cut_at_length: bool,
+    /// The client takes one tool call per turn.
+    one_call: bool,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
     expected: HashMap<String, String>,
     /// `tools/call` requests waiting for their result, by CLI id.
@@ -549,9 +649,7 @@ impl Actor {
         match stream::parse_line(line) {
             CliEvent::Text(text) => {
                 self.streamed = true;
-                if !self.emit(Event::Text(text)).await {
-                    return Some(End::ClientGone);
-                }
+                return self.on_text(&text).await;
             }
             CliEvent::ToolStart { index, id, name } => self.turn.start(index, id, name),
             CliEvent::ToolInput { index, partial } => self.turn.input(index, &partial),
@@ -562,6 +660,9 @@ impl Actor {
                 if stop_reason == "tool_use" {
                     return self.park(calls).await;
                 }
+                if stop_reason == "max_tokens" && self.cut_at_length {
+                    return Some(self.done(Finish::Length).await);
+                }
             }
             CliEvent::Result { is_error, text } => {
                 if is_error {
@@ -570,16 +671,51 @@ impl Actor {
                 }
                 if !self.streamed {
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
-                        self.emit(Event::Text(text)).await;
+                        if let Some(end) = self.on_text(&text).await {
+                            return Some(end);
+                        }
                     }
                 }
-                let usage = std::mem::take(&mut self.usage);
-                self.emit(Event::Done(usage)).await;
-                return Some(End::Finished);
+                return Some(match self.done(Finish::Stop).await {
+                    End::Cut => End::Finished,
+                    other => other,
+                });
             }
             CliEvent::Other => {}
         }
         None
+    }
+
+    /// Text of the answer, through the stop sequences.
+    async fn on_text(&mut self, text: &str) -> Option<End> {
+        let (out, hit) = self.stop.push(text);
+        if !out.is_empty() && !self.emit(Event::Text(out)).await {
+            return Some(End::ClientGone);
+        }
+        match hit {
+            Some(stop) => {
+                let usage = std::mem::take(&mut self.usage);
+                self.emit(Event::Done(usage, Finish::StopSequence(stop))).await;
+                Some(End::Cut)
+            }
+            None => None,
+        }
+    }
+
+    /// Sends what the stop filter held back; false if the response has gone away.
+    async fn flush_text(&mut self) -> bool {
+        let rest = self.stop.flush();
+        rest.is_empty() || self.emit(Event::Text(rest)).await
+    }
+
+    /// Ends the answer (no tool calls).
+    async fn done(&mut self, finish: Finish) -> End {
+        if !self.flush_text().await {
+            return End::ClientGone;
+        }
+        let usage = std::mem::take(&mut self.usage);
+        self.emit(Event::Done(usage, finish)).await;
+        End::Cut
     }
 
     /// The model asked for tools: hand them to the app and wait for its follow-up.
@@ -587,6 +723,9 @@ impl Actor {
         let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains(&c.name)).collect();
         if calls.is_empty() {
             return None;
+        }
+        if !self.flush_text().await {
+            return Some(End::ClientGone);
         }
         if calls.len() > self.limits.max_calls {
             self.emit(Event::Error(TOO_MANY_CALLS)).await;
@@ -596,6 +735,23 @@ impl Actor {
         if self.rounds > self.limits.max_rounds {
             self.emit(Event::Error(TOO_MANY_ROUNDS)).await;
             return Some(End::Limit);
+        }
+        self.expected = calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        self.waiting.clear();
+        let mut calls = calls;
+        if self.one_call {
+            // Only the first goes to the client; the model is told the others wait.
+            for extra in calls.split_off(1) {
+                let reply = ToolReply::error(ONE_AT_A_TIME);
+                match self.held.remove(&extra.id) {
+                    Some(held) => {
+                        let _ = held.send(reply);
+                    }
+                    None => {
+                        self.waiting.insert(extra.id, reply);
+                    }
+                }
+            }
         }
         let mut map = Vec::with_capacity(calls.len());
         let mut out = Vec::with_capacity(calls.len());
@@ -608,8 +764,6 @@ impl Actor {
             map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name.clone() });
             out.push(OutCall { id: bridge_id, name: call.name, arguments: call.arguments });
         }
-        self.expected = map.iter().map(|c| (c.tool_use_id.clone(), c.name.clone())).collect();
-        self.waiting.clear();
         // Registered before the app hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
@@ -794,6 +948,26 @@ mod tests {
         mine.parked().take();
         theirs.parked().take();
         assert!(!registry.evict_longest_parked(Some(&key)));
+    }
+
+    #[test]
+    fn the_stop_filter_cuts_at_the_first_stop_and_holds_back_only_what_could_start_one() {
+        let mut f = StopFilter::new(vec!["END".into(), "\n\n".into()]);
+        assert_eq!(f.push("Hello E"), ("Hello ".to_string(), None));
+        assert_eq!(f.push("x"), ("Ex".to_string(), None));
+        assert_eq!(f.push("tra EN"), ("tra ".to_string(), None));
+        assert_eq!(f.push("D and more"), (String::new(), Some("END".to_string())));
+        let mut f = StopFilter::new(vec!["END".into()]);
+        assert_eq!(f.push("ok E"), ("ok ".to_string(), None));
+        assert_eq!(f.flush(), "E");
+        // Several in one piece: the earliest wins; text that is not a stop passes at once.
+        let mut f = StopFilter::new(vec!["b".into(), "a".into()]);
+        assert_eq!(f.push("xxaxb"), ("xx".to_string(), Some("a".to_string())));
+        let mut f = StopFilter::new(vec!["ü!".into()]);
+        assert_eq!(f.push("grün ü"), ("grün ".to_string(), None));
+        assert_eq!(f.push("x"), ("üx".to_string(), None));
+        let mut none = StopFilter::new(vec![]);
+        assert_eq!(none.push("END"), ("END".to_string(), None));
     }
 
     #[test]

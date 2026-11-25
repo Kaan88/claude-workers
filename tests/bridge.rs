@@ -373,7 +373,11 @@ fn wrong_keys_get_401_and_a_lockout() {
     assert_eq!(ok.status, 200);
     let none = bridge.request("GET", "/v1/models", None, None);
     assert_eq!(none.status, 401);
-    assert_eq!(none.body, r#"{"error":{"message":"unauthorized","type":"authentication_error"}}"#);
+    assert_eq!(
+        none.json(),
+        json!({"error": {"message": "unauthorized", "type": "authentication_error", "param": null,
+            "code": "invalid_api_key"}})
+    );
     let started = Instant::now();
     let wrong = bridge.request("POST", "/v1/chat/completions", Some("wrong-key"), Some("{}"));
     assert_eq!(wrong.status, 401);
@@ -398,10 +402,12 @@ fn bodies_that_are_too_large_get_413() {
 fn models_off_the_list_are_refused() {
     let bridge = Bridge::start(plain_script(), &["--model", "my-model"], None);
     let resp = bridge.chat(None, &json!({"model": "--dangerously-skip-permissions", "messages": [user("Say hello")]}));
-    assert_eq!(resp.status, 400);
+    assert_eq!(resp.status, 404);
     assert_eq!(resp.json()["error"]["message"], "this model is not offered by the bridge");
+    assert_eq!(resp.json()["error"]["code"], "model_not_found");
+    assert_eq!(resp.json()["error"]["param"], "model");
     let resp = bridge.chat(None, &json!({"model": "gpt-4o", "messages": [user("Say hello")]}));
-    assert_eq!(resp.status, 400);
+    assert_eq!(resp.status, 404);
     assert!(bridge.records().is_empty(), "no CLI was started");
     let resp = bridge.chat(None, &json!({"model": "my-model", "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 200);
@@ -683,23 +689,288 @@ fn health_needs_no_key_and_single_models_can_be_read() {
 }
 
 #[test]
-fn attachments_are_refused_in_fixed_words() {
+fn attachments_that_cannot_be_carried_are_refused_in_fixed_words() {
     let bridge = Bridge::start(plain_script(), &[], None);
-    let image = json!({"model": "haiku", "messages": [{"role": "user", "content": [
-        {"type": "text", "text": "Say hello"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRETPIXELS"}}]}]});
-    let resp = bridge.chat(None, &image);
-    assert_eq!(resp.status, 400);
+    let with = |part: Value| {
+        json!({"model": "haiku", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Say hello"}, part]}]})
+    };
+    let cases = [
+        (json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRETPIXELS"}}), "invalid_image"),
+        (
+            json!({"type": "image_url", "image_url": {"url": "https://example.com/SECRETPIXELS.png"}}),
+            "image_url_not_supported",
+        ),
+        (
+            json!({"type": "input_audio", "input_audio": {"data": "SECRETPIXELS", "format": "wav"}}),
+            "unsupported_content",
+        ),
+        (json!({"type": "file", "file": {"file_data": "SECRETPIXELS", "filename": "a.pdf"}}), "unsupported_content"),
+    ];
+    for (part, code) in cases {
+        let resp = bridge.chat(None, &with(part));
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.json()["error"]["code"], code);
+        assert_eq!(resp.json()["error"]["param"], "messages");
+        assert!(!resp.body.contains("SECRETPIXELS"));
+    }
+    let url = bridge.chat(None, &with(json!({"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}})));
     assert_eq!(
-        resp.json()["error"]["message"],
-        "images, audio and files are not supported by the bridge; send text only"
+        url.json()["error"]["message"],
+        "the bridge does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
     );
     let image = json!({"model": "haiku", "max_tokens": 10, "messages": [{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "SECRETPIXELS"}}]}]});
     let resp = messages(bridge.addr, None, &image);
     assert_eq!(resp.status, 400);
+    assert_eq!(resp.json()["type"], "error");
     assert!(!resp.body.contains("SECRETPIXELS"));
     assert!(bridge.records().is_empty(), "no CLI was started");
+    assert!(!bridge.stop().contains("SECRETPIXELS"));
+}
+
+/// A 1x1 PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+fn args_of(record: &Value) -> Vec<String> {
+    record["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn an_image_request_reaches_the_cli_as_one_stream_json_user_message() {
+    let bridge = Bridge::start(
+        script(json!([{"when": "What colour", "steps": [{"text": "Red."}]},
+            {"when": "Say hello", "steps": [{"text": "Hello."}]}])),
+        &[],
+        None,
+    );
+    let url = format!("data:image/png;base64,{PNG}");
+    let body = json!({"model": "haiku", "stream": true, "messages": [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Remember apple."},
+        {"role": "assistant", "content": "OK."},
+        {"role": "user", "content": [{"type": "text", "text": "What colour is this?"},
+            {"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]});
+    let s = read_sse(&bridge.chat(None, &body).body);
+    assert_eq!(s.text, "Red.");
+    assert_eq!(s.finish.as_deref(), Some("stop"));
+    // A text-only request still goes as plain text.
+    let plain = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
+    assert_eq!(plain.status, 200);
+    let records = bridge.wait_records(2);
+    let image_run = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("What colour")).unwrap();
+    let args = args_of(image_run);
+    assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+    assert_eq!(args[args.iter().position(|a| a == "--tools").unwrap() + 1], "");
+    assert!(args.contains(&"--no-session-persistence".to_string()));
+    assert!(!args.iter().any(|a| a.contains(PNG)), "the image is never on the command line");
+    let lines = image_run["stdin_json"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "the whole conversation is one user message");
+    let line = &lines[0];
+    assert_eq!(line["type"], "user");
+    assert_eq!(line["message"]["role"], "user");
+    let content = line["message"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Earlier in this conversation:"));
+    assert!(text.contains("Remember apple."));
+    assert!(text.ends_with(
+        "The user now says:
+What colour is this?"
+    ));
+    assert_eq!(
+        content[1],
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}})
+    );
+    assert_eq!(image_run["system"], "Be brief.");
+    let text_run = records.iter().find(|r| r["prompt"] == "Say hello").unwrap();
+    assert!(!args_of(text_run).contains(&"--input-format".to_string()));
+    assert_eq!(text_run["stdin_json"], json!([]));
+    bridge.assert_no_cli_left();
+    assert!(!bridge.stop().contains(&PNG[..40]), "image data never reaches the log");
+}
+
+#[test]
+fn an_anthropic_image_request_with_tools_is_parked_and_continued() {
+    let bridge = Bridge::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
+    let first = json!([{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}},
+        {"type": "text", "text": "Find my invoices like this one"}]}]);
+    let body =
+        json!({"model": "haiku", "max_tokens": 1000, "stream": true, "messages": first, "tools": anthropic_tools()});
+    let (s, _) = read_anthropic_sse(&messages(bridge.addr, None, &body).body);
+    assert_eq!(s.calls.len(), 2);
+    let record = &bridge.wait_records(1)[0];
+    let content = &record["stdin_json"][0]["message"]["content"];
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[1], json!({"type": "text", "text": "Find my invoices like this one"}));
+    assert!(args_of(record).contains(&"--mcp-config".to_string()));
+    let assistant: Vec<Value> = s.calls.iter().map(|(id, name, input)| {
+        json!({"type": "tool_use", "id": id, "name": name, "input": serde_json::from_str::<Value>(input).unwrap()})
+    }).collect();
+    let mut list = first.as_array().unwrap().clone();
+    list.push(json!({"role": "assistant", "content": assistant}));
+    list.push(json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": s.calls[0].0, "content": "A"},
+        {"type": "tool_result", "tool_use_id": s.calls[1].0, "content": "B"}]}));
+    let body =
+        json!({"model": "haiku", "max_tokens": 1000, "stream": true, "messages": list, "tools": anthropic_tools()});
+    let (s2, _) = read_anthropic_sse(&messages(bridge.addr, None, &body).body);
+    assert_eq!(s2.text, "search_mail=A;list_folders=B;");
+    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn image_limits_hold() {
+    let few = Bridge::start(plain_script(), &["--max-images", "1"], None);
+    let small = Bridge::start(plain_script(), &["--max-image-bytes", "50"], None);
+    let url = format!("data:image/png;base64,{PNG}");
+    let image = json!({"type": "image_url", "image_url": {"url": url}});
+    let two = json!({"model": "haiku", "messages": [{"role": "user", "content": [image, image]}]});
+    let resp = few.chat(None, &two);
+    assert_eq!((resp.status, resp.json()["error"]["code"].as_str()), (400, Some("too_many_images")));
+    let one = json!({"model": "haiku", "messages": [{"role": "user", "content": [image]}]});
+    assert_eq!(small.chat(None, &one).json()["error"]["code"], "image_too_large");
+    let jpeg = json!({"model": "haiku", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{PNG}")}}]}]});
+    assert_eq!(few.chat(None, &jpeg).json()["error"]["code"], "invalid_image", "declared JPEG, holds PNG");
+    assert!(few.records().is_empty() && small.records().is_empty());
+}
+
+#[test]
+fn max_tokens_ends_the_answer_at_the_first_cut_turn() {
+    let bridge = Bridge::start(
+        script(json!([{"when": "Count", "steps": [{"text": "one, two, "}, {"max_tokens": true}]}])),
+        &[],
+        None,
+    );
+    let body = json!({"model": "haiku", "stream": true, "max_completion_tokens": 7, "messages": [user("Count")]});
+    let s = read_sse(&bridge.chat(None, &body).body);
+    assert_eq!(s.text, "one, two, ");
+    assert_eq!(s.finish.as_deref(), Some("length"));
+    assert!(s.done && s.error.is_none());
+    let whole = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 9, "messages": [user("Count")]}));
+    assert_eq!(whole.json()["choices"][0]["finish_reason"], "length");
+    assert_eq!(whole.json()["choices"][0]["message"]["content"], "one, two, ");
+    assert_eq!(whole.json()["usage"]["completion_tokens"], 12);
+    let anthropic =
+        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 11, "messages": [user("Count")]}));
+    assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
+    let records = bridge.wait_records(3);
+    let mut limits: Vec<String> =
+        records.iter().map(|r| r["max_output_tokens"].as_str().unwrap().to_string()).collect();
+    limits.sort();
+    assert_eq!(limits, ["11", "7", "9"]);
+    bridge.assert_no_cli_left();
+    let log = bridge.stop();
+    assert!(log.contains("run ended: the answer reached a stop sequence or its token limit"), "{log}");
+}
+
+#[test]
+fn stop_sequences_cut_the_answer() {
+    let bridge = Bridge::start(
+        script(json!([{"when": "Go", "steps": [{"text": "alpha beta STOP gamma"}, {"hang_ms": 20000}]}])),
+        &[],
+        None,
+    );
+    let s = read_sse(
+        &bridge
+            .chat(
+                None,
+                &json!({"model": "haiku", "stream": true, "stop": ["STOP", "zzz"],
+        "messages": [user("Go")]}),
+            )
+            .body,
+    );
+    assert_eq!(s.text, "alpha beta ");
+    assert_eq!(s.finish.as_deref(), Some("stop"));
+    assert!(s.done);
+    let whole = messages(
+        bridge.addr,
+        None,
+        &json!({"model": "haiku", "max_tokens": 100, "stop_sequences": ["STOP"],
+        "messages": [user("Go")]}),
+    );
+    let v = whole.json();
+    assert_eq!(v["stop_reason"], "stop_sequence");
+    assert_eq!(v["stop_sequence"], "STOP");
+    assert_eq!(v["content"][0]["text"], "alpha beta ");
+    // The CLI was hanging after the stop; it is ended at once.
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn json_answers_are_asked_for_and_checked() {
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "good", "steps": [{"text": "```json\n{\"a\": 1}\n```"}]},
+            {"when": "bad", "steps": [{"text": "Sure! a=1"}]},
+        ])),
+        &[],
+        None,
+    );
+    let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+    let body = json!({"model": "haiku", "messages": [{"role": "system", "content": "Be brief."}, user("good")],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema, "strict": true}}});
+    let resp = bridge.chat(None, &body);
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "{\"a\": 1}");
+    let bad = bridge.chat(
+        None,
+        &json!({"model": "haiku", "messages": [user("bad")],
+        "response_format": {"type": "json_object"}}),
+    );
+    assert_eq!(bad.status, 502);
+    assert_eq!(bad.json()["error"]["message"], "the model's answer is not valid JSON");
+    assert!(!bad.body.contains("Sure"));
+    let records = bridge.wait_records(2);
+    let good = records.iter().find(|r| r["prompt"] == "good").unwrap();
+    let system = good["system"].as_str().unwrap();
+    assert!(system.starts_with("Be brief.\n\nAnswer with a single JSON object"), "{system}");
+    assert!(system.contains(r#""properties":{"a":{"type":"integer"}}"#));
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn without_parallel_tool_calls_one_call_goes_out_and_the_model_hears_why() {
+    let bridge = tool_bridge(&[]);
+    let first = vec![user("Find my invoices")];
+    let s = read_sse(
+        &bridge
+            .chat(
+                None,
+                &json!({"model": "haiku", "stream": true, "messages": first,
+        "tools": tools(), "parallel_tool_calls": false}),
+            )
+            .body,
+    );
+    assert_eq!(s.calls.len(), 1);
+    assert_eq!(s.calls[0].1, "search_mail");
+    let mut body = follow_up(&first, &s.calls, &[(0, "R")], true);
+    body["parallel_tool_calls"] = json!(false);
+    let s2 = read_sse(&bridge.chat(None, &body).body);
+    assert_eq!(
+        s2.text,
+        "search_mail=R;list_folders!=the client takes one tool call at a time; make this call again after the first one's result;"
+    );
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn a_named_tool_choice_offers_only_that_tool() {
+    let bridge = tool_bridge(&["--followup-timeout", "2"]);
+    let body = json!({"model": "haiku", "stream": true, "messages": [user("Find my invoices")], "tools": tools(),
+        "tool_choice": {"type": "function", "function": {"name": "search_mail"}}});
+    let s = read_sse(&bridge.chat(None, &body).body);
+    // The fake's second call names a tool that is not offered; the bridge does not hand it out.
+    assert_eq!(s.calls.len(), 1);
+    let record = &bridge.wait_records(1)[0];
+    assert_eq!(record["tools"], json!(["search_mail"]));
+    assert!(record["system"].as_str().unwrap().contains("Answer by calling the tool search_mail."));
+    bridge.assert_no_cli_left();
 }
 
 #[test]

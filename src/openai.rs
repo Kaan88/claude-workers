@@ -8,6 +8,7 @@ use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
 use crate::config::{Limits, EFFORTS};
+use crate::image::Image;
 use crate::stream::Usage;
 
 /// Why a request is refused, with its HTTP status and fixed message.
@@ -34,16 +35,29 @@ pub enum Refusal {
     Internal,
     NotFound,
     MethodNotAllowed,
-    Attachment,
     BadEffort,
     OneAnswer,
+    RemoteImage,
+    BadImage,
+    ImageType,
+    ImageTooLarge,
+    TooManyImages,
+    ImageNotHere,
+    Audio,
+    AudioOut,
+    File,
+    BadMaxTokens,
+    BadStop,
+    BadFormat,
+    BadToolChoice,
+    Logprobs,
 }
 
 impl Refusal {
     pub fn status(self) -> u16 {
         match self {
             Refusal::Unauthorized => 401,
-            Refusal::NotFound => 404,
+            Refusal::NotFound | Refusal::UnknownModel => 404,
             Refusal::MethodNotAllowed => 405,
             Refusal::Mismatch => 409,
             Refusal::RunEnded => 410,
@@ -78,9 +92,79 @@ impl Refusal {
             Refusal::Internal => "the bridge failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
-            Refusal::Attachment => "images, audio and files are not supported by the bridge; send text only",
             Refusal::BadEffort => "this effort level is not offered (low, medium, high, xhigh or max)",
             Refusal::OneAnswer => "the bridge gives one answer per request (n must be 1)",
+            Refusal::RemoteImage => {
+                "the bridge does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
+            }
+            Refusal::BadImage => "an image is not valid base64 data (standard alphabet, padded, no line breaks)",
+            Refusal::ImageType => "an image must be PNG, JPEG, GIF or WebP, and its data must match its declared type",
+            Refusal::ImageTooLarge => "an image is too large",
+            Refusal::TooManyImages => "the request has too many images",
+            Refusal::ImageNotHere => "images are taken only in user messages",
+            Refusal::Audio => "audio input is not supported by the bridge",
+            Refusal::AudioOut => "audio output is not supported by the bridge",
+            Refusal::File => "file and document input is not supported by the bridge (images are)",
+            Refusal::BadMaxTokens => "max_tokens and max_completion_tokens must be a whole number of at least 1",
+            Refusal::BadStop => "stop must be a string or a list of at most 16 strings of 1 to 256 bytes",
+            Refusal::BadFormat => "response_format must be text, json_object or json_schema",
+            Refusal::BadToolChoice => "tool_choice is not understood or names a tool the request does not offer",
+            Refusal::Logprobs => "the bridge cannot return logprobs",
+        }
+    }
+
+    /// OpenAI's `code` for this refusal.
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::BadJson => "invalid_json",
+            Refusal::UnknownModel => "model_not_found",
+            Refusal::TooLarge => "request_too_large",
+            Refusal::Unauthorized => "invalid_api_key",
+            Refusal::Busy => "rate_limit_exceeded",
+            Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
+            Refusal::CliStart | Refusal::Internal => "server_error",
+            Refusal::NotFound => "unknown_url",
+            Refusal::MethodNotAllowed => "method_not_allowed",
+            Refusal::RemoteImage => "image_url_not_supported",
+            Refusal::BadImage | Refusal::ImageType => "invalid_image",
+            Refusal::ImageTooLarge => "image_too_large",
+            Refusal::TooManyImages => "too_many_images",
+            Refusal::Audio | Refusal::AudioOut | Refusal::File | Refusal::ImageNotHere | Refusal::Logprobs => {
+                "unsupported_content"
+            }
+            Refusal::OneAnswer => "unsupported_value",
+            _ => "invalid_request",
+        }
+    }
+
+    /// OpenAI's `param`: the request field at fault, when there is one.
+    pub fn param(self) -> Option<&'static str> {
+        match self {
+            Refusal::UnknownModel => Some("model"),
+            Refusal::TooManyTools | Refusal::BadToolName | Refusal::DuplicateTool | Refusal::SchemaTooLarge => {
+                Some("tools")
+            }
+            Refusal::TooManyMessages
+            | Refusal::SystemTooLong
+            | Refusal::NoUserMessage
+            | Refusal::BadEnding
+            | Refusal::RemoteImage
+            | Refusal::BadImage
+            | Refusal::ImageType
+            | Refusal::ImageTooLarge
+            | Refusal::TooManyImages
+            | Refusal::ImageNotHere
+            | Refusal::Audio
+            | Refusal::File => Some("messages"),
+            Refusal::BadEffort => Some("reasoning_effort"),
+            Refusal::OneAnswer => Some("n"),
+            Refusal::AudioOut => Some("modalities"),
+            Refusal::BadMaxTokens => Some("max_tokens"),
+            Refusal::BadStop => Some("stop"),
+            Refusal::BadFormat => Some("response_format"),
+            Refusal::BadToolChoice => Some("tool_choice"),
+            Refusal::Logprobs => Some("logprobs"),
+            _ => None,
         }
     }
 
@@ -113,10 +197,94 @@ pub struct CallIn {
     pub arguments: String,
 }
 
+/// One piece of a user message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    Text(String),
+    Image(Image),
+}
+
+/// What a user message holds: text, and images where the client put them. Adjacent text is kept
+/// as one piece, and empty text is left out.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Content(pub Vec<Part>);
+
+impl Content {
+    pub fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some(Part::Text(last)) => last.push_str(text),
+            _ => self.0.push(Part::Text(text.to_string())),
+        }
+    }
+
+    pub fn push_image(&mut self, image: Image) {
+        self.0.push(Part::Image(image));
+    }
+
+    pub fn append(&mut self, other: &Content) {
+        for part in &other.0 {
+            match part {
+                Part::Text(t) => self.push_text(t),
+                Part::Image(i) => self.push_image(i.clone()),
+            }
+        }
+    }
+
+    pub fn images(&self) -> usize {
+        self.0.iter().filter(|p| matches!(p, Part::Image(_))).count()
+    }
+
+    /// No image and no text but white space.
+    pub fn is_blank(&self) -> bool {
+        self.0.iter().all(|p| matches!(p, Part::Text(t) if t.trim().is_empty()))
+    }
+
+    /// The text, images left out (the whole prompt when there are none).
+    pub fn text(&self) -> String {
+        self.0.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
+    }
+
+    /// The content blocks of the CLI's stream-json input (Anthropic's form).
+    pub fn blocks(&self) -> Vec<Value> {
+        self.0
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => json!({"type": "text", "text": t}),
+                Part::Image(i) => i.block(),
+            })
+            .collect()
+    }
+
+    /// One line of the CLI's `--input-format stream-json`: a single user message. Each user line
+    /// is a turn of its own and assistant lines are not taken, so the whole conversation goes in
+    /// this one message, as the text prompt does.
+    pub fn stream_json_line(&self) -> String {
+        let line = json!({"type": "user", "message": {"role": "user", "content": self.blocks()}});
+        format!("{line}\n")
+    }
+}
+
+impl From<&str> for Content {
+    fn from(text: &str) -> Self {
+        let mut c = Content::default();
+        c.push_text(text);
+        c
+    }
+}
+
+impl From<String> for Content {
+    fn from(text: String) -> Self {
+        Content::from(text.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     System(String),
-    User(String),
+    User(Content),
     Assistant {
         text: String,
         calls: Vec<CallIn>,
@@ -147,9 +315,80 @@ pub struct ChatRequest {
     pub effort: Option<String>,
     /// OpenAI `stream_options.include_usage`: a last chunk with the usage.
     pub include_usage: bool,
+    /// The most output tokens of each model turn (the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`); a
+    /// turn that reaches it ends the answer (`length` / `max_tokens`).
+    pub max_tokens: Option<u32>,
+    /// Stop sequences, applied by the bridge to the answer's text.
+    pub stop: Vec<String>,
+    pub format: Option<Format>,
+    pub choice: Choice,
+    /// False: one tool call per turn is handed to the client; the model is told the others wait.
+    pub parallel_calls: bool,
 }
 
+/// A structured answer the client asked for (OpenAI `response_format`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Format {
+    JsonObject,
+    JsonSchema(Value),
+}
+
+/// Which tools the client wants used.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Choice {
+    #[default]
+    Auto,
+    /// A tool must be called (OpenAI `required`, Anthropic `any`).
+    Required,
+    /// This tool must be called; it is the only one offered.
+    Named(String),
+}
+
+/// Most stop sequences, and the longest one.
+const MAX_STOPS: usize = 16;
+const MAX_STOP_LEN: usize = 256;
+
 impl ChatRequest {
+    /// A request with these messages and nothing else asked for.
+    pub fn new(model: &str, messages: Vec<Message>) -> ChatRequest {
+        ChatRequest {
+            model: model.to_string(),
+            stream: false,
+            messages,
+            tools: Vec::new(),
+            effort: None,
+            include_usage: false,
+            max_tokens: None,
+            stop: Vec::new(),
+            format: None,
+            choice: Choice::Auto,
+            parallel_calls: true,
+        }
+    }
+
+    /// What the bridge adds to the system prompt for what the client asked: a structured answer
+    /// or a tool call. The CLI has no setting for either, so the model is asked in words.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        match &self.format {
+            None => {}
+            Some(Format::JsonObject) => notes.push(JSON_NOTE.to_string()),
+            Some(Format::JsonSchema(schema)) => {
+                notes.push(format!("{JSON_NOTE} The object must match this JSON Schema:\n{schema}"))
+            }
+        }
+        match &self.choice {
+            Choice::Auto => {}
+            Choice::Required => notes.push("Answer by calling one of the tools.".to_string()),
+            Choice::Named(name) => notes.push(format!("Answer by calling the tool {name}.")),
+        }
+        notes
+    }
+
+    pub fn images(&self) -> usize {
+        self.messages.iter().map(|m| if let Message::User(c) = m { c.images() } else { 0 }).sum()
+    }
+
     /// The tool messages at the very end, in order.
     pub fn trailing_results(&self) -> Vec<ToolOut> {
         let mut out: Vec<ToolOut> = self
@@ -178,9 +417,59 @@ pub fn effort_of(word: &str) -> Result<String, Refusal> {
     }
 }
 
-/// Whether a content part is an attachment that the CLI's text input cannot carry.
-pub fn is_attachment(kind: &str) -> bool {
-    matches!(kind, "image" | "image_url" | "input_image" | "input_audio" | "audio" | "file" | "document")
+/// What the bridge asks of the model for `response_format` JSON.
+const JSON_NOTE: &str =
+    "Answer with a single JSON object and nothing else: no text before or after it and no code fence.";
+
+/// The refusal for a content part of a kind the bridge does not carry in this place: audio and
+/// files nowhere, images only in user messages.
+pub fn attachment_refusal(kind: &str) -> Option<Refusal> {
+    match kind {
+        "image" | "image_url" | "input_image" => Some(Refusal::ImageNotHere),
+        "input_audio" | "audio" => Some(Refusal::Audio),
+        "file" | "input_file" | "document" => Some(Refusal::File),
+        _ => None,
+    }
+}
+
+/// Counts one more image of the request against its limit.
+pub fn count_image(seen: &mut usize, limits: &Limits) -> Result<(), Refusal> {
+    *seen += 1;
+    if *seen > limits.max_images {
+        return Err(Refusal::TooManyImages);
+    }
+    Ok(())
+}
+
+/// The image of an OpenAI `image_url` or `input_image` part: the URL as a string or as
+/// `{"url": ...}`. A `file_id` is a file the bridge does not have.
+fn image_of(part: &Value, limits: &Limits) -> Result<Image, Refusal> {
+    let url = match part.get("image_url") {
+        Some(Value::String(url)) => url.as_str(),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str).ok_or(Refusal::NotChat)?,
+        _ if part.get("file_id").is_some() => return Err(Refusal::File),
+        _ => return Err(Refusal::NotChat),
+    };
+    Image::from_url(url, limits)
+}
+
+/// A user message's content: text and images.
+fn user_content(content: Option<&Value>, limits: &Limits, seen: &mut usize) -> Result<Content, Refusal> {
+    let Some(Value::Array(parts)) = content else { return text_of(content).map(Content::from) };
+    let mut out = Content::default();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text") => out.push_text(part.get("text").and_then(Value::as_str).unwrap_or("")),
+            Some("refusal") => {}
+            Some("image_url" | "input_image") => {
+                count_image(seen, limits)?;
+                out.push_image(image_of(part, limits)?);
+            }
+            Some(kind) => return Err(attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
+            None => return Err(Refusal::NotChat),
+        }
+    }
+    Ok(out)
 }
 
 /// A tool name the bridge accepts: `[A-Za-z0-9_-]{1,64}`.
@@ -196,15 +485,15 @@ fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
             let mut out = String::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("text") => {
+                    Some("text" | "input_text" | "output_text") => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             out.push_str(t);
                         }
                     }
                     // An assistant's refusal part has nothing to pass on.
                     Some("refusal") => {}
-                    Some(kind) if is_attachment(kind) => return Err(Refusal::Attachment),
-                    _ => return Err(Refusal::NotChat),
+                    Some(kind) => return Err(attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
+                    None => return Err(Refusal::NotChat),
                 }
             }
             Ok(out)
@@ -318,6 +607,23 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     };
     let include_usage = stream
         && body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool) == Some(true);
+    if body.get("logprobs").and_then(Value::as_bool) == Some(true)
+        || body.get("top_logprobs").and_then(Value::as_u64).is_some_and(|n| n > 0)
+    {
+        return Err(Refusal::Logprobs);
+    }
+    let audio_out = body.get("modalities").and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| m == "audio"));
+    if audio_out || body.get("audio").is_some_and(|a| !a.is_null()) {
+        return Err(Refusal::AudioOut);
+    }
+    // OpenAI's newer name wins over the older one.
+    let max_tokens = match body.get("max_completion_tokens") {
+        None | Some(Value::Null) => max_tokens_of(body.get("max_tokens"))?,
+        given => max_tokens_of(given)?,
+    };
+    let stop = stop_of(body.get("stop"))?;
+    let format = format_of(body.get("response_format"), limits)?;
+    let parallel_calls = body.get("parallel_tool_calls").and_then(Value::as_bool) != Some(false);
     let list = body.get("messages").and_then(Value::as_array).ok_or(Refusal::NotChat)?;
     if list.is_empty() {
         return Err(Refusal::NoUserMessage);
@@ -326,12 +632,13 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         return Err(Refusal::TooManyMessages);
     }
     let mut messages = Vec::with_capacity(list.len());
+    let mut images = 0;
     for m in list {
         let role = m.get("role").and_then(Value::as_str).ok_or(Refusal::NotChat)?;
         let content = m.get("content");
         messages.push(match role {
             "system" | "developer" => Message::System(text_of(content)?),
-            "user" => Message::User(text_of(content)?),
+            "user" => Message::User(user_content(content, limits, &mut images)?),
             "assistant" => Message::Assistant { text: text_of(content)?, calls: calls_of(m)? },
             "tool" => Message::Tool {
                 call_id: m.get("tool_call_id").and_then(Value::as_str).ok_or(Refusal::NotChat)?.to_string(),
@@ -342,12 +649,115 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         });
     }
     check_conversation(&messages, limits)?;
-    // `tool_choice: "none"` offers no tools; any other choice is left to the model.
-    let tools = match body.get("tool_choice").and_then(Value::as_str) {
-        Some("none") => Vec::new(),
-        _ => tools_of(&body, limits)?,
+    let choice = match body.get("tool_choice") {
+        None | Some(Value::Null) => Some(Choice::Auto),
+        Some(Value::String(word)) => match word.as_str() {
+            "none" => None,
+            "auto" => Some(Choice::Auto),
+            "required" => Some(Choice::Required),
+            _ => return Err(Refusal::BadToolChoice),
+        },
+        Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("function") => {
+            let name = o.get("function").and_then(|f| f.get("name")).and_then(Value::as_str);
+            Some(Choice::Named(name.ok_or(Refusal::BadToolChoice)?.to_string()))
+        }
+        Some(_) => return Err(Refusal::BadToolChoice),
     };
-    Ok(ChatRequest { model: model.to_string(), stream, messages, tools, effort, include_usage })
+    // `tool_choice: "none"` offers no tools.
+    let (tools, choice) = match choice {
+        None => (Vec::new(), Choice::Auto),
+        Some(choice) => apply_choice(tools_of(&body, limits)?, choice)?,
+    };
+    Ok(ChatRequest {
+        stream,
+        tools,
+        effort,
+        include_usage,
+        max_tokens,
+        stop,
+        format,
+        choice,
+        parallel_calls,
+        ..ChatRequest::new(model, messages)
+    })
+}
+
+/// A token limit: a whole number of at least 1 (the CLI caps it at the model's own limit).
+pub fn max_tokens_of(value: Option<&Value>) -> Result<Option<u32>, Refusal> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(u32::try_from(n).unwrap_or(u32::MAX))),
+            _ => Err(Refusal::BadMaxTokens),
+        },
+    }
+}
+
+/// Stop sequences: a string or a list of strings (OpenAI `stop`, Anthropic `stop_sequences`).
+pub fn stop_of(value: Option<&Value>) -> Result<Vec<String>, Refusal> {
+    let list: Vec<&Value> = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(one @ Value::String(_)) => vec![one],
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(_) => return Err(Refusal::BadStop),
+    };
+    if list.len() > MAX_STOPS {
+        return Err(Refusal::BadStop);
+    }
+    list.into_iter()
+        .map(|v| match v.as_str() {
+            Some(s) if (1..=MAX_STOP_LEN).contains(&s.len()) => Ok(s.to_string()),
+            _ => Err(Refusal::BadStop),
+        })
+        .collect()
+}
+
+fn format_of(value: Option<&Value>, limits: &Limits) -> Result<Option<Format>, Refusal> {
+    let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(None) };
+    match value.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(Format::JsonObject)),
+        Some("json_schema") => {
+            let schema = value.get("json_schema").and_then(|s| s.get("schema")).cloned().unwrap_or(json!({}));
+            if !schema.is_object() {
+                return Err(Refusal::BadFormat);
+            }
+            if schema.to_string().len() > limits.max_schema {
+                return Err(Refusal::SchemaTooLarge);
+            }
+            Ok(Some(Format::JsonSchema(schema)))
+        }
+        _ => Err(Refusal::BadFormat),
+    }
+}
+
+/// The tools offered for a choice: a named tool must be one of them and is then the only one.
+/// A choice that needs a tool, with none offered, is left to the model.
+pub fn apply_choice(tools: Vec<ToolDef>, choice: Choice) -> Result<(Vec<ToolDef>, Choice), Refusal> {
+    match choice {
+        Choice::Named(name) => {
+            let tools: Vec<ToolDef> = tools.into_iter().filter(|t| t.name == name).collect();
+            if tools.is_empty() {
+                return Err(Refusal::BadToolChoice);
+            }
+            Ok((tools, Choice::Named(name)))
+        }
+        Choice::Required if tools.is_empty() => Ok((tools, Choice::Auto)),
+        other => Ok((tools, other)),
+    }
+}
+
+/// The answer's text when the client asked for JSON: the text itself, or what is inside a code
+/// fence around it; none if that is not one JSON value.
+pub fn json_answer(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    serde_json::from_str::<Value>(inner).ok().map(|_| inner.to_string())
 }
 
 /// What every conversation passes, of either protocol: a system prompt within its limit, a user
@@ -357,7 +767,7 @@ pub fn check_conversation(messages: &[Message], limits: &Limits) -> Result<(), R
     if system_len > limits.max_system {
         return Err(Refusal::SystemTooLong);
     }
-    if !messages.iter().any(|m| matches!(m, Message::User(t) if !t.trim().is_empty())) {
+    if !messages.iter().any(|m| matches!(m, Message::User(c) if !c.is_blank())) {
         return Err(Refusal::NoUserMessage);
     }
     match messages.iter().rev().find(|m| !matches!(m, Message::System(_))) {
@@ -380,8 +790,15 @@ fn attr(value: &str) -> String {
     }
 }
 
-fn block(out: &mut String, tag: &str, attrs: &str, nonce: &str, body: &str) {
-    out.push_str(&format!("<{tag}{attrs} k=\"{nonce}\">\n{body}\n</{tag} k=\"{nonce}\">\n\n"));
+fn block(out: &mut Content, tag: &str, attrs: &str, nonce: &str, body: &str) {
+    out.push_text(&format!("<{tag}{attrs} k=\"{nonce}\">\n{body}\n</{tag} k=\"{nonce}\">\n\n"));
+}
+
+/// A fenced user turn; its images sit inside the fence where the client put them.
+fn user_block(out: &mut Content, nonce: &str, body: &Content) {
+    out.push_text(&format!("<user k=\"{nonce}\">\n"));
+    out.append(body);
+    out.push_text(&format!("\n</user k=\"{nonce}\">\n\n"));
 }
 
 /// The system prompt and the one prompt the CLI takes, from the whole conversation.
@@ -389,8 +806,8 @@ fn block(out: &mut String, tag: &str, attrs: &str, nonce: &str, body: &str) {
 /// Earlier turns, including earlier tool calls and their results, are put in as data: each part
 /// is fenced by tags that carry `nonce`, a random value of the run, so text inside a mail or a
 /// tool result cannot close its fence and pose as another turn. A single user message is passed
-/// as it is, as `dev/claude_bridge.py` does.
-pub fn flatten(messages: &[Message], nonce: &str) -> (String, String) {
+/// as it is, as `dev/claude_bridge.py` does. Without images the prompt is one piece of text.
+pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
     let system = messages.iter().filter_map(|m| if let Message::System(s) = m { Some(s.as_str()) } else { None });
     let system = system.collect::<Vec<_>>().join("\n\n");
     let turns: Vec<&Message> = messages.iter().filter(|m| !matches!(m, Message::System(_))).collect();
@@ -398,13 +815,13 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, String) {
         return (system, only.clone());
     }
     let (earlier, last_user) = match turns.split_last() {
-        Some((Message::User(last), earlier)) => (earlier, Some(last.as_str())),
+        Some((Message::User(last), earlier)) => (earlier, Some(last)),
         _ => (turns.as_slice(), None),
     };
-    let mut prompt = String::from("Earlier in this conversation:\n\n");
+    let mut prompt = Content::from("Earlier in this conversation:\n\n");
     for turn in earlier {
         match turn {
-            Message::User(text) => block(&mut prompt, "user", "", nonce, text),
+            Message::User(content) => user_block(&mut prompt, nonce, content),
             Message::Assistant { text, calls } => {
                 if !text.is_empty() || calls.is_empty() {
                     block(&mut prompt, "assistant", "", nonce, text);
@@ -422,8 +839,11 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, String) {
         }
     }
     match last_user {
-        Some(last) => prompt.push_str(&format!("The user now says:\n{last}")),
-        None => prompt.push_str("The conversation continues after the tool results above."),
+        Some(last) => {
+            prompt.push_text("The user now says:\n");
+            prompt.append(last);
+        }
+        None => prompt.push_text("The conversation continues after the tool results above."),
     }
     (system, prompt)
 }
@@ -508,34 +928,43 @@ pub fn usage_json(u: &Usage) -> Value {
 }
 
 pub fn error_event(message: &str) -> Bytes {
-    Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message, "type": "api_error"}})))
+    let error = json!({"error": {"message": message, "type": "api_error", "param": null, "code": "server_error"}});
+    Bytes::from(format!("data: {error}\n\n"))
 }
 
 pub const DONE: &[u8] = b"data: [DONE]\n\n";
 pub const HEARTBEAT: &[u8] = b": keep-alive\n\n";
 
-/// A whole (non-streamed) answer.
-pub fn completion(id: &str, model: &str, created: u64, text: &str, calls: &[OutCall], usage: &Usage) -> Value {
+/// A whole (non-streamed) answer. `finish` is OpenAI's `finish_reason` when there are no calls.
+pub fn completion(
+    id: &str,
+    model: &str,
+    created: u64,
+    text: &str,
+    calls: &[OutCall],
+    usage: &Usage,
+    finish: &str,
+) -> Value {
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));
     message.insert("content".into(), if text.is_empty() && !calls.is_empty() { Value::Null } else { json!(text) });
     if !calls.is_empty() {
         message.insert("tool_calls".into(), calls.iter().enumerate().map(|(i, c)| call_json(i, c)).collect());
     }
-    let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
+    let finish = if calls.is_empty() { finish } else { "tool_calls" };
     json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish}],
         "usage": usage_json(usage),
     })
 }
 
-/// An error answer: `{"error": {"message", "type"}}`.
-pub fn error_body(message: &str, kind: &str) -> Bytes {
-    Bytes::from(json!({"error": {"message": message, "type": kind}}).to_string())
+/// An error answer: `{"error": {"message", "type", "param", "code"}}`.
+pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) -> Bytes {
+    Bytes::from(json!({"error": {"message": message, "type": kind, "param": param, "code": code}}).to_string())
 }
 
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
@@ -629,8 +1058,31 @@ mod tests {
         assert!(!valid_tool_name("mcp__x.y"));
         let image = json!([{"role": "user", "content": [{"type": "text", "text": "see"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]);
-        assert_eq!(parse(json!({"messages": image})).unwrap_err(), Refusal::Attachment);
+        assert_eq!(parse(json!({"messages": image})).unwrap_err(), Refusal::ImageType);
+        let part = |p: Value| json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, p]}]});
+        let remote = part(json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}));
+        assert_eq!(parse(remote).unwrap_err(), Refusal::RemoteImage);
+        let audio = part(json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}));
+        assert_eq!(parse(audio).unwrap_err(), Refusal::Audio);
+        assert_eq!(parse(part(json!({"type": "file", "file": {"file_id": "f"}}))).unwrap_err(), Refusal::File);
+        assert_eq!(parse(part(json!({"type": "input_image", "file_id": "f"}))).unwrap_err(), Refusal::File);
+        let in_system = json!({"messages": [{"role": "system", "content": [{"type": "image_url",
+            "image_url": {"url": format!("data:image/png;base64,{PNG}")}}]}, {"role": "user", "content": "hi"}]});
+        assert_eq!(parse(in_system).unwrap_err(), Refusal::ImageNotHere);
         assert_eq!(parse(json!({"messages": user, "n": 2})).unwrap_err(), Refusal::OneAnswer);
+        assert_eq!(parse(json!({"messages": user, "logprobs": true})).unwrap_err(), Refusal::Logprobs);
+        assert_eq!(parse(json!({"messages": user, "modalities": ["text", "audio"]})).unwrap_err(), Refusal::AudioOut);
+        assert_eq!(parse(json!({"messages": user, "max_tokens": 0})).unwrap_err(), Refusal::BadMaxTokens);
+        assert_eq!(parse(json!({"messages": user, "stop": [""]})).unwrap_err(), Refusal::BadStop);
+        assert_eq!(parse(json!({"messages": user, "stop": 5})).unwrap_err(), Refusal::BadStop);
+        let fmt = json!({"type": "xml"});
+        assert_eq!(parse(json!({"messages": user, "response_format": fmt})).unwrap_err(), Refusal::BadFormat);
+        let tool = json!([{"type": "function", "function": {"name": "t"}}]);
+        let other = json!({"type": "function", "function": {"name": "u"}});
+        assert_eq!(
+            parse(json!({"messages": user, "tools": tool, "tool_choice": other})).unwrap_err(),
+            Refusal::BadToolChoice
+        );
         assert_eq!(parse(json!({"messages": user, "reasoning_effort": "ultra"})).unwrap_err(), Refusal::BadEffort);
     }
 
@@ -655,7 +1107,81 @@ mod tests {
     fn flattens_a_single_message_as_is() {
         let (system, prompt) = flatten(&[Message::System("S".into()), Message::User("Hello there".into())], "n0nce");
         assert_eq!(system, "S");
-        assert_eq!(prompt, "Hello there");
+        assert_eq!(prompt, Content::from("Hello there"));
+        assert_eq!(prompt.text(), "Hello there");
+    }
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn reads_images_and_puts_them_where_they_were() {
+        let url = format!("data:image/png;base64,{PNG}");
+        let req = parse(json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "First:"},
+                {"type": "image_url", "image_url": {"url": url, "detail": "low"}}]},
+            {"role": "assistant", "content": "Seen."},
+            {"role": "user", "content": [{"type": "input_text", "text": "And this?"},
+                {"type": "input_image", "image_url": url}]},
+        ]}))
+        .unwrap();
+        assert_eq!(req.images(), 2);
+        let (_, prompt) = flatten(&req.messages, "n");
+        let blocks = prompt.blocks();
+        let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image", "text", "image"]);
+        assert!(blocks[0]["text"].as_str().unwrap().ends_with("<user k=\"n\">\nFirst:"));
+        assert!(blocks[2]["text"].as_str().unwrap().starts_with("\n</user k=\"n\">"));
+        assert!(blocks[2]["text"].as_str().unwrap().ends_with("The user now says:\nAnd this?"));
+        assert_eq!(blocks[3]["source"], json!({"type": "base64", "media_type": "image/png", "data": PNG}));
+        let line: Value = serde_json::from_str(&prompt.stream_json_line()).unwrap();
+        assert_eq!(line["type"], "user");
+        assert_eq!(line["message"]["role"], "user");
+        assert_eq!(line["message"]["content"], json!(blocks));
+        // An image alone is a user message.
+        let alone = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": url}]}]});
+        assert_eq!(parse(alone).unwrap().images(), 1);
+        let limits = Limits { max_images: 1, ..Limits::default() };
+        let body = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": url},
+            {"type": "image_url", "image_url": url}]}]});
+        assert_eq!(parse_request(body.to_string().as_bytes(), &limits, &models()).unwrap_err(), Refusal::TooManyImages);
+    }
+
+    #[test]
+    fn reads_limits_stops_formats_and_choices() {
+        let user = json!([{"role": "user", "content": "hi"}]);
+        let tools =
+            json!([{"type": "function", "function": {"name": "t"}}, {"type": "function", "function": {"name": "u"}}]);
+        let req = parse(json!({"messages": user, "max_tokens": 50, "max_completion_tokens": 20, "stop": "END",
+            "response_format": {"type": "json_object"}, "parallel_tool_calls": false, "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "u"}}, "seed": 1, "user": "x", "top_p": 0.5,
+            "logprobs": false, "frequency_penalty": 0}))
+        .unwrap();
+        assert_eq!(req.max_tokens, Some(20));
+        assert_eq!(req.stop, ["END"]);
+        assert_eq!(req.format, Some(Format::JsonObject));
+        assert!(!req.parallel_calls);
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.choice, Choice::Named("u".into()));
+        let notes = req.notes();
+        assert!(notes[0].starts_with("Answer with a single JSON object"));
+        assert_eq!(notes[1], "Answer by calling the tool u.");
+        let schema = json!({"type": "object", "properties": {"a": {"type": "number"}}});
+        let req = parse(json!({"messages": user, "stop": ["a", "b"], "tools": tools, "tool_choice": "required",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}}))
+        .unwrap();
+        assert_eq!(req.stop, ["a", "b"]);
+        assert_eq!(req.choice, Choice::Required);
+        assert!(req.notes()[0].contains(r#"{"properties":{"a":{"type":"number"}},"type":"object"}"#));
+        assert_eq!(parse(json!({"messages": user, "response_format": {"type": "text"}})).unwrap().format, None);
+        // Required without tools is left to the model.
+        assert_eq!(parse(json!({"messages": user, "tool_choice": "required"})).unwrap().choice, Choice::Auto);
+    }
+
+    #[test]
+    fn json_answers() {
+        assert_eq!(json_answer(" {\"a\": 1} ").as_deref(), Some("{\"a\": 1}"));
+        assert_eq!(json_answer("```json\n{\"a\": 1}\n```").as_deref(), Some("{\"a\": 1}"));
+        assert_eq!(json_answer("Here: {\"a\": 1}"), None);
     }
 
     #[test]
@@ -674,7 +1200,7 @@ mod tests {
             Message::Assistant { text: "Found one.".into(), calls: vec![] },
             Message::User("Thanks".into()),
         ];
-        let (_, prompt) = flatten(&messages, "abc123");
+        let prompt = flatten(&messages, "abc123").1.text();
         assert!(prompt.starts_with("Earlier in this conversation:"));
         assert!(prompt.contains("<user k=\"abc123\">\nFind invoices\n</user k=\"abc123\">"));
         assert!(prompt.contains("<tool_call id=\"call_1\" name=\"search_mail\" k=\"abc123\">\n{\"q\":1}\n"));
@@ -695,7 +1221,7 @@ mod tests {
             },
             Message::Tool { call_id: "x\"y".into(), text: "R".into(), is_error: true },
         ];
-        let (_, prompt) = flatten(&messages, "n");
+        let prompt = flatten(&messages, "n").1.text();
         assert!(prompt.contains("<user k=\"n\">\nFind\n"));
         assert!(prompt.contains("<tool_call id=\"x_y\" name=\"t\" k=\"n\">"));
         assert!(prompt.contains("<tool_result id=\"x_y\" error=\"true\" k=\"n\">\nR\n"));
@@ -706,7 +1232,7 @@ mod tests {
     fn writes_answers() {
         let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: "{}".into() }];
         let usage = Usage { input: 3, cache_read: 4, output: 5, ..Default::default() };
-        let whole = completion("c", "haiku", 1, "", &calls, &usage);
+        let whole = completion("c", "haiku", 1, "", &calls, &usage, "stop");
         assert_eq!(whole["usage"]["prompt_tokens"], 7);
         assert_eq!(whole["usage"]["total_tokens"], 12);
         assert_eq!(whole["choices"][0]["message"]["content"], Value::Null);

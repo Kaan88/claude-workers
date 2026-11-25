@@ -24,8 +24,15 @@ pub enum SystemArg<'a> {
 }
 
 /// The CLI's arguments. `mcp_config` is the bridge's own MCP config file, when the run has tools.
-/// `effort` reaches the command line only when it is one of [`EFFORTS`].
-pub fn arguments(model: &str, effort: Option<&str>, system: SystemArg<'_>, mcp_config: Option<&Path>) -> Vec<OsString> {
+/// `effort` reaches the command line only when it is one of [`EFFORTS`]. `stream_json`: the
+/// prompt comes as one stream-json user message (it holds images), not as plain text.
+pub fn arguments(
+    model: &str,
+    effort: Option<&str>,
+    system: SystemArg<'_>,
+    mcp_config: Option<&Path>,
+    stream_json: bool,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-p",
         "--output-format",
@@ -42,6 +49,10 @@ pub fn arguments(model: &str, effort: Option<&str>, system: SystemArg<'_>, mcp_c
     .iter()
     .map(OsString::from)
     .collect();
+    if stream_json {
+        args.push("--input-format".into());
+        args.push("stream-json".into());
+    }
     if let Some(path) = mcp_config {
         args.push("--mcp-config".into());
         args.push(path.as_os_str().to_owned());
@@ -240,6 +251,7 @@ mod tests {
             Some("high"),
             SystemArg::File(Path::new("/tmp/x/cfg/system-prompt.txt")),
             Some(Path::new("/tmp/x/cfg/mcp.json")),
+            true,
         );
         let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
@@ -252,14 +264,16 @@ mod tests {
         assert_eq!(args[pos("--system-prompt-file") + 1], "/tmp/x/cfg/system-prompt.txt");
         assert!(!args.contains(&"--system-prompt".into()));
         assert_eq!(args[pos("--effort") + 1], "high");
+        assert_eq!(args[pos("--input-format") + 1], "stream-json");
 
-        let plain = arguments("default", Some("--bogus"), SystemArg::File(Path::new("/s")), None);
+        let plain = arguments("default", Some("--bogus"), SystemArg::File(Path::new("/s")), None, false);
         let plain: Vec<String> = plain.into_iter().map(|a| a.into_string().unwrap()).collect();
         assert!(!plain.contains(&"--mcp-config".into()));
         assert!(!plain.contains(&"--allowedTools".into()));
         assert!(!plain.contains(&"--model".into()));
         assert!(!plain.contains(&"--effort".into()) && !plain.contains(&"--bogus".into()));
         assert!(plain.contains(&"--system-prompt-file".into()));
+        assert!(!plain.contains(&"--input-format".into()));
     }
 
     #[test]

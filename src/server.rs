@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::http::{self, Body};
 use crate::log;
 use crate::openai::{self, Chunks, OutCall, Refusal};
-use crate::run::{self, Continuation, Event, Registry, StartError};
+use crate::run::{self, Continuation, Event, Finish, Registry, StartError};
 use crate::secret::{random_hex, Secret};
 use crate::state::State;
 use crate::stream::Usage;
@@ -74,16 +74,24 @@ enum Protocol {
     Anthropic,
 }
 
-fn error_response(protocol: Protocol, status: u16, message: &str, kind: &str) -> Response<Body> {
+fn error_response(
+    protocol: Protocol,
+    status: u16,
+    message: &str,
+    kind: &str,
+    code: &str,
+    param: Option<&str>,
+) -> Response<Body> {
     let body = match protocol {
-        Protocol::OpenAi => openai::error_body(message, kind),
+        Protocol::OpenAi => openai::error_body(message, kind, code, param),
         Protocol::Anthropic => anthropic::error_body(message, kind),
     };
     http::json(status, body)
 }
 
 fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
-    let mut resp = error_response(protocol, refusal.status(), refusal.message(), refusal.kind());
+    let (status, message, kind) = (refusal.status(), refusal.message(), refusal.kind());
+    let mut resp = error_response(protocol, status, message, kind, refusal.code(), refusal.param());
     if refusal == Refusal::Unauthorized {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
@@ -180,6 +188,7 @@ async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, p
         }
         Continuation::Refuse => return refuse(protocol, Refusal::Mismatch),
     }
+    let json = chat.format.is_some();
     let suffix = random_hex(12).unwrap_or_default();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let writer = match protocol {
@@ -192,7 +201,7 @@ async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, p
     if chat.stream {
         stream(writer, events, state.config.limits.heartbeat)
     } else {
-        whole(writer, events).await
+        whole(writer, events, json).await
     }
 }
 
@@ -225,18 +234,18 @@ impl Writer {
     }
 
     /// The last pieces of a stream: the calls (if any), the end and the usage.
-    fn end(&mut self, calls: &[OutCall], usage: &Usage) -> Vec<Bytes> {
+    fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         match self {
             Writer::OpenAi { chunks, usage: with_usage } => {
                 let mut out: Vec<Bytes> = calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)).collect();
-                out.push(chunks.finish(if calls.is_empty() { "stop" } else { "tool_calls" }));
+                out.push(chunks.finish(if calls.is_empty() { finish.openai() } else { "tool_calls" }));
                 if *with_usage {
                     out.push(chunks.usage(usage));
                 }
                 out.push(Bytes::from_static(openai::DONE));
                 out
             }
-            Writer::Anthropic(events) if calls.is_empty() => events.done(usage),
+            Writer::Anthropic(events) if calls.is_empty() => events.done(usage, finish),
             Writer::Anthropic(events) => events.tool_calls(calls, usage),
         }
     }
@@ -248,12 +257,12 @@ impl Writer {
         }
     }
 
-    fn whole(&self, text: &str, calls: &[OutCall], usage: &Usage) -> Response<Body> {
+    fn whole(&self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
-                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage)
+                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
             }
-            Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage),
+            Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
         };
         http::json(200, value.to_string())
     }
@@ -263,19 +272,29 @@ impl Writer {
             Writer::OpenAi { .. } => Protocol::OpenAi,
             Writer::Anthropic(_) => Protocol::Anthropic,
         };
-        error_response(protocol, 502, message, "api_error")
+        error_response(protocol, 502, message, "api_error", "server_error", None)
     }
 }
 
+/// The bridge's words when an answer asked to be JSON is not.
+pub const NOT_JSON: &str = "the model's answer is not valid JSON";
+
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
-/// future with `events`, and the run sees its response gone and ends.
-async fn whole(writer: Writer, mut events: mpsc::Receiver<Event>) -> Response<Body> {
+/// future with `events`, and the run sees its response gone and ends. `json`: the client asked
+/// for a JSON answer; a whole answer is checked (and a code fence around it taken off).
+async fn whole(writer: Writer, mut events: mpsc::Receiver<Event>, json: bool) -> Response<Body> {
     let mut text = String::new();
     loop {
         match events.recv().await {
             Some(Event::Text(t)) => text.push_str(&t),
-            Some(Event::ToolCalls(calls, usage)) => return writer.whole(&text, &calls, &usage),
-            Some(Event::Done(usage)) => return writer.whole(&text, &[], &usage),
+            Some(Event::ToolCalls(calls, usage)) => return writer.whole(&text, &calls, &usage, &Finish::Stop),
+            Some(Event::Done(usage, finish)) if json && finish == Finish::Stop => {
+                return match openai::json_answer(&text) {
+                    Some(answer) => writer.whole(&answer, &[], &usage, &finish),
+                    None => writer.whole_error(NOT_JSON),
+                };
+            }
+            Some(Event::Done(usage, finish)) => return writer.whole(&text, &[], &usage, &finish),
             Some(Event::Error(message)) => return writer.whole_error(message),
             None => return writer.whole_error(run::CLI_ENDED),
         }
@@ -295,8 +314,8 @@ fn stream(mut writer: Writer, mut events: mpsc::Receiver<Event>, heartbeat: Dura
             let (out, last): (Vec<Bytes>, bool) = tokio::select! {
                 event = events.recv() => match event {
                     Some(Event::Text(t)) => (writer.text(&t), false),
-                    Some(Event::ToolCalls(calls, usage)) => (writer.end(&calls, &usage), true),
-                    Some(Event::Done(usage)) => (writer.end(&[], &usage), true),
+                    Some(Event::ToolCalls(calls, usage)) => (writer.end(&calls, &usage, &Finish::Stop), true),
+                    Some(Event::Done(usage, finish)) => (writer.end(&[], &usage, &finish), true),
                     Some(Event::Error(message)) => (writer.error(message), true),
                     None => (writer.error(run::CLI_ENDED), true),
                 },

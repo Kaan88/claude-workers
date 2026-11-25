@@ -15,6 +15,7 @@ pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod http;
+pub mod image;
 pub mod log;
 pub mod mcp;
 pub mod openai;

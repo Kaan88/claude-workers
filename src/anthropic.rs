@@ -9,7 +9,9 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use crate::config::Limits;
-use crate::openai::{self, CallIn, ChatRequest, Message, OutCall, Refusal, ToolDef};
+use crate::image::Image;
+use crate::openai::{self, CallIn, ChatRequest, Choice, Content, Message, OutCall, Refusal, ToolDef};
+use crate::run::Finish;
 use crate::stream::Usage;
 
 /// The text of a `system` field or of a `tool_result`'s content: a string or text blocks.
@@ -27,8 +29,8 @@ fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
                         }
                         out.push_str(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?);
                     }
-                    Some(kind) if openai::is_attachment(kind) => return Err(Refusal::Attachment),
-                    _ => return Err(Refusal::NotChat),
+                    Some(kind) => return Err(openai::attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
+                    None => return Err(Refusal::NotChat),
                 }
             }
             Ok(out)
@@ -37,8 +39,23 @@ fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
     }
 }
 
+/// An image block: only a base64 source. A URL source would have the bridge fetch it; a file
+/// source names a file the bridge does not have.
+fn image_of(block: &Value, limits: &Limits) -> Result<Image, Refusal> {
+    let source = block.get("source").ok_or(Refusal::BadImage)?;
+    match source.get("type").and_then(Value::as_str) {
+        Some("base64") => {
+            let field = |k: &str| source.get(k).and_then(Value::as_str).ok_or(Refusal::BadImage);
+            Image::from_base64(field("media_type")?, field("data")?, limits)
+        }
+        Some("url") => Err(Refusal::RemoteImage),
+        Some("file") => Err(Refusal::File),
+        _ => Err(Refusal::BadImage),
+    }
+}
+
 /// One message of the request, as one or more of the bridge's messages.
-fn read_message(m: &Value, out: &mut Vec<Message>) -> Result<(), Refusal> {
+fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut usize) -> Result<(), Refusal> {
     let role = m.get("role").and_then(Value::as_str).ok_or(Refusal::NotChat)?;
     let content = m.get("content");
     let blocks: Vec<Value> = match content {
@@ -50,23 +67,30 @@ fn read_message(m: &Value, out: &mut Vec<Message>) -> Result<(), Refusal> {
     match role {
         "user" => {
             let mut results = Vec::new();
+            let mut content = Content::default();
             for block in &blocks {
                 match block.get("type").and_then(Value::as_str) {
-                    Some("text") => text.push_str(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?),
+                    Some("text") => {
+                        content.push_text(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?)
+                    }
+                    Some("image") => {
+                        openai::count_image(images, limits)?;
+                        content.push_image(image_of(block, limits)?);
+                    }
                     Some("tool_result") => results.push(Message::Tool {
                         call_id: block.get("tool_use_id").and_then(Value::as_str).ok_or(Refusal::NotChat)?.to_string(),
                         text: text_of(block.get("content"))?,
                         is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                     }),
-                    Some(kind) if openai::is_attachment(kind) => return Err(Refusal::Attachment),
-                    _ => return Err(Refusal::NotChat),
+                    Some(kind) => return Err(openai::attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
+                    None => return Err(Refusal::NotChat),
                 }
             }
             let had_results = !results.is_empty();
             out.extend(results);
             // Text beside tool results follows them, as a user turn of its own.
-            if !had_results || !text.trim().is_empty() {
-                out.push(Message::User(text));
+            if !had_results || !content.is_blank() {
+                out.push(Message::User(content));
             }
         }
         "assistant" => {
@@ -96,9 +120,6 @@ fn read_message(m: &Value, out: &mut Vec<Message>) -> Result<(), Refusal> {
 }
 
 fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
-    if body.get("tool_choice").and_then(|c| c.get("type")).and_then(Value::as_str) == Some("none") {
-        return Ok(Vec::new());
-    }
     let list = match body.get("tools") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
@@ -121,8 +142,8 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
     Ok(tools)
 }
 
-/// Reads and checks a Messages request. `models` is the allow-list. `max_tokens`, sampling
-/// settings, `thinking` and `metadata` are accepted and not used: the CLI decides those.
+/// Reads and checks a Messages request. `models` is the allow-list. Sampling settings, `thinking`
+/// and `metadata` are accepted and not used: the CLI decides those.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
     let body: Value = serde_json::from_slice(body).map_err(|_| Refusal::BadJson)?;
     if !body.is_object() {
@@ -153,20 +174,53 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     if list.len() > limits.max_messages {
         return Err(Refusal::TooManyMessages);
     }
+    let max_tokens = openai::max_tokens_of(body.get("max_tokens"))?;
+    let stop = openai::stop_of(body.get("stop_sequences"))?;
+    let choice = body.get("tool_choice").filter(|c| !c.is_null());
+    let parallel_calls = choice.and_then(|c| c.get("disable_parallel_tool_use")).and_then(Value::as_bool) != Some(true);
+    let choice = match choice.map(|c| (c.get("type").and_then(Value::as_str), c.get("name").and_then(Value::as_str))) {
+        None | Some((Some("auto"), _)) => Some(Choice::Auto),
+        Some((Some("none"), _)) => None,
+        Some((Some("any"), _)) => Some(Choice::Required),
+        Some((Some("tool"), Some(name))) => Some(Choice::Named(name.to_string())),
+        Some(_) => return Err(Refusal::BadToolChoice),
+    };
     let mut messages = Vec::with_capacity(list.len() + 1);
     let system = text_of(body.get("system"))?;
     if !system.is_empty() {
         messages.push(Message::System(system));
     }
+    let mut images = 0;
     for m in list {
-        read_message(m, &mut messages)?;
+        read_message(m, &mut messages, limits, &mut images)?;
         if messages.len() > limits.max_messages * 2 {
             return Err(Refusal::TooManyMessages);
         }
     }
     openai::check_conversation(&messages, limits)?;
-    let tools = tools_of(&body, limits)?;
-    Ok(ChatRequest { model: model.to_string(), stream, messages, tools, effort, include_usage: false })
+    let (tools, choice) = match choice {
+        None => (Vec::new(), Choice::Auto),
+        Some(choice) => openai::apply_choice(tools_of(&body, limits)?, choice)?,
+    };
+    Ok(ChatRequest {
+        stream,
+        tools,
+        effort,
+        max_tokens,
+        stop,
+        choice,
+        parallel_calls,
+        ..ChatRequest::new(model, messages)
+    })
+}
+
+/// The Messages API's stop reason and stop sequence for how an answer without calls ended.
+fn stop_of(finish: &Finish) -> (&'static str, Value) {
+    match finish {
+        Finish::Stop => ("end_turn", Value::Null),
+        Finish::Length => ("max_tokens", Value::Null),
+        Finish::StopSequence(s) => ("stop_sequence", json!(s)),
+    }
 }
 
 // ---- answers --------------------------------------------------------------------------------
@@ -186,7 +240,7 @@ fn input_of(call: &OutCall) -> Value {
 }
 
 /// A whole answer.
-pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usage) -> Value {
+pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
     let mut content = Vec::new();
     if !text.is_empty() || calls.is_empty() {
         content.push(json!({"type": "text", "text": text}));
@@ -194,14 +248,15 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
     for call in calls {
         content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": input_of(call)}));
     }
+    let (reason, sequence) = stop_of(finish);
     json!({
         "id": id,
         "type": "message",
         "role": "assistant",
         "model": model,
         "content": content,
-        "stop_reason": if calls.is_empty() { "end_turn" } else { "tool_use" },
-        "stop_sequence": null,
+        "stop_reason": if calls.is_empty() { reason } else { "tool_use" },
+        "stop_sequence": if calls.is_empty() { sequence } else { Value::Null },
         "usage": usage_json(usage),
     })
 }
@@ -272,10 +327,10 @@ impl Events {
         }
     }
 
-    fn end(&mut self, out: &mut Vec<Bytes>, reason: &str, usage: &Usage) {
+    fn end(&mut self, out: &mut Vec<Bytes>, reason: &str, sequence: Value, usage: &Usage) {
         out.push(event(
             "message_delta",
-            json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null},
+            json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence},
                 "usage": usage_json(usage)}),
         ));
         out.push(event("message_stop", json!({"type": "message_stop"})));
@@ -299,14 +354,15 @@ impl Events {
             out.push(event("content_block_stop", json!({"type": "content_block_stop", "index": index})));
             self.index += 1;
         }
-        self.end(&mut out, "tool_use", usage);
+        self.end(&mut out, "tool_use", Value::Null, usage);
         out
     }
 
-    pub fn done(&mut self, usage: &Usage) -> Vec<Bytes> {
+    pub fn done(&mut self, usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.close_text(&mut out);
-        self.end(&mut out, "end_turn", usage);
+        let (reason, sequence) = stop_of(finish);
+        self.end(&mut out, reason, sequence, usage);
         out
     }
 }
@@ -371,7 +427,18 @@ mod tests {
         let user = json!([{"role": "user", "content": "hi"}]);
         assert_eq!(parse(json!({"model": "claude-x", "messages": user})).unwrap_err(), Refusal::UnknownModel);
         let image = json!([{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}]}]);
-        assert_eq!(parse(json!({"messages": image})).unwrap_err(), Refusal::Attachment);
+        assert_eq!(parse(json!({"messages": image})).unwrap_err(), Refusal::BadImage);
+        let block = |b: Value| json!({"messages": [{"role": "user", "content": [b]}]});
+        let remote = block(json!({"type": "image", "source": {"type": "url", "url": "http://10.0.0.1/x.png"}}));
+        assert_eq!(parse(remote).unwrap_err(), Refusal::RemoteImage);
+        let pdf = block(json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf"}}));
+        assert_eq!(parse(pdf).unwrap_err(), Refusal::File);
+        let in_result = json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x",
+            "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}]});
+        assert_eq!(parse(in_result).unwrap_err(), Refusal::ImageNotHere);
+        let named = json!({"messages": user, "tools": [{"name": "t"}], "tool_choice": {"type": "tool", "name": "u"}});
+        assert_eq!(parse(named).unwrap_err(), Refusal::BadToolChoice);
+        assert_eq!(parse(json!({"messages": user, "max_tokens": -1})).unwrap_err(), Refusal::BadMaxTokens);
         let server_tool = json!([{"type": "web_search_20250305", "name": "web_search"}]);
         assert_eq!(parse(json!({"messages": user, "tools": server_tool})).unwrap_err(), Refusal::NotChat);
         assert_eq!(
@@ -384,11 +451,36 @@ mod tests {
         assert!(parse(none).unwrap().tools.is_empty());
     }
 
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn reads_images_limits_stops_and_choices() {
+        let req = parse(json!({"model": "haiku", "max_tokens": 64, "stop_sequences": ["###"],
+            "tools": [{"name": "t"}, {"name": "u"}],
+            "tool_choice": {"type": "tool", "name": "t", "disable_parallel_tool_use": true},
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG},
+                 "cache_control": {"type": "ephemeral"}}]}]}))
+        .unwrap();
+        assert_eq!(req.images(), 1);
+        assert_eq!(req.max_tokens, Some(64));
+        assert_eq!(req.stop, ["###"]);
+        assert_eq!(req.choice, Choice::Named("t".into()));
+        assert_eq!(req.tools.len(), 1);
+        assert!(!req.parallel_calls);
+        let any = parse(json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"name": "t"}],
+            "tool_choice": {"type": "any"}}))
+        .unwrap();
+        assert_eq!(any.choice, Choice::Required);
+        assert!(any.parallel_calls);
+    }
+
     #[test]
     fn writes_whole_and_streamed_answers() {
         let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: r#"{"a":1}"#.into() }];
         let usage = Usage { input: 1, output: 2, ..Default::default() };
-        let whole = message("msg_1", "haiku", "Hi", &calls, &usage);
+        let whole = message("msg_1", "haiku", "Hi", &calls, &usage, &Finish::Stop);
         assert_eq!(whole["stop_reason"], "tool_use");
         assert_eq!(whole["content"][1]["input"], json!({"a": 1}));
         assert_eq!(whole["usage"]["output_tokens"], 2);

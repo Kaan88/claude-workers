@@ -32,16 +32,23 @@ The app is set to \"OpenAI-compatible\" or \"Anthropic\" with the address
 http://<host>:<port>/v1 and the key.
 
 Every request runs `claude -p` with all built-in tools off, no settings, no session, in an empty
-temporary directory, with the conversation on standard input. When a request offers tools, the
+temporary directory, with the conversation on standard input (as plain text, or as one
+stream-json user message when it holds images). When a request offers tools, the
 bridge itself is the run's only MCP server (on a separate loopback-only port): the model's tool
 calls go back to the app as tool calls and the run waits for the app's results.
 Nothing of a request or an answer is ever logged.
 
 ROUTES
-    POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage)
-    POST /v1/messages           Anthropic Messages (stream or whole, tools, usage)
+    POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage, images,
+                                max_tokens, stop, response_format JSON)
+    POST /v1/messages           Anthropic Messages (stream or whole, tools, usage, images,
+                                max_tokens, stop_sequences)
     GET  /v1/models[/<id>]      the models offered (read by both kinds of client)
     GET  /health                204, no body, no key needed
+
+Images are taken inline only (data:image/...;base64, URLs or base64 sources) as PNG, JPEG, GIF
+or WebP; the bridge never fetches an image URL. Audio and files are refused. Sampling settings
+(temperature, top_p, seed, ...) are accepted and not used. See README.md for the whole list.
 
 OPTIONS
     --host <ip>                 address to listen on [default: 127.0.0.1]. A loopback address
@@ -71,13 +78,17 @@ OPTIONS
                                 When all are taken, a new request ends the run with the same key
                                 that has waited longest for tool results; if the app comes back
                                 for that one, its conversation goes on in a fresh run.
-    --max-body <bytes>          largest request body [default: 2097152]
+    --max-body <bytes>          largest request body [default: 25165824 = 24 MiB, room for a
+                                few full-size images; 2097152 is plenty for text only]
     --max-messages <n>          most messages in one request [default: 2048]
     --max-tools <n>             most tools in one request [default: 128]
     --max-schema <bytes>        largest description + parameters of one tool [default: 65536]
     --max-system <bytes>        longest system prompt [default: 262144]
     --max-calls <n>             most tool calls in one model turn [default: 64]
     --max-rounds <n>            most tool rounds in one run [default: 100]
+    --max-images <n>            most images in one request, earlier messages included
+                                [default: 20; 0 refuses every image]
+    --max-image-bytes <bytes>   largest image, decoded [default: 5242880 = 5 MiB]
     --followup-timeout <secs>   how long a run waits for the app's tool results [default: 120]
     --run-timeout <secs>        longest a run may live in all [default: 1800]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5]
@@ -125,6 +136,10 @@ pub struct Limits {
     pub max_system: usize,
     pub max_calls: usize,
     pub max_rounds: u32,
+    /// Most images in one request, earlier messages included.
+    pub max_images: usize,
+    /// Largest image, decoded.
+    pub max_image_bytes: usize,
     pub followup_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
@@ -136,13 +151,16 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_runs: 2,
-            max_body: 2 * 1024 * 1024,
+            // Room for a few full-size images; a text-only setup can lower it.
+            max_body: 24 * 1024 * 1024,
             max_messages: 2048,
             max_tools: 128,
             max_schema: 64 * 1024,
             max_system: 256 * 1024,
             max_calls: 64,
             max_rounds: 100,
+            max_images: 20,
+            max_image_bytes: 5 * 1024 * 1024,
             followup_timeout: Duration::from_secs(120),
             run_timeout: Duration::from_secs(1800),
             auth_failures: 5,
@@ -382,6 +400,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             "--max-system" => limits.max_system = positive(value("--max-system")?, "--max-system")?,
             "--max-calls" => limits.max_calls = positive(value("--max-calls")?, "--max-calls")?,
             "--max-rounds" => limits.max_rounds = positive(value("--max-rounds")?, "--max-rounds")?,
+            "--max-images" => limits.max_images = number(value("--max-images")?, "--max-images")?,
+            "--max-image-bytes" => limits.max_image_bytes = positive(value("--max-image-bytes")?, "--max-image-bytes")?,
             "--followup-timeout" => limits.followup_timeout = secs(value("--followup-timeout")?, "--followup-timeout")?,
             "--run-timeout" => limits.run_timeout = secs(value("--run-timeout")?, "--run-timeout")?,
             "--auth-failures" => limits.auth_failures = positive(value("--auth-failures")?, "--auth-failures")?,
