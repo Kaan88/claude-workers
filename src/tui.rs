@@ -106,6 +106,11 @@ pub enum Confirm {
     NewKey(String),
     /// A self-test (`text` or `tools`): a real model call.
     SelfTest(&'static str),
+    /// The tunnel switch: public access on or off.
+    Public(bool),
+    /// Asked after "off" was confirmed while runs that came in public are going: cancel them
+    /// too (y), let them finish (n), or leave the switch as it is after all (esc).
+    CancelPublic(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +226,29 @@ impl App {
         self.runs().get(self.run_sel).and_then(|r| r["id"].as_str()).map(str::to_string)
     }
 
+    /// The tunnel switch as the bridge reports it: (configured, on, public runs, refused).
+    pub fn tunnel(&self) -> (bool, bool, u64, u64) {
+        let p = &self.status["public"];
+        (p["configured"] == true, p["on"] == true, n(&p["runs"]), n(&p["refused"]))
+    }
+
+    /// The line that says it, for the Status and Control tabs.
+    pub fn tunnel_line(&self) -> String {
+        match self.tunnel() {
+            (false, on, ..) => {
+                format!(
+                    "Tunnel: {} ({}; the switch has no effect)",
+                    if on { "on" } else { "off" },
+                    crate::public::NOT_CONFIGURED
+                )
+            }
+            (true, true, runs, _) => format!("Tunnel: ON (public requests allowed)   public runs now {runs}"),
+            (true, false, runs, refused) => {
+                format!("Tunnel: OFF (public requests refused: {refused} since the switch)   public runs still going {runs}")
+            }
+        }
+    }
+
     fn selected_key(&self) -> Option<&KeyRecord> {
         self.keys.get(self.key_sel)
     }
@@ -312,10 +340,21 @@ impl App {
                         self.selftest = v;
                     }
                     (Tag::Action, Ok(v)) => {
-                        self.message = match v.get("evicted") {
-                            Some(n) => format!("{n} waiting runs ended"),
-                            None => "done".to_string(),
+                        self.message = match (v.get("evicted"), v["public"]["on"].as_bool()) {
+                            (Some(n), _) => format!("{n} waiting runs ended"),
+                            (None, Some(true)) => "tunnel ON: public requests are let in again".to_string(),
+                            (None, Some(false)) => {
+                                format!(
+                                    "tunnel OFF: public requests are refused; {} public runs cancelled",
+                                    n(&v["cancelled"])
+                                )
+                            }
+                            (None, None) => "done".to_string(),
                         };
+                        // Shown at once, not at the next poll.
+                        if v["public"].is_object() && self.status.is_object() {
+                            self.status["public"] = v["public"].clone();
+                        }
                     }
                     (_, Err(e)) => self.message = e,
                 }
@@ -374,6 +413,23 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal(key),
             Mode::Help | Mode::Shown(..) => Vec::new(),
+            // The second question of switching the tunnel off has three answers, and none of
+            // them is given by a stray key.
+            Mode::Confirm(Confirm::CancelPublic(runs)) => {
+                let off = |cancel: bool| json!({"cmd": "set_public", "on": false, "cancel_public": cancel});
+                match key {
+                    Key::Char('y') | Key::Char('Y') => self.admin(Tag::Action, off(true)).into_iter().collect(),
+                    Key::Char('n') | Key::Char('N') => self.admin(Tag::Action, off(false)).into_iter().collect(),
+                    Key::Esc => {
+                        self.message = "left as it was: the tunnel is still on".into();
+                        Vec::new()
+                    }
+                    _ => {
+                        self.mode = Mode::Confirm(Confirm::CancelPublic(runs));
+                        Vec::new()
+                    }
+                }
+            }
             Mode::Confirm(what) => match key {
                 Key::Char('y') | Key::Char('Y') => self.confirmed(what),
                 _ => {
@@ -459,6 +515,18 @@ impl App {
                 }
                 Vec::new()
             }
+            Key::Char('p') if self.tab == 0 || self.tab == 3 => {
+                let (configured, on, ..) = self.tunnel();
+                if !self.online {
+                    self.message = offline.into();
+                } else if !configured {
+                    // Nothing to switch: said plainly instead of a switch that does nothing.
+                    self.message = format!("{}: start the bridge with --trusted-proxy", crate::public::NOT_CONFIGURED);
+                } else {
+                    self.mode = Mode::Confirm(Confirm::Public(!on));
+                }
+                Vec::new()
+            }
             Key::Char('c') if self.tab == 0 => {
                 match self.selected_run() {
                     Some(id) => self.mode = Mode::Confirm(Confirm::Cancel(id)),
@@ -539,6 +607,18 @@ impl App {
             Confirm::Revoke(id, _) => return vec![Job::Revoke(id)],
             Confirm::Rotate(id, _) => return vec![Job::Rotate(id)],
             Confirm::NewKey(line) => return vec![Job::NewKey(line)],
+            Confirm::Public(true) => json!({"cmd": "set_public", "on": true}),
+            Confirm::Public(false) => {
+                // Runs that came in public are still going: what becomes of them is asked.
+                let (.., runs, _) = self.tunnel();
+                if runs > 0 {
+                    self.mode = Mode::Confirm(Confirm::CancelPublic(runs));
+                    return Vec::new();
+                }
+                json!({"cmd": "set_public", "on": false, "cancel_public": false})
+            }
+            // Answered in `on_key`; a plain y never comes here.
+            Confirm::CancelPublic(_) => return Vec::new(),
             Confirm::SetLimit(name, value) => json!({"cmd": "set", "name": name, "value": value}),
             Confirm::SelfTest(kind) => {
                 self.message = format!("self-test ({kind}) running, up to two minutes ...");
@@ -746,10 +826,10 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
         _ => draw_log(f, app, body),
     }
     let hint = match app.tab {
-        0 => "c cancel run  e end waiting run  E end all waiting  d drain (each asks y)",
+        0 => "c cancel run  e end waiting run  E end all waiting  d drain  p tunnel on/off (each asks y)",
         1 => "up/down grouping  w window",
         2 => "n new  r revoke  o rotate  R reload",
-        3 => "enter change  d drain  R reload keys",
+        3 => "enter change  d drain  p tunnel on/off  R reload keys",
         4 => "v version  t text test  T tool test",
         _ => "up/down scroll",
     };
@@ -809,10 +889,11 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
              Keys: n makes a key: a label, then options as `keys new` takes them\n(--expires D --max-runs N --models a,b --routes chat,messages).\n\
              r revokes, o rotates (the old key is revoked). The new key is shown once;\nonly enter or esc closes it.\n\
              Control: enter changes the selected limit for new runs.\n\
+             p (Status, Control): the tunnel switch. Off refuses every request that comes\nthrough the trusted proxy; the LAN and the tunnel itself are not touched.\n\
              Health: v asks the CLI's version, t and T run a small real test.\n\
              Whatever changes something or calls the model asks for y first.\n\nany key closes this"
                 .to_string(),
-            18,
+            20,
         ),
         Mode::Confirm(what) => {
             let q = match what {
@@ -829,6 +910,20 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
                     "Run the tool self-test? It is a real model call (a tool round) and uses a slot.".to_string()
                 }
                 Confirm::SelfTest(_) => "Run the text self-test? It is a real model call and uses a slot.".to_string(),
+                Confirm::Public(true) => "Switch the tunnel ON: let public requests in again?".to_string(),
+                Confirm::Public(false) => "Switch the tunnel OFF: refuse every public request (the LAN is not touched)?".to_string(),
+                Confirm::CancelPublic(runs) => {
+                    let text = format!(
+                        "{runs} runs that came in through the tunnel are still going.\n\n\
+                         y: switch off and cancel them\nn: switch off and let them finish\nesc: leave the tunnel on"
+                    );
+                    let width = text.lines().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
+                    let rect = centered(area, width.max(40), 8);
+                    f.render_widget(Clear, rect);
+                    let block = Block::bordered().title("Tunnel off");
+                    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), rect);
+                    return;
+                }
             };
             ("Confirm", format!("{q}\n\ny: yes, any other key: no"), 6)
         }
@@ -862,10 +957,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     let s = &app.status;
     let [head, runs_area, side] =
-        Layout::vertical([Constraint::Length(7), Constraint::Min(4), Constraint::Length(5)]).areas(area);
+        Layout::vertical([Constraint::Length(8), Constraint::Min(4), Constraint::Length(5)]).areas(area);
     let draining = if s["draining"] == true { "  DRAINING" } else { "" };
     let keys = &s["keys"];
     let head_text = vec![
+        Line::from(app.tunnel_line()).style(bold()),
         Line::from(format!("listen {}   pid {}{draining}", s["listen"].as_str().unwrap_or(""), n(&s["pid"]))),
         Line::from(format!(
             "runs {} of {}   waiting for tool results {}   locked-out addresses {}",
@@ -1016,6 +1112,15 @@ fn draw_control(f: &mut Frame, app: &App, area: Rect) {
     if !app.online {
         return offline(f, area, "Limits are changed in a running bridge.");
     }
+    let [tunnel, area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
+    let (configured, on, ..) = app.tunnel();
+    let how = match (configured, on) {
+        (false, _) => "p would switch it, once the bridge is started with --trusted-proxy".to_string(),
+        (true, true) => "p switches it off: every request through the trusted proxy is refused (asks y)".to_string(),
+        (true, false) => "p switches it on again (asks y)".to_string(),
+    };
+    let lines = vec![Line::from(app.tunnel_line()).style(bold()), Line::from(how)];
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title("Tunnel (public access)")), tunnel);
     let rows: Vec<Row> = app.live_limits().into_iter().map(|(name, v)| Row::new(vec![name, v])).collect();
     let draining = if app.status["draining"] == true { "draining" } else { "taking new runs" };
     let table = Table::new(rows, [Constraint::Length(26), Constraint::Min(8)])
@@ -1319,6 +1424,113 @@ mod tests {
         assert_eq!(u["total"]["requests"], 0);
         assert!(matches!(work(&places, Job::Admin(Tag::Status, json!({"cmd": "status"}))), Reply::Admin(_, Err(_))));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn with_tunnel(configured: bool, on: bool, runs: u64) -> App {
+        let mut app = online();
+        app.status["public"] = json!({"on": on, "configured": configured, "runs": runs, "refused": 3,
+            "trusted_proxies": if configured { json!(["172.21.0.2"]) } else { json!([]) }});
+        app
+    }
+
+    #[test]
+    fn the_tunnel_switch_asks_first_and_asks_about_the_runs() {
+        let off = |cancel: bool| {
+            vec![Job::Admin(Tag::Action, json!({"cmd": "set_public", "on": false, "cancel_public": cancel}))]
+        };
+        // On, no public runs: p asks, y switches off, anything else leaves it.
+        let mut app = with_tunnel(true, true, 0);
+        assert_eq!(app.tunnel_line(), "Tunnel: ON (public requests allowed)   public runs now 0");
+        assert!(app.on_key(Key::Char('p')).is_empty(), "p alone switches nothing");
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::Public(false))));
+        assert!(app.on_key(Key::Enter).is_empty());
+        assert!(matches!(app.mode, Mode::Normal));
+        app.on_key(Key::Char('p'));
+        assert_eq!(app.on_key(Key::Char('y')), off(false));
+        // The answer is shown at once.
+        app.apply(Reply::Admin(
+            Tag::Action,
+            Ok(json!({"ok": true, "cancelled": 0,
+            "public": {"on": false, "configured": true, "runs": 0, "refused": 0, "trusted_proxies": ["172.21.0.2"]}})),
+        ));
+        assert!(app.tunnel_line().starts_with("Tunnel: OFF (public requests refused: 0 since the switch)"));
+        assert!(app.message.starts_with("tunnel OFF"));
+        // Off: p asks, y switches on. It works from the Control tab too.
+        app.on_key(Key::Char('4'));
+        app.on_key(Key::Char('p'));
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::Public(true))));
+        assert_eq!(app.on_key(Key::Char('y')), vec![Job::Admin(Tag::Action, json!({"cmd": "set_public", "on": true}))]);
+        // Public runs are going: after the y, what becomes of them is asked, with three answers.
+        for (answer, jobs, mode_stays) in [
+            (Key::Char('y'), off(true), false),
+            (Key::Char('n'), off(false), false),
+            (Key::Esc, vec![], false),
+            (Key::Enter, vec![], true),
+            (Key::Char('x'), vec![], true),
+        ] {
+            let mut app = with_tunnel(true, true, 2);
+            app.on_key(Key::Char('p'));
+            assert!(app.on_key(Key::Char('y')).is_empty(), "the first y only leads to the second question");
+            assert!(matches!(app.mode, Mode::Confirm(Confirm::CancelPublic(2))));
+            assert_eq!(app.on_key(answer), jobs, "{answer:?}");
+            assert_eq!(matches!(app.mode, Mode::Confirm(Confirm::CancelPublic(2))), mode_stays, "{answer:?}");
+        }
+        // Not on the other tabs, and not without a bridge.
+        let mut app = with_tunnel(true, true, 0);
+        app.on_key(Key::Char('2'));
+        app.on_key(Key::Char('p'));
+        assert!(matches!(app.mode, Mode::Normal));
+        let mut app = App::default();
+        app.on_key(Key::Char('p'));
+        assert!(matches!(app.mode, Mode::Normal) && app.message.contains("no bridge answers"));
+    }
+
+    #[test]
+    fn without_a_trusted_proxy_the_tunnel_switch_says_so() {
+        use ratatui::backend::TestBackend;
+        for on in [true, false] {
+            let mut app = with_tunnel(false, on, 0);
+            assert!(app.tunnel_line().contains("no trusted proxy configured, nothing is public"));
+            assert!(app.tunnel_line().contains("no effect"));
+            assert!(app.on_key(Key::Char('p')).is_empty());
+            assert!(matches!(app.mode, Mode::Normal), "there is nothing to confirm");
+            assert!(app.message.contains("no trusted proxy configured, nothing is public"));
+        }
+        // What the screen shows, on both tabs and in both states.
+        let places = Places { state_dir: "s".into(), keys_path: "k.json".into() };
+        let screen = |app: &App| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 30)).unwrap();
+            terminal.draw(|f| draw(f, app, &places)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for tab in [0, 3] {
+            let mut app = with_tunnel(false, true, 0);
+            app.tab = tab;
+            assert!(screen(&app).contains("no trusted proxy configured, nothing is public"), "tab {tab}");
+            let mut app = with_tunnel(true, true, 1);
+            app.tab = tab;
+            assert!(screen(&app).contains("Tunnel: ON (public requests allowed)   public runs now 1"), "tab {tab}");
+            let mut app = with_tunnel(true, false, 0);
+            app.tab = tab;
+            assert!(screen(&app).contains("Tunnel: OFF (public requests refused: 3 since the switch)"), "tab {tab}");
+        }
+        // The questions are drawn, small terminals included.
+        for (width, height) in [(140, 30), (40, 10), (8, 3)] {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = with_tunnel(true, true, 2);
+            for mode in [
+                Mode::Confirm(Confirm::Public(false)),
+                Mode::Confirm(Confirm::Public(true)),
+                Mode::Confirm(Confirm::CancelPublic(2)),
+            ] {
+                app.mode = mode;
+                terminal.draw(|f| draw(f, &app, &places)).unwrap();
+            }
+        }
     }
 
     #[test]

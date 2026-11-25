@@ -23,6 +23,7 @@ pub mod keys;
 pub mod log;
 pub mod mcp;
 pub mod openai;
+pub mod public;
 pub mod responses;
 pub mod run;
 pub mod secret;

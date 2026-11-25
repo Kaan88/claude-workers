@@ -358,6 +358,29 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             }
             ok(json!({"evicted": n}))
         }
+        Some("public") => ok(json!({"public": public_json(state)})),
+        Some("set_public") => {
+            // Both must be said as what they are: a switch is not set by a word that looks like one.
+            let Some(on) = request.get("on").and_then(Value::as_bool) else {
+                return err("set_public needs on: true or false");
+            };
+            let cancel = match request.get("cancel_public") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(cancel)) => *cancel,
+                Some(_) => return err("cancel_public is true or false"),
+            };
+            if let Err(e) = state.public.set(on) {
+                return err(&e);
+            }
+            // Only when it is switched off, and only the runs that came in public.
+            let cancelled = if !on && cancel { state.registry.cancel_public() } else { 0 };
+            log::line(format_args!(
+                "admin: public access switched {}{}",
+                if on { "ON" } else { "OFF" },
+                if cancelled > 0 { format!(", {cancelled} public runs cancelled") } else { String::new() }
+            ));
+            ok(json!({"public": public_json(state), "cancelled": cancelled}))
+        }
         Some("reload") => match state.keys.reload(true) {
             Ok(changed) => ok(json!({"changed": changed})),
             Err(e) => err(&e),
@@ -430,6 +453,19 @@ fn limits_json(l: &Limits) -> Value {
     })
 }
 
+/// The public-access switch as the status shows it. `configured`: there is a trusted proxy, so
+/// there are public requests at all; without one the switch has no effect.
+pub fn public_json(state: &State) -> Value {
+    let proxies: Vec<String> = state.config.trusted_proxies.iter().map(|p| p.to_string()).collect();
+    json!({
+        "on": state.public.is_on(),
+        "configured": !proxies.is_empty(),
+        "trusted_proxies": proxies,
+        "refused": state.public.refused(),
+        "runs": state.registry.public_count(),
+    })
+}
+
 /// What the status shows: no content, no key, no secret.
 pub fn status(state: &State) -> Value {
     let limits = state.limits();
@@ -439,7 +475,7 @@ pub fn status(state: &State) -> Value {
         .into_iter()
         .map(|r| {
             json!({"id": r.id, "age_secs": r.age_secs, "parked_secs": r.parked_secs, "model": r.model,
-                "route": r.meta.route, "protocol": r.meta.protocol, "key": r.meta.label})
+                "route": r.meta.route, "protocol": r.meta.protocol, "key": r.meta.label, "public": r.meta.public})
         })
         .collect();
     let parked = runs.iter().filter(|r| !r["parked_secs"].is_null()).count();
@@ -462,6 +498,7 @@ pub fn status(state: &State) -> Value {
         },
         "state_dir": config.state_dir.to_string_lossy(),
         "draining": state.is_draining(),
+        "public": public_json(state),
         "slots": {"max": limits.max_runs, "free": state.slots.available_permits(),
             "per_key_default": crate::keys::default_key_runs(limits.max_runs)},
         "runs": runs,
@@ -534,7 +571,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
         });
     }
     let (sink, mut events) = mpsc::channel(64);
-    let meta = RunMeta { route: "selftest", protocol: "-", label: "admin".into(), key_id: None };
+    let meta = RunMeta { route: "selftest", protocol: "-", label: "admin".into(), key_id: None, public: false };
     if let Err(e) = run::start(state, &req, None, sink, meta, None, false).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }
@@ -690,6 +727,47 @@ mod tests {
         let long = "9".repeat(40);
         assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": long})).await["ok"], false);
         assert_eq!(handle(&state, &json!({"cmd": "nope"})).await["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn the_public_switch_is_read_and_set_through_the_channel() {
+        let mut config = crate::state::tests::config();
+        let state = Arc::new(crate::state::tests::state_with(config.clone()));
+        // No trusted proxy: said so, and the switch can still be set (it has no effect).
+        let v = handle(&state, &json!({"cmd": "public"})).await;
+        assert_eq!(
+            v["public"],
+            json!({"on": true, "configured": false, "trusted_proxies": [], "refused": 0, "runs": 0})
+        );
+        assert_eq!(status(&state)["public"]["configured"], false);
+        // With proxies.
+        config.trusted_proxies = vec!["172.21.0.2".parse().unwrap(), "::1".parse().unwrap()];
+        let state = Arc::new(crate::state::tests::state_with(config));
+        assert_eq!(
+            handle(&state, &json!({"cmd": "public"})).await["public"]["trusted_proxies"],
+            json!(["172.21.0.2", "::1"])
+        );
+        state.public.count_refusal();
+        let off = handle(&state, &json!({"cmd": "set_public", "on": false, "cancel_public": true})).await;
+        assert_eq!(
+            (off["ok"].as_bool(), off["public"]["on"].as_bool(), off["cancelled"].as_u64()),
+            (Some(true), Some(false), Some(0))
+        );
+        assert!(!state.public.is_on());
+        state.public.count_refusal();
+        assert_eq!(status(&state)["public"]["refused"], 1);
+        let on = handle(&state, &json!({"cmd": "set_public", "on": true})).await;
+        assert_eq!((on["public"]["on"].as_bool(), on["public"]["refused"].as_u64()), (Some(true), Some(0)));
+        // What is not plainly on or off changes nothing.
+        for bad in [
+            json!({"cmd": "set_public"}),
+            json!({"cmd": "set_public", "on": "off"}),
+            json!({"cmd": "set_public", "on": 0}),
+            json!({"cmd": "set_public", "on": false, "cancel_public": "yes"}),
+        ] {
+            assert_eq!(handle(&state, &bad).await["ok"], false, "{bad}");
+            assert!(state.public.is_on(), "{bad}");
+        }
     }
 
     /// One end of an admin connection: what the bridge answers to these lines, and whether it

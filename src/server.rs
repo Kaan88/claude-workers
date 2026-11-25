@@ -234,6 +234,15 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     let method = http::method_name(req.method());
     let route = Route::of(req.uri().path());
     let protocol = route.protocol(req.headers());
+    // A public request is one whose peer is a trusted proxy (the tunnel). With public access
+    // switched off it ends here, whatever it asks for: before the health routes, before a
+    // preflight, before the path, the key and the body are looked at, and without touching the
+    // lockout, the usage or any key. A direct request (the LAN, this machine) goes on.
+    let public = auth::is_trusted(peer.ip(), &state.config.trusted_proxies);
+    if public && !state.public.is_on() {
+        state.public.count_refusal();
+        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None);
+    }
     let cors = allowed_origin(&state.config.cors_origins, req.headers());
     let mut resp = if let (Some(origin), &Method::OPTIONS, false) = (&cors, req.method(), route == Route::Other) {
         // A preflight of a listed origin: the browser sends no key with it.
@@ -245,7 +254,7 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         h.insert("access-control-max-age", HeaderValue::from_static("600"));
         r
     } else {
-        let mut r = dispatch(&state, peer.ip(), route, protocol, req).await;
+        let mut r = dispatch(&state, peer.ip(), public, route, protocol, req).await;
         if let Some(origin) = &cors {
             r.headers_mut().insert("access-control-allow-origin", origin.clone());
             r.headers_mut().insert("access-control-expose-headers", HeaderValue::from_static(EXPOSED));
@@ -272,9 +281,32 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     http::logged(resp, "api", method, route.label(), start, label)
 }
 
+/// What a public request gets while public access is switched off: a 503 that says only that,
+/// in the form of the route's protocol for the API routes and as plain text for everything else
+/// (the health routes and unknown paths alike, so nothing is told about what the bridge serves).
+/// Not to be tried again (`x-should-retry: false`, no `retry-after`).
+fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
+    let message = crate::public::OFF_MESSAGE;
+    match route {
+        Route::Root | Route::Health | Route::Healthz | Route::Other => {
+            let mut resp = http::response(503, Some("text/plain"), Body::full(message));
+            resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+            resp
+        }
+        _ => {
+            let kind = match protocol {
+                Protocol::OpenAi(_) => "server_error",
+                Protocol::Anthropic(_) => "api_error",
+            };
+            error_response(protocol, 503, message, kind, "public_access_off", None, false)
+        }
+    }
+}
+
 async fn dispatch(
     state: &Arc<State>,
     ip: IpAddr,
+    public: bool,
     route: Route,
     protocol: Protocol,
     req: Request<Incoming>,
@@ -301,7 +333,14 @@ async fn dispatch(
     let config = &state.config;
     if auth::unnamed_proxy_seen(ip, req.headers(), &config.trusted_proxies) {
         // A proxy on this machine that the bridge was not told about. Said once.
-        if state.keys.required() {
+        if !config.trusted_proxies.is_empty() {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
+                 CF-Connecting-IP), but this machine is not one of the --trusted-proxy addresses: the header is \
+                 ignored and the request is a direct one (not public, and never locked out for wrong keys). If a \
+                 proxy runs on this machine, name its address with --trusted-proxy too"
+            ));
+        } else if state.keys.required() {
             log::line(format_args!(
                 "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
                  CF-Connecting-IP), but no --trusted-proxy is set: every client behind that proxy counts as this \
@@ -351,7 +390,7 @@ async fn dispatch(
             }
         }
     }
-    let mut resp = authorized(state, req, key, identity.clone(), route, protocol).await;
+    let mut resp = authorized(state, req, key, identity.clone(), public, route, protocol).await;
     resp.extensions_mut().insert(KeyLabel(identity.label));
     resp
 }
@@ -361,6 +400,7 @@ async fn authorized(
     req: Request<Incoming>,
     key: Option<Secret>,
     identity: Identity,
+    public: bool,
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
@@ -384,7 +424,7 @@ async fn authorized(
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
         (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
-            chat(state, req, key, identity, route, protocol).await
+            chat(state, req, key, identity, public, route, protocol).await
         }
         (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
         _ => not_allowed(protocol, route),
@@ -473,11 +513,12 @@ async fn chat(
     req: Request<Incoming>,
     key: Option<Secret>,
     identity: Identity,
+    public: bool,
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
     let mut meter = Some(Meter::new(state, &identity.label, NO_MODEL, route.shape_name()));
-    match answer(state, req, key, &identity, route, protocol, &mut meter).await {
+    match answer(state, req, key, (&identity, public), route, protocol, &mut meter).await {
         Ok(response) => response,
         Err(refusal) => {
             if let Some(meter) = meter.as_mut() {
@@ -516,7 +557,7 @@ async fn answer(
     state: &Arc<State>,
     req: Request<Incoming>,
     key: Option<Secret>,
-    identity: &Identity,
+    (identity, public): (&Identity, bool),
     route: Route,
     protocol: Protocol,
     meter: &mut Option<Meter>,
@@ -568,6 +609,7 @@ async fn answer(
                 },
                 label: identity.label.clone(),
                 key_id: identity.id.clone(),
+                public,
             };
             match run::start(state, &chat, key, sink, meta, key_cap, room_coming).await {
                 Ok(()) => started = true,
@@ -944,8 +986,24 @@ pub async fn run(config: Config) -> Result<(), String> {
         log::line(format_args!("{note}"));
     }
     let lockout = Lockout::new(limits.auth_failures, limits.lockout);
-    let parts =
-        Parts { public_addr, mcp_port: mcp_addr.port(), lockout, child_env, shutdown: stop_rx.clone(), keys, history };
+    // The public-access switch as it was left; a file that cannot be read leaves it off.
+    let (switch, public_broken) = crate::public::Switch::open(&config.state_dir);
+    if public_broken {
+        log::line(format_args!(
+            "WARNING: the public-access file in the state directory cannot be read; public access is OFF until it \
+             is switched on again (kweb-bridge public on)"
+        ));
+    }
+    let parts = Parts {
+        public_addr,
+        mcp_port: mcp_addr.port(),
+        lockout,
+        child_env,
+        shutdown: stop_rx.clone(),
+        keys,
+        history,
+        public: switch,
+    };
     let state = Arc::new(State::new(config, parts));
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
@@ -965,6 +1023,14 @@ pub async fn run(config: Config) -> Result<(), String> {
         Err(message) => log::line(format_args!("no admin channel: {message}")),
     }
     log::line(format_args!("tool endpoint on {mcp_addr} (loopback only)"));
+    if state.config.trusted_proxies.is_empty() {
+        if !state.public.is_on() {
+            log::line(format_args!("public access is switched off, but {}", crate::public::NOT_CONFIGURED));
+        }
+    } else {
+        let now = if state.public.is_on() { "ON" } else { "OFF: requests through the trusted proxy are refused" };
+        log::line(format_args!("public access (requests through a trusted proxy) is {now}"));
+    }
     log::line(format_args!(
         "kweb-bridge {} listening on http://{public_addr}/v1 ({key_note})",
         env!("CARGO_PKG_VERSION")

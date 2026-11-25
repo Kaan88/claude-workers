@@ -10,6 +10,7 @@ use tokio::sync::{watch, Semaphore};
 use crate::auth::Lockout;
 use crate::config::{Config, Limits};
 use crate::keys::KeyStore;
+use crate::public::Switch;
 use crate::run::Registry;
 use crate::usage::{History, Stats};
 
@@ -33,6 +34,8 @@ pub struct State {
     pub keys: KeyStore,
     pub stats: Stats,
     pub history: Mutex<History>,
+    /// Whether requests that come through a trusted proxy (the tunnel) are let in at all.
+    pub public: Switch,
     /// The limits in force; some can be changed while running (see `admin`).
     limits: RwLock<Arc<Limits>>,
     /// No new runs are started; waiting runs may still be continued.
@@ -48,6 +51,7 @@ pub struct Parts {
     pub shutdown: watch::Receiver<bool>,
     pub keys: KeyStore,
     pub history: History,
+    pub public: Switch,
 }
 
 impl State {
@@ -66,6 +70,7 @@ impl State {
             keys: parts.keys,
             stats: Stats::default(),
             history: Mutex::new(parts.history),
+            public: parts.public,
             limits: RwLock::new(Arc::new(limits)),
             draining: AtomicBool::new(false),
             config,
@@ -119,9 +124,13 @@ pub mod tests {
     }
 
     pub fn state() -> State {
+        state_with(config())
+    }
+
+    pub fn state_with(config: Config) -> State {
         let (_tx, rx) = watch::channel(false);
         State::new(
-            config(),
+            config,
             Parts {
                 public_addr: "127.0.0.1:1".parse().unwrap(),
                 mcp_port: 1,
@@ -130,6 +139,7 @@ pub mod tests {
                 shutdown: rx,
                 keys: KeyStore::new(vec![], None).unwrap(),
                 history: History::default(),
+                public: Switch::unsaved(true),
             },
         )
     }

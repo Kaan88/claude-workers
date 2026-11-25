@@ -33,6 +33,12 @@ USAGE
                                          the terminal panel: status, usage, keys, control, health
     kweb-bridge status [--state-dir <dir>] [--json]
     kweb-bridge usage [--state-dir <dir>] [--days <n>] [--json]
+    kweb-bridge public [status | on | off [--cancel]] [--state-dir <dir>]
+                                         the tunnel switch: whether requests that come through a
+                                         --trusted-proxy (the tunnel) are let in. Off refuses
+                                         them all with 503; the LAN and this machine are not
+                                         touched, nor the tunnel itself. --cancel also ends the
+                                         runs that came in through it. Kept across restarts.
     kweb-bridge keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
                                          [--routes chat,responses,completions,messages]
     kweb-bridge keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune
@@ -388,7 +394,7 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
         Some("keygen") => {
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
         }
-        Some(sub @ ("tui" | "status" | "usage" | "keys")) => {
+        Some(sub @ ("tui" | "status" | "usage" | "keys" | "public")) => {
             let sub = sub.to_string();
             args.remove(0);
             return Ok(Command::Ctl(sub, args));

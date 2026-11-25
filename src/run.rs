@@ -194,6 +194,8 @@ pub struct RunHandle {
     abort: Notify,
     /// Ended to make room for a new request.
     evict: Notify,
+    /// Set when the operator ends the run (the admin channel's cancel, or the tunnel switch).
+    cancelled: AtomicBool,
     /// Set (with the parked turn taken) when the run is being ended to make room: a follow-up
     /// for it then starts a fresh run instead of being refused.
     evicted: AtomicBool,
@@ -213,6 +215,8 @@ pub struct RunMeta {
     pub label: String,
     /// The named key's id.
     pub key_id: Option<String>,
+    /// It was started by a public request: one that came through a trusted proxy (the tunnel).
+    pub public: bool,
 }
 
 /// A live run as the status shows it.
@@ -258,6 +262,12 @@ impl RunHandle {
 
     /// Ends the run (a refused follow-up).
     pub fn abort(&self) {
+        self.abort.notify_one();
+    }
+
+    /// Ends the run because the operator said so; its end is logged as that.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         self.abort.notify_one();
     }
 
@@ -399,11 +409,25 @@ impl Registry {
     pub fn cancel(&self, prefix: &str) -> bool {
         match self.named(prefix).as_slice() {
             [one] => {
-                one.abort();
+                one.cancel();
                 true
             }
             _ => false,
         }
+    }
+
+    /// How many live runs were started by public requests.
+    pub fn public_count(&self) -> usize {
+        self.inner().runs.values().filter(|h| h.meta.public).count()
+    }
+
+    /// Ends every run that was started by a public request, and no other. Returns how many.
+    pub fn cancel_public(&self) -> usize {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().filter(|h| h.meta.public).cloned().collect();
+        for run in &runs {
+            run.cancel();
+        }
+        runs.len()
     }
 
     /// How many runs wait for tool results.
@@ -748,6 +772,7 @@ pub async fn start(
         abort: Notify::new(),
         evict: Notify::new(),
         evicted: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
         meta,
         started: Instant::now(),
     });
@@ -836,6 +861,8 @@ enum End {
     Stalled,
     /// The CLI wrote a line longer than the bridge reads.
     LineTooLong,
+    /// The operator ended it.
+    Cancelled,
 }
 
 impl End {
@@ -855,6 +882,7 @@ impl End {
             End::Internal => "internal failure",
             End::Stalled => "the client stopped reading",
             End::LineTooLong => "the CLI wrote a line longer than the bridge reads",
+            End::Cancelled => "cancelled by the operator",
         }
     }
 }
@@ -1304,6 +1332,11 @@ impl Actor {
             (End::ClientGone, Some(why)) => why,
             (end, _) => end,
         };
+        // An abort is a follow-up that did not match, unless the operator asked for it.
+        let end = match end {
+            End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
+            end => end,
+        };
         self.state.registry.remove_run(&self.handle);
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),
@@ -1521,7 +1554,14 @@ mod tests {
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
-            meta: RunMeta { route: "chat", protocol: "openai", label: "phone".into(), key_id: Some("k1".into()) },
+            cancelled: AtomicBool::new(false),
+            meta: RunMeta {
+                route: "chat",
+                protocol: "openai",
+                label: "phone".into(),
+                key_id: Some("k1".into()),
+                public: false,
+            },
             started: Instant::now(),
         })
     }
@@ -1693,6 +1733,7 @@ mod tests {
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             meta,
             started: Instant::now(),
         });
@@ -1703,6 +1744,49 @@ mod tests {
         assert!(theirs.parked().is_some() && !theirs.evicted.load(Ordering::SeqCst));
         assert!(registry.evict_longest_parked_of("k1").is_none(), "nothing of k1 waits any more");
         assert_eq!(registry.parked_count(), 1);
+    }
+
+    #[test]
+    fn only_public_runs_are_cancelled_with_the_switch() {
+        let registry = Registry::default();
+        let direct = handle("haiku", None);
+        registry.insert_run(&direct, None);
+        let public = |id: &str| {
+            let h = handle("haiku", None);
+            let meta = RunMeta { public: true, ..h.meta.clone() };
+            let run = Arc::new(RunHandle {
+                run_id: id.into(),
+                secret: Secret::new("s".into()),
+                model: "haiku".into(),
+                key: None,
+                tools: vec![],
+                mcp_tx: mpsc::channel(1).0,
+                follow_tx: mpsc::channel(1).0,
+                parked: Mutex::new(None),
+                abort: Notify::new(),
+                evict: Notify::new(),
+                evicted: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                meta,
+                started: Instant::now(),
+            });
+            registry.insert_run(&run, None);
+            run
+        };
+        let (a, b) = (public("public-a"), public("public-b"));
+        assert_eq!(registry.public_count(), 2);
+        assert_eq!(registry.cancel_public(), 2);
+        // The two public runs were told to end (the notice is waiting for them); the direct one was not.
+        let told = |h: &Arc<RunHandle>| {
+            use std::future::Future;
+            let mut notified = std::pin::pin!(h.abort.notified());
+            let waker = std::task::Waker::noop();
+            notified.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_ready()
+        };
+        assert!(told(&a) && told(&b));
+        assert!(!told(&direct));
+        let empty = Registry::default();
+        assert_eq!((empty.public_count(), empty.cancel_public()), (0, 0));
     }
 
     #[tokio::test]

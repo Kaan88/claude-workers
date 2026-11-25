@@ -22,6 +22,8 @@ pub struct Opts {
     pub state_dir: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub json: bool,
+    /// `public off --cancel`: also end the runs that came in public.
+    pub cancel: bool,
     pub days: Option<usize>,
     pub expires_days: Option<u64>,
     pub max_runs: Option<usize>,
@@ -48,6 +50,7 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--state-dir" => o.state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--keys" => o.keys = Some(PathBuf::from(value("--keys")?)),
             "--json" => o.json = true,
+            "--cancel" => o.cancel = true,
             "--days" => o.days = Some(number(value("--days")?, "--days")?.clamp(1, 400) as usize),
             "--expires" => {
                 let days = number(value("--expires")?, "--expires")?;
@@ -90,6 +93,7 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
         "status" => status(&o),
         "usage" => usage(&o),
         "keys" => keys(&o),
+        "public" => public(&o),
         "tui" => crate::tui::run(&o),
         _ => Err("unknown command".into()),
     });
@@ -206,6 +210,9 @@ pub fn status_text(v: &Value) -> String {
         keys["named_live"].as_u64().unwrap_or(0),
         keys["file"].as_str().map(|f| format!(" in {f}")).unwrap_or_default()
     );
+    if v["public"].is_object() {
+        out += &public_text(&v["public"]);
+    }
     for run in v["runs"].as_array().into_iter().flatten() {
         let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();
         out += &format!(
@@ -223,6 +230,85 @@ pub fn status_text(v: &Value) -> String {
         out += &format!("errors: {}\n", list.join(", "));
     }
     out
+}
+
+/// The tunnel switch as a line of text, from the status' `public` object.
+pub fn public_text(p: &Value) -> String {
+    let on = p["on"] == true;
+    let word = if on { "ON" } else { "OFF" };
+    if p["configured"] != true {
+        return format!("tunnel: {word}, but {} (the switch has no effect)\n", crate::public::NOT_CONFIGURED);
+    }
+    let proxies: Vec<&str> = p["trusted_proxies"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let through = proxies.join(", ");
+    let runs = p["runs"].as_u64().unwrap_or(0);
+    if on {
+        format!("tunnel: ON, public requests (through {through}) are let in; {runs} public runs now\n")
+    } else {
+        format!(
+            "tunnel: OFF, public requests (through {through}) are refused: {} since the switch; {runs} public runs \
+             still going\n",
+            p["refused"].as_u64().unwrap_or(0)
+        )
+    }
+}
+
+/// `kweb-bridge public [status|on|off] [--cancel]`: the tunnel switch. A running bridge is asked
+/// over the admin channel and switches at once. When none runs, the file in the state directory
+/// is read or written (under the lock a running bridge would hold), for the next start.
+fn public(o: &Opts) -> Result<String, String> {
+    let dir = o.state_dir()?;
+    let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
+    let set = match words.as_slice() {
+        [] | ["status"] => None,
+        ["on"] => Some(true),
+        ["off"] => Some(false),
+        _ => return Err("public takes: status, on, off [--cancel]".into()),
+    };
+    if o.cancel && set != Some(false) {
+        return Err("--cancel goes with `public off`".into());
+    }
+    let request = match set {
+        None => json!({"cmd": "public"}),
+        Some(on) => json!({"cmd": "set_public", "on": on, "cancel_public": o.cancel}),
+    };
+    match Client::new(&dir).and_then(|c| c.call(request)) {
+        Ok(v) if o.json => Ok(format!("{:#}\n", v["public"])),
+        Ok(v) => {
+            let mut text = public_text(&v["public"]);
+            if let Some(n) = v["cancelled"].as_u64().filter(|_| o.cancel) {
+                text += &format!("{n} public runs were cancelled\n");
+            }
+            Ok(text)
+        }
+        Err(_) => {
+            // No bridge answers. If one holds the directory all the same, the file is its own.
+            let _lock = keys::lock_file(&dir.join("bridge.lock"), None)?.ok_or(
+                "a bridge is running with this state directory but does not answer on its admin channel; \
+                 nothing was changed",
+            )?;
+            let path = dir.join(crate::public::FILE);
+            if let Some(on) = set {
+                crate::public::write(&path, on).map_err(|_| "the public-access file cannot be written".to_string())?;
+            }
+            let (on, broken) = match crate::public::read(&path) {
+                Ok(on) => (on, ""),
+                Err(crate::public::Unreadable) => (
+                    false,
+                    " (the file cannot be read, which counts as off; `public on` or `public off` writes it anew)",
+                ),
+            };
+            if o.json {
+                return Ok(format!("{:#}\n", json!({"on": on, "running": false})));
+            }
+            let word = if on { "ON" } else { "OFF" };
+            let cancel = if o.cancel { "No bridge runs, so there are no runs to cancel.\n" } else { "" };
+            Ok(format!(
+                "tunnel: {word}{broken}\nNo bridge answers; this is the state the next start takes from {}.\n{cancel}",
+                path.display()
+            ))
+        }
+    }
 }
 
 fn status(o: &Opts) -> Result<String, String> {
@@ -494,6 +580,75 @@ mod tests {
         assert_eq!(u["total"]["requests"], 0);
         assert!(usage_text(&u).contains("total"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_tunnel_switch_works_on_the_file_when_no_bridge_runs() {
+        let dir = std::env::temp_dir().join(format!("kweb-ctl-public-{}", crate::secret::random_hex(6).unwrap()));
+        let base = |words: &[&str]| {
+            let mut o = opts(words);
+            o.state_dir = Some(dir.clone());
+            o
+        };
+        // Nothing yet: on.
+        let status = super::public(&base(&[])).unwrap();
+        assert!(status.starts_with("tunnel: ON\n") && status.contains("No bridge answers"), "{status}");
+        assert!(!dir.join(crate::public::FILE).exists(), "asking writes nothing");
+        // Off is written for the next start, and read back.
+        let off = super::public(&base(&["off", "--cancel"])).unwrap();
+        assert!(off.starts_with("tunnel: OFF\n") && off.contains("no runs to cancel"), "{off}");
+        assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Ok(false));
+        assert!(super::public(&base(&["status"])).unwrap().starts_with("tunnel: OFF"));
+        assert_eq!(
+            super::public(&base(&["status", "--json"])).unwrap().replace([' ', '\n'], ""),
+            r#"{"on":false,"running":false}"#
+        );
+        assert!(super::public(&base(&["on"])).unwrap().starts_with("tunnel: ON"));
+        assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Ok(true));
+        // A file that cannot be read counts as off, and says how to mend it.
+        std::fs::write(dir.join(crate::public::FILE), "{").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(crate::public::FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let broken = super::public(&base(&[])).unwrap();
+        assert!(broken.starts_with("tunnel: OFF (the file cannot be read"), "{broken}");
+        // Mistakes change nothing.
+        assert!(super::public(&base(&["on", "--cancel"])).unwrap_err().contains("public off"));
+        assert!(super::public(&base(&["maybe"])).is_err());
+        assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Err(crate::public::Unreadable));
+        // A bridge that holds the directory but does not answer: its file is left alone.
+        let held = keys::lock_file(&dir.join("bridge.lock"), None).unwrap().unwrap();
+        assert!(super::public(&base(&["on"])).unwrap_err().contains("nothing was changed"));
+        assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Err(crate::public::Unreadable));
+        drop(held);
+        assert!(super::public(&base(&["on"])).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_tunnel_line_says_what_is_so() {
+        let p = |on: bool, proxies: Value, refused: u64, runs: u64| {
+            let configured = !proxies.as_array().unwrap().is_empty();
+            public_text(
+                &json!({"on": on, "configured": configured, "trusted_proxies": proxies, "refused": refused, "runs": runs}),
+            )
+        };
+        assert_eq!(
+            p(true, json!(["172.21.0.2"]), 0, 2),
+            "tunnel: ON, public requests (through 172.21.0.2) are let in; 2 public runs now\n"
+        );
+        let off = p(false, json!(["172.21.0.2", "::1"]), 7, 1);
+        assert!(
+            off.starts_with("tunnel: OFF, public requests (through 172.21.0.2, ::1) are refused: 7 since"),
+            "{off}"
+        );
+        for on in [true, false] {
+            let none = p(on, json!([]), 0, 0);
+            assert!(none.contains("no trusted proxy configured, nothing is public"), "{none}");
+            assert!(none.contains("no effect"));
+        }
     }
 
     #[test]

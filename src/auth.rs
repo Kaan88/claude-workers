@@ -49,12 +49,22 @@ fn header_ip(text: &str) -> Option<IpAddr> {
     })
 }
 
+/// Whether an address is one of the `--trusted-proxy` addresses (in either one's plain form).
+/// A request whose peer is one came through the proxy or tunnel in front of the bridge: it is
+/// what the lockout reads the client header from, and what the public-access switch calls a
+/// public request. Only the peer of the connection counts, never a header: a request that
+/// carries `CF-Connecting-IP` from any other address is a direct request.
+pub fn is_trusted(ip: IpAddr, trusted: &[IpAddr]) -> bool {
+    let ip = canonical(ip);
+    trusted.iter().any(|t| canonical(*t) == ip)
+}
+
 /// The address the lockout counts a request against: the peer, or, when the peer is a trusted
 /// proxy, the client the proxy names (never read from any other peer). None: the request is not
 /// counted at all (a loopback peer that is not a trusted proxy: the bridge's own machine).
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: ClientIpHeader) -> Option<IpAddr> {
     let peer = canonical(peer);
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| canonical(*t) == *ip);
+    let is_trusted = |ip: &IpAddr| is_trusted(*ip, trusted);
     if !is_trusted(&peer) {
         return (!peer.is_loopback()).then_some(peer);
     }
@@ -99,7 +109,7 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: 
 pub fn unnamed_proxy_seen(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);
     let peer = canonical(peer);
-    if !peer.is_loopback() || trusted.iter().any(|t| canonical(*t) == peer) {
+    if !peer.is_loopback() || is_trusted(peer, trusted) {
         return false;
     }
     if !["x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h)) {
@@ -316,6 +326,29 @@ mod tests {
         let lock = Lockout::new(1, Duration::from_secs(60));
         lock.failure(ip("::ffff:10.1.2.3"));
         assert!(lock.is_locked(ip("10.1.2.3")));
+    }
+
+    #[test]
+    fn only_the_peer_makes_a_request_one_from_a_proxy() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let proxies = [ip("172.21.0.2"), ip("::ffff:10.0.0.9"), ip("2001:db8::1")];
+        // Each of several proxies, in either form of its address.
+        for peer in ["172.21.0.2", "::ffff:172.21.0.2", "10.0.0.9", "::ffff:10.0.0.9", "2001:db8::1"] {
+            assert!(is_trusted(ip(peer), &proxies), "{peer}");
+        }
+        // The LAN, this machine, the proxy's neighbours and its gateway are not the proxy.
+        for peer in ["192.168.1.20", "127.0.0.1", "::1", "172.21.0.1", "172.21.0.3", "2001:db8::2", "::ffff:127.0.0.1"]
+        {
+            assert!(!is_trusted(ip(peer), &proxies), "{peer}");
+        }
+        assert!(!is_trusted(ip("172.21.0.2"), &[]), "no proxy configured: nothing comes from one");
+        // A header never makes a peer a proxy: the same peers with the proxy's own header.
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9, 172.21.0.2"));
+        let cf = ClientIpHeader::CfConnectingIp;
+        assert_eq!(client_ip(ip("192.168.1.20"), &h, &proxies, cf), Some(ip("192.168.1.20")));
+        assert_eq!(client_ip(ip("172.21.0.2"), &h, &proxies, cf), Some(ip("203.0.113.9")));
     }
 
     #[test]
