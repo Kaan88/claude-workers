@@ -26,7 +26,7 @@ fn models_are_listed() {
     assert_eq!(resp.status, 200);
     let ids: Vec<String> =
         resp.json()["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
-    assert_eq!(ids, ["default", "haiku", "sonnet", "opus", "claude-haiku-5-5"]);
+    assert_eq!(ids, ["default", "haiku", "sonnet", "opus", "fable", "claude-haiku-5-5"]);
     assert_eq!(resp.json()["object"], "list");
     // The public port never serves the MCP endpoint.
     assert_eq!(bridge.request("POST", "/mcp/abc", None, Some("{}")).status, 404);
