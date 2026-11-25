@@ -16,10 +16,11 @@ service, and each default is looser than the app's own limit of the same kind.
 | Route | What |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions: streamed or whole, tools, images, `usage` (also `stream_options.include_usage`), `reasoning_effort`, `max_tokens`, `stop`, `response_format`, `tool_choice`, `parallel_tool_calls` |
-| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage`, `output_config.effort`, `max_tokens`, `stop_sequences`, `tool_choice`; key as `x-api-key` |
+| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage` (with the cache fields), `output_config.effort`, `max_tokens`, `stop_sequences`, `tool_choice`, `system` as text or text blocks, system messages between turns; a `request-id` header (below) |
+| `POST /v1/messages/count_tokens` | an **estimate** of the input tokens, `{"input_tokens": n}`, marked by the header `kweb-token-count: estimate`; runs nothing (below) |
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
-| `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `display_name`, effort capabilities and `has_more`) |
+| `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `type`, `display_name`, `created_at`, effort capabilities, `has_more`, `first_id`, `last_id`); pages with `limit`, `after_id`, `before_id` |
 | `GET /health` | `204`, no body, no key needed |
 | `GET /healthz` | `200` with the text `ok`, no key needed (for checkers that want a body) |
 
@@ -154,10 +155,63 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   An origin not on the list gets no CORS header at all, never a reflected one. No
   `Allow-Credentials`: the key goes in a header, not a cookie. The key is still required on
   every real request.
-- **Errors** of the OpenAI route have OpenAI's form, `{"error": {"message", "type", "param",
-  "code"}}` (for example `code: "model_not_found", param: "model"`); the Messages route has
-  Anthropic's, `{"type": "error", "error": {"type", "message"}}`. A model the bridge does not
-  offer is a 404, as with both services.
+- **Errors** of the OpenAI routes have OpenAI's form, `{"error": {"message", "type", "param",
+  "code"}}` (for example `code: "model_not_found", param: "model"`); the Messages routes have
+  Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's
+  error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
+  `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
+  model the bridge does not offer is a 404, as with both services.
+- **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
+  `ANTHROPIC_BASE_URL`, Open WebUI, LibreChat and Continue send):
+  - Headers: the key as `x-api-key` or `Authorization: Bearer`; `anthropic-version` and
+    `anthropic-beta` are accepted whatever they say and change nothing (an unknown beta is not
+    an error); a query such as Claude Code's `?beta=true` is ignored. Every answer of the
+    Messages routes, and of the models routes when the request has `anthropic-version` or
+    `x-api-key`, carries a `request-id` header (`req_` and 24 hex digits), and its error bodies
+    name the same id.
+  - `system`: a string or text blocks; `cache_control` anywhere is accepted and not used (the
+    CLI does its own caching, which the usage's `cache_creation_input_tokens` and
+    `cache_read_input_tokens` report). A message with role `system` between the turns (Claude
+    Code sends them) joins the system prompt; one after tool results does not keep the
+    follow-up from continuing its waiting run, which keeps the system prompt it started with.
+  - Accepted and not used: `temperature`, `top_p`, `top_k`, `metadata`, `service_tier`,
+    `thinking` (enabled, adaptive or disabled; the CLI decides), `context_management`,
+    `container`, earlier `thinking` and `redacted_thinking` blocks. `output_config.effort` is
+    used (above).
+  - **Thinking is not passed on**: the CLI receives the model's thinking with its text left out
+    (an empty `thinking` block with a signature, as checked on CLI 2.1.330), and a signature is
+    useful only to the service that made it, while the next request goes through the bridge
+    again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
+    stream has no `thinking_delta` or `signature_delta` events.
+  - `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence` set),
+    `tool_use`, or `refusal` when the model's last turn ended so (the OpenAI routes say
+    `content_filter`, the Responses route `incomplete` with `incomplete_details.reason:
+    "content_filter"`).
+  - Streaming sends the API's events: `message_start` (its usage is zero; the whole usage
+    comes in `message_delta`), `content_block_start` / `content_block_delta` (`text_delta`,
+    and `input_json_delta` with a call's input whole) / `content_block_stop` per block,
+    `message_delta` with `stop_reason`, `stop_sequence` and `usage`, `message_stop`, `ping`
+    every `--heartbeat` seconds, and `error` on a failure.
+  - Refused with a 400 in plain words: `document` blocks (PDFs and text files), image `url` and
+    `file` sources, images inside `tool_result`, server tools (`web_search_...`,
+    `code_execution_...`, any tool with a `type` other than `custom`) and `mcp_servers`, a
+    conversation that ends with an assistant turn (prefill: the CLI cannot continue a given
+    answer).
+  - **`count_tokens`** reads and checks the request as `/v1/messages` does (the same refusals)
+    and starts nothing: the CLI has no way to count tokens without a model call. The answer is
+    the bridge's estimate: about four characters a token, a few tokens per message and tool, and
+    1600 per image (the figure for the largest image the API takes unscaled, so it errs high).
+    It leaves out the CLI's own system prompt (a few thousand tokens, mostly cached), which the
+    usage of a real answer includes. The header `kweb-token-count: estimate` says so.
+  - **Models**: one form for both kinds of client (OpenAI's `object`, `created`, `owned_by` and
+    the Models API's `type: "model"`, `display_name`, `created_at`). `limit` (1 to 1000),
+    `after_id` and `before_id` page as the Models API does; a request with `anthropic-version` or
+    `x-api-key` gets 20 a page by default (as from Anthropic), any other all of them. An id that
+    is not offered gives an empty page; `limit` out of range, or both ids, is a 400.
+  - **Claude Code** works pointed at the bridge (`ANTHROPIC_BASE_URL=http://<address>:<port>`,
+    `ANTHROPIC_API_KEY=<the bridge's key>`), its own tools included: they reach Claude Code as
+    tool calls and it runs them. It names full model ids (for example `claude-haiku-5-5`), so
+    offer them with `--model`. Every turn is then a CLI run on the bridge's machine.
 
 ## Safety model
 
@@ -293,8 +347,9 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
 - **Images in tool results**: the result goes to the CLI as the MCP tool's text.
-- **Embeddings, audio, image generation, files, fine-tuning, assistants, batches**: the CLI
-  cannot do them.
+- **Embeddings, audio, image generation, files, fine-tuning, assistants, batches, skills, the
+  Admin API**: the CLI cannot do them, or they need state the bridge does not keep.
+- **A real token count**: only a model call can count (above).
 - **Stored state in the Responses API** (`previous_response_id`, conversations, `GET` or
   `DELETE /v1/responses/<id>`, background responses): the bridge keeps nothing of a request or an
   answer once it is sent.
