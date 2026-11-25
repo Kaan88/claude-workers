@@ -402,6 +402,110 @@ up yet at boot), stops it with SIGTERM (every run is ended and its process waite
 control group is killed after 30 s), and reads an optional `~/.config/kweb-bridge/env`
 (chmod 600) for `ANTHROPIC_API_KEY=...`.
 
+## Operating it
+
+### Named keys
+
+`--key-file` with one plain key (or a few, one per line) keeps working. For several clients,
+named keys are easier to manage:
+
+```
+kweb-bridge keys new phone --max-runs 1 --routes chat,responses
+kweb-bridge keys new claude-code --models sonnet,opus --expires 90
+kweb-bridge keys list
+kweb-bridge keys rotate phone       # a new key for the label; the old one is revoked
+kweb-bridge keys revoke claude-code
+kweb-bridge --keys ~/.config/kweb-bridge/keys.json --host 192.168.1.3
+```
+
+- A key looks like `kweb_<id>_<secret>`. It is printed once, by `keys new` or `keys rotate`,
+  and never again.
+- The file (default `~/.config/kweb-bridge/keys.json`, or `%APPDATA%\kweb-bridge\keys.json`;
+  `--keys` names another) holds only a random salt and `SHA-256(salt || secret)` per key. A
+  presented key is checked in constant time. The file is written atomically, mode 600 in a 700
+  directory, and refused when group or others can read it.
+- Per key you can set an expiry in days, at most N runs at once (`--max-runs`), the models it
+  may name (`--models`), and the routes it may use (`--routes`: chat, responses, completions,
+  messages).
+  - A request outside them is refused with 403 (wrong model or route) or 429 (too many runs).
+  - These limits only narrow what the bridge allows; they never widen it.
+- The bridge reads the file again within 2 s of a change. It also reads it at once when a
+  `keys` command reaches it over the admin channel.
+  - No restart is needed and running runs go on. A revoked key's next request is refused.
+  - A file that turns invalid is ignored with a log line, and the last good keys stay.
+- The serving bridge reads named keys only from `--keys`. It never picks up a default file by
+  itself, so a key file lying around cannot change who may connect.
+- The request log and the lockout line name the key's label (`key=phone`), never the key. A
+  key from `--key-file` shows as `key-file`.
+
+### Usage
+
+The bridge counts, per key label, model, route, day (400 days) and hour (48 hours):
+- requests, new runs and errors;
+- input, output, cache-read and cache-creation tokens;
+- time.
+
+The counts are never content, and they are bounded (at most 20 000 rows). They are kept in
+`<state dir>/usage.json`:
+- the default state dir is `~/.local/state/kweb-bridge`, or `%LOCALAPPDATA%\kweb-bridge`;
+- the file is written atomically, mode 600, every minute and at shutdown;
+- a hard kill loses at most the last minute.
+
+`kweb-bridge usage [--days N] [--json]` asks the running bridge. When none answers, it reads
+the file.
+
+### Admin channel and status
+
+A running bridge opens an admin channel in its state dir:
+- **Unix:** a Unix socket `admin.sock`, mode 600.
+- **Windows:** a listener on 127.0.0.1 at a random port that refuses any other peer.
+
+Either way, `admin.json` (mode 600 on Unix; on Windows it relies on the per-user ACL of
+`%LOCALAPPDATA%`) holds the endpoint and a fresh random token. The token is compared in
+constant time on every request. A wrong token waits and is refused.
+
+What the channel can do:
+- It serves status, usage, the log tail, live limits, drain, cancel a run, end waiting runs, a
+  keys reload, the CLI's version and a small self-test.
+- It shows no content and no key. Runs are named by an 8-character id, model, route, protocol,
+  key label and age.
+- It is separate from the HTTP port and gives network clients nothing new.
+
+`kweb-bridge status [--json]` prints the status. Use the same `--state-dir` as the bridge.
+
+Limits that can change while the bridge runs apply to new runs:
+- `max-runs`, `max-messages`, `max-tools`, `max-calls`, `max-rounds`, `max-images`;
+- `output-tokens`, `ignore-max-tokens-from`;
+- `followup-timeout`, `run-timeout`, `heartbeat`.
+
+The rest (sizes, addresses, keys, lockout) need a restart.
+
+Draining refuses new runs with 503 while follow-ups of running ones go on.
+
+### The terminal panel
+
+`kweb-bridge tui [--state-dir <dir>] [--keys <path>]` works in any terminal, over ssh too, on
+Linux and Windows. It has six tabs:
+
+1. **Status:** runs, slots, waiting runs, 429s, errors by kind, runs by model. `c` cancels a
+   run, `e` ends a waiting run, `E` ends all waiting runs, `d` drains.
+2. **Usage:** grouped by key, model, route, day or hour (up/down). `w` changes the window.
+3. **Keys:** `n` makes a key. Give a label and optionally the same options as `keys new`. The
+   key is shown once, in a popup. `r` revokes a key and `o` rotates it.
+4. **Control:** the live limits. Enter changes one.
+5. **Health:** the CLI's version and login (`v`), and a tiny haiku test (`t`). `T` runs a tool
+   round trip, which also checks the tool use id. The tab also shows connection snippets for
+   OpenAI clients, Anthropic clients and Claude Code, and the effective config.
+6. **Log:** the bridge's recent log lines (the last 1000).
+
+Every action that changes something asks for a `y` first.
+
+The Keys and Usage tabs work from the files when no bridge runs. Without `--keys`, the panel
+manages the file the running bridge uses.
+
+`kweb-bridge check <options>` validates options (and a config file) and prints the config they
+make, without any secret.
+
 ## Left out on purpose
 
 - **TLS.** rustls needs a crypto backend (ring or aws-lc) that is built from C for the target,
