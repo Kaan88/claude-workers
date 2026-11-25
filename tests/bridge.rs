@@ -1216,7 +1216,10 @@ fn the_responses_api_refuses_state_and_limits_tokens() {
         "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
     );
     let hosted = responses(&bridge, Some(KEY), &json!({"input": "hi", "tools": [{"type": "web_search"}]}));
-    assert_eq!(hosted.json()["error"]["message"], "only function tools are supported");
+    assert_eq!(
+        hosted.json()["error"]["message"],
+        "only the client's own tools are supported (no hosted or server tools)"
+    );
     assert_eq!(responses(&bridge, None, &json!({"input": "hi"})).status, 401);
     let cut = responses(&bridge, Some(KEY), &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8}));
     let v = cut.json();
@@ -1333,4 +1336,218 @@ fn cors_is_off_unless_an_origin_is_listed_and_never_reflects_another() {
     assert_eq!(resp.status, 204);
     assert!(resp.head.to_ascii_lowercase().contains("access-control-allow-origin: *"));
     assert!(on.records().is_empty() && any.records().is_empty());
+}
+
+fn header<'a>(resp: &'a Resp, name: &str) -> Option<&'a str> {
+    resp.head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn anthropic_headers(key: Option<&str>) -> String {
+    let mut h =
+        String::from("anthropic-version: 2023-06-01\r\nanthropic-beta: some-future-beta-2099-01-01,another\r\n");
+    if let Some(k) = key {
+        h.push_str(&format!("x-api-key: {k}\r\n"));
+    }
+    h
+}
+
+#[test]
+fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
+    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
+    let body = json!({"model": "haiku", "max_tokens": 1024, "messages": [{"role": "user", "content": "Say hello"}],
+        "system": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+        "metadata": {"user_id": "u-1"}, "temperature": 0.5, "top_k": 3,
+        "thinking": {"type": "enabled", "budget_tokens": 1024}});
+    let ok = request_with(
+        bridge.addr,
+        "POST",
+        "/v1/messages?beta=true",
+        &anthropic_headers(Some(KEY)),
+        Some(&body.to_string()),
+    );
+    assert_eq!(ok.status, 200);
+    let id = header(&ok, "request-id").expect("request-id").to_string();
+    assert!(id.starts_with("req_") && id.len() == 28, "{id}");
+    assert_eq!(ok.json()["content"][0]["text"], "Hello from the fake CLI.");
+    let record = &bridge.wait_records(1)[0];
+    assert!(record["system"].as_str().unwrap().starts_with("Be brief."));
+
+    let streamed = json!({"model": "haiku", "max_tokens": 1024, "stream": true,
+        "messages": [{"role": "user", "content": "Say hello"}]});
+    let s =
+        request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some(&streamed.to_string()));
+    assert!(header(&s, "request-id").is_some_and(|other| other != id));
+
+    for (resp, status, kind) in [
+        (
+            request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(None), Some(&body.to_string())),
+            401,
+            "authentication_error",
+        ),
+        (
+            request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some("{not json")),
+            400,
+            "invalid_request_error",
+        ),
+        (
+            request_with(
+                bridge.addr,
+                "POST",
+                "/v1/messages",
+                &anthropic_headers(Some(KEY)),
+                Some(&json!({"model": "claude-unknown", "messages": [user("x")]}).to_string()),
+            ),
+            404,
+            "not_found_error",
+        ),
+        (
+            request_with(bridge.addr, "GET", "/v1/messages", &anthropic_headers(Some(KEY)), None),
+            405,
+            "invalid_request_error",
+        ),
+    ] {
+        assert_eq!(resp.status, status, "{}", resp.body);
+        let v = resp.json();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], kind);
+        assert_eq!(v["request_id"].as_str(), header(&resp, "request-id"), "{}", resp.head);
+    }
+    // The OpenAI routes keep OpenAI's form and no request-id.
+    let openai = bridge.request("POST", "/v1/chat/completions", None, Some("{}"));
+    assert!(openai.json()["error"]["code"].is_string());
+    assert!(header(&openai, "request-id").is_none());
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn count_tokens_gives_a_marked_estimate_and_runs_nothing() {
+    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
+    let count = |body: &Value, key: Option<&str>| {
+        request_with(bridge.addr, "POST", "/v1/messages/count_tokens", &anthropic_headers(key), Some(&body.to_string()))
+    };
+    let short = json!({"model": "haiku", "messages": [{"role": "user", "content": "Hello, Claude"}]});
+    let resp = count(&short, Some(KEY));
+    assert_eq!(resp.status, 200);
+    assert_eq!(header(&resp, "kweb-token-count"), Some("estimate"));
+    assert!(header(&resp, "request-id").is_some());
+    let small = resp.json()["input_tokens"].as_u64().unwrap();
+    assert!(small > 0 && small < 30, "{small}");
+    let mut long = short.clone();
+    long["system"] = json!("You are a careful assistant. ".repeat(40));
+    long["tools"] = anthropic_tools();
+    let big = count(&long, Some(KEY)).json()["input_tokens"].as_u64().unwrap();
+    assert!(big > small + 250, "{big}");
+    assert_eq!(count(&short, None).status, 401);
+    let remote = json!({"model": "haiku", "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]});
+    let refused = count(&remote, Some(KEY));
+    assert_eq!((refused.status, refused.json()["error"]["type"].as_str()), (400, Some("invalid_request_error")));
+    assert!(bridge.records().is_empty(), "count_tokens never starts the CLI");
+}
+
+#[test]
+fn the_models_list_pages_for_anthropic_clients() {
+    let names: Vec<String> = (0..25).map(|i| format!("extra-{i:02}")).collect();
+    let mut args: Vec<&str> = Vec::new();
+    for n in &names {
+        args.extend(["--model", n.as_str()]);
+    }
+    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
+    let get = |path: &str, headers: &str| request_with(bridge.addr, "GET", path, headers, None);
+    let anthropic = anthropic_headers(Some(KEY));
+    let first = get("/v1/models", &anthropic);
+    assert!(header(&first, "request-id").is_some());
+    let v = first.json();
+    assert_eq!(v["data"].as_array().unwrap().len(), 20, "Anthropic's default page");
+    assert_eq!((v["has_more"].as_bool(), v["first_id"].as_str()), (Some(true), Some("default")));
+    assert_eq!(v["data"][0]["type"], "model");
+    assert!(v["data"][0]["created_at"].is_string() && v["data"][0]["display_name"].is_string());
+    let last_id = v["last_id"].as_str().unwrap().to_string();
+    let rest = get(&format!("/v1/models?after_id={last_id}&limit=100"), &anthropic).json();
+    assert_eq!(rest["data"].as_array().unwrap().len(), 10);
+    assert_eq!(rest["has_more"], false);
+    let back = get(&format!("/v1/models?before_id={}&limit=2", rest["first_id"].as_str().unwrap()), &anthropic).json();
+    assert_eq!(back["last_id"].as_str(), Some(last_id.as_str()));
+    let bad = get("/v1/models?limit=0", &anthropic);
+    assert_eq!((bad.status, bad.json()["type"].as_str()), (400, Some("error")));
+    assert_eq!(get("/v1/models/extra-03", &anthropic).json()["id"], "extra-03");
+    let missing = get("/v1/models/claude-nope", &anthropic);
+    assert_eq!((missing.status, missing.json()["error"]["type"].as_str()), (404, Some("not_found_error")));
+
+    // An OpenAI client gets every model on one page and OpenAI's error form.
+    let bearer = format!("Authorization: Bearer {KEY}\r\n");
+    let all = get("/v1/models", &bearer).json();
+    assert_eq!(all["data"].as_array().unwrap().len(), 30);
+    assert_eq!(all["object"], "list");
+    assert_eq!(get("/v1/models?limit=0", &bearer).json()["error"]["param"], "limit");
+    assert!(header(&get("/v1/models", &bearer), "request-id").is_none());
+}
+
+#[test]
+fn a_refusal_and_thinking_from_the_cli_come_out_right() {
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "Refuse", "steps": [{"text": "I can't help with that."}, {"stop_reason": "refusal"}]},
+            {"when": "Think", "steps": [{"thinking": true}, {"text": "391"}]},
+        ])),
+        &[],
+        None,
+    );
+    let ask = |text: &str, stream: bool| {
+        messages(
+            bridge.addr,
+            None,
+            &json!({"model": "haiku", "max_tokens": 1024, "stream": stream,
+            "messages": [{"role": "user", "content": text}]}),
+        )
+    };
+    let whole = ask("Refuse", false).json();
+    assert_eq!(whole["stop_reason"], "refusal");
+    assert_eq!(whole["content"][0]["text"], "I can't help with that.");
+    let (s, _) = read_anthropic_sse(&ask("Refuse", true).body);
+    assert_eq!(s.finish.as_deref(), Some("refusal"));
+    let chat = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Refuse")]}));
+    assert_eq!(chat.json()["choices"][0]["finish_reason"], "content_filter");
+    let resp =
+        bridge.request("POST", "/v1/responses", None, Some(&json!({"model": "haiku", "input": "Refuse"}).to_string()));
+    assert_eq!(resp.json()["incomplete_details"]["reason"], "content_filter");
+
+    // The CLI shows thinking with its text left out: the bridge passes no thinking block on.
+    let thought = ask("Think", false).json();
+    assert_eq!(thought["content"], json!([{"type": "text", "text": "391"}]));
+    let streamed = ask("Think", true).body;
+    assert!(!streamed.contains("thinking") && !streamed.contains("FAKE-SIGNATURE"));
+    assert_eq!(read_anthropic_sse(&streamed).0.text, "391");
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
+    let bridge = Bridge::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
+    let first = json!([
+        {"role": "system", "content": [{"type": "text", "text": "Mid-conversation note.", "cache_control": {"type": "ephemeral"}}]},
+        {"role": "user", "content": "Find my invoices"}
+    ]);
+    let body = json!({"model": "haiku", "max_tokens": 1024, "system": "Be brief.", "messages": first,
+        "tools": anthropic_tools()});
+    let v = messages(bridge.addr, None, &body).json();
+    assert_eq!(v["stop_reason"], "tool_use");
+    let record = &bridge.wait_records(1)[0];
+    let system = record["system"].as_str().unwrap();
+    assert!(system.contains("Be brief.") && system.contains("Mid-conversation note."), "{system}");
+    let mut list = first.as_array().unwrap().clone();
+    list.push(json!({"role": "assistant", "content": v["content"]}));
+    let calls: Vec<&Value> = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").collect();
+    list.push(json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": calls[0]["id"], "content": "A"},
+        {"type": "tool_result", "tool_use_id": calls[1]["id"], "content": "B"}]}));
+    list.push(json!({"role": "system", "content": "A note after the results."}));
+    let body = json!({"model": "haiku", "max_tokens": 1024, "messages": list, "tools": anthropic_tools()});
+    let v = messages(bridge.addr, None, &body).json();
+    assert_eq!(v["content"][0]["text"], "search_mail=A;list_folders=B;");
+    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    bridge.assert_no_cli_left();
 }

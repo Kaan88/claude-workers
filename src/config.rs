@@ -42,13 +42,18 @@ ROUTES
     POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage, images,
                                 max_tokens, stop, response_format JSON)
     POST /v1/messages           Anthropic Messages (stream or whole, tools, usage, images,
-                                max_tokens, stop_sequences)
+                                max_tokens, stop_sequences, tool_choice); request-id header
+    POST /v1/messages/count_tokens
+                                an estimate of the input tokens (about 4 characters a token;
+                                marked by the header kweb-token-count: estimate); runs nothing
     POST /v1/responses          OpenAI Responses (stream or whole, function tools, images,
                                 instructions, max_output_tokens, text.format JSON); keeps no
                                 state: previous_response_id and background are refused
     POST /v1/completions        legacy completions (one prompt, n = 1, stream or whole,
                                 max_tokens, stop, suffix); no tools
-    GET  /v1/models[/<id>]      the models offered (read by both kinds of client)
+    GET  /v1/models[/<id>]      the models offered (read by both kinds of client); pages
+                                with limit, after_id, before_id (20 a page for a request with
+                                anthropic-version or x-api-key, otherwise all)
     GET  /health                204, no body, no key needed
     GET  /healthz               200 \"ok\", no key needed
     The /v1 routes also answer without the /v1 prefix.

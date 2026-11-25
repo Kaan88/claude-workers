@@ -273,7 +273,11 @@ impl Writer {
         v.insert("model".into(), json!(self.model));
         v.insert("output".into(), json!(output));
         v.insert("error".into(), Value::Null);
-        let incomplete = matches!(finish, Some(Finish::Length)).then(|| json!({"reason": "max_output_tokens"}));
+        let incomplete = match finish {
+            Some(Finish::Length) => Some(json!({"reason": "max_output_tokens"})),
+            Some(Finish::Refusal) => Some(json!({"reason": "content_filter"})),
+            _ => None,
+        };
         v.insert("incomplete_details".into(), incomplete.unwrap_or(Value::Null));
         v.insert("usage".into(), usage.map(usage_json).unwrap_or(Value::Null));
         Value::Object(v)
@@ -362,7 +366,7 @@ impl Writer {
             self.output.push(item);
         }
         let (kind, status) = match finish {
-            Finish::Length if calls.is_empty() => ("response.incomplete", "incomplete"),
+            Finish::Length | Finish::Refusal if calls.is_empty() => ("response.incomplete", "incomplete"),
             _ => ("response.completed", "completed"),
         };
         let response = self.object(status, &self.output, Some(usage), Some(finish));
@@ -385,7 +389,8 @@ impl Writer {
             let id = self.item_id("fc");
             output.push(call_item(&id, call, &call.arguments, "completed"));
         }
-        let status = if matches!(finish, Finish::Length) && calls.is_empty() { "incomplete" } else { "completed" };
+        let cut = matches!(finish, Finish::Length | Finish::Refusal) && calls.is_empty();
+        let status = if cut { "incomplete" } else { "completed" };
         self.object(status, &output, Some(usage), Some(finish))
     }
 }

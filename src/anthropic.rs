@@ -65,6 +65,8 @@ fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
     };
     let mut text = String::new();
     match role {
+        // A system message between the turns (Claude Code sends them): part of the system prompt.
+        "system" => out.push(Message::System(text_of(content)?)),
         "user" => {
             let mut results = Vec::new();
             let mut content = Content::default();
@@ -133,7 +135,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
         // Server tools (web search and the like) have a type; only the app's own tools are run.
         match tool.get("type").and_then(Value::as_str) {
             None | Some("custom") => {}
-            Some(_) => return Err(Refusal::NotChat),
+            Some(_) => return Err(Refusal::ToolType),
         }
         let def =
             openai::tool_def(&tools, tool.get("name"), tool.get("description"), tool.get("input_schema"), limits)?;
@@ -156,6 +158,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     };
     if !models.iter().any(|m| m == model) {
         return Err(Refusal::UnknownModel);
+    }
+    // The MCP connector would have the service reach remote servers; the bridge reaches nothing.
+    if body.get("mcp_servers").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
+        return Err(Refusal::ToolType);
     }
     let stream = match body.get("stream") {
         None | Some(Value::Null) => false,
@@ -220,6 +226,7 @@ fn stop_of(finish: &Finish) -> (&'static str, Value) {
         Finish::Stop => ("end_turn", Value::Null),
         Finish::Length => ("max_tokens", Value::Null),
         Finish::StopSequence(s) => ("stop_sequence", json!(s)),
+        Finish::Refusal => ("refusal", Value::Null),
     }
 }
 
@@ -261,9 +268,46 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
     })
 }
 
-/// An error answer of the Messages API's form.
-pub fn error_body(message: &str, kind: &str) -> Bytes {
-    Bytes::from(json!({"type": "error", "error": {"type": kind, "message": message}}).to_string())
+/// An error answer of the Messages API's form, with the request's id as in the `request-id`
+/// header.
+pub fn error_body(message: &str, kind: &str, request_id: &str) -> Bytes {
+    let body = json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": request_id});
+    Bytes::from(body.to_string())
+}
+
+/// What one image counts in [`estimate_tokens`]: the API's figure for an image at the largest
+/// size it takes without scaling (about 1.15 megapixels), so the estimate errs high.
+pub const IMAGE_TOKENS: u64 = 1600;
+
+/// A rough count of the input tokens of a request, for `count_tokens`: about four characters a
+/// token, a few tokens a message and a tool, and [`IMAGE_TOKENS`] an image. The CLI has no way
+/// to count without a model call, and it adds its own system prompt to every run, which this
+/// leaves out; the usage of an answer is the real count.
+pub fn estimate_tokens(req: &ChatRequest) -> u64 {
+    let mut chars = 0usize;
+    let mut items = 0usize;
+    let mut images = 0usize;
+    for m in &req.messages {
+        items += 1;
+        match m {
+            Message::System(t) => chars += t.chars().count(),
+            Message::User(c) => {
+                chars += c.text().chars().count();
+                images += c.images();
+            }
+            Message::Assistant { text, calls } => {
+                chars += text.chars().count();
+                chars += calls.iter().map(|c| c.name.len() + c.arguments.chars().count()).sum::<usize>();
+            }
+            Message::Tool { text, .. } => chars += text.chars().count(),
+        }
+    }
+    for t in &req.tools {
+        items += 1;
+        chars += t.name.len() + t.description.chars().count() + t.parameters.to_string().chars().count();
+    }
+    let tokens = chars.div_ceil(4) + 4 * items + 1;
+    (tokens as u64).saturating_add(IMAGE_TOKENS.saturating_mul(images as u64))
 }
 
 fn event(name: &str, data: Value) -> Bytes {
@@ -440,7 +484,7 @@ mod tests {
         assert_eq!(parse(named).unwrap_err(), Refusal::BadToolChoice);
         assert_eq!(parse(json!({"messages": user, "max_tokens": -1})).unwrap_err(), Refusal::BadMaxTokens);
         let server_tool = json!([{"type": "web_search_20250305", "name": "web_search"}]);
-        assert_eq!(parse(json!({"messages": user, "tools": server_tool})).unwrap_err(), Refusal::NotChat);
+        assert_eq!(parse(json!({"messages": user, "tools": server_tool})).unwrap_err(), Refusal::ToolType);
         assert_eq!(
             parse(json!({"messages": user, "output_config": {"effort": "huge"}})).unwrap_err(),
             Refusal::BadEffort
@@ -508,5 +552,45 @@ mod tests {
             ]
         );
         assert!(text.contains(r#""index":1"#) && text.contains(r#""stop_reason":"tool_use""#));
+    }
+
+    #[test]
+    fn takes_system_blocks_and_ignores_what_the_cli_decides() {
+        let req = parse(json!({"model": "haiku", "max_tokens": 1024,
+            "system": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}},
+                       {"type": "text", "text": "Use metric units."}],
+            "thinking": {"type": "enabled", "budget_tokens": 2048}, "metadata": {"user_id": "u1"},
+            "temperature": 0.3, "top_k": 5, "top_p": 0.9, "service_tier": "auto",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]}))
+        .unwrap();
+        assert_eq!(req.messages[0], Message::System("Be brief.\nUse metric units.".into()));
+        let mcp = json!({"messages": [{"role": "user", "content": "hi"}],
+            "mcp_servers": [{"type": "url", "url": "https://example.com/mcp", "name": "x"}]});
+        assert_eq!(parse(mcp).unwrap_err(), Refusal::ToolType);
+    }
+
+    #[test]
+    fn estimates_tokens_and_writes_refusals_and_error_ids() {
+        let small = parse(json!({"messages": [{"role": "user", "content": "Hello there, how are you?"}]})).unwrap();
+        let n = estimate_tokens(&small);
+        assert!((6..=20).contains(&n), "{n}");
+        let image = parse(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}))
+        .unwrap();
+        assert!(estimate_tokens(&image) >= IMAGE_TOKENS);
+        let tools = parse(json!({"messages": [{"role": "user", "content": "Hello there, how are you?"}],
+            "tools": [{"name": "search_mail", "description": "Search the mailbox for messages.",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}]}))
+        .unwrap();
+        assert!(estimate_tokens(&tools) > n + 10);
+
+        let whole = message("msg_1", "haiku", "I can't help with that.", &[], &Usage::default(), &Finish::Refusal);
+        assert_eq!(whole["stop_reason"], "refusal");
+        let body: Value = serde_json::from_slice(&error_body("not found", "not_found_error", "req_1")).unwrap();
+        assert_eq!(
+            body,
+            json!({"type": "error", "error": {"type": "not_found_error", "message": "not found"},
+            "request_id": "req_1"})
+        );
     }
 }

@@ -56,6 +56,7 @@ pub enum Refusal {
     ToolType,
     OnePrompt,
     Echo,
+    BadPage,
 }
 
 impl Refusal {
@@ -119,7 +120,8 @@ impl Refusal {
                 "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
             }
             Refusal::Background => "background responses are not supported",
-            Refusal::ToolType => "only function tools are supported",
+            Refusal::ToolType => "only the client's own tools are supported (no hosted or server tools)",
+            Refusal::BadPage => "limit is 1 to 1000, and only one of after_id and before_id may be given",
             Refusal::OnePrompt => "prompt must be one string (several prompts and token lists are not supported)",
             Refusal::Echo => "echo is not supported",
         }
@@ -182,6 +184,7 @@ impl Refusal {
             Refusal::ToolType => Some("tools"),
             Refusal::OnePrompt => Some("prompt"),
             Refusal::Echo => Some("echo"),
+            Refusal::BadPage => Some("limit"),
             _ => None,
         }
     }
@@ -417,6 +420,9 @@ impl ChatRequest {
             .messages
             .iter()
             .rev()
+            // A system message after the results does not hide them (the run that waits for
+            // them keeps its system prompt).
+            .filter(|m| !matches!(m, Message::System(_)))
             .map_while(|m| match m {
                 Message::Tool { call_id, text, is_error } => {
                     Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error })
@@ -1007,17 +1013,85 @@ fn model_json(id: &str) -> Value {
     })
 }
 
-/// The list of models in a form both kinds of client read (one page; nothing more to fetch).
-pub fn models_body(models: &[String]) -> Bytes {
+/// A page of models in a form both kinds of client read.
+pub fn models_body(models: &[String], has_more: bool) -> Bytes {
     let data: Vec<Value> = models.iter().map(|m| model_json(m)).collect();
     let page = json!({
         "object": "list",
         "data": data,
-        "has_more": false,
+        "has_more": has_more,
         "first_id": models.first(),
         "last_id": models.last(),
     });
     Bytes::from(page.to_string())
+}
+
+/// One page of the models, as the Models API pages: `limit` (1 to 1000), and either `after_id`
+/// (the models after that one) or `before_id` (the page just before it). `default_limit`: the
+/// page size without `limit` (none: all). An id that is not offered gives an empty page.
+pub fn models_page(models: &[String], query: Option<&str>, default_limit: Option<usize>) -> Result<Bytes, Refusal> {
+    let mut limit = default_limit;
+    let (mut after, mut before) = (None, None);
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value).ok_or(Refusal::BadPage)?;
+        match key {
+            "limit" => {
+                let n = value.parse::<usize>().ok().filter(|n| (1..=1000).contains(n)).ok_or(Refusal::BadPage)?;
+                limit = Some(n);
+            }
+            "after_id" if !value.is_empty() => after = Some(value),
+            "before_id" if !value.is_empty() => before = Some(value),
+            _ => {}
+        }
+    }
+    let len = models.len();
+    let limit = limit.unwrap_or(len);
+    let pos = |id: &str| models.iter().position(|m| m == id);
+    let (start, end, has_more) = match (after, before) {
+        (Some(_), Some(_)) => return Err(Refusal::BadPage),
+        (Some(id), None) => {
+            let start = pos(&id).map_or(len, |p| p + 1);
+            let end = start.saturating_add(limit).min(len);
+            (start, end, end < len)
+        }
+        (None, Some(id)) => {
+            let end = pos(&id).unwrap_or(0);
+            let start = end.saturating_sub(limit);
+            (start, end, start > 0)
+        }
+        (None, None) => {
+            let end = limit.min(len);
+            (0, end, end < len)
+        }
+    };
+    Ok(models_body(&models[start..end], has_more))
+}
+
+/// `%XX` and `+` of a query value; none if it is not valid UTF-8 or a `%` is not followed by two
+/// hex digits.
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn model_body(id: &str) -> Bytes {
@@ -1263,5 +1337,37 @@ mod tests {
         let chunks = Chunks { id: "c".into(), model: "haiku".into(), created: 1 };
         let text = String::from_utf8(chunks.tool_call(0, &calls[0]).to_vec()).unwrap();
         assert!(text.starts_with("data: {") && text.ends_with("}\n\n"));
+    }
+
+    #[test]
+    fn pages_the_models() {
+        let models: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|m| m.to_string()).collect();
+        let page = |q: Option<&str>, d: Option<usize>| -> Value {
+            serde_json::from_slice(&models_page(&models, q, d).unwrap()).unwrap()
+        };
+        let ids = |v: &Value| -> Vec<String> {
+            v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+        };
+        let all = page(None, None);
+        assert_eq!(ids(&all), ["a", "b", "c", "d", "e"]);
+        assert_eq!((all["has_more"].as_bool(), all["first_id"].as_str()), (Some(false), Some("a")));
+        let first = page(Some("limit=2"), Some(20));
+        assert_eq!(ids(&first), ["a", "b"]);
+        assert_eq!((first["has_more"].as_bool(), first["last_id"].as_str()), (Some(true), Some("b")));
+        assert_eq!(ids(&page(Some("limit=2&after_id=b"), None)), ["c", "d"]);
+        let last = page(Some("after_id=c&limit=5"), None);
+        assert_eq!((ids(&last), last["has_more"].as_bool()), (vec!["d".to_string(), "e".to_string()], Some(false)));
+        let before = page(Some("before_id=e&limit=2"), None);
+        assert_eq!((ids(&before), before["has_more"].as_bool()), (vec!["c".to_string(), "d".to_string()], Some(true)));
+        assert!(ids(&page(Some("after_id=zz"), None)).is_empty());
+        assert_eq!(page(Some("after_id=zz"), None)["first_id"], Value::Null);
+        assert_eq!(ids(&page(Some("limit=3&beta=true"), Some(2))), ["a", "b", "c"]);
+        for bad in ["limit=0", "limit=1001", "limit=x", "after_id=a&before_id=b", "after_id=%zz"] {
+            assert_eq!(models_page(&models, Some(bad), None).unwrap_err(), Refusal::BadPage, "{bad}");
+        }
+        let odd: Vec<String> = vec!["claude-x[1m]".into(), "y".into()];
+        let v: Value =
+            serde_json::from_slice(&models_page(&odd, Some("after_id=claude-x%5B1m%5D"), None).unwrap()).unwrap();
+        assert_eq!(v["data"][0]["id"], "y");
     }
 }

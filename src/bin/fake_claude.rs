@@ -16,8 +16,11 @@
 //!     {"echo": true},            // writes "name=result;" for each result of the last tools step
 //!                                // ("name!=result;" when the bridge marked it an error)
 //!     {"sleep_ms": 100}, {"hang_ms": 30000}, {"error": "message"}, {"exit": 3},
-//!     {"max_tokens": true}       // a turn cut at the token limit, then (as the CLI does) a
+//!     {"max_tokens": true},      // a turn cut at the token limit, then (as the CLI does) a
 //!                                // resumed turn whose text the bridge must never pass on
+//!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
+//!                                // a signature)
+//!     {"stop_reason": "refusal"} // the stop reason of the last turn [default: end_turn]
 //! ]}]}
 //! ```
 //!
@@ -113,6 +116,7 @@ fn main() -> ExitCode {
     let mut answer = String::new();
     let mut last_results: Vec<(String, String)> = Vec::new();
     let mut next_id = 2u64;
+    let mut final_reason = "end_turn".to_string();
     let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
     for step in steps {
         if let Some(text) = step["text"].as_str() {
@@ -178,11 +182,21 @@ fn main() -> ExitCode {
                 "usage": {"input_tokens": 5, "output_tokens": 12}})));
             line(json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error"}));
             return ExitCode::from(1);
+        } else if let Some(reason) = step["stop_reason"].as_str() {
+            final_reason = reason.to_string();
+        } else if step["thinking"].as_bool() == Some(true) {
+            line(event(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+            line(event(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 50}})));
+            line(event(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "FAKE-SIGNATURE"}})));
+            line(event(json!({"type": "content_block_stop", "index": 0})));
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
     }
-    line(event(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+    line(event(json!({"type": "message_delta", "delta": {"stop_reason": final_reason},
         "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3, "output_tokens": 9}})));
     line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
     ExitCode::SUCCESS

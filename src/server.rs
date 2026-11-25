@@ -1,6 +1,6 @@
 //! The app-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
-//! `/v1/messages`, `/v1/models`, `/health`, `/healthz`), CORS, starting both listeners, and
-//! shutting down.
+//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`, `/healthz`), CORS,
+//! starting both listeners, and shutting down.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +38,7 @@ enum Route {
     Responses,
     Completions,
     Messages,
+    CountTokens,
     Other,
 }
 
@@ -57,6 +58,7 @@ impl Route {
             "/responses" => Route::Responses,
             "/completions" => Route::Completions,
             "/messages" => Route::Messages,
+            "/messages/count_tokens" => Route::CountTokens,
             p if p.strip_prefix("/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
             _ => Route::Other,
         }
@@ -72,14 +74,24 @@ impl Route {
             Route::Responses => "/v1/responses",
             Route::Completions => "/v1/completions",
             Route::Messages => "/v1/messages",
+            Route::CountTokens => "/v1/messages/count_tokens",
             Route::Other => "(other)",
         }
     }
 
-    /// Errors on the Messages route take Anthropic's form; all others OpenAI's.
-    fn protocol(self) -> Protocol {
-        if self == Route::Messages {
-            Protocol::Anthropic
+    /// The Messages routes speak Anthropic's form; the models routes do when the request comes
+    /// from an Anthropic client (it sends `anthropic-version` or `x-api-key`); all others
+    /// OpenAI's.
+    fn protocol(self, headers: &HeaderMap) -> Protocol {
+        let anthropic = match self {
+            Route::Messages | Route::CountTokens => true,
+            Route::Models | Route::Model => {
+                headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")
+            }
+            _ => false,
+        };
+        if anthropic {
+            Protocol::Anthropic(RequestId::new())
         } else {
             Protocol::OpenAi
         }
@@ -87,7 +99,9 @@ impl Route {
 
     fn methods(self) -> &'static str {
         match self {
-            Route::Chat | Route::Responses | Route::Completions | Route::Messages => "POST, OPTIONS",
+            Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::CountTokens => {
+                "POST, OPTIONS"
+            }
             _ => "GET, HEAD, OPTIONS",
         }
     }
@@ -96,7 +110,26 @@ impl Route {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     OpenAi,
-    Anthropic,
+    /// With the id the answer carries in its `request-id` header and its error bodies.
+    Anthropic(RequestId),
+}
+
+/// A request's id as Anthropic's API gives one: `req_` and 24 random hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestId([u8; 28]);
+
+impl RequestId {
+    fn new() -> Self {
+        let mut id = *b"req_000000000000000000000000";
+        if let Ok(hex) = random_hex(12) {
+            id[4..].copy_from_slice(&hex.as_bytes()[..24]);
+        }
+        RequestId(id)
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("req_")
+    }
 }
 
 fn error_response(
@@ -109,7 +142,7 @@ fn error_response(
 ) -> Response<Body> {
     let body = match protocol {
         Protocol::OpenAi => openai::error_body(message, kind, code, param),
-        Protocol::Anthropic => anthropic::error_body(message, kind),
+        Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str()),
     };
     http::json(status, body)
 }
@@ -149,6 +182,7 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     let start = Instant::now();
     let method = http::method_name(req.method());
     let route = Route::of(req.uri().path());
+    let protocol = route.protocol(req.headers());
     let cors = allowed_origin(&state.config.cors_origins, req.headers());
     let mut resp = if let (Some(origin), &Method::OPTIONS, false) = (&cors, req.method(), route == Route::Other) {
         // A preflight of a listed origin: the browser sends no key with it.
@@ -160,7 +194,7 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         h.insert("access-control-max-age", HeaderValue::from_static("600"));
         r
     } else {
-        let mut r = dispatch(&state, peer.ip(), route, req).await;
+        let mut r = dispatch(&state, peer.ip(), route, protocol, req).await;
         if let Some(origin) = &cors {
             r.headers_mut().insert("access-control-allow-origin", origin.clone());
         }
@@ -169,11 +203,21 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     if !state.config.cors_origins.is_empty() {
         resp.headers_mut().append(VARY, HeaderValue::from_static("Origin"));
     }
+    if let Protocol::Anthropic(id) = protocol {
+        if let Ok(value) = HeaderValue::from_str(id.as_str()) {
+            resp.headers_mut().insert("request-id", value);
+        }
+    }
     http::logged(resp, "api", method, route.label(), start)
 }
 
-async fn dispatch(state: &Arc<State>, ip: IpAddr, route: Route, req: Request<Incoming>) -> Response<Body> {
-    let protocol = route.protocol();
+async fn dispatch(
+    state: &Arc<State>,
+    ip: IpAddr,
+    route: Route,
+    protocol: Protocol,
+    req: Request<Incoming>,
+) -> Response<Body> {
     // The health checks need no key and say nothing but that the bridge answers.
     if matches!(route, Route::Health | Route::Healthz) {
         return match (route, req.method()) {
@@ -195,7 +239,14 @@ async fn dispatch(state: &Arc<State>, ip: IpAddr, route: Route, req: Request<Inc
         state.lockout.success(ip);
     }
     match (route, req.method()) {
-        (Route::Models, &Method::GET) => http::json(200, openai::models_body(&state.config.models)),
+        (Route::Models, &Method::GET) => {
+            // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
+            let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
+            match openai::models_page(&state.config.models, req.uri().query(), default_limit) {
+                Ok(page) => http::json(200, page),
+                Err(refusal) => refuse(protocol, refusal),
+            }
+        }
         (Route::Model, &Method::GET) => {
             let id = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
             match state.config.models.iter().find(|m| m.as_str() == id) {
@@ -203,13 +254,21 @@ async fn dispatch(state: &Arc<State>, ip: IpAddr, route: Route, req: Request<Inc
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
+        (Route::CountTokens, &Method::POST) => count_tokens(state, req, protocol).await,
         (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
             let key = if keys.is_empty() { None } else { presented };
-            chat(state, req, key, route).await
+            chat(state, req, key, route, protocol).await
         }
-        (Route::Models | Route::Model | Route::Chat | Route::Responses | Route::Completions | Route::Messages, _) => {
-            refuse(protocol, Refusal::MethodNotAllowed)
-        }
+        (
+            Route::Models
+            | Route::Model
+            | Route::Chat
+            | Route::Responses
+            | Route::Completions
+            | Route::Messages
+            | Route::CountTokens,
+            _,
+        ) => refuse(protocol, Refusal::MethodNotAllowed),
         (Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
     }
 }
@@ -226,8 +285,31 @@ async fn read_body(req: Request<Incoming>, max: usize) -> Result<Bytes, Refusal>
     }
 }
 
-async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, route: Route) -> Response<Body> {
-    let protocol = route.protocol();
+/// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
+/// answer is the bridge's estimate (marked so in a header).
+async fn count_tokens(state: &Arc<State>, req: Request<Incoming>, protocol: Protocol) -> Response<Body> {
+    let body = match read_body(req, state.config.limits.max_body).await {
+        Ok(body) => body,
+        Err(refusal) => return refuse(protocol, refusal),
+    };
+    match anthropic::parse_request(&body, &state.config.limits, &state.config.models) {
+        Ok(chat) => {
+            let tokens = anthropic::estimate_tokens(&chat);
+            let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
+            resp.headers_mut().insert("kweb-token-count", HeaderValue::from_static("estimate"));
+            resp
+        }
+        Err(refusal) => refuse(protocol, refusal),
+    }
+}
+
+async fn chat(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    route: Route,
+    protocol: Protocol,
+) -> Response<Body> {
     let body = match read_body(req, state.config.limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
@@ -287,7 +369,7 @@ async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, r
     if chat.stream {
         stream(writer, events, state.config.limits.heartbeat)
     } else {
-        whole(writer, events, json).await
+        whole(writer, events, json, protocol).await
     }
 }
 
@@ -374,11 +456,7 @@ impl Writer {
         http::json(200, value.to_string())
     }
 
-    fn whole_error(&self, message: &str) -> Response<Body> {
-        let protocol = match self {
-            Writer::Anthropic(_) => Protocol::Anthropic,
-            _ => Protocol::OpenAi,
-        };
+    fn whole_error(&self, protocol: Protocol, message: &str) -> Response<Body> {
         error_response(protocol, 502, message, "api_error", "server_error", None)
     }
 }
@@ -389,7 +467,12 @@ pub const NOT_JSON: &str = "the model's answer is not valid JSON";
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
 /// future with `events`, and the run sees its response gone and ends. `json`: the client asked
 /// for a JSON answer; a whole answer is checked (and a code fence around it taken off).
-async fn whole(mut writer: Writer, mut events: mpsc::Receiver<Event>, json: bool) -> Response<Body> {
+async fn whole(
+    mut writer: Writer,
+    mut events: mpsc::Receiver<Event>,
+    json: bool,
+    protocol: Protocol,
+) -> Response<Body> {
     let mut text = String::new();
     loop {
         match events.recv().await {
@@ -398,12 +481,12 @@ async fn whole(mut writer: Writer, mut events: mpsc::Receiver<Event>, json: bool
             Some(Event::Done(usage, finish)) if json && finish == Finish::Stop => {
                 return match openai::json_answer(&text) {
                     Some(answer) => writer.whole(&answer, &[], &usage, &finish),
-                    None => writer.whole_error(NOT_JSON),
+                    None => writer.whole_error(protocol, NOT_JSON),
                 };
             }
             Some(Event::Done(usage, finish)) => return writer.whole(&text, &[], &usage, &finish),
-            Some(Event::Error(message)) => return writer.whole_error(message),
-            None => return writer.whole_error(run::CLI_ENDED),
+            Some(Event::Error(message)) => return writer.whole_error(protocol, message),
+            None => return writer.whole_error(protocol, run::CLI_ENDED),
         }
     }
 }

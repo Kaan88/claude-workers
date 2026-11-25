@@ -50,6 +50,8 @@ pub enum Finish {
     Length,
     /// The answer's text reached this stop sequence (left out of the text).
     StopSequence(String),
+    /// The model declined to answer (its last turn ended with `refusal`).
+    Refusal,
 }
 
 impl Finish {
@@ -58,6 +60,7 @@ impl Finish {
         match self {
             Finish::Length => "length",
             Finish::Stop | Finish::StopSequence(_) => "stop",
+            Finish::Refusal => "content_filter",
         }
     }
 }
@@ -515,6 +518,7 @@ pub async fn start(
         parked_until: None,
         rounds: 0,
         usage: Usage::default(),
+        refused: false,
     };
     tokio::spawn(actor.run());
     Ok(())
@@ -591,6 +595,8 @@ struct Actor {
     rounds: u32,
     /// Tokens of the model turns since the current response was attached.
     usage: Usage,
+    /// The last model turn ended with `refusal`.
+    refused: bool,
 }
 
 async fn closed(sink: &Option<mpsc::Sender<Event>>) {
@@ -657,6 +663,7 @@ impl Actor {
             CliEvent::BlockStop { index } => self.turn.stop(index),
             CliEvent::MessageEnd { stop_reason, usage } => {
                 self.usage.add(&usage);
+                self.refused = stop_reason == "refusal";
                 let calls = self.turn.take();
                 if stop_reason == "tool_use" {
                     return self.park(calls).await;
@@ -677,7 +684,8 @@ impl Actor {
                         }
                     }
                 }
-                return Some(match self.done(Finish::Stop).await {
+                let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
+                return Some(match self.done(finish).await {
                     End::Cut => End::Finished,
                     other => other,
                 });
