@@ -54,12 +54,21 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   ended. Results whose ids name no waiting run (the bridge restarted, the run timed out or was
   ended to make room) start a fresh run with the whole conversation, earlier tool calls and
   results included, put into the prompt as fenced data.
-- **Text sent with the results** still continues the waiting run: Claude Code puts
-  `<system-reminder>` text blocks beside its `tool_result` blocks, an OpenAI client may send a
-  user message right after its `tool` messages, and a Responses client a `message` item after its
-  `function_call_output` items. Such text (and system messages there) goes to the model after the
-  last result's text, under the line `[Sent with the tool results]`. A message with an image
-  after the results cannot go into a tool result, so that conversation starts a fresh run.
+- **What a client sends after the results** is one of two things:
+  - **Notes of the client itself**: text that is nothing but `<system-reminder>` blocks, as
+    Claude Code puts beside its `tool_result` blocks (and system messages there). They do not
+    keep the follow-up from continuing its waiting run: they go to the model after the last
+    result's text, under the line `[Sent with the tool results]`. A turn that is going on has no
+    other way in.
+  - **The user's own words** (a user message after OpenAI `tool` messages, a Responses `message`
+    item after `function_call_output` items, a text block beside the `tool_result` blocks that is
+    not a reminder, or an image): a new turn of the user's. The waiting run is ended and the
+    request starts a fresh run from the whole conversation, where the words are the user's
+    message. They are never put into a tool's output: the model reads that as data, and an
+    instruction found there is reported as suspicious and not followed (checked with CLI
+    2.1.330 and haiku).
+  - When no run waits for the results (it timed out, the bridge restarted), nothing is moved
+    either way: the request starts a fresh run as it was sent.
 - **Effort**: `reasoning_effort` (OpenAI) or `output_config.effort` (Anthropic) becomes the CLI's
   `--effort` (`low`, `medium`, `high`, `xhigh`, `max`; OpenAI's `minimal` and `none` become
   `low`); `--effort` on the bridge sets it for requests that name none. Other words are refused,
@@ -68,8 +77,9 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
 - **Stop**: the app stops a streaming answer by closing the connection; the run ends at once and
   its process is killed (a whole, non-streamed request is treated the same). The app stops
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
-  but when all `--max-runs` slots are taken, a new request with the same key ends the run that
-  has waited longest, and takes its slot.
+  but when all `--max-runs` slots are taken, or a named key has as many runs as it may have, a
+  new request with the same key ends that key's run that has waited longest, and takes its
+  place. No request ends a run of another key.
 - **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
   `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
   earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources
@@ -103,15 +113,20 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   - **below it**: the bridge limits the answer's **visible text** to about four characters a
     token (`max_tokens: 10` gives at most 40 characters) and ends the answer there with
     `finish_reason: "length"` / `stop_reason: "max_tokens"`, ending the run. A turn that reaches
-    the CLI's budget ends the answer the same way. The usage reports what the model really
-    produced, thinking included, so `output_tokens` may be above `max_tokens`.
+    the CLI's budget ends the answer the same way. The usage counts the model turns that ended,
+    thinking included, so `output_tokens` may be above `max_tokens`. Of a turn the bridge cut in
+    its middle (the text limit, a stop sequence) the service's own count never comes: the usage
+    then holds the input the service named when that turn began and an **estimate** of its
+    output from the text that was sent (four characters a token; thinking before the text is
+    not in it).
 
   With tool rounds the text limit holds for each response, not for the whole conversation.
 - **Stop sequences** (OpenAI `stop`, a string or up to 16 strings; Anthropic `stop_sequences`) are
   applied by the bridge to the answer's text: the text ends before the first one, the run is
   ended, and the answer finishes with `finish_reason: "stop"` / `stop_reason: "stop_sequence"`
   (with `stop_sequence`). Text that could be the start of a stop sequence is held back until it
-  is clear. The usage then covers the model turns that had ended before the stop.
+  is clear. The usage then covers the model turns that had ended before the stop, and of the
+  turn that was cut its input and an estimate of its output (see Output tokens above).
 - **`response_format`**: `json_object` and `json_schema` add a sentence (and the schema) to the
   system prompt asking for one JSON object; the CLI has no setting for it. A code fence the model
   puts around the answer is taken off, whole or streamed (a streamed answer holds back its first
@@ -278,9 +293,11 @@ Who can reach it:
   compared in constant time. A wrong or missing key gets a fixed 401 after a short delay. An
   address that sends a wrong key 5 times in a row is locked out for 5 minutes (`--auth-failures`,
   `--lockout`); a missing key, a preflight and an unknown path do not count, and tries while
-  locked neither count nor make the lockout longer. A loopback peer is never locked out (it is
-  the bridge's own machine) unless it is a `--trusted-proxy`, in which case the client the proxy
-  names counts instead (below);
+  locked neither count nor make the lockout longer. An IPv6 client is counted by its /64 (one
+  line holds a whole /64), and an IPv4 address that arrives inside IPv6 (`::ffff:1.2.3.4`, as a
+  listener on `::` reports it) is that IPv4 address. A loopback peer is never locked out (it
+  is the bridge's own machine) unless it is a `--trusted-proxy`, in which case the client the
+  proxy names counts instead (below);
 - the MCP endpoint is on its own loopback-only port; the app-facing port never serves it. Each
   run has its own random secret, kept in a file only the bridge's user can read, never on a
   command line; without it the endpoint answers an empty 401.
@@ -289,8 +306,9 @@ Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 M
 phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
 20 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
 (`--output-tokens`; a client `max_tokens` below 32000, `--ignore-max-tokens-from`, is used and
-enforced instead), 2 runs at a time (waiting runs
-count; more get 429 unless a waiting run can be ended for them), 2048 messages, 128 tools,
+enforced instead), 8 runs at a time (`--max-runs`; waiting runs
+count; more get 429 unless a waiting run of the same key can be ended for them; a named key has
+its own limit, see Named keys), 2048 messages, 128 tools,
 64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 100 tool rounds per run, 120 s for the app's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 30 minutes per
@@ -301,11 +319,29 @@ least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a
 refused at start, in plain words. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client
 goes away, or that is still alive at shutdown is killed (and the child is started kill-on-drop,
-so no path leaves it running). On Unix the CLI runs in its own process group and the whole group
-is killed, so nothing it started is left. On Windows only the CLI's process is killed: the
-WinGet `claude.exe` is the CLI itself (no shell or node wrapper in between) and starts nothing
-that outlives a run, but a CLI behind a `.cmd` wrapper would leave the wrapper's child; point
-`--claude` at the real executable.
+so no path leaves it running while the bridge lives).
+
+**Memory.** Each run is a CLI process of about 200 to 250 MB resident (measured on Windows with
+CLI 2.1.330: 201 to 217 MB working set, 244 MB at its peak, about 540 MB committed), whether it
+is answering or waiting for tool results. The default of 8 runs is therefore up to about 2 GB
+when all are in use, and nothing when none is. The request bodies being read at once add at most
+9 times `--max-body` (216 MiB at the defaults), in practice a few MiB.
+
+**What is killed with a run.**
+- **Unix:** the CLI runs as the leader of its own process group, and the whole group is killed
+  (`kill(2)` on the group, through the `rustix` crate; no `kill` program is looked up), so
+  nothing the CLI started is left. The group is signalled before the CLI is waited for: until
+  then its process id cannot have been given to anything else.
+- **Windows:** only the CLI's process is killed. The WinGet `claude.exe` is the CLI itself (no
+  shell or node wrapper in between) and starts nothing that outlives a run, but a CLI behind a
+  `.cmd` wrapper would leave the wrapper's child; point `--claude` at the real executable.
+- **A bridge that is killed hard** (`kill -9`, Task Manager, a power cut) cannot end its runs:
+  on Unix and on Windows the CLI processes it had started go on until they finish or their own
+  tool timeout ends them (about `--followup-timeout` plus 15 s for a run that waits for tool
+  results), and their temporary directories are removed by the next start. Tying them to the
+  bridge on Windows needs a job object, which cannot be made without `unsafe` code or another
+  dependency; the crate forbids the first and avoids the second. Stop the bridge with Ctrl+C or
+  SIGTERM (the systemd unit does) and every run is ended and waited for.
 
 Logs: one line per request (time, method, route, status, duration, bytes) and one per run end
 (the reason), on standard error. Nothing of a request or an answer is logged, and errors sent to
@@ -346,21 +382,32 @@ Behind a proxy on the same machine every request comes from `127.0.0.1`, so tell
 which proxy it is, or the lockout cannot tell clients apart (and loopback is never locked out):
 
 - **tailscale serve** and **Caddy** (`reverse_proxy 127.0.0.1:18090`) send `X-Forwarded-For`:
-  `--trusted-proxy 127.0.0.1` (and `::1` if the proxy connects over IPv6). The rightmost address
-  in `X-Forwarded-For` that is not a trusted proxy is the client, so a client cannot pick its
-  address by writing one on the left.
+  `--trusted-proxy 127.0.0.1` (and `::1` if the proxy connects over IPv6). The header is read
+  from the right: the rightmost address that is not a trusted proxy is the client, so a client
+  cannot pick its address by writing one on the left. An entry that is no address (`unknown`,
+  something a client made up) ends the reading there: what stands left of it is not believed,
+  and the proxy itself is counted. Addresses with a port or in brackets are understood.
 - **cloudflared** sends `CF-Connecting-IP`: `--trusted-proxy 127.0.0.1 --client-ip-header
   cf-connecting-ip`.
 
-The header is read only from a trusted proxy; from any other peer it is ignored.
+The header is read only from a trusted proxy; from any other peer it is ignored. A bridge that
+was **not** told about its proxy says so once in its log, the first time a request from its own
+machine carries `X-Forwarded-For` or `CF-Connecting-IP` (a warning that names `--trusted-proxy`;
+without a key it warns that the proxy exposes a bridge that asks for none). The named keys are
+256 random bits, so the lockout matters for a short key of your own in `--key-file`, not for
+them.
 
-**Open WebUI** and similar web front ends send a title, tags and follow-up suggestions beside
-each answer, each a run of its own; give them a few slots (`--max-runs 4` or more), or their
-extra requests get 429 (with `retry-after: 1`) while an answer runs.
+**Several clients at once** work without any setting: 8 runs at a time. Open WebUI and similar
+web front ends send a title, tags and follow-up suggestions beside each answer, each a run of
+its own (3 to 4 at once); Claude Code holds one run per agent that is in a tool round, plus
+short background requests. A request beyond the limit gets 429 with `retry-after: 1`, which the
+SDKs retry. Each run is a CLI process (see Memory above): lower `--max-runs` on a small
+machine, raise it for many clients.
 
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--trusted-proxy <ip>` (repeatable), `--client-ip-header`, `--cors-origin <origin>` (repeatable),
-`--key-file`, `--config`, `--claude <path>`, `--model <name>` (repeatable), `--effort`,
+`--key-file`, `--keys`, `--state-dir`, `--config`, `--claude <path>`, `--model <name>`
+(repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--followup-timeout`,
@@ -414,7 +461,9 @@ kweb-bridge keys new phone --max-runs 1 --routes chat,responses
 kweb-bridge keys new claude-code --models sonnet,opus --expires 90
 kweb-bridge keys list
 kweb-bridge keys rotate phone       # a new key for the label; the old one is revoked
+kweb-bridge keys rotate claude-code --expires 90   # with a new expiry
 kweb-bridge keys revoke claude-code
+kweb-bridge keys prune              # take the revoked keys out of the file
 kweb-bridge --keys ~/.config/kweb-bridge/keys.json --host 192.168.1.3
 ```
 
@@ -423,12 +472,36 @@ kweb-bridge --keys ~/.config/kweb-bridge/keys.json --host 192.168.1.3
 - The file (default `~/.config/kweb-bridge/keys.json`, or `%APPDATA%\kweb-bridge\keys.json`;
   `--keys` names another) holds only a random salt and `SHA-256(salt || secret)` per key. A
   presented key is checked in constant time. The file is written atomically, mode 600 in a 700
-  directory, and refused when group or others can read it.
+  directory. On Unix it is refused when group or others can read it or when it belongs to
+  another user; it is opened once and checked through that handle, so a link is judged by the
+  file it leads to and cannot be swapped between the check and the read.
+- **Every change is made under a lock** (`keys.json.lock` beside the file): a command, the
+  panel and another command at the same moment each work on the file as it is then, so no
+  change is lost and a revoke is never undone by a write that began before it. A command waits
+  up to 10 s for another one and then says so.
 - Per key you can set an expiry in days, at most N runs at once (`--max-runs`), the models it
   may name (`--models`), and the routes it may use (`--routes`: chat, responses, completions,
-  messages).
+  messages; `count_tokens` belongs to messages).
   - A request outside them is refused with 403 (wrong model or route) or 429 (too many runs).
   - These limits only narrow what the bridge allows; they never widen it.
+- **Runs per key.** A key with `--max-runs N` may have N runs at once, waiting ones included. A
+  key **without** one may have half of the bridge's `--max-runs` (at least 1; 4 at the default
+  of 8, and it follows a live change of `max-runs`), so one client cannot take every slot and a
+  second one always finds room.
+  - At its limit, a new request ends that key's own run that has waited longest for tool
+    results and takes its place (the app stops a chat by never sending the results, so its next
+    question must not be refused for that). If the client comes back for the ended run after
+    all, its conversation goes on in a fresh run.
+  - A key whose runs are all at work gets 429 (`retry-after: 1`). No request ends a run of
+    another key. The count and the start are one step, so requests at the same moment cannot
+    go over the limit together.
+  - The keys of `--key-file` have no limit of their own, only the bridge's.
+- An expiry is a date. `keys rotate` keeps it while it lies ahead; a key that has already
+  expired is not rotated into another dead key: give `--expires <days>` with the rotate, or make
+  a new key.
+- A label is 1 to 64 letters, digits, spaces, `.`, `_`, `-`, `@`. It may not be one of the
+  bridge's own names in the log (`key-file`, `none`, `admin`) nor look like a key's id (eight
+  hex digits). `revoke` and `rotate` take a label or an id; an id wins.
 - The bridge reads the file again within 2 s of a change. It also reads it at once when a
   `keys` command reaches it over the admin channel.
   - No restart is needed and running runs go on. A revoked key's next request is refused.
@@ -445,6 +518,19 @@ The bridge counts, per key label, model, route, day (400 days) and hour (48 hour
 - input, output, cache-read and cache-creation tokens;
 - time.
 
+What is counted:
+- every request to a run route (chat, responses, completions, messages) that came with a good
+  key, whatever became of it. A refused one (403, 409, 429, 503, a body the bridge could not
+  read or did not accept) counts as an error; one refused before its model was read is under
+  the model `-`. Requests without a good key, the models routes and `count_tokens` are not in
+  the usage (they are in the log);
+- the tokens of every model turn, also when the answer never arrived: when the client went away
+  or stopped reading, or the run was ended, what the run had used is counted from the run
+  itself. (A few tokens can still be missed: an answer handed over in the very moment its
+  client leaves.) A turn the bridge cut short is counted by its input and an estimate of its
+  output (see Output tokens);
+- the panel's self-tests, under the key `admin` and the route `selftest`.
+
 The counts are never content, and they are bounded (at most 20 000 rows). They are kept in
 `<state dir>/usage.json`:
 - the default state dir is `~/.local/state/kweb-bridge`, or `%LOCALAPPDATA%\kweb-bridge`;
@@ -452,17 +538,48 @@ The counts are never content, and they are bounded (at most 20 000 rows). They a
 - a hard kill loses at most the last minute.
 
 `kweb-bridge usage [--days N] [--json]` asks the running bridge. When none answers, it reads
-the file.
+the file. `--days N` (default 14) is today and the N - 1 days before it, in UTC: the total and
+the tables by key, model, route and day all cover those days and nothing older. The table by
+hour is always the last 24 hours.
+
+### State directory
+
+`--state-dir` holds the usage file, the admin channel and `bridge.lock`.
+- **One bridge per directory.** A bridge holds `bridge.lock` while it runs (the lock goes with
+  the process, however it ends), and a second bridge started with the same directory refuses to
+  start. Two bridges on one machine each need their own `--state-dir`.
+- **Unix:** the directory must be yours and closed to others. It is made with mode 700. An
+  existing one that group or others can enter is closed (mode 700, said in the log) when it is
+  plainly the bridge's own (named `kweb-bridge`); any other such directory, and one that
+  belongs to another user, is refused. The admin socket is made only after that, inside it.
+- **Windows:** under your profile (the default, `%LOCALAPPDATA%`) the directory is yours by its
+  inherited permissions. With a `--state-dir` outside your profile the bridge warns at start:
+  the admin file is still restricted to your account (below), the usage file is not.
 
 ### Admin channel and status
 
 A running bridge opens an admin channel in its state dir:
-- **Unix:** a Unix socket `admin.sock`, mode 600.
+- **Unix:** a Unix socket `admin.sock`, mode 600, in the 700 directory.
 - **Windows:** a listener on 127.0.0.1 at a random port that refuses any other peer.
 
-Either way, `admin.json` (mode 600 on Unix; on Windows it relies on the per-user ACL of
-`%LOCALAPPDATA%`) holds the endpoint and a fresh random token. The token is compared in
-constant time on every request. A wrong token waits and is refused.
+Either way, `admin.json` holds the endpoint and a fresh random token (256 bits), made anew at
+each start and compared in constant time on every request.
+- **Unix:** `admin.json` is mode 600.
+- **Windows:** `admin.json` is restricted to your account before the token is written into it:
+  its inherited permissions are removed and your own SID gets full control, with the system's
+  `icacls` (and `whoami` for the SID). Rust's standard library cannot set an ACL, and doing it
+  directly needs `unsafe` code, which the crate forbids. If that fails the bridge warns in its
+  log, and the file then relies on the directory.
+
+A connection that has not shown the token is kept short:
+- it has 5 s for its first line;
+- a line that is not JSON, or carries a wrong or no token, gets one answer and the connection
+  is closed at once (no delay: the token cannot be guessed, and a delay would only hold a
+  place);
+- such connections have their own 16 places, apart from the 8 of the operator's commands, so
+  they cannot keep `status` or the panel out. On Windows any local process can open the port
+  and fill those 16 places for 5 s at a time; it gets nothing by it. On Unix only you can open
+  the socket.
 
 What the channel can do:
 - It serves status, usage, the log tail, live limits, drain, cancel a run, end waiting runs, a
@@ -474,7 +591,8 @@ What the channel can do:
 `kweb-bridge status [--json]` prints the status. Use the same `--state-dir` as the bridge.
 
 Limits that can change while the bridge runs apply to new runs:
-- `max-runs`, `max-messages`, `max-tools`, `max-calls`, `max-rounds`, `max-images`;
+- `max-runs` (the per-key default and the bytes all request bodies may hold at once follow it),
+  `max-messages`, `max-tools`, `max-calls`, `max-rounds`, `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
 - `followup-timeout`, `run-timeout`, `heartbeat`.
 
@@ -489,19 +607,33 @@ Linux and Windows. It has six tabs:
 
 1. **Status:** runs, slots, waiting runs, 429s, errors by kind, runs by model. `c` cancels a
    run, `e` ends a waiting run, `E` ends all waiting runs, `d` drains.
-2. **Usage:** grouped by key, model, route, day or hour (up/down). `w` changes the window.
-3. **Keys:** `n` makes a key. Give a label and optionally the same options as `keys new`. The
-   key is shown once, in a popup. `r` revokes a key and `o` rotates it.
+2. **Usage:** grouped by key, model, route, day or hour (up/down). `w` changes the window
+   (the days the totals cover).
+3. **Keys:** `n` makes a key. Give a label and optionally the same options as `keys new`.
+   `r` revokes a key and `o` rotates it (an expired key is rotated with
+   `keys rotate <label> --expires <days>` on the command line).
 4. **Control:** the live limits. Enter changes one.
 5. **Health:** the CLI's version and login (`v`), and a tiny haiku test (`t`). `T` runs a tool
    round trip, which also checks the tool use id. The tab also shows connection snippets for
    OpenAI clients, Anthropic clients and Claude Code, and the effective config.
-6. **Log:** the bridge's recent log lines (the last 1000).
+6. **Log:** the bridge's recent log lines (the last 1000). After a restart of the bridge the
+   log starts anew.
 
-Every action that changes something asks for a `y` first.
+**Everything that changes something, makes a key or calls the model asks for a `y` first**:
+cancel, end, drain, revoke, rotate, a new key, a limit, both self-tests. Only `R` (read the keys
+file again) and `v` (the CLI's version) do not ask; they change nothing.
+
+**A new key is shown once**, in a popup over the whole width:
+- the key stands alone on its line, never wrapped or cut, with nothing beside it, so marking
+  the line takes exactly the key. In a terminal narrower than the key (78 columns) the popup
+  says so and keeps the key until the terminal is wide enough;
+- only Enter or Esc closes it, and no key at all in its first second and a half, so a key
+  pressed before it appeared (or Ctrl+C) cannot close it;
+- a second key made meanwhile waits and is shown after the first.
 
 The Keys and Usage tabs work from the files when no bridge runs. Without `--keys`, the panel
-manages the file the running bridge uses.
+manages the file the running bridge uses; when the running bridge was started without `--keys`,
+the Keys tab says that it does not use the file.
 
 `kweb-bridge check <options>` validates options (and a config file) and prints the config they
 make, without any secret.
@@ -542,8 +674,19 @@ limit followed by the CLI's own "resume" turn. The stream-json input shape, the 
 behaviour and the `CLAUDE_CODE_MAX_OUTPUT_TOKENS` behaviour were checked against CLI 2.1.330.
 The fake begins each run with a `message_start` carrying usage, as the CLI does, can write a
 flood of text (`big_text`, for the test of a client that stops reading), calls a long tool by the
-alias the bridge listed, and records the content types of each tool result.
+alias the bridge listed, and records the content types of each tool result. With `spawn_child`
+it starts a process and leaves it behind, for the test that a run's whole process group goes
+with it.
 `tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
-by the stream parser's unit test. The key-file permission and SIGTERM tests run on Unix only;
-`cargo clippy -p kweb-bridge --target x86_64-unknown-linux-musl --all-targets` checks that they
-build.
+by the stream parser's unit test. `tests/operator.rs` covers the named keys, the per-key
+limits, the admin channel and the operator commands against the real bridge.
+
+Unix-only code (the process-group kill, the admin socket, file modes and owners, the state
+directory, SIGTERM) has tests behind `cfg(unix)`: `the_whole_process_group_is_killed_before_the_leader_is_reaped`
+and `a_group_whose_leader_has_exited_is_still_killed` (src/run.rs),
+`what_the_cli_started_is_killed_with_the_run` (tests/bridge.rs),
+`a_loose_state_directory_is_closed_or_refused` (tests/operator.rs),
+`a_file_others_can_read_is_refused_through_a_link_too` and `the_state_directory_is_made_private`
+(src/keys.rs). They were written on Windows and **have not been run**: run `cargo test` on
+Linux before relying on them. `cargo clippy --target x86_64-unknown-linux-musl --all-targets --
+-D warnings` checks that all of it builds.
