@@ -2184,3 +2184,78 @@ fn request_bodies_share_a_bounded_budget() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// A client that offers no tools and has the model write its tool calls as text (the ReAct
+/// form, `Action:` and `Action Input:` with a JSON object) gets that text back exactly as the
+/// CLI gave it, whole and streamed, several KB of it: nothing is read as a tool call, trimmed,
+/// re-encoded or cut at a line start, and each piece of the stream is a piece the CLI wrote.
+#[test]
+fn a_tool_call_written_as_text_is_passed_on_unchanged() {
+    let todos: Vec<Value> = (1..=40)
+        .map(|i| {
+            json!({"content": format!("Step {i}: study how the app looks, \"quoted\" \\ and – ümlaut 日本語"),
+                "activeForm": format!("Doing step {i}"), "status": "in_progress"})
+        })
+        .collect();
+    let input = json!({ "todos": todos }).to_string();
+    assert!(input.len() > 4000);
+    let cut = (input.len() / 3..).find(|i| input.is_char_boundary(*i)).unwrap();
+    let (first, second) = input.split_at(cut);
+    let parts = [
+        "I'll study the app first.  \n\nThought: plan.\nAct",
+        "ion: build_checklist\nAction",
+        " Input: ",
+        first,
+        second,
+        "\n\n```json\n{\"a\": 1}\n```\n<tool_call>{\"name\": \"x\"}</tool_call>\nObservation:   \n",
+    ];
+    let answer = parts.concat();
+    let steps: Vec<Value> = parts.iter().map(|p| json!({ "text": p })).collect();
+    let bridge = Bridge::start(script(json!([{"when": "Clone the app", "steps": steps}])), &[], None);
+    let earlier = "Thought: start.\nAction: build_checklist\nAction Input: {\"todos\": []}";
+    let messages = json!([
+        {"role": "system", "content": "Use the format Thought / Action / Action Input."},
+        user("Begin"),
+        {"role": "assistant", "content": earlier},
+        user("Observation: saved. Clone the app"),
+    ]);
+
+    let whole = bridge.chat(None, &json!({"model": "haiku", "messages": messages}));
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    let v = whole.json();
+    assert_eq!(v["choices"][0]["message"]["content"].as_str(), Some(answer.as_str()));
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+
+    let streamed = bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages}));
+    assert_eq!(streamed.status, 200);
+    let s = read_sse(&streamed.body);
+    assert_eq!(s.text, answer);
+    assert_eq!(s.finish.as_deref(), Some("stop"));
+    assert!(s.done && s.error.is_none() && s.calls.is_empty());
+    // Every piece of the stream lies inside one piece the CLI wrote (the fake writes each
+    // text in two halves): the bridge joins and splits nothing.
+    let pieces: Vec<String> = streamed
+        .body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_owned))
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(pieces.len(), parts.len() * 2, "{pieces:?}");
+    assert!(pieces.iter().all(|piece| parts.iter().any(|part| part.contains(piece.as_str()))));
+
+    // The earlier turn written in that form reached the CLI as it was, as fenced data.
+    let records = bridge.wait_records(2);
+    for r in &records {
+        let prompt = r["prompt"].as_str().unwrap();
+        assert!(prompt.contains(earlier), "{prompt}");
+        assert!(prompt.contains("<assistant k=\""), "{prompt}");
+        assert!(prompt.ends_with("The user now says:\nObservation: saved. Clone the app"), "{prompt}");
+        let args: Vec<&str> = r["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert!(!args.contains(&"--mcp-config"), "no tools were offered: {args:?}");
+    }
+    bridge.assert_no_cli_left();
+}
