@@ -75,12 +75,20 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
 - **Audio and files** are refused with a 400 that says which (`audio input is not supported by
   the bridge`, `file and document input is not supported by the bridge (images are)`), and so is
   audio output (`modalities: ["audio"]`, `audio`).
-- **`max_tokens`** (OpenAI `max_completion_tokens`, or the older `max_tokens`; Anthropic
-  `max_tokens`) becomes the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS` for the run, which limits each
-  model turn (thinking included; the CLI caps it at the model's own limit). When a turn reaches
-  it, the bridge ends the answer there with `finish_reason: "length"` / `stop_reason:
-  "max_tokens"` and ends the run: the CLI would otherwise ask the model to go on. In a run with
-  tool rounds the limit holds for each model turn, not for the whole answer.
+- **Output tokens.** Every run gets `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, which limits each model turn
+  (thinking included; the CLI lowers it to the model's own cap). Which value, and whether the
+  bridge enforces it, depends on the client's `max_tokens` (OpenAI `max_completion_tokens`, or
+  the older `max_tokens`; Anthropic `max_tokens`):
+  - **none**, or one **at or above `--ignore-max-tokens-from`** (default 32000): the run gets
+    `--output-tokens` (default 128000) and nothing is enforced. Clients send such a large value
+    to mean "as much as you need" (Anthropic's API requires `max_tokens`, and clients often send
+    32000 or more); taken as a hard limit it would cut long answers with thinking short. If a
+    turn still reaches the limit, the CLI's own handling goes on (it asks the model to resume).
+  - **below it**: the run gets the client's value, and when a turn reaches it the bridge ends the
+    answer there with `finish_reason: "length"` / `stop_reason: "max_tokens"` and ends the run
+    (the CLI would otherwise ask the model to go on).
+
+  In a run with tool rounds the limit holds for each model turn, not for the whole answer.
 - **Stop sequences** (OpenAI `stop`, a string or up to 16 strings; Anthropic `stop_sequences`) are
   applied by the bridge to the answer's text: the text ends before the first one, the run is
   ended, and the answer finishes with `finish_reason: "stop"` / `stop_reason: "stop_sequence"`
@@ -142,7 +150,9 @@ Who can reach it:
 
 Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 MiB for images: a
 phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
-20 images per request and 5 MiB per image (decoded), 2 runs at a time (waiting runs
+20 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
+(`--output-tokens`; a client `max_tokens` below 32000, `--ignore-max-tokens-from`, is used and
+enforced instead), 2 runs at a time (waiting runs
 count; more get 429 unless a waiting run can be ended for them), 2048 messages, 128 tools,
 64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 100 tool rounds per run, 120 s for the app's tool results, 30 minutes per run,
@@ -189,7 +199,8 @@ would otherwise run without one, and the proxy would expose that).
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--key-file`, `--config`, `--claude <path>`, `--model <name>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
-`--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--followup-timeout`,
+`--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
+`--ignore-max-tokens-from`, `--followup-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 

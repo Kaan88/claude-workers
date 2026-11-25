@@ -1065,3 +1065,51 @@ fn systemd_unit_prints_a_user_unit() {
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains(KEY));
 }
+
+
+#[test]
+fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budget() {
+    let steps = json!([{"text": "one, "}, {"max_tokens": true}]);
+    let bridge = Bridge::start(script(json!([{"when": "Count", "steps": steps}])), &[], None);
+    // 32000 (what the app sends) is "as much as you need": the cut turn is not the end, and what
+    // the CLI does next (here: resume, then fail) reaches the client.
+    let s = read_sse(
+        &bridge
+            .chat(None, &json!({"model": "haiku", "stream": true, "max_tokens": 32000, "messages": [user("Count")]}))
+            .body,
+    );
+    assert!(s.text.contains("AFTER-LIMIT"), "{}", s.text);
+    assert_ne!(s.finish.as_deref(), Some("length"));
+    assert_eq!(s.error.as_deref(), Some("the Claude CLI reported an error"));
+    // A small one still ends the answer at the first cut turn.
+    let small = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 31999, "messages": [user("Count")]}));
+    assert_eq!(small.json()["choices"][0]["finish_reason"], "length");
+    assert_eq!(small.json()["choices"][0]["message"]["content"], "one, ");
+    // No limit at all: the bridge's budget.
+    let none = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Count")]}));
+    assert_eq!(none.status, 502);
+    let records = bridge.wait_records(3);
+    let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
+    seen.sort();
+    assert_eq!(seen, ["128000", "128000", "31999"]);
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn the_output_token_flags_move_the_budget_and_the_threshold() {
+    let steps = json!([{"text": "one, "}, {"max_tokens": true}]);
+    let bridge = Bridge::start(
+        script(json!([{"when": "Count", "steps": steps}])),
+        &["--output-tokens", "5000", "--ignore-max-tokens-from", "100"],
+        None,
+    );
+    let cut = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 99, "messages": [user("Count")]}));
+    assert_eq!(cut.json()["choices"][0]["finish_reason"], "length");
+    let not_cut = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 100, "messages": [user("Count")]}));
+    assert_eq!(not_cut.status, 502, "not enforced: the fake's resumed turn fails");
+    let records = bridge.wait_records(2);
+    let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
+    seen.sort();
+    assert_eq!(seen, ["5000", "99"]);
+    bridge.assert_no_cli_left();
+}
