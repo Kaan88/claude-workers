@@ -15,8 +15,8 @@ service, and each default is looser than the app's own limit of the same kind.
 
 | Route | What |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI chat completions: streamed or whole, tools, `usage` (also `stream_options.include_usage`), `reasoning_effort` |
-| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), `usage`, `output_config.effort`; key as `x-api-key` |
+| `POST /v1/chat/completions` | OpenAI chat completions: streamed or whole, tools, images, `usage` (also `stream_options.include_usage`), `reasoning_effort`, `max_tokens`, `stop`, `response_format`, `tool_choice`, `parallel_tool_calls` |
+| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage`, `output_config.effort`, `max_tokens`, `stop_sequences`, `tool_choice`; key as `x-api-key` |
 | `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `display_name`, effort capabilities and `has_more`) |
 | `GET /health` | `204`, no body, no key needed |
 
@@ -24,7 +24,9 @@ Either key header works on every route: `Authorization: Bearer <key>` or `x-api-
 
 ## How it works
 
-Every request runs `claude -p` with the conversation on standard input.
+Every request runs `claude -p` with the conversation on standard input: as plain text, or, when
+the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
+(see Images below).
 
 - **Without tools** the CLI runs with no MCP server at all, as `dev/claude_bridge.py` does.
 - **With tools** the bridge itself is the run's only MCP server, on a separate port that listens
@@ -53,13 +55,57 @@ Every request runs `claude -p` with the conversation on standard input.
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
   but when all `--max-runs` slots are taken, a new request with the same key ends the run that
   has waited longest, and takes its slot.
-- Accepted and not used, because the CLI decides them: `max_tokens`, `temperature` and other
-  sampling settings, `stop`, `thinking`, `metadata`, `tool_choice` other than "none"
-  (`tool_choice: "none"` offers no tools). `n` other than 1 is refused.
-- **Images, audio and files** are refused with a fixed 400 ("images, audio and files are not
-  supported by the bridge; send text only"). The CLI's text input on standard input cannot carry
-  them; its stream-json input could, but that would change how every run is fed, for something
-  the app does not send.
+- **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
+  `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
+  earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources
+  are taken (`image/jpg` is read as JPEG). The base64 must be standard and padded, without line
+  breaks, and the data's first bytes must be the declared format's signature. A remote `http(s)`
+  URL (or any other scheme) is refused with a 400: the bridge never fetches anything, so a client
+  cannot make the bridge's machine reach an address. Images in system, assistant or tool
+  messages, Anthropic `url` and `file` sources, and `file_id`s are refused. Image data never
+  appears in a log, an error or the command line.
+  - How it reaches the CLI: a request with an image runs the CLI with `--input-format
+    stream-json` and writes one line to its standard input,
+    `{"type":"user","message":{"role":"user","content":[...]}}`, whose content is the same
+    conversation as the text prompt (earlier turns fenced as data) with each image as an
+    Anthropic image block (`{"type":"image","source":{"type":"base64","media_type":...,"data":...}}`)
+    where it stood. One message, because the CLI answers every user line as a turn of its own and
+    takes no assistant lines. A text-only request goes in as plain text, exactly as before. Tools,
+    MCP and parking work the same either way.
+- **Audio and files** are refused with a 400 that says which (`audio input is not supported by
+  the bridge`, `file and document input is not supported by the bridge (images are)`), and so is
+  audio output (`modalities: ["audio"]`, `audio`).
+- **`max_tokens`** (OpenAI `max_completion_tokens`, or the older `max_tokens`; Anthropic
+  `max_tokens`) becomes the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS` for the run, which limits each
+  model turn (thinking included; the CLI caps it at the model's own limit). When a turn reaches
+  it, the bridge ends the answer there with `finish_reason: "length"` / `stop_reason:
+  "max_tokens"` and ends the run: the CLI would otherwise ask the model to go on. In a run with
+  tool rounds the limit holds for each model turn, not for the whole answer.
+- **Stop sequences** (OpenAI `stop`, a string or up to 16 strings; Anthropic `stop_sequences`) are
+  applied by the bridge to the answer's text: the text ends before the first one, the run is
+  ended, and the answer finishes with `finish_reason: "stop"` / `stop_reason: "stop_sequence"`
+  (with `stop_sequence`). Text that could be the start of a stop sequence is held back until it
+  is clear. The usage then covers the model turns that had ended before the stop.
+- **`response_format`**: `json_object` and `json_schema` add a sentence (and the schema) to the
+  system prompt asking for one JSON object; the CLI has no setting for it. A whole answer is
+  checked: a code fence around it is taken off, and an answer that is not JSON is a 502 ("the
+  model's answer is not valid JSON"). A streamed answer is not checked, and the schema itself is
+  not enforced. `text` is the default.
+- **`tool_choice`**: `none` offers no tools; `auto` is the default; a named function (Anthropic
+  `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
+  (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
+  the model may still answer in text.
+- **`parallel_tool_calls: false`** (Anthropic `disable_parallel_tool_use`): only the first call of
+  a turn goes to the client; the model is told that the others must wait and may make them again.
+- Accepted and not used, because the CLI decides them or they have no meaning here:
+  `temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `seed`,
+  `user`, `metadata`, `store`, `service_tier`, `prediction`, `thinking`, a message's `name`, an
+  image's `detail`, `cache_control`, `logprobs: false`. Refused: `n` other than 1, `logprobs:
+  true` or `top_logprobs`, audio output.
+- **Errors** of the OpenAI route have OpenAI's form, `{"error": {"message", "type", "param",
+  "code"}}` (for example `code: "model_not_found", param: "model"`); the Messages route has
+  Anthropic's, `{"type": "error", "error": {"type", "message"}}`. A model the bridge does not
+  offer is a 404, as with both services.
 
 ## Safety model
 
@@ -94,7 +140,9 @@ Who can reach it:
   run has its own random secret, kept in a file only the bridge's user can read, never on a
   command line; without it the endpoint answers an empty 401.
 
-Limits (resource bounds; all configurable): request body 2 MiB, 2 runs at a time (waiting runs
+Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 MiB for images: a
+phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
+20 images per request and 5 MiB per image (decoded), 2 runs at a time (waiting runs
 count; more get 429 unless a waiting run can be ended for them), 2048 messages, 128 tools,
 64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 100 tool rounds per run, 120 s for the app's tool results, 30 minutes per run,
@@ -141,7 +189,8 @@ would otherwise run without one, and the proxy would expose that).
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--key-file`, `--config`, `--claude <path>`, `--model <name>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
-`--max-calls`, `--max-rounds`, `--followup-timeout`, `--run-timeout`, `--auth-failures`,
+`--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--followup-timeout`,
+`--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
 ### Config file
@@ -184,11 +233,20 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
 - **TLS.** rustls needs a crypto backend (ring or aws-lc) that is built from C for the target,
   which the static musl build from Windows cannot do with `rust-lld` alone, and it would roughly
   double the dependency tree. A TLS-terminating proxy in front (above) does the job.
-- **Image input** (see above).
+- **Fetching images by URL**: a server-side request risk (see Images above).
+- **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
+  here needs them yet.
+- **Images in tool results**: the result goes to the CLI as the MCP tool's text.
+- **CORS** (and `OPTIONS` preflight): there is no browser client, so no decision to open it.
+- **Embeddings, audio, image generation, fine-tuning, assistants, the Responses API, batches**:
+  the CLI cannot do them.
+- **The legacy `functions` / `function_call` fields and `function` role**: replaced by tools in
+  every current client.
 - **An `install` subcommand** for the unit: printing it keeps the bridge from writing outside its
   own files; the shell line above installs it.
-- **Several answers (`n`), `response_format` / structured output, logprobs**: the app uses none
-  of them.
+- **Several answers (`n`), logprobs**: the CLI gives one answer and no token probabilities.
+- **The CLI's `--json-schema`**: it takes the schema on the command line, where request content
+  must not go; `response_format` is asked for in the system prompt instead (above).
 
 ## Development
 
@@ -196,7 +254,11 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
 on an ephemeral port with `fake-claude` (a second binary of this crate, `src/bin/fake_claude.rs`)
 in place of the CLI. The fake speaks the same stream-json (usage included) and makes the same MCP
 calls as CLI 2.1.325, driven by a script in `$CLAUDE_CONFIG_DIR/script.json`, so the tests need no
-network and no login. `tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
+network and no login. It also reads `--input-format stream-json` and records the lines it got, so
+a test checks the exact message an image request sends, and it can play a turn cut at the token
+limit followed by the CLI's own "resume" turn. The stream-json input shape, the one-turn-per-line
+behaviour and the `CLAUDE_CODE_MAX_OUTPUT_TOKENS` behaviour were checked against CLI 2.1.330.
+`tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
 by the stream parser's unit test. The key-file permission and SIGTERM tests run on Unix only;
 `cargo clippy -p kweb-bridge --target x86_64-unknown-linux-musl --all-targets` checks that they
 build.
