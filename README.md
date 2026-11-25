@@ -17,10 +17,15 @@ service, and each default is looser than the app's own limit of the same kind.
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions: streamed or whole, tools, images, `usage` (also `stream_options.include_usage`), `reasoning_effort`, `max_tokens`, `stop`, `response_format`, `tool_choice`, `parallel_tool_calls` |
 | `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage`, `output_config.effort`, `max_tokens`, `stop_sequences`, `tool_choice`; key as `x-api-key` |
+| `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
+| `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
 | `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `display_name`, effort capabilities and `has_more`) |
 | `GET /health` | `204`, no body, no key needed |
+| `GET /healthz` | `200` with the text `ok`, no key needed (for checkers that want a body) |
 
-Either key header works on every route: `Authorization: Bearer <key>` or `x-api-key: <key>`.
+Either key header works on every route: `Authorization: Bearer <key>` or `x-api-key: <key>`. The
+`/v1` routes also answer without the prefix (`/chat/completions`, `/models`, ...), for clients
+whose base URL was set without `/v1`. A wrong method on a known route is a 405.
 
 ## How it works
 
@@ -110,6 +115,45 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   `user`, `metadata`, `store`, `service_tier`, `prediction`, `thinking`, a message's `name`, an
   image's `detail`, `cache_control`, `logprobs: false`. Refused: `n` other than 1, `logprobs:
   true` or `top_logprobs`, audio output.
+- **Responses API** (`/v1/responses`) runs on the same machinery as chat completions: the same
+  CLI runs, images, tool parking, limits and refusals. `input` is a string or a list of items:
+  `message` items (role `user`, `assistant`, `system` or `developer`; content as a string or
+  `input_text`, `input_image`, `output_text` parts), `function_call` items (joined to the
+  assistant turn before them) and `function_call_output` items, so a follow-up that sends back
+  the response's `output` items and the outputs works as with OpenAI; `reasoning` items are
+  skipped. `instructions` is the system prompt. Only `{"type": "function"}` tools (the flat
+  form) are taken; hosted tools (`web_search`, `file_search`, `computer_use`, MCP, ...) are
+  refused. `text.format` `json_object` / `json_schema` works as `response_format` above.
+  `max_output_tokens` follows the output-token rule above; an answer cut by it has `status:
+  "incomplete"` and `incomplete_details.reason: "max_output_tokens"`.
+  - Streaming sends OpenAI's semantic events (`event:` plus `data:`, each with `type` and
+    `sequence_number`): `response.created`, `response.in_progress`, `response.output_item.added`,
+    `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`,
+    `response.content_part.done`, `response.output_item.done` (one per message and per function
+    call; a call's `arguments` come whole, in one `response.function_call_arguments.delta` and
+    its `.done`), and `response.completed` (or
+    `response.incomplete`; a failure is an `error` event). There is no `[DONE]` line.
+  - It keeps no state: `store` is accepted and the answer says `store: false`;
+    `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
+    `background: true` are refused with a 400 (`the bridge keeps no stored responses,
+    conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
+    `metadata`, `service_tier`, `temperature` and `top_p` are accepted and not used.
+- **Legacy completions** (`/v1/completions`): the `prompt` (a string, or a list of one string)
+  becomes the user message, and the system prompt asks the model to continue it exactly where it
+  ends (with `suffix`: to fill the gap between the two). One run per request, so several
+  prompts, token-id prompts, `n` or `best_of` other than 1, `echo: true` and `logprobs` are
+  refused. No tools. The answer and the chunks are `text_completion` objects with `logprobs:
+  null`; `max_tokens` and `stop` work as above.
+- **CORS** is off by default: no `Access-Control-*` header is sent and an `OPTIONS` preflight is
+  an ordinary request (refused without a key). `--cors-origin <origin>` (repeatable;
+  `scheme://host[:port]`, or `*` given explicitly) turns it on for those origins only: a
+  preflight from a listed origin gets a 204 with `Access-Control-Allow-Origin` (that origin, or
+  `*`), `Allow-Methods`, `Allow-Headers` (the requested header names when they are plain
+  tokens) and `Max-Age: 600`, without a key; responses to a listed origin carry
+  `Access-Control-Allow-Origin` (so a page can read a 401 too); `Vary: Origin` is always set.
+  An origin not on the list gets no CORS header at all, never a reflected one. No
+  `Allow-Credentials`: the key goes in a header, not a cookie. The key is still required on
+  every real request.
 - **Errors** of the OpenAI route have OpenAI's form, `{"error": {"message", "type", "param",
   "code"}}` (for example `code: "model_not_found", param: "model"`); the Messages route has
   Anthropic's, `{"type": "error", "error": {"type", "message"}}`. A model the bridge does not
@@ -197,6 +241,7 @@ bridge has no TLS of its own (see below); put it behind something that has, for 
 would otherwise run without one, and the proxy would expose that).
 
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
+`--cors-origin <origin>` (repeatable),
 `--key-file`, `--config`, `--claude <path>`, `--model <name>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
@@ -248,9 +293,11 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
 - **Images in tool results**: the result goes to the CLI as the MCP tool's text.
-- **CORS** (and `OPTIONS` preflight): there is no browser client, so no decision to open it.
-- **Embeddings, audio, image generation, fine-tuning, assistants, the Responses API, batches**:
-  the CLI cannot do them.
+- **Embeddings, audio, image generation, files, fine-tuning, assistants, batches**: the CLI
+  cannot do them.
+- **Stored state in the Responses API** (`previous_response_id`, conversations, `GET` or
+  `DELETE /v1/responses/<id>`, background responses): the bridge keeps nothing of a request or an
+  answer once it is sent.
 - **The legacy `functions` / `function_call` fields and `function` role**: replaced by tools in
   every current client.
 - **An `install` subcommand** for the unit: printing it keeps the bridge from writing outside its
