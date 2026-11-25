@@ -2368,7 +2368,7 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
     };
 
     // On by default. The client's system prompt is exactly at the limit: the note is not counted.
-    let state = unique_dir();
+    let state = unique_dir().join("state");
     let bridge = Bridge::start(scenarios.clone(), &["--max-system", "9", "--state-dir", state.to_str().unwrap()], None);
     assert_eq!(ask(&bridge, "one", Some("Be brief."), true).status, 200);
     assert_eq!(system_of(&bridge, 1, "Note one"), json!(format!("Be brief.\n\n{note}")));
@@ -2415,7 +2415,7 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
     bridge.stop();
 
     // Off from the start.
-    let off_state = unique_dir();
+    let off_state = unique_dir().join("state");
     let off = Bridge::start(scenarios, &["--client-note", "off", "--state-dir", off_state.to_str().unwrap()], None);
     assert_eq!(ask(&off, "ten", Some("Be brief."), true).status, 200);
     assert_eq!(system_of(&off, 1, "Note ten"), json!("Be brief."));
