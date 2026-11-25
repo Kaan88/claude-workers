@@ -20,13 +20,16 @@ service, and each default is looser than the app's own limit of the same kind.
 | `POST /v1/messages/count_tokens` | an **estimate** of the input tokens, `{"input_tokens": n}`, marked by the header `kweb-token-count: estimate`; runs nothing (below) |
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
-| `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `type`, `display_name`, `created_at`, effort capabilities, `has_more`, `first_id`, `last_id`); pages with `limit`, `after_id`, `before_id` |
+| `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `type`, `display_name`, `created_at`, effort capabilities, `has_more`, `first_id`, `last_id`); pages with `limit`, `after_id`, `before_id`; the id in the path is percent-decoded (`sonnet%5B1m%5D` is `sonnet[1m]`) |
 | `GET /health` | `204`, no body, no key needed |
 | `GET /healthz` | `200` with the text `ok`, no key needed (for checkers that want a body) |
+| `GET /`, `/v1`, `/api/hello` | `200` with the text `ok`, no key needed: connectivity checks (Claude Code sends `HEAD /api/hello` first) |
 
-Either key header works on every route: `Authorization: Bearer <key>` or `x-api-key: <key>`. The
+Either key header works on every route: `Authorization: Bearer <key>` or `x-api-key: <key>`; when
+a client sends both (one of them a placeholder), the request is let in if either is a key. The
 `/v1` routes also answer without the prefix (`/chat/completions`, `/models`, ...), for clients
-whose base URL was set without `/v1`. A wrong method on a known route is a 405.
+whose base URL was set without `/v1`. `HEAD` works wherever `GET` does. A wrong method on a known
+route is a 405 with an `Allow` header; an unknown path is a 404 before the key is looked at.
 
 ## How it works
 
@@ -51,6 +54,12 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   ended. Results whose ids name no waiting run (the bridge restarted, the run timed out or was
   ended to make room) start a fresh run with the whole conversation, earlier tool calls and
   results included, put into the prompt as fenced data.
+- **Text sent with the results** still continues the waiting run: Claude Code puts
+  `<system-reminder>` text blocks beside its `tool_result` blocks, an OpenAI client may send a
+  user message right after its `tool` messages, and a Responses client a `message` item after its
+  `function_call_output` items. Such text (and system messages there) goes to the model after the
+  last result's text, under the line `[Sent with the tool results]`. A message with an image
+  after the results cannot go into a tool result, so that conversation starts a fresh run.
 - **Effort**: `reasoning_effort` (OpenAI) or `output_config.effort` (Anthropic) becomes the CLI's
   `--effort` (`low`, `medium`, `high`, `xhigh`, `max`; OpenAI's `minimal` and `none` become
   `low`); `--effort` on the bridge sets it for requests that name none. Other words are refused,
@@ -81,30 +90,33 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
 - **Audio and files** are refused with a 400 that says which (`audio input is not supported by
   the bridge`, `file and document input is not supported by the bridge (images are)`), and so is
   audio output (`modalities: ["audio"]`, `audio`).
-- **Output tokens.** Every run gets `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, which limits each model turn
-  (thinking included; the CLI lowers it to the model's own cap). Which value, and whether the
-  bridge enforces it, depends on the client's `max_tokens` (OpenAI `max_completion_tokens`, or
-  the older `max_tokens`; Anthropic `max_tokens`):
-  - **none**, or one **at or above `--ignore-max-tokens-from`** (default 32000): the run gets
-    `--output-tokens` (default 128000) and nothing is enforced. Clients send such a large value
-    to mean "as much as you need" (Anthropic's API requires `max_tokens`, and clients often send
-    32000 or more); taken as a hard limit it would cut long answers with thinking short. If a
-    turn still reaches the limit, the CLI's own handling goes on (it asks the model to resume).
-  - **below it**: the run gets the client's value, and when a turn reaches it the bridge ends the
-    answer there with `finish_reason: "length"` / `stop_reason: "max_tokens"` and ends the run
-    (the CLI would otherwise ask the model to go on).
+- **Output tokens.** Every run gets `CLAUDE_CODE_MAX_OUTPUT_TOKENS=--output-tokens` (default
+  128000), which limits each model turn, thinking included; the CLI lowers it to the model's own
+  cap. The client's `max_tokens` (OpenAI `max_completion_tokens`, or the older `max_tokens`;
+  Anthropic `max_tokens`) is never given to the CLI: the CLI cannot keep thinking out of it, so a
+  small limit would be spent on thinking and the answer would come back empty or cut after a few
+  words. Instead:
+  - **none**, or one **at or above `--ignore-max-tokens-from`** (default 32000): nothing is
+    enforced. Clients send such a large value to mean "as much as you need" (Anthropic's API
+    requires `max_tokens`, and clients often send 32000 or more). If a turn still reaches the
+    bridge's budget, the CLI's own handling goes on (it asks the model to resume).
+  - **below it**: the bridge limits the answer's **visible text** to about four characters a
+    token (`max_tokens: 10` gives at most 40 characters) and ends the answer there with
+    `finish_reason: "length"` / `stop_reason: "max_tokens"`, ending the run. A turn that reaches
+    the CLI's budget ends the answer the same way. The usage reports what the model really
+    produced, thinking included, so `output_tokens` may be above `max_tokens`.
 
-  In a run with tool rounds the limit holds for each model turn, not for the whole answer.
+  With tool rounds the text limit holds for each response, not for the whole conversation.
 - **Stop sequences** (OpenAI `stop`, a string or up to 16 strings; Anthropic `stop_sequences`) are
   applied by the bridge to the answer's text: the text ends before the first one, the run is
   ended, and the answer finishes with `finish_reason: "stop"` / `stop_reason: "stop_sequence"`
   (with `stop_sequence`). Text that could be the start of a stop sequence is held back until it
   is clear. The usage then covers the model turns that had ended before the stop.
 - **`response_format`**: `json_object` and `json_schema` add a sentence (and the schema) to the
-  system prompt asking for one JSON object; the CLI has no setting for it. A whole answer is
-  checked: a code fence around it is taken off, and an answer that is not JSON is a 502 ("the
-  model's answer is not valid JSON"). A streamed answer is not checked, and the schema itself is
-  not enforced. `text` is the default.
+  system prompt asking for one JSON object; the CLI has no setting for it. A code fence the model
+  puts around the answer is taken off, whole or streamed (a streamed answer holds back its first
+  line until it is clear whether it opens a fence). An answer that is not JSON is given as it is,
+  as OpenAI's JSON mode does; the schema itself is not enforced. `text` is the default.
 - **`tool_choice`**: `none` offers no tools; `auto` is the default; a named function (Anthropic
   `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
@@ -122,9 +134,11 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   `input_text`, `input_image`, `output_text` parts), `function_call` items (joined to the
   assistant turn before them) and `function_call_output` items, so a follow-up that sends back
   the response's `output` items and the outputs works as with OpenAI; `reasoning` items are
-  skipped. `instructions` is the system prompt. Only `{"type": "function"}` tools (the flat
-  form) are taken; hosted tools (`web_search`, `file_search`, `computer_use`, MCP, ...) are
-  refused. `text.format` `json_object` / `json_schema` works as `response_format` above.
+  skipped. A `function_call_output`'s `output` is a string or a list of `input_text` and
+  `input_image` parts (the images go to the model as the tool's images). `instructions` is the
+  system prompt. Only `{"type": "function"}` tools (the flat form) are taken; `custom`
+  (free-form) tools are refused in their own words, and hosted tools (`web_search`,
+  `file_search`, `computer_use`, MCP, ...) are refused. `text.format` `json_object` / `json_schema` works as `response_format` above.
   `max_output_tokens` follows the output-token rule above; an answer cut by it has `status:
   "incomplete"` and `incomplete_details.reason: "max_output_tokens"`.
   - Streaming sends OpenAI's semantic events (`event:` plus `data:`, each with `type` and
@@ -132,8 +146,9 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
     `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`,
     `response.content_part.done`, `response.output_item.done` (one per message and per function
     call; a call's `arguments` come whole, in one `response.function_call_arguments.delta` and
-    its `.done`), and `response.completed` (or
-    `response.incomplete`; a failure is an `error` event). There is no `[DONE]` line.
+    its `.done`; as in OpenAI's SDK, `.done` carries no `name`, which is in the item), and
+    `response.completed` (or `response.incomplete`). A failure is an `error` event followed by
+    `response.failed` with the response as it stood. There is no `[DONE]` line.
   - It keeps no state: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the bridge keeps no stored responses,
@@ -151,12 +166,21 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   preflight from a listed origin gets a 204 with `Access-Control-Allow-Origin` (that origin, or
   `*`), `Allow-Methods`, `Allow-Headers` (the requested header names when they are plain
   tokens) and `Max-Age: 600`, without a key; responses to a listed origin carry
-  `Access-Control-Allow-Origin` (so a page can read a 401 too); `Vary: Origin` is always set.
+  `Access-Control-Allow-Origin` (so a page can read a 401 too) and
+  `Access-Control-Expose-Headers: request-id, x-request-id, retry-after, x-should-retry`;
+  `Vary: Origin` is always set.
   An origin not on the list gets no CORS header at all, never a reflected one. No
   `Allow-Credentials`: the key goes in a header, not a cookie. The key is still required on
   every real request.
 - **Errors** of the OpenAI routes have OpenAI's form, `{"error": {"message", "type", "param",
-  "code"}}` (for example `code: "model_not_found", param: "model"`); the Messages routes have
+  "code"}}`, with OpenAI's types (`invalid_request_error` for 4xx, `requests` for 429,
+  `server_error` for 5xx) and codes (for example `code: "model_not_found", param: "model"`;
+  `invalid_api_key` for 401), and every answer of an OpenAI route carries an `x-request-id`
+  header. A request of the wrong shape names its route ("the request is not a messages
+  request"). Every error answer says `x-should-retry: true` (busy, the CLI could not start or
+  failed, the bridge failed or is shutting down) or `false` (everything else), which the OpenAI
+  and Anthropic SDKs follow over their own guess from the status; a 429 also says
+  `retry-after: 1`. The Messages routes have
   Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's
   error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
   `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
@@ -187,13 +211,16 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
     `tool_use`, or `refusal` when the model's last turn ended so (the OpenAI routes say
     `content_filter`, the Responses route `incomplete` with `incomplete_details.reason:
     "content_filter"`).
-  - Streaming sends the API's events: `message_start` (its usage is zero; the whole usage
-    comes in `message_delta`), `content_block_start` / `content_block_delta` (`text_delta`,
+  - Streaming sends the API's events: `message_start` (with the input and cache usage of the
+    CLI's own first API call, sent when the CLI starts its turn; the whole usage comes in
+    `message_delta`), `content_block_start` / `content_block_delta` (`text_delta`,
     and `input_json_delta` with a call's input whole) / `content_block_stop` per block,
     `message_delta` with `stop_reason`, `stop_sequence` and `usage`, `message_stop`, `ping`
     every `--heartbeat` seconds, and `error` on a failure.
+  - Images inside a `tool_result` (base64 sources) reach the model as the MCP tool's image
+    content, after the result's text (checked on CLI 2.1.330: the model sees them).
   - Refused with a 400 in plain words: `document` blocks (PDFs and text files), image `url` and
-    `file` sources, images inside `tool_result`, server tools (`web_search_...`,
+    `file` sources, server tools (`web_search_...`,
     `code_execution_...`, any tool with a `type` other than `custom`) and `mcp_servers`, a
     conversation that ends with an assistant turn (prefill: the CLI cannot continue a given
     answer).
@@ -211,7 +238,15 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   - **Claude Code** works pointed at the bridge (`ANTHROPIC_BASE_URL=http://<address>:<port>`,
     `ANTHROPIC_API_KEY=<the bridge's key>`), its own tools included: they reach Claude Code as
     tool calls and it runs them. It names full model ids (for example `claude-haiku-5-5`), so
-    offer them with `--model`. Every turn is then a CLI run on the bridge's machine.
+    offer them with `--model`. Every turn is then a CLI run on the bridge's machine. Checked
+    with Claude Code 6.28899.6 and CLI 2.1.330: its connectivity check, a `Read` tool round
+    continued in the same run, and the answer.
+- **OpenAI chat streams** look like OpenAI's: the first chunk is `{"role": "assistant",
+  "content": ""}`, each choice has `logprobs: null`, and with `stream_options.include_usage`
+  every chunk has `"usage": null` until the last, which has the usage and no choices.
+- **Tool names** may be 64 characters, as both services allow. The CLI takes at most 63 behind
+  its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
+  `_` and 8 hex digits of its hash, and the client always sees its own name.
 
 ## Safety model
 
@@ -240,8 +275,12 @@ Who can reach it:
 - the key comes from `--key-file` (on Unix the file must not be readable by group or others) or
   from `KWEB_BRIDGE_KEY`, never from the command line or the config file. A key file may hold up
   to 16 keys, one per line (`#` lines are comments), for example one per device. Every key is
-  compared in constant time. A wrong or missing key gets a fixed 401 after a short delay, and an
-  address that fails 5 times in a row is locked out for 5 minutes;
+  compared in constant time. A wrong or missing key gets a fixed 401 after a short delay. An
+  address that sends a wrong key 5 times in a row is locked out for 5 minutes (`--auth-failures`,
+  `--lockout`); a missing key, a preflight and an unknown path do not count, and tries while
+  locked neither count nor make the lockout longer. A loopback peer is never locked out (it is
+  the bridge's own machine) unless it is a `--trusted-proxy`, in which case the client the proxy
+  names counts instead (below);
 - the MCP endpoint is on its own loopback-only port; the app-facing port never serves it. Each
   run has its own random secret, kept in a file only the bridge's user can read, never on a
   command line; without it the endpoint answers an empty 401.
@@ -253,11 +292,20 @@ phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--
 enforced instead), 2 runs at a time (waiting runs
 count; more get 429 unless a waiting run can be ended for them), 2048 messages, 128 tools,
 64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
-per model turn, 100 tool rounds per run, 120 s for the app's tool results, 30 minutes per run,
-64 connections per listener. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
+per model turn, 100 tool rounds per run, 120 s for the app's tool results (and for a streaming
+client that has stopped reading: such a client cannot keep a run and its slot), 30 minutes per
+run, 64 connections per listener, 30 s without a byte while a request body arrives (a slow line
+may take longer in all), the bodies being read at once at most one largest body per run and one
+more (429 beyond that), and one line of the CLI's output at most twice the body limit (16 MiB at
+least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
+refused at start, in plain words. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client
 goes away, or that is still alive at shutdown is killed (and the child is started kill-on-drop,
-so no path leaves it running).
+so no path leaves it running). On Unix the CLI runs in its own process group and the whole group
+is killed, so nothing it started is left. On Windows only the CLI's process is killed: the
+WinGet `claude.exe` is the CLI itself (no shell or node wrapper in between) and starts nothing
+that outlives a run, but a CLI behind a `.cmd` wrapper would leave the wrapper's child; point
+`--claude` at the real executable.
 
 Logs: one line per request (time, method, route, status, duration, bytes) and one per run end
 (the reason), on standard error. Nothing of a request or an answer is logged, and errors sent to
@@ -294,8 +342,24 @@ bridge has no TLS of its own (see below); put it behind something that has, for 
 `tailscale serve` or Caddy, with the bridge on `127.0.0.1` **and a key** (on loopback the bridge
 would otherwise run without one, and the proxy would expose that).
 
+Behind a proxy on the same machine every request comes from `127.0.0.1`, so tell the bridge
+which proxy it is, or the lockout cannot tell clients apart (and loopback is never locked out):
+
+- **tailscale serve** and **Caddy** (`reverse_proxy 127.0.0.1:18090`) send `X-Forwarded-For`:
+  `--trusted-proxy 127.0.0.1` (and `::1` if the proxy connects over IPv6). The rightmost address
+  in `X-Forwarded-For` that is not a trusted proxy is the client, so a client cannot pick its
+  address by writing one on the left.
+- **cloudflared** sends `CF-Connecting-IP`: `--trusted-proxy 127.0.0.1 --client-ip-header
+  cf-connecting-ip`.
+
+The header is read only from a trusted proxy; from any other peer it is ignored.
+
+**Open WebUI** and similar web front ends send a title, tags and follow-up suggestions beside
+each answer, each a run of its own; give them a few slots (`--max-runs 4` or more), or their
+extra requests get 429 (with `retry-after: 1`) while an answer runs.
+
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
-`--cors-origin <origin>` (repeatable),
+`--trusted-proxy <ip>` (repeatable), `--client-ip-header`, `--cors-origin <origin>` (repeatable),
 `--key-file`, `--config`, `--claude <path>`, `--model <name>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
@@ -346,7 +410,6 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
 - **Fetching images by URL**: a server-side request risk (see Images above).
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
-- **Images in tool results**: the result goes to the CLI as the MCP tool's text.
 - **Embeddings, audio, image generation, files, fine-tuning, assistants, batches, skills, the
   Admin API**: the CLI cannot do them, or they need state the bridge does not keep.
 - **A real token count**: only a model call can count (above).
@@ -354,7 +417,9 @@ control group is killed after 30 s), and reads an optional `~/.config/kweb-bridg
   `DELETE /v1/responses/<id>`, background responses): the bridge keeps nothing of a request or an
   answer once it is sent.
 - **The legacy `functions` / `function_call` fields and `function` role**: replaced by tools in
-  every current client.
+  every current client; refused with a 400 that says so (`param: "functions"`).
+- **Responses `custom` tools** (free-form input with a grammar): the CLI's tools take JSON
+  input only.
 - **An `install` subcommand** for the unit: printing it keeps the bridge from writing outside its
   own files; the shell line above installs it.
 - **Several answers (`n`), logprobs**: the CLI gives one answer and no token probabilities.
@@ -371,6 +436,9 @@ network and no login. It also reads `--input-format stream-json` and records the
 a test checks the exact message an image request sends, and it can play a turn cut at the token
 limit followed by the CLI's own "resume" turn. The stream-json input shape, the one-turn-per-line
 behaviour and the `CLAUDE_CODE_MAX_OUTPUT_TOKENS` behaviour were checked against CLI 2.1.330.
+The fake begins each run with a `message_start` carrying usage, as the CLI does, can write a
+flood of text (`big_text`, for the test of a client that stops reading), calls a long tool by the
+alias the bridge listed, and records the content types of each tool result.
 `tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
 by the stream parser's unit test. The key-file permission and SIGTERM tests run on Unix only;
 `cargo clippy -p kweb-bridge --target x86_64-unknown-linux-musl --all-targets` checks that they
