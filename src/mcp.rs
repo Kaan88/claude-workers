@@ -8,6 +8,7 @@
 //! bridge adds nothing to it.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,6 +20,9 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::http::{self, Body};
+use crate::image::Image;
+use crate::log;
+use crate::openai;
 use crate::run::McpCall;
 use crate::state::State;
 
@@ -73,7 +77,11 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
             let tools: Vec<Value> = run
                 .tools
                 .iter()
-                .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.parameters}))
+                // A name too long for the CLI goes by a short alias (see `openai::cli_tool_name`).
+                .map(|t| {
+                    json!({"name": openai::cli_tool_name(&t.name), "description": t.description,
+                        "inputSchema": t.parameters})
+                })
                 .collect();
             rpc(id, Ok(json!({ "tools": tools })))
         }
@@ -85,7 +93,14 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let Some(tool_use_id) = tool_use_id else {
-                return rpc(id, Ok(tool_error("the call carries no tool use id")));
+                // Without it the call cannot be matched to the model's tool use; the CLI must have
+                // changed. Said once in the log, loudly, and with no content.
+                if !NO_TOOL_USE_ID.swap(true, Ordering::Relaxed) {
+                    log::line(format_args!(
+                        "WARNING: a tool call came without the CLI's tool use id (_meta.claudecode/toolUseId);                          this CLI version is not supported by the bridge, and no tool call can work"
+                    ));
+                }
+                return rpc(id, Ok(tool_error(NO_ID)));
             };
             let (reply, answer) = oneshot::channel();
             if !run.call(McpCall { tool_use_id, name, reply }).await {
@@ -93,7 +108,9 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
             }
             match answer.await {
                 Ok(reply) => {
-                    rpc(id, Ok(json!({"content": [{"type": "text", "text": reply.text}], "isError": reply.is_error})))
+                    let mut content = vec![json!({"type": "text", "text": reply.text})];
+                    content.extend(reply.images.iter().map(Image::mcp_block));
+                    rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
                 }
                 Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
             }
@@ -101,6 +118,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         _ => rpc(id, Err((-32601, "method not found"))),
     }
 }
+
+/// Set once the missing tool use id was logged.
+static NO_TOOL_USE_ID: AtomicBool = AtomicBool::new(false);
+
+/// The tool's error when the CLI sent no tool use id.
+pub const NO_ID: &str = "the bridge cannot run this tool call: the Claude CLI did not say which tool use it belongs to      (claudecode/toolUseId is missing; the CLI version is not supported)";
 
 fn tool_error(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})

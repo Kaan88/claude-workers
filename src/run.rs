@@ -11,18 +11,20 @@
 //! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
 //! bridge shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::cli::{self, RunDir, SystemArg};
 use crate::config::Limits;
+use crate::image::Image;
 use crate::log;
 use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_hex, Secret};
@@ -32,6 +34,9 @@ use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
 pub enum Event {
+    /// A model turn began; the input usage the service gave at its start (Anthropic's
+    /// `message_start` carries it).
+    Started(Usage),
     Text(String),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
@@ -121,6 +126,12 @@ pub const TOO_LONG: &str = "the run took too long";
 pub const SHUTTING_DOWN: &str = "the bridge is shutting down";
 pub const INTERNAL: &str = "the bridge failed";
 
+/// Whether an answer that failed with this message may be asked for again: a failure of the CLI
+/// or the bridge, not a limit the answer ran into.
+pub fn retryable(message: &str) -> bool {
+    [CLI_ERROR, CLI_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+}
+
 /// The answer to a client's follow-up that left a call of the turn out.
 pub const NO_RESULT: &str = "the client sent no result for this call";
 
@@ -134,11 +145,12 @@ pub const ONE_AT_A_TIME: &str =
 pub struct ToolReply {
     pub text: String,
     pub is_error: bool,
+    pub images: Vec<Image>,
 }
 
 impl ToolReply {
     pub fn error(text: &str) -> Self {
-        ToolReply { text: text.to_string(), is_error: true }
+        ToolReply { text: text.to_string(), is_error: true, images: Vec::new() }
     }
 }
 
@@ -182,6 +194,9 @@ pub struct RunHandle {
     abort: Notify,
     /// Ended to make room for a new request.
     evict: Notify,
+    /// Set (with the parked turn taken) when the run is being ended to make room: a follow-up
+    /// for it then starts a fresh run instead of being refused.
+    evicted: AtomicBool,
 }
 
 impl fmt::Debug for RunHandle {
@@ -279,23 +294,31 @@ impl Registry {
     /// Ends the run with this key that has waited longest for tool results, to make room.
     /// False if there is none. (The app stops a chat by not sending the results, so a parked run
     /// may wait for a follow-up that never comes.)
+    ///
+    /// The parked turn is taken under its lock, as a follow-up takes it: either the follow-up
+    /// continues the run or the eviction ends it, never both, and two requests never evict the
+    /// same run.
     fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
-        let oldest = runs
+        let mut parked: Vec<(Instant, Arc<RunHandle>)> = runs
             .into_iter()
             .filter(|h| h.key_matches(key))
             .filter_map(|h| {
                 let since = h.parked().as_ref().map(|p| p.since)?;
                 Some((since, h))
             })
-            .min_by_key(|(since, _)| *since);
-        match oldest {
-            Some((_, handle)) => {
+            .collect();
+        parked.sort_by_key(|(since, _)| *since);
+        for (_, handle) in parked {
+            let taken = handle.parked().take();
+            if let Some(turn) = taken {
+                handle.evicted.store(true, Ordering::SeqCst);
+                self.remove_calls(&turn.calls);
                 handle.evict.notify_one();
-                true
+                return true;
             }
-            None => false,
         }
+        false
     }
 }
 
@@ -314,7 +337,7 @@ pub fn map_results(parked: &[CallMap], trailing: &[ToolOut]) -> Option<Vec<(Stri
         }
     }
     let reply = |c: &CallMap| match by_id.get(c.bridge_id.as_str()) {
-        Some(out) => ToolReply { text: out.text.clone(), is_error: out.is_error },
+        Some(out) => ToolReply { text: out.text.clone(), is_error: out.is_error, images: out.images.clone() },
         None => ToolReply::error(NO_RESULT),
     };
     Some(parked.iter().map(|c| (c.tool_use_id.clone(), reply(c))).collect())
@@ -344,7 +367,12 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
         }
         return Continuation::Refuse;
     }
-    let Some(parked) = handle.parked().take() else {
+    let taken = handle.parked().take();
+    let Some(parked) = taken else {
+        if handle.evicted.load(Ordering::SeqCst) {
+            // Ended to make room just now: the conversation goes on in a fresh run.
+            return Continuation::Fresh;
+        }
         // Another follow-up got there first; leave that one be.
         return Continuation::Refuse;
     };
@@ -448,12 +476,15 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // A small client limit is enforced: each model turn stops there and the bridge ends the answer
-    // at the first such turn (the CLI would otherwise ask the model to go on). A large one is "as
-    // much as you need": the turn gets the bridge's own budget and nothing ends the answer early.
+    // Its own process group, so that the whole tree can be ended (see `finish`).
+    #[cfg(unix)]
+    command.process_group(0);
+    // Every turn gets the bridge's budget, so thinking never cuts an answer short. A small client
+    // limit is enforced on the answer's visible text instead (about four characters a token); a
+    // large one is "as much as you need" and not enforced.
     let limits = &state.config.limits;
     let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
-    command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", enforced.unwrap_or(limits.output_tokens).to_string());
+    command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -470,6 +501,7 @@ pub async fn start(
         parked: Mutex::new(None),
         abort: Notify::new(),
         evict: Notify::new(),
+        evicted: AtomicBool::new(false),
     });
     state.registry.insert_run(&handle);
 
@@ -494,21 +526,26 @@ pub async fn start(
         let _ = stdin.shutdown().await;
     });
 
+    let max_line = state.config.limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20);
+    let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
+    let cli_names: HashMap<String, String> =
+        req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
         state: state.clone(),
         limits: state.config.limits.clone(),
         handle: handle.clone(),
+        pid: child.id(),
         child,
         dir: Some(dir),
         _permit: permit,
-        lines: BufReader::new(stdout).lines(),
+        lines: LineReader::new(BufReader::new(stdout), max_line),
         mcp_rx,
         follow_rx,
         shutdown: state.shutdown.clone(),
         sink: Some(sink),
         streamed: false,
         turn: Turn::default(),
-        tool_names: req.tools.iter().map(|t| t.name.clone()).collect(),
+        tool_names: cli_names,
         stop: StopFilter::new(req.stop.clone()),
         cut_at_length: enforced.is_some(),
         one_call: !req.parallel_calls,
@@ -519,6 +556,11 @@ pub async fn start(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
+        deadline: Instant::now() + state.config.limits.run_timeout,
+        visible_limit,
+        visible_left: visible_limit,
+        announced: false,
+        emit_end: None,
     };
     tokio::spawn(actor.run());
     Ok(())
@@ -539,6 +581,10 @@ enum End {
     Cut,
     Shutdown,
     Internal,
+    /// The streaming client stopped reading for too long.
+    Stalled,
+    /// The CLI wrote a line longer than the bridge reads.
+    LineTooLong,
 }
 
 impl End {
@@ -556,6 +602,67 @@ impl End {
             End::Cut => "the answer reached a stop sequence or its token limit",
             End::Shutdown => "the bridge is shutting down",
             End::Internal => "internal failure",
+            End::Stalled => "the client stopped reading",
+            End::LineTooLong => "the CLI wrote a line longer than the bridge reads",
+        }
+    }
+}
+
+/// How many characters of visible text a token of a client's `max_tokens` allows.
+pub const CHARS_PER_TOKEN: usize = 4;
+
+/// One line of the CLI's output, read with a bound on its length.
+enum Line {
+    Text(String),
+    TooLong,
+    End,
+}
+
+/// Reads the CLI's output line by line, never holding more than `max` bytes of one line (a
+/// plain `lines()` would grow without end on a line with no newline). Cancel-safe: what was
+/// read stays in the buffer.
+struct LineReader<R = BufReader<ChildStdout>> {
+    inner: R,
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> LineReader<R> {
+    fn new(inner: R, max: usize) -> Self {
+        LineReader { inner, buf: Vec::new(), max }
+    }
+
+    async fn next_line(&mut self) -> Line {
+        loop {
+            let available = match self.inner.fill_buf().await {
+                Ok(b) => b,
+                Err(_) => return Line::End,
+            };
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Line::End;
+                }
+                let rest = std::mem::take(&mut self.buf);
+                return Line::Text(String::from_utf8_lossy(&rest).into_owned());
+            }
+            let (take, done) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            if self.buf.len() + take > self.max {
+                self.buf.clear();
+                return Line::TooLong;
+            }
+            self.buf.extend_from_slice(&available[..take]);
+            self.inner.consume(take);
+            if done {
+                let mut line = std::mem::take(&mut self.buf);
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Line::Text(String::from_utf8_lossy(&line).into_owned());
+            }
         }
     }
 }
@@ -570,7 +677,9 @@ struct Actor {
     child: Child,
     dir: Option<RunDir>,
     _permit: OwnedSemaphorePermit,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: LineReader,
+    /// The child's process id (its process group on Unix), kept for `finish`.
+    pid: Option<u32>,
     mcp_rx: mpsc::Receiver<McpCall>,
     follow_rx: mpsc::Receiver<FollowUp>,
     shutdown: watch::Receiver<bool>,
@@ -579,10 +688,20 @@ struct Actor {
     /// Whether text went to the attached response (else the final `result` text is sent).
     streamed: bool,
     turn: Turn,
-    tool_names: HashSet<String>,
+    /// The tools' names toward the CLI, with the client's own names.
+    tool_names: HashMap<String, String>,
     stop: StopFilter,
     /// The request set a token limit: a turn that reaches it ends the answer.
     cut_at_length: bool,
+    /// The visible text the request's token limit allows, in characters, and what is left of it
+    /// for the attached response.
+    visible_limit: Option<usize>,
+    visible_left: Option<usize>,
+    /// The attached response heard of the current turn's start.
+    announced: bool,
+    deadline: Instant,
+    /// Why a send to the response gave up, when it did not simply go away.
+    emit_end: Option<End>,
     /// The client takes one tool call per turn.
     one_call: bool,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
@@ -620,17 +739,21 @@ impl Actor {
     }
 
     async fn drive(&mut self) -> End {
-        let deadline = Instant::now() + self.limits.run_timeout;
+        let deadline = self.deadline;
         loop {
             let parked_until = self.parked_until;
             tokio::select! {
                 line = self.lines.next_line() => match line {
-                    Ok(Some(line)) => {
+                    Line::Text(line) => {
                         if let Some(end) = self.on_line(&line).await {
                             return end;
                         }
                     }
-                    _ => return End::CliGone,
+                    Line::TooLong => {
+                        self.emit(Event::Error(INTERNAL)).await;
+                        return End::LineTooLong;
+                    }
+                    Line::End => return End::CliGone,
                 },
                 Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
                 Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => self.on_follow(follow),
@@ -644,16 +767,53 @@ impl Actor {
         }
     }
 
-    /// Sends to the attached response; false if it has gone away.
+    /// Sends to the attached response; false if it has gone away, or has read nothing for
+    /// `--followup-timeout` (a streaming client that stopped reading), or the run must end
+    /// meanwhile (its time is up, the bridge shuts down, it was refused). The send is raced
+    /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
-        match &self.sink {
-            Some(sink) => sink.send(event).await.is_ok(),
+        let Some(sink) = self.sink.clone() else { return true };
+        let stall = self.limits.followup_timeout;
+        let outcome = tokio::select! {
+            sent = sink.send(event) => if sent.is_ok() { None } else { Some(End::ClientGone) },
+            _ = tokio::time::sleep(stall) => Some(End::Stalled),
+            _ = sleep_until(self.deadline) => Some(End::RunTimeout),
+            _ = self.shutdown.changed() => Some(End::Shutdown),
+            _ = self.handle.abort.notified() => Some(End::Refused),
+        };
+        match outcome {
             None => true,
+            Some(end) => {
+                self.emit_end.get_or_insert(end);
+                false
+            }
         }
+    }
+
+    /// The part of `text` the request's token limit still allows, and whether the limit is now
+    /// reached.
+    fn within_limit(&mut self, text: String) -> (String, bool) {
+        let Some(left) = self.visible_left else { return (text, false) };
+        let count = text.chars().count();
+        if count < left {
+            self.visible_left = Some(left - count);
+            return (text, false);
+        }
+        self.visible_left = Some(0);
+        let cut: String = text.chars().take(left).collect();
+        (cut, true)
     }
 
     async fn on_line(&mut self, line: &str) -> Option<End> {
         match stream::parse_line(line) {
+            CliEvent::MessageStart { usage } => {
+                if !self.announced {
+                    self.announced = true;
+                    if !self.emit(Event::Started(usage)).await {
+                        return Some(End::ClientGone);
+                    }
+                }
+            }
             CliEvent::Text(text) => {
                 self.streamed = true;
                 return self.on_text(&text).await;
@@ -698,8 +858,15 @@ impl Actor {
     /// Text of the answer, through the stop sequences.
     async fn on_text(&mut self, text: &str) -> Option<End> {
         let (out, hit) = self.stop.push(text);
+        let (out, full) = self.within_limit(out);
         if !out.is_empty() && !self.emit(Event::Text(out)).await {
             return Some(End::ClientGone);
+        }
+        if full {
+            // The visible text reached the request's token limit.
+            let usage = std::mem::take(&mut self.usage);
+            self.emit(Event::Done(usage, Finish::Length)).await;
+            return Some(End::Cut);
         }
         match hit {
             Some(stop) => {
@@ -714,6 +881,7 @@ impl Actor {
     /// Sends what the stop filter held back; false if the response has gone away.
     async fn flush_text(&mut self) -> bool {
         let rest = self.stop.flush();
+        let (rest, _) = self.within_limit(rest);
         rest.is_empty() || self.emit(Event::Text(rest)).await
     }
 
@@ -729,7 +897,7 @@ impl Actor {
 
     /// The model asked for tools: hand them to the app and wait for its follow-up.
     async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
-        let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains(&c.name)).collect();
+        let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains_key(&c.name)).collect();
         if calls.is_empty() {
             return None;
         }
@@ -770,8 +938,9 @@ impl Actor {
                 return Some(End::Internal);
             };
             let bridge_id = format!("call_{id}");
-            map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name.clone() });
-            out.push(OutCall { id: bridge_id, name: call.name, arguments: call.arguments });
+            let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
+            map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name });
+            out.push(OutCall { id: bridge_id, name, arguments: call.arguments });
         }
         // Registered before the app hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
@@ -811,6 +980,8 @@ impl Actor {
         self.sink = Some(follow.sink);
         self.streamed = false;
         self.usage = Usage::default();
+        self.announced = false;
+        self.visible_left = self.visible_limit;
         for (id, reply) in follow.results {
             match self.held.remove(&id) {
                 Some(held) => {
@@ -824,6 +995,11 @@ impl Actor {
     }
 
     async fn finish(mut self, end: End) {
+        // A send that gave up says why better than "the client went away".
+        let end = match (end, self.emit_end) {
+            (End::ClientGone, Some(why)) => why,
+            (end, _) => end,
+        };
         self.state.registry.remove_run(&self.handle);
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),
@@ -840,6 +1016,22 @@ impl Actor {
         if end == End::Finished {
             let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
         }
+        // The whole process group on Unix: anything the CLI started goes with it. Through
+        // kill(1), as the crate has no unsafe code for kill(2).
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.filter(|p| *p > 1) {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(not(unix))]
+        let _ = self.pid;
         let _ = self.child.start_kill();
         let _ = timeout(Duration::from_secs(10), self.child.wait()).await;
         if let Some(dir) = self.dir.take() {
@@ -862,11 +1054,15 @@ mod tests {
     }
 
     fn results(list: &[(&str, &str)]) -> Vec<ToolOut> {
-        list.iter().map(|(a, b)| ToolOut { id: a.to_string(), text: b.to_string(), is_error: false }).collect()
+        list.iter()
+            .map(|(a, b)| ToolOut { id: a.to_string(), text: b.to_string(), is_error: false, images: vec![] })
+            .collect()
     }
 
     fn replies(list: &[(&str, &str, bool)]) -> Vec<(String, ToolReply)> {
-        list.iter().map(|(a, b, e)| (a.to_string(), ToolReply { text: b.to_string(), is_error: *e })).collect()
+        list.iter()
+            .map(|(a, b, e)| (a.to_string(), ToolReply { text: b.to_string(), is_error: *e, images: vec![] }))
+            .collect()
     }
 
     #[test]
@@ -902,7 +1098,69 @@ mod tests {
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
             abort: Notify::new(),
             evict: Notify::new(),
+            evicted: AtomicBool::new(false),
         })
+    }
+
+    #[tokio::test]
+    async fn lines_are_read_with_a_bound() {
+        let input: &[u8] = b"short\r\nexactly10!\nthis one is far too long\nok\nlast";
+        let mut reader = LineReader::new(input, 11);
+        let mut seen = Vec::new();
+        loop {
+            match reader.next_line().await {
+                Line::Text(t) => seen.push(t),
+                Line::TooLong => {
+                    seen.push("(too long)".into());
+                    break;
+                }
+                Line::End => break,
+            }
+        }
+        assert_eq!(seen, ["short", "exactly10!", "(too long)"]);
+        let input: &[u8] = b"a\nb";
+        let mut reader = LineReader::new(input, 100);
+        assert!(matches!(reader.next_line().await, Line::Text(t) if t == "a"));
+        assert!(matches!(reader.next_line().await, Line::Text(t) if t == "b"));
+        assert!(matches!(reader.next_line().await, Line::End));
+    }
+
+    #[test]
+    fn an_evicted_run_is_evicted_once_and_its_follow_up_starts_afresh() {
+        let registry = Registry::default();
+        let older = handle("haiku", None);
+        registry.insert_run(&older);
+        std::thread::sleep(Duration::from_millis(5));
+        let newer = handle("haiku", None);
+        *newer.parked() = Some(Parked { calls: vec![], since: Instant::now() });
+        registry.insert_run(&newer);
+        // The first eviction takes the longest parked run, the second the other one, the third
+        // finds nothing: never the same run twice.
+        assert!(registry.evict_longest_parked(None));
+        assert!(older.evicted.load(Ordering::SeqCst) && older.parked().is_none());
+        assert!(!newer.evicted.load(Ordering::SeqCst));
+        assert!(registry.evict_longest_parked(None));
+        assert!(newer.evicted.load(Ordering::SeqCst));
+        assert!(!registry.evict_longest_parked(None));
+        // The eviction gave up the run's call ids: its follow-up starts a fresh run.
+        let ok = results(&[("call_a", "A"), ("call_b", "B")]);
+        let evicted = handle("haiku", None);
+        registry.insert_run(&evicted);
+        registry.add_calls(&parked(), &evicted);
+        assert!(registry.evict_longest_parked(None));
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
+        // A follow-up that found the run just before the eviction took its parked turn (the ids
+        // still known, the turn gone) is not refused either.
+        let raced = handle("haiku", None);
+        registry.add_calls(&parked(), &raced);
+        raced.parked().take();
+        raced.evicted.store(true, Ordering::SeqCst);
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
+        // Without an eviction, the loser of two follow-ups is refused as before.
+        let twice = handle("haiku", None);
+        registry.add_calls(&parked(), &twice);
+        twice.parked().take();
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Refuse));
     }
 
     #[test]

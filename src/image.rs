@@ -40,6 +40,11 @@ impl fmt::Debug for Image {
 
 impl Image {
     /// The image as a content block of the CLI's stream-json input (an Anthropic image block).
+    /// The image as MCP tool result content (`{"type": "image", "data", "mimeType"}`).
+    pub fn mcp_block(&self) -> Value {
+        serde_json::json!({"type": "image", "data": self.data, "mimeType": self.media_type})
+    }
+
     pub fn block(&self) -> Value {
         json!({"type": "image", "source": {"type": "base64", "media_type": self.media_type, "data": self.data}})
     }

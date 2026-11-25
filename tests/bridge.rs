@@ -366,26 +366,78 @@ fn the_run_cap_gives_429() {
     }
 }
 
+/// A request through a proxy at 127.0.0.1 that names `client` in X-Forwarded-For.
+fn via_proxy(bridge: &Bridge, path: &str, key: Option<&str>, client: &str) -> Resp {
+    let mut headers = format!("X-Forwarded-For: {client}\r\n");
+    if let Some(k) = key {
+        headers.push_str(&format!("Authorization: Bearer {k}\r\n"));
+    }
+    request_with(bridge.addr, "GET", path, &headers, None)
+}
+
 #[test]
 fn wrong_keys_get_401_and_a_lockout() {
-    let bridge = Bridge::start(plain_script(), &["--auth-failures", "3", "--lockout", "60"], Some(KEY));
+    let args = ["--auth-failures", "3", "--lockout", "3", "--trusted-proxy", "127.0.0.1"];
+    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
     let ok = bridge.request("GET", "/v1/models", Some(KEY), None);
     assert_eq!(ok.status, 200);
     let none = bridge.request("GET", "/v1/models", None, None);
     assert_eq!(none.status, 401);
     assert_eq!(
         none.json(),
-        json!({"error": {"message": "unauthorized", "type": "authentication_error", "param": null,
+        json!({"error": {"message": "unauthorized", "type": "invalid_request_error", "param": null,
             "code": "invalid_api_key"}})
     );
+    assert_eq!(header(&none, "x-should-retry"), Some("false"));
     let started = Instant::now();
     let wrong = bridge.request("POST", "/v1/chat/completions", Some("wrong-key"), Some("{}"));
     assert_eq!(wrong.status, 401);
     assert!(started.elapsed() >= Duration::from_millis(200), "refusals are delayed");
-    assert_eq!(bridge.request("GET", "/nothing", Some("wrong-again"), None).status, 401);
-    // Three failures: now even the right key is refused.
-    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 401);
+
+    let client = "203.0.113.9";
+    // Not counted: a missing key, an unknown path (404 before the key is looked at).
+    for _ in 0..5 {
+        assert_eq!(via_proxy(&bridge, "/v1/models", None, client).status, 401);
+        assert_eq!(via_proxy(&bridge, "/nothing", Some("wrong"), client).status, 404);
+    }
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 200);
+    // Three wrong keys that were sent: now even the right key is refused from that client.
+    for _ in 0..3 {
+        assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), client).status, 401);
+    }
+    let locked_at = Instant::now();
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 401);
+    // Another client behind the proxy, and the proxy itself, are not locked.
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 200);
+    // The client cannot get out by writing another address on the left: the rightmost address
+    // the proxy did not add is the one that counts.
+    let spoofed = format!("198.51.100.20, {client}");
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), &spoofed).status, 401);
+    // Tries while locked do not make the lockout longer: it ends 3 s after it began.
+    while locked_at.elapsed() < Duration::from_millis(2500) {
+        assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), client).status, 401);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    while locked_at.elapsed() < Duration::from_millis(3300) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 200);
     assert!(bridge.records().is_empty());
+}
+
+#[test]
+fn loopback_is_never_locked_out_and_any_presented_key_may_be_the_right_one() {
+    let bridge = Bridge::start(plain_script(), &["--auth-failures", "2", "--lockout", "60"], Some(KEY));
+    for _ in 0..4 {
+        assert_eq!(bridge.request("GET", "/v1/models", Some("wrong"), None).status, 401);
+    }
+    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 200);
+    // A placeholder in one header and the key in the other: let in.
+    let both = format!("Authorization: Bearer placeholder\r\nx-api-key: {KEY}\r\n");
+    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &both, None).status, 200);
+    let both = format!("Authorization: Bearer {KEY}\r\nx-api-key: placeholder\r\n");
+    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &both, None).status, 200);
 }
 
 #[test]
@@ -467,7 +519,20 @@ fn the_mcp_port_answers_nothing_without_the_run_secret() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.json()["result"]["tools"][1]["name"], "list_folders");
     // Another run's secret does not open this run: the secret is per run.
-    assert!(secret.len() >= 64);
+    let second = vec![user("Find my invoices again")];
+    let s = read_sse(
+        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": second, "tools": tools()})).body,
+    );
+    assert_eq!(s.calls.len(), 2);
+    let records = bridge.wait_records(2);
+    let other_secret = records[1]["mcp_secret"].as_str().unwrap();
+    let other_path =
+        format!("/{}", records[1]["mcp_url"].as_str().unwrap().split_once("//").unwrap().1.split_once('/').unwrap().1);
+    assert_ne!(other_secret, secret);
+    assert_ne!(other_path, path);
+    assert_eq!(request(mcp, "POST", &path, Some(other_secret), Some(list)).status, 401);
+    assert_eq!(request(mcp, "POST", &other_path, Some(secret), Some(list)).status, 401);
+    assert_eq!(request(mcp, "POST", &other_path, Some(other_secret), Some(list)).status, 200);
     bridge.assert_no_cli_left();
 }
 
@@ -860,13 +925,30 @@ fn max_tokens_ends_the_answer_at_the_first_cut_turn() {
         messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 11, "messages": [user("Count")]}));
     assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
     let records = bridge.wait_records(3);
-    let mut limits: Vec<String> =
-        records.iter().map(|r| r["max_output_tokens"].as_str().unwrap().to_string()).collect();
-    limits.sort();
-    assert_eq!(limits, ["11", "7", "9"]);
+    let limits: Vec<String> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap().to_string()).collect();
+    // The CLI's turns always get the bridge's budget, so thinking cannot use up a small limit.
+    assert_eq!(limits, ["128000", "128000", "128000"]);
     bridge.assert_no_cli_left();
     let log = bridge.stop();
     assert!(log.contains("run ended: the answer reached a stop sequence or its token limit"), "{log}");
+}
+
+#[test]
+fn a_small_max_tokens_cuts_the_visible_text_at_about_four_characters_a_token() {
+    let steps = json!([{"text": "Hello from "}, {"text": "the fake CLI."}, {"hang_ms": 20000}]);
+    let bridge = Bridge::start(script(json!([{"when": "Hi", "steps": steps}])), &[], None);
+    let whole = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Hi")]}));
+    assert_eq!(whole.json()["choices"][0]["message"]["content"], "Hello fr");
+    assert_eq!(whole.json()["choices"][0]["finish_reason"], "length");
+    let body = json!({"model": "haiku", "stream": true, "max_tokens": 4, "messages": [user("Hi")]});
+    let s = read_sse(&bridge.chat(None, &body).body);
+    assert_eq!(s.text, "Hello from the f");
+    assert_eq!(s.finish.as_deref(), Some("length"));
+    let anthropic = messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 3, "messages": [user("Hi")]}));
+    assert_eq!(anthropic.json()["content"][0]["text"], "Hello from t");
+    assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
+    // The hanging CLI is ended at once.
+    bridge.assert_no_cli_left();
 }
 
 #[test]
@@ -923,10 +1005,16 @@ fn json_answers_are_asked_for_and_checked() {
         &json!({"model": "haiku", "messages": [user("bad")],
         "response_format": {"type": "json_object"}}),
     );
-    assert_eq!(bad.status, 502);
-    assert_eq!(bad.json()["error"]["message"], "the model's answer is not valid JSON");
-    assert!(!bad.body.contains("Sure"));
-    let records = bridge.wait_records(2);
+    // Not JSON: given as it is, as OpenAI's JSON mode does (the bridge asked for JSON).
+    assert_eq!(bad.status, 200);
+    assert_eq!(bad.json()["choices"][0]["message"]["content"], "Sure! a=1");
+    // Streamed, the fence comes off as well.
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    let s = read_sse(&bridge.chat(None, &streamed).body);
+    assert_eq!(s.text, "{\"a\": 1}");
+    assert!(s.done && s.error.is_none());
+    let records = bridge.wait_records(3);
     let good = records.iter().find(|r| r["prompt"] == "good").unwrap();
     let system = good["system"].as_str().unwrap();
     assert!(system.starts_with("Be brief.\n\nAnswer with a single JSON object"), "{system}");
@@ -1080,7 +1168,8 @@ fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budge
     assert!(s.text.contains("AFTER-LIMIT"), "{}", s.text);
     assert_ne!(s.finish.as_deref(), Some("length"));
     assert_eq!(s.error.as_deref(), Some("the Claude CLI reported an error"));
-    // A small one still ends the answer at the first cut turn.
+    // A small one still ends the answer at the first cut turn (the CLI's turn still gets the
+    // bridge's budget).
     let small = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 31999, "messages": [user("Count")]}));
     assert_eq!(small.json()["choices"][0]["finish_reason"], "length");
     assert_eq!(small.json()["choices"][0]["message"]["content"], "one, ");
@@ -1090,7 +1179,7 @@ fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budge
     let records = bridge.wait_records(3);
     let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
     seen.sort();
-    assert_eq!(seen, ["128000", "128000", "31999"]);
+    assert_eq!(seen, ["128000", "128000", "128000"]);
     bridge.assert_no_cli_left();
 }
 
@@ -1109,7 +1198,7 @@ fn the_output_token_flags_move_the_budget_and_the_threshold() {
     let records = bridge.wait_records(2);
     let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
     seen.sort();
-    assert_eq!(seen, ["5000", "99"]);
+    assert_eq!(seen, ["5000", "5000"]);
     bridge.assert_no_cli_left();
 }
 
@@ -1232,7 +1321,7 @@ fn the_responses_api_refuses_state_and_limits_tokens() {
         &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8, "stream": true}),
     );
     assert_eq!(read_events(&streamed.body).last().unwrap().0, "response.incomplete");
-    assert!(bridge.wait_records(2).iter().all(|r| r["max_output_tokens"] == "8"));
+    assert!(bridge.wait_records(2).iter().all(|r| r["max_output_tokens"] == "128000"));
     bridge.assert_no_cli_left();
 }
 
@@ -1550,4 +1639,273 @@ fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
     assert_eq!(v["content"][0]["text"], "search_mail=A;list_folders=B;");
     assert_eq!(bridge.records().len(), 1, "the same run was continued");
     bridge.assert_no_cli_left();
+}
+
+// ---- The review's fixes ----
+
+#[test]
+fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
+    let bridge = tool_bridge(&[]);
+    // OpenAI chat: tool messages, then a user message.
+    let first = vec![user("Find my invoices")];
+    let s = read_sse(
+        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+    );
+    let mut body = follow_up(&first, &s.calls, &[(0, "R0"), (1, "R1")], false);
+    body["messages"].as_array_mut().unwrap().push(user("<system-reminder>be quick</system-reminder>"));
+    let resp = bridge.chat(None, &body);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let text = resp.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    assert!(text.starts_with("search_mail=R0;list_folders=R1"), "{text}");
+    assert!(text.contains("be quick"), "the text goes with the last result: {text}");
+
+    // Anthropic: tool_result blocks and a text block in the same user turn (as Claude Code sends).
+    let first = json!([{"role": "user", "content": "Find my invoices"}]);
+    let resp = messages(
+        bridge.addr,
+        None,
+        &json!({"model": "haiku", "max_tokens": 1000, "messages": first, "tools": anthropic_tools()}),
+    );
+    let v = resp.json();
+    let uses: Vec<Value> =
+        v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").cloned().collect();
+    assert_eq!(uses.len(), 2);
+    let mut all = first.as_array().unwrap().clone();
+    all.push(json!({"role": "assistant", "content": v["content"]}));
+    all.push(json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": uses[0]["id"], "content": "A0"},
+        {"type": "tool_result", "tool_use_id": uses[1]["id"], "content": [{"type": "text", "text": "A1"}]},
+        {"type": "text", "text": "<system-reminder>note</system-reminder>"}]}));
+    let resp = messages(
+        bridge.addr,
+        None,
+        &json!({"model": "haiku", "max_tokens": 1000, "messages": all, "tools": anthropic_tools()}),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let text = resp.json()["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("search_mail=A0;list_folders=A1"), "{text}");
+
+    // Responses: function_call_output items, then a message (and one output as a list of parts).
+    let first = json!([{"role": "user", "content": "Find my invoices"}]);
+    let resp = responses(&bridge, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
+    let output = resp.json()["output"].as_array().unwrap().clone();
+    let calls: Vec<&Value> = output.iter().filter(|o| o["type"] == "function_call").collect();
+    let mut input = first.as_array().unwrap().clone();
+    input.extend(output.iter().cloned());
+    input.push(json!({"type": "function_call_output", "call_id": calls[0]["call_id"], "output": "B0"}));
+    input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"],
+        "output": [{"type": "input_text", "text": "B1"}]}));
+    input.push(json!({"role": "user", "content": "and then?"}));
+    let resp = responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let text = resp.json()["output"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("search_mail=B0;list_folders=B1"), "{text}");
+
+    // Three runs, each continued: no fresh run was started for a follow-up.
+    assert_eq!(bridge.wait_records(3).len(), 3);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(bridge.records().len(), 3);
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn a_streaming_client_that_stops_reading_does_not_keep_the_run() {
+    let steps = json!([{"big_text": 30_000_000}, {"hang_ms": 30000}]);
+    let bridge = Bridge::start(script(json!([{"when": "flood", "steps": steps}])), &["--followup-timeout", "2"], None);
+    let body = json!({"model": "haiku", "stream": true, "messages": [user("flood")]}).to_string();
+    // Sent, and never read.
+    let unread = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let records = bridge.wait_records(1);
+    let pid = records[0]["pid"].as_u64().unwrap() as u32;
+    assert!(wait_gone(pid, Duration::from_secs(20)), "the run kept going for a client that does not read");
+    bridge.assert_no_cli_left();
+    drop(unread);
+    let log = bridge.stop();
+    assert!(log.contains("run ended: the client stopped reading"), "{log}");
+}
+
+#[test]
+fn busy_and_failed_answers_say_whether_to_retry() {
+    let steps = json!([{"text": "busy"}, {"hang_ms": 30000}]);
+    let bridge = Bridge::start(
+        script(json!([{"when": "hang", "steps": steps}, {"when": "fail", "steps": [{"error": "x"}]}])),
+        &["--max-runs", "1"],
+        None,
+    );
+    let failed = bridge.chat(None, &json!({"model": "haiku", "messages": [user("fail")]}));
+    assert_eq!(failed.status, 502);
+    assert_eq!(header(&failed, "x-should-retry"), Some("true"));
+    assert_eq!(failed.json()["error"]["type"], "server_error");
+    let bad = bridge.chat(None, &json!({"model": "nope", "messages": [user("x")]}));
+    assert_eq!(header(&bad, "x-should-retry"), Some("false"));
+    assert_eq!(bad.json()["error"]["type"], "invalid_request_error");
+    assert!(header(&bad, "x-request-id").is_some_and(|id| id.starts_with("req_")));
+    bridge.assert_no_cli_left();
+    let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
+    let mut first = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let mut buf = [0u8; 4096];
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("\"sy\"") {
+        let n = first.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    let busy = bridge.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
+    assert_eq!(busy.status, 429);
+    assert_eq!(header(&busy, "retry-after"), Some("1"));
+    assert_eq!(header(&busy, "x-should-retry"), Some("true"));
+    assert_eq!(busy.json()["error"]["type"], "requests");
+    let busy = messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 10, "messages": [user("quick")]}));
+    assert_eq!(busy.status, 429);
+    assert_eq!(busy.json()["error"]["type"], "rate_limit_error");
+    assert_eq!(header(&busy, "retry-after"), Some("1"));
+    drop(first);
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn routes_methods_and_ids_as_clients_expect() {
+    let bridge =
+        Bridge::start(plain_script(), &["--model", "sonnet[1m]", "--cors-origin", "https://app.test"], Some(KEY));
+    // Claude Code's connectivity check, without a key.
+    assert_eq!(bridge.request("HEAD", "/", None, None).status, 200);
+    assert_eq!(bridge.request("GET", "/", None, None).status, 200);
+    assert_eq!(bridge.request("HEAD", "/api/hello", None, None).status, 200);
+    assert_eq!(bridge.request("HEAD", "/v1", None, None).status, 200);
+    // HEAD where GET is offered; 405 says what is.
+    assert_eq!(bridge.request("HEAD", "/v1/models", Some(KEY), None).status, 200);
+    let wrong = bridge.request("DELETE", "/v1/models", Some(KEY), None);
+    assert_eq!(wrong.status, 405);
+    assert_eq!(header(&wrong, "allow"), Some("GET, HEAD, OPTIONS"));
+    let wrong = bridge.request("GET", "/v1/chat/completions", Some(KEY), None);
+    assert_eq!(header(&wrong, "allow"), Some("POST, OPTIONS"));
+    // A model id with brackets, as clients send it in a path.
+    let model = bridge.request("GET", "/v1/models/sonnet%5B1m%5D", Some(KEY), None);
+    assert_eq!(model.status, 200, "{}", model.body);
+    assert_eq!(model.json()["id"], "sonnet[1m]");
+    // A browser may read the ids and retry headers.
+    let headers = format!("Authorization: Bearer {KEY}\r\nOrigin: https://app.test\r\n");
+    let cors = request_with(bridge.addr, "GET", "/v1/models", &headers, None);
+    assert_eq!(
+        header(&cors, "access-control-expose-headers"),
+        Some("request-id, x-request-id, retry-after, x-should-retry")
+    );
+    // Requests of the wrong shape name their route; the legacy function fields are refused.
+    let shape = bridge.request("POST", "/v1/messages", Some(KEY), Some(r#"{"model": "haiku", "messages": 3}"#));
+    assert_eq!(shape.json()["error"]["message"], "the request is not a messages request");
+    let legacy = bridge.chat(
+        Some(KEY),
+        &json!({"model": "haiku", "messages": [user("x")], "functions": [{"name": "f", "parameters": {}}]}),
+    );
+    assert_eq!(legacy.status, 400);
+    assert_eq!(legacy.json()["error"]["param"], "functions");
+    let custom = responses(
+        &bridge,
+        Some(KEY),
+        &json!({"model": "haiku", "input": "x", "tools": [{"type": "custom", "name": "c"}]}),
+    );
+    assert_eq!(custom.json()["error"]["message"], "custom (free-form) tools are not supported; use function tools");
+    assert!(bridge.records().is_empty());
+}
+
+#[test]
+fn chat_chunks_and_anthropic_starts_look_like_the_services() {
+    let bridge = Bridge::start(
+        script(json!([{"when": "Say hello", "steps": [{"text": "Hello"}]},
+            {"when": "fail", "steps": [{"text": "partial"}, {"error": "x"}]}])),
+        &[],
+        None,
+    );
+    let body = json!({"model": "haiku", "stream": true, "stream_options": {"include_usage": true},
+        "messages": [user("Say hello")]});
+    let resp = bridge.chat(None, &body);
+    let chunks: Vec<Value> = resp
+        .body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": ""}));
+    for c in &chunks[..chunks.len() - 1] {
+        assert!(c.as_object().unwrap().contains_key("usage") && c["usage"].is_null(), "{c}");
+    }
+    assert!(chunks.last().unwrap()["usage"]["prompt_tokens"].as_u64().is_some());
+    // Anthropic's message_start carries the CLI's own input and cache usage.
+    let resp = messages(
+        bridge.addr,
+        None,
+        &json!({"model": "haiku", "max_tokens": 100, "stream": true, "messages": [user("Say hello")]}),
+    );
+    let first = resp.body.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    let start: Value = serde_json::from_str(first).unwrap();
+    assert_eq!(start["type"], "message_start");
+    assert_eq!(start["message"]["usage"]["input_tokens"], 20);
+    assert_eq!(start["message"]["usage"]["cache_read_input_tokens"], 3400);
+    // A Responses stream that fails ends with response.failed after the error.
+    let failed = responses(&bridge, None, &json!({"model": "haiku", "input": "fail", "stream": true}));
+    let names: Vec<String> = read_events(&failed.body).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(&names[names.len() - 2..], ["error", "response.failed"]);
+    let events = read_events(&failed.body);
+    let last = &events.last().unwrap().1;
+    assert_eq!(last["response"]["status"], "failed");
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn long_tool_names_and_tool_result_images_reach_the_cli() {
+    let long = format!("tool_{}", "n".repeat(59));
+    assert_eq!(long.len(), 64);
+    let steps = json!([{"tools": [{"name": long, "input": {}}]}, {"echo": true}]);
+    let bridge = Bridge::start(script(json!([{"when": "Use it", "steps": steps}])), &[], None);
+    let tools = json!([{"name": long, "description": "A tool.", "input_schema": {"type": "object"}}]);
+    let first = json!([{"role": "user", "content": "Use it"}]);
+    let resp =
+        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": first, "tools": tools}));
+    let v = resp.json();
+    assert_eq!(v["stop_reason"], "tool_use", "{v}");
+    let call = v["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap().clone();
+    // The client gets its own name back; the CLI knew the tool by a shorter alias.
+    assert_eq!(call["name"], long.as_str());
+    let record = &bridge.wait_records(1)[0];
+    let listed = record["tools"][0].as_str().unwrap();
+    assert!(listed.len() <= 63 && listed.starts_with(&long[..54]), "{listed}");
+    let mut all = first.as_array().unwrap().clone();
+    all.push(json!({"role": "assistant", "content": [call.clone()]}));
+    all.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": [
+        {"type": "text", "text": "a picture"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}));
+    let resp =
+        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": all, "tools": tools}));
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let record = &bridge.wait_records(1)[0];
+    assert_eq!(record["calls"][0]["content_types"], json!(["text", "image"]));
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn request_bodies_share_a_bounded_budget() {
+    // One body of at most 1000 bytes per run and one more: room for two at once.
+    let bridge = Bridge::start(plain_script(), &["--max-body", "1000", "--max-runs", "1"], None);
+    let held = |n: usize| {
+        let mut s = std::net::TcpStream::connect(bridge.addr).unwrap();
+        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{{");
+        std::io::Write::write_all(&mut s, head.as_bytes()).unwrap();
+        s
+    };
+    let a = held(1000);
+    let b = held(1000);
+    std::thread::sleep(Duration::from_millis(300));
+    let third = bridge.chat(None, &json!({"model": "haiku", "messages": [user("x")]}));
+    assert_eq!(third.status, 429);
+    drop(a);
+    drop(b);
+    let start = Instant::now();
+    loop {
+        if bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status == 200 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the budget never came back");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }

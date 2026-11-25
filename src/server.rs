@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, ORIGIN, VARY, WWW_AUTHENTICATE};
+use hyper::header::{HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::anthropic;
 use crate::auth::{self, Lockout};
@@ -21,7 +21,7 @@ use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
 use crate::log;
-use crate::openai::{self, Chunks, OutCall, Refusal};
+use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
 use crate::run::{self, Continuation, Event, Finish, Registry, StartError};
 use crate::secret::{random_hex, Secret};
@@ -30,6 +30,9 @@ use crate::stream::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
+    /// `/`, `/v1` and `/api/hello`: answered without a key, as a connectivity check (Claude
+    /// Code sends `HEAD /api/hello` before it starts).
+    Root,
     Health,
     Healthz,
     Models,
@@ -47,12 +50,15 @@ impl Route {
     fn of(path: &str) -> Route {
         let path = path.trim_end_matches('/');
         match path {
+            "" | "/api/hello" => return Route::Root,
             "/health" => return Route::Health,
             "/healthz" => return Route::Healthz,
             _ => {}
         }
         let api = path.strip_prefix("/v1").filter(|p| p.is_empty() || p.starts_with('/')).unwrap_or(path);
         match api {
+            // `/v1` as well as `/`.
+            "" => Route::Root,
             "/models" => Route::Models,
             "/chat/completions" => Route::Chat,
             "/responses" => Route::Responses,
@@ -66,6 +72,7 @@ impl Route {
 
     fn label(self) -> &'static str {
         match self {
+            Route::Root => "/",
             Route::Health => "/health",
             Route::Healthz => "/healthz",
             Route::Models => "/v1/models",
@@ -93,7 +100,17 @@ impl Route {
         if anthropic {
             Protocol::Anthropic(RequestId::new())
         } else {
-            Protocol::OpenAi
+            Protocol::OpenAi(RequestId::new())
+        }
+    }
+
+    /// The route's name in a refusal of the wrong shape.
+    fn shape_name(self) -> &'static str {
+        match self {
+            Route::Messages | Route::CountTokens => "messages",
+            Route::Responses => "responses",
+            Route::Completions => "completions",
+            _ => "chat",
         }
     }
 
@@ -109,7 +126,8 @@ impl Route {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
-    OpenAi,
+    /// With the id the answer carries in its `x-request-id` header.
+    OpenAi(RequestId),
     /// With the id the answer carries in its `request-id` header and its error bodies.
     Anthropic(RequestId),
 }
@@ -139,22 +157,44 @@ fn error_response(
     kind: &str,
     code: &str,
     param: Option<&str>,
+    retryable: bool,
 ) -> Response<Body> {
     let body = match protocol {
-        Protocol::OpenAi => openai::error_body(message, kind, code, param),
+        Protocol::OpenAi(_) => openai::error_body(message, kind, code, param),
         Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str()),
     };
-    http::json(status, body)
+    let mut resp = http::json(status, body);
+    // The OpenAI and Anthropic SDKs follow this header over their own guess from the status.
+    let retry = HeaderValue::from_static(if retryable { "true" } else { "false" });
+    resp.headers_mut().insert("x-should-retry", retry);
+    if status == 429 {
+        resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
 }
 
 fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
-    let (status, message, kind) = (refusal.status(), refusal.message(), refusal.kind());
-    let mut resp = error_response(protocol, status, message, kind, refusal.code(), refusal.param());
+    let kind = match protocol {
+        Protocol::OpenAi(_) => refusal.openai_kind(),
+        Protocol::Anthropic(_) => refusal.kind(),
+    };
+    let (status, message, retry) = (refusal.status(), refusal.message(), refusal.retryable());
+    let mut resp = error_response(protocol, status, message, kind, refusal.code(), refusal.param(), retry);
     if refusal == Refusal::Unauthorized {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     resp
 }
+
+/// A 405 with the methods the route takes.
+fn not_allowed(protocol: Protocol, route: Route) -> Response<Body> {
+    let mut resp = refuse(protocol, Refusal::MethodNotAllowed);
+    resp.headers_mut().insert(ALLOW, HeaderValue::from_static(route.methods()));
+    resp
+}
+
+/// The headers a browser may read from an answer, besides the plain ones.
+const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry";
 
 /// The `Access-Control-Allow-Origin` value for a request's origin: the origin itself when it is
 /// listed, `*` when `*` is listed; none otherwise (an unlisted origin is never reflected).
@@ -197,16 +237,19 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         let mut r = dispatch(&state, peer.ip(), route, protocol, req).await;
         if let Some(origin) = &cors {
             r.headers_mut().insert("access-control-allow-origin", origin.clone());
+            r.headers_mut().insert("access-control-expose-headers", HeaderValue::from_static(EXPOSED));
         }
         r
     };
     if !state.config.cors_origins.is_empty() {
         resp.headers_mut().append(VARY, HeaderValue::from_static("Origin"));
     }
-    if let Protocol::Anthropic(id) = protocol {
-        if let Ok(value) = HeaderValue::from_str(id.as_str()) {
-            resp.headers_mut().insert("request-id", value);
-        }
+    let (name, id) = match protocol {
+        Protocol::OpenAi(id) => ("x-request-id", id),
+        Protocol::Anthropic(id) => ("request-id", id),
+    };
+    if let Ok(value) = HeaderValue::from_str(id.as_str()) {
+        resp.headers_mut().insert(name, value);
     }
     http::logged(resp, "api", method, route.label(), start)
 }
@@ -218,28 +261,53 @@ async fn dispatch(
     protocol: Protocol,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    // The health checks need no key and say nothing but that the bridge answers.
-    if matches!(route, Route::Health | Route::Healthz) {
+    // The health checks and `/` need no key and say nothing but that the bridge answers.
+    if matches!(route, Route::Health | Route::Healthz | Route::Root) {
         return match (route, req.method()) {
             (Route::Health, &Method::GET | &Method::HEAD) => http::response(204, None, Body::empty()),
             (_, &Method::GET) => http::response(200, Some("text/plain"), Body::full("ok")),
             (_, &Method::HEAD) => http::response(200, Some("text/plain"), Body::empty()),
-            _ => http::response(405, None, Body::empty()),
+            _ => {
+                let mut r = http::response(405, None, Body::empty());
+                r.headers_mut().insert(ALLOW, HeaderValue::from_static(route.methods()));
+                r
+            }
         };
     }
-    let presented = auth::presented(req.headers()).map(|t| Secret::new(String::from_utf8_lossy(t).into_owned()));
+    // An unknown path is not a guess at the key: 404, before the key is looked at.
+    if route == Route::Other {
+        return refuse(protocol, Refusal::NotFound);
+    }
     let keys = &state.config.keys;
+    let mut key = None;
     if !keys.is_empty() {
-        let good = presented.as_ref().is_some_and(|p| auth::any_matches(keys, p.expose().as_bytes()));
-        if state.lockout.is_locked(ip) || !good {
-            state.lockout.failure(ip);
-            tokio::time::sleep(auth::REFUSAL_DELAY).await;
-            return refuse(protocol, Refusal::Unauthorized);
+        let config = &state.config;
+        let client = auth::client_ip(ip, req.headers(), &config.trusted_proxies, config.client_ip_header);
+        let presented = auth::presented(req.headers());
+        // Any presented key that is right lets the request in (a client may send a placeholder
+        // in the other header).
+        let good = presented.iter().find(|p| auth::any_matches(keys, p));
+        let locked = client.is_some_and(|c| state.lockout.is_locked(c));
+        match good {
+            Some(k) if !locked => {
+                if let Some(c) = client {
+                    state.lockout.success(c);
+                }
+                key = Some(Secret::new(String::from_utf8_lossy(k).into_owned()));
+            }
+            _ => {
+                // Only a wrong key that was sent counts toward the lockout: not a missing one, and
+                // nothing while the address is locked (that would only lengthen it).
+                if let (Some(c), false, false) = (client, locked, presented.is_empty()) {
+                    state.lockout.failure(c);
+                }
+                tokio::time::sleep(auth::REFUSAL_DELAY).await;
+                return refuse(protocol, Refusal::Unauthorized);
+            }
         }
-        state.lockout.success(ip);
     }
     match (route, req.method()) {
-        (Route::Models, &Method::GET) => {
+        (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             match openai::models_page(&state.config.models, req.uri().query(), default_limit) {
@@ -247,59 +315,82 @@ async fn dispatch(
                 Err(refusal) => refuse(protocol, refusal),
             }
         }
-        (Route::Model, &Method::GET) => {
-            let id = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
-            match state.config.models.iter().find(|m| m.as_str() == id) {
+        (Route::Model, &Method::GET | &Method::HEAD) => {
+            // The id as sent: `sonnet%5B1m%5D` is `sonnet[1m]`.
+            let raw = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            let id = openai::percent_decode(raw).unwrap_or_default();
+            match state.config.models.iter().find(|m| **m == id) {
                 Some(model) => http::json(200, openai::model_body(model)),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, protocol).await,
         (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
-            let key = if keys.is_empty() { None } else { presented };
             chat(state, req, key, route, protocol).await
         }
-        (
-            Route::Models
-            | Route::Model
-            | Route::Chat
-            | Route::Responses
-            | Route::Completions
-            | Route::Messages
-            | Route::CountTokens,
-            _,
-        ) => refuse(protocol, Refusal::MethodNotAllowed),
-        (Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
+        (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
+        _ => not_allowed(protocol, route),
     }
 }
 
-async fn read_body(req: Request<Incoming>, max: usize) -> Result<Bytes, Refusal> {
+/// How long a request body may send nothing before it is given up.
+const BODY_IDLE: Duration = Duration::from_secs(30);
+
+/// A request body, with its share of the bytes all bodies may hold at once.
+struct Read {
+    bytes: Bytes,
+    _budget: OwnedSemaphorePermit,
+}
+
+/// Reads a request body of at most `max` bytes. Its declared length (or `max`, when it declares
+/// none) is reserved from the bridge's budget first, so that many large bodies at once cannot
+/// exhaust memory (429 when the budget is spent). A slow sender is given up after `BODY_IDLE`
+/// without a byte, not after a fixed total, so a large body on a slow line still arrives.
+async fn read_body(state: &State, req: Request<Incoming>, max: usize) -> Result<Read, Refusal> {
     let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > max as u64) {
         return Err(Refusal::TooLarge);
     }
-    match tokio::time::timeout(Duration::from_secs(30), Limited::new(req.into_body(), max).collect()).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(e)) if e.is::<LengthLimitError>() => Err(Refusal::TooLarge),
-        _ => Err(Refusal::Unreadable),
+    let reserve = declared.map_or(max, |n| n as usize);
+    let kib = u32::try_from(reserve.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+    let budget = state.body_budget.clone().try_acquire_many_owned(kib).map_err(|_| Refusal::Busy)?;
+    let mut body = req.into_body();
+    let mut out = Vec::with_capacity(reserve.min(1 << 20));
+    loop {
+        match tokio::time::timeout(BODY_IDLE, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if out.len() + data.len() > max {
+                        return Err(Refusal::TooLarge);
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+            Ok(None) => break,
+            _ => return Err(Refusal::Unreadable),
+        }
     }
+    if declared.is_some_and(|n| n != out.len() as u64) {
+        return Err(Refusal::Unreadable);
+    }
+    Ok(Read { bytes: Bytes::from(out), _budget: budget })
 }
 
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
 /// answer is the bridge's estimate (marked so in a header).
 async fn count_tokens(state: &Arc<State>, req: Request<Incoming>, protocol: Protocol) -> Response<Body> {
-    let body = match read_body(req, state.config.limits.max_body).await {
+    let body = match read_body(state, req, state.config.limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
-    match anthropic::parse_request(&body, &state.config.limits, &state.config.models) {
+    match anthropic::parse_request(&body.bytes, &state.config.limits, &state.config.models) {
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
             resp.headers_mut().insert("kweb-token-count", HeaderValue::from_static("estimate"));
             resp
         }
-        Err(refusal) => refuse(protocol, refusal),
+        Err(refusal) => refuse(protocol, refusal.on_route("messages")),
     }
 }
 
@@ -310,24 +401,25 @@ async fn chat(
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
-    let body = match read_body(req, state.config.limits.max_body).await {
+    let body = match read_body(state, req, state.config.limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
     let (limits, models) = (&state.config.limits, &state.config.models);
     let mut echo = None;
+    let bytes = &body.bytes;
     let parsed = match route {
-        Route::Messages => anthropic::parse_request(&body, limits, models),
-        Route::Completions => completions::parse_request(&body, limits, models),
-        Route::Responses => responses::parse_request(&body, limits, models).map(|(chat, e)| {
+        Route::Messages => anthropic::parse_request(bytes, limits, models),
+        Route::Completions => completions::parse_request(bytes, limits, models),
+        Route::Responses => responses::parse_request(bytes, limits, models).map(|(chat, e)| {
             echo = Some(e);
             chat
         }),
-        _ => openai::parse_request(&body, limits, models),
+        _ => openai::parse_request(bytes, limits, models),
     };
     let chat = match parsed {
         Ok(chat) => chat,
-        Err(refusal) => return refuse(protocol, refusal),
+        Err(refusal) => return refuse(protocol, refusal.on_route(route.shape_name())),
     };
     drop(body);
     let (sink, events) = mpsc::channel(64);
@@ -362,12 +454,15 @@ async fn chat(
             usage: chat.include_usage,
         },
         _ => Writer::OpenAi {
-            chunks: Chunks { id: format!("chatcmpl-{suffix}"), model, created },
+            chunks: Chunks { id: format!("chatcmpl-{suffix}"), model, created, with_usage: chat.include_usage },
             usage: chat.include_usage,
         },
     };
     if chat.stream {
-        stream(writer, events, state.config.limits.heartbeat)
+        let limits = &state.config.limits;
+        // Twice the run's own wait: the run notices a client that stopped reading first, and
+        // this is only the backstop.
+        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json)
     } else {
         whole(writer, events, json, protocol).await
     }
@@ -382,14 +477,20 @@ enum Writer {
 }
 
 impl Writer {
-    fn start(&mut self) -> Bytes {
+    /// The opening of a stream. Anthropic's `message_start` carries the input usage, so it waits
+    /// for the CLI's own start of the turn (`usage`), or for anything else to send.
+    fn start(&mut self, usage: Option<&Usage>) -> Bytes {
         match self {
             Writer::OpenAi { chunks, .. } => chunks.role(),
             // A completion stream has no opening chunk.
             Writer::Completions { .. } => Bytes::from_static(openai::HEARTBEAT),
             Writer::Responses(w) => w.start(),
-            Writer::Anthropic(events) => events.start(),
+            Writer::Anthropic(events) => events.start(usage.unwrap_or(&Usage::default())),
         }
+    }
+
+    fn waits_for_start(&self) -> bool {
+        matches!(self, Writer::Anthropic(_))
     }
 
     fn heartbeat(&self) -> Bytes {
@@ -455,18 +556,22 @@ impl Writer {
         };
         http::json(200, value.to_string())
     }
-
-    fn whole_error(&self, protocol: Protocol, message: &str) -> Response<Body> {
-        error_response(protocol, 502, message, "api_error", "server_error", None)
-    }
 }
 
-/// The bridge's words when an answer asked to be JSON is not.
-pub const NOT_JSON: &str = "the model's answer is not valid JSON";
+/// The answer to a run that failed after it started (a whole answer).
+fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
+    let status = if message == run::SHUTTING_DOWN { 503 } else { 502 };
+    let kind = match protocol {
+        Protocol::OpenAi(_) => "server_error",
+        Protocol::Anthropic(_) => "api_error",
+    };
+    error_response(protocol, status, message, kind, "server_error", None, run::retryable(message))
+}
 
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
 /// future with `events`, and the run sees its response gone and ends. `json`: the client asked
-/// for a JSON answer; a whole answer is checked (and a code fence around it taken off).
+/// for a JSON answer; a code fence around a whole answer is taken off when what is inside is
+/// JSON, and the text is given as it is otherwise.
 async fn whole(
     mut writer: Writer,
     mut events: mpsc::Receiver<Event>,
@@ -476,44 +581,94 @@ async fn whole(
     let mut text = String::new();
     loop {
         match events.recv().await {
+            Some(Event::Started(_)) => {}
             Some(Event::Text(t)) => text.push_str(&t),
             Some(Event::ToolCalls(calls, usage)) => return writer.whole(&text, &calls, &usage, &Finish::Stop),
             Some(Event::Done(usage, finish)) if json && finish == Finish::Stop => {
-                return match openai::json_answer(&text) {
-                    Some(answer) => writer.whole(&answer, &[], &usage, &finish),
-                    None => writer.whole_error(protocol, NOT_JSON),
-                };
+                return writer.whole(&openai::json_answer(&text), &[], &usage, &finish);
             }
             Some(Event::Done(usage, finish)) => return writer.whole(&text, &[], &usage, &finish),
-            Some(Event::Error(message)) => return writer.whole_error(protocol, message),
-            None => return writer.whole_error(protocol, run::CLI_ENDED),
+            Some(Event::Error(message)) => return whole_error(protocol, message),
+            None => return whole_error(protocol, run::CLI_ENDED),
         }
     }
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel
-/// closes, this task ends and drops `events`, and the run sees that and ends too.
-fn stream(mut writer: Writer, mut events: mpsc::Receiver<Event>, heartbeat: Duration) -> Response<Body> {
+/// closes, this task ends and drops `events`, and the run sees that and ends too. A client that
+/// stops reading for `stall` is treated as gone (the run must not keep its slot for it). `json`:
+/// a code fence around the answer is taken off as it streams.
+fn stream(
+    mut writer: Writer,
+    mut events: mpsc::Receiver<Event>,
+    heartbeat: Duration,
+    stall: Duration,
+    json: bool,
+) -> Response<Body> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
-        if tx.send(writer.start()).await.is_err() {
+        let send = |bytes: Bytes| {
+            let tx = tx.clone();
+            async move { matches!(tokio::time::timeout(stall, tx.send(bytes)).await, Ok(Ok(()))) }
+        };
+        let mut started = !writer.waits_for_start();
+        if started && !send(writer.start(None)).await {
             return;
         }
+        let mut fence = json.then(FenceFilter::default);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
-            let (out, last): (Vec<Bytes>, bool) = tokio::select! {
-                event = events.recv() => match event {
-                    Some(Event::Text(t)) => (writer.text(&t), false),
-                    Some(Event::ToolCalls(calls, usage)) => (writer.end(&calls, &usage, &Finish::Stop), true),
-                    Some(Event::Done(usage, finish)) => (writer.end(&[], &usage, &finish), true),
-                    Some(Event::Error(message)) => (writer.error(message), true),
-                    None => (writer.error(run::CLI_ENDED), true),
-                },
-                _ = tick.tick() => (vec![writer.heartbeat()], false),
+            let mut out = Vec::new();
+            let event = tokio::select! {
+                event = events.recv() => Some(event),
+                _ = tick.tick() => None,
                 _ = tx.closed() => return,
             };
+            let Some(event) = event else {
+                // Before Anthropic's message_start, a comment line: no event may come first.
+                let beat = if started { writer.heartbeat() } else { Bytes::from_static(openai::HEARTBEAT) };
+                if !send(beat).await {
+                    return;
+                }
+                continue;
+            };
+            if let Some(Event::Started(usage)) = &event {
+                if !started {
+                    started = true;
+                    out.push(writer.start(Some(usage)));
+                }
+            } else if !started {
+                started = true;
+                out.push(writer.start(None));
+            }
+            let last = match event {
+                Some(Event::Started(_)) => false,
+                Some(Event::Text(t)) => {
+                    let t = match fence.as_mut() {
+                        Some(f) => f.push(&t),
+                        None => t,
+                    };
+                    if !t.is_empty() {
+                        out.extend(writer.text(&t));
+                    }
+                    false
+                }
+                end => {
+                    let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
+                    if !rest.is_empty() {
+                        out.extend(writer.text(&rest));
+                    }
+                    out.extend(match end {
+                        Some(Event::ToolCalls(calls, usage)) => writer.end(&calls, &usage, &Finish::Stop),
+                        Some(Event::Done(usage, finish)) => writer.end(&[], &usage, &finish),
+                        Some(Event::Error(message)) => writer.error(message),
+                        _ => writer.error(run::CLI_ENDED),
+                    });
+                    true
+                }
+            };
             for bytes in out {
-                if tx.send(bytes).await.is_err() {
+                if !send(bytes).await {
                     return;
                 }
             }
@@ -525,6 +680,11 @@ fn stream(mut writer: Writer, mut events: mpsc::Receiver<Event>, heartbeat: Dura
     let mut resp = http::response(200, Some("text/event-stream"), Body::stream(rx));
     resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp
+}
+
+/// The request bytes all bodies may hold at once, in KiB: one largest body per run and one more.
+pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
+    (max_body.div_ceil(1024)).saturating_mul(max_runs.saturating_add(1)).min(Semaphore::MAX_PERMITS)
 }
 
 /// Runs the bridge until Ctrl+C or SIGTERM.
@@ -554,6 +714,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         mcp_port: mcp_addr.port(),
         registry: Registry::default(),
         slots: Arc::new(Semaphore::new(max_runs)),
+        body_budget: Arc::new(Semaphore::new(body_budget_kib(limits.max_body, max_runs))),
         lockout: Lockout::new(limits.auth_failures, limits.lockout),
         child_env,
         shutdown: stop_rx.clone(),

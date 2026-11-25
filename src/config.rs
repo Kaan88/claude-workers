@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::auth::ClientIpHeader;
 use crate::secret::Secret;
 
 /// The models every bridge offers; `--model` adds more.
@@ -56,7 +57,9 @@ ROUTES
                                 anthropic-version or x-api-key, otherwise all)
     GET  /health                204, no body, no key needed
     GET  /healthz               200 \"ok\", no key needed
-    The /v1 routes also answer without the /v1 prefix.
+    GET  /, /v1, /api/hello     200 \"ok\", no key needed (connectivity checks)
+    The /v1 routes also answer without the /v1 prefix; HEAD works wherever GET does.
+    Errors say x-should-retry: true or false; a 429 also retry-after: 1.
 
 Images are taken inline only (data:image/...;base64, URLs or base64 sources) as PNG, JPEG, GIF
 or WebP; the bridge never fetches an image URL. Audio and files are refused. Sampling settings
@@ -70,6 +73,14 @@ OPTIONS
     --port <n>                  port for the app [default: 18090]
     --mcp-port <n>              loopback port of the bridge's own MCP endpoint [default: 0 = any]
     --allow-public              allow a non-private --host (a key is still required)
+    --trusted-proxy <ip>        a proxy in front of the bridge (repeatable, for example
+                                127.0.0.1 for Caddy, tailscale serve or cloudflared on the same
+                                machine): for requests from it, the lockout counts the client it
+                                names in --client-ip-header instead of the proxy. Never read from
+                                any other peer.
+    --client-ip-header <name>   x-forwarded-for (the rightmost address that is not a trusted
+                                proxy) or cf-connecting-ip (cloudflared) [default:
+                                x-forwarded-for]
     --cors-origin <origin>      let a web page from this origin call the bridge (repeatable):
                                 scheme://host[:port], or * for any page. Off by default: no
                                 CORS headers, and a preflight is an ordinary (refused) request.
@@ -109,12 +120,18 @@ OPTIONS
                                 limit; the CLI lowers it to the model's own cap [default: 128000]
     --ignore-max-tokens-from <n>
                                 a client max_tokens at or above this is read as 'as much as you
-                                need' and not enforced; a lower one ends the answer at the first
-                                turn that reaches it [default: 32000]
-    --followup-timeout <secs>   how long a run waits for the app's tool results [default: 120]
+                                need' and not enforced; a lower one limits the answer's visible
+                                text (about 4 characters a token; thinking does not count)
+                                [default: 32000]
+    --followup-timeout <secs>   how long a run waits for the app's tool results, and how long
+                                it waits for a streaming client that has stopped reading
+                                [default: 120]
     --run-timeout <secs>        longest a run may live in all [default: 1800]
-    --auth-failures <n>         wrong keys from one address before it is locked out [default: 5]
-    --lockout <secs>            how long such an address is locked out [default: 300]
+    --auth-failures <n>         wrong keys from one address before it is locked out [default: 5].
+                                Only a key that is sent and wrong counts (not a missing one);
+                                a loopback peer that is not a --trusted-proxy is never locked out
+    --lockout <secs>            how long such an address is locked out; tries while locked do
+                                not make it longer [default: 300]
     --heartbeat <secs>          keep-alive interval on streams [default: 15]
     -h, --help                  this text
     -V, --version               the version
@@ -173,6 +190,11 @@ pub struct Limits {
     pub heartbeat: Duration,
 }
 
+/// The largest value each numeric option takes: far beyond any real use, and small enough that
+/// nothing the bridge computes from it can overflow.
+const MAX_SECS: u64 = 366 * 24 * 3600;
+const MAX_COUNT: usize = 1_000_000;
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
@@ -212,6 +234,9 @@ pub struct Config {
     pub models: Vec<String>,
     /// Browser origins allowed by CORS (`*` for any); empty: no CORS headers at all.
     pub cors_origins: Vec<String>,
+    /// Proxies whose client header the lockout believes.
+    pub trusted_proxies: Vec<IpAddr>,
+    pub client_ip_header: ClientIpHeader,
     /// The effort for requests that name none.
     pub effort: Option<String>,
     pub limits: Limits,
@@ -397,6 +422,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut claude = PathBuf::from("claude");
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
     let mut cors_origins: Vec<String> = Vec::new();
+    let mut trusted_proxies: Vec<IpAddr> = Vec::new();
+    let mut client_ip_header = ClientIpHeader::default();
     let mut effort: Option<String> = None;
     let mut limits = Limits::default();
 
@@ -429,6 +456,22 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                     cors_origins.push(origin);
                 }
             }
+            "--trusted-proxy" => {
+                let ip: IpAddr = text(value("--trusted-proxy")?, "--trusted-proxy")?
+                    .parse()
+                    .map_err(|_| "--trusted-proxy must be an IP address".to_string())?;
+                if !trusted_proxies.contains(&ip) {
+                    trusted_proxies.push(ip);
+                }
+            }
+            "--client-ip-header" => {
+                client_ip_header =
+                    match text(value("--client-ip-header")?, "--client-ip-header")?.to_ascii_lowercase().as_str() {
+                        "x-forwarded-for" => ClientIpHeader::ForwardedFor,
+                        "cf-connecting-ip" => ClientIpHeader::CfConnectingIp,
+                        _ => return Err("--client-ip-header is x-forwarded-for or cf-connecting-ip".into()),
+                    }
+            }
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--claude" => claude = PathBuf::from(value("--claude")?),
             "--model" => {
@@ -447,24 +490,35 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                 }
                 effort = Some(level);
             }
-            "--max-runs" => limits.max_runs = positive(value("--max-runs")?, "--max-runs")?,
-            "--max-body" => limits.max_body = positive(value("--max-body")?, "--max-body")?,
-            "--max-messages" => limits.max_messages = positive(value("--max-messages")?, "--max-messages")?,
-            "--max-tools" => limits.max_tools = positive(value("--max-tools")?, "--max-tools")?,
-            "--max-schema" => limits.max_schema = positive(value("--max-schema")?, "--max-schema")?,
-            "--max-system" => limits.max_system = positive(value("--max-system")?, "--max-system")?,
-            "--max-calls" => limits.max_calls = positive(value("--max-calls")?, "--max-calls")?,
-            "--max-rounds" => limits.max_rounds = positive(value("--max-rounds")?, "--max-rounds")?,
-            "--max-images" => limits.max_images = number(value("--max-images")?, "--max-images")?,
-            "--max-image-bytes" => limits.max_image_bytes = positive(value("--max-image-bytes")?, "--max-image-bytes")?,
-            "--output-tokens" => limits.output_tokens = positive(value("--output-tokens")?, "--output-tokens")?,
+            "--max-runs" => limits.max_runs = bounded(value("--max-runs")?, "--max-runs", 1024)?,
+            "--max-body" => limits.max_body = bounded(value("--max-body")?, "--max-body", 1 << 30)?,
+            "--max-messages" => limits.max_messages = bounded(value("--max-messages")?, "--max-messages", MAX_COUNT)?,
+            "--max-tools" => limits.max_tools = bounded(value("--max-tools")?, "--max-tools", 10_000)?,
+            "--max-schema" => limits.max_schema = bounded(value("--max-schema")?, "--max-schema", 64 << 20)?,
+            "--max-system" => limits.max_system = bounded(value("--max-system")?, "--max-system", 64 << 20)?,
+            "--max-calls" => limits.max_calls = bounded(value("--max-calls")?, "--max-calls", 10_000)?,
+            "--max-rounds" => limits.max_rounds = bounded(value("--max-rounds")?, "--max-rounds", 1_000_000)?,
+            "--max-images" => {
+                limits.max_images = number(value("--max-images")?, "--max-images")?;
+                if limits.max_images > 10_000 {
+                    return Err("--max-images must be at most 10000".into());
+                }
+            }
+            "--max-image-bytes" => {
+                limits.max_image_bytes = bounded(value("--max-image-bytes")?, "--max-image-bytes", 256 << 20)?
+            }
+            "--output-tokens" => {
+                limits.output_tokens = bounded(value("--output-tokens")?, "--output-tokens", 100_000_000)?
+            }
             "--ignore-max-tokens-from" => {
                 limits.ignore_max_tokens_from =
-                    positive(value("--ignore-max-tokens-from")?, "--ignore-max-tokens-from")?
+                    bounded(value("--ignore-max-tokens-from")?, "--ignore-max-tokens-from", 100_000_000)?
             }
             "--followup-timeout" => limits.followup_timeout = secs(value("--followup-timeout")?, "--followup-timeout")?,
             "--run-timeout" => limits.run_timeout = secs(value("--run-timeout")?, "--run-timeout")?,
-            "--auth-failures" => limits.auth_failures = positive(value("--auth-failures")?, "--auth-failures")?,
+            "--auth-failures" => {
+                limits.auth_failures = bounded(value("--auth-failures")?, "--auth-failures", 1_000_000)?
+            }
             "--lockout" => limits.lockout = secs(value("--lockout")?, "--lockout")?,
             "--heartbeat" => limits.heartbeat = secs(value("--heartbeat")?, "--heartbeat")?,
             other if is_key_flag(other) => {
@@ -505,6 +559,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         mcp_port,
         allow_public,
         cors_origins,
+        trusted_proxies,
+        client_ip_header,
         keys,
         key_from_env,
         claude,
@@ -553,9 +609,20 @@ fn positive<T: std::str::FromStr + PartialOrd + Default>(v: OsString, name: &str
     Ok(n)
 }
 
+/// A positive number of at most `max`.
+fn bounded<T>(v: OsString, name: &str, max: T) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + Default + std::fmt::Display + Copy,
+{
+    let n: T = positive(v, name)?;
+    if n > max {
+        return Err(format!("{name} must be at most {max}"));
+    }
+    Ok(n)
+}
+
 fn secs(v: OsString, name: &str) -> Result<Duration, String> {
-    let n: u64 = positive(v, name)?;
-    Ok(Duration::from_secs(n))
+    Ok(Duration::from_secs(bounded(v, name, MAX_SECS)?))
 }
 
 #[cfg(test)]
@@ -741,6 +808,41 @@ mod tests {
         assert!(parse(args(&["--config", bad.to_str().unwrap()]), &no_env).unwrap_err().contains("line 1"));
         let _ = std::fs::remove_file(bad);
         assert!(parse(args(&["--config", "/no/such/file"]), &no_env).is_err());
+    }
+
+    #[test]
+    fn trusted_proxies_and_bounds() {
+        let cfg = serve(
+            &[
+                "--trusted-proxy",
+                "127.0.0.1",
+                "--trusted-proxy",
+                "::1",
+                "--trusted-proxy",
+                "127.0.0.1",
+                "--client-ip-header",
+                "CF-Connecting-IP",
+            ],
+            &no_env,
+        );
+        assert_eq!(cfg.trusted_proxies.len(), 2);
+        assert_eq!(cfg.client_ip_header, ClientIpHeader::CfConnectingIp);
+        assert_eq!(serve(&[], &no_env).client_ip_header, ClientIpHeader::ForwardedFor);
+        assert!(parse(args(&["--trusted-proxy", "proxy.local"]), &no_env).is_err());
+        assert!(parse(args(&["--client-ip-header", "x-real-ip"]), &no_env).is_err());
+        // Huge values are refused in plain words, never wrapped or overflowed later.
+        for (flag, value) in [
+            ("--max-runs", "1025"),
+            ("--max-body", "99999999999999"),
+            ("--run-timeout", "18446744073709551615"),
+            ("--lockout", "99999999999"),
+            ("--max-image-bytes", "999999999999"),
+            ("--output-tokens", "4294967295"),
+        ] {
+            let err = parse(args(&[flag, value]), &no_env).unwrap_err();
+            assert!(err.contains(flag) && err.contains("at most"), "{flag}: {err}");
+        }
+        assert_eq!(serve(&["--max-runs", "1024"], &no_env).limits.max_runs, 1024);
     }
 
     #[cfg(unix)]

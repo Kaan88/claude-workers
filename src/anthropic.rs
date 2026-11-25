@@ -54,6 +54,30 @@ fn image_of(block: &Value, limits: &Limits) -> Result<Image, Refusal> {
     }
 }
 
+/// A `tool_result`'s content: a string, or text and image blocks.
+fn result_of(content: Option<&Value>, limits: &Limits, images: &mut usize) -> Result<(String, Vec<Image>), Refusal> {
+    let Some(Value::Array(blocks)) = content else { return Ok((text_of(content)?, Vec::new())) };
+    let mut text = String::new();
+    let mut found = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?);
+            }
+            Some("image") => {
+                openai::count_image(images, limits)?;
+                found.push(image_of(block, limits)?);
+            }
+            Some(kind) => return Err(openai::attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
+            None => return Err(Refusal::NotChat),
+        }
+    }
+    Ok((text, found))
+}
+
 /// One message of the request, as one or more of the bridge's messages.
 fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut usize) -> Result<(), Refusal> {
     let role = m.get("role").and_then(Value::as_str).ok_or(Refusal::NotChat)?;
@@ -79,11 +103,19 @@ fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
                         openai::count_image(images, limits)?;
                         content.push_image(image_of(block, limits)?);
                     }
-                    Some("tool_result") => results.push(Message::Tool {
-                        call_id: block.get("tool_use_id").and_then(Value::as_str).ok_or(Refusal::NotChat)?.to_string(),
-                        text: text_of(block.get("content"))?,
-                        is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                    }),
+                    Some("tool_result") => {
+                        let (text, found) = result_of(block.get("content"), limits, images)?;
+                        results.push(Message::Tool {
+                            call_id: block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .ok_or(Refusal::NotChat)?
+                                .to_string(),
+                            text,
+                            is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            images: found,
+                        })
+                    }
                     Some(kind) => return Err(openai::attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
                     None => return Err(Refusal::NotChat),
                 }
@@ -203,6 +235,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             return Err(Refusal::TooManyMessages);
         }
     }
+    openai::fold_text_after_results(&mut messages);
     openai::check_conversation(&messages, limits)?;
     let (tools, choice) = match choice {
         None => (Vec::new(), Choice::Auto),
@@ -299,7 +332,10 @@ pub fn estimate_tokens(req: &ChatRequest) -> u64 {
                 chars += text.chars().count();
                 chars += calls.iter().map(|c| c.name.len() + c.arguments.chars().count()).sum::<usize>();
             }
-            Message::Tool { text, .. } => chars += text.chars().count(),
+            Message::Tool { text, images: found, .. } => {
+                chars += text.chars().count();
+                images += found.len();
+            }
         }
     }
     for t in &req.tools {
@@ -336,12 +372,13 @@ impl Events {
         Events { id, model, index: 0, text_open: false }
     }
 
-    pub fn start(&self) -> Bytes {
+    /// `message_start`, with the input usage the CLI's own turn began with.
+    pub fn start(&self, usage: &Usage) -> Bytes {
         event(
             "message_start",
             json!({"type": "message_start", "message": {
                 "id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [],
-                "stop_reason": null, "stop_sequence": null, "usage": usage_json(&Usage::default())}}),
+                "stop_reason": null, "stop_sequence": null, "usage": usage_json(usage)}}),
         )
     }
 
@@ -453,8 +490,8 @@ mod tests {
         assert_eq!(
             req.trailing_results(),
             vec![
-                ToolOut { id: "call_1".into(), text: "one hit".into(), is_error: false },
-                ToolOut { id: "call_2".into(), text: "no".into(), is_error: true },
+                ToolOut { id: "call_1".into(), text: "one hit".into(), is_error: false, images: vec![] },
+                ToolOut { id: "call_2".into(), text: "no".into(), is_error: true, images: vec![] },
             ]
         );
         match &req.messages[2] {
@@ -477,9 +514,24 @@ mod tests {
         assert_eq!(parse(remote).unwrap_err(), Refusal::RemoteImage);
         let pdf = block(json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf"}}));
         assert_eq!(parse(pdf).unwrap_err(), Refusal::File);
-        let in_result = json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x",
-            "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}]});
-        assert_eq!(parse(in_result).unwrap_err(), Refusal::ImageNotHere);
+        // An image inside a tool result is taken (it goes to the CLI as the tool's image content).
+        let in_result = json!({"messages": [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "t", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x",
+                "content": [{"type": "text", "text": "the picture"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]},
+                {"type": "text", "text": "<system-reminder>note</system-reminder>"}]}],
+            "tools": [{"name": "t", "input_schema": {"type": "object"}}]});
+        let req = parse(in_result).unwrap();
+        let results = req.trailing_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].images.len(), 1);
+        // The text beside the result goes with it, so the results are still the conversation's end.
+        assert_eq!(
+            results[0].text,
+            format!("the picture{}<system-reminder>note</system-reminder>", openai::SENT_WITH_RESULTS)
+        );
         let named = json!({"messages": user, "tools": [{"name": "t"}], "tool_choice": {"type": "tool", "name": "u"}});
         assert_eq!(parse(named).unwrap_err(), Refusal::BadToolChoice);
         assert_eq!(parse(json!({"messages": user, "max_tokens": -1})).unwrap_err(), Refusal::BadMaxTokens);
@@ -530,7 +582,7 @@ mod tests {
         assert_eq!(whole["usage"]["output_tokens"], 2);
 
         let mut events = Events::new("msg_1".into(), "haiku".into());
-        let mut all: Vec<Bytes> = vec![events.start()];
+        let mut all: Vec<Bytes> = vec![events.start(&Usage::default())];
         all.extend(events.text("Hel"));
         all.extend(events.text("lo"));
         all.extend(events.tool_calls(&calls, &usage));

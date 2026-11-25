@@ -9,10 +9,51 @@ use hyper::header::{HeaderMap, AUTHORIZATION};
 
 use crate::secret::Secret;
 
-/// The key a request presents: `Authorization: Bearer <key>` (OpenAI clients) or
-/// `x-api-key: <key>` (Anthropic clients). The bearer token wins when both are there.
-pub fn presented(headers: &HeaderMap) -> Option<&[u8]> {
-    bearer(headers).or_else(|| headers.get("x-api-key").map(|v| v.as_bytes()).filter(|v| !v.is_empty()))
+/// The keys a request presents: `Authorization: Bearer <key>` (OpenAI clients) and
+/// `x-api-key: <key>` (Anthropic clients), in that order. A client may send both, one of them a
+/// placeholder; the request is let in when either is a key.
+pub fn presented(headers: &HeaderMap) -> Vec<&[u8]> {
+    let api_key = headers.get("x-api-key").map(|v| v.as_bytes()).filter(|v| !v.is_empty());
+    bearer(headers).into_iter().chain(api_key).collect()
+}
+
+/// Which header a trusted proxy names the client in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientIpHeader {
+    /// `X-Forwarded-For` (Caddy, nginx, `tailscale serve`): the rightmost address that is not a
+    /// trusted proxy.
+    #[default]
+    ForwardedFor,
+    /// `CF-Connecting-IP` (cloudflared): one address, set by Cloudflare's edge.
+    CfConnectingIp,
+}
+
+/// The address the lockout counts a request against: the peer, or, when the peer is a trusted
+/// proxy, the client the proxy names (never read from any other peer). None: the request is not
+/// counted at all (a loopback peer that is not a trusted proxy: the bridge's own machine).
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: ClientIpHeader) -> Option<IpAddr> {
+    if !trusted.contains(&peer) {
+        return (!peer.is_loopback()).then_some(peer);
+    }
+    let named = match header {
+        ClientIpHeader::CfConnectingIp => {
+            headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<IpAddr>().ok())
+        }
+        ClientIpHeader::ForwardedFor => {
+            // Every X-Forwarded-For header, in order, as one list; the rightmost address that is
+            // not one of ours is the client (anything left of it was written by the client).
+            let all: Vec<IpAddr> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(|a| a.trim().parse::<IpAddr>())
+                .collect::<Result<_, _>>()
+                .unwrap_or_default();
+            all.into_iter().rev().find(|a| !trusted.contains(a))
+        }
+    };
+    Some(named.unwrap_or(peer))
 }
 
 /// Whether `candidate` is one of `keys`. Every key is compared, in constant time each, so the
@@ -82,6 +123,10 @@ impl Lockout {
 
     fn failure_at(&self, ip: IpAddr, now: Instant) {
         let mut entries = self.entries();
+        // While locked, more tries neither count nor make the lockout longer.
+        if entries.get(&ip).and_then(|e| e.locked_until).is_some_and(|until| now < until) {
+            return;
+        }
         if entries.len() >= MAX_ENTRIES && !entries.contains_key(&ip) {
             let window = self.window;
             entries
@@ -125,9 +170,50 @@ mod tests {
         assert_eq!(bearer(&HeaderMap::new()), None);
         let mut h = HeaderMap::new();
         h.insert("x-api-key", HeaderValue::from_static("xyz"));
-        assert_eq!(presented(&h), Some(&b"xyz"[..]));
+        assert_eq!(presented(&h), vec![&b"xyz"[..]]);
         h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
-        assert_eq!(presented(&h), Some(&b"abc"[..]));
+        assert_eq!(presented(&h), vec![&b"abc"[..], &b"xyz"[..]]);
+        assert!(presented(&HeaderMap::new()).is_empty());
+    }
+
+    #[test]
+    fn finds_the_client_behind_a_trusted_proxy_only() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.9"));
+        h.append("x-forwarded-for", HeaderValue::from_static("10.0.0.2"));
+        h.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.4"));
+        let proxies = [ip("127.0.0.1"), ip("10.0.0.2")];
+        let xff = ClientIpHeader::ForwardedFor;
+        // From a trusted proxy: the rightmost untrusted address (6.6.6.6 was the client's own claim).
+        assert_eq!(client_ip(ip("127.0.0.1"), &h, &proxies, xff), Some(ip("203.0.113.9")));
+        assert_eq!(client_ip(ip("127.0.0.1"), &h, &proxies, ClientIpHeader::CfConnectingIp), Some(ip("198.51.100.4")));
+        // From anyone else the headers mean nothing.
+        assert_eq!(client_ip(ip("192.168.1.20"), &h, &proxies, xff), Some(ip("192.168.1.20")));
+        // Loopback that is not a proxy is not counted; a proxy without the header counts as itself.
+        assert_eq!(client_ip(ip("127.0.0.1"), &h, &[], xff), None);
+        assert_eq!(client_ip(ip("::1"), &HeaderMap::new(), &[], xff), None);
+        assert_eq!(client_ip(ip("10.0.0.2"), &HeaderMap::new(), &proxies, xff), Some(ip("10.0.0.2")));
+        let mut bad = HeaderMap::new();
+        bad.insert("x-forwarded-for", HeaderValue::from_static("not-an-address"));
+        assert_eq!(client_ip(ip("10.0.0.2"), &bad, &proxies, xff), Some(ip("10.0.0.2")));
+    }
+
+    #[test]
+    fn a_locked_address_is_not_locked_longer_by_more_tries() {
+        let lock = Lockout::new(2, Duration::from_secs(60));
+        let ip: IpAddr = "10.0.0.7".parse().unwrap();
+        let t0 = Instant::now();
+        lock.failure_at(ip, t0);
+        lock.failure_at(ip, t0);
+        assert!(lock.is_locked_at(ip, t0));
+        for s in 1..59 {
+            lock.failure_at(ip, t0 + Duration::from_secs(s));
+        }
+        assert!(!lock.is_locked_at(ip, t0 + Duration::from_secs(60)), "the lock ends 60 s after it began");
+        // After it ends, the count starts again from zero.
+        lock.failure_at(ip, t0 + Duration::from_secs(61));
+        assert!(!lock.is_locked_at(ip, t0 + Duration::from_secs(61)));
     }
 
     #[test]

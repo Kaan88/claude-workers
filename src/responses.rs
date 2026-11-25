@@ -35,8 +35,10 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
         // Hosted tools (web search, file search, code interpreter, ...) are the service's own.
-        if tool.get("type").and_then(Value::as_str) != Some("function") {
-            return Err(Refusal::ToolType);
+        match tool.get("type").and_then(Value::as_str) {
+            Some("function") => {}
+            Some("custom") => return Err(Refusal::CustomTool),
+            _ => return Err(Refusal::ToolType),
         }
         tools.push(openai::tool_def(
             &tools,
@@ -95,11 +97,16 @@ fn read_item(item: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
             };
             push_call(out, CallIn { id: field("call_id")?.to_string(), name: field("name")?.to_string(), arguments });
         }
-        Some("function_call_output") => out.push(Message::Tool {
-            call_id: field("call_id")?.to_string(),
-            text: openai::text_of(item.get("output"))?,
-            is_error: false,
-        }),
+        Some("function_call_output") => {
+            // A string, or input_text / input_image parts.
+            let output = openai::user_content(item.get("output"), limits, images)?;
+            out.push(Message::Tool {
+                call_id: field("call_id")?.to_string(),
+                text: output.text(),
+                is_error: false,
+                images: output.image_list(),
+            })
+        }
         // The model's reasoning of an earlier turn: the CLI cannot take it back.
         Some("reasoning") => {}
         Some("item_reference") => return Err(Refusal::NoState),
@@ -165,6 +172,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         }
         _ => return Err(Refusal::NoUserMessage),
     }
+    openai::fold_text_after_results(&mut messages);
     openai::check_conversation(&messages, limits)?;
 
     let choice = match body.get("tool_choice") {
@@ -219,13 +227,13 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 
 /// The API's usage object. Cache reads and writes count as input tokens.
 fn usage_json(u: &Usage) -> Value {
-    let input = u.input + u.cache_creation + u.cache_read;
+    let input = u.prompt();
     json!({
         "input_tokens": input,
         "input_tokens_details": {"cached_tokens": u.cache_read},
         "output_tokens": u.output,
         "output_tokens_details": {"reasoning_tokens": 0},
-        "total_tokens": input + u.output,
+        "total_tokens": input.saturating_add(u.output),
     })
 }
 
@@ -374,8 +382,16 @@ impl Writer {
         out
     }
 
+    /// An `error` event, then `response.failed` with the response as it stood (clients that wait
+    /// for a terminal response event get one).
     pub fn error(&mut self, message: &str) -> Vec<Bytes> {
-        vec![self.event("error", json!({"code": "server_error", "message": message, "param": null}))]
+        let mut out = Vec::new();
+        self.close_text(&mut out);
+        out.push(self.event("error", json!({"code": "server_error", "message": message, "param": null})));
+        let mut response = self.object("failed", &self.output, None, None);
+        response["error"] = json!({"code": "server_error", "message": message});
+        out.push(self.event("response.failed", json!({"response": response})));
+        out
     }
 
     /// A whole answer.
@@ -451,7 +467,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false };
+        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false, images: vec![] };
         assert_eq!(req.trailing_results(), vec![out("call_a", "one"), out("call_b", "two")]);
     }
 

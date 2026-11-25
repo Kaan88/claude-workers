@@ -20,8 +20,13 @@
 //!                                // resumed turn whose text the bridge must never pass on
 //!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
 //!                                // a signature)
-//!     {"stop_reason": "refusal"} // the stop reason of the last turn [default: end_turn]
+//!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
+//!     {"big_text": 20000000}     // that many bytes of text, in pieces of 64 KiB
 //! ]}]}
+//!
+//! Every run begins with a `message_start` carrying input usage, as the CLI's first API call
+//! does. A scripted tool name longer than the CLI takes is called by the name the bridge listed
+//! for it (its alias).
 //! ```
 //!
 //! With `--input-format stream-json` it reads the lines as the CLI does, matches the scenario on
@@ -113,6 +118,20 @@ fn main() -> ExitCode {
         let _ = out.flush();
     };
     line(json!({"type": "system", "subtype": "init", "tools": [], "model": "fake"}));
+    line(event(json!({"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
+        "content": [], "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3,
+        "cache_read_input_tokens": 3400, "output_tokens": 1}}})));
+    let listed: Vec<String> = record["tools"]
+        .as_array()
+        .map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    // The name the CLI knows a scripted tool by: the bridge's alias for a long one.
+    let cli_name = |name: &str| -> String {
+        if name.len() <= 63 {
+            return name.to_string();
+        }
+        listed.iter().find(|l| l.len() <= 63 && name.starts_with(&l[..54])).cloned().unwrap_or(name.to_string())
+    };
     let mut answer = String::new();
     let mut last_results: Vec<(String, String)> = Vec::new();
     let mut next_id = 2u64;
@@ -132,7 +151,7 @@ fn main() -> ExitCode {
             let ids: Vec<String> = (0..calls.len()).map(|i| format!("toolu_fake{pid}x{next_id}x{i}")).collect();
             line(json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start"}}));
             for (i, call) in calls.iter().enumerate() {
-                let name = format!("mcp__app__{}", call["name"].as_str().unwrap_or(""));
+                let name = format!("mcp__app__{}", cli_name(call["name"].as_str().unwrap_or("")));
                 let input = call["input"].to_string();
                 let (a, b) = input.split_at(input.len() / 2);
                 line(event(json!({"type": "content_block_start", "index": i,
@@ -149,7 +168,7 @@ fn main() -> ExitCode {
             // One call at a time, as the CLI does.
             last_results.clear();
             for (i, call) in calls.iter().enumerate() {
-                let name = call["name"].as_str().unwrap_or("").to_string();
+                let name = cli_name(call["name"].as_str().unwrap_or(""));
                 let request = json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call", "params": {
                     "name": name, "arguments": call["input"],
                     "_meta": {"claudecode/toolUseId": ids[i], "progressToken": next_id}}});
@@ -157,10 +176,13 @@ fn main() -> ExitCode {
                 let (status, reply) = rpc(url, auth, request);
                 let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
                 let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
+                let kinds: Vec<Value> = reply["result"]["content"]
+                    .as_array()
+                    .map(|c| c.iter().map(|b| b["type"].clone()).collect())
+                    .unwrap_or_default();
                 if let Some(list) = record["calls"].as_array_mut() {
-                    list.push(
-                        json!({"name": name, "id": ids[i], "status": status, "text": text, "is_error": is_error}),
-                    );
+                    list.push(json!({"name": name, "id": ids[i], "status": status, "text": text,
+                        "is_error": is_error, "content_types": kinds}));
                 }
                 save(&dir, &record);
                 // An error result echoes as `name!=text;`.
@@ -192,6 +214,15 @@ fn main() -> ExitCode {
             line(event(json!({"type": "content_block_delta", "index": 0,
                 "delta": {"type": "signature_delta", "signature": "FAKE-SIGNATURE"}})));
             line(event(json!({"type": "content_block_stop", "index": 0})));
+        } else if let Some(bytes) = step["big_text"].as_u64() {
+            let piece = "x".repeat(64 * 1024);
+            let mut left = bytes as usize;
+            while left > 0 {
+                let n = left.min(piece.len());
+                line(event(json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": &piece[..n]}})));
+                left -= n;
+            }
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }

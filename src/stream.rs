@@ -28,6 +28,11 @@ impl Usage {
         self.output = self.output.saturating_add(other.output);
     }
 
+    /// Every input token: uncached, written to the cache and read from it.
+    pub fn prompt(&self) -> u64 {
+        self.input.saturating_add(self.cache_creation).saturating_add(self.cache_read)
+    }
+
     fn of(v: Option<&Value>) -> Usage {
         let n = |k: &str| v.and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
         Usage {
@@ -53,6 +58,10 @@ pub enum CliEvent {
     },
     BlockStop {
         index: u64,
+    },
+    /// The start of one model turn, with the input usage the service gave at once.
+    MessageStart {
+        usage: Usage,
     },
     /// The end of one model turn, with its usage (the `message_delta` of each API call).
     MessageEnd {
@@ -115,6 +124,9 @@ fn stream_event(e: &Value) -> CliEvent {
             }
         }
         Some("content_block_stop") => CliEvent::BlockStop { index },
+        Some("message_start") => {
+            CliEvent::MessageStart { usage: Usage::of(e.get("message").and_then(|m| m.get("usage"))) }
+        }
         Some("message_delta") => match e.get("delta").and_then(|d| d.get("stop_reason")).and_then(Value::as_str) {
             Some(reason) => CliEvent::MessageEnd { stop_reason: reason.to_owned(), usage: Usage::of(e.get("usage")) },
             None => CliEvent::Other,
@@ -206,7 +218,7 @@ mod tests {
                     turns.push((stop_reason, turn.take()))
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
-                CliEvent::Other => {}
+                CliEvent::MessageStart { .. } | CliEvent::Other => {}
             }
         }
         assert_eq!(turns.len(), 2);
