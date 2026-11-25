@@ -1066,7 +1066,6 @@ fn systemd_unit_prints_a_user_unit() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains(KEY));
 }
 
-
 #[test]
 fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budget() {
     let steps = json!([{"text": "one, "}, {"max_tokens": true}]);
@@ -1112,4 +1111,226 @@ fn the_output_token_flags_move_the_budget_and_the_threshold() {
     seen.sort();
     assert_eq!(seen, ["5000", "99"]);
     bridge.assert_no_cli_left();
+}
+
+fn responses(bridge: &Bridge, key: Option<&str>, body: &Value) -> Resp {
+    bridge.request("POST", "/v1/responses", key, Some(&body.to_string()))
+}
+
+/// The events of a Responses stream, in order, as (event name, data).
+fn read_events(body: &str) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let mut name = String::new();
+    for line in body.lines() {
+        if let Some(n) = line.strip_prefix("event: ") {
+            name = n.to_string();
+        } else if let Some(d) = line.strip_prefix("data: ") {
+            let v: Value = serde_json::from_str(d).unwrap();
+            assert_eq!(v["type"], name.as_str(), "the data names its event");
+            out.push((name.clone(), v));
+        }
+    }
+    out
+}
+
+fn response_tools() -> Value {
+    json!([
+        {"type": "function", "name": "search_mail", "description": "Search the mailbox.",
+         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}},
+        {"type": "function", "name": "list_folders", "parameters": {"type": "object", "properties": {}}}
+    ])
+}
+
+#[test]
+fn the_responses_api_streams_calls_and_continues_the_run() {
+    let bridge = tool_bridge(&[]);
+    let first = json!([{"role": "user", "content": [{"type": "input_text", "text": "Find my invoices"},
+        {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")}]}]);
+    let body = json!({"model": "haiku", "stream": true, "instructions": "Be brief.", "input": first,
+        "tools": response_tools(), "store": true, "temperature": 0.2});
+    let resp = responses(&bridge, None, &body);
+    assert_eq!(resp.status, 200);
+    assert!(resp.head.to_ascii_lowercase().contains("text/event-stream"));
+    let events = read_events(&resp.body);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(&names[..2], ["response.created", "response.in_progress"]);
+    assert_eq!(*names.last().unwrap(), "response.completed");
+    assert!(!resp.body.contains("[DONE]"));
+    let seqs: Vec<u64> = events.iter().map(|(_, v)| v["sequence_number"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (0..events.len() as u64).collect::<Vec<_>>());
+    let text: String = events
+        .iter()
+        .filter(|(n, _)| n == "response.output_text.delta")
+        .map(|(_, v)| v["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, "Let me look. ");
+    let done = &events.last().unwrap().1["response"];
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["object"], "response");
+    assert_eq!(done["store"], false);
+    assert_eq!(done["instructions"], "Be brief.");
+    let output = done["output"].as_array().unwrap();
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["content"][0]["text"], "Let me look. ");
+    let calls: Vec<&Value> = output.iter().filter(|o| o["type"] == "function_call").collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["name"], "search_mail");
+    assert_eq!(
+        serde_json::from_str::<Value>(calls[0]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"query": "invoice"})
+    );
+    assert!(calls[0]["call_id"].as_str().unwrap().starts_with("call_"));
+    assert!(done["usage"]["total_tokens"].as_u64().is_some());
+    let record = &bridge.wait_records(1)[0];
+    assert_eq!(record["stdin_json"][0]["message"]["content"][1]["type"], "image");
+    assert!(record["system"].as_str().unwrap().starts_with("Be brief."));
+
+    // The follow-up as the OpenAI SDKs send it: the output items back, then the call outputs.
+    let mut input = first.as_array().unwrap().clone();
+    input.extend(output.iter().cloned());
+    input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"], "output": "Inbox"}));
+    input.push(json!({"type": "function_call_output", "call_id": calls[0]["call_id"], "output": "2 invoices"}));
+    let body = json!({"model": "haiku", "input": input, "tools": response_tools()});
+    let whole = responses(&bridge, None, &body);
+    assert_eq!(whole.status, 200);
+    let v = whole.json();
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["output"][0]["content"][0]["text"], "search_mail=2 invoices;list_folders=Inbox;");
+    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn the_responses_api_refuses_state_and_limits_tokens() {
+    let bridge = Bridge::start(
+        script(json!([{"when": "Count", "steps": [{"text": "one, "}, {"max_tokens": true}]}])),
+        &[],
+        Some(KEY),
+    );
+    let refused =
+        responses(&bridge, Some(KEY), &json!({"model": "haiku", "input": "hi", "previous_response_id": "resp_1"}));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json()["error"]["param"], "previous_response_id");
+    assert_eq!(
+        refused.json()["error"]["message"],
+        "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
+    );
+    let hosted = responses(&bridge, Some(KEY), &json!({"input": "hi", "tools": [{"type": "web_search"}]}));
+    assert_eq!(hosted.json()["error"]["message"], "only function tools are supported");
+    assert_eq!(responses(&bridge, None, &json!({"input": "hi"})).status, 401);
+    let cut = responses(&bridge, Some(KEY), &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8}));
+    let v = cut.json();
+    assert_eq!(v["status"], "incomplete");
+    assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(v["output"][0]["content"][0]["text"], "one, ");
+    let streamed = responses(
+        &bridge,
+        Some(KEY),
+        &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8, "stream": true}),
+    );
+    assert_eq!(read_events(&streamed.body).last().unwrap().0, "response.incomplete");
+    assert!(bridge.wait_records(2).iter().all(|r| r["max_output_tokens"] == "8"));
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn legacy_completions_stream_and_whole() {
+    let bridge = Bridge::start(
+        script(
+            json!([{"when": "fn main", "steps": [{"text": "    println!(1);\n}\n\nfn other"}, {"hang_ms": 20000}]}]),
+        ),
+        &[],
+        None,
+    );
+    let body = json!({"model": "haiku", "prompt": "fn main() {\n", "max_tokens": 100, "stop": ["\n\n"]});
+    let v = bridge.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
+    assert_eq!(v["object"], "text_completion");
+    assert_eq!(v["choices"][0]["text"], "    println!(1);\n}");
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    assert_eq!(v["choices"][0]["logprobs"], Value::Null);
+    let body = json!({"model": "haiku", "prompt": ["fn main() {\n"], "stream": true, "stop": "\n\n",
+        "stream_options": {"include_usage": true}});
+    let resp = bridge.request("POST", "/v1/completions", None, Some(&body.to_string()));
+    let chunks: Vec<Value> = resp
+        .body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert!(resp.body.contains("data: [DONE]"));
+    let text: String = chunks.iter().filter_map(|c| c["choices"][0]["text"].as_str()).collect();
+    assert_eq!(text, "    println!(1);\n}");
+    assert!(chunks.iter().all(|c| c["object"] == "text_completion"));
+    assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
+    assert!(chunks.last().unwrap()["usage"].is_object());
+    let records = bridge.wait_records(2);
+    assert!(records.iter().all(|r| r["prompt"] == "fn main() {\n"));
+    assert!(records[0]["system"].as_str().unwrap().starts_with("Continue the text the user gives"));
+    let two = bridge.request("POST", "/v1/completions", None, Some(r#"{"prompt": ["a", "b"]}"#));
+    assert_eq!((two.status, two.json()["error"]["param"].as_str()), (400, Some("prompt")));
+    bridge.assert_no_cli_left();
+}
+
+#[test]
+fn health_checks_and_routes_without_the_v1_prefix() {
+    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
+    let healthz = bridge.request("GET", "/healthz", None, None);
+    assert_eq!((healthz.status, healthz.body.as_str()), (200, "ok"));
+    assert_eq!(bridge.request("GET", "/health", None, None).status, 204);
+    assert_eq!(bridge.request("POST", "/healthz", None, Some("{}")).status, 405);
+    assert_eq!(bridge.request("GET", "/models", None, None).status, 401);
+    let models = bridge.request("GET", "/models", Some(KEY), None);
+    assert_eq!(models.json()["object"], "list");
+    let chat = bridge.request(
+        "POST",
+        "/chat/completions",
+        Some(KEY),
+        Some(&json!({"model": "haiku", "messages": [user("Say hello")]}).to_string()),
+    );
+    assert_eq!(chat.json()["choices"][0]["message"]["content"], "Hello from the fake CLI.");
+    assert_eq!(bridge.request("GET", "/v1/responses", Some(KEY), None).status, 405);
+}
+
+fn preflight(bridge: &Bridge, path: &str, origin: &str) -> Resp {
+    let headers = format!(
+        "Origin: {origin}\r\nAccess-Control-Request-Method: POST\r\n\
+         Access-Control-Request-Headers: authorization, content-type, x-stainless-os\r\n"
+    );
+    request_with(bridge.addr, "OPTIONS", path, &headers, None)
+}
+
+#[test]
+fn cors_is_off_unless_an_origin_is_listed_and_never_reflects_another() {
+    let off = Bridge::start(plain_script(), &[], Some(KEY));
+    let resp = preflight(&off, "/v1/chat/completions", "https://chat.example.org");
+    assert_eq!(resp.status, 401, "no CORS: a preflight is an ordinary request");
+    assert!(!resp.head.to_ascii_lowercase().contains("access-control"));
+
+    let on = Bridge::start(plain_script(), &["--cors-origin", "https://chat.example.org"], Some(KEY));
+    let resp = preflight(&on, "/v1/chat/completions", "https://chat.example.org");
+    assert_eq!(resp.status, 204);
+    let head = resp.head.to_ascii_lowercase();
+    assert!(head.contains("access-control-allow-origin: https://chat.example.org"), "{head}");
+    assert!(head.contains("access-control-allow-methods: post, options"), "{head}");
+    assert!(head.contains("access-control-allow-headers: authorization, content-type, x-stainless-os"), "{head}");
+    assert!(head.contains("vary: origin"));
+    assert!(!head.contains("access-control-allow-credentials"));
+    let other = preflight(&on, "/v1/chat/completions", "https://evil.example.com");
+    assert_eq!(other.status, 401);
+    assert!(!other.head.to_ascii_lowercase().contains("access-control-allow-origin"));
+    // A real request still needs the key; the header lets the page read the answer either way.
+    let headers = "Origin: https://chat.example.org\r\n";
+    let refused = request_with(on.addr, "GET", "/v1/models", headers, None);
+    assert_eq!(refused.status, 401);
+    assert!(refused.head.to_ascii_lowercase().contains("access-control-allow-origin: https://chat.example.org"));
+    let ok = request_with(on.addr, "GET", "/v1/models", &format!("{headers}Authorization: Bearer {KEY}\r\n"), None);
+    assert_eq!(ok.status, 200);
+    assert!(ok.head.to_ascii_lowercase().contains("access-control-allow-origin: https://chat.example.org"));
+
+    let any = Bridge::start(plain_script(), &["--cors-origin", "*"], Some(KEY));
+    let resp = preflight(&any, "/v1/responses", "https://anything.example");
+    assert_eq!(resp.status, 204);
+    assert!(resp.head.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+    assert!(on.records().is_empty() && any.records().is_empty());
 }

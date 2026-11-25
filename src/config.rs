@@ -20,8 +20,8 @@ pub const MAX_KEYS: usize = 16;
 const MAX_CONFIG: u64 = 64 * 1024;
 
 pub const HELP: &str = "\
-kweb-bridge: the Claude Code CLI behind the OpenAI chat-completions and the Anthropic Messages
-protocols, for kweb mail.
+kweb-bridge: the Claude Code CLI behind the OpenAI (chat completions, Responses, legacy
+completions) and the Anthropic Messages protocols, for kweb mail.
 
 USAGE
     kweb-bridge [OPTIONS]                serve
@@ -43,8 +43,15 @@ ROUTES
                                 max_tokens, stop, response_format JSON)
     POST /v1/messages           Anthropic Messages (stream or whole, tools, usage, images,
                                 max_tokens, stop_sequences)
+    POST /v1/responses          OpenAI Responses (stream or whole, function tools, images,
+                                instructions, max_output_tokens, text.format JSON); keeps no
+                                state: previous_response_id and background are refused
+    POST /v1/completions        legacy completions (one prompt, n = 1, stream or whole,
+                                max_tokens, stop, suffix); no tools
     GET  /v1/models[/<id>]      the models offered (read by both kinds of client)
     GET  /health                204, no body, no key needed
+    GET  /healthz               200 \"ok\", no key needed
+    The /v1 routes also answer without the /v1 prefix.
 
 Images are taken inline only (data:image/...;base64, URLs or base64 sources) as PNG, JPEG, GIF
 or WebP; the bridge never fetches an image URL. Audio and files are refused. Sampling settings
@@ -58,6 +65,10 @@ OPTIONS
     --port <n>                  port for the app [default: 18090]
     --mcp-port <n>              loopback port of the bridge's own MCP endpoint [default: 0 = any]
     --allow-public              allow a non-private --host (a key is still required)
+    --cors-origin <origin>      let a web page from this origin call the bridge (repeatable):
+                                scheme://host[:port], or * for any page. Off by default: no
+                                CORS headers, and a preflight is an ordinary (refused) request.
+                                The key is still needed on every real request.
     --key-file <path>           file holding the key the app must send (as a bearer token or as
                                 x-api-key), or several keys, one per line (at most 16; empty
                                 lines and lines starting with # are skipped). On Unix it must
@@ -194,6 +205,8 @@ pub struct Config {
     pub key_from_env: bool,
     pub claude: PathBuf,
     pub models: Vec<String>,
+    /// Browser origins allowed by CORS (`*` for any); empty: no CORS headers at all.
+    pub cors_origins: Vec<String>,
     /// The effort for requests that name none.
     pub effort: Option<String>,
     pub limits: Limits,
@@ -257,6 +270,20 @@ pub fn valid_model_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-[]".contains(&b))
+}
+
+/// A CORS origin as browsers send it: `*`, or `http(s)://host[:port]` (lower-cased).
+pub fn valid_origin(origin: &str) -> Option<String> {
+    if origin == "*" {
+        return Some(origin.to_string());
+    }
+    let lower = origin.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))?;
+    let ok = !rest.is_empty()
+        && rest.len() <= 253
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+        && !rest.starts_with([':', '.', '-']);
+    ok.then_some(lower)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -364,6 +391,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut key_file: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
+    let mut cors_origins: Vec<String> = Vec::new();
     let mut effort: Option<String> = None;
     let mut limits = Limits::default();
 
@@ -386,6 +414,16 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             "--port" => port = number(value("--port")?, "--port")?,
             "--mcp-port" => mcp_port = number(value("--mcp-port")?, "--mcp-port")?,
             "--allow-public" => allow_public = true,
+            "--cors-origin" => {
+                let origin = text(value("--cors-origin")?, "--cors-origin")?;
+                let origin = valid_origin(&origin).ok_or(
+                    "a --cors-origin is * or scheme://host[:port] (http or https, no path), for example \
+                     https://chat.example.org",
+                )?;
+                if !cors_origins.contains(&origin) {
+                    cors_origins.push(origin);
+                }
+            }
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--claude" => claude = PathBuf::from(value("--claude")?),
             "--model" => {
@@ -461,6 +499,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         port,
         mcp_port,
         allow_public,
+        cors_origins,
         keys,
         key_from_env,
         claude,
@@ -565,6 +604,42 @@ mod tests {
         assert!(check_bind(ip("0.0.0.0"), false, true).is_err());
         assert!(check_bind(ip("0.0.0.0"), true, false).is_err());
         assert!(check_bind(ip("0.0.0.0"), true, true).is_ok());
+    }
+
+    #[test]
+    fn parses_token_limits_and_cors_origins() {
+        let cfg = serve(&[], &no_env);
+        assert_eq!((cfg.limits.output_tokens, cfg.limits.ignore_max_tokens_from), (128_000, 32_000));
+        assert!(cfg.cors_origins.is_empty());
+        let cfg = serve(
+            &[
+                "--output-tokens",
+                "64000",
+                "--ignore-max-tokens-from",
+                "8000",
+                "--cors-origin",
+                "https://Chat.Example.org",
+                "--cors-origin",
+                "http://localhost:3000",
+                "--cors-origin",
+                "https://chat.example.org",
+            ],
+            &no_env,
+        );
+        assert_eq!((cfg.limits.output_tokens, cfg.limits.ignore_max_tokens_from), (64_000, 8_000));
+        assert_eq!(cfg.cors_origins, ["https://chat.example.org", "http://localhost:3000"]);
+        assert_eq!(serve(&["--cors-origin", "*"], &no_env).cors_origins, ["*"]);
+        for bad in [
+            &["--output-tokens", "0"][..],
+            &["--output-tokens", "lots"],
+            &["--ignore-max-tokens-from", "-1"],
+            &["--cors-origin", "chat.example.org"],
+            &["--cors-origin", "https://chat.example.org/path"],
+            &["--cors-origin", "ftp://x"],
+            &["--cors-origin", "https://"],
+        ] {
+            assert!(parse(args(bad), &no_env).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

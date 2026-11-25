@@ -13,12 +13,14 @@
 pub mod anthropic;
 pub mod auth;
 pub mod cli;
+pub mod completions;
 pub mod config;
 pub mod http;
 pub mod image;
 pub mod log;
 pub mod mcp;
 pub mod openai;
+pub mod responses;
 pub mod run;
 pub mod secret;
 pub mod server;

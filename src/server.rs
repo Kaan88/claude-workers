@@ -1,5 +1,6 @@
-//! The app-facing listener (`/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/health`),
-//! starting both listeners, and shutting down.
+//! The app-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
+//! `/v1/messages`, `/v1/models`, `/health`, `/healthz`), CORS, starting both listeners, and
+//! shutting down.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, CONTENT_LENGTH, WWW_AUTHENTICATE};
+use hyper::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, ORIGIN, VARY, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -16,10 +17,12 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use crate::anthropic;
 use crate::auth::{self, Lockout};
 use crate::cli;
+use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
 use crate::log;
 use crate::openai::{self, Chunks, OutCall, Refusal};
+use crate::responses;
 use crate::run::{self, Continuation, Event, Finish, Registry, StartError};
 use crate::secret::{random_hex, Secret};
 use crate::state::State;
@@ -28,21 +31,33 @@ use crate::stream::Usage;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     Health,
+    Healthz,
     Models,
     Model,
     Chat,
+    Responses,
+    Completions,
     Messages,
     Other,
 }
 
 impl Route {
+    /// The API routes also answer without the `/v1` prefix, for clients set to the bare address.
     fn of(path: &str) -> Route {
-        match path.trim_end_matches('/') {
-            "/health" => Route::Health,
-            "/v1/models" => Route::Models,
-            "/v1/chat/completions" => Route::Chat,
-            "/v1/messages" => Route::Messages,
-            p if p.strip_prefix("/v1/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
+        let path = path.trim_end_matches('/');
+        match path {
+            "/health" => return Route::Health,
+            "/healthz" => return Route::Healthz,
+            _ => {}
+        }
+        let api = path.strip_prefix("/v1").filter(|p| p.is_empty() || p.starts_with('/')).unwrap_or(path);
+        match api {
+            "/models" => Route::Models,
+            "/chat/completions" => Route::Chat,
+            "/responses" => Route::Responses,
+            "/completions" => Route::Completions,
+            "/messages" => Route::Messages,
+            p if p.strip_prefix("/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
             _ => Route::Other,
         }
     }
@@ -50,9 +65,12 @@ impl Route {
     fn label(self) -> &'static str {
         match self {
             Route::Health => "/health",
+            Route::Healthz => "/healthz",
             Route::Models => "/v1/models",
             Route::Model => "/v1/models/(id)",
             Route::Chat => "/v1/chat/completions",
+            Route::Responses => "/v1/responses",
+            Route::Completions => "/v1/completions",
             Route::Messages => "/v1/messages",
             Route::Other => "(other)",
         }
@@ -64,6 +82,13 @@ impl Route {
             Protocol::Anthropic
         } else {
             Protocol::OpenAi
+        }
+    }
+
+    fn methods(self) -> &'static str {
+        match self {
+            Route::Chat | Route::Responses | Route::Completions | Route::Messages => "POST, OPTIONS",
+            _ => "GET, HEAD, OPTIONS",
         }
     }
 }
@@ -98,20 +123,63 @@ fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
     resp
 }
 
+/// The `Access-Control-Allow-Origin` value for a request's origin: the origin itself when it is
+/// listed, `*` when `*` is listed; none otherwise (an unlisted origin is never reflected).
+fn allowed_origin(listed: &[String], headers: &HeaderMap) -> Option<HeaderValue> {
+    if listed.is_empty() {
+        return None;
+    }
+    let origin = headers.get(ORIGIN)?.to_str().ok()?;
+    if listed.iter().any(|o| o == origin) {
+        return HeaderValue::from_str(origin).ok();
+    }
+    listed.iter().any(|o| o == "*").then(|| HeaderValue::from_static("*"))
+}
+
+/// The request headers a preflight asks for, when they are plain header names.
+fn requested_headers(headers: &HeaderMap) -> HeaderValue {
+    const DEFAULT: &str = "authorization, x-api-key, content-type, anthropic-version, anthropic-beta";
+    let asked = headers.get("access-control-request-headers").and_then(|v| v.to_str().ok());
+    let plain =
+        asked.filter(|a| a.len() <= 2048 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_, ".contains(&b)));
+    plain.and_then(|a| HeaderValue::from_str(a).ok()).unwrap_or(HeaderValue::from_static(DEFAULT))
+}
+
 pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
     let start = Instant::now();
     let method = http::method_name(req.method());
     let route = Route::of(req.uri().path());
-    let resp = dispatch(&state, peer.ip(), route, req).await;
+    let cors = allowed_origin(&state.config.cors_origins, req.headers());
+    let mut resp = if let (Some(origin), &Method::OPTIONS, false) = (&cors, req.method(), route == Route::Other) {
+        // A preflight of a listed origin: the browser sends no key with it.
+        let mut r = http::response(204, None, Body::empty());
+        let h = r.headers_mut();
+        h.insert("access-control-allow-origin", origin.clone());
+        h.insert("access-control-allow-methods", HeaderValue::from_static(route.methods()));
+        h.insert("access-control-allow-headers", requested_headers(req.headers()));
+        h.insert("access-control-max-age", HeaderValue::from_static("600"));
+        r
+    } else {
+        let mut r = dispatch(&state, peer.ip(), route, req).await;
+        if let Some(origin) = &cors {
+            r.headers_mut().insert("access-control-allow-origin", origin.clone());
+        }
+        r
+    };
+    if !state.config.cors_origins.is_empty() {
+        resp.headers_mut().append(VARY, HeaderValue::from_static("Origin"));
+    }
     http::logged(resp, "api", method, route.label(), start)
 }
 
 async fn dispatch(state: &Arc<State>, ip: IpAddr, route: Route, req: Request<Incoming>) -> Response<Body> {
     let protocol = route.protocol();
-    // The health check needs no key and says nothing but that the bridge answers.
-    if route == Route::Health {
-        return match *req.method() {
-            Method::GET | Method::HEAD => http::response(204, None, Body::empty()),
+    // The health checks need no key and say nothing but that the bridge answers.
+    if matches!(route, Route::Health | Route::Healthz) {
+        return match (route, req.method()) {
+            (Route::Health, &Method::GET | &Method::HEAD) => http::response(204, None, Body::empty()),
+            (_, &Method::GET) => http::response(200, Some("text/plain"), Body::full("ok")),
+            (_, &Method::HEAD) => http::response(200, Some("text/plain"), Body::empty()),
             _ => http::response(405, None, Body::empty()),
         };
     }
@@ -135,14 +203,14 @@ async fn dispatch(state: &Arc<State>, ip: IpAddr, route: Route, req: Request<Inc
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
-        (Route::Chat | Route::Messages, &Method::POST) => {
+        (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
             let key = if keys.is_empty() { None } else { presented };
-            chat(state, req, key, protocol).await
+            chat(state, req, key, route).await
         }
-        (Route::Models | Route::Model | Route::Chat | Route::Messages, _) => {
+        (Route::Models | Route::Model | Route::Chat | Route::Responses | Route::Completions | Route::Messages, _) => {
             refuse(protocol, Refusal::MethodNotAllowed)
         }
-        (Route::Health | Route::Other, _) => refuse(protocol, Refusal::NotFound),
+        (Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
     }
 }
 
@@ -158,15 +226,22 @@ async fn read_body(req: Request<Incoming>, max: usize) -> Result<Bytes, Refusal>
     }
 }
 
-async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, protocol: Protocol) -> Response<Body> {
+async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, route: Route) -> Response<Body> {
+    let protocol = route.protocol();
     let body = match read_body(req, state.config.limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
     let (limits, models) = (&state.config.limits, &state.config.models);
-    let parsed = match protocol {
-        Protocol::OpenAi => openai::parse_request(&body, limits, models),
-        Protocol::Anthropic => anthropic::parse_request(&body, limits, models),
+    let mut echo = None;
+    let parsed = match route {
+        Route::Messages => anthropic::parse_request(&body, limits, models),
+        Route::Completions => completions::parse_request(&body, limits, models),
+        Route::Responses => responses::parse_request(&body, limits, models).map(|(chat, e)| {
+            echo = Some(e);
+            chat
+        }),
+        _ => openai::parse_request(&body, limits, models),
     };
     let chat = match parsed {
         Ok(chat) => chat,
@@ -191,12 +266,23 @@ async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, p
     let json = chat.format.is_some();
     let suffix = random_hex(12).unwrap_or_default();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let writer = match protocol {
-        Protocol::OpenAi => Writer::OpenAi {
-            chunks: Chunks { id: format!("chatcmpl-{suffix}"), model: chat.model.clone(), created },
+    let model = chat.model.clone();
+    let writer = match route {
+        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_{suffix}"), model)),
+        Route::Responses => Writer::Responses(responses::Writer::new(
+            format!("resp_{suffix}"),
+            model,
+            created,
+            echo.unwrap_or_default(),
+        )),
+        Route::Completions => Writer::Completions {
+            chunks: completions::Chunks { id: format!("cmpl-{suffix}"), model, created },
             usage: chat.include_usage,
         },
-        Protocol::Anthropic => Writer::Anthropic(anthropic::Events::new(format!("msg_{suffix}"), chat.model.clone())),
+        _ => Writer::OpenAi {
+            chunks: Chunks { id: format!("chatcmpl-{suffix}"), model, created },
+            usage: chat.include_usage,
+        },
     };
     if chat.stream {
         stream(writer, events, state.config.limits.heartbeat)
@@ -208,27 +294,34 @@ async fn chat(state: &Arc<State>, req: Request<Incoming>, key: Option<Secret>, p
 /// Writes one answer in its protocol's form.
 enum Writer {
     OpenAi { chunks: Chunks, usage: bool },
+    Completions { chunks: completions::Chunks, usage: bool },
+    Responses(responses::Writer),
     Anthropic(anthropic::Events),
 }
 
 impl Writer {
-    fn start(&self) -> Bytes {
+    fn start(&mut self) -> Bytes {
         match self {
             Writer::OpenAi { chunks, .. } => chunks.role(),
+            // A completion stream has no opening chunk.
+            Writer::Completions { .. } => Bytes::from_static(openai::HEARTBEAT),
+            Writer::Responses(w) => w.start(),
             Writer::Anthropic(events) => events.start(),
         }
     }
 
     fn heartbeat(&self) -> Bytes {
         match self {
-            Writer::OpenAi { .. } => Bytes::from_static(openai::HEARTBEAT),
             Writer::Anthropic(_) => anthropic::ping(),
+            _ => Bytes::from_static(openai::HEARTBEAT),
         }
     }
 
     fn text(&mut self, text: &str) -> Vec<Bytes> {
         match self {
             Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
+            Writer::Completions { chunks, .. } => vec![chunks.text(text)],
+            Writer::Responses(w) => w.text(text),
             Writer::Anthropic(events) => events.text(text),
         }
     }
@@ -245,23 +338,37 @@ impl Writer {
                 out.push(Bytes::from_static(openai::DONE));
                 out
             }
+            Writer::Completions { chunks, usage: with_usage } => {
+                let mut out = vec![chunks.finish(finish)];
+                if *with_usage {
+                    out.push(chunks.usage(usage));
+                }
+                out.push(Bytes::from_static(openai::DONE));
+                out
+            }
+            Writer::Responses(w) => w.end(calls, usage, finish),
             Writer::Anthropic(events) if calls.is_empty() => events.done(usage, finish),
             Writer::Anthropic(events) => events.tool_calls(calls, usage),
         }
     }
 
-    fn error(&self, message: &str) -> Vec<Bytes> {
+    fn error(&mut self, message: &str) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { .. } => vec![openai::error_event(message), Bytes::from_static(openai::DONE)],
+            Writer::OpenAi { .. } | Writer::Completions { .. } => {
+                vec![openai::error_event(message), Bytes::from_static(openai::DONE)]
+            }
+            Writer::Responses(w) => w.error(message),
             Writer::Anthropic(_) => vec![anthropic::error_event(message)],
         }
     }
 
-    fn whole(&self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
+    fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
                 openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
             }
+            Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
+            Writer::Responses(w) => w.whole(text, calls, usage, finish),
             Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
         };
         http::json(200, value.to_string())
@@ -269,8 +376,8 @@ impl Writer {
 
     fn whole_error(&self, message: &str) -> Response<Body> {
         let protocol = match self {
-            Writer::OpenAi { .. } => Protocol::OpenAi,
             Writer::Anthropic(_) => Protocol::Anthropic,
+            _ => Protocol::OpenAi,
         };
         error_response(protocol, 502, message, "api_error", "server_error", None)
     }
@@ -282,7 +389,7 @@ pub const NOT_JSON: &str = "the model's answer is not valid JSON";
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
 /// future with `events`, and the run sees its response gone and ends. `json`: the client asked
 /// for a JSON answer; a whole answer is checked (and a code fence around it taken off).
-async fn whole(writer: Writer, mut events: mpsc::Receiver<Event>, json: bool) -> Response<Body> {
+async fn whole(mut writer: Writer, mut events: mpsc::Receiver<Event>, json: bool) -> Response<Body> {
     let mut text = String::new();
     loop {
         match events.recv().await {

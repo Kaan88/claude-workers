@@ -51,6 +51,11 @@ pub enum Refusal {
     BadFormat,
     BadToolChoice,
     Logprobs,
+    NoState,
+    Background,
+    ToolType,
+    OnePrompt,
+    Echo,
 }
 
 impl Refusal {
@@ -110,6 +115,13 @@ impl Refusal {
             Refusal::BadFormat => "response_format must be text, json_object or json_schema",
             Refusal::BadToolChoice => "tool_choice is not understood or names a tool the request does not offer",
             Refusal::Logprobs => "the bridge cannot return logprobs",
+            Refusal::NoState => {
+                "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
+            }
+            Refusal::Background => "background responses are not supported",
+            Refusal::ToolType => "only function tools are supported",
+            Refusal::OnePrompt => "prompt must be one string (several prompts and token lists are not supported)",
+            Refusal::Echo => "echo is not supported",
         }
     }
 
@@ -132,7 +144,8 @@ impl Refusal {
             Refusal::Audio | Refusal::AudioOut | Refusal::File | Refusal::ImageNotHere | Refusal::Logprobs => {
                 "unsupported_content"
             }
-            Refusal::OneAnswer => "unsupported_value",
+            Refusal::OneAnswer | Refusal::ToolType | Refusal::OnePrompt | Refusal::Echo => "unsupported_value",
+            Refusal::NoState | Refusal::Background => "unsupported_parameter",
             _ => "invalid_request",
         }
     }
@@ -164,6 +177,11 @@ impl Refusal {
             Refusal::BadFormat => Some("response_format"),
             Refusal::BadToolChoice => Some("tool_choice"),
             Refusal::Logprobs => Some("logprobs"),
+            Refusal::NoState => Some("previous_response_id"),
+            Refusal::Background => Some("background"),
+            Refusal::ToolType => Some("tools"),
+            Refusal::OnePrompt => Some("prompt"),
+            Refusal::Echo => Some("echo"),
             _ => None,
         }
     }
@@ -324,6 +342,8 @@ pub struct ChatRequest {
     pub choice: Choice,
     /// False: one tool call per turn is handed to the client; the model is told the others wait.
     pub parallel_calls: bool,
+    /// Further sentences of the bridge's own for the system prompt (the legacy completions route).
+    pub extra_notes: Vec<String>,
 }
 
 /// A structured answer the client asked for (OpenAI `response_format`).
@@ -363,6 +383,7 @@ impl ChatRequest {
             format: None,
             choice: Choice::Auto,
             parallel_calls: true,
+            extra_notes: Vec::new(),
         }
     }
 
@@ -382,6 +403,7 @@ impl ChatRequest {
             Choice::Required => notes.push("Answer by calling one of the tools.".to_string()),
             Choice::Named(name) => notes.push(format!("Answer by calling the tool {name}.")),
         }
+        notes.extend(self.extra_notes.iter().cloned());
         notes
     }
 
@@ -454,7 +476,7 @@ fn image_of(part: &Value, limits: &Limits) -> Result<Image, Refusal> {
 }
 
 /// A user message's content: text and images.
-fn user_content(content: Option<&Value>, limits: &Limits, seen: &mut usize) -> Result<Content, Refusal> {
+pub fn user_content(content: Option<&Value>, limits: &Limits, seen: &mut usize) -> Result<Content, Refusal> {
     let Some(Value::Array(parts)) = content else { return text_of(content).map(Content::from) };
     let mut out = Content::default();
     for part in parts {
@@ -477,7 +499,7 @@ pub fn valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
+pub fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
     match content {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
@@ -712,7 +734,7 @@ pub fn stop_of(value: Option<&Value>) -> Result<Vec<String>, Refusal> {
         .collect()
 }
 
-fn format_of(value: Option<&Value>, limits: &Limits) -> Result<Option<Format>, Refusal> {
+pub fn format_of(value: Option<&Value>, limits: &Limits) -> Result<Option<Format>, Refusal> {
     let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(None) };
     match value.get("type").and_then(Value::as_str) {
         Some("text") => Ok(None),
