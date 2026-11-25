@@ -332,7 +332,7 @@ curl http://<host>:18090/v1/chat/completions \
 ```
 
 **A tool call, there and back.** The first request offers a tool; the answer ends with
-`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 120 s):
+`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 1800 s):
 
 ```
 curl http://<host>:18090/v1/chat/completions \
@@ -780,8 +780,8 @@ its own limit, see Named keys), 2048 messages, 128 tools,
 64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
 request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the
 model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
-per model turn, 1000 tool rounds per run, 120 s for the app's tool results (and for a streaming
-client that has stopped reading: such a client cannot keep a run and its slot), 30 minutes per
+per model turn, 1000 tool rounds per run, 30 minutes for the app's tool results (and for a streaming
+client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
 run, 64 connections per listener, 30 s without a byte while a request body arrives (a slow line
 may take longer in all), the bodies being read at once at most one largest body per run and one
 more (429 beyond that), and one line of the CLI's output at most twice the body limit (16 MiB at

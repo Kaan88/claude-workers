@@ -164,8 +164,8 @@ OPTIONS
                                 it [default: on]
     --followup-timeout <secs>   how long a run waits for the app's tool results, and how long
                                 it waits for a streaming client that has stopped reading
-                                [default: 120]
-    --run-timeout <secs>        longest a run may live in all [default: 1800]
+                                [default: 1800]
+    --run-timeout <secs>        longest a run may live in all [default: 10800]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5].
                                 Only a key that is sent and wrong counts (not a missing one);
                                 a loopback peer that is not a --trusted-proxy is never locked out
@@ -258,8 +258,8 @@ impl Default for Limits {
             output_tokens: 128_000,
             ignore_max_tokens_from: 32_000,
             client_note: true,
-            followup_timeout: Duration::from_secs(120),
-            run_timeout: Duration::from_secs(1800),
+            followup_timeout: Duration::from_secs(1800),
+            run_timeout: Duration::from_secs(10800),
             auth_failures: 5,
             lockout: Duration::from_secs(300),
             heartbeat: Duration::from_secs(15),
