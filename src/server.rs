@@ -180,8 +180,12 @@ fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
         Protocol::OpenAi(_) => refusal.openai_kind(),
         Protocol::Anthropic(_) => refusal.kind(),
     };
-    let (status, message, retry) = (refusal.status(), refusal.message(), refusal.retryable());
-    let mut resp = error_response(protocol, status, message, kind, refusal.code(), refusal.param(), retry);
+    let (status, message, retry) = (refusal.status(), refusal.text(), refusal.retryable());
+    if refusal.is_limit() {
+        // Which limit, and by how much: numbers and the option's name, nothing of the request.
+        log::line(format_args!("refused: {message}"));
+    }
+    let mut resp = error_response(protocol, status, &message, kind, refusal.code(), refusal.param(), retry);
     resp.extensions_mut().insert(ErrorKind(refusal.code()));
     if refusal == Refusal::Unauthorized {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));

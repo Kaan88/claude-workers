@@ -392,10 +392,12 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
 }
 
 /// The limits that can be changed while the bridge runs.
-pub const LIVE_LIMITS: [&str; 11] = [
+pub const LIVE_LIMITS: [&str; 13] = [
     "max-runs",
     "max-messages",
     "max-tools",
+    "max-schema",
+    "max-system",
     "max-calls",
     "max-rounds",
     "max-images",
@@ -711,6 +713,22 @@ mod tests {
         }
         assert_eq!(state.body_budget.available_permits(), 2 * per_run);
         assert_eq!(status(&state)["slots"]["per_key_default"], 1);
+        // The size limits a long agent session runs into are live too, and checked as at the start.
+        assert_eq!(status(&state)["limits"]["max-system"], 1 << 20);
+        for (name, value) in [("max-system", "2097152"), ("max-schema", "131072")] {
+            assert_eq!(
+                handle(&state, &json!({"cmd": "set", "name": name, "value": value})).await["ok"],
+                true,
+                "{name}"
+            );
+            assert_eq!(status(&state)["limits"][name].to_string(), value);
+            assert!(status(&state)["live_limits"].as_array().unwrap().iter().any(|l| l == name));
+        }
+        assert_eq!((state.limits().max_system, state.limits().max_schema), (2 << 20, 128 << 10));
+        let huge = handle(&state, &json!({"cmd": "set", "name": "max-system", "value": "67108865"})).await;
+        assert!(huge["error"].as_str().unwrap().contains("at most"), "{huge}");
+        assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-system", "value": "0"})).await["ok"], false);
+        assert_eq!(state.limits().max_system, 2 << 20, "a refused value changes nothing");
         let refused = handle(&state, &json!({"cmd": "set", "name": "max-body", "value": "5"})).await;
         assert_eq!(refused["ok"], false);
         let bad = handle(&state, &json!({"cmd": "set", "name": "run-timeout", "value": "0"})).await;

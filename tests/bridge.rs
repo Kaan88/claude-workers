@@ -1664,6 +1664,74 @@ fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
     bridge.assert_no_cli_left();
 }
 
+/// A request over a size limit is told which limit and by how much, in both error shapes and in
+/// the log, and the limit can be raised while the bridge runs.
+#[test]
+fn a_system_prompt_over_the_limit_says_so_in_numbers_and_the_limit_is_live() {
+    let bridge = Bridge::start(plain_script(), &["--max-system", "100", "--max-tools", "1"], None);
+    let secret = "SECRET-SYSTEM-TEXT-";
+    let system = secret.repeat(6); // 114 bytes
+    let want = "the system prompt is 116 bytes, more than the 100 allowed (--max-system)";
+    // OpenAI: two system messages count together, as the CLI gets them (114 + 2 for the join).
+    let openai = json!({"model": "haiku", "messages": [
+        {"role": "system", "content": &system[..57]}, user("Say hello"), {"role": "developer", "content": &system[57..]}]});
+    let resp = bridge.chat(None, &openai);
+    assert_eq!(resp.status, 400, "{}", resp.body);
+    let v = resp.json();
+    assert_eq!(v["error"]["message"], want);
+    assert_eq!(
+        (v["error"]["type"].as_str(), v["error"]["param"].as_str()),
+        (Some("invalid_request_error"), Some("messages"))
+    );
+    assert!(resp.head.to_ascii_lowercase().contains("x-should-retry: false"));
+    // Anthropic: the system field and a system message between the turns.
+    let anthropic = json!({"model": "haiku", "max_tokens": 100, "system": &system[..57], "messages": [
+        user("Say hello"), {"role": "system", "content": &system[57..]}, user("Say hello")]});
+    let resp = messages(bridge.addr, None, &anthropic);
+    assert_eq!(resp.status, 400, "{}", resp.body);
+    let v = resp.json();
+    assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")));
+    assert_eq!(v["error"]["message"], want);
+    // Responses, and count_tokens, which checks a request as /v1/messages does.
+    let resp = responses(&bridge, None, &json!({"model": "haiku", "instructions": system, "input": "Say hello"}));
+    assert_eq!(
+        resp.json()["error"]["message"],
+        "the system prompt is 114 bytes, more than the 100 allowed (--max-system)"
+    );
+    let count = bridge.request("POST", "/v1/messages/count_tokens", None, Some(&anthropic.to_string()));
+    assert_eq!((count.status, count.json()["error"]["message"].as_str()), (400, Some(want)));
+    // The tools limit says its numbers too.
+    let mut with_tools = json!({"model": "haiku", "messages": [user("Say hello")]});
+    with_tools["tools"] = tools();
+    let resp = bridge.chat(None, &with_tools);
+    assert_eq!(resp.json()["error"]["message"], "the request's tools number 2, more than the 1 allowed (--max-tools)");
+    assert_eq!(resp.json()["error"]["param"], "tools");
+    // The log has the same sentences, and nothing of the prompt.
+    let log = bridge.log();
+    assert_eq!(log.matches(&format!("refused: {want}")).count(), 3, "{log}");
+    assert!(log.contains("refused: the request's tools number 2, more than the 1 allowed (--max-tools)"), "{log}");
+    assert!(!log.contains("SECRET-SYSTEM"), "{log}");
+    assert!(bridge.records().is_empty(), "nothing ran");
+
+    // Raised while the bridge runs: the same requests are taken at once, no restart.
+    let client = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    assert!(client.call(json!({"cmd": "set", "name": "max-system", "value": "116"})).is_ok());
+    assert_eq!(bridge.chat(None, &openai).status, 200);
+    assert_eq!(messages(bridge.addr, None, &anthropic).status, 200);
+    assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["limits"]["max-system"], 116);
+    // One byte less and it is refused again, with the new number.
+    assert!(client.call(json!({"cmd": "set", "name": "max-system", "value": "115"})).is_ok());
+    let resp = bridge.chat(None, &openai);
+    assert_eq!(
+        resp.json()["error"]["message"],
+        "the system prompt is 116 bytes, more than the 115 allowed (--max-system)"
+    );
+    // The prompt that was let in reached the CLI whole, as one system prompt.
+    let records = bridge.wait_records(2);
+    assert!(records.iter().all(|r| r["system"].as_str().unwrap().len() == 116), "{records:?}");
+    bridge.assert_no_cli_left();
+}
+
 // ---- The review's fixes ----
 
 /// A user message that follows tool results goes into the results only for a run that waits for

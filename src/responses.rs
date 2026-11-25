@@ -30,7 +30,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
         Some(_) => return Err(Refusal::NotChat),
     };
     if list.len() > limits.max_tools {
-        return Err(Refusal::TooManyTools);
+        return Err(Refusal::TooManyTools(openai::Over { got: list.len(), max: limits.max_tools }));
     }
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
@@ -164,7 +164,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         Some(Value::String(text)) => messages.push(Message::User(Content::from(text.as_str()))),
         Some(Value::Array(items)) => {
             if items.len() > limits.max_messages {
-                return Err(Refusal::TooManyMessages);
+                return Err(Refusal::TooManyMessages(openai::Over { got: items.len(), max: limits.max_messages }));
             }
             for item in items {
                 read_item(item, &mut messages, limits, &mut images)?;

@@ -219,7 +219,7 @@ Six tabs, switched with `1` to `6`, Tab or the arrow keys; `?` is the help, `q` 
 | 1 Status | the tunnel switch, runs, slots, counts | `c` cancel the selected run, `e` end it if it waits for tool results, `E` end all waiting runs, `d` drain, `p` tunnel on/off |
 | 2 Usage | the usage tables | up/down: by key, model, route, day, hour; `w`: 1, 7, 14, 30, 90, 400 days |
 | 3 Keys | the keys file | `n` new key (a label, then options as for `keys new`), `r` revoke, `o` rotate, `R` read the file again |
-| 4 Control | the tunnel switch and the live limits | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
+| 4 Control | the tunnel switch and the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts) | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
 | 5 Health | CLI, login, config, connection snippets | `v` the CLI's version, `t` a tiny real test, `T` a tool round trip |
 | 6 Log | the bridge's last log lines | up/down scroll |
 
@@ -621,7 +621,11 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   `server_error` for 5xx) and codes (for example `code: "model_not_found", param: "model"`;
   `invalid_api_key` for 401), and every answer of an OpenAI route carries an `x-request-id`
   header. A request of the wrong shape names its route ("the request is not a messages
-  request"). Every error answer says `x-should-retry: true` (busy, the CLI could not start or
+  request"). A request over one of the size limits is told what it had, what is allowed and
+  which option sets it, for example `the system prompt is 301234 bytes, more than the 262144
+  allowed (--max-system)` (likewise `--max-messages`, `--max-tools`, `--max-schema`); the same
+  sentence goes to the log as `refused: ...`. Numbers and the option's name only, never anything
+  of the request. Every error answer says `x-should-retry: true` (busy, the CLI could not start or
   failed, the bridge failed or is shutting down) or `false` (everything else), which the OpenAI
   and Anthropic SDKs follow over their own guess from the status; a 429 also says
   `retry-after: 1`. The Messages routes have
@@ -738,8 +742,10 @@ phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--
 enforced instead), 8 runs at a time (`--max-runs`; waiting runs
 count; more get 429 unless a waiting run of the same key can be ended for them; a named key has
 its own limit, see Named keys), 2048 messages, 128 tools,
-64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
-per model turn, 100 tool rounds per run, 120 s for the app's tool results (and for a streaming
+64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
+request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the
+model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
+per model turn, 1000 tool rounds per run, 120 s for the app's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 30 minutes per
 run, 64 connections per listener, 30 s without a byte while a request body arrives (a slow line
 may take longer in all), the bodies being read at once at most one largest body per run and one
@@ -1069,7 +1075,8 @@ What the channel can do:
 
 Limits that can change while the bridge runs apply to new runs:
 - `max-runs` (the per-key default and the bytes all request bodies may hold at once follow it),
-  `max-messages`, `max-tools`, `max-calls`, `max-rounds`, `max-images`;
+  `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
+  `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
 - `followup-timeout`, `run-timeout`, `heartbeat`.
 

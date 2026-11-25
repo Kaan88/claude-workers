@@ -141,9 +141,10 @@ OPTIONS
     --max-messages <n>          most messages in one request [default: 2048]
     --max-tools <n>             most tools in one request [default: 128]
     --max-schema <bytes>        largest description + parameters of one tool [default: 65536]
-    --max-system <bytes>        longest system prompt [default: 262144]
+    --max-system <bytes>        longest system prompt: every system message of the request,
+                                joined [default: 1048576 = 1 MiB]
     --max-calls <n>             most tool calls in one model turn [default: 64]
-    --max-rounds <n>            most tool rounds in one run [default: 100]
+    --max-rounds <n>            most tool rounds in one run [default: 1000]
     --max-images <n>            most images in one request, earlier messages included
                                 [default: 20; 0 refuses every image]
     --max-image-bytes <bytes>   largest image, decoded [default: 5242880 = 5 MiB]
@@ -239,9 +240,9 @@ impl Default for Limits {
             max_messages: 2048,
             max_tools: 128,
             max_schema: 64 * 1024,
-            max_system: 256 * 1024,
+            max_system: 1024 * 1024,
             max_calls: 64,
-            max_rounds: 100,
+            max_rounds: 1000,
             max_images: 20,
             max_image_bytes: 5 * 1024 * 1024,
             output_tokens: 128_000,

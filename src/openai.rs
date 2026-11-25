@@ -11,18 +11,25 @@ use crate::config::{Limits, EFFORTS};
 use crate::image::Image;
 use crate::stream::Usage;
 
+/// What a request had of something, and the most the bridge takes: numbers only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Over {
+    pub got: usize,
+    pub max: usize,
+}
+
 /// Why a request is refused, with its HTTP status and fixed message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     BadJson,
     NotChat,
     UnknownModel,
-    TooManyMessages,
-    TooManyTools,
+    TooManyMessages(Over),
+    TooManyTools(Over),
     BadToolName,
     DuplicateTool,
-    SchemaTooLarge,
-    SystemTooLong,
+    SchemaTooLarge(Over),
+    SystemTooLong(Over),
     NoUserMessage,
     BadEnding,
     TooLarge,
@@ -92,17 +99,49 @@ impl Refusal {
         }
     }
 
+    /// The message as the client gets it. A request over one of the bridge's limits is told what
+    /// it had, what is allowed and which option sets the limit, so that whoever runs the client
+    /// can see which limit was hit: numbers and the option's name, never anything of the content.
+    pub fn text(self) -> String {
+        let over =
+            |what: &str, o: Over, flag: &str| format!("{what} {}, more than the {} allowed ({flag})", o.got, o.max);
+        match self {
+            Refusal::SystemTooLong(o) => {
+                format!("the system prompt is {} bytes, more than the {} allowed (--max-system)", o.got, o.max)
+            }
+            Refusal::SchemaTooLarge(o) => format!(
+                "a tool's description and parameters (or a response format's schema) are {} bytes, more than the {} \
+                 allowed (--max-schema)",
+                o.got, o.max
+            ),
+            Refusal::TooManyMessages(o) => over("the request's messages number", o, "--max-messages"),
+            Refusal::TooManyTools(o) => over("the request's tools number", o, "--max-tools"),
+            other => other.message().to_string(),
+        }
+    }
+
+    /// Whether this refusal is one of the limits whose numbers are worth a line in the log.
+    pub fn is_limit(self) -> bool {
+        matches!(
+            self,
+            Refusal::SystemTooLong(_)
+                | Refusal::SchemaTooLarge(_)
+                | Refusal::TooManyMessages(_)
+                | Refusal::TooManyTools(_)
+        )
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Refusal::BadJson => "the request is not valid JSON",
             Refusal::NotChat => "the request is not a chat completion",
             Refusal::UnknownModel => "this model is not offered by the bridge",
-            Refusal::TooManyMessages => "the request has too many messages",
-            Refusal::TooManyTools => "the request has too many tools",
+            Refusal::TooManyMessages(_) => "the request has too many messages",
+            Refusal::TooManyTools(_) => "the request has too many tools",
             Refusal::BadToolName => "a tool name may hold only letters, digits, _ and - (at most 64)",
             Refusal::DuplicateTool => "two tools have the same name",
-            Refusal::SchemaTooLarge => "a tool's description and parameters are too large",
-            Refusal::SystemTooLong => "the system prompt is too long",
+            Refusal::SchemaTooLarge(_) => "a tool's description and parameters are too large",
+            Refusal::SystemTooLong(_) => "the system prompt is too long",
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
             Refusal::TooLarge => "the request is too large",
@@ -189,11 +228,11 @@ impl Refusal {
     pub fn param(self) -> Option<&'static str> {
         match self {
             Refusal::UnknownModel => Some("model"),
-            Refusal::TooManyTools | Refusal::BadToolName | Refusal::DuplicateTool | Refusal::SchemaTooLarge => {
+            Refusal::TooManyTools(_) | Refusal::BadToolName | Refusal::DuplicateTool | Refusal::SchemaTooLarge(_) => {
                 Some("tools")
             }
-            Refusal::TooManyMessages
-            | Refusal::SystemTooLong
+            Refusal::TooManyMessages(_)
+            | Refusal::SystemTooLong(_)
             | Refusal::NoUserMessage
             | Refusal::BadEnding
             | Refusal::RemoteImage
@@ -730,7 +769,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
         Some(_) => return Err(Refusal::NotChat),
     };
     if list.len() > limits.max_tools {
-        return Err(Refusal::TooManyTools);
+        return Err(Refusal::TooManyTools(Over { got: list.len(), max: limits.max_tools }));
     }
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
@@ -771,8 +810,9 @@ pub fn tool_def(
         Some(Value::Object(o)) => Value::Object(o.clone()),
         Some(_) => return Err(Refusal::NotChat),
     };
-    if description.len() + parameters.to_string().len() > limits.max_schema {
-        return Err(Refusal::SchemaTooLarge);
+    let size = description.len() + parameters.to_string().len();
+    if size > limits.max_schema {
+        return Err(Refusal::SchemaTooLarge(Over { got: size, max: limits.max_schema }));
     }
     Ok(ToolDef { name: name.to_string(), description, parameters })
 }
@@ -833,7 +873,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         return Err(Refusal::NoUserMessage);
     }
     if list.len() > limits.max_messages {
-        return Err(Refusal::TooManyMessages);
+        return Err(Refusal::TooManyMessages(Over { got: list.len(), max: limits.max_messages }));
     }
     let mut messages = Vec::with_capacity(list.len());
     let mut images = 0;
@@ -928,8 +968,9 @@ pub fn format_of(value: Option<&Value>, limits: &Limits) -> Result<Option<Format
             if !schema.is_object() {
                 return Err(Refusal::BadFormat);
             }
-            if schema.to_string().len() > limits.max_schema {
-                return Err(Refusal::SchemaTooLarge);
+            let size = schema.to_string().len();
+            if size > limits.max_schema {
+                return Err(Refusal::SchemaTooLarge(Over { got: size, max: limits.max_schema }));
             }
             Ok(Some(Format::JsonSchema(schema)))
         }
@@ -1053,12 +1094,22 @@ impl FenceFilter {
 /// Claude Code puts beside its `tool_result` blocks.
 pub const SENT_WITH_RESULTS: &str = "\n\n[Sent with the tool results]\n";
 
+/// The size of the system prompt the CLI gets for these messages, in bytes: every system message
+/// of the conversation, wherever it stands (clients re-send them and add more between the
+/// turns), joined by an empty line, exactly as [`flatten`] puts them together. This is what
+/// `--max-system` bounds.
+pub fn system_len(messages: &[Message]) -> usize {
+    let parts = messages.iter().filter_map(|m| if let Message::System(s) = m { Some(s.len()) } else { None });
+    let (count, bytes) = parts.fold((0usize, 0usize), |(n, sum), len| (n + 1, sum.saturating_add(len)));
+    bytes.saturating_add(count.saturating_sub(1) * 2)
+}
+
 /// What every conversation passes, of either protocol: a system prompt within its limit, a user
 /// message with text, and an end the CLI can go on from.
 pub fn check_conversation(messages: &[Message], limits: &Limits) -> Result<(), Refusal> {
-    let system_len: usize = messages.iter().map(|m| if let Message::System(s) = m { s.len() + 2 } else { 0 }).sum();
+    let system_len = system_len(messages);
     if system_len > limits.max_system {
-        return Err(Refusal::SystemTooLong);
+        return Err(Refusal::SystemTooLong(Over { got: system_len, max: limits.max_system }));
     }
     if !messages.iter().any(|m| matches!(m, Message::User(c) if !c.is_blank())) {
         return Err(Refusal::NoUserMessage);
@@ -1425,7 +1476,7 @@ mod tests {
         let bad_tool = json!([{"type": "function", "function": {"name": "rm -rf"}}]);
         assert_eq!(parse(json!({"messages": user, "tools": bad_tool})).unwrap_err(), Refusal::BadToolName);
         let big = json!([{"type": "function", "function": {"name": "t", "description": "x".repeat(70_000)}}]);
-        assert_eq!(parse(json!({"messages": user, "tools": big})).unwrap_err(), Refusal::SchemaTooLarge);
+        assert!(matches!(parse(json!({"messages": user, "tools": big})).unwrap_err(), Refusal::SchemaTooLarge(_)));
         let ends_with_assistant = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]);
         assert_eq!(parse(json!({"messages": ends_with_assistant})).unwrap_err(), Refusal::BadEnding);
         assert_eq!(parse_request(b"{not json", &Limits::default(), &models()).unwrap_err(), Refusal::BadJson);
@@ -1567,6 +1618,47 @@ mod tests {
         let mut out: String = pieces.iter().map(|p| f.push(p)).collect();
         out.push_str(&f.flush());
         out
+    }
+
+    #[test]
+    fn a_request_over_a_limit_is_told_the_numbers_and_the_option() {
+        let limits = Limits { max_system: 100, max_messages: 4, max_tools: 2, max_schema: 200, ..Limits::default() };
+        let parse = |v: Value| parse_request(v.to_string().as_bytes(), &limits, &models());
+        let user = json!({"role": "user", "content": "hi"});
+        let system = |n: usize| json!({"role": "system", "content": "s".repeat(n)});
+        // The system prompt is what the CLI gets: every system message, joined by an empty line.
+        let fits = json!({"messages": [system(49), user, json!({"role": "developer", "content": "d".repeat(49)})]});
+        assert!(parse(fits).is_ok(), "49 + 2 + 49 = 100 bytes");
+        let over = parse(json!({"messages": [system(60), user, system(41)]})).unwrap_err();
+        assert_eq!(over, Refusal::SystemTooLong(Over { got: 103, max: 100 }));
+        assert_eq!(over.text(), "the system prompt is 103 bytes, more than the 100 allowed (--max-system)");
+        assert_eq!(
+            parse(json!({"messages": [system(101), user]})).unwrap_err().text(),
+            "the system prompt is 101 bytes, more than the 100 allowed (--max-system)"
+        );
+        assert_eq!(system_len(&[]), 0);
+        // Messages and tools by their number, a schema by its size.
+        let many = parse(json!({"messages": [user, user, user, user, user]})).unwrap_err();
+        assert_eq!(many.text(), "the request's messages number 5, more than the 4 allowed (--max-messages)");
+        let tool = |name: &str, pad: usize| json!({"type": "function", "function": {"name": name, "description": "d".repeat(pad)}});
+        let tools =
+            parse(json!({"messages": [user], "tools": [tool("a", 1), tool("b", 1), tool("c", 1)]})).unwrap_err();
+        assert_eq!(tools.text(), "the request's tools number 3, more than the 2 allowed (--max-tools)");
+        let big = parse(json!({"messages": [user], "tools": [tool("a", 300)]})).unwrap_err();
+        let Refusal::SchemaTooLarge(o) = big else { panic!("{big:?}") };
+        assert!(o.got > 300 && o.max == 200);
+        assert!(
+            big.text().ends_with(&format!("are {} bytes, more than the 200 allowed (--max-schema)", o.got)),
+            "{}",
+            big.text()
+        );
+        // Every one of them is a 400 with the same code as before, and worth a log line.
+        for r in [over, many, tools, big] {
+            assert_eq!((r.status(), r.is_limit()), (400, true));
+            assert!(!r.text().contains("ssss") && !r.text().contains("dddd"), "numbers only");
+        }
+        assert!(!Refusal::BadJson.is_limit());
+        assert_eq!(Refusal::BadJson.text(), Refusal::BadJson.message());
     }
 
     #[test]

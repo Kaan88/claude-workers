@@ -136,7 +136,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          cors          {}\n\
          proxies       {}\n\
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
-         \x20             max-images {} output-tokens {} ignore-max-tokens-from {}\n\
+         \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
          \x20             followup-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n",
         c.host,
         c.port,
@@ -157,6 +157,8 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.max_tools,
         l.max_calls,
         l.max_rounds,
+        l.max_system,
+        l.max_schema,
         l.max_images,
         l.output_tokens,
         l.ignore_max_tokens_from,

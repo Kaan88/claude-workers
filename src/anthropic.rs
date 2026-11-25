@@ -160,7 +160,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
         Some(_) => return Err(Refusal::NotChat),
     };
     if list.len() > limits.max_tools {
-        return Err(Refusal::TooManyTools);
+        return Err(Refusal::TooManyTools(openai::Over { got: list.len(), max: limits.max_tools }));
     }
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
@@ -210,7 +210,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         return Err(Refusal::NoUserMessage);
     }
     if list.len() > limits.max_messages {
-        return Err(Refusal::TooManyMessages);
+        return Err(Refusal::TooManyMessages(openai::Over { got: list.len(), max: limits.max_messages }));
     }
     let max_tokens = openai::max_tokens_of(body.get("max_tokens"))?;
     let stop = openai::stop_of(body.get("stop_sequences"))?;
@@ -231,8 +231,11 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     let mut images = 0;
     for m in list {
         read_message(m, &mut messages, limits, &mut images)?;
-        if messages.len() > limits.max_messages * 2 {
-            return Err(Refusal::TooManyMessages);
+        // A message with tool results becomes one message per result; twice the limit is the
+        // most the request may come to that way.
+        let most = limits.max_messages.saturating_mul(2);
+        if messages.len() > most {
+            return Err(Refusal::TooManyMessages(openai::Over { got: messages.len(), max: most }));
         }
     }
     openai::check_conversation(&messages, limits)?;
