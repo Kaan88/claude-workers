@@ -2415,7 +2415,8 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
     bridge.stop();
 
     // Off from the start.
-    let off = Bridge::start(scenarios, &["--client-note", "off"], None);
+    let off_state = unique_dir();
+    let off = Bridge::start(scenarios, &["--client-note", "off", "--state-dir", off_state.to_str().unwrap()], None);
     assert_eq!(ask(&off, "ten", Some("Be brief."), true).status, 200);
     assert_eq!(system_of(&off, 1, "Note ten"), json!("Be brief."));
     assert_eq!(ask(&off, "eleven", None, true).status, 200);
