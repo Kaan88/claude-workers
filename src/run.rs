@@ -197,6 +197,34 @@ pub struct RunHandle {
     /// Set (with the parked turn taken) when the run is being ended to make room: a follow-up
     /// for it then starts a fresh run instead of being refused.
     evicted: AtomicBool,
+    /// What the status shows of it: no content.
+    pub meta: RunMeta,
+    pub started: Instant,
+}
+
+/// What a run is, for the status and the per-key limits: never anything of its content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunMeta {
+    /// The route it was started on (`chat`, `responses`, `completions`, `messages`, `selftest`).
+    pub route: &'static str,
+    /// The protocol of that route (`openai` or `anthropic`).
+    pub protocol: &'static str,
+    /// The key's label (`none`, `key-file` or a named key's).
+    pub label: String,
+    /// The named key's id.
+    pub key_id: Option<String>,
+}
+
+/// A live run as the status shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInfo {
+    /// The first 8 characters of the run id: enough to name it for cancel and evict.
+    pub id: String,
+    pub age_secs: u64,
+    /// How long it has waited for tool results, when it waits.
+    pub parked_secs: Option<u64>,
+    pub model: String,
+    pub meta: RunMeta,
 }
 
 impl fmt::Debug for RunHandle {
@@ -232,6 +260,17 @@ impl RunHandle {
     pub fn abort(&self) {
         self.abort.notify_one();
     }
+
+    pub fn info(&self) -> RunInfo {
+        let parked_secs = self.parked().as_ref().map(|p| p.since.elapsed().as_secs());
+        RunInfo {
+            id: self.run_id.chars().take(8).collect(),
+            age_secs: self.started.elapsed().as_secs(),
+            parked_secs,
+            model: self.model.clone(),
+            meta: self.meta.clone(),
+        }
+    }
 }
 
 /// The live runs, by run id (for the MCP endpoint) and by the ids of their waiting tool calls.
@@ -265,6 +304,57 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Every live run, oldest first.
+    pub fn snapshot(&self) -> Vec<RunInfo> {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
+        let mut out: Vec<(Instant, RunInfo)> = runs.iter().map(|h| (h.started, h.info())).collect();
+        out.sort_by_key(|(t, _)| *t);
+        out.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The live runs of a named key.
+    pub fn count_for_key(&self, key_id: &str) -> usize {
+        self.inner().runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count()
+    }
+
+    /// The runs whose id starts with `prefix` (at least 4 characters).
+    fn named(&self, prefix: &str) -> Vec<Arc<RunHandle>> {
+        if prefix.len() < 4 {
+            return Vec::new();
+        }
+        self.inner().runs.values().filter(|h| h.run_id.starts_with(prefix)).cloned().collect()
+    }
+
+    /// Ends the run named by `prefix`; false when no single run has it.
+    pub fn cancel(&self, prefix: &str) -> bool {
+        match self.named(prefix).as_slice() {
+            [one] => {
+                one.abort();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends waiting runs: the one named by `prefix`, or all of them. Returns how many.
+    pub fn evict_parked(&self, prefix: Option<&str>) -> usize {
+        let runs = match prefix {
+            Some(p) => self.named(p),
+            None => self.inner().runs.values().cloned().collect(),
+        };
+        let mut n = 0;
+        for handle in runs {
+            let taken = handle.parked().take();
+            if let Some(turn) = taken {
+                handle.evicted.store(true, Ordering::SeqCst);
+                self.remove_calls(&turn.calls);
+                handle.evict.notify_one();
+                n += 1;
+            }
+        }
+        n
     }
 
     fn insert_run(&self, handle: &Arc<RunHandle>) {
@@ -413,10 +503,12 @@ pub async fn start(
     req: &ChatRequest,
     key: Option<Secret>,
     sink: mpsc::Sender<Event>,
+    meta: RunMeta,
 ) -> Result<(), StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
     }
+    let limits = state.limits();
     let permit = match state.slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) if state.registry.evict_longest_parked(key.as_ref()) => {
@@ -482,7 +574,6 @@ pub async fn start(
     // Every turn gets the bridge's budget, so thinking never cuts an answer short. A small client
     // limit is enforced on the answer's visible text instead (about four characters a token); a
     // large one is "as much as you need" and not enforced.
-    let limits = &state.config.limits;
     let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
     command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
     #[cfg(windows)]
@@ -502,6 +593,8 @@ pub async fn start(
         abort: Notify::new(),
         evict: Notify::new(),
         evicted: AtomicBool::new(false),
+        meta,
+        started: Instant::now(),
     });
     state.registry.insert_run(&handle);
 
@@ -513,6 +606,7 @@ pub async fn start(
             return Err(StartError::Cli);
         }
     };
+    state.stats.run_started(&req.model);
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         state.registry.remove_run(&handle);
         let _ = child.start_kill();
@@ -526,13 +620,13 @@ pub async fn start(
         let _ = stdin.shutdown().await;
     });
 
-    let max_line = state.config.limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20);
+    let max_line = limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20);
     let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
         state: state.clone(),
-        limits: state.config.limits.clone(),
+        limits: (*limits).clone(),
         handle: handle.clone(),
         pid: child.id(),
         child,
@@ -556,7 +650,7 @@ pub async fn start(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
-        deadline: Instant::now() + state.config.limits.run_timeout,
+        deadline: Instant::now() + limits.run_timeout,
         visible_limit,
         visible_left: visible_limit,
         announced: false,
@@ -1037,7 +1131,9 @@ impl Actor {
         if let Some(dir) = self.dir.take() {
             dir.remove().await;
         }
-        log::line(format_args!("run ended: {}", end.describe()));
+        self.state.stats.run_ended(end.describe());
+        let meta = &self.handle.meta;
+        log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
         // The slot is given back when `self` (with its permit) drops here.
     }
 }
@@ -1099,7 +1195,30 @@ mod tests {
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
+            meta: RunMeta { route: "chat", protocol: "openai", label: "phone".into(), key_id: Some("k1".into()) },
+            started: Instant::now(),
         })
+    }
+
+    #[test]
+    fn the_status_names_runs_without_content_and_controls_them() {
+        let registry = Registry::default();
+        let a = handle("haiku", None);
+        registry.insert_run(&a);
+        let b = handle("sonnet", None);
+        *b.parked() = None;
+        registry.insert_run(&b);
+        let list = registry.snapshot();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].model, "haiku");
+        assert!(list[0].parked_secs.is_some() && list[1].parked_secs.is_none());
+        assert_eq!(list[0].id.len(), 8);
+        assert_eq!(registry.count_for_key("k1"), 2);
+        assert!(!registry.cancel("ab"), "too short a name");
+        assert!(registry.cancel(&b.run_id[..8]));
+        assert_eq!(registry.evict_parked(None), 1);
+        assert_eq!(registry.evict_parked(None), 0);
+        assert!(a.evicted.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

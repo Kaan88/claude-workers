@@ -1,8 +1,8 @@
 //! `kweb-bridge systemd-unit [OPTIONS]`: a systemd user unit that serves with these options.
 //!
 //! The options are checked as for serving (the key file is read, the bind rules apply), then put
-//! into `ExecStart` as given, with the paths of `--key-file`, `--config` and `--claude` made
-//! absolute. The unit is only printed; installing it is left to the owner.
+//! into `ExecStart` as given, with the paths of `--key-file`, `--keys`, `--state-dir`, `--config`
+//! and `--claude` made absolute. The unit is only printed; installing it is left to the owner.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -38,7 +38,7 @@ pub fn unit_text(exe: &Path, given: &[OsString], config: &Config) -> Result<Stri
     while let Some(arg) = it.next() {
         let flag = arg.to_str().ok_or("an argument is not valid text")?;
         exec.push(quote(flag)?);
-        if matches!(flag, "--key-file" | "--config" | "--claude") {
+        if matches!(flag, "--key-file" | "--config" | "--claude" | "--keys" | "--state-dir") {
             let value = it.next().ok_or("an option has no value")?;
             exec.push(quote(&absolute(value)?)?);
         }
@@ -94,7 +94,8 @@ mod tests {
         let claude = std::env::temp_dir().join("claude");
         let claude = claude.to_str().unwrap();
         let given: Vec<OsString> = ["--port", "18090", "--claude", claude, "--model", "x-1"].map(OsString::from).into();
-        let Ok(Command::Serve(cfg)) = parse(given.clone(), &|_| None) else { panic!() };
+        let state = |n: &str| (n == "XDG_STATE_HOME" || n == "LOCALAPPDATA").then(|| "/state".to_string());
+        let Ok(Command::Serve(cfg)) = parse(given.clone(), &state) else { panic!() };
         let text = unit_text(Path::new("/opt/kweb-bridge"), &given, &cfg).unwrap();
         let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
         assert!(exec.starts_with("ExecStart=/opt/kweb-bridge --port 18090 --claude "), "{exec}");
@@ -102,11 +103,11 @@ mod tests {
         assert!(text.contains("WantedBy=default.target"));
 
         let relative: Vec<OsString> = ["--claude", "claude"].map(OsString::from).into();
-        let Ok(Command::Serve(cfg)) = parse(relative.clone(), &|_| None) else { panic!() };
+        let Ok(Command::Serve(cfg)) = parse(relative.clone(), &state) else { panic!() };
         assert!(unit_text(Path::new("/opt/kweb-bridge"), &relative, &cfg).is_err());
 
         let key = "0123456789abcdef0123456789abcdef";
-        let env = |name: &str| (name == "KWEB_BRIDGE_KEY").then(|| key.to_string());
+        let env = |name: &str| if name == "KWEB_BRIDGE_KEY" { Some(key.to_string()) } else { state(name) };
         let Ok(Command::Serve(cfg)) = parse(given.clone(), &env) else { panic!() };
         let err = unit_text(Path::new("/opt/kweb-bridge"), &given, &cfg).unwrap_err();
         assert!(!err.contains(key));

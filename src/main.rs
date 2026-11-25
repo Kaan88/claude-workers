@@ -35,6 +35,11 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::Check(config)) => {
+            print!("{}", kweb_bridge::ctl::check_text(&config));
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Ctl(sub, args)) => kweb_bridge::ctl::run(&sub, args),
         Ok(Command::Keygen) => match secret::random_hex(32) {
             Ok(key) => {
                 println!("{key}");

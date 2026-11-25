@@ -65,6 +65,13 @@ pub enum Refusal {
     NotCompletions,
     /// A custom (free-form) tool of the Responses API.
     CustomTool,
+    /// The bridge takes no new runs for now (drain).
+    Draining,
+    /// The key may not use this model, or this route.
+    KeyModel,
+    KeyRoute,
+    /// The key has as many runs as it may have.
+    KeyBusy,
 }
 
 impl Refusal {
@@ -76,7 +83,9 @@ impl Refusal {
             Refusal::Mismatch => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge => 413,
-            Refusal::Busy => 429,
+            Refusal::Busy | Refusal::KeyBusy => 429,
+            Refusal::KeyModel | Refusal::KeyRoute => 403,
+            Refusal::Draining => 503,
             Refusal::Internal => 500,
             Refusal::CliStart => 502,
             _ => 400,
@@ -137,6 +146,10 @@ impl Refusal {
             Refusal::NotResponses => "the request is not a responses request",
             Refusal::NotCompletions => "the request is not a completions request",
             Refusal::CustomTool => "custom (free-form) tools are not supported; use function tools",
+            Refusal::Draining => "the bridge is draining and takes no new runs for now; try again later",
+            Refusal::KeyModel => "this key may not use this model",
+            Refusal::KeyRoute => "this key may not use this route",
+            Refusal::KeyBusy => "this key has as many runs as it may have; try again shortly",
         }
     }
 
@@ -147,7 +160,9 @@ impl Refusal {
             Refusal::UnknownModel => "model_not_found",
             Refusal::TooLarge => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
-            Refusal::Busy => "rate_limit_exceeded",
+            Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
+            Refusal::Draining => "draining",
+            Refusal::KeyModel | Refusal::KeyRoute => "permission_denied",
             Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
             Refusal::CliStart | Refusal::Internal => "server_error",
             Refusal::NotFound => "unknown_url",
@@ -223,7 +238,15 @@ impl Refusal {
     /// when the bridge was busy or failed for a moment. Sent as `x-should-retry`, which the
     /// OpenAI and Anthropic SDKs follow.
     pub fn retryable(self) -> bool {
-        matches!(self, Refusal::Busy | Refusal::CliStart | Refusal::Internal | Refusal::Unreadable)
+        matches!(
+            self,
+            Refusal::Busy
+                | Refusal::KeyBusy
+                | Refusal::Draining
+                | Refusal::CliStart
+                | Refusal::Internal
+                | Refusal::Unreadable
+        )
     }
 
     /// OpenAI's error `type` for this refusal.
@@ -239,6 +262,7 @@ impl Refusal {
     pub fn kind(self) -> &'static str {
         match self.status() {
             401 => "authentication_error",
+            403 => "permission_error",
             404 => "not_found_error",
             413 => "request_too_large",
             429 => "rate_limit_error",

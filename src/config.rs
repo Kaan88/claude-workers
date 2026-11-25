@@ -28,6 +28,17 @@ USAGE
     kweb-bridge [OPTIONS]                serve
     kweb-bridge keygen                   print a fresh random key (put it in a file for --key-file)
     kweb-bridge systemd-unit [OPTIONS]   print a systemd user unit that serves with these options
+    kweb-bridge check [OPTIONS]          check the options and print the config they make
+    kweb-bridge tui [--state-dir <dir>] [--keys <path>]
+                                         the terminal panel: status, usage, keys, control, health
+    kweb-bridge status [--state-dir <dir>] [--json]
+    kweb-bridge usage [--state-dir <dir>] [--days <n>] [--json]
+    kweb-bridge keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
+                                         [--routes chat,responses,completions,messages]
+    kweb-bridge keys list | revoke <label|id> | rotate <label|id>   [--keys <path>]
+                                         The keys and usage commands work on the files when the
+                                         bridge is not running; a running bridge picks up a
+                                         changed keys file within seconds.
 
 The app is set to \"OpenAI-compatible\" or \"Anthropic\" with the address
 http://<host>:<port>/v1 and the key.
@@ -85,6 +96,11 @@ OPTIONS
                                 scheme://host[:port], or * for any page. Off by default: no
                                 CORS headers, and a preflight is an ordinary (refused) request.
                                 The key is still needed on every real request.
+    --keys <path>               named keys, made with `kweb-bridge keys new`, kept hashed in this
+                                file and read again when it changes (no restart; runs go on).
+                                Works beside --key-file. With it a key is always required.
+    --state-dir <dir>           the usage history and the admin channel [default:
+                                ~/.local/state/kweb-bridge, %LOCALAPPDATA%\\kweb-bridge]
     --key-file <path>           file holding the key the app must send (as a bearer token or as
                                 x-api-key), or several keys, one per line (at most 16; empty
                                 lines and lines starting with # are skipped). On Unix it must
@@ -150,6 +166,10 @@ pub enum Command {
     Serve(Box<Config>),
     /// Print a systemd user unit for this config; the arguments as given (after `systemd-unit`).
     Unit(Box<Config>, Vec<OsString>),
+    /// Check the options and print the config they make (no secret is printed).
+    Check(Box<Config>),
+    /// `tui`, `status`, `usage` or `keys`, with the arguments after it (see `ctl`).
+    Ctl(String, Vec<OsString>),
     Keygen,
     Help,
     Version,
@@ -228,6 +248,10 @@ pub struct Config {
     pub allow_public: bool,
     /// The keys the app may send; empty means none is asked for (loopback only).
     pub keys: Vec<Secret>,
+    /// The named keys' file (`--keys`), hashed keys reloaded while the bridge runs.
+    pub keys_path: Option<PathBuf>,
+    /// Where the usage history and the admin channel live (`--state-dir`).
+    pub state_dir: PathBuf,
     /// The key came from `KWEB_BRIDGE_KEY` (a unit file would not carry it).
     pub key_from_env: bool,
     pub claude: PathBuf,
@@ -294,6 +318,29 @@ pub fn check_bind(ip: IpAddr, allow_public: bool, has_key: bool) -> Result<(), S
     }
 }
 
+/// The bridge's state directory when none is given: `$XDG_STATE_HOME/kweb-bridge` or
+/// `~/.local/state/kweb-bridge` on Unix, `%LOCALAPPDATA%\kweb-bridge` on Windows.
+pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return set("LOCALAPPDATA").map(|d| d.join("kweb-bridge"));
+    }
+    set("XDG_STATE_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("state"))).map(|d| d.join("kweb-bridge"))
+}
+
+/// Where `kweb-bridge keys` keeps the keys file when `--keys` is not given:
+/// `$XDG_CONFIG_HOME/kweb-bridge/keys.json` or `~/.config/kweb-bridge/keys.json` on Unix,
+/// `%APPDATA%\kweb-bridge\keys.json` on Windows.
+pub fn default_keys_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        set("APPDATA")
+    } else {
+        set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|h| h.join(".config")))
+    };
+    dir.map(|d| d.join("kweb-bridge").join("keys.json"))
+}
+
 /// A model name given with `--model`: it ends up on the CLI's command line, so it must look like
 /// a model name and never like a flag.
 pub fn valid_model_name(name: &str) -> bool {
@@ -327,9 +374,20 @@ fn is_key_flag(flag: &str) -> bool {
 /// Parses the command line. `env` reads the environment (injected for tests). Errors never
 /// contain a flag's value, so a key put on the command line by mistake is not echoed.
 pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<Command, String> {
+    let mut check = false;
     let unit = match args.first().and_then(|a| a.to_str()) {
         Some("keygen") => {
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
+        }
+        Some(sub @ ("tui" | "status" | "usage" | "keys")) => {
+            let sub = sub.to_string();
+            args.remove(0);
+            return Ok(Command::Ctl(sub, args));
+        }
+        Some("check") => {
+            args.remove(0);
+            check = true;
+            false
         }
         Some("systemd-unit") => {
             args.remove(0);
@@ -346,6 +404,7 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
     all.extend(rest);
     match parse_serve(all, env)? {
         Command::Serve(config) if unit => Ok(Command::Unit(config, given)),
+        Command::Serve(config) if check => Ok(Command::Check(config)),
         other => Ok(other),
     }
 }
@@ -419,6 +478,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut mcp_port = 0u16;
     let mut allow_public = false;
     let mut key_file: Option<PathBuf> = None;
+    let mut keys_path: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
     let mut cors_origins: Vec<String> = Vec::new();
@@ -446,6 +507,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             "--port" => port = number(value("--port")?, "--port")?,
             "--mcp-port" => mcp_port = number(value("--mcp-port")?, "--mcp-port")?,
             "--allow-public" => allow_public = true,
+            "--keys" => keys_path = Some(PathBuf::from(value("--keys")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--cors-origin" => {
                 let origin = text(value("--cors-origin")?, "--cors-origin")?;
                 let origin = valid_origin(&origin).ok_or(
@@ -490,37 +553,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                 }
                 effort = Some(level);
             }
-            "--max-runs" => limits.max_runs = bounded(value("--max-runs")?, "--max-runs", 1024)?,
-            "--max-body" => limits.max_body = bounded(value("--max-body")?, "--max-body", 1 << 30)?,
-            "--max-messages" => limits.max_messages = bounded(value("--max-messages")?, "--max-messages", MAX_COUNT)?,
-            "--max-tools" => limits.max_tools = bounded(value("--max-tools")?, "--max-tools", 10_000)?,
-            "--max-schema" => limits.max_schema = bounded(value("--max-schema")?, "--max-schema", 64 << 20)?,
-            "--max-system" => limits.max_system = bounded(value("--max-system")?, "--max-system", 64 << 20)?,
-            "--max-calls" => limits.max_calls = bounded(value("--max-calls")?, "--max-calls", 10_000)?,
-            "--max-rounds" => limits.max_rounds = bounded(value("--max-rounds")?, "--max-rounds", 1_000_000)?,
-            "--max-images" => {
-                limits.max_images = number(value("--max-images")?, "--max-images")?;
-                if limits.max_images > 10_000 {
-                    return Err("--max-images must be at most 10000".into());
-                }
-            }
-            "--max-image-bytes" => {
-                limits.max_image_bytes = bounded(value("--max-image-bytes")?, "--max-image-bytes", 256 << 20)?
-            }
-            "--output-tokens" => {
-                limits.output_tokens = bounded(value("--output-tokens")?, "--output-tokens", 100_000_000)?
-            }
-            "--ignore-max-tokens-from" => {
-                limits.ignore_max_tokens_from =
-                    bounded(value("--ignore-max-tokens-from")?, "--ignore-max-tokens-from", 100_000_000)?
-            }
-            "--followup-timeout" => limits.followup_timeout = secs(value("--followup-timeout")?, "--followup-timeout")?,
-            "--run-timeout" => limits.run_timeout = secs(value("--run-timeout")?, "--run-timeout")?,
-            "--auth-failures" => {
-                limits.auth_failures = bounded(value("--auth-failures")?, "--auth-failures", 1_000_000)?
-            }
-            "--lockout" => limits.lockout = secs(value("--lockout")?, "--lockout")?,
-            "--heartbeat" => limits.heartbeat = secs(value("--heartbeat")?, "--heartbeat")?,
+            other if LIMIT_FLAGS.contains(&other) => apply_limit(&mut limits, other, value(other)?)?,
             other if is_key_flag(other) => {
                 return Err("a key is never taken on the command line (it would show in the process list); \
                      use --key-file or KWEB_BRIDGE_KEY"
@@ -545,7 +578,13 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             _ => Vec::new(),
         },
     };
-    check_bind(host, allow_public, !keys.is_empty())?;
+    // Named keys, and the store is read now so that a broken file stops the start.
+    let key_store = crate::keys::KeyStore::new(keys.clone(), keys_path.clone())?;
+    check_bind(host, allow_public, key_store.required())?;
+    let state_dir = match state_dir {
+        Some(dir) => dir,
+        None => default_state_dir(env).ok_or("cannot find a directory for the bridge's state; give --state-dir")?,
+    };
 
     let credential = match (env("ANTHROPIC_API_KEY"), env("CLAUDE_CODE_OAUTH_TOKEN")) {
         (Some(k), _) if !k.is_empty() => Some(Credential::ApiKey(Secret::new(k))),
@@ -562,6 +601,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         trusted_proxies,
         client_ip_header,
         keys,
+        keys_path,
+        state_dir,
         key_from_env,
         claude,
         models,
@@ -569,6 +610,59 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         limits,
         credential,
     })))
+}
+
+/// The flags that set a limit.
+pub const LIMIT_FLAGS: [&str; 17] = [
+    "--max-runs",
+    "--max-body",
+    "--max-messages",
+    "--max-tools",
+    "--max-schema",
+    "--max-system",
+    "--max-calls",
+    "--max-rounds",
+    "--max-images",
+    "--max-image-bytes",
+    "--output-tokens",
+    "--ignore-max-tokens-from",
+    "--followup-timeout",
+    "--run-timeout",
+    "--auth-failures",
+    "--lockout",
+    "--heartbeat",
+];
+
+/// Sets one limit from its flag and value, checked as on the command line.
+pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), String> {
+    match flag {
+        "--max-runs" => limits.max_runs = bounded(v, "--max-runs", 1024)?,
+        "--max-body" => limits.max_body = bounded(v, "--max-body", 1 << 30)?,
+        "--max-messages" => limits.max_messages = bounded(v, "--max-messages", MAX_COUNT)?,
+        "--max-tools" => limits.max_tools = bounded(v, "--max-tools", 10_000)?,
+        "--max-schema" => limits.max_schema = bounded(v, "--max-schema", 64 << 20)?,
+        "--max-system" => limits.max_system = bounded(v, "--max-system", 64 << 20)?,
+        "--max-calls" => limits.max_calls = bounded(v, "--max-calls", 10_000)?,
+        "--max-rounds" => limits.max_rounds = bounded(v, "--max-rounds", 1_000_000)?,
+        "--max-images" => {
+            limits.max_images = number(v, "--max-images")?;
+            if limits.max_images > 10_000 {
+                return Err("--max-images must be at most 10000".into());
+            }
+        }
+        "--max-image-bytes" => limits.max_image_bytes = bounded(v, "--max-image-bytes", 256 << 20)?,
+        "--output-tokens" => limits.output_tokens = bounded(v, "--output-tokens", 100_000_000)?,
+        "--ignore-max-tokens-from" => {
+            limits.ignore_max_tokens_from = bounded(v, "--ignore-max-tokens-from", 100_000_000)?
+        }
+        "--followup-timeout" => limits.followup_timeout = secs(v, "--followup-timeout")?,
+        "--run-timeout" => limits.run_timeout = secs(v, "--run-timeout")?,
+        "--auth-failures" => limits.auth_failures = bounded(v, "--auth-failures", 1_000_000)?,
+        "--lockout" => limits.lockout = secs(v, "--lockout")?,
+        "--heartbeat" => limits.heartbeat = secs(v, "--heartbeat")?,
+        _ => return Err("unknown limit".into()),
+    }
+    Ok(())
 }
 
 fn read_key_file(path: &Path) -> Result<Vec<Secret>, String> {
@@ -640,7 +734,11 @@ mod tests {
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
     fn serve(list: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Box<Config> {
-        match parse(args(list), env) {
+        let mut list = list.to_vec();
+        if !list.contains(&"--state-dir") {
+            list.extend(["--state-dir", "unused"]);
+        }
+        match parse(args(&list), env) {
             Ok(Command::Serve(cfg)) => cfg,
             other => panic!("expected serve, got {other:?}"),
         }
@@ -743,7 +841,10 @@ mod tests {
         assert!(parse(args(&["--model", "--dangerously-skip-permissions"]), &no_env).is_err());
         assert!(parse(args(&["--model", "a b"]), &no_env).is_err());
         assert!(matches!(parse(args(&["keygen"]), &no_env), Ok(Command::Keygen)));
-        assert!(matches!(parse(args(&["systemd-unit", "--port", "1"]), &no_env), Ok(Command::Unit(..))));
+        assert!(matches!(
+            parse(args(&["systemd-unit", "--port", "1", "--state-dir", "s"]), &no_env),
+            Ok(Command::Unit(..))
+        ));
     }
 
     #[test]

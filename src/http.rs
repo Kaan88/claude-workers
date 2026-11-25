@@ -29,6 +29,8 @@ use crate::log;
 const MAX_CONNECTIONS: usize = 64;
 
 struct LogInfo {
+    /// The key label the request was let in with.
+    who: Option<String>,
     listener: &'static str,
     method: &'static str,
     route: &'static str,
@@ -98,7 +100,8 @@ impl hyper::body::Body for Body {
 impl Drop for Body {
     fn drop(&mut self) {
         if let Some(l) = self.log.take() {
-            log::request(l.listener, l.method, l.route, l.status, l.start.elapsed().as_millis(), self.sent);
+            let millis = l.start.elapsed().as_millis();
+            log::request(l.listener, l.method, l.route, l.status, millis, self.sent, l.who.as_deref());
         }
     }
 }
@@ -139,9 +142,10 @@ pub fn logged(
     method: &'static str,
     route: &'static str,
     start: Instant,
+    who: Option<String>,
 ) -> Response<Body> {
     let status = resp.status().as_u16();
-    resp.body_mut().log = Some(LogInfo { listener, method, route, status, start });
+    resp.body_mut().log = Some(LogInfo { who, listener, method, route, status, start });
     resp
 }
 

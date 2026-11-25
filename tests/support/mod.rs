@@ -49,6 +49,9 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if !args.contains(&"--state-dir") {
+        cmd.arg("--state-dir").arg(dir.join("state"));
+    }
     if let Some(key) = key {
         cmd.env("KWEB_BRIDGE_KEY", key);
     }

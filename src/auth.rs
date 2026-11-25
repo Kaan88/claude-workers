@@ -109,8 +109,15 @@ impl Lockout {
         self.is_locked_at(ip, Instant::now())
     }
 
-    pub fn failure(&self, ip: IpAddr) {
+    /// Counts a wrong key; true when this one locked the address out.
+    pub fn failure(&self, ip: IpAddr) -> bool {
         self.failure_at(ip, Instant::now())
+    }
+
+    /// How many addresses are locked out now.
+    pub fn locked_count(&self) -> usize {
+        let now = Instant::now();
+        self.entries().values().filter(|e| e.locked_until.is_some_and(|u| now < u)).count()
     }
 
     pub fn success(&self, ip: IpAddr) {
@@ -121,11 +128,11 @@ impl Lockout {
         self.entries().get(&ip).and_then(|e| e.locked_until).is_some_and(|until| now < until)
     }
 
-    fn failure_at(&self, ip: IpAddr, now: Instant) {
+    fn failure_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut entries = self.entries();
         // While locked, more tries neither count nor make the lockout longer.
         if entries.get(&ip).and_then(|e| e.locked_until).is_some_and(|until| now < until) {
-            return;
+            return false;
         }
         if entries.len() >= MAX_ENTRIES && !entries.contains_key(&ip) {
             let window = self.window;
@@ -146,7 +153,9 @@ impl Lockout {
         entry.last = now;
         if entry.failures >= self.max_failures {
             entry.locked_until = Some(now + self.window);
+            return true;
         }
+        false
     }
 }
 

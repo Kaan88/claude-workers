@@ -10,13 +10,16 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod admin;
 pub mod anthropic;
 pub mod auth;
 pub mod cli;
 pub mod completions;
 pub mod config;
+pub mod ctl;
 pub mod http;
 pub mod image;
+pub mod keys;
 pub mod log;
 pub mod mcp;
 pub mod openai;
@@ -26,4 +29,6 @@ pub mod secret;
 pub mod server;
 pub mod state;
 pub mod stream;
+pub mod tui;
 pub mod unit;
+pub mod usage;

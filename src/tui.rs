@@ -1,0 +1,1128 @@
+//! `kweb-bridge tui`: the operator's screen.
+//!
+//! It talks to a running bridge only over the admin channel (the same one `status` uses) and
+//! works on the keys and usage files directly, so the Keys and Usage tabs work when no bridge
+//! runs. Nothing it shows holds content: runs are named by id, model, route and key label, and
+//! a new key is shown once, in a popup, and dropped when the popup closes.
+//!
+//! The state and its key handling (`App`) are kept apart from drawing and from the terminal, so
+//! they are tested without one. Calls to the bridge and file work run on short-lived threads and
+//! come back as `Reply`, so the screen never waits.
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::Frame;
+use serde_json::{json, Value};
+
+use crate::admin::Client;
+use crate::ctl::{self, duration, key_line, Opts};
+use crate::keys::{KeyFile, KeyOptions, KeyRecord, ROUTES};
+use crate::secret::Secret;
+
+pub const TABS: [&str; 6] = ["Status", "Usage", "Keys", "Control", "Health", "Log"];
+const GROUPS: [(&str, &str); 5] = [
+    ("by key", "by_key"),
+    ("by model", "by_model"),
+    ("by route", "by_route"),
+    ("by day", "by_day"),
+    ("by hour", "by_hour"),
+];
+
+/// A key press, apart from the terminal library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Enter,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Backspace,
+    Quit,
+}
+
+/// What the screen asks the workers to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// One admin request; the tag says where the answer goes.
+    Admin(Tag, Value),
+    /// Read the keys file.
+    ListKeys,
+    /// Make a key: the label and the options as `keys new` takes them.
+    NewKey(String),
+    Revoke(String),
+    Rotate(String),
+    /// Read the usage file (no bridge answers).
+    UsageFile(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tag {
+    Status,
+    Usage,
+    Logs,
+    Health,
+    SelfTest,
+    /// A control action: its answer goes to the message line.
+    Action,
+}
+
+/// What comes back.
+#[derive(Debug)]
+pub enum Reply {
+    Admin(Tag, Result<Value, String>),
+    Keys(Result<Vec<KeyRecord>, String>),
+    /// A key made or rotated: shown once.
+    Made(Result<(Secret, String), String>),
+    /// A revoke, or a reload's note.
+    Note(String),
+    UsageFile(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    Cancel(String),
+    Evict(String),
+    EvictAll,
+    Drain(bool),
+    Revoke(String, String),
+    Rotate(String, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    KeyLabel,
+    Limit(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Mode {
+    Normal,
+    Input(Input, String),
+    Confirm(Confirm),
+    /// A new key, shown once.
+    Shown(Secret, String),
+    Help,
+}
+
+pub struct App {
+    pub tab: usize,
+    pub mode: Mode,
+    pub quit: bool,
+    /// The bridge answered the last status request.
+    pub online: bool,
+    pub status: Value,
+    pub usage: Value,
+    pub usage_live: bool,
+    pub group: usize,
+    pub days: usize,
+    pub keys: Vec<KeyRecord>,
+    pub logs: Vec<(u64, String)>,
+    /// How many lines up from the end the log view is (0 follows).
+    pub log_back: usize,
+    pub health: Value,
+    pub selftest: Value,
+    pub message: String,
+    pub run_sel: usize,
+    pub key_sel: usize,
+    pub limit_sel: usize,
+    /// Requests sent and not yet answered, so polls do not pile up.
+    pub waiting: Vec<Tag>,
+    pub keys_waiting: bool,
+}
+
+const KEEP_LOG: usize = 2000;
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            tab: 0,
+            mode: Mode::Normal,
+            quit: false,
+            online: false,
+            status: Value::Null,
+            usage: Value::Null,
+            usage_live: false,
+            group: 0,
+            days: 14,
+            keys: Vec::new(),
+            logs: Vec::new(),
+            log_back: 0,
+            health: Value::Null,
+            selftest: Value::Null,
+            message: String::new(),
+            run_sel: 0,
+            key_sel: 0,
+            limit_sel: 0,
+            waiting: Vec::new(),
+            keys_waiting: false,
+        }
+    }
+}
+
+fn clamp_sel(sel: &mut usize, len: usize) {
+    *sel = if len == 0 { 0 } else { (*sel).min(len - 1) };
+}
+
+fn step(sel: &mut usize, len: usize, down: bool) {
+    if len == 0 {
+        *sel = 0;
+    } else if down {
+        *sel = (*sel + 1).min(len - 1);
+    } else {
+        *sel = sel.saturating_sub(1);
+    }
+}
+
+impl App {
+    pub fn runs(&self) -> &[Value] {
+        self.status["runs"].as_array().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn live_limits(&self) -> Vec<(String, String)> {
+        let names = self.status["live_limits"].as_array().cloned().unwrap_or_default();
+        names.iter().filter_map(Value::as_str).map(|n| (n.to_string(), self.status["limits"][n].to_string())).collect()
+    }
+
+    fn selected_run(&self) -> Option<String> {
+        self.runs().get(self.run_sel).and_then(|r| r["id"].as_str()).map(str::to_string)
+    }
+
+    fn selected_key(&self) -> Option<&KeyRecord> {
+        self.keys.get(self.key_sel)
+    }
+
+    fn admin(&mut self, tag: Tag, request: Value) -> Option<Job> {
+        if tag != Tag::Action && self.waiting.contains(&tag) {
+            return None;
+        }
+        if tag != Tag::Action {
+            self.waiting.push(tag);
+        }
+        Some(Job::Admin(tag, request))
+    }
+
+    /// The polls due now (called about once a second, and on a tab change).
+    pub fn poll(&mut self, slow: bool) -> Vec<Job> {
+        let mut jobs: Vec<Job> = Vec::new();
+        jobs.extend(self.admin(Tag::Status, json!({"cmd": "status"})));
+        let after = self.logs.last().map(|(n, _)| *n).unwrap_or(0);
+        if self.online {
+            jobs.extend(self.admin(Tag::Logs, json!({"cmd": "logs", "after": after})));
+        }
+        if slow || self.usage.is_null() {
+            if self.online {
+                jobs.extend(self.admin(Tag::Usage, json!({"cmd": "usage", "days": self.days})));
+            } else {
+                jobs.push(Job::UsageFile(self.days));
+            }
+        }
+        if (slow || self.tab == 2) && !self.keys_waiting {
+            self.keys_waiting = true;
+            jobs.push(Job::ListKeys);
+        }
+        jobs
+    }
+
+    /// Takes a reply in.
+    pub fn apply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Admin(tag, result) => {
+                self.waiting.retain(|t| *t != tag);
+                match (tag, result) {
+                    (Tag::Status, Ok(v)) => {
+                        self.online = true;
+                        self.status = v;
+                        let len = self.runs().len();
+                        clamp_sel(&mut self.run_sel, len);
+                    }
+                    (Tag::Status, Err(_)) => {
+                        self.online = false;
+                        self.status = Value::Null;
+                    }
+                    (Tag::Usage, Ok(v)) => {
+                        self.usage = v["usage"].clone();
+                        self.usage_live = true;
+                    }
+                    (Tag::Logs, Ok(v)) => {
+                        for line in v["lines"].as_array().into_iter().flatten() {
+                            if let (Some(n), Some(t)) = (line[0].as_u64(), line[1].as_str()) {
+                                self.logs.push((n, t.to_string()));
+                            }
+                        }
+                        if self.logs.len() > KEEP_LOG {
+                            self.logs.drain(..self.logs.len() - KEEP_LOG);
+                        }
+                    }
+                    (Tag::Health, Ok(v)) => self.health = v,
+                    (Tag::SelfTest, Ok(v)) => {
+                        let pass = v["pass"] == true;
+                        self.message = format!(
+                            "self-test {}: {} ({} ms)",
+                            if pass { "passed" } else { "FAILED" },
+                            v["why"].as_str().unwrap_or(""),
+                            v["millis"].as_u64().unwrap_or(0)
+                        );
+                        self.selftest = v;
+                    }
+                    (Tag::Action, Ok(v)) => {
+                        self.message = match v.get("evicted") {
+                            Some(n) => format!("{n} waiting runs ended"),
+                            None => "done".to_string(),
+                        };
+                    }
+                    (_, Err(e)) => self.message = e,
+                }
+            }
+            Reply::Keys(Ok(keys)) => {
+                self.keys_waiting = false;
+                self.keys = keys;
+                clamp_sel(&mut self.key_sel, self.keys.len());
+            }
+            Reply::Keys(Err(e)) => {
+                self.keys_waiting = false;
+                self.message = e;
+            }
+            Reply::Made(Ok((secret, label))) => self.mode = Mode::Shown(secret, label),
+            Reply::Made(Err(e)) | Reply::Note(e) => self.message = e,
+            Reply::UsageFile(v) => {
+                self.usage = v;
+                self.usage_live = false;
+            }
+        }
+    }
+
+    /// Handles one key; returns the work it asks for.
+    pub fn on_key(&mut self, key: Key) -> Vec<Job> {
+        if key == Key::Quit {
+            self.quit = true;
+            return Vec::new();
+        }
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.normal(key),
+            Mode::Help | Mode::Shown(..) => Vec::new(),
+            Mode::Confirm(what) => match key {
+                Key::Char('y') | Key::Char('Y') => self.confirmed(what),
+                _ => {
+                    self.message = "left as it was".into();
+                    Vec::new()
+                }
+            },
+            Mode::Input(purpose, mut buffer) => match key {
+                Key::Esc => Vec::new(),
+                Key::Enter => self.entered(purpose, buffer.trim().to_string()),
+                Key::Backspace => {
+                    buffer.pop();
+                    self.mode = Mode::Input(purpose, buffer);
+                    Vec::new()
+                }
+                Key::Char(c) => {
+                    if buffer.len() < 200 && !c.is_control() {
+                        buffer.push(c);
+                    }
+                    self.mode = Mode::Input(purpose, buffer);
+                    Vec::new()
+                }
+                _ => {
+                    self.mode = Mode::Input(purpose, buffer);
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    fn normal(&mut self, key: Key) -> Vec<Job> {
+        let offline = "no bridge answers; this needs a running bridge";
+        match key {
+            Key::Char('q') | Key::Esc => {
+                self.quit = true;
+                Vec::new()
+            }
+            Key::Char('?') => {
+                self.mode = Mode::Help;
+                Vec::new()
+            }
+            Key::Tab | Key::Right => {
+                self.tab = (self.tab + 1) % TABS.len();
+                self.poll(false)
+            }
+            Key::BackTab | Key::Left => {
+                self.tab = (self.tab + TABS.len() - 1) % TABS.len();
+                self.poll(false)
+            }
+            Key::Char(c @ '1'..='6') => {
+                self.tab = c as usize - '1' as usize;
+                self.poll(false)
+            }
+            Key::Up | Key::Down => {
+                let down = key == Key::Down;
+                match self.tab {
+                    0 => {
+                        let len = self.runs().len();
+                        step(&mut self.run_sel, len, down)
+                    }
+                    1 => step(&mut self.group, GROUPS.len(), down),
+                    2 => step(&mut self.key_sel, self.keys.len(), down),
+                    3 => {
+                        let len = self.live_limits().len();
+                        step(&mut self.limit_sel, len, down)
+                    }
+                    5 => {
+                        self.log_back = if down {
+                            self.log_back.saturating_sub(1)
+                        } else {
+                            (self.log_back + 1).min(self.logs.len())
+                        }
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Key::Char('d') if self.tab == 0 || self.tab == 3 => {
+                if !self.online {
+                    self.message = offline.into();
+                } else {
+                    self.mode = Mode::Confirm(Confirm::Drain(self.status["draining"] != true));
+                }
+                Vec::new()
+            }
+            Key::Char('c') if self.tab == 0 => {
+                match self.selected_run() {
+                    Some(id) => self.mode = Mode::Confirm(Confirm::Cancel(id)),
+                    None => self.message = "no run to cancel".into(),
+                }
+                Vec::new()
+            }
+            Key::Char('e') if self.tab == 0 => {
+                match self.selected_run() {
+                    Some(id) => self.mode = Mode::Confirm(Confirm::Evict(id)),
+                    None => self.message = "no run to end".into(),
+                }
+                Vec::new()
+            }
+            Key::Char('E') if self.tab == 0 => {
+                self.mode = Mode::Confirm(Confirm::EvictAll);
+                Vec::new()
+            }
+            Key::Char('w') if self.tab == 1 => {
+                self.days = match self.days {
+                    1 => 7,
+                    7 => 14,
+                    14 => 30,
+                    30 => 90,
+                    90 => 400,
+                    _ => 1,
+                };
+                self.usage = Value::Null;
+                self.poll(false)
+            }
+            Key::Char('n') if self.tab == 2 => {
+                self.mode = Mode::Input(Input::KeyLabel, String::new());
+                Vec::new()
+            }
+            Key::Char('r') if self.tab == 2 => {
+                if let Some(k) = self.selected_key().filter(|k| k.revoked.is_none()) {
+                    self.mode = Mode::Confirm(Confirm::Revoke(k.id.clone(), k.label.clone()));
+                }
+                Vec::new()
+            }
+            Key::Char('o') if self.tab == 2 => {
+                if let Some(k) = self.selected_key().filter(|k| k.revoked.is_none()) {
+                    self.mode = Mode::Confirm(Confirm::Rotate(k.id.clone(), k.label.clone()));
+                }
+                Vec::new()
+            }
+            Key::Enter if self.tab == 3 => {
+                match self.live_limits().get(self.limit_sel) {
+                    Some((name, _)) if self.online => {
+                        self.mode = Mode::Input(Input::Limit(name.clone()), String::new())
+                    }
+                    _ => self.message = offline.into(),
+                }
+                Vec::new()
+            }
+            Key::Char('R') if self.tab == 3 || self.tab == 2 => {
+                self.admin(Tag::Action, json!({"cmd": "reload"})).into_iter().collect()
+            }
+            Key::Char('v') if self.tab == 4 => self.admin(Tag::Health, json!({"cmd": "health"})).into_iter().collect(),
+            Key::Char(c @ ('t' | 'T')) if self.tab == 4 => {
+                if !self.online {
+                    self.message = offline.into();
+                    return Vec::new();
+                }
+                let kind = if c == 't' { "text" } else { "tools" };
+                self.message = format!("self-test ({kind}) running, up to two minutes ...");
+                self.admin(Tag::SelfTest, json!({"cmd": "selftest", "kind": kind})).into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn confirmed(&mut self, what: Confirm) -> Vec<Job> {
+        let request = match what {
+            Confirm::Cancel(id) => json!({"cmd": "cancel", "run": id}),
+            Confirm::Evict(id) => json!({"cmd": "evict", "run": id}),
+            Confirm::EvictAll => json!({"cmd": "evict"}),
+            Confirm::Drain(on) => json!({"cmd": "drain", "on": on}),
+            Confirm::Revoke(id, _) => return vec![Job::Revoke(id)],
+            Confirm::Rotate(id, _) => return vec![Job::Rotate(id)],
+        };
+        self.admin(Tag::Action, request).into_iter().collect()
+    }
+
+    fn entered(&mut self, purpose: Input, text: String) -> Vec<Job> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        match purpose {
+            Input::KeyLabel => vec![Job::NewKey(text)],
+            Input::Limit(name) => {
+                self.admin(Tag::Action, json!({"cmd": "set", "name": name, "value": text})).into_iter().collect()
+            }
+        }
+    }
+}
+
+/// Where the workers find things.
+#[derive(Clone)]
+pub struct Places {
+    pub state_dir: PathBuf,
+    pub keys_path: PathBuf,
+}
+
+fn admin_call(places: &Places, request: Value) -> Result<Value, String> {
+    Client::new(&places.state_dir)?.call(request)
+}
+
+fn reload_note(places: &Places) -> &'static str {
+    match admin_call(places, json!({"cmd": "reload"})) {
+        Ok(_) => "; the running bridge has read the keys file again",
+        Err(_) => "",
+    }
+}
+
+/// Makes a key from "label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]".
+pub fn new_key(path: &std::path::Path, line: &str) -> Result<(Secret, String), String> {
+    let o = ctl::parse_opts(line.split_whitespace().map(Into::into).collect())?;
+    let [label] = o.words.as_slice() else {
+        return Err("give one label (no spaces), then any options".into());
+    };
+    if let Some(routes) = &o.routes {
+        if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
+            return Err("routes are chat, responses, completions and messages".into());
+        }
+    }
+    let mut file = KeyFile::load(path)?;
+    let options = KeyOptions {
+        expires: o.expires_days.map(|d| crate::keys::now() + d * 86_400),
+        max_runs: o.max_runs,
+        models: o.models.clone(),
+        routes: o.routes.clone(),
+    };
+    let (secret, record) = file.generate(label, options)?;
+    file.save(path)?;
+    Ok((secret, record.label))
+}
+
+/// Does one job (on its own thread).
+pub fn work(places: &Places, job: Job) -> Reply {
+    match job {
+        Job::Admin(tag, request) => Reply::Admin(tag, admin_call(places, request)),
+        Job::ListKeys => Reply::Keys(KeyFile::load(&places.keys_path).map(|f| f.keys)),
+        Job::NewKey(line) => {
+            let made = new_key(&places.keys_path, &line);
+            if made.is_ok() {
+                let _ = reload_note(places);
+            }
+            Reply::Made(made)
+        }
+        Job::Revoke(id) => {
+            let done = KeyFile::load(&places.keys_path).and_then(|mut f| {
+                let r = f.revoke(&id)?;
+                f.save(&places.keys_path)?;
+                Ok(r)
+            });
+            Reply::Note(match done {
+                Ok(r) => format!("revoked {}{}", r.label, reload_note(places)),
+                Err(e) => e,
+            })
+        }
+        Job::Rotate(id) => {
+            let done = KeyFile::load(&places.keys_path).and_then(|mut f| {
+                let (secret, r) = f.rotate(&id)?;
+                f.save(&places.keys_path)?;
+                Ok((secret, r.label))
+            });
+            if done.is_ok() {
+                let _ = reload_note(places);
+            }
+            Reply::Made(done)
+        }
+        Job::UsageFile(days) => {
+            let (history, _) = crate::usage::History::load(&places.state_dir.join("usage.json"));
+            Reply::UsageFile(history.summary(days))
+        }
+    }
+}
+
+fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<Key> {
+    Some(match code {
+        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => Key::Quit,
+        KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::Backspace => Key::Backspace,
+        _ => return None,
+    })
+}
+
+/// Runs the screen until the operator quits.
+pub fn run(o: &Opts) -> Result<String, String> {
+    let state_dir = o.state_dir()?;
+    let explicit_keys = o.keys.is_some();
+    let mut places = Places { state_dir, keys_path: o.keys_path()? };
+    let (tx, rx) = mpsc::channel::<Reply>();
+    let mut app = App::default();
+    let mut terminal = ratatui::try_init().map_err(|_| "cannot open the terminal".to_string())?;
+    let mut last_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_slow = Instant::now() - Duration::from_secs(60);
+    let result = loop {
+        if !explicit_keys {
+            // Manage the file the running bridge uses.
+            if let Some(file) = app.status["keys"]["file"].as_str() {
+                places.keys_path = PathBuf::from(file);
+            }
+        }
+        let mut jobs = Vec::new();
+        if last_poll.elapsed() >= Duration::from_secs(1) {
+            let slow = last_slow.elapsed() >= Duration::from_secs(10);
+            if slow {
+                last_slow = Instant::now();
+            }
+            last_poll = Instant::now();
+            jobs.extend(app.poll(slow));
+        }
+        while let Ok(reply) = rx.try_recv() {
+            app.apply(reply);
+        }
+        if terminal.draw(|f| draw(f, &app, &places)).is_err() {
+            break Err("cannot draw on the terminal".to_string());
+        }
+        match event::poll(Duration::from_millis(200)) {
+            Ok(true) => {
+                if let Ok(Event::Key(k)) = event::read() {
+                    // Windows also reports releases.
+                    if k.kind == KeyEventKind::Press {
+                        if let Some(key) = map_key(k.code, k.modifiers) {
+                            jobs.extend(app.on_key(key));
+                        }
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => break Err("cannot read the terminal".to_string()),
+        }
+        for job in jobs {
+            let (tx, places) = (tx.clone(), places.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(work(&places, job));
+            });
+        }
+        if app.quit {
+            break Ok(String::new());
+        }
+    };
+    ratatui::restore();
+    result
+}
+
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+fn selected() -> Style {
+    Style::new().add_modifier(Modifier::REVERSED)
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn n(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+pub fn draw(f: &mut Frame, app: &App, places: &Places) {
+    let [top, body, bottom] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+    let state = if app.online {
+        format!(
+            "bridge {} up {}",
+            app.status["version"].as_str().unwrap_or(""),
+            duration(n(&app.status["stats"]["uptime_secs"]))
+        )
+    } else {
+        "no bridge answers".to_string()
+    };
+    let titles: Vec<String> = TABS.iter().enumerate().map(|(i, t)| format!("{} {t}", i + 1)).collect();
+    let [tabs_area, state_area] = Layout::horizontal([Constraint::Min(10), Constraint::Length(30)]).areas(top);
+    f.render_widget(Tabs::new(titles).select(app.tab).highlight_style(selected()), tabs_area);
+    f.render_widget(Paragraph::new(state).right_aligned(), state_area);
+    match app.tab {
+        0 => draw_status(f, app, body),
+        1 => draw_usage(f, app, body),
+        2 => draw_keys(f, app, body, places),
+        3 => draw_control(f, app, body),
+        4 => draw_health(f, app, body),
+        _ => draw_log(f, app, body),
+    }
+    let hint = match app.tab {
+        0 => "c cancel run  e end waiting run  E end all waiting  d drain",
+        1 => "up/down grouping  w window",
+        2 => "n new  r revoke  o rotate  R reload",
+        3 => "enter change  d drain  R reload keys",
+        4 => "v version  t text test  T tool test",
+        _ => "up/down scroll",
+    };
+    let line = if app.message.is_empty() { format!("{hint}  ? help  q quit") } else { app.message.clone() };
+    f.render_widget(Paragraph::new(line), bottom);
+    draw_popup(f, app, body);
+}
+
+fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
+    let (title, text, height) = match &app.mode {
+        Mode::Normal => return,
+        Mode::Help => (
+            "Help",
+            "1-6, tab, left/right: switch tabs\nup/down: select\nq or esc: quit (ctrl-c too)\n\n\
+             Status: c cancels the selected run, e ends it if it waits for tool results,\nE ends every waiting run, d drains (no new runs; follow-ups go on).\n\
+             Usage: up/down picks the grouping, w the window in days.\n\
+             Keys: n makes a key: a label, then options as `keys new` takes them\n(--expires D --max-runs N --models a,b --routes chat,messages).\n\
+             r revokes, o rotates (the old key is revoked).\n\
+             Control: enter changes the selected limit for new runs.\n\
+             Health: v asks the CLI's version, t and T run a small real test.\n\nany key closes this"
+                .to_string(),
+            16,
+        ),
+        Mode::Confirm(what) => {
+            let q = match what {
+                Confirm::Cancel(id) => format!("Cancel run {id}?"),
+                Confirm::Evict(id) => format!("End run {id} if it waits for tool results?"),
+                Confirm::EvictAll => "End every run that waits for tool results?".to_string(),
+                Confirm::Drain(true) => "Drain: refuse new runs (follow-ups of running ones go on)?".to_string(),
+                Confirm::Drain(false) => "Stop draining and take new runs again?".to_string(),
+                Confirm::Revoke(_, label) => format!("Revoke the key \"{label}\"? Its next request is refused."),
+                Confirm::Rotate(_, label) => format!("Make a new key for \"{label}\" and revoke the old one?"),
+            };
+            ("Confirm", format!("{q}\n\ny: yes, any other key: no"), 6)
+        }
+        Mode::Input(Input::KeyLabel, buffer) => (
+            "New key",
+            format!("label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]\n\n> {buffer}_\n\nenter: make, esc: leave"),
+            7,
+        ),
+        Mode::Input(Input::Limit(name), buffer) => {
+            (" Change limit", format!("new value for {name} (for new runs)\n\n> {buffer}_\n\nenter: set, esc: leave"), 7)
+        }
+        Mode::Shown(secret, label) => (
+            "New key, shown only now",
+            format!(
+                "{}\n\nThe key for \"{label}\". Copy it now: it is kept only as a hash\nand cannot be shown again.\n\nany key closes this",
+                secret.expose()
+            ),
+            9,
+        ),
+    };
+    let width = text.lines().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
+    let rect = centered(area, width.max(40), height + 2);
+    f.render_widget(Clear, rect);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title(title)), rect);
+}
+
+fn offline(f: &mut Frame, area: Rect, what: &str) {
+    let text = format!(
+        "No bridge answers on the admin channel.\n\n{what}\n\nStart the bridge (with the same --state-dir) and this screen fills in."
+    );
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered()), area);
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    if !app.online {
+        return offline(f, area, "Keys and usage history are still read from their files (tabs 2 and 3).");
+    }
+    let s = &app.status;
+    let [head, runs_area, side] =
+        Layout::vertical([Constraint::Length(7), Constraint::Min(4), Constraint::Length(5)]).areas(area);
+    let draining = if s["draining"] == true { "  DRAINING" } else { "" };
+    let keys = &s["keys"];
+    let head_text = vec![
+        Line::from(format!("listen {}   pid {}{draining}", s["listen"].as_str().unwrap_or(""), n(&s["pid"]))),
+        Line::from(format!(
+            "runs {} of {}   waiting for tool results {}   locked-out addresses {}",
+            n(&s["slots"]["max"]).saturating_sub(n(&s["slots"]["free"])),
+            n(&s["slots"]["max"]),
+            n(&s["parked"]),
+            n(&s["locked_addresses"])
+        )),
+        Line::from(format!(
+            "requests {}   runs started {}   busy (429) {}",
+            n(&s["stats"]["requests"]),
+            n(&s["stats"]["runs_started"]),
+            n(&s["stats"]["busy_429"])
+        )),
+        Line::from(format!(
+            "keys {}   {} unnamed, {} named live",
+            if keys["required"] == true { "required" } else { "not asked (loopback)" },
+            n(&keys["unnamed"]),
+            n(&keys["named_live"])
+        )),
+        Line::from(format!(
+            "routes {}",
+            s["routes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+        )),
+    ];
+    f.render_widget(Paragraph::new(head_text).block(Block::bordered().title("Bridge")), head);
+    let rows: Vec<Row> = app
+        .runs()
+        .iter()
+        .map(|r| {
+            Row::new(vec![
+                r["id"].as_str().unwrap_or("").to_string(),
+                r["model"].as_str().unwrap_or("").to_string(),
+                r["route"].as_str().unwrap_or("").to_string(),
+                r["protocol"].as_str().unwrap_or("").to_string(),
+                r["key"].as_str().unwrap_or("").to_string(),
+                duration(n(&r["age_secs"])),
+                r["parked_secs"].as_u64().map(duration).unwrap_or_default(),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(10),
+        Constraint::Min(10),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(Row::new(vec!["run", "model", "route", "protocol", "key", "age", "waiting"]).style(bold()))
+        .row_highlight_style(selected())
+        .block(Block::bordered().title("Runs"));
+    let mut ts = TableState::default().with_selected((!app.runs().is_empty()).then_some(app.run_sel));
+    f.render_stateful_widget(table, runs_area, &mut ts);
+    let join = |v: &Value| -> String {
+        v.as_object()
+            .map(|m| m.iter().map(|(k, c)| format!("{k} {c}")).collect::<Vec<_>>().join(", "))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "none".to_string())
+    };
+    let side_text = vec![
+        Line::from(format!("errors: {}", join(&s["stats"]["errors"]))),
+        Line::from(format!("run ends: {}", join(&s["stats"]["run_ends"]))),
+        Line::from(format!(
+            "runs by model: {}",
+            s["stats"]["runs_by_model"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|m| format!("{} {}", m["name"].as_str().unwrap_or(""), n(&m["runs"])))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    ];
+    f.render_widget(Paragraph::new(side_text).wrap(Wrap { trim: true }).block(Block::bordered().title("Counts")), side);
+}
+
+fn count_cells(name: &str, c: &Value) -> Row<'static> {
+    Row::new(vec![
+        name.to_string(),
+        n(&c["requests"]).to_string(),
+        n(&c["runs"]).to_string(),
+        n(&c["errors"]).to_string(),
+        n(&c["input"]).to_string(),
+        n(&c["output"]).to_string(),
+        n(&c["cache_read"]).to_string(),
+        format!("{}s", n(&c["millis"]) / 1000),
+    ])
+}
+
+fn draw_usage(f: &mut Frame, app: &App, area: Rect) {
+    let (title, key) = GROUPS[app.group.min(GROUPS.len() - 1)];
+    let from = if app.usage_live { "live" } else { "from the usage file" };
+    let mut rows = vec![count_cells("total", &app.usage["total"])];
+    for row in app.usage[key].as_array().into_iter().flatten() {
+        rows.push(count_cells(row["name"].as_str().unwrap_or(""), row));
+    }
+    let widths = [
+        Constraint::Min(16),
+        Constraint::Length(9),
+        Constraint::Length(7),
+        Constraint::Length(7),
+        Constraint::Length(11),
+        Constraint::Length(10),
+        Constraint::Length(11),
+        Constraint::Length(9),
+    ];
+    let table = Table::new(rows, widths)
+        .header(Row::new(vec![title, "requests", "runs", "errors", "input", "output", "cached", "time"]).style(bold()))
+        .block(Block::bordered().title(format!("Usage, last {} days, {from}", app.days)));
+    f.render_widget(table, area);
+}
+
+fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
+    let rows: Vec<Row> = app.keys.iter().map(|k| Row::new(vec![key_line(k)])).collect();
+    let empty = app.keys.is_empty();
+    let table = Table::new(rows, [Constraint::Min(10)])
+        .row_highlight_style(selected())
+        .block(Block::bordered().title(format!("Keys in {}", places.keys_path.display())));
+    if empty {
+        let text = format!(
+            "No named keys yet in {}.\n\nn makes one. The bridge uses the file when started with --keys {}.",
+            places.keys_path.display(),
+            places.keys_path.display()
+        );
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title("Keys")), area);
+        return;
+    }
+    let mut ts = TableState::default().with_selected(Some(app.key_sel));
+    f.render_stateful_widget(table, area, &mut ts);
+}
+
+fn draw_control(f: &mut Frame, app: &App, area: Rect) {
+    if !app.online {
+        return offline(f, area, "Limits are changed in a running bridge.");
+    }
+    let rows: Vec<Row> = app.live_limits().into_iter().map(|(name, v)| Row::new(vec![name, v])).collect();
+    let draining = if app.status["draining"] == true { "draining" } else { "taking new runs" };
+    let table = Table::new(rows, [Constraint::Length(26), Constraint::Min(8)])
+        .header(Row::new(vec!["limit (live)", "value"]).style(bold()))
+        .row_highlight_style(selected())
+        .block(Block::bordered().title(format!("Control: {draining}; times are in seconds")));
+    let mut ts = TableState::default().with_selected(Some(app.limit_sel));
+    f.render_stateful_widget(table, area, &mut ts);
+}
+
+/// The connection snippets for a bridge at `listen` (`http://host:port/v1`); the key is a
+/// placeholder, never a real one.
+pub fn snippets(listen: &str) -> String {
+    let base = listen.trim_end_matches("/v1");
+    format!(
+        "OpenAI clients:    base URL {listen}   API key <your key>   model haiku | sonnet | opus\n\
+         Anthropic clients: base URL {base}   header x-api-key: <your key>\n\
+         Claude Code:       ANTHROPIC_BASE_URL={base} ANTHROPIC_API_KEY=<your key> claude\n\
+         curl:              curl -H 'Authorization: Bearer <your key>' {listen}/models"
+    )
+}
+
+fn draw_health(f: &mut Frame, app: &App, area: Rect) {
+    if !app.online {
+        return offline(f, area, "The health checks run inside the bridge.");
+    }
+    let s = &app.status;
+    let [checks, snip, conf] =
+        Layout::vertical([Constraint::Length(6), Constraint::Length(6), Constraint::Min(4)]).areas(area);
+    let h = &app.health;
+    let t = &app.selftest;
+    let mut lines = vec![
+        Line::from(format!("CLI {}", s["config"]["claude"].as_str().unwrap_or(""))),
+        Line::from(format!("login: {}", s["config"]["credential"].as_str().unwrap_or(""))),
+        Line::from(format!("version: {}", h["cli_version"].as_str().unwrap_or("(v asks)"))),
+    ];
+    lines.push(Line::from(if t.is_null() {
+        "self-test: not run (t: text, T: tools, which also checks the tool id round trip)".to_string()
+    } else {
+        format!(
+            "self-test: {} with {} in {} ms ({})",
+            if t["pass"] == true { "passed" } else { "FAILED" },
+            t["model"].as_str().unwrap_or(""),
+            n(&t["millis"]),
+            t["why"].as_str().unwrap_or("")
+        )
+    }));
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title("Health")), checks);
+    let listen = s["listen"].as_str().unwrap_or("http://127.0.0.1:8787/v1");
+    f.render_widget(Paragraph::new(snippets(listen)).block(Block::bordered().title("Connect")), snip);
+    let c = &s["config"];
+    let limits =
+        s["limits"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("  "));
+    let text = Text::from(vec![
+        Line::from(format!(
+            "host {}  port {}  allow-public {}  effort {}  models {}",
+            c["host"].as_str().unwrap_or(""),
+            n(&c["port"]),
+            c["allow_public"],
+            c["effort"].as_str().unwrap_or("default"),
+            s["models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+        )),
+        Line::from(format!(
+            "cors {}  trusted proxies {}  state {}",
+            c["cors_origins"],
+            c["trusted_proxies"],
+            s["state_dir"].as_str().unwrap_or("")
+        )),
+        Line::from(limits.unwrap_or_default()),
+    ]);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::bordered().title("Config")), conf);
+}
+
+fn draw_log(f: &mut Frame, app: &App, area: Rect) {
+    if !app.online && app.logs.is_empty() {
+        return offline(f, area, "The log tail comes from the running bridge.");
+    }
+    let height = area.height.saturating_sub(2) as usize;
+    let end = app.logs.len().saturating_sub(app.log_back);
+    let start = end.saturating_sub(height);
+    let lines: Vec<Line> = app.logs[start..end].iter().map(|(_, t)| Line::from(t.clone())).collect();
+    let title =
+        if app.log_back == 0 { "Log (following)".to_string() } else { format!("Log ({} lines up)", app.log_back) };
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn online() -> App {
+        let mut app = App::default();
+        app.apply(Reply::Admin(
+            Tag::Status,
+            Ok(json!({"version": "0", "draining": false, "runs": [
+                {"id": "aaaa1111", "model": "haiku", "route": "chat", "protocol": "openai", "key": "phone", "age_secs": 3},
+                {"id": "bbbb2222", "model": "sonnet", "route": "messages", "protocol": "anthropic", "key": "cc", "age_secs": 9, "parked_secs": 2}],
+                "live_limits": ["max-runs", "run-timeout"], "limits": {"max-runs": 2, "run-timeout": 1800}})),
+        ));
+        app
+    }
+
+    #[test]
+    fn polls_do_not_pile_up_and_follow_the_bridge() {
+        let mut app = App::default();
+        let jobs = app.poll(true);
+        assert!(jobs.contains(&Job::Admin(Tag::Status, json!({"cmd": "status"}))));
+        assert!(jobs.contains(&Job::UsageFile(14)), "offline: usage from the file");
+        assert!(jobs.contains(&Job::ListKeys));
+        assert!(app.poll(true).is_empty() || !app.poll(true).iter().any(|j| matches!(j, Job::Admin(Tag::Status, _))));
+        app.apply(Reply::Admin(Tag::Status, Err("down".into())));
+        assert!(!app.online);
+        let mut app = online();
+        assert!(app.online);
+        let jobs = app.poll(true);
+        assert!(jobs.iter().any(|j| matches!(j, Job::Admin(Tag::Logs, _))));
+        assert!(jobs.iter().any(|j| matches!(j, Job::Admin(Tag::Usage, _))));
+    }
+
+    #[test]
+    fn run_controls_ask_first() {
+        let mut app = online();
+        app.on_key(Key::Down);
+        assert_eq!(app.run_sel, 1);
+        assert!(app.on_key(Key::Char('c')).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::Cancel(ref id)) if id == "bbbb2222"));
+        let jobs = app.on_key(Key::Char('y'));
+        assert_eq!(jobs, vec![Job::Admin(Tag::Action, json!({"cmd": "cancel", "run": "bbbb2222"}))]);
+        app.on_key(Key::Char('E'));
+        assert!(app.on_key(Key::Char('n')).is_empty(), "anything but y leaves it");
+        assert!(matches!(app.mode, Mode::Normal));
+        app.on_key(Key::Char('d'));
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::Drain(true))));
+        assert_eq!(app.on_key(Key::Char('y')), vec![Job::Admin(Tag::Action, json!({"cmd": "drain", "on": true}))]);
+        app.apply(Reply::Admin(Tag::Action, Ok(json!({"ok": true, "evicted": 1}))));
+        assert_eq!(app.message, "1 waiting runs ended");
+    }
+
+    #[test]
+    fn tabs_limits_and_keys() {
+        let mut app = online();
+        app.on_key(Key::Char('4'));
+        assert_eq!(app.tab, 3);
+        app.on_key(Key::Down);
+        app.on_key(Key::Enter);
+        assert!(matches!(app.mode, Mode::Input(Input::Limit(ref n), _) if n == "run-timeout"));
+        for c in "600".chars() {
+            app.on_key(Key::Char(c));
+        }
+        app.on_key(Key::Backspace);
+        app.on_key(Key::Char('0'));
+        let jobs = app.on_key(Key::Enter);
+        assert_eq!(jobs, vec![Job::Admin(Tag::Action, json!({"cmd": "set", "name": "run-timeout", "value": "600"}))]);
+        app.on_key(Key::BackTab);
+        assert_eq!(app.tab, 2);
+        app.on_key(Key::Char('n'));
+        for c in "phone --max-runs 1".chars() {
+            app.on_key(Key::Char(c));
+        }
+        assert_eq!(app.on_key(Key::Enter), vec![Job::NewKey("phone --max-runs 1".into())]);
+        app.apply(Reply::Made(Ok((Secret::new("kweb_x".into()), "phone".into()))));
+        assert!(matches!(app.mode, Mode::Shown(..)));
+        app.on_key(Key::Char('x'));
+        assert!(matches!(app.mode, Mode::Normal), "the key is dropped once the popup closes");
+        app.on_key(Key::Quit);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn the_worker_makes_and_revokes_keys_on_the_file() {
+        let dir = std::env::temp_dir().join(format!("kweb-tui-{}", crate::secret::random_hex(6).unwrap()));
+        let places = Places { state_dir: dir.join("state"), keys_path: dir.join("keys.json") };
+        let Reply::Made(Ok((secret, label))) = work(&places, Job::NewKey("phone --routes messages".into())) else {
+            panic!("no key made");
+        };
+        assert_eq!(label, "phone");
+        assert!(secret.expose().starts_with("kweb_"));
+        assert!(matches!(work(&places, Job::NewKey("two words".into())), Reply::Made(Err(_))));
+        assert!(matches!(work(&places, Job::NewKey("x --routes admin".into())), Reply::Made(Err(_))));
+        let Reply::Keys(Ok(keys)) = work(&places, Job::ListKeys) else { panic!("no list") };
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].routes, Some(vec!["messages".to_string()]));
+        let Reply::Note(note) = work(&places, Job::Revoke(keys[0].id.clone())) else { panic!("no note") };
+        assert!(note.starts_with("revoked phone"));
+        let Reply::UsageFile(u) = work(&places, Job::UsageFile(7)) else { panic!("no usage") };
+        assert_eq!(u["total"]["requests"], 0);
+        assert!(matches!(work(&places, Job::Admin(Tag::Status, json!({"cmd": "status"}))), Reply::Admin(_, Err(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snippets_hold_no_key() {
+        let s = snippets("http://10.0.0.2:8787/v1");
+        assert!(s.contains("ANTHROPIC_BASE_URL=http://10.0.0.2:8787 "));
+        assert!(s.contains("base URL http://10.0.0.2:8787/v1"));
+        assert!(s.contains("<your key>"));
+    }
+
+    #[test]
+    fn draws_every_tab_in_a_small_terminal() {
+        use ratatui::backend::TestBackend;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let places = Places { state_dir: "s".into(), keys_path: "k.json".into() };
+        for app in [App::default(), online()] {
+            let mut app = app;
+            for tab in 0..TABS.len() {
+                app.tab = tab;
+                terminal.draw(|f| draw(f, &app, &places)).unwrap();
+            }
+            app.mode = Mode::Help;
+            terminal.draw(|f| draw(f, &app, &places)).unwrap();
+        }
+    }
+}

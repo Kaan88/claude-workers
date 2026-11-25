@@ -20,13 +20,15 @@ use crate::cli;
 use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
+use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
-use crate::run::{self, Continuation, Event, Finish, Registry, StartError};
+use crate::run::{self, Continuation, Event, Finish, RunMeta, StartError};
 use crate::secret::{random_hex, Secret};
-use crate::state::State;
+use crate::state::{Parts, State};
 use crate::stream::Usage;
+use crate::usage::History;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -180,11 +182,20 @@ fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
     };
     let (status, message, retry) = (refusal.status(), refusal.message(), refusal.retryable());
     let mut resp = error_response(protocol, status, message, kind, refusal.code(), refusal.param(), retry);
+    resp.extensions_mut().insert(ErrorKind(refusal.code()));
     if refusal == Refusal::Unauthorized {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     resp
 }
+
+/// The kind of an error answer, for the live figures (a fixed word).
+#[derive(Debug, Clone, Copy)]
+struct ErrorKind(&'static str);
+
+/// The key label a request was let in with, for its log line.
+#[derive(Debug, Clone)]
+struct KeyLabel(String);
 
 /// A 405 with the methods the route takes.
 fn not_allowed(protocol: Protocol, route: Route) -> Response<Body> {
@@ -251,7 +262,14 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     if let Ok(value) = HeaderValue::from_str(id.as_str()) {
         resp.headers_mut().insert(name, value);
     }
-    http::logged(resp, "api", method, route.label(), start)
+    state.stats.request();
+    if let Some(ErrorKind(kind)) = resp.extensions().get::<ErrorKind>() {
+        state.stats.error(kind);
+    } else if resp.status().is_server_error() {
+        state.stats.error("server_error");
+    }
+    let label = resp.extensions().get::<KeyLabel>().map(|k| k.0.clone());
+    http::logged(resp, "api", method, route.label(), start, label)
 }
 
 async fn dispatch(
@@ -278,34 +296,56 @@ async fn dispatch(
     if route == Route::Other {
         return refuse(protocol, Refusal::NotFound);
     }
-    let keys = &state.config.keys;
     let mut key = None;
-    if !keys.is_empty() {
+    let mut identity = Identity::anonymous("none");
+    if state.keys.required() {
         let config = &state.config;
         let client = auth::client_ip(ip, req.headers(), &config.trusted_proxies, config.client_ip_header);
         let presented = auth::presented(req.headers());
+        let locked = client.is_some_and(|c| state.lockout.is_locked(c));
         // Any presented key that is right lets the request in (a client may send a placeholder
         // in the other header).
-        let good = presented.iter().find(|p| auth::any_matches(keys, p));
-        let locked = client.is_some_and(|c| state.lockout.is_locked(c));
-        match good {
-            Some(k) if !locked => {
+        let verdict = state.keys.check(&presented);
+        match verdict {
+            Auth::Ok(who) if !locked => {
                 if let Some(c) = client {
                     state.lockout.success(c);
                 }
-                key = Some(Secret::new(String::from_utf8_lossy(k).into_owned()));
+                // The key as sent, for matching follow-ups to their run (the one that let it in).
+                let sent = presented.iter().find(|p| matches!(state.keys.check(&[p]), Auth::Ok(_)));
+                key = sent.map(|k| Secret::new(String::from_utf8_lossy(k).into_owned()));
+                identity = who;
             }
-            _ => {
+            other => {
                 // Only a wrong key that was sent counts toward the lockout: not a missing one, and
                 // nothing while the address is locked (that would only lengthen it).
                 if let (Some(c), false, false) = (client, locked, presented.is_empty()) {
-                    state.lockout.failure(c);
+                    if state.lockout.failure(c) {
+                        let named = match &other {
+                            Auth::Wrong(Some(label)) => format!(" (the last try named key {label})"),
+                            _ => String::new(),
+                        };
+                        log::line(format_args!("an address was locked out after too many wrong keys{named}"));
+                    }
                 }
                 tokio::time::sleep(auth::REFUSAL_DELAY).await;
                 return refuse(protocol, Refusal::Unauthorized);
             }
         }
     }
+    let mut resp = authorized(state, req, key, identity.clone(), route, protocol).await;
+    resp.extensions_mut().insert(KeyLabel(identity.label));
+    resp
+}
+
+async fn authorized(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    identity: Identity,
+    route: Route,
+    protocol: Protocol,
+) -> Response<Body> {
     match (route, req.method()) {
         (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
@@ -326,7 +366,7 @@ async fn dispatch(
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, protocol).await,
         (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
-            chat(state, req, key, route, protocol).await
+            chat(state, req, key, identity, route, protocol).await
         }
         (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
         _ => not_allowed(protocol, route),
@@ -379,11 +419,12 @@ async fn read_body(state: &State, req: Request<Incoming>, max: usize) -> Result<
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
 /// answer is the bridge's estimate (marked so in a header).
 async fn count_tokens(state: &Arc<State>, req: Request<Incoming>, protocol: Protocol) -> Response<Body> {
-    let body = match read_body(state, req, state.config.limits.max_body).await {
+    let limits = state.limits();
+    let body = match read_body(state, req, limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
-    match anthropic::parse_request(&body.bytes, &state.config.limits, &state.config.models) {
+    match anthropic::parse_request(&body.bytes, &limits, &state.config.models) {
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
@@ -398,14 +439,20 @@ async fn chat(
     state: &Arc<State>,
     req: Request<Incoming>,
     key: Option<Secret>,
+    identity: Identity,
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
-    let body = match read_body(state, req, state.config.limits.max_body).await {
+    let route_name = route.shape_name();
+    if !identity.allows_route(route_name) {
+        return refuse(protocol, Refusal::KeyRoute);
+    }
+    let limits = state.limits();
+    let body = match read_body(state, req, limits.max_body).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
-    let (limits, models) = (&state.config.limits, &state.config.models);
+    let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
     let bytes = &body.bytes;
     let parsed = match route {
@@ -419,17 +466,40 @@ async fn chat(
     };
     let chat = match parsed {
         Ok(chat) => chat,
-        Err(refusal) => return refuse(protocol, refusal.on_route(route.shape_name())),
+        Err(refusal) => return refuse(protocol, refusal.on_route(route_name)),
     };
     drop(body);
+    if !identity.allows_model(&chat.model) {
+        return refuse(protocol, Refusal::KeyModel);
+    }
     let (sink, events) = mpsc::channel(64);
+    let mut meter = Meter::new(state, &identity.label, &chat.model, route_name);
     match run::continuation(&state.registry, &chat.trailing_results(), &chat.model, key.as_ref()) {
-        Continuation::Fresh => match run::start(state, &chat, key, sink).await {
-            Ok(()) => {}
-            Err(StartError::Busy) => return refuse(protocol, Refusal::Busy),
-            Err(StartError::Cli) => return refuse(protocol, Refusal::CliStart),
-            Err(StartError::Internal) => return refuse(protocol, Refusal::Internal),
-        },
+        Continuation::Fresh => {
+            if state.is_draining() {
+                return refuse(protocol, Refusal::Draining);
+            }
+            if let (Some(id), Some(max)) = (&identity.id, identity.max_runs) {
+                if state.registry.count_for_key(id) >= max {
+                    return refuse(protocol, Refusal::KeyBusy);
+                }
+            }
+            let meta = RunMeta {
+                route: route_name,
+                protocol: match protocol {
+                    Protocol::OpenAi(_) => "openai",
+                    Protocol::Anthropic(_) => "anthropic",
+                },
+                label: identity.label.clone(),
+                key_id: identity.id.clone(),
+            };
+            match run::start(state, &chat, key, sink, meta).await {
+                Ok(()) => meter.counts.runs = 1,
+                Err(StartError::Busy) => return refuse(protocol, Refusal::Busy),
+                Err(StartError::Cli) => return refuse(protocol, Refusal::CliStart),
+                Err(StartError::Internal) => return refuse(protocol, Refusal::Internal),
+            }
+        }
         Continuation::Continue(handle, results) => {
             if !run::resume(&handle, results, sink).await {
                 return refuse(protocol, Refusal::RunEnded);
@@ -459,12 +529,45 @@ async fn chat(
         },
     };
     if chat.stream {
-        let limits = &state.config.limits;
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json)
+        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter)
     } else {
-        whole(writer, events, json, protocol).await
+        whole(writer, events, json, protocol, meter).await
+    }
+}
+
+/// Counts one answer into the usage history when it is done (or dropped): requests, a run when
+/// it started one, tokens, errors, time. Nothing of the content.
+struct Meter {
+    state: Arc<State>,
+    label: String,
+    model: String,
+    route: &'static str,
+    start: Instant,
+    counts: crate::usage::Counts,
+}
+
+impl Meter {
+    fn new(state: &Arc<State>, label: &str, model: &str, route: &'static str) -> Meter {
+        let counts = crate::usage::Counts { requests: 1, ..Default::default() };
+        Meter { state: state.clone(), label: label.into(), model: model.into(), route, start: Instant::now(), counts }
+    }
+
+    fn usage(&mut self, usage: &Usage) {
+        self.counts.tokens(usage);
+    }
+
+    fn failed(&mut self) {
+        self.counts.errors = 1;
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.counts.millis = self.start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &self.label, &self.model, self.route, &self.counts);
     }
 }
 
@@ -577,19 +680,30 @@ async fn whole(
     mut events: mpsc::Receiver<Event>,
     json: bool,
     protocol: Protocol,
+    mut meter: Meter,
 ) -> Response<Body> {
     let mut text = String::new();
     loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
             Some(Event::Text(t)) => text.push_str(&t),
-            Some(Event::ToolCalls(calls, usage)) => return writer.whole(&text, &calls, &usage, &Finish::Stop),
-            Some(Event::Done(usage, finish)) if json && finish == Finish::Stop => {
-                return writer.whole(&openai::json_answer(&text), &[], &usage, &finish);
+            Some(Event::ToolCalls(calls, usage)) => {
+                meter.usage(&usage);
+                return writer.whole(&text, &calls, &usage, &Finish::Stop);
             }
-            Some(Event::Done(usage, finish)) => return writer.whole(&text, &[], &usage, &finish),
-            Some(Event::Error(message)) => return whole_error(protocol, message),
-            None => return whole_error(protocol, run::CLI_ENDED),
+            Some(Event::Done(usage, finish)) => {
+                meter.usage(&usage);
+                let answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+                return writer.whole(&answer, &[], &usage, &finish);
+            }
+            Some(Event::Error(message)) => {
+                meter.failed();
+                return whole_error(protocol, message);
+            }
+            None => {
+                meter.failed();
+                return whole_error(protocol, run::CLI_ENDED);
+            }
         }
     }
 }
@@ -604,6 +718,7 @@ fn stream(
     heartbeat: Duration,
     stall: Duration,
     json: bool,
+    mut meter: Meter,
 ) -> Response<Body> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
@@ -659,10 +774,22 @@ fn stream(
                         out.extend(writer.text(&rest));
                     }
                     out.extend(match end {
-                        Some(Event::ToolCalls(calls, usage)) => writer.end(&calls, &usage, &Finish::Stop),
-                        Some(Event::Done(usage, finish)) => writer.end(&[], &usage, &finish),
-                        Some(Event::Error(message)) => writer.error(message),
-                        _ => writer.error(run::CLI_ENDED),
+                        Some(Event::ToolCalls(calls, usage)) => {
+                            meter.usage(&usage);
+                            writer.end(&calls, &usage, &Finish::Stop)
+                        }
+                        Some(Event::Done(usage, finish)) => {
+                            meter.usage(&usage);
+                            writer.end(&[], &usage, &finish)
+                        }
+                        Some(Event::Error(message)) => {
+                            meter.failed();
+                            writer.error(message)
+                        }
+                        _ => {
+                            meter.failed();
+                            writer.error(run::CLI_ENDED)
+                        }
                     });
                     true
                 }
@@ -710,27 +837,39 @@ pub async fn run(config: Config) -> Result<(), String> {
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
     let (stop_tx, stop_rx) = watch::channel(false);
     let max_runs = limits.max_runs;
-    let state = Arc::new(State {
-        mcp_port: mcp_addr.port(),
-        registry: Registry::default(),
-        slots: Arc::new(Semaphore::new(max_runs)),
-        body_budget: Arc::new(Semaphore::new(body_budget_kib(limits.max_body, max_runs))),
-        lockout: Lockout::new(limits.auth_failures, limits.lockout),
-        child_env,
-        shutdown: stop_rx.clone(),
-        config,
-    });
+    let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
+    crate::keys::make_private_dir(&config.state_dir)
+        .map_err(|_| "cannot make the state directory (see --state-dir)".to_string())?;
+    let usage_path = config.state_dir.join("usage.json");
+    let (history, note) = History::load(&usage_path);
+    if let Some(note) = note {
+        log::line(format_args!("{note}"));
+    }
+    let lockout = Lockout::new(limits.auth_failures, limits.lockout);
+    let parts =
+        Parts { public_addr, mcp_port: mcp_addr.port(), lockout, child_env, shutdown: stop_rx.clone(), keys, history };
+    let state = Arc::new(State::new(config, parts));
 
-    let key_note = match state.config.keys.len() {
-        0 => "no key (loopback only)".to_string(),
-        1 => "key required".to_string(),
-        n => format!("key required, {n} keys"),
+    let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
+        (0, false) => "no key (loopback only)".to_string(),
+        (0, true) => "named keys".to_string(),
+        (1, false) => "key required".to_string(),
+        (n, false) => format!("key required, {n} keys"),
+        (n, true) => format!("key required, {n} unnamed keys and named keys"),
     };
     log::line(format_args!(
         "kweb-bridge {} listening on http://{public_addr}/v1 ({key_note})",
         env!("CARGO_PKG_VERSION")
     ));
     log::line(format_args!("tool endpoint on {mcp_addr} (loopback only)"));
+    match crate::admin::listen(&state).await {
+        Ok((where_, admin)) => {
+            log::line(format_args!("admin channel at {where_}"));
+            tokio::spawn(admin);
+        }
+        Err(message) => log::line(format_args!("no admin channel: {message}")),
+    }
+    tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
 
     let s = state.clone();
     let api = tokio::spawn(http::serve(public, stop_rx.clone(), move |peer, req| handle(s.clone(), peer, req)));
@@ -741,15 +880,56 @@ pub async fn run(config: Config) -> Result<(), String> {
     log::line(format_args!("shutting down"));
     let _ = stop_tx.send(true);
     // Every run holds a slot until its process is gone; taking them all means all are gone.
-    let all = u32::try_from(max_runs).unwrap_or(u32::MAX);
+    let all = u32::try_from(state.limits().max_runs.max(max_runs)).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(Duration::from_secs(15), state.slots.acquire_many(all)).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         let _ = api.await;
         let _ = tools.await;
     })
     .await;
+    save_usage(&state, &usage_path);
+    crate::admin::remove(&state.config.state_dir);
     log::line(format_args!("stopped"));
     Ok(())
+}
+
+/// Writes the usage history (atomically, mode 600).
+fn save_usage(state: &State, path: &std::path::Path) {
+    let history = state.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if history.save(path).is_err() {
+        log::line(format_args!("the usage file cannot be written"));
+    }
+}
+
+/// Every few seconds: reads the keys file again when it changed; every minute: writes the usage.
+async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(crate::keys::RELOAD_EVERY);
+    let mut last_save = Instant::now();
+    let mut reported = false;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => return,
+        }
+        match state.keys.reload(false) {
+            Ok(true) => {
+                reported = false;
+                log::line(format_args!("the keys file was read again"));
+            }
+            Ok(false) => {}
+            Err(message) if !reported => {
+                reported = true;
+                log::line(format_args!("{message}; the keys stay as they were"));
+            }
+            Err(_) => {}
+        }
+        if last_save.elapsed() >= Duration::from_secs(60) {
+            last_save = Instant::now();
+            let state = state.clone();
+            let path = usage_path.clone();
+            let _ = tokio::task::spawn_blocking(move || save_usage(&state, &path)).await;
+        }
+    }
 }
 
 async fn wait_for_signal() {
