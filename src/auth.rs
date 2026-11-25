@@ -1,7 +1,8 @@
 //! The phone's key: reading it from a request, checking it, and locking out addresses that guess.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,32 +29,95 @@ pub enum ClientIpHeader {
     CfConnectingIp,
 }
 
+/// An address in its plain form: an IPv4 address that arrived inside IPv6 (`::ffff:127.0.0.1`,
+/// what a listener on `::` reports for an IPv4 peer) is that IPv4 address. Without this such a
+/// peer is neither loopback nor equal to the `--trusted-proxy` it is.
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    ip.to_canonical()
+}
+
+/// An address as a proxy header gives it: plain, in brackets, or with a port (`1.2.3.4:5678`,
+/// `[::1]:80`), as some proxies write them.
+fn header_ip(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Some(canonical(ip));
+    }
+    text.parse::<std::net::SocketAddr>().ok().map(|a| canonical(a.ip())).or_else(|| {
+        let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+        inner.parse::<IpAddr>().ok().map(canonical)
+    })
+}
+
 /// The address the lockout counts a request against: the peer, or, when the peer is a trusted
 /// proxy, the client the proxy names (never read from any other peer). None: the request is not
 /// counted at all (a loopback peer that is not a trusted proxy: the bridge's own machine).
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: ClientIpHeader) -> Option<IpAddr> {
-    if !trusted.contains(&peer) {
+    let peer = canonical(peer);
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| canonical(*t) == *ip);
+    if !is_trusted(&peer) {
         return (!peer.is_loopback()).then_some(peer);
     }
     let named = match header {
         ClientIpHeader::CfConnectingIp => {
-            headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<IpAddr>().ok())
+            headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).and_then(header_ip)
         }
         ClientIpHeader::ForwardedFor => {
-            // Every X-Forwarded-For header, in order, as one list; the rightmost address that is
-            // not one of ours is the client (anything left of it was written by the client).
-            let all: Vec<IpAddr> = headers
-                .get_all("x-forwarded-for")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
-                .map(|a| a.trim().parse::<IpAddr>())
-                .collect::<Result<_, _>>()
-                .unwrap_or_default();
-            all.into_iter().rev().find(|a| !trusted.contains(a))
+            // Every X-Forwarded-For header, in order, as one list, read from the right: each
+            // proxy appends the address it saw, so the rightmost address that is not one of ours
+            // is the client, and anything left of it was written by the client. The walk stops
+            // at an entry that is no address ("unknown", something a client made up): what lies
+            // left of it cannot be told from the client's own writing, so the proxy counts.
+            let mut entries: Vec<&str> = Vec::new();
+            for value in headers.get_all("x-forwarded-for") {
+                match value.to_str() {
+                    Ok(text) => entries.extend(text.split(',')),
+                    // A header that is not text hides what stood left of it.
+                    Err(_) => entries = vec![""],
+                }
+            }
+            let mut found = None;
+            for entry in entries.into_iter().rev() {
+                match header_ip(entry) {
+                    Some(ip) if is_trusted(&ip) => {}
+                    Some(ip) => {
+                        found = Some(ip);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            found
         }
     };
     Some(named.unwrap_or(peer))
+}
+
+/// True once: a loopback peer that is not a `--trusted-proxy` sent a proxy's client header, so a
+/// proxy is most likely in front of the bridge without being named. Every client is then
+/// "loopback" and never locked out; the caller says so in the log, once.
+pub fn unnamed_proxy_seen(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let peer = canonical(peer);
+    if !peer.is_loopback() || trusted.iter().any(|t| canonical(*t) == peer) {
+        return false;
+    }
+    if !["x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h)) {
+        return false;
+    }
+    !SAID.swap(true, Ordering::Relaxed)
+}
+
+/// What the lockout counts as one client: an IPv4 address, or an IPv6 /64 (one customer line
+/// holds a whole /64, so counting single IPv6 addresses would count nothing).
+fn bucket(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
 }
 
 /// Whether `candidate` is one of `keys`. Every key is compared, in constant time each, so the
@@ -77,8 +141,8 @@ pub fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
     token.get(start..)
 }
 
-/// Counts failed keys per address. After `max_failures` failures, each within `window` of the
-/// one before, the address is refused for `window`, whatever key it sends.
+/// Counts failed keys per address (per /64 for IPv6). After `max_failures` failures, each within
+/// `window` of the one before, the address is refused for `window`, whatever key it sends.
 #[derive(Debug)]
 pub struct Lockout {
     max_failures: u32,
@@ -121,14 +185,15 @@ impl Lockout {
     }
 
     pub fn success(&self, ip: IpAddr) {
-        self.entries().remove(&ip);
+        self.entries().remove(&bucket(ip));
     }
 
     fn is_locked_at(&self, ip: IpAddr, now: Instant) -> bool {
-        self.entries().get(&ip).and_then(|e| e.locked_until).is_some_and(|until| now < until)
+        self.entries().get(&bucket(ip)).and_then(|e| e.locked_until).is_some_and(|until| now < until)
     }
 
     fn failure_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = bucket(ip);
         let mut entries = self.entries();
         // While locked, more tries neither count nor make the lockout longer.
         if entries.get(&ip).and_then(|e| e.locked_until).is_some_and(|until| now < until) {
@@ -206,6 +271,81 @@ mod tests {
         let mut bad = HeaderMap::new();
         bad.insert("x-forwarded-for", HeaderValue::from_static("not-an-address"));
         assert_eq!(client_ip(ip("10.0.0.2"), &bad, &proxies, xff), Some(ip("10.0.0.2")));
+    }
+
+    #[test]
+    fn forwarded_for_is_read_from_the_right_and_stops_at_what_is_no_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let proxies = [ip("127.0.0.1")];
+        let xff = ClientIpHeader::ForwardedFor;
+        let with = |value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", HeaderValue::from_static(value));
+            client_ip(ip("127.0.0.1"), &h, &proxies, xff)
+        };
+        // Garbage a client wrote on the left does not hide the address the proxy appended.
+        assert_eq!(with("garbage, 203.0.113.9"), Some(ip("203.0.113.9")));
+        assert_eq!(with("unknown, 6.6.6.6, 203.0.113.9, 127.0.0.1"), Some(ip("203.0.113.9")));
+        // Garbage on the right: nothing left of it is believed; the proxy itself counts.
+        assert_eq!(with("203.0.113.9, unknown"), Some(ip("127.0.0.1")));
+        assert_eq!(with("203.0.113.9, unknown, 127.0.0.1"), Some(ip("127.0.0.1")));
+        assert_eq!(with(""), Some(ip("127.0.0.1")));
+        // Ports and brackets, as some proxies write them; IPv4 inside IPv6 is the IPv4 address.
+        assert_eq!(with("203.0.113.9:4711"), Some(ip("203.0.113.9")));
+        assert_eq!(with("[2001:db8::7]:443"), Some(ip("2001:db8::7")));
+        assert_eq!(with("[2001:db8::7]"), Some(ip("2001:db8::7")));
+        assert_eq!(with("::ffff:203.0.113.9, ::ffff:127.0.0.1"), Some(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn ipv4_inside_ipv6_is_the_ipv4_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let xff = ClientIpHeader::ForwardedFor;
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        h.insert("cf-connecting-ip", HeaderValue::from_static("::ffff:198.51.100.4"));
+        // A listener on `::` reports an IPv4 peer like this: it is still loopback, and still the
+        // trusted proxy it was named as.
+        let mapped = ip("::ffff:127.0.0.1");
+        assert_eq!(client_ip(mapped, &h, &[], xff), None, "loopback is not counted");
+        assert_eq!(client_ip(mapped, &h, &[ip("127.0.0.1")], xff), Some(ip("203.0.113.9")));
+        assert_eq!(client_ip(ip("127.0.0.1"), &h, &[mapped], xff), Some(ip("203.0.113.9")));
+        assert_eq!(client_ip(mapped, &h, &[ip("127.0.0.1")], ClientIpHeader::CfConnectingIp), Some(ip("198.51.100.4")));
+        // A mapped peer that is no proxy counts as its IPv4 address, with the lockout too.
+        assert_eq!(client_ip(ip("::ffff:10.1.2.3"), &h, &[], xff), Some(ip("10.1.2.3")));
+        let lock = Lockout::new(1, Duration::from_secs(60));
+        lock.failure(ip("::ffff:10.1.2.3"));
+        assert!(lock.is_locked(ip("10.1.2.3")));
+    }
+
+    #[test]
+    fn ipv6_is_counted_by_its_64() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let lock = Lockout::new(3, Duration::from_secs(60));
+        // Three wrong keys from three addresses of one /64 lock the whole /64 ...
+        lock.failure(ip("2001:db8:1:2::1"));
+        lock.failure(ip("2001:db8:1:2:ffff::2"));
+        assert!(!lock.is_locked(ip("2001:db8:1:2::3")));
+        assert!(lock.failure(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")));
+        assert!(lock.is_locked(ip("2001:db8:1:2::99")));
+        assert_eq!(lock.locked_count(), 1);
+        // ... and not its neighbour, nor any IPv4 address.
+        assert!(!lock.is_locked(ip("2001:db8:1:3::1")));
+        assert!(!lock.is_locked(ip("10.0.0.1")));
+        lock.success(ip("2001:db8:1:2::5"));
+        assert!(!lock.is_locked(ip("2001:db8:1:2::1")));
+    }
+
+    #[test]
+    fn a_proxy_that_was_not_named_is_noticed_once() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut h = HeaderMap::new();
+        assert!(!unnamed_proxy_seen(ip("127.0.0.1"), &h, &[]), "no proxy header");
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert!(!unnamed_proxy_seen(ip("192.168.1.9"), &h, &[]), "not loopback");
+        assert!(!unnamed_proxy_seen(ip("127.0.0.1"), &h, &[ip("127.0.0.1")]), "named");
+        assert!(unnamed_proxy_seen(ip("::ffff:127.0.0.1"), &h, &[]));
+        assert!(!unnamed_proxy_seen(ip("127.0.0.1"), &h, &[]), "said once");
     }
 
     #[test]

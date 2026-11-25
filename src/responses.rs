@@ -172,7 +172,6 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         }
         _ => return Err(Refusal::NoUserMessage),
     }
-    openai::fold_text_after_results(&mut messages);
     openai::check_conversation(&messages, limits)?;
 
     let choice = match body.get("tool_choice") {

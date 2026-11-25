@@ -376,6 +376,14 @@ pub fn pid_alive(pid: u32) -> bool {
             Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
             Err(_) => true,
         }
+    } else if std::path::Path::new("/proc/self/stat").exists() {
+        // Linux: a process that has exited but was not yet waited for (a zombie, as an orphan is
+        // for a moment, or for good where nothing reaps orphans, as in some containers) is gone
+        // for these tests. Its state follows the last ')' of its stat line.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+            Err(_) => false,
+        }
     } else {
         Command::new("kill")
             .args(["-0", &pid.to_string()])

@@ -938,10 +938,25 @@ fn max_tokens_ends_the_answer_at_the_first_cut_turn() {
 #[test]
 fn a_small_max_tokens_cuts_the_visible_text_at_about_four_characters_a_token() {
     let steps = json!([{"text": "Hello from "}, {"text": "the fake CLI."}, {"hang_ms": 20000}]);
-    let bridge = Bridge::start(script(json!([{"when": "Hi", "steps": steps}])), &[], None);
+    let exact = json!([{"text": "12345678"}]);
+    let bridge =
+        Bridge::start(script(json!([{"when": "Hi", "steps": steps}, {"when": "Exactly", "steps": exact}])), &[], None);
     let whole = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Hi")]}));
     assert_eq!(whole.json()["choices"][0]["message"]["content"], "Hello fr");
     assert_eq!(whole.json()["choices"][0]["finish_reason"], "length");
+    // The turn was cut in its middle, so the service's own count for it never came: the usage is
+    // the input the service named when the turn began (20 + 3 written to the cache + 3400 read
+    // from it) and the output estimated from the text that was sent (8 characters, 2 tokens).
+    let usage = &whole.json()["usage"];
+    assert_eq!(usage["prompt_tokens"], 3423, "{usage}");
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3400);
+    assert_eq!(usage["completion_tokens"], 2);
+    assert_eq!(usage["total_tokens"], 3425);
+    // An answer that fits the limit exactly is not cut: it ends as the model ended it.
+    let fits = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Exactly")]}));
+    assert_eq!(fits.json()["choices"][0]["message"]["content"], "12345678");
+    assert_eq!(fits.json()["choices"][0]["finish_reason"], "stop");
+    assert_eq!(fits.json()["usage"]["completion_tokens"], 9, "the service's own count of a whole turn");
     let body = json!({"model": "haiku", "stream": true, "max_tokens": 4, "messages": [user("Hi")]});
     let s = read_sse(&bridge.chat(None, &body).body);
     assert_eq!(s.text, "Hello from the f");
@@ -949,6 +964,9 @@ fn a_small_max_tokens_cuts_the_visible_text_at_about_four_characters_a_token() {
     let anthropic = messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 3, "messages": [user("Hi")]}));
     assert_eq!(anthropic.json()["content"][0]["text"], "Hello from t");
     assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
+    let usage = &anthropic.json()["usage"];
+    assert_eq!((usage["input_tokens"].as_u64(), usage["output_tokens"].as_u64()), (Some(20), Some(3)), "{usage}");
+    assert_eq!(usage["cache_read_input_tokens"], 3400);
     // The hanging CLI is ended at once.
     bridge.assert_no_cli_left();
 }
@@ -982,6 +1000,9 @@ fn stop_sequences_cut_the_answer() {
     assert_eq!(v["stop_reason"], "stop_sequence");
     assert_eq!(v["stop_sequence"], "STOP");
     assert_eq!(v["content"][0]["text"], "alpha beta ");
+    // A stop sequence cuts the turn too: its input as named at its start, its output estimated
+    // from the eleven characters sent.
+    assert_eq!((v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()), (Some(20), Some(3)));
     // The CLI was hanging after the stop; it is ended at once.
     bridge.assert_no_cli_left();
 }
@@ -1645,6 +1666,84 @@ fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
 
 // ---- The review's fixes ----
 
+/// A user message that follows tool results goes into the results only for a run that waits for
+/// them (the test below). When none waits, the request starts a fresh run, and there it must be
+/// the user's turn: not a part of a tool's output, which the model reads as data.
+#[test]
+fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "what about March", "steps": [{"text": "March it is."}]},
+            {"when": "and April", "steps": [{"text": "April too."}]},
+        ])),
+        &[],
+        None,
+    );
+    // OpenAI: results for a call no run waits for (the bridge was restarted, say), then the
+    // user's next message.
+    let body = json!({"model": "haiku", "tools": tools(), "messages": [
+        user("Find my invoices"),
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_gone", "type": "function", "function": {"name": "search_mail", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_gone", "content": "two invoices found"},
+        user("and what about March?")]});
+    let resp = bridge.chat(None, &body);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "March it is.");
+    // Anthropic: the result and the text in one user turn, as Claude Code sends them.
+    let body = json!({"model": "haiku", "max_tokens": 1000, "tools": anthropic_tools(), "messages": [
+        {"role": "user", "content": "Find my invoices"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_gone", "name": "search_mail", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_gone", "content": "two invoices found"},
+            {"type": "text", "text": "and April?"}]}]});
+    let resp = messages(bridge.addr, None, &body);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(resp.json()["content"][0]["text"], "April too.");
+    let records = bridge.wait_records(2);
+    for (question, said) in [("and what about March?", "March"), ("and April?", "April")] {
+        let record = records.iter().find(|r| r["prompt"].as_str().unwrap().contains(question)).expect("its run");
+        let prompt = record["prompt"].as_str().unwrap();
+        assert!(prompt.ends_with(&format!("The user now says:\n{question}")), "{prompt}");
+        assert!(!prompt.contains("[Sent with the tool results]"), "{prompt}");
+        // The result is there as data, and the user's words are not inside it.
+        let result = prompt.split("<tool_result").nth(1).unwrap().split("</tool_result").next().unwrap();
+        assert!(result.contains("two invoices found") && !result.contains(said), "{result}");
+    }
+    bridge.assert_no_cli_left();
+}
+
+/// On Unix the CLI runs in a process group of its own, and the whole group is killed with it:
+/// what the CLI started and left behind goes too, whether the answer was complete or the bridge
+/// ended the run.
+#[cfg(unix)]
+#[test]
+fn what_the_cli_started_is_killed_with_the_run() {
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "Say hello", "steps": [{"spawn_child": true}, {"text": "Hello."}]},
+            {"when": "Then hang", "steps": [{"spawn_child": true}, {"text": "one STOP two"}, {"hang_ms": 60000}]},
+        ])),
+        &[],
+        None,
+    );
+    // A run that finished: the child it left behind still holds the CLI's output open.
+    let done = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
+    assert_eq!(done.json()["choices"][0]["message"]["content"], "Hello.");
+    // A run the bridge ends itself (a stop sequence) while the CLI still runs.
+    let cut = bridge.chat(None, &json!({"model": "haiku", "stop": ["STOP"], "messages": [user("Then hang")]}));
+    assert_eq!(cut.json()["choices"][0]["message"]["content"], "one ");
+    let records = bridge.wait_records(2);
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        let child = record["child_pid"].as_u64().expect("the fake CLI started a child") as u32;
+        assert!(wait_gone(child, Duration::from_secs(15)), "a process the CLI started outlived its run");
+    }
+    bridge.assert_no_cli_left();
+    let log = bridge.stop();
+    assert!(!log.contains("process group could not be ended"), "{log}");
+}
+
 #[test]
 fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
     let bridge = tool_bridge(&[]);
@@ -1697,17 +1796,123 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
     input.push(json!({"type": "function_call_output", "call_id": calls[0]["call_id"], "output": "B0"}));
     input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"],
         "output": [{"type": "input_text", "text": "B1"}]}));
-    input.push(json!({"role": "user", "content": "and then?"}));
+    input.push(json!({"role": "system", "content": "<system-reminder>keep it short</system-reminder>"}));
+    input.push(json!({"role": "user", "content": " <system-reminder>one</system-reminder>\n<system-reminder>two</system-reminder>"}));
     let resp = responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
     assert_eq!(resp.status, 200, "{}", resp.body);
     let text = resp.json()["output"][0]["content"][0]["text"].as_str().unwrap().to_string();
     assert!(text.starts_with("search_mail=B0;list_folders=B1"), "{text}");
+    assert!(text.contains("<system-reminder>two</system-reminder>"), "{text}");
 
     // Three runs, each continued: no fresh run was started for a follow-up.
     assert_eq!(bridge.wait_records(3).len(), 3);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(bridge.records().len(), 3);
     bridge.assert_no_cli_left();
+}
+
+/// The user's own words after tool results are a new turn of the user's, also when a run waits
+/// for those results: that run is ended, and the request goes on in a fresh run where the words
+/// are the user's message. (Inside a tool's output the model takes them for data.)
+#[test]
+fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one() {
+    // One slot: the fresh run can only start because the waiting one gives its slot up.
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "No, look in March", "steps": [{"text": "Looking in March."}]},
+            {"when": "Find my invoices", "steps": two_tool_steps()},
+        ])),
+        &["--max-runs", "1"],
+        None,
+    );
+    for (n, protocol) in ["openai", "anthropic", "responses"].into_iter().enumerate() {
+        let said = "No, look in March instead.";
+        // The one slot is free again once the runs before have ended (a moment after their answers).
+        let start = Instant::now();
+        while bridge.log().matches("run ended:").count() < 2 * n {
+            assert!(start.elapsed() < Duration::from_secs(15), "{}", bridge.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let answer = match protocol {
+            "openai" => {
+                let first = vec![user("Find my invoices")];
+                let whole = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+                let calls = calls_of_whole(&whole.json());
+                assert_eq!(calls.len(), 2, "{}", whole.body);
+                let mut body = follow_up(&first, &calls, &[(0, "R0"), (1, "R1")], false);
+                body["messages"].as_array_mut().unwrap().push(user(said));
+                let resp = bridge.chat(None, &body);
+                assert_eq!(resp.status, 200, "{}", resp.body);
+                resp.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+            }
+            "anthropic" => {
+                let first = json!([{"role": "user", "content": "Find my invoices"}]);
+                let tools = anthropic_tools();
+                let v = messages(
+                    bridge.addr,
+                    None,
+                    &json!({"model": "haiku", "max_tokens": 1000, "messages": first, "tools": tools}),
+                )
+                .json();
+                let uses: Vec<Value> =
+                    v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").cloned().collect();
+                assert_eq!(uses.len(), 2);
+                let mut all = first.as_array().unwrap().clone();
+                all.push(json!({"role": "assistant", "content": v["content"]}));
+                // As Claude Code sends an interrupted tool round: results, a reminder, the user's words.
+                all.push(json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": uses[0]["id"], "content": "A0"},
+                    {"type": "tool_result", "tool_use_id": uses[1]["id"], "content": "A1", "is_error": true},
+                    {"type": "text", "text": "<system-reminder>note</system-reminder>"},
+                    {"type": "text", "text": said}]}));
+                let resp = messages(
+                    bridge.addr,
+                    None,
+                    &json!({"model": "haiku", "max_tokens": 1000, "messages": all, "tools": tools}),
+                );
+                assert_eq!(resp.status, 200, "{}", resp.body);
+                resp.json()["content"][0]["text"].as_str().unwrap().to_string()
+            }
+            _ => {
+                let first = json!([{"role": "user", "content": "Find my invoices"}]);
+                let resp =
+                    responses(&bridge, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
+                let output = resp.json()["output"].as_array().unwrap().clone();
+                let calls: Vec<&Value> = output.iter().filter(|o| o["type"] == "function_call").collect();
+                assert_eq!(calls.len(), 2, "{}", resp.body);
+                let mut input = first.as_array().unwrap().clone();
+                input.extend(output.iter().cloned());
+                input.push(json!({"type": "function_call_output", "call_id": calls[0]["call_id"], "output": "B0"}));
+                input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"], "output": "B1"}));
+                input.push(json!({"role": "user", "content": said}));
+                let resp =
+                    responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
+                assert_eq!(resp.status, 200, "{}", resp.body);
+                resp.json()["output"][0]["content"][0]["text"].as_str().unwrap().to_string()
+            }
+        };
+        assert_eq!(answer, "Looking in March.", "{protocol}");
+        // Two runs for this protocol: the one that waited, and the fresh one, whose prompt ends
+        // with the user's words as the user's turn.
+        let records = bridge.wait_records(2 * (n + 1));
+        assert_eq!(records.len(), 2 * (n + 1), "{protocol}");
+        let fresh: Vec<&Value> =
+            records.iter().filter(|r| r["prompt"].as_str().unwrap().contains("The user now says:")).collect();
+        assert_eq!(fresh.len(), n + 1, "{protocol}");
+        for record in fresh {
+            let prompt = record["prompt"].as_str().unwrap();
+            assert!(prompt.ends_with(said), "{prompt}");
+            assert!(!prompt.contains("[Sent with the tool results]"), "{prompt}");
+            let inside_results: Vec<&str> =
+                prompt.split("<tool_result").skip(1).map(|p| p.split("</tool_result").next().unwrap()).collect();
+            assert_eq!(inside_results.len(), 2, "{prompt}");
+            assert!(inside_results.iter().all(|r| !r.contains("March")), "{prompt}");
+        }
+    }
+    bridge.assert_no_cli_left();
+    let log = bridge.stop();
+    assert_eq!(log.matches("it waited for tool results and a new request needed its slot").count(), 3, "{log}");
+    assert_eq!(log.matches(" 429 ").count(), 0, "{log}");
 }
 
 #[test]

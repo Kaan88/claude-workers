@@ -3,7 +3,10 @@
 //! It talks to a running bridge only over the admin channel (the same one `status` uses) and
 //! works on the keys and usage files directly, so the Keys and Usage tabs work when no bridge
 //! runs. Nothing it shows holds content: runs are named by id, model, route and key label, and
-//! a new key is shown once, in a popup, and dropped when the popup closes.
+//! a new key is shown once, in a popup that only enter or esc closes (and not in its first
+//! moment, so a key that was already on its way to the terminal cannot close it), and is dropped
+//! when the popup closes. Everything that changes something, costs a model call or makes a key
+//! asks for a `y` first.
 //!
 //! The state and its key handling (`App`) are kept apart from drawing and from the terminal, so
 //! they are tested without one. Calls to the bridge and file work run on short-lived threads and
@@ -17,13 +20,13 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Text};
-use ratatui::widgets::{Block, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::Frame;
 use serde_json::{json, Value};
 
 use crate::admin::Client;
 use crate::ctl::{self, duration, key_line, Opts};
-use crate::keys::{KeyFile, KeyOptions, KeyRecord, ROUTES};
+use crate::keys::{self, KeyFile, KeyRecord};
 use crate::secret::Secret;
 
 pub const TABS: [&str; 6] = ["Status", "Usage", "Keys", "Control", "Health", "Log"];
@@ -97,6 +100,12 @@ pub enum Confirm {
     Drain(bool),
     Revoke(String, String),
     Rotate(String, String),
+    /// A limit and its new value.
+    SetLimit(String, String),
+    /// A key to make: the label and options as typed.
+    NewKey(String),
+    /// A self-test (`text` or `tools`): a real model call.
+    SelfTest(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +148,17 @@ pub struct App {
     /// Requests sent and not yet answered, so polls do not pile up.
     pub waiting: Vec<Tag>,
     pub keys_waiting: bool,
+    /// When the key popup came up, and how long it ignores every key after that.
+    pub shown_at: Option<Instant>,
+    pub hold: Duration,
+    /// Keys made while another one is still shown; shown one after the other, none lost.
+    pub more_keys: Vec<(Secret, String)>,
+    /// The bridge's process id as last seen: a new one means a new bridge and a new log.
+    pub bridge_pid: Option<u64>,
 }
+
+/// How long the key popup ignores keys after it appears.
+const SHOWN_HOLD: Duration = Duration::from_millis(1500);
 
 const KEEP_LOG: usize = 2000;
 
@@ -166,6 +185,10 @@ impl Default for App {
             limit_sel: 0,
             waiting: Vec::new(),
             keys_waiting: false,
+            shown_at: None,
+            hold: SHOWN_HOLD,
+            more_keys: Vec::new(),
+            bridge_pid: None,
         }
     }
 }
@@ -241,6 +264,15 @@ impl App {
                 self.waiting.retain(|t| *t != tag);
                 match (tag, result) {
                     (Tag::Status, Ok(v)) => {
+                        // Another bridge than before (it was restarted): its log starts anew,
+                        // and so must the place this screen reads it from.
+                        let pid = v["pid"].as_u64();
+                        if self.bridge_pid.is_some() && self.bridge_pid != pid {
+                            self.logs.clear();
+                            self.log_back = 0;
+                            self.waiting.retain(|t| *t != Tag::Logs);
+                        }
+                        self.bridge_pid = pid;
                         self.online = true;
                         self.status = v;
                         let len = self.runs().len();
@@ -257,7 +289,11 @@ impl App {
                     (Tag::Logs, Ok(v)) => {
                         for line in v["lines"].as_array().into_iter().flatten() {
                             if let (Some(n), Some(t)) = (line[0].as_u64(), line[1].as_str()) {
-                                self.logs.push((n, t.to_string()));
+                                // Only ever forward: an answer asked for before a restart was
+                                // noticed must not put old lines after new ones.
+                                if self.logs.last().is_none_or(|(last, _)| n > *last) {
+                                    self.logs.push((n, t.to_string()));
+                                }
                             }
                         }
                         if self.logs.len() > KEEP_LOG {
@@ -293,7 +329,13 @@ impl App {
                 self.keys_waiting = false;
                 self.message = e;
             }
-            Reply::Made(Ok((secret, label))) => self.mode = Mode::Shown(secret, label),
+            Reply::Made(Ok((secret, label))) => {
+                if matches!(self.mode, Mode::Shown(..)) {
+                    self.more_keys.push((secret, label));
+                } else {
+                    self.show_key(secret, label);
+                }
+            }
             Reply::Made(Err(e)) | Reply::Note(e) => self.message = e,
             Reply::UsageFile(v) => {
                 self.usage = v;
@@ -302,8 +344,29 @@ impl App {
         }
     }
 
+    fn show_key(&mut self, secret: Secret, label: String) {
+        self.mode = Mode::Shown(secret, label);
+        self.shown_at = Some(Instant::now());
+    }
+
     /// Handles one key; returns the work it asks for.
     pub fn on_key(&mut self, key: Key) -> Vec<Job> {
+        // A new key is on the screen and exists nowhere else: only enter or esc closes it, and
+        // nothing at all in its first moment (a key pressed before the popup appeared, a second
+        // enter, ctrl-c meant for something else).
+        if matches!(self.mode, Mode::Shown(..)) {
+            let held = self.shown_at.is_some_and(|at| at.elapsed() < self.hold);
+            if held || !matches!(key, Key::Enter | Key::Esc) {
+                return Vec::new();
+            }
+            self.shown_at = None;
+            self.mode = Mode::Normal;
+            if !self.more_keys.is_empty() {
+                let (secret, label) = self.more_keys.remove(0);
+                self.show_key(secret, label);
+            }
+            return Vec::new();
+        }
         if key == Key::Quit {
             self.quit = true;
             return Vec::new();
@@ -460,9 +523,8 @@ impl App {
                     self.message = offline.into();
                     return Vec::new();
                 }
-                let kind = if c == 't' { "text" } else { "tools" };
-                self.message = format!("self-test ({kind}) running, up to two minutes ...");
-                self.admin(Tag::SelfTest, json!({"cmd": "selftest", "kind": kind})).into_iter().collect()
+                self.mode = Mode::Confirm(Confirm::SelfTest(if c == 't' { "text" } else { "tools" }));
+                Vec::new()
             }
             _ => Vec::new(),
         }
@@ -476,6 +538,12 @@ impl App {
             Confirm::Drain(on) => json!({"cmd": "drain", "on": on}),
             Confirm::Revoke(id, _) => return vec![Job::Revoke(id)],
             Confirm::Rotate(id, _) => return vec![Job::Rotate(id)],
+            Confirm::NewKey(line) => return vec![Job::NewKey(line)],
+            Confirm::SetLimit(name, value) => json!({"cmd": "set", "name": name, "value": value}),
+            Confirm::SelfTest(kind) => {
+                self.message = format!("self-test ({kind}) running, up to two minutes ...");
+                return self.admin(Tag::SelfTest, json!({"cmd": "selftest", "kind": kind})).into_iter().collect();
+            }
         };
         self.admin(Tag::Action, request).into_iter().collect()
     }
@@ -484,12 +552,12 @@ impl App {
         if text.is_empty() {
             return Vec::new();
         }
-        match purpose {
-            Input::KeyLabel => vec![Job::NewKey(text)],
-            Input::Limit(name) => {
-                self.admin(Tag::Action, json!({"cmd": "set", "name": name, "value": text})).into_iter().collect()
-            }
-        }
+        // Nothing is made or changed on enter alone: it is asked first.
+        self.mode = Mode::Confirm(match purpose {
+            Input::KeyLabel => Confirm::NewKey(text),
+            Input::Limit(name) => Confirm::SetLimit(name, text),
+        });
+        Vec::new()
     }
 }
 
@@ -517,20 +585,9 @@ pub fn new_key(path: &std::path::Path, line: &str) -> Result<(Secret, String), S
     let [label] = o.words.as_slice() else {
         return Err("give one label (no spaces), then any options".into());
     };
-    if let Some(routes) = &o.routes {
-        if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
-            return Err("routes are chat, responses, completions and messages".into());
-        }
-    }
-    let mut file = KeyFile::load(path)?;
-    let options = KeyOptions {
-        expires: o.expires_days.map(|d| crate::keys::now() + d * 86_400),
-        max_runs: o.max_runs,
-        models: o.models.clone(),
-        routes: o.routes.clone(),
-    };
-    let (secret, record) = file.generate(label, options)?;
-    file.save(path)?;
+    let options = ctl::key_options(&o)?;
+    // Under the file's lock, like every change to it (see `keys::update`).
+    let (secret, record) = keys::update(path, |file| file.generate(label, options))?;
     Ok((secret, record.label))
 }
 
@@ -547,22 +604,16 @@ pub fn work(places: &Places, job: Job) -> Reply {
             Reply::Made(made)
         }
         Job::Revoke(id) => {
-            let done = KeyFile::load(&places.keys_path).and_then(|mut f| {
-                let r = f.revoke(&id)?;
-                f.save(&places.keys_path)?;
-                Ok(r)
-            });
+            let done = keys::update(&places.keys_path, |f| f.revoke(&id));
             Reply::Note(match done {
                 Ok(r) => format!("revoked {}{}", r.label, reload_note(places)),
                 Err(e) => e,
             })
         }
         Job::Rotate(id) => {
-            let done = KeyFile::load(&places.keys_path).and_then(|mut f| {
-                let (secret, r) = f.rotate(&id)?;
-                f.save(&places.keys_path)?;
-                Ok((secret, r.label))
-            });
+            // A key that has expired is not rotated here (the new one would be dead at once);
+            // the refusal says how to give it a new expiry.
+            let done = keys::update(&places.keys_path, |f| f.rotate(&id, None)).map(|(secret, r)| (secret, r.label));
             if done.is_ok() {
                 let _ = reload_note(places);
             }
@@ -570,7 +621,7 @@ pub fn work(places: &Places, job: Job) -> Reply {
         }
         Job::UsageFile(days) => {
             let (history, _) = crate::usage::History::load(&places.state_dir.join("usage.json"));
-            Reply::UsageFile(history.summary(days))
+            Reply::UsageFile(history.summary(days, keys::now()))
         }
     }
 }
@@ -695,7 +746,7 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
         _ => draw_log(f, app, body),
     }
     let hint = match app.tab {
-        0 => "c cancel run  e end waiting run  E end all waiting  d drain",
+        0 => "c cancel run  e end waiting run  E end all waiting  d drain (each asks y)",
         1 => "up/down grouping  w window",
         2 => "n new  r revoke  o rotate  R reload",
         3 => "enter change  d drain  R reload keys",
@@ -707,20 +758,61 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
     draw_popup(f, app, body);
 }
 
+/// The popup of a new key. The key stands on a line of its own that is never wrapped or cut:
+/// when the terminal is too narrow for it, the popup says so and keeps the key until it fits.
+/// The popup takes the whole width and has no side borders, so the key's row holds the key and
+/// nothing else: marking the line with the mouse takes exactly the key.
+fn draw_key(f: &mut Frame, app: &App, area: Rect, secret: &Secret, label: &str) {
+    let key = secret.expose();
+    let needed = key.chars().count() as u16;
+    let held = app.shown_at.is_some_and(|at| at.elapsed() < app.hold);
+    let close = if held { "(one moment ...)" } else { "enter or esc closes this; no other key does" };
+    let more = match app.more_keys.len() {
+        0 => String::new(),
+        n => format!("  ({n} more to show after this one)"),
+    };
+    let lines: Vec<Line> = if area.width >= needed {
+        vec![
+            Line::from(key.to_string()),
+            Line::from(""),
+            Line::from(format!("The key for \"{label}\". Copy it now: it is kept only as a hash and")),
+            Line::from("cannot be shown again."),
+            Line::from(""),
+            Line::from(format!("{close}{more}")),
+        ]
+    } else {
+        vec![
+            Line::from(format!("The key for \"{label}\" is made and waits here.")),
+            Line::from(format!("Make the terminal at least {needed} columns wide to see it")),
+            Line::from("(it would be cut or broken in two as it is)."),
+            Line::from(""),
+            Line::from(format!("{close}{more}")),
+        ]
+    };
+    let rect = centered(area, area.width, lines.len() as u16 + 2);
+    f.render_widget(Clear, rect);
+    let block = Block::new().borders(Borders::TOP | Borders::BOTTOM).title("New key, shown only now");
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
 fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
+    if let Mode::Shown(secret, label) = &app.mode {
+        return draw_key(f, app, area, secret, label);
+    }
     let (title, text, height) = match &app.mode {
-        Mode::Normal => return,
+        Mode::Normal | Mode::Shown(..) => return,
         Mode::Help => (
             "Help",
             "1-6, tab, left/right: switch tabs\nup/down: select\nq or esc: quit (ctrl-c too)\n\n\
              Status: c cancels the selected run, e ends it if it waits for tool results,\nE ends every waiting run, d drains (no new runs; follow-ups go on).\n\
              Usage: up/down picks the grouping, w the window in days.\n\
              Keys: n makes a key: a label, then options as `keys new` takes them\n(--expires D --max-runs N --models a,b --routes chat,messages).\n\
-             r revokes, o rotates (the old key is revoked).\n\
+             r revokes, o rotates (the old key is revoked). The new key is shown once;\nonly enter or esc closes it.\n\
              Control: enter changes the selected limit for new runs.\n\
-             Health: v asks the CLI's version, t and T run a small real test.\n\nany key closes this"
+             Health: v asks the CLI's version, t and T run a small real test.\n\
+             Whatever changes something or calls the model asks for y first.\n\nany key closes this"
                 .to_string(),
-            16,
+            18,
         ),
         Mode::Confirm(what) => {
             let q = match what {
@@ -731,24 +823,24 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
                 Confirm::Drain(false) => "Stop draining and take new runs again?".to_string(),
                 Confirm::Revoke(_, label) => format!("Revoke the key \"{label}\"? Its next request is refused."),
                 Confirm::Rotate(_, label) => format!("Make a new key for \"{label}\" and revoke the old one?"),
+                Confirm::SetLimit(name, value) => format!("Set {name} to {value} (for new runs)?"),
+                Confirm::NewKey(line) => format!("Make a new key: {line} ?"),
+                Confirm::SelfTest("tools") => {
+                    "Run the tool self-test? It is a real model call (a tool round) and uses a slot.".to_string()
+                }
+                Confirm::SelfTest(_) => "Run the text self-test? It is a real model call and uses a slot.".to_string(),
             };
             ("Confirm", format!("{q}\n\ny: yes, any other key: no"), 6)
         }
         Mode::Input(Input::KeyLabel, buffer) => (
             "New key",
-            format!("label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]\n\n> {buffer}_\n\nenter: make, esc: leave"),
+            format!("label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]\n\n> {buffer}_\n\nenter: go on (it asks before it makes the key), esc: leave"),
             7,
         ),
-        Mode::Input(Input::Limit(name), buffer) => {
-            (" Change limit", format!("new value for {name} (for new runs)\n\n> {buffer}_\n\nenter: set, esc: leave"), 7)
-        }
-        Mode::Shown(secret, label) => (
-            "New key, shown only now",
-            format!(
-                "{}\n\nThe key for \"{label}\". Copy it now: it is kept only as a hash\nand cannot be shown again.\n\nany key closes this",
-                secret.expose()
-            ),
-            9,
+        Mode::Input(Input::Limit(name), buffer) => (
+            "Change limit",
+            format!("new value for {name} (for new runs)\n\n> {buffer}_\n\nenter: go on (it asks before it changes), esc: leave"),
+            7,
         ),
     };
     let width = text.lines().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
@@ -885,8 +977,18 @@ fn draw_usage(f: &mut Frame, app: &App, area: Rect) {
     ];
     let table = Table::new(rows, widths)
         .header(Row::new(vec![title, "requests", "runs", "errors", "input", "output", "cached", "time"]).style(bold()))
-        .block(Block::bordered().title(format!("Usage, last {} days, {from}", app.days)));
+        .block(Block::bordered().title(format!("Usage, the last {} days (UTC), {from}", app.days)));
     f.render_widget(table, area);
+}
+
+/// What the running bridge makes of the keys file on the screen: nothing, when it was started
+/// without `--keys` (it never picks a keys file up by itself).
+fn keys_note(app: &App) -> &'static str {
+    if app.online && app.status["keys"]["file"].is_null() {
+        " (the running bridge was started without --keys and does not use this file)"
+    } else {
+        ""
+    }
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
@@ -894,11 +996,13 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
     let empty = app.keys.is_empty();
     let table = Table::new(rows, [Constraint::Min(10)])
         .row_highlight_style(selected())
-        .block(Block::bordered().title(format!("Keys in {}", places.keys_path.display())));
+        .block(Block::bordered().title(format!("Keys in {}{}", places.keys_path.display(), keys_note(app))));
     if empty {
         let text = format!(
-            "No named keys yet in {}.\n\nn makes one. The bridge uses the file when started with --keys {}.",
+            "No named keys yet in {}{}.\n\nn makes one. The bridge uses the file when started with --keys {}.\n\
+             A key without --max-runs may have half of the bridge's runs at once.",
             places.keys_path.display(),
+            keys_note(app),
             places.keys_path.display()
         );
         f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title("Keys")), area);
@@ -1053,6 +1157,7 @@ mod tests {
     #[test]
     fn tabs_limits_and_keys() {
         let mut app = online();
+        app.hold = Duration::ZERO;
         app.on_key(Key::Char('4'));
         assert_eq!(app.tab, 3);
         app.on_key(Key::Down);
@@ -1063,7 +1168,17 @@ mod tests {
         }
         app.on_key(Key::Backspace);
         app.on_key(Key::Char('0'));
-        let jobs = app.on_key(Key::Enter);
+        // Enter does not change the limit: it asks, and only y does it.
+        assert!(app.on_key(Key::Enter).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::SetLimit(ref n, ref v)) if n == "run-timeout" && v == "600"));
+        assert!(app.on_key(Key::Enter).is_empty(), "anything but y leaves it");
+        assert!(matches!(app.mode, Mode::Normal));
+        app.on_key(Key::Enter);
+        for c in "600".chars() {
+            app.on_key(Key::Char(c));
+        }
+        app.on_key(Key::Enter);
+        let jobs = app.on_key(Key::Char('y'));
         assert_eq!(jobs, vec![Job::Admin(Tag::Action, json!({"cmd": "set", "name": "run-timeout", "value": "600"}))]);
         app.on_key(Key::BackTab);
         assert_eq!(app.tab, 2);
@@ -1071,13 +1186,117 @@ mod tests {
         for c in "phone --max-runs 1".chars() {
             app.on_key(Key::Char(c));
         }
-        assert_eq!(app.on_key(Key::Enter), vec![Job::NewKey("phone --max-runs 1".into())]);
+        // Enter does not make the key either.
+        assert!(app.on_key(Key::Enter).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::NewKey(ref l)) if l == "phone --max-runs 1"));
+        assert_eq!(app.on_key(Key::Char('y')), vec![Job::NewKey("phone --max-runs 1".into())]);
         app.apply(Reply::Made(Ok((Secret::new("kweb_x".into()), "phone".into()))));
         assert!(matches!(app.mode, Mode::Shown(..)));
-        app.on_key(Key::Char('x'));
+        // Only enter or esc closes the key; nothing else does, ctrl-c included.
+        for key in [Key::Char('x'), Key::Char('q'), Key::Char('y'), Key::Tab, Key::Up, Key::Backspace, Key::Quit] {
+            assert!(app.on_key(key).is_empty());
+            assert!(matches!(app.mode, Mode::Shown(..)), "{key:?} must not close the key");
+        }
+        assert!(!app.quit);
+        app.on_key(Key::Enter);
         assert!(matches!(app.mode, Mode::Normal), "the key is dropped once the popup closes");
         app.on_key(Key::Quit);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn a_new_key_is_not_lost_to_a_key_already_on_its_way() {
+        let mut app = online();
+        // The popup appears while the operator is still typing: for its first moment nothing
+        // closes it, not even enter or esc.
+        app.apply(Reply::Made(Ok((Secret::new("kweb_first".into()), "one".into()))));
+        for key in [Key::Enter, Key::Esc, Key::Char('x'), Key::Quit] {
+            app.on_key(key);
+            assert!(matches!(app.mode, Mode::Shown(ref s, _) if s.expose() == "kweb_first"), "{key:?}");
+        }
+        assert!(!app.quit);
+        // A second key made meanwhile waits its turn instead of replacing the first.
+        app.apply(Reply::Made(Ok((Secret::new("kweb_second".into()), "two".into()))));
+        assert!(matches!(app.mode, Mode::Shown(ref s, _) if s.expose() == "kweb_first"));
+        assert_eq!(app.more_keys.len(), 1);
+        // Once the moment has passed, enter closes the first and the second is shown, held anew.
+        app.shown_at = Some(Instant::now() - app.hold - Duration::from_millis(10));
+        app.on_key(Key::Enter);
+        assert!(matches!(app.mode, Mode::Shown(ref s, ref l) if s.expose() == "kweb_second" && l == "two"));
+        app.on_key(Key::Enter);
+        assert!(matches!(app.mode, Mode::Shown(..)), "the second is held for its own first moment");
+        app.shown_at = Some(Instant::now() - app.hold - Duration::from_millis(10));
+        app.on_key(Key::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.more_keys.is_empty());
+        // It appears over whatever the screen was doing, a question included.
+        app.on_key(Key::Char('d'));
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        app.apply(Reply::Made(Ok((Secret::new("kweb_third".into()), "three".into()))));
+        assert!(app.on_key(Key::Char('y')).is_empty(), "the y went to the key popup, not to the question");
+        assert!(matches!(app.mode, Mode::Shown(..)));
+    }
+
+    #[test]
+    fn the_key_is_drawn_whole_or_not_at_all() {
+        use ratatui::backend::TestBackend;
+        let key = format!("kweb_0123abcd_{}", "f".repeat(64));
+        let places = Places { state_dir: "s".into(), keys_path: "k.json".into() };
+        let screen = |width: u16| {
+            let mut app = online();
+            app.tab = 2;
+            app.apply(Reply::Made(Ok((Secret::new(key.clone()), "phone".into()))));
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| draw(f, &app, &places)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let rows: Vec<String> = (0..buffer.area.height)
+                .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
+                .collect();
+            rows
+        };
+        // Wide enough: the whole key on one row, with nothing but spaces beside it.
+        for width in [78u16, 80, 100, 200] {
+            let rows = screen(width);
+            let row = rows.iter().find(|r| r.contains("kweb_")).expect("the key's row");
+            assert_eq!(row.trim(), key, "at {width} columns");
+        }
+        // Too narrow: no part of the key at all, and the width it needs.
+        for width in [20u16, 60, 77] {
+            let rows = screen(width);
+            assert!(!rows.iter().any(|r| r.contains("kweb_") || r.contains("ffff")), "at {width} columns");
+            assert!(rows.iter().any(|r| r.contains("78 columns")) || width < 50, "at {width} columns: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn self_tests_ask_first_and_a_restart_starts_the_log_anew() {
+        let mut app = online();
+        app.on_key(Key::Char('5'));
+        assert!(app.on_key(Key::Char('T')).is_empty(), "a real model call is asked for first");
+        assert!(matches!(app.mode, Mode::Confirm(Confirm::SelfTest("tools"))));
+        assert!(app.on_key(Key::Char('n')).is_empty());
+        app.on_key(Key::Char('t'));
+        assert_eq!(
+            app.on_key(Key::Char('y')),
+            vec![Job::Admin(Tag::SelfTest, json!({"cmd": "selftest", "kind": "text"}))]
+        );
+        // The log of one bridge ...
+        let status = |pid: u64| Reply::Admin(Tag::Status, Ok(json!({"pid": pid, "runs": []})));
+        app.apply(status(100));
+        app.apply(Reply::Admin(Tag::Logs, Ok(json!({"lines": [[1, "a"], [2, "b"], [900, "c"]]}))));
+        app.apply(status(100));
+        assert_eq!(app.logs.len(), 3);
+        // ... and a late answer never puts old lines after new ones.
+        app.apply(Reply::Admin(Tag::Logs, Ok(json!({"lines": [[2, "b"], [901, "d"]]}))));
+        assert_eq!(app.logs.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 900, 901]);
+        // The bridge was restarted: its lines count from 1 again, and they are asked for from
+        // the start and shown.
+        app.apply(status(200));
+        assert!(app.logs.is_empty());
+        let jobs = app.poll(false);
+        assert!(jobs.contains(&Job::Admin(Tag::Logs, json!({"cmd": "logs", "after": 0}))), "{jobs:?}");
+        app.apply(Reply::Admin(Tag::Logs, Ok(json!({"lines": [[1, "new bridge"], [2, "second"]]}))));
+        assert_eq!(app.logs.last().unwrap().1, "second");
     }
 
     #[test]
@@ -1123,6 +1342,25 @@ mod tests {
             }
             app.mode = Mode::Help;
             terminal.draw(|f| draw(f, &app, &places)).unwrap();
+            // Every popup, in terminals down to almost nothing.
+            for (width, height) in [(60, 20), (30, 8), (10, 4), (3, 2), (1, 1)] {
+                let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+                for mode in [
+                    Mode::Help,
+                    Mode::Shown(Secret::new("kweb_x".repeat(13)), "phone".into()),
+                    Mode::Confirm(Confirm::NewKey("phone --max-runs 1 --routes chat,messages".into())),
+                    Mode::Confirm(Confirm::SetLimit("max-runs".into(), "3".into())),
+                    Mode::Confirm(Confirm::SelfTest("text")),
+                    Mode::Input(Input::KeyLabel, "x".repeat(200)),
+                    Mode::Input(Input::Limit("run-timeout".into()), String::new()),
+                ] {
+                    app.mode = mode;
+                    for tab in 0..TABS.len() {
+                        app.tab = tab;
+                        terminal.draw(|f| draw(f, &app, &places)).unwrap();
+                    }
+                }
+            }
         }
     }
 }

@@ -494,26 +494,97 @@ impl ChatRequest {
 
     /// The tool messages at the very end, in order.
     pub fn trailing_results(&self) -> Vec<ToolOut> {
-        let mut out: Vec<ToolOut> = self
-            .messages
-            .iter()
-            .rev()
-            // A system message after the results does not hide them (the run that waits for
-            // them keeps its system prompt).
-            .filter(|m| !matches!(m, Message::System(_)))
-            .map_while(|m| match m {
-                Message::Tool { call_id, text, is_error, images } => Some(ToolOut {
-                    id: call_id.clone(),
-                    text: text.clone(),
-                    is_error: *is_error,
-                    images: images.clone(),
-                }),
-                _ => None,
-            })
-            .collect();
-        out.reverse();
-        out
+        trailing_results_of(&self.messages)
     }
+
+    /// What follows the tool results a request ends with, when something does: user messages
+    /// (and system messages) at the very end, after at least one tool result. None when the
+    /// request does not end that way.
+    ///
+    /// The messages themselves stay as they are; the caller decides by this what the request is
+    /// (see [`AfterResults`]).
+    pub fn after_results(&self) -> Option<AfterResults> {
+        let end = self.messages.len();
+        let mut start = end;
+        while start > 0 && matches!(self.messages[start - 1], Message::System(_) | Message::User(_)) {
+            start -= 1;
+        }
+        if start == end || start == 0 || !matches!(self.messages[start - 1], Message::Tool { .. }) {
+            return None;
+        }
+        let mut results = trailing_results_of(&self.messages[..start]);
+        let mut added = String::new();
+        for m in &self.messages[start..] {
+            let Message::User(c) = m else { continue };
+            let text = c.text();
+            if c.images() > 0 || !(text.trim().is_empty() || only_reminders(&text)) {
+                return Some(AfterResults::UserTurn(results));
+            }
+            if !text.trim().is_empty() {
+                if !added.is_empty() {
+                    added.push_str("\n\n");
+                }
+                added.push_str(&text);
+            }
+        }
+        if let (false, Some(last)) = (added.is_empty(), results.last_mut()) {
+            last.text.push_str(SENT_WITH_RESULTS);
+            last.text.push_str(&added);
+        }
+        Some(AfterResults::Reminders(results))
+    }
+}
+
+/// What a client sent after its tool results, at the end of a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterResults {
+    /// Only notes of the client itself: text that is nothing but `<system-reminder>` blocks, as
+    /// Claude Code puts beside its `tool_result` blocks (or system messages, or nothing but
+    /// white space). They may go to a run that waits for these results, after the last
+    /// result's text under [`SENT_WITH_RESULTS`]: there is no other way into a turn that is
+    /// going on. The results, with that text added.
+    Reminders(Vec<ToolOut>),
+    /// The user's own words (or an image) follow the results: a new turn of the user's. It must
+    /// reach the model as that, and a tool's output is the one place where the model takes text
+    /// as data and not as the user's wish (tried with the real CLI: an instruction placed there
+    /// was reported as suspicious and not followed). So such a request does not continue the
+    /// waiting run; it starts a fresh run from the whole conversation. The results as they are.
+    UserTurn(Vec<ToolOut>),
+}
+
+/// Whether a text is nothing but `<system-reminder>...</system-reminder>` blocks (at least one).
+pub fn only_reminders(text: &str) -> bool {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(inner) = rest.strip_prefix(OPEN) else { return false };
+        let Some(end) = inner.find(CLOSE) else { return false };
+        rest = inner[end + CLOSE.len()..].trim_start();
+    }
+    true
+}
+
+/// The tool messages at the very end of `messages`, in order.
+fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
+    let mut out: Vec<ToolOut> = messages
+        .iter()
+        .rev()
+        // A system message after the results does not hide them (the run that waits for
+        // them keeps its system prompt).
+        .filter(|m| !matches!(m, Message::System(_)))
+        .map_while(|m| match m {
+            Message::Tool { call_id, text, is_error, images } => {
+                Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error, images: images.clone() })
+            }
+            _ => None,
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 /// An effort word of a request: one of [`EFFORTS`], or OpenAI's `minimal` and `none` (the
@@ -783,7 +854,6 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             _ => return Err(Refusal::NotChat),
         });
     }
-    fold_text_after_results(&mut messages);
     check_conversation(&messages, limits)?;
     let choice = match body.get("tool_choice") {
         None | Some(Value::Null) => Some(Choice::Auto),
@@ -978,52 +1048,10 @@ impl FenceFilter {
     }
 }
 
-/// What a client sends with tool results in the same turn goes after the last result's text under
-/// this line. (Claude Code puts `<system-reminder>` text blocks beside its `tool_result` blocks;
-/// an OpenAI client may send a user message right after its tool messages.)
+/// What a client sends after its tool results goes to a run that waits for them after the last
+/// result's text, under this line (see [`AfterResults`]): the `<system-reminder>` text blocks
+/// Claude Code puts beside its `tool_result` blocks.
 pub const SENT_WITH_RESULTS: &str = "\n\n[Sent with the tool results]\n";
-
-/// Keeps the tool results the request's trailing messages, so that a run waiting for them is
-/// continued: text-only user messages (and system messages) right after tool results are folded
-/// into the last result. A user message with an image after the results is left as it is (the
-/// request then starts a fresh run, as before).
-pub fn fold_text_after_results(messages: &mut Vec<Message>) {
-    let end = messages.len();
-    let mut start = end;
-    while start > 0 {
-        match &messages[start - 1] {
-            Message::System(_) => {}
-            Message::User(c) if c.images() == 0 => {}
-            _ => break,
-        }
-        start -= 1;
-    }
-    if start == end || start == 0 || !matches!(messages[start - 1], Message::Tool { .. }) {
-        return;
-    }
-    let tail: Vec<Message> = messages.drain(start..).collect();
-    let mut added = String::new();
-    let mut kept = Vec::new();
-    for m in tail {
-        match m {
-            Message::User(c) => {
-                let text = c.text();
-                if !text.trim().is_empty() {
-                    if !added.is_empty() {
-                        added.push_str("\n\n");
-                    }
-                    added.push_str(&text);
-                }
-            }
-            other => kept.push(other),
-        }
-    }
-    if let (false, Some(Message::Tool { text, .. })) = (added.is_empty(), messages.last_mut()) {
-        text.push_str(SENT_WITH_RESULTS);
-        text.push_str(&added);
-    }
-    messages.extend(kept);
-}
 
 /// What every conversation passes, of either protocol: a system prompt within its limit, a user
 /// message with text, and an end the CLI can go on from.
@@ -1539,6 +1567,69 @@ mod tests {
         let mut out: String = pieces.iter().map(|p| f.push(p)).collect();
         out.push_str(&f.flush());
         out
+    }
+
+    #[test]
+    fn what_follows_tool_results_is_a_note_or_the_users_turn() {
+        assert!(only_reminders("<system-reminder>a</system-reminder>"));
+        assert!(only_reminders(" <system-reminder>a\nb</system-reminder>\n\n<system-reminder></system-reminder> "));
+        for no in ["", "  ", "and then?", "<system-reminder>a</system-reminder> and then?", "<system-reminder>open"] {
+            assert!(!only_reminders(no), "{no}");
+        }
+        assert!(!only_reminders("please <system-reminder>a</system-reminder>"));
+        let tool = |id: &str, text: &str| Message::Tool {
+            call_id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![],
+        };
+        let base = vec![
+            Message::User("find".into()),
+            Message::Assistant { text: String::new(), calls: vec![] },
+            tool("a", "A"),
+            tool("b", "B"),
+        ];
+        let with = |tail: Vec<Message>| {
+            let mut messages = base.clone();
+            messages.extend(tail);
+            ChatRequest::new("haiku", messages).after_results()
+        };
+        // Nothing after the results, or no results at all: nothing to decide.
+        assert_eq!(with(vec![]), None);
+        assert_eq!(ChatRequest::new("haiku", vec![Message::User("hi".into())]).after_results(), None);
+        // Reminders (in one message or several, with system messages between) go with the last result.
+        let noted = with(vec![
+            Message::User("<system-reminder>one</system-reminder>".into()),
+            Message::System("sys".into()),
+            Message::User("  ".into()),
+            Message::User("<system-reminder>two</system-reminder>".into()),
+        ]);
+        let Some(AfterResults::Reminders(results)) = noted else { panic!("{noted:?}") };
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].text, "A");
+        assert_eq!(
+            results[1].text,
+            format!(
+                "B{SENT_WITH_RESULTS}<system-reminder>one</system-reminder>\n\n<system-reminder>two</system-reminder>"
+            )
+        );
+        // Only white space or system messages: the results as they are.
+        let Some(AfterResults::Reminders(results)) = with(vec![Message::User(" ".into())]) else { panic!() };
+        assert_eq!(results[1].text, "B");
+        // The user's own words, alone or beside a reminder, or an image: the user's turn.
+        for tail in [
+            vec![Message::User("and then?".into())],
+            vec![Message::User("<system-reminder>one</system-reminder>".into()), Message::User("stop that".into())],
+            vec![Message::User("<system-reminder>one</system-reminder>\nstop that".into())],
+        ] {
+            let Some(AfterResults::UserTurn(results)) = with(tail) else { panic!("the user's turn") };
+            assert_eq!(results.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        }
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let image = Image::from_url(&format!("data:image/png;base64,{png}"), &Limits::default()).unwrap();
+        let mut content = Content::default();
+        content.push_image(image);
+        assert!(matches!(with(vec![Message::User(content)]), Some(AfterResults::UserTurn(_))));
     }
 
     #[test]

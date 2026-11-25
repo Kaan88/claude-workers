@@ -31,6 +31,15 @@ sha2 = "=0.10.9"
 # The operator's terminal screen (`kweb-bridge tui`); crossterm works on Linux, Windows and over ssh.
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 
+[dev-dependencies]
+# The tests of the admin channel's deadlines run on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
+
+# Unix only, and already in the tree through the terminal library: ending a run's whole process
+# group and reading the user id without unsafe code (the crate forbids it).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [profile.release]
 opt-level = "s"
 lto = true

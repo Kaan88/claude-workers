@@ -97,7 +97,8 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 // changed. Said once in the log, loudly, and with no content.
                 if !NO_TOOL_USE_ID.swap(true, Ordering::Relaxed) {
                     log::line(format_args!(
-                        "WARNING: a tool call came without the CLI's tool use id (_meta.claudecode/toolUseId);                          this CLI version is not supported by the bridge, and no tool call can work"
+                        "WARNING: a tool call came without the CLI's tool use id (_meta.claudecode/toolUseId); \
+                         this CLI version is not supported by the bridge, and no tool call can work"
                     ));
                 }
                 return rpc(id, Ok(tool_error(NO_ID)));
@@ -123,7 +124,8 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
 static NO_TOOL_USE_ID: AtomicBool = AtomicBool::new(false);
 
 /// The tool's error when the CLI sent no tool use id.
-pub const NO_ID: &str = "the bridge cannot run this tool call: the Claude CLI did not say which tool use it belongs to      (claudecode/toolUseId is missing; the CLI version is not supported)";
+pub const NO_ID: &str = "the bridge cannot run this tool call: the Claude CLI did not say which tool use it \
+     belongs to (claudecode/toolUseId is missing; the CLI version is not supported)";
 
 fn tool_error(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})

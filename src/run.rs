@@ -277,12 +277,45 @@ impl RunHandle {
 #[derive(Debug, Default)]
 pub struct Registry {
     inner: Mutex<Inner>,
+    /// Told whenever a run leaves the registry (a request that ended a run to make room waits
+    /// for exactly that).
+    changed: Notify,
 }
 
 #[derive(Debug, Default)]
 struct Inner {
     runs: HashMap<String, Arc<RunHandle>>,
     calls: HashMap<String, Arc<RunHandle>>,
+    /// Runs of a named key that are being started: counted against the key's limit from the
+    /// check until the run is in `runs`, so two requests at once cannot both take the last place.
+    starting: HashMap<String, usize>,
+}
+
+/// A place among a named key's runs, held while its run is being started. Dropped without a
+/// run (the start failed), it gives the place back.
+struct KeyPlace {
+    state: Arc<State>,
+    key_id: String,
+    held: bool,
+}
+
+impl Drop for KeyPlace {
+    fn drop(&mut self) {
+        if self.held {
+            self.state.registry.inner().give_back(&self.key_id);
+        }
+    }
+}
+
+impl Inner {
+    fn give_back(&mut self, key_id: &str) {
+        if let Some(n) = self.starting.get_mut(key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.starting.remove(key_id);
+            }
+        }
+    }
 }
 
 impl Registry {
@@ -319,6 +352,41 @@ impl Registry {
         self.inner().runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count()
     }
 
+    /// Takes a place among the key's runs if it has fewer than `cap` (running, waiting and
+    /// being started); the count and the taking are one step under the registry's lock.
+    fn take_place(&self, key_id: &str, cap: usize) -> bool {
+        let mut inner = self.inner();
+        let running = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count();
+        let starting = inner.starting.get(key_id).copied().unwrap_or(0);
+        if running.saturating_add(starting) >= cap {
+            return false;
+        }
+        *inner.starting.entry(key_id.to_string()).or_default() += 1;
+        true
+    }
+
+    /// Waits until some run leaves the registry, or a short while, at most until `deadline`.
+    async fn left(&self, deadline: Instant) {
+        let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
+        let _ = tokio::time::timeout_at(soon, self.changed.notified()).await;
+    }
+
+    /// Waits until the run is out of the registry; false if it is still there at `deadline`.
+    async fn gone(&self, run_id: &str, deadline: Instant) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the look, so a removal between the look and the wait is not missed.
+            changed.as_mut().enable();
+            if self.run(run_id).is_none() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return self.run(run_id).is_none();
+            }
+        }
+    }
+
     /// The runs whose id starts with `prefix` (at least 4 characters).
     fn named(&self, prefix: &str) -> Vec<Arc<RunHandle>> {
         if prefix.len() < 4 {
@@ -336,6 +404,12 @@ impl Registry {
             }
             _ => false,
         }
+    }
+
+    /// How many runs wait for tool results.
+    pub fn parked_count(&self) -> usize {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
+        runs.iter().filter(|h| h.parked().is_some()).count()
     }
 
     /// Ends waiting runs: the one named by `prefix`, or all of them. Returns how many.
@@ -357,8 +431,14 @@ impl Registry {
         n
     }
 
-    fn insert_run(&self, handle: &Arc<RunHandle>) {
-        self.inner().runs.insert(handle.run_id.clone(), handle.clone());
+    /// Puts a run in; the place its key held for it while it started becomes the run itself.
+    fn insert_run(&self, handle: &Arc<RunHandle>, place: Option<KeyPlace>) {
+        let mut inner = self.inner();
+        inner.runs.insert(handle.run_id.clone(), handle.clone());
+        if let Some(mut place) = place {
+            place.held = false;
+            inner.give_back(&place.key_id);
+        }
     }
 
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) {
@@ -376,23 +456,35 @@ impl Registry {
     }
 
     fn remove_run(&self, handle: &Arc<RunHandle>) {
-        let mut inner = self.inner();
-        inner.runs.remove(&handle.run_id);
-        inner.calls.retain(|_, h| !Arc::ptr_eq(h, handle));
+        {
+            let mut inner = self.inner();
+            inner.runs.remove(&handle.run_id);
+            inner.calls.retain(|_, h| !Arc::ptr_eq(h, handle));
+        }
+        self.changed.notify_waiters();
     }
 
     /// Ends the run with this key that has waited longest for tool results, to make room.
     /// False if there is none. (The app stops a chat by not sending the results, so a parked run
-    /// may wait for a follow-up that never comes.)
-    ///
+    /// may wait for a follow-up that never comes.) Only ever a run of the same key: no request
+    /// can end another key's run.
+    fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
+        self.evict_longest(|h| h.key_matches(key)).is_some()
+    }
+
+    /// The same for a named key, by its id: the run that was ended, if there was one.
+    fn evict_longest_parked_of(&self, key_id: &str) -> Option<Arc<RunHandle>> {
+        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id))
+    }
+
     /// The parked turn is taken under its lock, as a follow-up takes it: either the follow-up
     /// continues the run or the eviction ends it, never both, and two requests never evict the
     /// same run.
-    fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
+    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool) -> Option<Arc<RunHandle>> {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
         let mut parked: Vec<(Instant, Arc<RunHandle>)> = runs
             .into_iter()
-            .filter(|h| h.key_matches(key))
+            .filter(|h| mine(h))
             .filter_map(|h| {
                 let since = h.parked().as_ref().map(|p| p.since)?;
                 Some((since, h))
@@ -405,10 +497,10 @@ impl Registry {
                 handle.evicted.store(true, Ordering::SeqCst);
                 self.remove_calls(&turn.calls);
                 handle.evict.notify_one();
-                return true;
+                return Some(handle);
             }
         }
-        false
+        None
     }
 }
 
@@ -480,6 +572,27 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
     }
 }
 
+/// Ends the waiting run these tool results belong to, without continuing it: the request that
+/// carries them goes on in a fresh run (the user wrote something new after the results). Only a
+/// run of the same key. True if one was ended; its slot comes free once its process is gone.
+pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -> bool {
+    let mut ended = false;
+    for result in results {
+        let Some(handle) = registry.by_call(&result.id) else { continue };
+        if !handle.key_matches(key) {
+            continue;
+        }
+        let taken = handle.parked().take();
+        if let Some(turn) = taken {
+            handle.evicted.store(true, Ordering::SeqCst);
+            registry.remove_calls(&turn.calls);
+            handle.evict.notify_one();
+            ended = true;
+        }
+    }
+    ended
+}
+
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
 pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
     handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
@@ -488,9 +601,14 @@ pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     Busy,
+    /// The key has as many runs as it may have, and none of them waits for tool results.
+    KeyBusy,
     Cli,
     Internal,
 }
+
+/// How long a request waits for the run it ended to make room.
+const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 /// Starts a run for `req`, attached to `sink`.
 ///
@@ -498,22 +616,59 @@ pub enum StartError {
 /// bridge restarted, or the run timed out and was killed): a CLI process cannot be rebuilt from
 /// the outside, so the whole conversation, earlier tool calls and results included, is flattened
 /// into the new run's prompt as fenced data and the model carries on from there.
+///
+/// `key_cap`: the most runs the named key of `meta` may have at once. At that number the key's
+/// own longest-waiting run is ended to make room (as at the bridge's own limit); a key whose
+/// runs are all busy is refused. The count and the start are one step: the place is taken under
+/// the registry's lock and held until the run is registered, so requests at the same moment
+/// cannot go over the cap together.
+///
+/// `room_coming`: a run of this key was ended just now for this request (see [`abandon`]); its
+/// slot comes free in a moment and is waited for.
 pub async fn start(
     state: &Arc<State>,
     req: &ChatRequest,
     key: Option<Secret>,
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
+    key_cap: Option<usize>,
+    room_coming: bool,
 ) -> Result<(), StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
     }
     let limits = state.limits();
+    let mut made_room = room_coming;
+    let place = match (&meta.key_id, key_cap) {
+        (Some(id), Some(cap)) => {
+            let deadline = Instant::now() + ROOM_WAIT;
+            // A run of this key may be on its way out (ended for this very request): its place
+            // comes free when it leaves the registry, which takes a moment.
+            let leaving_until = Instant::now() + if room_coming { Duration::from_secs(3) } else { Duration::ZERO };
+            while !state.registry.take_place(id, cap.max(1)) {
+                if Instant::now() < leaving_until {
+                    state.registry.left(leaving_until).await;
+                    continue;
+                }
+                // At its limit: only a run of this same key that waits for tool results may go.
+                let Some(ended) = state.registry.evict_longest_parked_of(id) else {
+                    return Err(StartError::KeyBusy);
+                };
+                made_room = true;
+                if !state.registry.gone(&ended.run_id, deadline).await {
+                    return Err(StartError::KeyBusy);
+                }
+            }
+            Some(KeyPlace { state: state.clone(), key_id: id.clone(), held: true })
+        }
+        _ => None,
+    };
     let permit = match state.slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
-        Err(_) if state.registry.evict_longest_parked(key.as_ref()) => {
-            // The evicted run gives its slot back once its process is gone.
-            match timeout(Duration::from_secs(15), state.slots.clone().acquire_owned()).await {
+        // A run was ended just now for this request (above), or one is ended here: it gives its
+        // slot back once its process is gone.
+        Err(_) if made_room || state.registry.evict_longest_parked(key.as_ref()) => {
+            match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
                 _ => return Err(StartError::Busy),
             }
@@ -596,7 +751,7 @@ pub async fn start(
         meta,
         started: Instant::now(),
     });
-    state.registry.insert_run(&handle);
+    state.registry.insert_run(&handle, place);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -655,6 +810,8 @@ pub async fn start(
         visible_left: visible_limit,
         announced: false,
         emit_end: None,
+        turn_start: None,
+        turn_chars: 0,
     };
     tokio::spawn(actor.run());
     Ok(())
@@ -796,6 +953,12 @@ struct Actor {
     deadline: Instant,
     /// Why a send to the response gave up, when it did not simply go away.
     emit_end: Option<End>,
+    /// The usage the service gave at the start of the model turn that is going on; none between
+    /// turns. A turn's whole usage comes only at its end, so when the bridge ends an answer in
+    /// the middle of a turn (a stop sequence, the text limit) this is what is known of it.
+    turn_start: Option<Usage>,
+    /// The characters of text the turn that is going on has given the response.
+    turn_chars: usize,
     /// The client takes one tool call per turn.
     one_call: bool,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
@@ -889,7 +1052,8 @@ impl Actor {
     fn within_limit(&mut self, text: String) -> (String, bool) {
         let Some(left) = self.visible_left else { return (text, false) };
         let count = text.chars().count();
-        if count < left {
+        // Text that just fits is not a cut: the answer ends as the model ends it, unless more comes.
+        if count <= left {
             self.visible_left = Some(left - count);
             return (text, false);
         }
@@ -901,6 +1065,8 @@ impl Actor {
     async fn on_line(&mut self, line: &str) -> Option<End> {
         match stream::parse_line(line) {
             CliEvent::MessageStart { usage } => {
+                self.turn_start = Some(usage);
+                self.turn_chars = 0;
                 if !self.announced {
                     self.announced = true;
                     if !self.emit(Event::Started(usage)).await {
@@ -916,6 +1082,9 @@ impl Actor {
             CliEvent::ToolInput { index, partial } => self.turn.input(index, &partial),
             CliEvent::BlockStop { index } => self.turn.stop(index),
             CliEvent::MessageEnd { stop_reason, usage } => {
+                // The turn's own figures replace what was known from its start.
+                self.turn_start = None;
+                self.turn_chars = 0;
                 self.usage.add(&usage);
                 self.refused = stop_reason == "refusal";
                 let calls = self.turn.take();
@@ -949,23 +1118,63 @@ impl Actor {
         None
     }
 
+    /// The usage of this response so far, taken: the model turns that ended, and, of a turn
+    /// that is cut short here, what is known of it: the input the service named at its start
+    /// and an estimate of its output from the text it gave (the service's own count would only
+    /// come at the turn's end, which never comes).
+    fn take_usage(&mut self) -> Usage {
+        let mut usage = std::mem::take(&mut self.usage);
+        if let Some(mut cut) = self.turn_start.take() {
+            let estimate = self.turn_chars.div_ceil(CHARS_PER_TOKEN) as u64;
+            cut.output = cut.output.max(estimate);
+            usage.add(&cut);
+        }
+        self.turn_chars = 0;
+        usage
+    }
+
+    /// Counts tokens into the usage history that no response carried (its client had gone, or
+    /// none was attached), so that what a key used is counted whether or not its answer arrived.
+    fn account(&self, usage: &Usage) {
+        if *usage == Usage::default() {
+            return;
+        }
+        let mut counts = crate::usage::Counts::default();
+        counts.tokens(usage);
+        let meta = &self.handle.meta;
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &meta.label, &self.handle.model, meta.route, &counts);
+    }
+
+    /// Sends the end of a response with its usage. When nobody takes it, the usage goes to the
+    /// history here, since the response's own count will not see it.
+    async fn deliver(&mut self, usage: Usage, event: Event) -> bool {
+        let attached = self.sink.is_some();
+        let delivered = self.emit(event).await && attached;
+        if !delivered {
+            self.account(&usage);
+        }
+        delivered
+    }
+
     /// Text of the answer, through the stop sequences.
     async fn on_text(&mut self, text: &str) -> Option<End> {
         let (out, hit) = self.stop.push(text);
         let (out, full) = self.within_limit(out);
+        self.turn_chars = self.turn_chars.saturating_add(out.chars().count());
         if !out.is_empty() && !self.emit(Event::Text(out)).await {
             return Some(End::ClientGone);
         }
         if full {
             // The visible text reached the request's token limit.
-            let usage = std::mem::take(&mut self.usage);
-            self.emit(Event::Done(usage, Finish::Length)).await;
+            let usage = self.take_usage();
+            self.deliver(usage, Event::Done(usage, Finish::Length)).await;
             return Some(End::Cut);
         }
         match hit {
             Some(stop) => {
-                let usage = std::mem::take(&mut self.usage);
-                self.emit(Event::Done(usage, Finish::StopSequence(stop))).await;
+                let usage = self.take_usage();
+                self.deliver(usage, Event::Done(usage, Finish::StopSequence(stop))).await;
                 Some(End::Cut)
             }
             None => None,
@@ -976,6 +1185,7 @@ impl Actor {
     async fn flush_text(&mut self) -> bool {
         let rest = self.stop.flush();
         let (rest, _) = self.within_limit(rest);
+        self.turn_chars = self.turn_chars.saturating_add(rest.chars().count());
         rest.is_empty() || self.emit(Event::Text(rest)).await
     }
 
@@ -984,8 +1194,8 @@ impl Actor {
         if !self.flush_text().await {
             return End::ClientGone;
         }
-        let usage = std::mem::take(&mut self.usage);
-        self.emit(Event::Done(usage, finish)).await;
+        let usage = self.take_usage();
+        self.deliver(usage, Event::Done(usage, finish)).await;
         End::Cut
     }
 
@@ -1039,8 +1249,8 @@ impl Actor {
         // Registered before the app hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
-        let usage = std::mem::take(&mut self.usage);
-        let delivered = self.emit(Event::ToolCalls(out, usage)).await;
+        let usage = self.take_usage();
+        let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
@@ -1105,27 +1315,43 @@ impl Actor {
             let _ = sink.try_send(Event::Error(message));
         }
         self.sink = None;
+        // What the run used and no response carried (the client had gone, the run was ended).
+        let unheard = self.take_usage();
+        self.account(&unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
-        if end == End::Finished {
-            let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
-        }
-        // The whole process group on Unix: anything the CLI started goes with it. Through
-        // kill(1), as the crate has no unsafe code for kill(2).
+        // The whole process group on Unix: anything the CLI started goes with it. The group is
+        // signalled while its leader, the CLI, is not yet waited for: until then the kernel
+        // keeps the leader's id (running or as a zombie), so the group's id cannot have been
+        // given to anything else, and the signal cannot reach a stranger.
         #[cfg(unix)]
-        if let Some(pid) = self.pid.filter(|p| *p > 1) {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        {
+            if end == End::Finished {
+                // The answer is complete and the CLI is leaving by itself: give it a moment, by
+                // waiting for its output to end rather than for the process.
+                let lines = &mut self.lines;
+                let _ = timeout(Duration::from_secs(2), async { while let Line::Text(_) = lines.next_line().await {} })
+                    .await;
+            }
+            if let Some(pid) = self.pid {
+                if let Err(errno) = kill_group(pid) {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        log::line(format_args!(
+                            "WARNING: a run's process group could not be ended (errno {errno}); \
+                             only the CLI itself is killed, so anything it started may stay"
+                        ));
+                    }
+                }
+            }
         }
         #[cfg(not(unix))]
-        let _ = self.pid;
+        {
+            let _ = self.pid;
+            if end == End::Finished {
+                let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
+            }
+        }
         let _ = self.child.start_kill();
         let _ = timeout(Duration::from_secs(10), self.child.wait()).await;
         if let Some(dir) = self.dir.take() {
@@ -1138,9 +1364,109 @@ impl Actor {
     }
 }
 
+/// Kills the process group `pid` leads (the CLI was started as the leader of its own group).
+/// A group that is already gone is fine. Called only while the leader has not been waited for,
+/// so the id still belongs to it. The error is the system's error number.
+#[cfg(unix)]
+pub(crate) fn kill_group(pid: u32) -> Result<(), i32> {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    // Never 0 (the bridge's own group) and never 1 (every process).
+    let Some(group) = i32::try_from(pid).ok().filter(|p| *p > 1).and_then(Pid::from_raw) else {
+        return Ok(());
+    };
+    match kill_process_group(group, Signal::KILL) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::SRCH => Ok(()),
+        Err(e) => Err(e.raw_os_error()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a process is gone (or only a zombie waiting for its parent). Linux looks in
+    /// `/proc`, where a zombie can be told from a live process; elsewhere a signal 0 is tried.
+    #[cfg(unix)]
+    fn process_gone(pid: u32) -> bool {
+        if std::path::Path::new("/proc/self/stat").exists() {
+            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // "pid (name) S ...": the state follows the last ')'.
+                Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+                Err(_) => true,
+            };
+        }
+        let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return true };
+        rustix::process::test_kill_process(pid).is_err()
+    }
+
+    /// The group kill, as `finish` uses it: a shell that is the leader of its own group starts
+    /// a child in the background; killing the group before the leader is waited for ends both.
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_process_group_is_killed_before_the_leader_is_reaped() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh");
+        let mut first = String::new();
+        BufReader::new(leader.stdout.take().expect("stdout")).read_line(&mut first).expect("the child's pid");
+        let grandchild: u32 = first.trim().parse().expect("a pid");
+        assert!(!process_gone(grandchild) && !process_gone(leader.id()));
+        // The leader is not waited for yet: its id, the group's id, is still its own.
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        let status = leader.wait().expect("wait");
+        assert!(!status.success(), "the leader was killed");
+        let start = std::time::Instant::now();
+        while !process_gone(grandchild) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the background child survived");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A group that is gone, and the ids that must never be signalled, are all fine.
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        assert_eq!(kill_group(0), Ok(()));
+        assert_eq!(kill_group(1), Ok(()));
+        assert_eq!(kill_group(u32::MAX), Ok(()));
+    }
+
+    /// A leader that has exited but is not yet waited for (a zombie) still holds the group: the
+    /// kill reaches what it left behind. This is the order `finish` relies on.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_whose_leader_has_exited_is_still_killed() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 >/dev/null 2>&1 & echo $!"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh");
+        let mut first = String::new();
+        let mut out = BufReader::new(leader.stdout.take().expect("stdout"));
+        out.read_line(&mut first).expect("the child's pid");
+        let grandchild: u32 = first.trim().parse().expect("a pid");
+        // The shell has exited (its output ended); it is a zombie until `wait`.
+        let mut rest = String::new();
+        let _ = out.read_line(&mut rest);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!process_gone(grandchild));
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        let _ = leader.wait();
+        let start = std::time::Instant::now();
+        while !process_gone(grandchild) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the background child survived");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     fn parked() -> Vec<CallMap> {
         vec![
@@ -1204,10 +1530,10 @@ mod tests {
     fn the_status_names_runs_without_content_and_controls_them() {
         let registry = Registry::default();
         let a = handle("haiku", None);
-        registry.insert_run(&a);
+        registry.insert_run(&a, None);
         let b = handle("sonnet", None);
         *b.parked() = None;
-        registry.insert_run(&b);
+        registry.insert_run(&b, None);
         let list = registry.snapshot();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].model, "haiku");
@@ -1248,11 +1574,11 @@ mod tests {
     fn an_evicted_run_is_evicted_once_and_its_follow_up_starts_afresh() {
         let registry = Registry::default();
         let older = handle("haiku", None);
-        registry.insert_run(&older);
+        registry.insert_run(&older, None);
         std::thread::sleep(Duration::from_millis(5));
         let newer = handle("haiku", None);
         *newer.parked() = Some(Parked { calls: vec![], since: Instant::now() });
-        registry.insert_run(&newer);
+        registry.insert_run(&newer, None);
         // The first eviction takes the longest parked run, the second the other one, the third
         // finds nothing: never the same run twice.
         assert!(registry.evict_longest_parked(None));
@@ -1264,7 +1590,7 @@ mod tests {
         // The eviction gave up the run's call ids: its follow-up starts a fresh run.
         let ok = results(&[("call_a", "A"), ("call_b", "B")]);
         let evicted = handle("haiku", None);
-        registry.insert_run(&evicted);
+        registry.insert_run(&evicted, None);
         registry.add_calls(&parked(), &evicted);
         assert!(registry.evict_longest_parked(None));
         assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
@@ -1291,7 +1617,7 @@ mod tests {
         assert!(matches!(continuation(&registry, &[], "haiku", None), Continuation::Fresh));
 
         let h = handle("haiku", Some("k"));
-        registry.insert_run(&h);
+        registry.insert_run(&h, None);
         registry.add_calls(&parked(), &h);
         let key = Secret::new("k".into());
         match continuation(&registry, &ok, "haiku", Some(&key)) {
@@ -1324,8 +1650,8 @@ mod tests {
         let registry = Registry::default();
         let mine = handle("haiku", Some("k"));
         let theirs = handle("haiku", Some("other"));
-        registry.insert_run(&mine);
-        registry.insert_run(&theirs);
+        registry.insert_run(&mine, None);
+        registry.insert_run(&theirs, None);
         let key = Secret::new("k".into());
         assert!(registry.evict_longest_parked(Some(&key)));
         let stranger = Secret::new("nobody".into());
@@ -1334,6 +1660,65 @@ mod tests {
         mine.parked().take();
         theirs.parked().take();
         assert!(!registry.evict_longest_parked(Some(&key)));
+    }
+
+    #[test]
+    fn a_keys_places_are_counted_with_the_runs_being_started() {
+        let registry = Registry::default();
+        let run = handle("haiku", Some("k"));
+        registry.insert_run(&run, None);
+        // The key `k1` (see `handle`) has one run: with a cap of 2 there is one more place, and
+        // it is gone as soon as it is taken, before any run is registered for it.
+        assert!(registry.take_place("k1", 2));
+        assert!(!registry.take_place("k1", 2), "a start in progress counts");
+        assert!(registry.take_place("other", 1), "another key has its own places");
+        registry.inner().give_back("k1");
+        assert!(registry.take_place("k1", 2), "a failed start gives its place back");
+        registry.inner().give_back("k1");
+        registry.inner().give_back("other");
+        assert!(registry.inner().starting.is_empty());
+        // Only this key's own waiting run is ended for it, never another key's.
+        let theirs = handle("haiku", Some("x"));
+        let mut meta = theirs.meta.clone();
+        meta.key_id = Some("k2".into());
+        let theirs = Arc::new(RunHandle {
+            run_id: "r-theirs".into(),
+            secret: Secret::new("s".into()),
+            model: "haiku".into(),
+            key: None,
+            tools: vec![],
+            mcp_tx: mpsc::channel(1).0,
+            follow_tx: mpsc::channel(1).0,
+            parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            abort: Notify::new(),
+            evict: Notify::new(),
+            evicted: AtomicBool::new(false),
+            meta,
+            started: Instant::now(),
+        });
+        registry.insert_run(&theirs, None);
+        assert!(registry.evict_longest_parked_of("nobody").is_none());
+        let ended = registry.evict_longest_parked_of("k1").expect("its own waiting run");
+        assert!(Arc::ptr_eq(&ended, &run));
+        assert!(theirs.parked().is_some() && !theirs.evicted.load(Ordering::SeqCst));
+        assert!(registry.evict_longest_parked_of("k1").is_none(), "nothing of k1 waits any more");
+        assert_eq!(registry.parked_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_run_it_ended() {
+        let registry = Arc::new(Registry::default());
+        let run = handle("haiku", None);
+        registry.insert_run(&run, None);
+        let soon = Instant::now() + Duration::from_millis(50);
+        assert!(!registry.gone(&run.run_id, soon).await, "still there at the deadline");
+        let (r, h) = (registry.clone(), run.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            r.remove_run(&h);
+        });
+        assert!(registry.gone(&run.run_id, Instant::now() + Duration::from_secs(5)).await);
+        assert!(registry.gone("never-there", Instant::now()).await);
     }
 
     #[test]

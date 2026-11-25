@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::admin::Client;
 use crate::config::{default_keys_path, default_state_dir};
-use crate::keys::{KeyFile, KeyOptions, KeyRecord, ROUTES};
+use crate::keys::{self, KeyFile, KeyOptions, KeyRecord, ROUTES};
 use crate::usage::History;
 
 /// The options every operator command takes.
@@ -56,7 +56,13 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
                 }
                 o.expires_days = Some(days);
             }
-            "--max-runs" => o.max_runs = Some(number(value("--max-runs")?, "--max-runs")? as usize),
+            "--max-runs" => {
+                let runs = number(value("--max-runs")?, "--max-runs")?;
+                if !(1..=1024).contains(&runs) {
+                    return Err("--max-runs is 1 to 1024".into());
+                }
+                o.max_runs = Some(runs as usize);
+            }
             "--models" => o.models = Some(list_of(value("--models")?)),
             "--routes" => o.routes = Some(list_of(value("--routes")?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag} (see --help)")),
@@ -230,11 +236,15 @@ pub fn usage_value(state_dir: &std::path::Path, days: usize) -> (Value, bool) {
         return (v["usage"].clone(), true);
     }
     let (history, _) = History::load(&state_dir.join("usage.json"));
-    (history.summary(days), false)
+    (history.summary(days, keys::now()), false)
 }
 
 pub fn usage_text(u: &Value) -> String {
-    let mut out = String::new();
+    let mut out = match u["days"].as_u64() {
+        Some(1) => "today (UTC)\n".to_string(),
+        Some(days) => format!("the last {days} days (UTC)\n"),
+        None => String::new(),
+    };
     let line = |name: &str, c: &Value| {
         let n = |k: &str| c[k].as_u64().unwrap_or(0);
         format!(
@@ -254,7 +264,7 @@ pub fn usage_text(u: &Value) -> String {
         ("by model", "by_model"),
         ("by route", "by_route"),
         ("by day", "by_day"),
-        ("by hour", "by_hour"),
+        ("by hour, the last 24 hours", "by_hour"),
     ] {
         out += &format!("{title}\n");
         for row in u[key].as_array().into_iter().flatten() {
@@ -318,12 +328,43 @@ fn shown_once(key: &crate::secret::Secret, label: &str, path: &std::path::Path) 
     )
 }
 
+/// The options of a new key, checked as far as they can be before the file is touched.
+pub fn key_options(o: &Opts) -> Result<KeyOptions, String> {
+    if let Some(routes) = &o.routes {
+        if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
+            return Err("routes are chat, responses, completions and messages".into());
+        }
+    }
+    Ok(KeyOptions {
+        expires: o.expires_days.map(|d| keys::now() + d * 86_400),
+        max_runs: o.max_runs,
+        models: o.models.clone(),
+        routes: o.routes.clone(),
+    })
+}
+
+/// Options that mean something only when a key is made; given with another command they are a
+/// mistake that must not pass in silence (`revoke phone --expires 1` revokes, it does not delay).
+fn no_key_options(o: &Opts, allow_expires: bool) -> Result<(), String> {
+    let given = [
+        ("--expires", o.expires_days.is_some() && !allow_expires),
+        ("--max-runs", o.max_runs.is_some()),
+        ("--models", o.models.is_some()),
+        ("--routes", o.routes.is_some()),
+    ];
+    match given.iter().find(|(_, set)| *set) {
+        Some((flag, _)) => Err(format!("{flag} is for `keys new`")),
+        None => Ok(()),
+    }
+}
+
 fn keys(o: &Opts) -> Result<String, String> {
     let path = o.keys_path()?;
-    let mut file = KeyFile::load(&path)?;
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["list"] | [] => {
+            no_key_options(o, false)?;
+            let file = KeyFile::load(&path)?;
             if o.json {
                 // The hashes and salts stay in the file.
                 let list: Vec<Value> = file
@@ -341,25 +382,15 @@ fn keys(o: &Opts) -> Result<String, String> {
             }
             Ok(file.keys.iter().map(|k| key_line(k) + "\n").collect())
         }
+        // Every change is made under the file's lock, on the file as it is at that moment.
         ["new", label] => {
-            if let Some(routes) = &o.routes {
-                if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
-                    return Err("routes are chat, responses, completions and messages".into());
-                }
-            }
-            let options = KeyOptions {
-                expires: o.expires_days.map(|d| crate::keys::now() + d * 86_400),
-                max_runs: o.max_runs,
-                models: o.models.clone(),
-                routes: o.routes.clone(),
-            };
-            let (key, _) = file.generate(label, options)?;
-            file.save(&path)?;
+            let options = key_options(o)?;
+            let (key, _) = keys::update(&path, |file| file.generate(label, options))?;
             Ok(shown_once(&key, label, &path) + tell_bridge(o))
         }
         ["revoke", name] => {
-            let record = file.revoke(name)?;
-            file.save(&path)?;
+            no_key_options(o, false)?;
+            let record = keys::update(&path, |file| file.revoke(name))?;
             Ok(format!(
                 "revoked {} ({}); its runs go on, its next request is refused\n{}",
                 record.label,
@@ -368,11 +399,23 @@ fn keys(o: &Opts) -> Result<String, String> {
             ))
         }
         ["rotate", name] => {
-            let (key, record) = file.rotate(name)?;
-            file.save(&path)?;
-            Ok(shown_once(&key, &record.label, &path) + "The old key is revoked.\n" + tell_bridge(o))
+            no_key_options(o, true)?;
+            let expires = o.expires_days.map(|d| keys::now() + d * 86_400);
+            let (key, record) = keys::update(&path, |file| file.rotate(name, expires))?;
+            let until = match record.expires {
+                Some(e) => format!("The new key expires {}.\n", date(e)),
+                None => String::new(),
+            };
+            Ok(shown_once(&key, &record.label, &path) + "The old key is revoked.\n" + &until + tell_bridge(o))
         }
-        _ => Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id>".into()),
+        ["prune"] => {
+            no_key_options(o, false)?;
+            let removed = keys::update(&path, |file| Ok(file.prune()))?;
+            Ok(format!("removed {removed} revoked keys from {}\n{}", path.display(), tell_bridge(o)))
+        }
+        _ => {
+            Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id> [--expires <days>], prune".into())
+        }
     }
 }
 
@@ -431,8 +474,18 @@ mod tests {
         let rotated = super::keys(&base(&["rotate", "phone"])).unwrap();
         let new_key = rotated.lines().next().unwrap().to_string();
         assert_ne!(new_key, key);
+        // Options of a new key given to another command are refused, and nothing is changed.
+        assert!(super::keys(&base(&["revoke", "phone", "--expires", "3"])).unwrap_err().contains("keys new"));
+        assert!(super::keys(&base(&["rotate", "phone", "--max-runs", "3"])).is_err());
+        assert!(parse_opts(vec!["--max-runs".into(), "0".into()]).is_err());
+        let with_expiry = super::keys(&base(&["rotate", "phone", "--expires", "30"])).unwrap();
+        assert!(with_expiry.contains("The new key expires 20"), "{with_expiry}");
         assert!(super::keys(&base(&["revoke", "phone"])).unwrap().contains("revoked phone"));
         assert!(super::keys(&base(&["revoke", "phone"])).is_err());
+        // Three keys of that label were revoked by now; pruning takes them out.
+        assert!(super::keys(&base(&["prune"])).unwrap().starts_with("removed 3 revoked keys"));
+        assert!(super::keys(&base(&["list"])).unwrap().starts_with("no keys in"));
+        assert!(super::keys(&base(&["new", "key-file"])).is_err(), "one of the bridge's own names");
         assert!(super::keys(&base(&["new", "x", "--routes", "admin"])).is_err());
         assert!(super::keys(&base(&["frobnicate"])).is_err());
         // Usage with no bridge reads the (missing) file: zeros.

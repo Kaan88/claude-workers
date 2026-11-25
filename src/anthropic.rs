@@ -235,7 +235,6 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             return Err(Refusal::TooManyMessages);
         }
     }
-    openai::fold_text_after_results(&mut messages);
     openai::check_conversation(&messages, limits)?;
     let (tools, choice) = match choice {
         None => (Vec::new(), Choice::Auto),
@@ -524,10 +523,13 @@ mod tests {
                 {"type": "text", "text": "<system-reminder>note</system-reminder>"}]}],
             "tools": [{"name": "t", "input_schema": {"type": "object"}}]});
         let req = parse(in_result).unwrap();
-        let results = req.trailing_results();
+        // The text beside the result is a message of its own as the request is read ...
+        assert!(req.trailing_results().is_empty());
+        assert!(matches!(req.messages.last(), Some(Message::User(c)) if c.text().contains("system-reminder")));
+        // ... and, being a reminder of the client's, goes with the result when a run waits for it.
+        let Some(openai::AfterResults::Reminders(results)) = req.after_results() else { panic!("reminders") };
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].images.len(), 1);
-        // The text beside the result goes with it, so the results are still the conversation's end.
         assert_eq!(
             results[0].text,
             format!("the picture{}<system-reminder>note</system-reminder>", openai::SENT_WITH_RESULTS)

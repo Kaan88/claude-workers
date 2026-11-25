@@ -436,6 +436,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ratatui",
+ "rustix",
  "serde_json",
  "sha2",
  "subtle",

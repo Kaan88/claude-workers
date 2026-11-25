@@ -7,8 +7,11 @@
 //! enough because the secret is 256 random bits, not a password.
 //!
 //! The file is JSON, at most 1 MiB and 1000 keys, written atomically (a temporary file renamed
-//! over it) and, on Unix, with mode 600; a file others can read or write is refused. The keys of
-//! `--key-file` and `KWEB_BRIDGE_KEY` keep working beside it, unnamed.
+//! over it) and, on Unix, with mode 600; a file others can read or write, or that belongs to
+//! another user, is refused. Every change is made under a lock file beside it ([`update`]), so two
+//! commands at once (or the panel and a command) cannot lose each other's change: a revoke is
+//! never undone by a write that started before it. The keys of `--key-file` and
+//! `KWEB_BRIDGE_KEY` keep working beside it, unnamed.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -80,6 +83,12 @@ impl Identity {
     }
 }
 
+/// The most runs at once of a named key that was given no limit of its own: half the bridge's
+/// (at least one), so that one client cannot take every slot and a second one always finds room.
+pub fn default_key_runs(max_runs: usize) -> usize {
+    (max_runs / 2).max(1)
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -97,6 +106,24 @@ pub fn valid_label(label: &str) -> bool {
         && label.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-@".contains(&b))
         && !label.starts_with(' ')
         && !label.ends_with(' ')
+}
+
+/// The labels the bridge uses itself in its log and usage (`key=key-file`, the self-test's runs).
+pub const RESERVED_LABELS: [&str; 4] = ["key-file", "none", "admin", "-"];
+
+/// Why a new key may not have this label, if it may not: one of the bridge's own names, or eight
+/// hex digits, which is what a key's id looks like (`revoke <label|id>` must not be ambiguous).
+fn new_label_refusal(label: &str) -> Option<&'static str> {
+    if !valid_label(label) {
+        return Some("a label is 1 to 64 letters, digits, spaces, '.', '_', '-' or '@'");
+    }
+    if RESERVED_LABELS.iter().any(|r| r.eq_ignore_ascii_case(label)) {
+        return Some("this label is one of the bridge's own names (key-file, none, admin); choose another");
+    }
+    if label.len() == 8 && label.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("a label of eight hex digits would look like a key's id; choose another");
+    }
+    None
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -130,14 +157,19 @@ pub enum Check {
 impl KeyFile {
     /// A new key with this label; the key itself is returned once and kept nowhere.
     pub fn generate(&mut self, label: &str, options: KeyOptions) -> Result<(Secret, KeyRecord), String> {
-        if !valid_label(label) {
-            return Err("a label is 1 to 64 letters, digits, spaces, '.', '_', '-' or '@'".into());
+        if let Some(why) = new_label_refusal(label) {
+            return Err(why.into());
         }
+        self.add(label, options)
+    }
+
+    /// A new key with a label that was checked (or that an older file already holds).
+    fn add(&mut self, label: &str, options: KeyOptions) -> Result<(Secret, KeyRecord), String> {
         if self.keys.iter().any(|k| k.label == label && k.revoked.is_none()) {
             return Err("a key with this label exists; revoke it or rotate it".into());
         }
         if self.keys.len() >= MAX_KEYS {
-            return Err("the keys file is full (1000 keys); remove revoked ones".into());
+            return Err(FULL.into());
         }
         check_options(&options)?;
         let rand = |n| random_hex(n).map_err(|e| e.to_string());
@@ -163,9 +195,15 @@ impl KeyFile {
         Ok((Secret::new(format!("kweb_{id}_{secret}")), record))
     }
 
-    /// The live (not revoked) key with this label or id.
+    /// The live (not revoked) key with this id, or else with this label. The id wins, so a
+    /// label that an older file allowed to look like an id cannot take another key's place.
     fn find_live(&mut self, name: &str) -> Option<&mut KeyRecord> {
-        self.keys.iter_mut().find(|k| k.revoked.is_none() && (k.label == name || k.id == name))
+        let at = self
+            .keys
+            .iter()
+            .position(|k| k.revoked.is_none() && k.id == name)
+            .or_else(|| self.keys.iter().position(|k| k.revoked.is_none() && k.label == name))?;
+        self.keys.get_mut(at)
     }
 
     /// Revokes the key named by label or id. Its runs go on; its next request is refused.
@@ -176,12 +214,33 @@ impl KeyFile {
     }
 
     /// A new key in place of the one named, with the same label and limits; the old one is
-    /// revoked.
-    pub fn rotate(&mut self, name: &str) -> Result<(Secret, KeyRecord), String> {
-        let old = self.revoke(name)?;
-        let options =
-            KeyOptions { expires: old.expires, max_runs: old.max_runs, models: old.models, routes: old.routes };
-        self.generate(&old.label, options)
+    /// revoked. `expires`: a new expiry (Unix seconds) for the new key. Without one the old
+    /// expiry is kept while it lies ahead; a key that has already expired is not rotated into
+    /// another dead key: that is refused, and the caller is told to give an expiry or make a new
+    /// key. On an error nothing has changed.
+    pub fn rotate(&mut self, name: &str, expires: Option<u64>) -> Result<(Secret, KeyRecord), String> {
+        let at = now();
+        let old = self.find_live(name).ok_or("no live key has this label or id")?.clone();
+        let expires = match (expires, old.expires) {
+            (Some(new), _) => Some(new),
+            (None, Some(e)) if e <= at => return Err(EXPIRED.into()),
+            (None, kept) => kept,
+        };
+        if self.keys.len() >= MAX_KEYS {
+            return Err(FULL.into());
+        }
+        let options = KeyOptions { expires, max_runs: old.max_runs, models: old.models, routes: old.routes };
+        check_options(&options)?;
+        self.revoke(&old.id)?;
+        self.add(&old.label, options)
+    }
+
+    /// Removes the revoked keys from the file; returns how many. (A removed key's requests are
+    /// refused as before; only the log no longer names its label.)
+    pub fn prune(&mut self) -> usize {
+        let before = self.keys.len();
+        self.keys.retain(|k| k.revoked.is_none());
+        before - self.keys.len()
     }
 
     /// Checks a presented key: one hash, compared in constant time.
@@ -230,17 +289,10 @@ impl KeyFile {
 
     /// Reads the file; a missing file is an empty one.
     pub fn load(path: &Path) -> Result<KeyFile, String> {
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KeyFile::default()),
-            Err(_) => return Err("the keys file cannot be read".into()),
-        };
-        check_private(&meta, "the keys file")?;
-        if !meta.is_file() || meta.len() > MAX_FILE {
-            return Err("the keys file is not a file of at most 1 MiB".into());
+        match read_private(path, "the keys file", MAX_FILE)? {
+            Some(text) => KeyFile::from_json(&text),
+            None => Ok(KeyFile::default()),
         }
-        let text = std::fs::read_to_string(path).map_err(|_| "the keys file cannot be read".to_string())?;
-        KeyFile::from_json(&text)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -248,6 +300,10 @@ impl KeyFile {
             .map_err(|_| "the keys file cannot be written".to_string())
     }
 }
+
+const FULL: &str = "the keys file is full (1000 keys); `kweb-bridge keys prune` removes the revoked ones";
+const EXPIRED: &str = "this key has expired, and a new key with the same expiry would be dead at once; \
+     rotate it with --expires <days>, or revoke it and make a new key";
 
 fn check_options(o: &KeyOptions) -> Result<(), String> {
     if o.max_runs.is_some_and(|n| n == 0 || n > 1024) {
@@ -325,17 +381,102 @@ fn record_of(v: &Value) -> Result<KeyRecord, String> {
     Ok(record)
 }
 
-/// Refuses, on Unix, a file that group or others may read or write.
+/// Refuses, on Unix, a file that group or others may read or write, or that another user owns
+/// (root's files are taken: root can read everything anyway).
 pub fn check_private(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(format!("{what} is open to group or others; chmod 600 it"));
+        }
+        let me = rustix::process::getuid().as_raw();
+        if meta.uid() != me && meta.uid() != 0 {
+            return Err(format!("{what} belongs to another user"));
         }
     }
     let _ = (meta, what);
     Ok(())
+}
+
+/// Reads a private file of at most `max` bytes; none when it does not exist. The file is opened
+/// once and checked through that handle (its owner, its mode, that it is a plain file, its size),
+/// so what is checked is what is read: a link swapped between the check and the read changes
+/// nothing, and a link is judged by the file it leads to.
+pub fn read_private(path: &Path, what: &str, max: u64) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("{what} cannot be read")),
+    };
+    let meta = file.metadata().map_err(|_| format!("{what} cannot be read"))?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(format!("{what} is not a file of at most {max} bytes"));
+    }
+    check_private(&meta, what)?;
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text).map_err(|_| format!("{what} cannot be read"))?;
+    if text.len() as u64 > max {
+        return Err(format!("{what} is not a file of at most {max} bytes"));
+    }
+    Ok(Some(text))
+}
+
+/// How long a command waits for another one that is changing the same file.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// A lock held on a lock file; released when dropped (or when the process ends, however it ends).
+#[derive(Debug)]
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+/// Opens (and makes, mode 600 on Unix) a lock file and takes it. `wait`: how long to wait for
+/// another holder; none: not at all. `Ok(None)`: another process or thread holds it.
+pub fn lock_file(path: &Path, wait: Option<Duration>) -> Result<Option<FileLock>, String> {
+    let cannot = || "the lock file cannot be made".to_string();
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        make_private_dir(dir).map_err(|_| cannot())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|_| cannot())?;
+    let until = std::time::Instant::now() + wait.unwrap_or_default();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(FileLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= until {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Err("the lock file cannot be locked".into()),
+        }
+    }
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    path.with_file_name(format!("{name}.lock"))
+}
+
+/// Changes the keys file: under its lock, reads it, lets `change` work on it and, when that
+/// succeeds, writes it back. Every writer goes through here, in this process and in others, so a
+/// change is always made to the file as it is now, never to an older copy.
+pub fn update<T>(path: &Path, change: impl FnOnce(&mut KeyFile) -> Result<T, String>) -> Result<T, String> {
+    let _lock = lock_file(&lock_path(path), Some(LOCK_WAIT))?
+        .ok_or("another command is changing the keys file; try again in a moment")?;
+    let mut file = KeyFile::load(path)?;
+    let out = change(&mut file)?;
+    file.save(path)?;
+    Ok(out)
 }
 
 /// Writes a file atomically (a temporary file in the same directory, renamed over it), mode 600
@@ -381,6 +522,36 @@ pub fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// Makes sure a directory of the bridge's own (the state directory) is private. It is made when
+/// missing (mode 700 on Unix). On Unix an existing one must belong to this user, and one that
+/// group or others can enter is closed to them (mode 700) when it is plainly the bridge's own
+/// (named `kweb-bridge`); any other loose directory is refused rather than changed, since it may
+/// be shared on purpose. The note says what was changed. On Windows nothing is checked here: a
+/// directory under the user's profile is private by its inherited permissions (see `admin`).
+pub fn private_dir(dir: &Path) -> Result<Option<String>, String> {
+    make_private_dir(dir).map_err(|_| "cannot make the state directory (see --state-dir)".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(dir).map_err(|_| "the state directory cannot be read".to_string())?;
+        if !meta.is_dir() {
+            return Err("the state directory is not a directory (see --state-dir)".into());
+        }
+        if meta.uid() != rustix::process::getuid().as_raw() {
+            return Err("the state directory belongs to another user; give --state-dir a directory of your own".into());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            let ours = dir.file_name().is_some_and(|n| n == "kweb-bridge");
+            let closed = ours && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok();
+            if !closed {
+                return Err("the state directory is open to group or others; chmod 700 it (see --state-dir)".into());
+            }
+            return Ok(Some("the state directory was open to group or others; it is now mode 700".into()));
+        }
+    }
+    Ok(None)
+}
+
 /// The keys a running bridge checks: the unnamed ones of `--key-file` / `KWEB_BRIDGE_KEY`, and
 /// the keys file when there is one, reloaded when it changes.
 #[derive(Debug)]
@@ -395,7 +566,8 @@ pub struct KeyStore {
 /// What a request's presented keys come to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
-    Ok(Identity),
+    /// With the place of the presented key that was right (the request's first or second).
+    Ok(Identity, usize),
     /// A key was sent and is wrong; the label when it named a key of the file.
     Wrong(Option<String>),
     Missing,
@@ -432,7 +604,7 @@ impl KeyStore {
     /// Checks the presented keys; any one that is right lets the request in.
     pub fn check(&self, presented: &[&[u8]]) -> Auth {
         if !self.required() {
-            return Auth::Ok(Identity::anonymous("none"));
+            return Auth::Ok(Identity::anonymous("none"), 0);
         }
         if presented.is_empty() {
             return Auth::Missing;
@@ -440,12 +612,12 @@ impl KeyStore {
         let file = self.file();
         let at = now();
         let mut named = None;
-        for p in presented {
+        for (i, p) in presented.iter().enumerate() {
             if crate::auth::any_matches(&self.plain, p) {
-                return Auth::Ok(Identity::anonymous("key-file"));
+                return Auth::Ok(Identity::anonymous("key-file"), i);
             }
             match file.check(p, at) {
-                Check::Valid(identity) => return Auth::Ok(identity),
+                Check::Valid(identity) => return Auth::Ok(identity, i),
                 Check::Refused(label) => named = Some(label),
                 Check::Unknown => {}
             }
@@ -518,7 +690,7 @@ mod tests {
         };
         let (old, _) = file.generate("laptop", options.clone()).unwrap();
         assert!(file.generate("laptop", KeyOptions::default()).is_err(), "labels of live keys are unique");
-        let (new, record) = file.rotate("laptop").unwrap();
+        let (new, record) = file.rotate("laptop", None).unwrap();
         assert_eq!(record.max_runs, Some(1));
         assert_eq!(record.routes, options.routes);
         assert_eq!(file.check(old.expose().as_bytes(), now()), Check::Refused("laptop".into()));
@@ -550,18 +722,18 @@ mod tests {
         let plain = Secret::new("p".repeat(40));
         let store = KeyStore::new(vec![plain.clone()], Some(path.clone())).unwrap();
         assert!(store.required());
-        assert!(matches!(store.check(&[a.expose().as_bytes()]), Auth::Ok(i) if i.label == "a"));
-        assert!(matches!(store.check(&[b"x", plain.expose().as_bytes()]), Auth::Ok(i) if i.label == "key-file"));
+        assert!(matches!(store.check(&[a.expose().as_bytes()]), Auth::Ok(i, 0) if i.label == "a"));
+        assert!(matches!(store.check(&[b"x", plain.expose().as_bytes()]), Auth::Ok(i, 1) if i.label == "key-file"));
         assert_eq!(store.check(&[]), Auth::Missing);
         assert_eq!(store.check(&[b"nope"]), Auth::Wrong(None));
         // A new key is seen after a reload; a broken file keeps the old keys.
         let (b, _) = file.generate("b", KeyOptions::default()).unwrap();
         file.save(&path).unwrap();
         assert!(store.reload(true).unwrap());
-        assert!(matches!(store.check(&[b.expose().as_bytes()]), Auth::Ok(_)));
+        assert!(matches!(store.check(&[b.expose().as_bytes()]), Auth::Ok(..)));
         std::fs::write(&path, "{broken").unwrap();
         assert!(store.reload(true).is_err());
-        assert!(matches!(store.check(&[b.expose().as_bytes()]), Auth::Ok(_)));
+        assert!(matches!(store.check(&[b.expose().as_bytes()]), Auth::Ok(..)));
         // Revoked: refused on the next check, with its label.
         file.revoke("b").unwrap();
         file.save(&path).unwrap();
@@ -571,7 +743,148 @@ mod tests {
         // No key at all: everyone is let in, unnamed.
         let open = KeyStore::new(vec![], None).unwrap();
         assert!(!open.required());
-        assert!(matches!(open.check(&[]), Auth::Ok(i) if i.label == "none"));
+        assert!(matches!(open.check(&[]), Auth::Ok(i, _) if i.label == "none"));
+    }
+
+    #[test]
+    fn labels_ids_expiry_and_pruning() {
+        let mut file = KeyFile::default();
+        // The bridge's own names and anything that looks like an id are no labels for a new key.
+        for bad in ["key-file", "None", "admin", "-", "deadbeef", "0123ABCD"] {
+            assert!(file.generate(bad, KeyOptions::default()).is_err(), "{bad}");
+        }
+        assert!(file.generate("deadbeef1", KeyOptions::default()).is_ok());
+        // An older file may hold a label that is another key's id: the id wins.
+        let (_, first) = file.generate("first", KeyOptions::default()).unwrap();
+        let (_, second) = file.add(&first.id, KeyOptions::default()).unwrap();
+        assert_eq!(file.revoke(&first.id).unwrap().id, first.id);
+        assert_eq!(file.revoke(&first.id).unwrap().id, second.id, "then the label");
+        // An expired key is not rotated into a dead one; a new expiry is taken; nothing changes
+        // on the refusal.
+        let past = KeyOptions { expires: Some(now() - 10), ..KeyOptions::default() };
+        let (_, old) = file.generate("old", past).unwrap();
+        let before = file.clone();
+        assert!(file.rotate("old", None).unwrap_err().contains("--expires"));
+        assert_eq!(file, before);
+        let later = now() + 3600;
+        let (key, new) = file.rotate("old", Some(later)).unwrap();
+        assert!(matches!(file.check(key.expose().as_bytes(), now()), Check::Valid(_)));
+        assert_eq!(new.expires, Some(later));
+        assert!(file.keys.iter().any(|k| k.id == old.id && k.revoked.is_some()));
+        // A key that is still valid keeps its expiry.
+        let ahead = now() + 7200;
+        file.generate("soon", KeyOptions { expires: Some(ahead), ..KeyOptions::default() }).unwrap();
+        assert_eq!(file.rotate("soon", None).unwrap().1.expires, Some(ahead));
+        // Pruning removes the revoked keys and nothing else.
+        let live = file.keys.iter().filter(|k| k.revoked.is_none()).count();
+        let revoked = file.keys.len() - live;
+        assert!(revoked >= 4);
+        assert_eq!(file.prune(), revoked);
+        assert_eq!(file.keys.len(), live);
+        assert_eq!(file.prune(), 0);
+    }
+
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("kweb-keys-lock-{}", random_hex(6).unwrap()));
+        let path = dir.join("keys.json");
+        update(&path, |f| f.generate("victim", KeyOptions::default()).map(|_| ())).unwrap();
+        // Sixteen writers at once, each making its own key, and one of them revoking first: with
+        // a plain read-change-write most of these would overwrite one another.
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    if i == 7 {
+                        update(&path, |f| f.revoke("victim").map(|_| ())).unwrap();
+                    }
+                    update(&path, |f| f.generate(&format!("writer-{i}"), KeyOptions::default()).map(|_| ())).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let file = KeyFile::load(&path).unwrap();
+        assert_eq!(file.keys.len(), 17);
+        for i in 0..16 {
+            assert!(file.keys.iter().any(|k| k.label == format!("writer-{i}")), "writer {i} was lost");
+        }
+        assert!(file.keys.iter().any(|k| k.label == "victim" && k.revoked.is_some()), "the revoke was undone");
+        // A change that fails writes nothing, and the lock is free again afterwards.
+        assert!(update(&path, |f| f.revoke("nobody").map(|_| ())).is_err());
+        assert_eq!(KeyFile::load(&path).unwrap(), file);
+        // While one holds the lock, another does not get it; once it is dropped, it does.
+        let held = lock_file(&lock_path(&path), None).unwrap().expect("free");
+        assert!(lock_file(&lock_path(&path), None).unwrap().is_none());
+        drop(held);
+        assert!(lock_file(&lock_path(&path), None).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_others_can_read_is_refused_through_a_link_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kweb-keys-mode-{}", random_hex(6).unwrap()));
+        let path = dir.join("keys.json");
+        KeyFile::default().save(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(KeyFile::load(&path).is_ok());
+        // A link is judged by the file it leads to.
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(KeyFile::load(&link).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(KeyFile::load(&path).unwrap_err().contains("chmod 600"));
+        assert!(KeyFile::load(&link).unwrap_err().contains("chmod 600"));
+        // Not a plain file.
+        assert!(KeyFile::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_key_without_a_limit_gets_half_the_slots() {
+        assert_eq!(default_key_runs(8), 4);
+        assert_eq!(default_key_runs(3), 1);
+        assert_eq!(default_key_runs(1), 1);
+        assert_eq!(default_key_runs(0), 1);
+        assert_eq!(default_key_runs(1024), 512);
+    }
+
+    #[test]
+    fn the_state_directory_is_made_private() {
+        let base = std::env::temp_dir().join(format!("kweb-state-{}", random_hex(6).unwrap()));
+        let dir = base.join("kweb-bridge");
+        assert_eq!(private_dir(&dir), Ok(None));
+        assert!(dir.is_dir());
+        assert_eq!(private_dir(&dir), Ok(None), "an existing private directory is fine");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            // The bridge's own directory, opened up: closed again, and said.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(private_dir(&dir).unwrap().unwrap().contains("700"));
+            assert_eq!(mode(&dir), 0o700);
+            // Any other loose directory is refused, not changed.
+            let shared = base.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
+            assert!(private_dir(&shared).unwrap_err().contains("chmod 700"));
+            assert_eq!(mode(&shared), 0o750);
+            // A file is no directory.
+            let file = base.join("file");
+            std::fs::write(&file, "x").unwrap();
+            assert!(private_dir(&file).is_err());
+            // Somebody else's directory (the root directory is root's) is refused.
+            if rustix::process::getuid().as_raw() != 0 {
+                assert!(private_dir(Path::new("/")).unwrap_err().contains("another user"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -90,6 +90,10 @@ fn named_keys_admin_channel_and_operator_commands() {
         &json!({"model": "haiku", "max_tokens": 50, "messages": [user("Say hello")]}),
     );
     assert_eq!(refused.status, 403, "the phone's key is for chat and responses only");
+    // Counting tokens is part of the Messages route: the same key may not do that either.
+    let count = json!({"model": "haiku", "messages": [user("Say hello")]}).to_string();
+    assert_eq!(bridge.request("POST", "/v1/messages/count_tokens", Some(&phone), Some(&count)).status, 403);
+    assert_eq!(bridge.request("POST", "/v1/messages/count_tokens/", Some(&phone), Some(&count)).status, 403);
     assert_eq!(bridge.chat(Some(&laptop), &hello()).status, 403, "the laptop's key is for sonnet only");
     let start = Instant::now();
     while !bridge.log().contains("key=phone") {
@@ -112,6 +116,40 @@ fn named_keys_admin_channel_and_operator_commands() {
 
     let (ok, out, _) = ctl(&["usage"], &keys, &state);
     assert!(ok && out.contains("from the running bridge") && out.contains("phone"), "{out}");
+    // Refused requests are counted too, as errors: the phone's on the Messages route (before its
+    // model was read, so under the model "-") and the laptop's for a model it may not name.
+    let (ok, out, _) = ctl(&["usage", "--json", "--days", "1"], &keys, &state);
+    assert!(ok, "{out}");
+    let usage: Value = serde_json::from_str(&out).unwrap();
+    let row = |list: &str, name: &str| {
+        usage[list].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap_or(Value::Null)
+    };
+    assert_eq!(
+        (row("by_key", "phone")["requests"].as_u64(), row("by_key", "phone")["errors"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        (row("by_key", "laptop")["requests"].as_u64(), row("by_key", "laptop")["errors"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(row("by_model", "-")["errors"], 1);
+    assert_eq!(usage["total"]["runs"], 1, "only the phone's hello started a run");
+
+    // The state directory belongs to this bridge: a second one with the same directory refuses
+    // to start, and the first goes on untouched.
+    let (code, said) = start_fails(&["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()], None);
+    assert_ne!(code, Some(0));
+    assert!(said.contains("another bridge is running with this state directory"), "{said}");
+    assert!(ctl(&["status"], &keys, &state).0, "the first bridge still answers");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&state), 0o700);
+        assert_eq!(mode(&state.join("admin.sock")), 0o600);
+        assert_eq!(mode(&state.join("admin.json")), 0o600);
+        assert_eq!(mode(&state.join("bridge.lock")), 0o600);
+    }
 
     // Revoking takes effect at once, without a restart.
     let (ok, out, _) = ctl(&["keys", "revoke", "phone"], &keys, &state);
@@ -124,6 +162,19 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
     let (_, list, _) = ctl(&["keys", "list"], &keys, &state);
     assert!(list.contains("revoked") && list.contains("tablet") && !list.contains(&tablet));
+    // A rotated key works, the one before it does not; pruning takes the revoked ones out.
+    let (ok, out, err) = ctl(&["keys", "rotate", "tablet", "--expires", "30"], &keys, &state);
+    assert!(ok && out.contains("The old key is revoked") && out.contains("The new key expires"), "{out}{err}");
+    let old_tablet = tablet;
+    let tablet = out.lines().next().unwrap().to_string();
+    assert_eq!(bridge.chat(Some(&old_tablet), &hello()).status, 401);
+    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
+    let (ok, out, _) = ctl(&["keys", "prune"], &keys, &state);
+    assert!(ok && out.starts_with("removed 2 revoked keys"), "{out}");
+    let (_, list, _) = ctl(&["keys", "list"], &keys, &state);
+    assert!(!list.contains("revoked") && list.contains("tablet") && list.contains("laptop"), "{list}");
+    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
+    assert_eq!(bridge.chat(Some(&old_tablet), &hello()).status, 401, "a pruned key is still refused");
 
     // Live limits change through the channel and are checked as on the command line.
     let client = kweb_bridge::admin::Client::new(&state).unwrap();
@@ -133,6 +184,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert!(client.call(json!({"cmd": "drain", "on": true})).is_ok());
     assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");
     assert!(client.call(json!({"cmd": "drain", "on": false})).is_ok());
+    assert_eq!(client.call(json!({"cmd": "evict", "run": 5})).unwrap_err(), "run must be a run id");
     let logs = client.call(json!({"cmd": "logs", "after": 0})).unwrap();
     assert!(logs["lines"].as_array().unwrap().iter().any(|l| l[1].as_str().unwrap_or("").contains("key=tablet")));
 
@@ -151,5 +203,130 @@ fn named_keys_admin_channel_and_operator_commands() {
     let (ok, _, err) = ctl(&["status"], &keys, &state);
     // After a kill the admin file is left behind; the command still says plainly that none runs.
     assert!(!ok && (err.contains("no bridge") || err.contains("does not answer")), "{err}");
+    let _ = std::fs::remove_dir_all(files);
+}
+
+/// A named key's own limit: at it, the key's own longest-waiting run is ended for the new
+/// request (as the app needs: it stops a chat by never sending the tool results), a run of
+/// another key is never touched, and a key whose runs are all at work is refused. A key without
+/// a limit of its own may have half the bridge's runs.
+#[test]
+fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
+    let files = unique_dir();
+    let (keys, state) = (files.join("keys.json"), files.join("state"));
+    let key = |args: &[&str]| {
+        let mut all = vec!["keys", "new"];
+        all.extend(args);
+        let (ok, out, err) = ctl(&all, &keys, &files.join("unused-state"));
+        assert!(ok, "{err}");
+        out.lines().next().unwrap().to_string()
+    };
+    let phone = key(&["phone", "--max-runs", "1"]);
+    let desk = key(&["desk", "--max-runs", "1"]);
+    let free = key(&["free"]);
+    let bridge = Bridge::start(
+        json!({"scenarios": [
+            {"when": "Find my invoices", "steps": two_tool_steps()},
+            {"when": "Say hello", "steps": [{"text": "Hello."}]},
+            {"when": "Work a while", "steps": [{"text": "Working. "}, {"sleep_ms": 3000}, {"text": "Done."}]},
+        ]}),
+        &["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap(), "--max-runs", "4"],
+        None,
+    );
+    let ask = json!({"model": "haiku", "messages": [user("Find my invoices")], "tools": tools()});
+    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let runs_of = |label: &str| {
+        let status = client.call(json!({"cmd": "status"})).unwrap();
+        status["runs"].as_array().unwrap().iter().filter(|r| r["key"] == label).count()
+    };
+    assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["slots"]["per_key_default"], 2);
+
+    // The phone and the desk each leave a run waiting for tool results.
+    let phone_first = bridge.chat(Some(&phone), &ask);
+    assert_eq!(phone_first.status, 200, "{}", phone_first.body);
+    let desk_first = bridge.chat(Some(&desk), &ask);
+    assert_eq!(desk_first.status, 200);
+    assert_eq!((runs_of("phone"), runs_of("desk")), (1, 1));
+    // The phone asks something new, at its limit of one: its own waiting run makes room.
+    let again = bridge.chat(Some(&phone), &hello());
+    assert_eq!(again.status, 200, "{}", again.body);
+    let start = Instant::now();
+    while !bridge.log().contains("needed its slot (key phone") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", bridge.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The desk's waiting run was not touched: its results still continue that same run.
+    assert_eq!(runs_of("desk"), 1);
+    let follow =
+        follow_up(&[user("Find my invoices")], &calls_of_whole(&desk_first.json()), &[(0, "A"), (1, "B")], false);
+    let continued = bridge.chat(Some(&desk), &follow);
+    assert_eq!(continued.status, 200, "{}", continued.body);
+    let text = continued.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    assert!(text.starts_with("search_mail=A;list_folders=B;"), "{text}");
+    assert!(!bridge.log().contains("(key desk, chat)") || !bridge.log().contains("needed its slot (key desk"));
+
+    // A key whose one run is at work, not waiting: the second request is refused, to try again.
+    std::thread::scope(|scope| {
+        let busy =
+            scope.spawn(|| bridge.chat(Some(&phone), &json!({"model": "haiku", "messages": [user("Work a while")]})));
+        let start = Instant::now();
+        while runs_of("phone") == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let refused = bridge.chat(Some(&phone), &hello());
+        assert_eq!(refused.status, 429, "{}", refused.body);
+        assert!(refused.json()["error"]["message"].as_str().unwrap().contains("this key has as many runs"));
+        // Another key is not held up by that.
+        assert_eq!(bridge.chat(Some(&desk), &hello()).status, 200);
+        let done = busy.join().unwrap();
+        assert_eq!(done.json()["choices"][0]["message"]["content"], "Working. Done.");
+    });
+
+    // A key without a limit of its own: half of the bridge's four runs. Two wait; the third
+    // request ends the one that has waited longest and is answered.
+    assert_eq!(bridge.chat(Some(&free), &ask).status, 200);
+    assert_eq!(bridge.chat(Some(&free), &ask).status, 200);
+    assert_eq!(runs_of("free"), 2);
+    assert_eq!(bridge.chat(Some(&free), &hello()).status, 200);
+    assert_eq!(runs_of("free"), 1, "one of its two waiting runs made room, the other still waits");
+    // Many at once never take the key over its limit.
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..6).map(|_| scope.spawn(|| bridge.chat(Some(&free), &ask).status)).collect();
+        let codes: Vec<u16> = all.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(codes.iter().all(|c| *c == 200 || *c == 429), "{codes:?}");
+    });
+    assert!(runs_of("free") <= 2, "{}", runs_of("free"));
+    assert_eq!(runs_of("phone"), 0);
+    bridge.stop();
+    let _ = std::fs::remove_dir_all(files);
+}
+
+/// On Unix the state directory must be the user's own and closed to others before the admin
+/// socket is made in it.
+#[cfg(unix)]
+#[test]
+fn a_loose_state_directory_is_closed_or_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = unique_dir();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // Somebody's shared directory: refused, and left as it is.
+    let shared = files.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, said) = start_fails(&["--state-dir", shared.to_str().unwrap()], None);
+    assert_ne!(code, Some(0));
+    assert!(said.contains("open to group or others; chmod 700 it"), "{said}");
+    assert_eq!(mode(&shared), 0o755);
+    assert!(!shared.join("admin.sock").exists());
+    // The bridge's own directory, opened up: closed again, and said in the log.
+    let own = files.join("kweb-bridge");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bridge = Bridge::start(json!({"scenarios": []}), &["--state-dir", own.to_str().unwrap()], None);
+    assert_eq!(mode(&own), 0o700);
+    assert_eq!(mode(&own.join("admin.sock")), 0o600);
+    let log = bridge.stop();
+    assert!(log.contains("it is now mode 700"), "{log}");
     let _ = std::fs::remove_dir_all(files);
 }

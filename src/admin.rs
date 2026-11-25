@@ -1,10 +1,18 @@
 //! The admin channel: how `kweb-bridge tui`, `status` and `usage` talk to a running bridge.
 //!
 //! It is reachable only from the bridge's own machine and user: on Unix a socket
-//! `<state-dir>/admin.sock` (the directory mode 700, the socket mode 600); on Windows a listener
-//! on 127.0.0.1 with a random port. Either way every request carries a random token from
-//! `<state-dir>/admin.json` (mode 600 on Unix; on Windows the user's own profile directory),
-//! compared in constant time. The token is made anew at each start.
+//! `<state-dir>/admin.sock` (made inside the directory, which is the user's own and mode 700
+//! before the socket exists; the socket itself mode 600); on Windows a listener on 127.0.0.1
+//! with a random port. Either way every request carries a random token from
+//! `<state-dir>/admin.json` (mode 600 on Unix; on Windows restricted to the user's account with
+//! `icacls` before the token is written into it), compared in constant time. The token is made
+//! anew at each start.
+//!
+//! A connection that has not yet shown the token is bounded apart from the others: it has a few
+//! seconds for its first line, a line that is not JSON or carries a wrong token ends it at once,
+//! and such connections have their own small number of places, so they cannot take the places of
+//! the operator's commands. (On Windows any local process can open the port; on Unix only the
+//! user can open the socket.)
 //!
 //! One JSON object per line each way. Nothing here carries content: the answers hold counts,
 //! labels, model and route names, limits and the bridge's own log lines (which hold no content
@@ -20,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Limits;
 use crate::log;
@@ -31,8 +39,13 @@ use crate::state::State;
 
 /// The longest request line read.
 const MAX_LINE: usize = 64 * 1024;
-/// Admin connections at once.
+/// Admin connections at once that have shown the token.
 const MAX_CONNECTIONS: usize = 8;
+/// Connections at once that have not shown it yet.
+const MAX_PENDING: usize = 16;
+/// How long a connection has for its first line, and how long it may then sit idle.
+const FIRST_LINE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(300);
 
 /// Where a client finds the channel.
 #[derive(Debug, Clone)]
@@ -48,14 +61,8 @@ pub fn info_path(state_dir: &Path) -> PathBuf {
 
 impl Endpoint {
     pub fn read(state_dir: &Path) -> Result<Endpoint, String> {
-        let path = info_path(state_dir);
-        let meta =
-            std::fs::metadata(&path).map_err(|_| "no bridge is running with this state directory".to_string())?;
-        crate::keys::check_private(&meta, "the admin file")?;
-        if meta.len() > 4096 {
-            return Err("the admin file is not the bridge's".into());
-        }
-        let text = std::fs::read_to_string(&path).map_err(|_| "the admin file cannot be read".to_string())?;
+        let text = crate::keys::read_private(&info_path(state_dir), "the admin file", 4096)?
+            .ok_or("no bridge is running with this state directory")?;
         let v: Value = serde_json::from_str(&text).map_err(|_| "the admin file is not the bridge's".to_string())?;
         let token = v.get("token").and_then(Value::as_str).ok_or("the admin file has no token")?;
         Ok(Endpoint {
@@ -76,10 +83,15 @@ pub fn remove(state_dir: &Path) {
 /// Opens the channel. Returns where it is (for the log) and the task that serves it.
 pub async fn listen(state: &Arc<State>) -> Result<(String, impl Future<Output = ()> + Send + 'static), String> {
     let dir = state.config.state_dir.clone();
-    crate::keys::make_private_dir(&dir).map_err(|_| "the state directory cannot be made".to_string())?;
+    // Private, and this user's own, before anything is made in it (the socket most of all).
+    crate::keys::private_dir(&dir)?;
     let token = Secret::random(32).map_err(|e| e.to_string())?;
-    let shared =
-        Shared { state: state.clone(), token: token.clone(), slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)) };
+    let shared = Shared {
+        state: state.clone(),
+        token: token.clone(),
+        slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        pending: Arc::new(Semaphore::new(MAX_PENDING)),
+    };
 
     #[cfg(unix)]
     {
@@ -117,8 +129,15 @@ pub async fn listen(state: &Arc<State>) -> Result<(String, impl Future<Output = 
             .map_err(|_| "the admin listener cannot be opened".to_string())?;
         let port = listener.local_addr().map_err(|_| "the admin listener has no address".to_string())?.port();
         let info = json!({"token": token.expose(), "port": port});
-        crate::keys::write_private(&info_path(&dir), info.to_string().as_bytes())
+        let restricted = write_info(&dir, info.to_string().as_bytes())
+            .await
             .map_err(|_| "the admin file cannot be written".to_string())?;
+        if !restricted {
+            log::line(format_args!(
+                "WARNING: the admin file could not be restricted to your account (icacls); whoever can read \
+                 the state directory can control the bridge"
+            ));
+        }
         let mut stop = state.shutdown.clone();
         let serve = async move {
             loop {
@@ -138,53 +157,140 @@ pub async fn listen(state: &Arc<State>) -> Result<(String, impl Future<Output = 
     }
 }
 
+/// Writes the admin file on Windows: the file is made empty, restricted to this user's account
+/// (its inherited permissions removed, full control for the user's own SID, with `icacls`), and
+/// only then filled and renamed into place, so the token never sits in a file others may read.
+/// False: the restriction failed and the file relies on the directory's permissions. There is
+/// no way to set an ACL from safe Rust without another crate, hence the system's own tool.
+#[cfg(windows)]
+async fn write_info(dir: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    use std::io::Write;
+    let tmp = dir.join(format!(".admin.json.{}.tmp", crate::secret::random_hex(6).unwrap_or_default()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let restricted = restrict_to_me(&tmp).await;
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, info_path(dir))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map(|()| restricted)
+}
+
+/// Gives a file to this user's account alone. The account is named by its SID, read from
+/// `whoami`, so no name has to be quoted or guessed.
+#[cfg(windows)]
+async fn restrict_to_me(path: &Path) -> bool {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let tool = |name: &str| {
+        let mut command = tokio::process::Command::new(root.join("System32").join(name));
+        command
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(0x0800_0000);
+        command
+    };
+    let limit = Duration::from_secs(15);
+    let who = tokio::time::timeout(limit, tool("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).output()).await;
+    let Ok(Ok(who)) = who else { return false };
+    let Some(sid) = sid_of(&String::from_utf8_lossy(&who.stdout)) else { return false };
+    let mut icacls = tool("icacls.exe");
+    icacls.arg(path).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(F)")]).stdout(std::process::Stdio::null());
+    matches!(tokio::time::timeout(limit, icacls.status()).await, Ok(Ok(status)) if status.success())
+}
+
+/// The SID in `whoami /user /fo csv /nh` output: `"machine\\user","S-1-5-21-..."`.
+#[cfg(any(windows, test))]
+fn sid_of(csv: &str) -> Option<String> {
+    let sid = csv.trim().rsplit('"').find(|part| part.starts_with("S-1-"))?;
+    let plain = sid.len() <= 184 && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S');
+    plain.then(|| sid.to_string())
+}
+
+/// Whether a directory lies inside the user's profile (where files are the user's own by
+/// inheritance). Compared without regard to case, on the paths as the system resolves them.
+#[cfg(any(windows, test))]
+pub fn inside_profile(dir: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let Some(profile) = env("USERPROFILE").filter(|p| !p.is_empty()).map(PathBuf::from) else { return false };
+    let plain = |p: &Path| {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let text = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
+        text.trim_end_matches('\\').to_string()
+    };
+    let (dir, profile) = (plain(dir), plain(&profile));
+    dir == profile || dir.starts_with(&format!("{profile}\\"))
+}
+
 #[derive(Clone)]
 struct Shared {
     state: Arc<State>,
     token: Secret,
+    /// Places for connections that have shown the token.
     slots: Arc<Semaphore>,
+    /// Places for connections that have not yet.
+    pending: Arc<Semaphore>,
 }
 
 impl Shared {
     fn spawn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(&self, stream: S) {
-        let Ok(permit) = self.slots.clone().try_acquire_owned() else { return };
+        let Ok(pending) = self.pending.clone().try_acquire_owned() else { return };
         let me = self.clone();
-        tokio::spawn(async move {
-            me.connection(stream).await;
-            drop(permit);
-        });
+        tokio::spawn(async move { me.connection(stream, pending).await });
     }
 
-    async fn connection<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) {
+    async fn connection<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, pending: OwnedSemaphorePermit) {
         let (read, mut write) = tokio::io::split(stream);
         let mut lines = BufReader::new(read.take(64 << 20));
         let mut line = String::new();
+        // Until the token was shown the connection holds a pending place; then one of the others.
+        let mut pending = Some(pending);
+        let mut slot = None;
         loop {
             line.clear();
+            let wait = if slot.is_some() { IDLE } else { FIRST_LINE };
             let mut limited = (&mut lines).take(MAX_LINE as u64);
-            let read = tokio::time::timeout(Duration::from_secs(300), limited.read_line(&mut line)).await;
-            match read {
+            match tokio::time::timeout(wait, limited.read_line(&mut line)).await {
                 Ok(Ok(n)) if n > 0 && line.ends_with('\n') => {}
                 _ => return,
             }
-            let answer = match serde_json::from_str::<Value>(&line) {
-                Ok(request) => {
+            // Anything that is not a request with the token ends the connection at once: no
+            // delay is needed for a random 256-bit token, and a delay would only hold the place.
+            let refusal = match serde_json::from_str::<Value>(&line) {
+                Ok(request) if request.is_object() => {
                     let token = request.get("token").and_then(Value::as_str).unwrap_or("");
                     if self.token.matches(token.as_bytes()) {
-                        handle(&self.state, &request).await
-                    } else {
-                        tokio::time::sleep(crate::auth::REFUSAL_DELAY).await;
-                        json!({"ok": false, "error": "unauthorized"})
+                        if slot.is_none() {
+                            match self.slots.clone().try_acquire_owned() {
+                                Ok(place) => {
+                                    slot = Some(place);
+                                    pending = None;
+                                }
+                                Err(_) => {
+                                    let _ = write
+                                        .write_all(b"{\"ok\":false,\"error\":\"too many admin connections\"}\n")
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        let answer = handle(&self.state, &request).await;
+                        if write.write_all(format!("{answer}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                        continue;
                     }
+                    "unauthorized"
                 }
-                Err(_) => json!({"ok": false, "error": "not JSON"}),
+                _ => "not JSON",
             };
-            if write.write_all(format!("{answer}\n").as_bytes()).await.is_err() {
-                return;
-            }
-            if answer.get("error").and_then(Value::as_str) == Some("unauthorized") {
-                return;
-            }
+            let _ = write.write_all(format!("{}\n", json!({"ok": false, "error": refusal})).as_bytes()).await;
+            drop(pending);
+            return;
         }
     }
 }
@@ -202,11 +308,18 @@ fn err(message: &str) -> Value {
 /// Answers one request.
 pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
     let arg = |name: &str| request.get(name).and_then(Value::as_str);
+    // A run is named by a string or not at all; anything else is a mistake, never "all runs".
+    let run = match request.get("run") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if id.len() <= 64 => Some(id.as_str()),
+        Some(_) => return err("run must be a run id"),
+    };
     match request.get("cmd").and_then(Value::as_str) {
         Some("status") => ok(status(state)),
         Some("usage") => {
-            let days = request.get("days").and_then(Value::as_u64).unwrap_or(14).min(400) as usize;
-            let history = state.history.lock().unwrap_or_else(|e| e.into_inner()).summary(days);
+            let days = request.get("days").and_then(Value::as_u64).unwrap_or(14).clamp(1, 400) as usize;
+            let now = crate::keys::now();
+            let history = state.history.lock().unwrap_or_else(|e| e.into_inner()).summary(days, now);
             ok(json!({"usage": history}))
         }
         Some("logs") => {
@@ -215,6 +328,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             ok(json!({"lines": lines}))
         }
         Some("set") => match (arg("name"), arg("value")) {
+            (Some(name), Some(value)) if value.len() > 32 => err(&format!("the value for {name} is too long")),
             (Some(name), Some(value)) => match set_limit(state, name, value) {
                 Ok(()) => {
                     log::line(format_args!("admin: {name} set to {value}"));
@@ -230,7 +344,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             log::line(format_args!("admin: draining {}", if on { "on" } else { "off" }));
             ok(json!({"draining": on}))
         }
-        Some("cancel") => match arg("run") {
+        Some("cancel") => match run {
             Some(id) if state.registry.cancel(id) => {
                 log::line(format_args!("admin: a run was cancelled"));
                 ok(json!({}))
@@ -238,7 +352,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             _ => err("no single run has this id"),
         },
         Some("evict") => {
-            let n = state.registry.evict_parked(arg("run"));
+            let n = state.registry.evict_parked(run);
             if n > 0 {
                 log::line(format_args!("admin: {n} waiting runs ended"));
             }
@@ -279,19 +393,29 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     let old_runs = limits.max_runs;
     crate::config::apply_limit(&mut limits, &format!("--{name}"), value.into())?;
     let new_runs = limits.max_runs;
+    let max_body = limits.max_body;
     state.set_limits(limits);
-    if new_runs > old_runs {
-        state.slots.add_permits(new_runs - old_runs);
-    } else if new_runs < old_runs {
-        let slots = state.slots.clone();
-        let fewer = u32::try_from(old_runs - new_runs).unwrap_or(u32::MAX);
+    resize(&state.slots, old_runs, new_runs);
+    // The bytes all request bodies may hold at once follow the number of runs.
+    let budget = |runs| crate::server::body_budget_kib(max_body, runs);
+    resize(&state.body_budget, budget(old_runs), budget(new_runs));
+    Ok(())
+}
+
+/// Brings a semaphore from `old` permits in all to `new`: more are added at once; fewer are
+/// taken back as they come free (whoever holds one keeps it until done).
+fn resize(semaphore: &Arc<Semaphore>, old: usize, new: usize) {
+    if new > old {
+        semaphore.add_permits(new - old);
+    } else if new < old {
+        let semaphore = semaphore.clone();
+        let fewer = u32::try_from(old - new).unwrap_or(u32::MAX);
         tokio::spawn(async move {
-            if let Ok(permits) = slots.acquire_many_owned(fewer).await {
+            if let Ok(permits) = semaphore.acquire_many_owned(fewer).await {
                 permits.forget();
             }
         });
     }
-    Ok(())
 }
 
 fn limits_json(l: &Limits) -> Value {
@@ -338,7 +462,8 @@ pub fn status(state: &State) -> Value {
         },
         "state_dir": config.state_dir.to_string_lossy(),
         "draining": state.is_draining(),
-        "slots": {"max": limits.max_runs, "free": state.slots.available_permits()},
+        "slots": {"max": limits.max_runs, "free": state.slots.available_permits(),
+            "per_key_default": crate::keys::default_key_runs(limits.max_runs)},
         "runs": runs,
         "parked": parked,
         "locked_addresses": state.lockout.locked_count(),
@@ -410,15 +535,18 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     }
     let (sink, mut events) = mpsc::channel(64);
     let meta = RunMeta { route: "selftest", protocol: "-", label: "admin".into(), key_id: None };
-    if let Err(e) = run::start(state, &req, None, sink, meta).await {
+    if let Err(e) = run::start(state, &req, None, sink, meta, None, false).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }
+    // The self-test is a real run and is counted as one, under the label `admin`.
+    let mut counts = crate::usage::Counts { requests: 1, runs: 1, ..Default::default() };
     let mut text = String::new();
     let outcome = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             match events.recv().await {
                 Some(Event::Text(t)) => text.push_str(&t),
-                Some(Event::ToolCalls(calls, _)) => {
+                Some(Event::ToolCalls(calls, usage)) => {
+                    counts.tokens(&usage);
                     let named = calls.iter().any(|c| c.name == "bridge_check");
                     // The run waits for the result; end it.
                     if let Some(call) = calls.first() {
@@ -432,7 +560,8 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                         Err("another tool was called")
                     };
                 }
-                Some(Event::Done(..)) => {
+                Some(Event::Done(usage, _)) => {
+                    counts.tokens(&usage);
                     return if tools {
                         Err("the model answered without calling the tool")
                     } else if text.to_ascii_lowercase().contains("ok") {
@@ -449,6 +578,12 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     })
     .await;
     let millis = started.elapsed().as_millis() as u64;
+    counts.millis = millis;
+    counts.errors = u64::from(!matches!(outcome, Ok(Ok(_))));
+    {
+        let mut history = state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), "admin", model, "selftest", &counts);
+    }
     match outcome {
         Ok(Ok(why)) => json!({"pass": true, "why": why, "millis": millis, "model": model}),
         Ok(Err(why)) => json!({"pass": false, "why": why, "millis": millis, "model": model}),
@@ -513,12 +648,16 @@ mod tests {
         assert_eq!(v["ok"], true);
         let text = v.to_string();
         assert!(!text.contains("hunter2-value") && !text.contains("SECRET_NAME"));
-        assert_eq!(v["slots"]["max"], 2);
+        assert_eq!(v["slots"]["max"], 8);
+        assert_eq!(v["slots"]["per_key_default"], 4);
         assert_eq!(v["config"]["credential"], "the CLI's own login of this user");
         // Limits change while running; others are refused; values are checked.
-        assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": "4"})).await["ok"], true);
-        assert_eq!(state.limits().max_runs, 4);
-        assert_eq!(state.slots.available_permits(), 4);
+        let per_run = state.limits().max_body.div_ceil(1024);
+        assert_eq!(state.body_budget.available_permits(), 9 * per_run);
+        assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": "12"})).await["ok"], true);
+        assert_eq!(state.limits().max_runs, 12);
+        assert_eq!(state.slots.available_permits(), 12);
+        assert_eq!(state.body_budget.available_permits(), 13 * per_run, "the body budget follows the runs");
         assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": "1"})).await["ok"], true);
         for _ in 0..50 {
             if state.slots.available_permits() == 1 {
@@ -527,6 +666,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(state.slots.available_permits(), 1);
+        for _ in 0..50 {
+            if state.body_budget.available_permits() == 2 * per_run {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.body_budget.available_permits(), 2 * per_run);
+        assert_eq!(status(&state)["slots"]["per_key_default"], 1);
         let refused = handle(&state, &json!({"cmd": "set", "name": "max-body", "value": "5"})).await;
         assert_eq!(refused["ok"], false);
         let bad = handle(&state, &json!({"cmd": "set", "name": "run-timeout", "value": "0"})).await;
@@ -535,6 +682,124 @@ mod tests {
         assert!(state.is_draining());
         assert_eq!(handle(&state, &json!({"cmd": "cancel", "run": "nothing"})).await["ok"], false);
         assert_eq!(handle(&state, &json!({"cmd": "evict"})).await["evicted"], 0);
+        // A run that is named by something that is no id is a mistake, never "every run".
+        for bad in [json!(7), json!(true), json!(["a"]), json!({"id": "a"})] {
+            assert_eq!(handle(&state, &json!({"cmd": "evict", "run": bad})).await["error"], "run must be a run id");
+            assert_eq!(handle(&state, &json!({"cmd": "cancel", "run": bad})).await["ok"], false);
+        }
+        let long = "9".repeat(40);
+        assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": long})).await["ok"], false);
         assert_eq!(handle(&state, &json!({"cmd": "nope"})).await["ok"], false);
+    }
+
+    /// One end of an admin connection: what the bridge answers to these lines, and whether it
+    /// then closed the connection.
+    async fn talk(shared: &Shared, lines: &[String]) -> (Vec<Value>, bool) {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        shared.spawn(server);
+        for line in lines {
+            client.write_all(line.as_bytes()).await.unwrap();
+        }
+        let mut reader = BufReader::new(client);
+        let mut answers = Vec::new();
+        let mut closed = false;
+        for _ in 0..lines.len() + 1 {
+            let mut answer = String::new();
+            match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut answer)).await {
+                Ok(Ok(0)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(_)) => answers.push(serde_json::from_str(&answer).unwrap()),
+                _ => break,
+            }
+        }
+        (answers, closed)
+    }
+
+    fn shared() -> Shared {
+        Shared {
+            state: Arc::new(crate::state::tests::state()),
+            token: Secret::new("the-token".into()),
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            pending: Arc::new(Semaphore::new(MAX_PENDING)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_the_token_is_ended_at_once() {
+        let shared = shared();
+        let good = |cmd: &str| format!("{}\n", json!({"token": "the-token", "cmd": cmd}));
+        // The token on every line: answered, and the connection stays.
+        let (answers, closed) = talk(&shared, &[good("status"), good("nope")]).await;
+        assert_eq!((answers.len(), closed), (2, false));
+        assert_eq!((answers[0]["ok"].as_bool(), answers[1]["ok"].as_bool()), (Some(true), Some(false)));
+        // Not JSON, not an object, a wrong token, a token missing: one answer, then closed, and
+        // nothing that follows on the connection is read (the second line is a good one).
+        for (bad, error) in [
+            ("GET / HTTP/1.1\r\n".to_string(), "not JSON"),
+            ("[1, 2]\n".to_string(), "not JSON"),
+            (format!("{}\n", json!({"token": "wrong", "cmd": "status"})), "unauthorized"),
+            (format!("{}\n", json!({"cmd": "drain"})), "unauthorized"),
+        ] {
+            let started = Instant::now();
+            let (answers, closed) = talk(&shared, &[bad.clone(), good("drain")]).await;
+            assert_eq!(answers.len(), 1, "{bad}");
+            assert_eq!(answers[0]["error"], error);
+            assert!(closed, "{bad}");
+            assert!(started.elapsed() < Duration::from_millis(400), "refused without a delay");
+        }
+        assert!(!shared.state.is_draining(), "nothing after a refusal was carried out");
+        // A good line and then a bad one: the bad one still ends it.
+        let (answers, closed) = talk(&shared, &[good("status"), "nonsense\n".into()]).await;
+        assert_eq!((answers.len(), closed), (2, true));
+        // Every place is free again.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.pending.available_permits(), MAX_PENDING);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_connections_do_not_take_the_operators_places() {
+        let shared = shared();
+        // More silent connections than there are places for them: the extra ones are dropped at
+        // once, and none of them holds a place of the authenticated kind.
+        let mut silent = Vec::new();
+        for _ in 0..MAX_PENDING + 4 {
+            let (client, server) = tokio::io::duplex(1024);
+            shared.spawn(server);
+            silent.push(client);
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(shared.pending.available_permits(), 0);
+        assert_eq!(shared.slots.available_permits(), MAX_CONNECTIONS);
+        // They have a few seconds for their first line, not minutes.
+        tokio::time::sleep(FIRST_LINE + Duration::from_secs(1)).await;
+        assert_eq!(shared.pending.available_permits(), MAX_PENDING);
+        // An authenticated connection may sit idle much longer, in its own kind of place.
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        shared.spawn(server);
+        client.write_all(format!("{}\n", json!({"token": "the-token", "cmd": "nope"})).as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        BufReader::new(&mut client).read_line(&mut answer).await.unwrap();
+        tokio::time::sleep(FIRST_LINE * 4).await;
+        assert_eq!(shared.slots.available_permits(), MAX_CONNECTIONS - 1);
+        assert_eq!(shared.pending.available_permits(), MAX_PENDING);
+        tokio::time::sleep(IDLE).await;
+        assert_eq!(shared.slots.available_permits(), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn the_account_and_the_profile_are_read_from_the_system() {
+        let csv = "\"desktop-1\\\\some user\",\"S-1-5-21-4260777898-1019102731-179624468-1001\"\r\n";
+        assert_eq!(sid_of(csv).as_deref(), Some("S-1-5-21-4260777898-1019102731-179624468-1001"));
+        assert_eq!(sid_of("\"x\",\"S-1-5-21\" /grant everyone\""), Some("S-1-5-21".into()));
+        assert_eq!(sid_of("\"x\",\"S-1-5-21;calc\""), None);
+        assert_eq!(sid_of("nothing here"), None);
+        let env = |name: &str| (name == "USERPROFILE").then(|| "C:\\Users\\Me".into());
+        assert!(inside_profile(Path::new("c:/users/me/AppData/Local/kweb-bridge"), &env));
+        assert!(inside_profile(Path::new("C:\\Users\\Me"), &env));
+        assert!(!inside_profile(Path::new("C:\\Users\\Meredith\\state"), &env));
+        assert!(!inside_profile(Path::new("D:\\kweb"), &env));
+        assert!(!inside_profile(Path::new("C:\\Users\\Me"), &|_| None));
     }
 }

@@ -298,8 +298,25 @@ async fn dispatch(
     }
     let mut key = None;
     let mut identity = Identity::anonymous("none");
+    let config = &state.config;
+    if auth::unnamed_proxy_seen(ip, req.headers(), &config.trusted_proxies) {
+        // A proxy on this machine that the bridge was not told about. Said once.
+        if state.keys.required() {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
+                 CF-Connecting-IP), but no --trusted-proxy is set: every client behind that proxy counts as this \
+                 machine and is never locked out for wrong keys. Start the bridge with --trusted-proxy 127.0.0.1 \
+                 (and --client-ip-header cf-connecting-ip behind cloudflared)"
+            ));
+        } else {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header, and the bridge runs \
+                 without a key: whoever reaches that proxy can use the bridge. Give it a key (--key-file or --keys) \
+                 and name the proxy with --trusted-proxy"
+            ));
+        }
+    }
     if state.keys.required() {
-        let config = &state.config;
         let client = auth::client_ip(ip, req.headers(), &config.trusted_proxies, config.client_ip_header);
         let presented = auth::presented(req.headers());
         let locked = client.is_some_and(|c| state.lockout.is_locked(c));
@@ -307,13 +324,14 @@ async fn dispatch(
         // in the other header).
         let verdict = state.keys.check(&presented);
         match verdict {
-            Auth::Ok(who) if !locked => {
+            Auth::Ok(who, at) if !locked => {
                 if let Some(c) = client {
                     state.lockout.success(c);
                 }
-                // The key as sent, for matching follow-ups to their run (the one that let it in).
-                let sent = presented.iter().find(|p| matches!(state.keys.check(&[p]), Auth::Ok(_)));
-                key = sent.map(|k| Secret::new(String::from_utf8_lossy(k).into_owned()));
+                // The key as sent, for matching follow-ups to their run: the very one that let the
+                // request in (named by the check itself, so a reload of the keys in between
+                // cannot leave the run without its key).
+                key = presented.get(at).map(|k| Secret::new(String::from_utf8_lossy(k).into_owned()));
                 identity = who;
             }
             other => {
@@ -364,7 +382,7 @@ async fn authorized(
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
-        (Route::CountTokens, &Method::POST) => count_tokens(state, req, protocol).await,
+        (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
         (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
             chat(state, req, key, identity, route, protocol).await
         }
@@ -418,7 +436,16 @@ async fn read_body(state: &State, req: Request<Incoming>, max: usize) -> Result<
 
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
 /// answer is the bridge's estimate (marked so in a header).
-async fn count_tokens(state: &Arc<State>, req: Request<Incoming>, protocol: Protocol) -> Response<Body> {
+async fn count_tokens(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    identity: &Identity,
+    protocol: Protocol,
+) -> Response<Body> {
+    // A part of the Messages route: a key that may not use that route may not use this either.
+    if !identity.allows_route(Route::CountTokens.shape_name()) {
+        return refuse(protocol, Refusal::KeyRoute);
+    }
     let limits = state.limits();
     let body = match read_body(state, req, limits.max_body).await {
         Ok(body) => body,
@@ -435,6 +462,12 @@ async fn count_tokens(state: &Arc<State>, req: Request<Incoming>, protocol: Prot
     }
 }
 
+/// The model of a request that was refused before its model was known, in the usage history.
+const NO_MODEL: &str = "-";
+
+/// A request to one of the run routes. Every such request that came with a good key is counted
+/// in the usage history, whatever becomes of it: an answer, a refusal (counted as an error, with
+/// the model `-` when it was refused before its model was read), or a client that went away.
 async fn chat(
     state: &Arc<State>,
     req: Request<Incoming>,
@@ -443,15 +476,57 @@ async fn chat(
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
+    let mut meter = Some(Meter::new(state, &identity.label, NO_MODEL, route.shape_name()));
+    match answer(state, req, key, &identity, route, protocol, &mut meter).await {
+        Ok(response) => response,
+        Err(refusal) => {
+            if let Some(meter) = meter.as_mut() {
+                meter.failed();
+            }
+            refuse(protocol, refusal)
+        }
+    }
+}
+
+/// The tool results a request ends with, for finding the run that waits for them, and whether
+/// a waiting run was ended instead of continued.
+///
+/// When something follows the results it is one of two things (`openai::AfterResults`). Notes
+/// of the client itself (Claude Code's `<system-reminder>` blocks) go with the results into the
+/// run that waits for exactly these results. The user's own words are a new turn: the waiting
+/// run is ended and the request starts a fresh run from the whole conversation, where they are
+/// the user's message and not part of a tool's output. When no run waits, nothing is changed
+/// either way: the request starts a fresh run as it was sent.
+fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -> (Vec<openai::ToolOut>, bool) {
+    let plain = chat.trailing_results();
+    if !plain.is_empty() {
+        return (plain, false);
+    }
+    let waits = |results: &[openai::ToolOut]| results.iter().any(|t| state.registry.by_call(&t.id).is_some());
+    match chat.after_results() {
+        Some(openai::AfterResults::Reminders(with)) if waits(&with) => (with, false),
+        Some(openai::AfterResults::UserTurn(results)) if waits(&results) => {
+            (plain, run::abandon(&state.registry, &results, key))
+        }
+        _ => (plain, false),
+    }
+}
+
+async fn answer(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    identity: &Identity,
+    route: Route,
+    protocol: Protocol,
+    meter: &mut Option<Meter>,
+) -> Result<Response<Body>, Refusal> {
     let route_name = route.shape_name();
     if !identity.allows_route(route_name) {
-        return refuse(protocol, Refusal::KeyRoute);
+        return Err(Refusal::KeyRoute);
     }
     let limits = state.limits();
-    let body = match read_body(state, req, limits.max_body).await {
-        Ok(body) => body,
-        Err(refusal) => return refuse(protocol, refusal),
-    };
+    let body = read_body(state, req, limits.max_body).await?;
     let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
     let bytes = &body.bytes;
@@ -464,26 +539,27 @@ async fn chat(
         }),
         _ => openai::parse_request(bytes, limits, models),
     };
-    let chat = match parsed {
-        Ok(chat) => chat,
-        Err(refusal) => return refuse(protocol, refusal.on_route(route_name)),
-    };
+    let chat = parsed.map_err(|refusal| refusal.on_route(route_name))?;
     drop(body);
+    if let Some(meter) = meter.as_mut() {
+        meter.model = chat.model.clone();
+    }
     if !identity.allows_model(&chat.model) {
-        return refuse(protocol, Refusal::KeyModel);
+        return Err(Refusal::KeyModel);
     }
     let (sink, events) = mpsc::channel(64);
-    let mut meter = Meter::new(state, &identity.label, &chat.model, route_name);
-    match run::continuation(&state.registry, &chat.trailing_results(), &chat.model, key.as_ref()) {
+    let mut started = false;
+    let (results, room_coming) = results_of(state, &chat, key.as_ref());
+    match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
             if state.is_draining() {
-                return refuse(protocol, Refusal::Draining);
+                return Err(Refusal::Draining);
             }
-            if let (Some(id), Some(max)) = (&identity.id, identity.max_runs) {
-                if state.registry.count_for_key(id) >= max {
-                    return refuse(protocol, Refusal::KeyBusy);
-                }
-            }
+            // A named key's own limit, or half the bridge's when it has none (at least one).
+            let key_cap = identity
+                .id
+                .as_ref()
+                .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(limits.max_runs)));
             let meta = RunMeta {
                 route: route_name,
                 protocol: match protocol {
@@ -493,19 +569,25 @@ async fn chat(
                 label: identity.label.clone(),
                 key_id: identity.id.clone(),
             };
-            match run::start(state, &chat, key, sink, meta).await {
-                Ok(()) => meter.counts.runs = 1,
-                Err(StartError::Busy) => return refuse(protocol, Refusal::Busy),
-                Err(StartError::Cli) => return refuse(protocol, Refusal::CliStart),
-                Err(StartError::Internal) => return refuse(protocol, Refusal::Internal),
+            match run::start(state, &chat, key, sink, meta, key_cap, room_coming).await {
+                Ok(()) => started = true,
+                Err(StartError::Busy) => return Err(Refusal::Busy),
+                Err(StartError::KeyBusy) => return Err(Refusal::KeyBusy),
+                Err(StartError::Cli) => return Err(Refusal::CliStart),
+                Err(StartError::Internal) => return Err(Refusal::Internal),
             }
         }
         Continuation::Continue(handle, results) => {
             if !run::resume(&handle, results, sink).await {
-                return refuse(protocol, Refusal::RunEnded);
+                return Err(Refusal::RunEnded);
             }
         }
-        Continuation::Refuse => return refuse(protocol, Refusal::Mismatch),
+        Continuation::Refuse => return Err(Refusal::Mismatch),
+    }
+    // From here the answer has its run; the count goes with the answer.
+    let Some(mut meter) = meter.take() else { return Err(Refusal::Internal) };
+    if started {
+        meter.counts.runs = 1;
     }
     let json = chat.format.is_some();
     let suffix = random_hex(12).unwrap_or_default();
@@ -531,9 +613,9 @@ async fn chat(
     if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter)
+        Ok(stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter))
     } else {
-        whole(writer, events, json, protocol, meter).await
+        Ok(whole(writer, events, json, protocol, meter).await)
     }
 }
 
@@ -838,8 +920,24 @@ pub async fn run(config: Config) -> Result<(), String> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let max_runs = limits.max_runs;
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
-    crate::keys::make_private_dir(&config.state_dir)
-        .map_err(|_| "cannot make the state directory (see --state-dir)".to_string())?;
+    // The state directory is this bridge's alone: private (on Unix: its owner's, mode 700), and
+    // held by one bridge at a time, so that two cannot take each other's admin channel or write
+    // over each other's usage file. The lock goes when the process ends, however it ends.
+    let dir_note = crate::keys::private_dir(&config.state_dir)?;
+    let _instance = crate::keys::lock_file(&config.state_dir.join("bridge.lock"), None)
+        .map_err(|_| "cannot make the lock file in the state directory (see --state-dir)".to_string())?
+        .ok_or("another bridge is running with this state directory; give each bridge its own --state-dir")?;
+    if let Some(note) = dir_note {
+        log::line(format_args!("{note}"));
+    }
+    #[cfg(windows)]
+    if !crate::admin::inside_profile(&config.state_dir, &|name| std::env::var_os(name)) {
+        log::line(format_args!(
+            "WARNING: the state directory is outside your user profile, so other users of this machine may be \
+             able to read it. The admin file is restricted to your account when it is written; the usage file is \
+             not. Prefer a --state-dir under your own profile"
+        ));
+    }
     let usage_path = config.state_dir.join("usage.json");
     let (history, note) = History::load(&usage_path);
     if let Some(note) = note {
@@ -857,11 +955,8 @@ pub async fn run(config: Config) -> Result<(), String> {
         (n, false) => format!("key required, {n} keys"),
         (n, true) => format!("key required, {n} unnamed keys and named keys"),
     };
-    log::line(format_args!(
-        "kweb-bridge {} listening on http://{public_addr}/v1 ({key_note})",
-        env!("CARGO_PKG_VERSION")
-    ));
-    log::line(format_args!("tool endpoint on {mcp_addr} (loopback only)"));
+    // The admin channel first: whoever waits for the "listening" line (a script, a test) can
+    // ask for the status as soon as it has read it.
     match crate::admin::listen(&state).await {
         Ok((where_, admin)) => {
             log::line(format_args!("admin channel at {where_}"));
@@ -869,6 +964,11 @@ pub async fn run(config: Config) -> Result<(), String> {
         }
         Err(message) => log::line(format_args!("no admin channel: {message}")),
     }
+    log::line(format_args!("tool endpoint on {mcp_addr} (loopback only)"));
+    log::line(format_args!(
+        "kweb-bridge {} listening on http://{public_addr}/v1 ({key_note})",
+        env!("CARGO_PKG_VERSION")
+    ));
     tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
 
     let s = state.clone();

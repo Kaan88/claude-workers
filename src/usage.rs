@@ -166,12 +166,17 @@ impl History {
         crate::keys::write_private(path, self.to_json().to_string().as_bytes())
     }
 
-    /// Totals by key, model, route, the last `days` days and the last 24 hours.
-    pub fn summary(&self, days: usize) -> Value {
+    /// The usage of the last `days` days (today and the `days - 1` days before it, in UTC, as
+    /// seen at `now`): the total and the totals by key, model, route and day, all over those
+    /// days only; and by hour for the last 24 hours.
+    pub fn summary(&self, days: usize, now: u64) -> Value {
+        let days = days.clamp(1, MAX_DAYS) as u64;
+        let first_day = day_of(now.saturating_sub((days - 1) * 86_400));
+        let first_hour = hour_of(now.saturating_sub(23 * 3600));
         let mut by: [BTreeMap<String, Counts>; 3] = Default::default();
         let mut total = Counts::default();
         let mut by_day: BTreeMap<String, Counts> = BTreeMap::new();
-        for ((d, l, m, r), c) in &self.days {
+        for ((d, l, m, r), c) in self.days.iter().filter(|((d, ..), _)| *d >= first_day) {
             total.add(c);
             by[0].entry(l.clone()).or_default().add(c);
             by[1].entry(m.clone()).or_default().add(c);
@@ -179,12 +184,11 @@ impl History {
             by_day.entry(d.clone()).or_default().add(c);
         }
         let mut by_hour: BTreeMap<String, Counts> = BTreeMap::new();
-        for ((h, ..), c) in &self.hours {
+        for ((h, ..), c) in self.hours.iter().filter(|((h, ..), _)| *h >= first_hour) {
             by_hour.entry(h.clone()).or_default().add(c);
         }
-        let list = |m: &BTreeMap<String, Counts>, skip: usize| -> Vec<Value> {
+        let list = |m: &BTreeMap<String, Counts>| -> Vec<Value> {
             m.iter()
-                .skip(skip)
                 .map(|(k, c)| {
                     let mut v = c.json();
                     v["name"] = json!(k);
@@ -193,12 +197,13 @@ impl History {
                 .collect()
         };
         json!({
+            "days": days,
             "total": total.json(),
-            "by_key": list(&by[0], 0),
-            "by_model": list(&by[1], 0),
-            "by_route": list(&by[2], 0),
-            "by_day": list(&by_day, by_day.len().saturating_sub(days)),
-            "by_hour": list(&by_hour, by_hour.len().saturating_sub(24)),
+            "by_key": list(&by[0]),
+            "by_model": list(&by[1]),
+            "by_route": list(&by[2]),
+            "by_day": list(&by_day),
+            "by_hour": list(&by_hour),
         })
     }
 }
@@ -292,7 +297,7 @@ mod tests {
         h.record(t, "phone", "haiku", "messages", &c);
         h.record(t + 10, "phone", "haiku", "messages", &c);
         h.record(t + 3600, "laptop", "sonnet", "chat", &c);
-        let s = h.summary(14);
+        let s = h.summary(14, t + 3600);
         assert_eq!(s["total"]["requests"], 3);
         assert_eq!(s["total"]["input"], 30);
         assert_eq!(s["by_key"][1]["name"], "phone");
@@ -309,13 +314,54 @@ mod tests {
         for d in 0..450 {
             h.record(1_700_000_000 + d * DAY, "k", "m", "r", &c);
         }
-        let s = h.summary(1000);
+        let last = 1_700_000_000 + 449 * DAY;
+        let s = h.summary(1000, last);
         assert_eq!(s["by_day"].as_array().unwrap().len(), MAX_DAYS);
-        assert_eq!(s["by_hour"].as_array().unwrap().len(), 24, "the summary shows the last day");
+        assert_eq!(s["by_hour"].as_array().unwrap().len(), 1, "one request in the last 24 hours");
         // Sums never overflow.
         let mut big = Counts { input: u64::MAX, ..Counts::default() };
         big.add(&Counts { input: 5, ..Counts::default() });
         assert_eq!(big.input, u64::MAX);
+    }
+
+    #[test]
+    fn the_summary_counts_only_the_days_asked_for() {
+        let mut h = History::default();
+        let now = 1_795_000_000; // 2026-11-18T11:06:40Z
+        let one = Counts { requests: 1, runs: 1, input: 10, output: 5, ..Counts::default() };
+        // Today, yesterday, a week ago and a hundred days ago, with different keys and models.
+        h.record(now, "phone", "haiku", "chat", &one);
+        h.record(now - DAY, "phone", "sonnet", "chat", &one);
+        h.record(now - 7 * DAY, "laptop", "haiku", "messages", &one);
+        h.record(now - 100 * DAY, "old", "opus", "responses", &one);
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+        };
+        let s = h.summary(1, now);
+        assert_eq!((s["days"].as_u64(), s["total"]["requests"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(names(&s["by_key"]), ["phone"]);
+        assert_eq!(names(&s["by_model"]), ["haiku"]);
+        assert_eq!(names(&s["by_day"]), ["2026-11-18"]);
+        let s = h.summary(2, now);
+        assert_eq!(s["total"]["requests"], 2);
+        assert_eq!(names(&s["by_model"]), ["haiku", "sonnet"]);
+        // Seven days end six days back: the request of a week ago is on the eighth day.
+        assert_eq!(h.summary(7, now)["total"]["requests"], 2);
+        let s = h.summary(8, now);
+        assert_eq!(s["total"]["requests"], 3);
+        assert_eq!(s["total"]["input"], 30);
+        assert_eq!(names(&s["by_key"]), ["laptop", "phone"]);
+        assert_eq!(names(&s["by_route"]), ["chat", "messages"]);
+        assert_eq!(h.summary(100, now)["total"]["requests"], 3);
+        let s = h.summary(400, now);
+        assert_eq!(s["total"]["requests"], 4);
+        assert_eq!(names(&s["by_key"]), ["laptop", "old", "phone"]);
+        assert_eq!(names(&s["by_day"]).len(), 4);
+        // Zero is read as one day; the hours are the last 24, whatever the days.
+        assert_eq!(h.summary(0, now)["total"]["requests"], 1);
+        h.record(now - 3600, "phone", "haiku", "chat", &one);
+        h.record(now - 30 * 3600, "phone", "haiku", "chat", &one);
+        assert_eq!(names(&h.summary(1, now)["by_hour"]), ["2026-11-18T10", "2026-11-18T11"]);
     }
 
     #[test]

@@ -35,10 +35,13 @@ USAGE
     kweb-bridge usage [--state-dir <dir>] [--days <n>] [--json]
     kweb-bridge keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
                                          [--routes chat,responses,completions,messages]
-    kweb-bridge keys list | revoke <label|id> | rotate <label|id>   [--keys <path>]
+    kweb-bridge keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune
+                                         [--keys <path>]   (prune removes the revoked keys)
                                          The keys and usage commands work on the files when the
                                          bridge is not running; a running bridge picks up a
-                                         changed keys file within seconds.
+                                         changed keys file within seconds. A key without
+                                         --max-runs may have half of the bridge's --max-runs at
+                                         once (at least 1).
 
 The app is set to \"OpenAI-compatible\" or \"Anthropic\" with the address
 http://<host>:<port>/v1 and the key.
@@ -100,7 +103,9 @@ OPTIONS
                                 file and read again when it changes (no restart; runs go on).
                                 Works beside --key-file. With it a key is always required.
     --state-dir <dir>           the usage history and the admin channel [default:
-                                ~/.local/state/kweb-bridge, %LOCALAPPDATA%\\kweb-bridge]
+                                ~/.local/state/kweb-bridge, %LOCALAPPDATA%\\kweb-bridge]. One
+                                bridge per directory: a second one refuses to start. On Unix
+                                it must be yours and closed to others (mode 700).
     --key-file <path>           file holding the key the app must send (as a bearer token or as
                                 x-api-key), or several keys, one per line (at most 16; empty
                                 lines and lines starting with # are skipped). On Unix it must
@@ -117,10 +122,14 @@ OPTIONS
                                 default, haiku, sonnet, opus and fable
     --effort <level>            effort for requests that name none: low, medium, high, xhigh or
                                 max [default: none, the CLI's own]
-    --max-runs <n>              CLI runs at the same time, waiting ones included [default: 2].
-                                When all are taken, a new request ends the run with the same key
-                                that has waited longest for tool results; if the app comes back
-                                for that one, its conversation goes on in a fresh run.
+    --max-runs <n>              CLI runs at the same time, waiting ones included [default: 8;
+                                each is a CLI process of some 200 to 250 MB]. When all are
+                                taken, a new request ends the run with the same key that has
+                                waited longest for tool results; if the app comes back for that
+                                one, its conversation goes on in a fresh run. A named key (--keys)
+                                may have its own --max-runs at once, or half of this number (at
+                                least 1) when it has none, and at that number the same holds
+                                among its own runs. No request ends another key's run.
     --max-body <bytes>          largest request body [default: 25165824 = 24 MiB, room for a
                                 few full-size images; 2097152 is plenty for text only]
     --max-messages <n>          most messages in one request [default: 2048]
@@ -218,7 +227,7 @@ const MAX_COUNT: usize = 1_000_000;
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_runs: 2,
+            max_runs: 8,
             // Room for a few full-size images; a text-only setup can lower it.
             max_body: 24 * 1024 * 1024,
             max_messages: 2048,

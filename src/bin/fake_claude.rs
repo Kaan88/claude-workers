@@ -223,6 +223,15 @@ fn main() -> ExitCode {
                     "delta": {"type": "text_delta", "text": &piece[..n]}})));
                 left -= n;
             }
+        } else if step["spawn_child"].as_bool() == Some(true) {
+            // A process the CLI starts and leaves behind, as a shell tool might: it stays in the
+            // CLI's process group and keeps the CLI's output open. Recorded so that a test can
+            // see that it went with the run.
+            let child = std::process::Command::new("sleep").arg("300").stdin(std::process::Stdio::null()).spawn();
+            if let Ok(child) = child {
+                record["child_pid"] = json!(child.id());
+                save(&dir, &record);
+            }
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
