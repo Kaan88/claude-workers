@@ -525,9 +525,11 @@ fn the_mcp_port_answers_nothing_without_the_run_secret() {
     );
     assert_eq!(s.calls.len(), 2);
     let records = bridge.wait_records(2);
-    let other_secret = records[1]["mcp_secret"].as_str().unwrap();
+    // The records come in directory order, not in the order the runs started: take the other run's.
+    let other = records.iter().find(|r| r["mcp_secret"].as_str() != Some(secret)).expect("a second run's record");
+    let other_secret = other["mcp_secret"].as_str().unwrap();
     let other_path =
-        format!("/{}", records[1]["mcp_url"].as_str().unwrap().split_once("//").unwrap().1.split_once('/').unwrap().1);
+        format!("/{}", other["mcp_url"].as_str().unwrap().split_once("//").unwrap().1.split_once('/').unwrap().1);
     assert_ne!(other_secret, secret);
     assert_ne!(other_path, path);
     assert_eq!(request(mcp, "POST", &path, Some(other_secret), Some(list)).status, 401);
