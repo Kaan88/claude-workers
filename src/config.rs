@@ -89,6 +89,12 @@ OPTIONS
     --max-images <n>            most images in one request, earlier messages included
                                 [default: 20; 0 refuses every image]
     --max-image-bytes <bytes>   largest image, decoded [default: 5242880 = 5 MiB]
+    --output-tokens <n>         most output tokens of one model turn when the client sets no real
+                                limit; the CLI lowers it to the model's own cap [default: 128000]
+    --ignore-max-tokens-from <n>
+                                a client max_tokens at or above this is read as 'as much as you
+                                need' and not enforced; a lower one ends the answer at the first
+                                turn that reaches it [default: 32000]
     --followup-timeout <secs>   how long a run waits for the app's tool results [default: 120]
     --run-timeout <secs>        longest a run may live in all [default: 1800]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5]
@@ -140,6 +146,10 @@ pub struct Limits {
     pub max_images: usize,
     /// Largest image, decoded.
     pub max_image_bytes: usize,
+    /// Output tokens of one model turn when the client's `max_tokens` is not enforced.
+    pub output_tokens: u32,
+    /// A client `max_tokens` at or above this is not enforced.
+    pub ignore_max_tokens_from: u32,
     pub followup_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
@@ -161,6 +171,8 @@ impl Default for Limits {
             max_rounds: 100,
             max_images: 20,
             max_image_bytes: 5 * 1024 * 1024,
+            output_tokens: 128_000,
+            ignore_max_tokens_from: 32_000,
             followup_timeout: Duration::from_secs(120),
             run_timeout: Duration::from_secs(1800),
             auth_failures: 5,
@@ -402,6 +414,11 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             "--max-rounds" => limits.max_rounds = positive(value("--max-rounds")?, "--max-rounds")?,
             "--max-images" => limits.max_images = number(value("--max-images")?, "--max-images")?,
             "--max-image-bytes" => limits.max_image_bytes = positive(value("--max-image-bytes")?, "--max-image-bytes")?,
+            "--output-tokens" => limits.output_tokens = positive(value("--output-tokens")?, "--output-tokens")?,
+            "--ignore-max-tokens-from" => {
+                limits.ignore_max_tokens_from =
+                    positive(value("--ignore-max-tokens-from")?, "--ignore-max-tokens-from")?
+            }
             "--followup-timeout" => limits.followup_timeout = secs(value("--followup-timeout")?, "--followup-timeout")?,
             "--run-timeout" => limits.run_timeout = secs(value("--run-timeout")?, "--run-timeout")?,
             "--auth-failures" => limits.auth_failures = positive(value("--auth-failures")?, "--auth-failures")?,

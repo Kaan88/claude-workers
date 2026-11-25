@@ -445,11 +445,12 @@ pub async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(n) = req.max_tokens {
-        // Each model turn stops there; the bridge ends the answer at the first such turn (the
-        // CLI would otherwise ask the model to go on).
-        command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", n.to_string());
-    }
+    // A small client limit is enforced: each model turn stops there and the bridge ends the answer
+    // at the first such turn (the CLI would otherwise ask the model to go on). A large one is "as
+    // much as you need": the turn gets the bridge's own budget and nothing ends the answer early.
+    let limits = &state.config.limits;
+    let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
+    command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", enforced.unwrap_or(limits.output_tokens).to_string());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -506,7 +507,7 @@ pub async fn start(
         turn: Turn::default(),
         tool_names: req.tools.iter().map(|t| t.name.clone()).collect(),
         stop: StopFilter::new(req.stop.clone()),
-        cut_at_length: req.max_tokens.is_some(),
+        cut_at_length: enforced.is_some(),
         one_call: !req.parallel_calls,
         expected: HashMap::new(),
         held: HashMap::new(),
