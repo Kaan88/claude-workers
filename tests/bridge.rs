@@ -2259,3 +2259,83 @@ fn a_tool_call_written_as_text_is_passed_on_unchanged() {
     }
     bridge.assert_no_cli_left();
 }
+
+/// The ReAct stop: a client that parses `Action:` / `Action Input:` itself sends
+/// `stop: ["Observation:"]` so that the model cannot go on to invent the tool's result. The
+/// answer ends exactly before the stop string, with the line break that stood there, whether the
+/// stop string came in one piece or across pieces of the CLI's stream, on the chat and the
+/// completions route, whole and streamed, and `finish_reason` is `stop`. Without a stop list the
+/// answer's last line and its line break (or the lack of one) are passed on as they are.
+#[test]
+fn the_react_stop_cuts_before_the_invented_observation() {
+    let action = "Thought: look.\nAction: core_evidence_browse\nAction Input: {\"source\": {\"kind\": \"saved\"}, \"show\": {\"offset\": 3, \"limit\": 4}}";
+    let with_break = format!("{action}\n");
+    let bridge = Bridge::start(
+        script(json!([
+            // The stop string is split between two texts (and the fake halves each text again).
+            {"when": "Split it", "steps": [{"text": with_break}, {"text": "Obser"}, {"text": "vation: invented rows\nThought: more"},
+                {"hang_ms": 20000}]},
+            {"when": "In one", "steps": [{"text": format!("{with_break}Observation: invented rows\nThought: more")}, {"hang_ms": 20000}]},
+            // A word that only begins like the stop string is not cut and not lost.
+            {"when": "Near miss", "steps": [{"text": format!("{with_break}Observ")}, {"text": "ed nothing.\n"}]},
+            {"when": "Ends bare", "steps": [{"text": action}]},
+            {"when": "Ends with a break", "steps": [{"text": with_break}]},
+        ])),
+        &[],
+        None,
+    );
+    let chat = |ask: &str, stream: bool, stop: Value| {
+        let mut body = json!({"model": "haiku", "stream": stream, "messages": [user(ask)]});
+        if !stop.is_null() {
+            body["stop"] = stop;
+        }
+        let resp = bridge.chat(None, &body);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        if stream {
+            let s = read_sse(&resp.body);
+            assert!(s.done && s.error.is_none() && s.calls.is_empty());
+            (s.text, s.finish.unwrap_or_default())
+        } else {
+            let v = resp.json();
+            let choice = &v["choices"][0];
+            (
+                choice["message"]["content"].as_str().unwrap().to_string(),
+                choice["finish_reason"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    for stream in [false, true] {
+        for ask in ["Split it", "In one"] {
+            for stop in [json!(["Observation:"]), json!("Observation:"), json!(["\nObservation:", "Observation:"])] {
+                let (text, finish) = chat(ask, stream, stop.clone());
+                // The earliest stop wins: with "\nObservation:" in the list the line break goes too.
+                let want = if stop.as_array().is_some_and(|l| l.len() == 2) { action } else { with_break.as_str() };
+                assert_eq!((text.as_str(), finish.as_str()), (want, "stop"), "{ask} stream={stream} stop={stop}");
+            }
+        }
+        let (text, finish) = chat("Near miss", stream, json!(["Observation:"]));
+        assert_eq!((text, finish.as_str()), (format!("{with_break}Observed nothing.\n"), "stop"));
+        // No stop list: the last line as the model ended it.
+        assert_eq!(chat("Ends bare", stream, Value::Null).0, action);
+        assert_eq!(chat("Ends with a break", stream, Value::Null).0, with_break);
+        assert_eq!(chat("Ends with a break", stream, json!(["Observation:"])).0, with_break);
+    }
+
+    // The completions route takes the same stop list.
+    for stream in [false, true] {
+        let body = json!({"model": "haiku", "prompt": "Split it", "stream": stream, "stop": ["Observation:"]});
+        let resp = bridge.request("POST", "/v1/completions", None, Some(&body.to_string()));
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let chunks: Vec<Value> = if stream {
+            let data = resp.body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]");
+            data.map(|d| serde_json::from_str(d).unwrap()).collect()
+        } else {
+            vec![resp.json()]
+        };
+        let text: String = chunks.iter().filter_map(|c| c["choices"][0]["text"].as_str()).collect();
+        assert_eq!(text, with_break, "stream={stream}");
+        assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
+    }
+    // Every run that was cut was ended, though its CLI was still writing.
+    bridge.assert_no_cli_left();
+}
