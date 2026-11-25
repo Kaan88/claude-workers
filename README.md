@@ -1173,6 +1173,10 @@ and `a_group_whose_leader_has_exited_is_still_killed` (src/run.rs),
 `what_the_cli_started_is_killed_with_the_run` (tests/bridge.rs),
 `a_loose_state_directory_is_closed_or_refused` (tests/operator.rs),
 `a_file_others_can_read_is_refused_through_a_link_too` and `the_state_directory_is_made_private`
-(src/keys.rs). They were written on Windows and **have not been run**: run `cargo test` on
-Linux before relying on them. `cargo clippy --target x86_64-unknown-linux-musl --all-targets --
--D warnings` checks that all of it builds.
+(src/keys.rs). They were written on Windows. They have been run on Linux (Ubuntu, x86_64, a
+native glibc build, on the machine that serves the bridge) at the commit that added the tunnel
+switch: the full suite passed there (113 unit tests, 61 in `tests/bridge.rs`, 3 operator tests
+and 3 tunnel tests), so the process-group kill, the admin socket, the file modes and the state
+directory checks do work on Linux. Run `cargo test` on your own Linux before relying on a later
+change to them. `cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings`
+checks that all of it builds for the static target; the musl build itself has not been run.
