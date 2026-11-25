@@ -705,7 +705,12 @@ pub async fn start(
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
     let (mut system, prompt) = openai::flatten(&req.messages, &nonce);
-    for note in req.notes() {
+    let mut notes = req.notes();
+    // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
+    if limits.client_note && !req.tools.is_empty() {
+        notes.push(openai::CLIENT_NOTE.to_string());
+    }
+    for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
         }

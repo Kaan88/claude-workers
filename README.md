@@ -8,7 +8,8 @@ WireGuard. It replaces the test tool `dev/claude_bridge.py` (which stays as it i
 tool's safety design.
 
 The bridge is a transport. What the assistant may read or change is decided by the app's core;
-the bridge adds no rules for the model. Its limits protect the machine it runs on and the
+the bridge adds no rules for the model (it tells a model that is offered tools where those tools
+run, see `--client-note`). Its limits protect the machine it runs on and the
 service, and each default is looser than the app's own limit of the same kind.
 
 ## Commands and examples
@@ -221,7 +222,7 @@ Six tabs, switched with `1` to `6`, Tab or the arrow keys; `?` is the help, `q` 
 | 1 Status | the tunnel switch, runs, slots, counts | `c` cancel the selected run, `e` end it if it waits for tool results, `E` end all waiting runs, `d` drain, `p` tunnel on/off |
 | 2 Usage | the usage tables | up/down: by key, model, route, day, hour; `w`: 1, 7, 14, 30, 90, 400 days |
 | 3 Keys | the keys file | `n` new key (a label, then options as for `keys new`), `r` revoke, `o` rotate, `R` read the file again |
-| 4 Control | the tunnel switch and the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts) | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
+| 4 Control | the tunnel switch and the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts, the client note) | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
 | 5 Health | CLI, login, config, connection snippets | `v` the CLI's version, `t` a tiny real test, `T` a tool round trip |
 | 6 Log | the bridge's last log lines | up/down scroll |
 
@@ -567,6 +568,38 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
   the model may still answer in text.
+- **The note about the client's machine** (`--client-note`, on by default). The CLI ends every
+  system prompt, a client's own included, with an "Environment" section that names the working
+  directory, platform, shell and OS version of the machine the bridge runs on (checked with CLI
+  2.1.330; no option of the CLI leaves it out). The client's tools run on the client's machine,
+  so a model that believes that section writes paths and commands for the wrong system. A
+  request that **offers tools** therefore gets one fixed paragraph of the bridge's own at the
+  end of its system prompt, after the client's:
+
+  > You are reached through an API. The Environment section of this prompt (working directory,
+  > platform, shell, OS version) describes the server that hosts you, not the user's machine:
+  > never use it for paths or shell syntax, and never mention that directory. Tools you are
+  > offered run on the client's machine, whose operating system is unknown unless the conversation
+  > says it: find out first (for example with a harmless command) before assuming paths or shell
+  > syntax.
+
+  - A request without tools (or with `tool_choice: "none"`) never gets it, on any route.
+  - It is the only text the bridge adds without the client asking for something
+    (`response_format` and `tool_choice` are asked for in words too, above). It says where the
+    tools run and nothing about what the model may do. A client whose system prompt names its
+    system is followed either way.
+  - It is not counted against `--max-system` and not in the log's `sys=` number: both are
+    about what the client sent. It costs about 110 input tokens per run, cached by the CLI
+    with the rest of the system prompt.
+  - **To switch it off:** start the bridge with `--client-note off` (in a config file:
+    `client-note = off`), or change `client-note` in the panel's Control tab while it runs
+    (for new runs). `kweb-bridge check` and `status --json` (`limits`) show which it is.
+  - Checked with CLI 2.1.330 on Windows, a `run_command` tool and "show the files in my home
+    folder": without the paragraph haiku and opus ran `ls -lah ~` at once; with it opus first
+    asked the machine what it is (`uname -a 2>/dev/null || ver`) and haiku did so in one of three
+    tries; asked which system it runs on, haiku named the server's Windows version and the
+    bridge's temporary directory without it and said it did not know with it. Not checked: a
+    Linux bridge with a Windows client.
 - **`parallel_tool_calls: false`** (Anthropic `disable_parallel_tool_use`): only the first call of
   a turn goes to the client; the model is told that the others must wait and may make them again.
 - Accepted and not used, because the CLI decides them or they have no meaning here:
@@ -871,7 +904,7 @@ Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-p
 (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
-`--ignore-max-tokens-from`, `--followup-timeout`,
+`--ignore-max-tokens-from`, `--client-note <on|off>`, `--followup-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -1104,7 +1137,8 @@ Limits that can change while the bridge runs apply to new runs:
   `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
-- `followup-timeout`, `run-timeout`, `heartbeat`.
+- `followup-timeout`, `run-timeout`, `heartbeat`;
+- `client-note` (`on` or `off`).
 
 The rest (sizes, addresses, keys, lockout) need a restart.
 

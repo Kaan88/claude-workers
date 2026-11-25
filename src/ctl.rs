@@ -137,7 +137,8 @@ pub fn check_text(c: &crate::config::Config) -> String {
          proxies       {}\n\
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
          \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
-         \x20             followup-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n",
+         \x20             followup-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
+         client note   {}\n",
         c.host,
         c.port,
         if c.mcp_port == 0 { "any port".to_string() } else { c.mcp_port.to_string() },
@@ -167,6 +168,11 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.heartbeat.as_secs(),
         l.auth_failures,
         l.lockout.as_secs(),
+        if l.client_note {
+            "on (requests with tools are told that the tools run on the client's machine)"
+        } else {
+            "off"
+        },
     )
 }
 

@@ -155,6 +155,13 @@ OPTIONS
                                 need' and not enforced; a lower one limits the answer's visible
                                 text (about 4 characters a token; thinking does not count)
                                 [default: 32000]
+    --client-note <on|off>      with on, a request that offers tools gets one fixed paragraph of
+                                the bridge's own at the end of its system prompt: the CLI tells
+                                the model the platform and working directory of the bridge's
+                                machine, and the paragraph says that these are the server's and
+                                that the tools run on the client's machine, whose system is
+                                unknown. off adds nothing. A request without tools never gets
+                                it [default: on]
     --followup-timeout <secs>   how long a run waits for the app's tool results, and how long
                                 it waits for a streaming client that has stopped reading
                                 [default: 120]
@@ -219,6 +226,9 @@ pub struct Limits {
     pub output_tokens: u32,
     /// A client `max_tokens` at or above this is not enforced.
     pub ignore_max_tokens_from: u32,
+    /// Whether a request that offers tools gets [`crate::openai::CLIENT_NOTE`] in its system
+    /// prompt. Not a bound, but set and changed like one.
+    pub client_note: bool,
     pub followup_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
@@ -247,6 +257,7 @@ impl Default for Limits {
             max_image_bytes: 5 * 1024 * 1024,
             output_tokens: 128_000,
             ignore_max_tokens_from: 32_000,
+            client_note: true,
             followup_timeout: Duration::from_secs(120),
             run_timeout: Duration::from_secs(1800),
             auth_failures: 5,
@@ -629,7 +640,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
 }
 
 /// The flags that set a limit.
-pub const LIMIT_FLAGS: [&str; 17] = [
+pub const LIMIT_FLAGS: [&str; 18] = [
     "--max-runs",
     "--max-body",
     "--max-messages",
@@ -642,6 +653,7 @@ pub const LIMIT_FLAGS: [&str; 17] = [
     "--max-image-bytes",
     "--output-tokens",
     "--ignore-max-tokens-from",
+    "--client-note",
     "--followup-timeout",
     "--run-timeout",
     "--auth-failures",
@@ -670,6 +682,13 @@ pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), S
         "--output-tokens" => limits.output_tokens = bounded(v, "--output-tokens", 100_000_000)?,
         "--ignore-max-tokens-from" => {
             limits.ignore_max_tokens_from = bounded(v, "--ignore-max-tokens-from", 100_000_000)?
+        }
+        "--client-note" => {
+            limits.client_note = match v.to_str() {
+                Some("on" | "true" | "yes" | "1") => true,
+                Some("off" | "false" | "no" | "0") => false,
+                _ => return Err("--client-note is on or off".into()),
+            }
         }
         "--followup-timeout" => limits.followup_timeout = secs(v, "--followup-timeout")?,
         "--run-timeout" => limits.run_timeout = secs(v, "--run-timeout")?,
@@ -796,6 +815,16 @@ mod tests {
     fn parses_token_limits_and_cors_origins() {
         let cfg = serve(&[], &no_env);
         assert_eq!((cfg.limits.output_tokens, cfg.limits.ignore_max_tokens_from), (128_000, 32_000));
+        assert!(cfg.limits.client_note, "the note about the client's machine is on unless switched off");
+        let mut limits = Limits::default();
+        for (word, on) in [("off", false), ("on", true), ("false", false), ("true", true), ("0", false), ("1", true)] {
+            apply_limit(&mut limits, "--client-note", word.into()).unwrap();
+            assert_eq!(limits.client_note, on, "{word}");
+        }
+        assert_eq!(
+            apply_limit(&mut limits, "--client-note", "maybe".into()).unwrap_err(),
+            "--client-note is on or off"
+        );
         assert!(cfg.cors_origins.is_empty());
         let cfg = serve(
             &[

@@ -392,7 +392,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
 }
 
 /// The limits that can be changed while the bridge runs.
-pub const LIVE_LIMITS: [&str; 13] = [
+pub const LIVE_LIMITS: [&str; 14] = [
     "max-runs",
     "max-messages",
     "max-tools",
@@ -406,6 +406,7 @@ pub const LIVE_LIMITS: [&str; 13] = [
     "followup-timeout",
     "run-timeout",
     "heartbeat",
+    "client-note",
 ];
 
 /// Changes one limit (checked as on the command line). A lower `max-runs` takes its slots back
@@ -449,7 +450,7 @@ fn limits_json(l: &Limits) -> Value {
         "max-tools": l.max_tools, "max-schema": l.max_schema, "max-system": l.max_system,
         "max-calls": l.max_calls, "max-rounds": l.max_rounds, "max-images": l.max_images,
         "max-image-bytes": l.max_image_bytes, "output-tokens": l.output_tokens,
-        "ignore-max-tokens-from": l.ignore_max_tokens_from,
+        "ignore-max-tokens-from": l.ignore_max_tokens_from, "client-note": l.client_note,
         "followup-timeout": l.followup_timeout.as_secs(), "run-timeout": l.run_timeout.as_secs(),
         "auth-failures": l.auth_failures, "lockout": l.lockout.as_secs(), "heartbeat": l.heartbeat.as_secs(),
     })

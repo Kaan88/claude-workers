@@ -682,6 +682,13 @@ pub fn effort_of(word: &str) -> Result<String, Refusal> {
     }
 }
 
+/// What a request that offers tools is told about where it runs, at the end of its system
+/// prompt (`--client-note`, on by default). The CLI adds an "Environment" section to every
+/// system prompt, a client's own included, naming the platform, shell, OS version and working
+/// directory of the machine the bridge runs on (checked with CLI 2.1.330); the client's tools
+/// run somewhere else. Without this the model takes the server's system for the user's.
+pub const CLIENT_NOTE: &str = "You are reached through an API. The Environment section of this prompt (working directory, platform, shell, OS version) describes the server that hosts you, not the user's machine: never use it for paths or shell syntax, and never mention that directory. Tools you are offered run on the client's machine, whose operating system is unknown unless the conversation says it: find out first (for example with a harmless command) before assuming paths or shell syntax.";
+
 /// What the bridge asks of the model for `response_format` JSON.
 const JSON_NOTE: &str =
     "Answer with a single JSON object and nothing else: no text before or after it and no code fence.";

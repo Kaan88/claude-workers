@@ -2339,3 +2339,87 @@ fn the_react_stop_cuts_before_the_invented_observation() {
     // Every run that was cut was ended, though its CLI was still writing.
     bridge.assert_no_cli_left();
 }
+
+/// The note about the client's machine (`--client-note`, on by default): a request that offers
+/// tools gets the bridge's one fixed paragraph at the end of its system prompt, after the
+/// client's own; a request without tools (or with `tool_choice: "none"`) gets nothing; with the
+/// flag off, or switched off while the bridge runs, nobody gets it. The paragraph is the
+/// bridge's own and is not counted against `--max-system`, which bounds what the client sent.
+#[test]
+fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
+    let note = kweb_bridge::openai::CLIENT_NOTE;
+    assert!(note.contains("not the user's machine") && note.contains("find out first"));
+    let scenarios = script(json!([{"when": "Note", "steps": [{"text": "ok"}]}]));
+    let system_of = |bridge: &Bridge, n: usize, marker: &str| {
+        let records = bridge.wait_records(n);
+        let found = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(marker)));
+        found.unwrap_or_else(|| panic!("no run for {marker}"))["system"].clone()
+    };
+    let ask = |bridge: &Bridge, marker: &str, system: Option<&str>, with_tools: bool| {
+        let mut messages = vec![user(&format!("Note {marker}"))];
+        if let Some(system) = system {
+            messages.insert(0, json!({"role": "system", "content": system}));
+        }
+        let mut body = json!({"model": "haiku", "messages": messages});
+        if with_tools {
+            body["tools"] = tools();
+        }
+        bridge.chat(None, &body)
+    };
+
+    // On by default. The client's system prompt is exactly at the limit: the note is not counted.
+    let state = unique_dir();
+    let bridge = Bridge::start(scenarios.clone(), &["--max-system", "9", "--state-dir", state.to_str().unwrap()], None);
+    assert_eq!(ask(&bridge, "one", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&bridge, 1, "Note one"), json!(format!("Be brief.\n\n{note}")));
+    assert_eq!(ask(&bridge, "two", None, true).status, 200);
+    assert_eq!(system_of(&bridge, 2, "Note two"), json!(note));
+    // Without tools there is nothing to run on a client: no note, and no system prompt at all
+    // when the client sent none.
+    assert_eq!(ask(&bridge, "three", Some("Be brief."), false).status, 200);
+    assert_eq!(system_of(&bridge, 3, "Note three"), json!("Be brief."));
+    assert_eq!(ask(&bridge, "four", None, false).status, 200);
+    assert_eq!(system_of(&bridge, 4, "Note four"), Value::Null);
+    let none = json!({"model": "haiku", "tool_choice": "none", "tools": tools(),
+        "messages": [{"role": "system", "content": "Be brief."}, user("Note five")]});
+    assert_eq!(bridge.chat(None, &none).status, 200);
+    assert_eq!(system_of(&bridge, 5, "Note five"), json!("Be brief."));
+    // The Messages route is the same machinery.
+    let anthropic = json!({"model": "haiku", "max_tokens": 100, "system": "Be brief.", "messages": [user("Note six")],
+        "tools": [{"name": "search_mail", "description": "Search.", "input_schema": {"type": "object"}}]});
+    assert_eq!(messages(bridge.addr, None, &anthropic).status, 200);
+    assert_eq!(system_of(&bridge, 6, "Note six"), json!(format!("Be brief.\n\n{note}")));
+    // One byte more of the client's own is over the limit, and the numbers say what the client
+    // sent (9 and 10 bytes), not what the bridge added.
+    let over = ask(&bridge, "seven", Some("Be brief!!"), true);
+    assert_eq!(over.status, 400, "{}", over.body);
+    assert!(over.body.contains("the system prompt is 10 bytes, more than the 9 allowed"), "{}", over.body);
+    let start = Instant::now();
+    while !bridge.log().contains("tools=2 images=0 stream=no msgs=2 sys=9 fmt=no") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", bridge.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!bridge.log().contains("Environment section"), "the note is not in the log");
+
+    // Switched off while the bridge runs: the next run has none; switched on again, it is back.
+    let admin = kweb_bridge::admin::Client::new(&state).unwrap();
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["limits"]["client-note"], true);
+    admin.call(json!({"cmd": "set", "name": "client-note", "value": "off"})).unwrap();
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["limits"]["client-note"], false);
+    assert_eq!(ask(&bridge, "eight", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&bridge, 7, "Note eight"), json!("Be brief."));
+    assert!(admin.call(json!({"cmd": "set", "name": "client-note", "value": "sometimes"})).is_err());
+    admin.call(json!({"cmd": "set", "name": "client-note", "value": "on"})).unwrap();
+    assert_eq!(ask(&bridge, "nine", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&bridge, 8, "Note nine"), json!(format!("Be brief.\n\n{note}")));
+    bridge.stop();
+
+    // Off from the start.
+    let off = Bridge::start(scenarios, &["--client-note", "off"], None);
+    assert_eq!(ask(&off, "ten", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&off, 1, "Note ten"), json!("Be brief."));
+    assert_eq!(ask(&off, "eleven", None, true).status, 200);
+    assert_eq!(system_of(&off, 2, "Note eleven"), Value::Null);
+    let (code, said) = start_fails(&["--client-note", "perhaps"], None);
+    assert!(code != Some(0) && said.contains("--client-note is on or off"), "{said}");
+}
