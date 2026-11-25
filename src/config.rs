@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::secret::Secret;
 
 /// The models every bridge offers; `--model` adds more.
-pub const BUILTIN_MODELS: [&str; 4] = ["default", "haiku", "sonnet", "opus"];
+pub const BUILTIN_MODELS: [&str; 5] = ["default", "haiku", "sonnet", "opus", "fable"];
 
 /// The effort levels the CLI takes (`claude --effort`); nothing else reaches its command line.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -64,7 +64,7 @@ OPTIONS
                                 command line come after the file's and win.
     --claude <path>             the Claude CLI to run [default: claude]
     --model <name>              also offer this model name (repeatable); the built-in names are
-                                default, haiku, sonnet and opus
+                                default, haiku, sonnet, opus and fable
     --effort <level>            effort for requests that name none: low, medium, high, xhigh or
                                 max [default: none, the CLI's own]
     --max-runs <n>              CLI runs at the same time, waiting ones included [default: 2].

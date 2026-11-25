@@ -98,7 +98,7 @@ Limits (resource bounds; all configurable): request body 2 MiB, 2 runs at a time
 count; more get 429 unless a waiting run can be ended for them), 2048 messages, 128 tools,
 64 KiB per tool schema, 256 KiB of system prompt, tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 100 tool rounds per run, 120 s for the app's tool results, 30 minutes per run,
-64 connections per listener. Models: `default`, `haiku`, `sonnet`, `opus` and any added with
+64 connections per listener. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client
 goes away, or that is still alive at shutdown is killed (and the child is started kill-on-drop,
 so no path leaves it running).
