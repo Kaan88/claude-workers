@@ -11,6 +11,435 @@ The bridge is a transport. What the assistant may read or change is decided by t
 the bridge adds no rules for the model. Its limits protect the machine it runs on and the
 service, and each default is looser than the app's own limit of the same kind.
 
+## Commands and examples
+
+Copy from here; the sections further down say why each thing is as it is. In the examples
+`<host>` is the bridge's address, `18090` its default port and `kweb_<id>_<secret>` a key made
+with `keys new` (a plain key from `--key-file` works the same everywhere). Commands that talk to
+a running bridge find it through its state directory: give them the same `--state-dir` as the
+bridge when it is not the default.
+
+### Serving
+
+```
+# On this machine only, no key (loopback is the only address that may go without one):
+kweb-bridge --claude ~/.local/bin/claude
+
+# On the LAN with named keys (see "Keys" below); 8 runs at a time unless --max-runs says so:
+kweb-bridge --host 192.168.1.3 --keys ~/.config/kweb-bridge/keys.json --claude ~/.local/bin/claude
+
+# The same with one plain key, fewer runs, and a web page that may call it from a browser:
+kweb-bridge --host 192.168.1.3 --key-file ~/.config/kweb-bridge/key --max-runs 4 \
+    --cors-origin https://chat.example.org --claude ~/.local/bin/claude
+
+# Behind a proxy or tunnel (see "Behind a Cloudflare tunnel"), with a state directory of its own:
+kweb-bridge --host 192.168.1.3 --keys ~/.config/kweb-bridge/keys.json \
+    --trusted-proxy 172.21.0.2 --client-ip-header cf-connecting-ip \
+    --state-dir ~/.local/state/kweb-bridge --claude ~/.local/bin/claude
+```
+
+It logs to standard error and says where it listens:
+
+```
+2026-11-25T09:41:39Z admin channel at /home/me/.local/state/kweb-bridge/admin.sock
+2026-11-25T09:41:39Z tool endpoint on 127.0.0.1:7448 (loopback only)
+2026-11-25T09:41:39Z public access (requests through a trusted proxy) is ON
+2026-11-25T09:41:39Z kweb-bridge 0.0.1 listening on http://192.168.1.3:18090/v1 (named keys)
+```
+
+(On Windows the admin channel is `127.0.0.1:<port>`. The "public access" line appears only with
+a `--trusted-proxy`.)
+
+The same options can live in a file, one `name = value` per line (repeatable options on several
+lines); options on the command line come after it and win:
+
+```
+# ~/.config/kweb-bridge/bridge.conf
+host = 192.168.1.3
+port = 18090
+keys = /home/me/.config/kweb-bridge/keys.json
+state-dir = /home/me/.local/state/kweb-bridge
+claude = /home/me/.local/bin/claude
+model = claude-haiku-4-5
+max-runs = 6
+trusted-proxy = 172.21.0.2
+client-ip-header = cf-connecting-ip
+```
+
+```
+kweb-bridge --config ~/.config/kweb-bridge/bridge.conf
+kweb-bridge check --config ~/.config/kweb-bridge/bridge.conf
+```
+
+`check` starts nothing. It prints `The options are valid.` and the config they make (listen
+address, where the keys come from, state dir, CLI, login, models, CORS, proxies, every limit),
+or the first mistake in plain words. No secret is printed. `kweb-bridge --help` lists every
+option; `kweb-bridge --version` prints the version.
+
+### A plain key
+
+```
+mkdir -p ~/.config/kweb-bridge
+kweb-bridge keygen > ~/.config/kweb-bridge/key && chmod 600 ~/.config/kweb-bridge/key
+```
+
+`keygen` prints 64 hex digits (256 random bits) and nothing else. A key file may hold up to 16
+keys, one per line. A key is never taken on the command line.
+
+### As a service
+
+```
+mkdir -p ~/.config/systemd/user
+kweb-bridge systemd-unit --host 192.168.1.3 --keys ~/.config/kweb-bridge/keys.json \
+    --claude ~/.local/bin/claude > ~/.config/systemd/user/kweb-bridge.service
+systemctl --user daemon-reload
+systemctl --user enable --now kweb-bridge     # start now and at every login
+loginctl enable-linger "$USER"                # ... and without a login session (after a reboot)
+systemctl --user restart kweb-bridge          # after a new binary or new options
+systemctl --user status kweb-bridge
+journalctl --user -u kweb-bridge -f           # the bridge's log
+```
+
+`systemd-unit` checks the options as `check` does and prints the unit with them in `ExecStart`
+(paths made absolute; `--claude` must be given as an absolute path, and a plain key must come
+from `--key-file`, not from the environment). To change options, print the unit again, then
+`daemon-reload` and `restart`. More in [systemd user unit](#systemd-user-unit).
+
+### Status and usage
+
+```
+kweb-bridge status
+kweb-bridge status --json
+kweb-bridge usage                 # the last 14 days
+kweb-bridge usage --days 1        # today (UTC)
+kweb-bridge usage --days 30 --json
+```
+
+`status` asks the running bridge:
+
+```
+kweb-bridge 0.0.1 (pid 45884), up 3m, http://192.168.1.3:18090/v1
+runs 1 of 8 slots in use, 1 waiting for tool results
+requests 9, runs started 8, busy (429) 0, locked-out addresses 0
+keys: required; 0 unnamed, 3 named live in /home/me/.config/kweb-bridge/keys.json
+tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
+  run 9e777fbd haiku chat openai key phone, age 1s, waiting 0s
+```
+
+`--json` gives the whole status (`config`, `keys`, `limits`, `public`, `runs`, `slots`, `stats`
+and more). `usage` prints a total and tables by key, model, route, day and hour; when no bridge
+answers it reads the usage file:
+
+```
+usage from the running bridge
+today (UTC)
+  total                          9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+by key
+  laptop                         9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+by model
+  haiku                          9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+by route
+  chat                           5 req      4 runs     0 err         10 in        87 out       5977 cached        7s
+  ...
+```
+
+More in [Usage](#usage) and [Admin channel and status](#admin-channel-and-status).
+
+### Keys
+
+```
+kweb-bridge keys new phone --max-runs 2 --routes chat,responses
+kweb-bridge keys new laptop --models haiku,sonnet --expires 90
+kweb-bridge keys new claude-code
+kweb-bridge keys list
+kweb-bridge keys list --json
+kweb-bridge keys rotate laptop                # a new key, the old one revoked, the limits kept
+kweb-bridge keys rotate laptop --expires 30   # ... with a new expiry, in days from now
+kweb-bridge keys revoke phone                 # by label or by id
+kweb-bridge keys prune                        # take the revoked keys out of the file
+```
+
+`keys new` and `keys rotate` print the key once, first on its own line:
+
+```
+kweb_<id>_<secret>
+
+This is the key for "phone". It is shown only now and kept only as a hash in
+/home/me/.config/kweb-bridge/keys.json.
+Start the bridge with --keys /home/me/.config/kweb-bridge/keys.json to use it.
+The running bridge has read the keys file again.
+```
+
+`keys list` shows the id, the label, the state and the limits, never a key:
+
+```
+8868ca11  phone                    made 2026-11-25  live  (max 2 runs; routes chat,responses)
+c03bb9a5  laptop                   made 2026-11-25  expires 2027-02-23  (models haiku,sonnet)
+5bc10e5c  claude-code              made 2026-11-25  live
+```
+
+`revoke` answers `revoked phone (8868ca11); its runs go on, its next request is refused`, and
+`prune` answers `removed 2 revoked keys from <file>`. The file is
+`~/.config/kweb-bridge/keys.json` (`%APPDATA%\kweb-bridge\keys.json`) unless `--keys` names
+another; the serving bridge uses it only when started with `--keys <that file>`, and then picks
+up every change within 2 s. `--routes` takes `chat`, `responses`, `completions`, `messages`;
+`--models` takes names the bridge offers; a key without `--max-runs` may have half of the
+bridge's. More in [Named keys](#named-keys).
+
+### Tunnel on/off
+
+```
+kweb-bridge public                # or: public status
+kweb-bridge public off            # refuse every request that comes through the trusted proxy
+kweb-bridge public off --cancel   # ... and end the runs that came in through it
+kweb-bridge public on
+kweb-bridge public status --json
+```
+
+```
+tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
+tunnel: OFF, public requests (through 172.21.0.2) are refused: 4 since the switch; 0 public runs still going
+```
+
+It takes effect at once and is kept across restarts. Without a `--trusted-proxy` it says
+`no trusted proxy configured, nothing is public (the switch has no effect)`. More in
+[Tunnel switch](#tunnel-switch-public-access).
+
+### The terminal panel
+
+```
+kweb-bridge tui
+kweb-bridge tui --state-dir ~/.local/state/kweb-bridge --keys ~/.config/kweb-bridge/keys.json
+```
+
+Six tabs, switched with `1` to `6`, Tab or the arrow keys; `?` is the help, `q` quits.
+
+| Tab | Shows | Keys |
+|---|---|---|
+| 1 Status | the tunnel switch, runs, slots, counts | `c` cancel the selected run, `e` end it if it waits for tool results, `E` end all waiting runs, `d` drain, `p` tunnel on/off |
+| 2 Usage | the usage tables | up/down: by key, model, route, day, hour; `w`: 1, 7, 14, 30, 90, 400 days |
+| 3 Keys | the keys file | `n` new key (a label, then options as for `keys new`), `r` revoke, `o` rotate, `R` read the file again |
+| 4 Control | the tunnel switch and the live limits | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
+| 5 Health | CLI, login, config, connection snippets | `v` the CLI's version, `t` a tiny real test, `T` a tool round trip |
+| 6 Log | the bridge's last log lines | up/down scroll |
+
+Whatever changes something, makes a key or calls the model asks first and happens only on `y`
+(any other key leaves it). A new key is shown once, on a line of its own; only Enter or Esc
+closes it. More in [The terminal panel](#the-terminal-panel-1).
+
+The panel, `status`, `usage`, `public` and the reload after a `keys` command all use the
+**admin channel**: a Unix socket in the state directory (a loopback port on Windows) that only
+you can use, with a token made anew at each start. It carries counts, labels and controls, never
+a key or anything of a request. More in [Admin channel and status](#admin-channel-and-status).
+
+### Client examples
+
+Every route takes the key as `Authorization: Bearer <key>` or as `x-api-key: <key>`. The models
+are `default`, `haiku`, `sonnet`, `opus`, `fable` and whatever `--model` adds.
+
+```
+curl http://<host>:18090/v1/models -H "Authorization: Bearer kweb_<id>_<secret>"
+```
+
+**Chat completions**, whole and streamed:
+
+```
+curl http://<host>:18090/v1/chat/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","messages":[{"role":"user","content":"Reply with the single word OK."}]}'
+```
+
+```
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"OK","role":"assistant"}}],
+ "created":1795599739,"id":"chatcmpl-7b3e1b536b72be071a652a15","model":"haiku","object":"chat.completion",
+ "usage":{"completion_tokens":4,"prompt_tokens":3568,"prompt_tokens_details":{"cached_tokens":649},"total_tokens":3572}}
+```
+
+(The prompt tokens include the CLI's own system prompt, a few thousand, mostly cached.)
+
+```
+curl -N http://<host>:18090/v1/chat/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","stream":true,"stream_options":{"include_usage":true},
+       "messages":[{"role":"user","content":"Reply with the single word OK."}]}'
+```
+
+```
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0,"logprobs":null}],...,"usage":null}
+data: {"choices":[{"delta":{"content":"OK"},"finish_reason":null,"index":0,"logprobs":null}],...,"usage":null}
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"logprobs":null}],...,"usage":null}
+data: {"choices":[],...,"usage":{"completion_tokens":4,"prompt_tokens":3572,...}}
+data: [DONE]
+```
+
+**Anthropic Messages** (add `"stream": true` for the events `message_start`,
+`content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`,
+`message_stop`):
+
+```
+curl http://<host>:18090/v1/messages \
+  -H "x-api-key: kweb_<id>_<secret>" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+  -d '{"model":"haiku","max_tokens":1024,"messages":[{"role":"user","content":"Reply with the single word OK."}]}'
+```
+
+```
+{"content":[{"text":"OK","type":"text"}],"id":"msg_ebc1547228f30220c46b58b7","model":"haiku","role":"assistant",
+ "stop_reason":"end_turn","stop_sequence":null,"type":"message",
+ "usage":{"cache_creation_input_tokens":2913,"cache_read_input_tokens":649,"input_tokens":2,"output_tokens":4}}
+```
+
+**Counting tokens** (an estimate, marked by the header `kweb-token-count: estimate`; runs
+nothing):
+
+```
+curl http://<host>:18090/v1/messages/count_tokens \
+  -H "x-api-key: kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","messages":[{"role":"user","content":"hello there"}]}'
+```
+
+```
+{"input_tokens":8}
+```
+
+**Responses** (the answer's text is at `output[0].content[0].text`):
+
+```
+curl http://<host>:18090/v1/responses \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","input":"Reply with the single word OK."}'
+```
+
+**Legacy completions** (answers `{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"text":"Paris."}],...,"object":"text_completion",...}`):
+
+```
+curl http://<host>:18090/v1/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","prompt":"The capital of France is","max_tokens":20}'
+```
+
+**An image**, inline as a `data:` URL (PNG, JPEG, GIF or WebP; the bridge never fetches a URL):
+
+```
+IMG=$(base64 -w0 photo.png)
+curl http://<host>:18090/v1/chat/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","messages":[{"role":"user","content":[
+        {"type":"text","text":"What colour is this image? One word."},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,'"$IMG"'"}}]}]}'
+```
+
+**A tool call, there and back.** The first request offers a tool; the answer ends with
+`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 120 s):
+
+```
+curl http://<host>:18090/v1/chat/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","messages":[{"role":"user","content":"What is the weather in Paris? Use the tool."}],
+       "tools":[{"type":"function","function":{"name":"get_weather","description":"The weather in a city.",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+```
+
+```
+{"choices":[{"finish_reason":"tool_calls","index":0,"logprobs":null,"message":{"content":null,"role":"assistant",
+  "tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},
+                 "id":"call_760be77182d04bce3c568c5ddefaae7f","index":0,"type":"function"}]}}],...}
+```
+
+The second request sends the conversation again with the assistant's `tool_calls` and one `tool`
+message per call, under the `id` the bridge gave. It continues the same run:
+
+```
+curl http://<host>:18090/v1/chat/completions \
+  -H "Authorization: Bearer kweb_<id>_<secret>" -H "content-type: application/json" \
+  -d '{"model":"haiku","tools":[ ...the same tools... ],"messages":[
+        {"role":"user","content":"What is the weather in Paris? Use the tool."},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call_760be77182d04bce3c568c5ddefaae7f","type":"function",
+          "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"call_760be77182d04bce3c568c5ddefaae7f","content":"18 degrees, light rain"}]}'
+```
+
+```
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,
+  "message":{"content":"The weather in Paris is 18°C with light rain.","role":"assistant"}}],...}
+```
+
+Without a key, or with a wrong one, every API route answers 401.
+
+**SDKs and other clients.** Point them at the bridge and give them a bridge key:
+
+```python
+# OpenAI's Python SDK (the JS one takes baseURL and apiKey the same way)
+from openai import OpenAI
+client = OpenAI(base_url="http://<host>:18090/v1", api_key="kweb_<id>_<secret>")
+client.chat.completions.create(model="haiku", messages=[{"role": "user", "content": "Hello"}])
+```
+
+```python
+# Anthropic's Python SDK: the address WITHOUT /v1 (the SDK adds it)
+from anthropic import Anthropic
+client = Anthropic(base_url="http://<host>:18090", api_key="kweb_<id>_<secret>")
+client.messages.create(model="haiku", max_tokens=1024, messages=[{"role": "user", "content": "Hello"}])
+```
+
+- **Claude Code:** `ANTHROPIC_BASE_URL=http://<host>:18090 ANTHROPIC_API_KEY=kweb_<id>_<secret>
+  claude`. It names full model ids, so offer the ones it uses with `--model`, for example
+  `--model claude-haiku-4-5` on the bridge and `claude --model claude-haiku-4-5` in Claude Code,
+  and give its key no `--models` limit that leaves them out. A Claude Code that is logged in to
+  claude.ai says that the API key takes precedence; that is what is wanted here.
+- **Open WebUI:** Admin Settings, Connections, OpenAI API: URL `http://<host>:18090/v1`, the key
+  as the API key. It sends a title, tags and follow-ups beside each answer, each a run.
+- **Continue:** a model with `provider: openai`, `apiBase: http://<host>:18090/v1`,
+  `apiKey: kweb_<id>_<secret>`, `model: sonnet` (or `provider: anthropic` with
+  `apiBase: http://<host>:18090`).
+- **LibreChat:** a custom endpoint with `baseURL: http://<host>:18090/v1`, the key as `apiKey`,
+  and `models.default: [haiku, sonnet, opus]`.
+- **The kweb mail app:** "OpenAI-compatible" or "Anthropic", address `http://<host>:18090/v1`,
+  the key, a model from the list.
+
+### Behind a Cloudflare tunnel
+
+The bridge has no TLS; a tunnel (or any TLS proxy) in front gives it a public `https://` name.
+With `cloudflared` on the same host:
+
+1. **The tunnel's ingress** sends the hostname to the bridge, before the catch-all rule:
+
+   ```
+   ingress:
+     - hostname: bridge.example.org
+       service: http://192.168.1.3:18090
+     - service: http_status:404
+   ```
+
+2. **Cloudflare Access**, if it covers the hostname, must let API clients through: they cannot
+   do a browser login. Give `bridge.example.org/v1/*` its own Access application with a Bypass
+   policy (the bridge asks for its own key on every request), or a Service Auth policy and a
+   service token if the clients can send its two headers. Leave the rest of the zone as it is.
+
+3. **Tell the bridge which address the tunnel comes from**, so that it reads the client's
+   address from `CF-Connecting-IP` for the lockout and knows which requests are public:
+
+   ```
+   docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' cloudflared
+   kweb-bridge --host 192.168.1.3 --keys ~/.config/kweb-bridge/keys.json \
+       --trusted-proxy 172.21.0.2 --client-ip-header cf-connecting-ip --claude ~/.local/bin/claude
+   ```
+
+   `--trusted-proxy` takes addresses, not networks: give the container a fixed address in its
+   compose file (`ipv4_address`), or the bridge stops recognising the tunnel when Docker gives
+   the container another one. `kweb-bridge status` shows the address it expects, and a request
+   that came through the tunnel shows in the status as a public run.
+
+4. **Switch public use off and on** without touching the tunnel:
+
+   ```
+   kweb-bridge public off --cancel
+   kweb-bridge public on
+   ```
+
+Streamed answers are safe behind Cloudflare's 100 s idle limit (a heartbeat goes out every 15 s);
+a whole, non-streamed answer that takes longer than 100 s is cut by Cloudflare with a 524, so
+clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
+
 ## Routes
 
 | Route | What |
@@ -542,9 +971,57 @@ the file. `--days N` (default 14) is today and the N - 1 days before it, in UTC:
 the tables by key, model, route and day all cover those days and nothing older. The table by
 hour is always the last 24 hours.
 
+### Tunnel switch (public access)
+
+The bridge can shut its door to the outside world while it goes on serving the LAN: "Tunnel
+on/off" in the panel, `kweb-bridge public on|off` on the command line
+([examples](#tunnel-onoff)).
+
+- **What is public.** A request is public when the address it comes from, the peer of its
+  connection, is one of the `--trusted-proxy` addresses: the tunnel or reverse proxy through
+  which the outside reaches the bridge. This is the same notion the lockout uses. Everything
+  else is direct: the LAN and the bridge's own machine. A header does not make a request
+  public: one that carries `CF-Connecting-IP` or `X-Forwarded-For` from any other address is a
+  direct request (and from the bridge's own machine it is named once in the log, as a proxy the
+  bridge was not told about).
+- **Without a `--trusted-proxy` nothing is public** and the switch has no effect. The status,
+  the command and the panel then say `no trusted proxy configured, nothing is public` instead of
+  showing a switch that does nothing.
+- **Off** refuses every public request at the door with `503` and the words `public access is
+  switched off`: in OpenAI's error form on the OpenAI routes (`code: "public_access_off"`), in
+  Anthropic's on the Messages routes, as plain text everywhere else. That means everything: the
+  health routes, `/`, `/api/hello`, preflights, unknown paths, every method, with or without the
+  `/v1` prefix. `x-should-retry: false`, no `retry-after`. The request's path, key and body are
+  not looked at, so nothing is counted against a key or an address (no lockout, no usage), no
+  run starts, and the answer says nothing about the bridge: no request-id header, no CORS
+  header, no `www-authenticate`, no hint whether a path exists. The log has the usual request line with the status 503.
+- **Direct requests are not touched**, on or off.
+- **The runs that came in public.** Switching off does not by itself end runs that public
+  requests started earlier; they finish, or wait for tool results that can no longer come
+  through the tunnel until `--followup-timeout` ends them. `public off --cancel` (in the panel:
+  the question after the `y`) ends exactly those runs and no other; they are logged as
+  `cancelled by the operator`. The status marks each run as public or not.
+- **It is kept.** The state is in `<state dir>/public.json` (written atomically, mode 600) and
+  read at start. No file means on, so nothing changes for a bridge that never used the switch.
+  A file that cannot be read or understood means **off**, with one line in the log; `public on`
+  or `public off` writes it anew. When no bridge runs, the command works on the file (holding
+  the lock a bridge would hold) for the next start.
+- **The status** (`status`, `status --json` under `public`, the panel's Status and Control
+  tabs) shows on or off, the trusted proxies, the public runs now, and the public requests
+  refused since the switch was last changed (kept in memory only, not in the usage history).
+
+**What it does not do.** The switch closes the bridge's own door and nothing else. The tunnel
+keeps running and keeps serving whatever other hostnames it serves; the bridge never stops,
+starts or reconfigures a tunnel or a proxy and holds no Cloudflare credential. While it is off,
+the hostname still resolves and Cloudflare still forwards to the bridge, which answers 503. To
+take the exposure away altogether, do it at Cloudflare: remove the hostname's rule from the
+tunnel's ingress (Zero Trust, Networks, Tunnels, the tunnel, Public Hostnames) or delete its DNS
+record, or put an Access policy in front that lets nobody in.
+
 ### State directory
 
-`--state-dir` holds the usage file, the admin channel and `bridge.lock`.
+`--state-dir` holds the usage file, the admin channel, the tunnel switch (`public.json`) and
+`bridge.lock`.
 - **One bridge per directory.** A bridge holds `bridge.lock` while it runs (the lock goes with
   the process, however it ends), and a second bridge started with the same directory refuses to
   start. Two bridges on one machine each need their own `--state-dir`.
@@ -582,8 +1059,8 @@ A connection that has not shown the token is kept short:
   the socket.
 
 What the channel can do:
-- It serves status, usage, the log tail, live limits, drain, cancel a run, end waiting runs, a
-  keys reload, the CLI's version and a small self-test.
+- It serves status, usage, the log tail, live limits, drain, the tunnel switch, cancel a run,
+  end waiting runs, a keys reload, the CLI's version and a small self-test.
 - It shows no content and no key. Runs are named by an 8-character id, model, route, protocol,
   key label and age.
 - It is separate from the HTTP port and gives network clients nothing new.
@@ -605,14 +1082,15 @@ Draining refuses new runs with 503 while follow-ups of running ones go on.
 `kweb-bridge tui [--state-dir <dir>] [--keys <path>]` works in any terminal, over ssh too, on
 Linux and Windows. It has six tabs:
 
-1. **Status:** runs, slots, waiting runs, 429s, errors by kind, runs by model. `c` cancels a
-   run, `e` ends a waiting run, `E` ends all waiting runs, `d` drains.
+1. **Status:** the tunnel switch in its first line, then runs, slots, waiting runs, 429s, errors
+   by kind, runs by model. `c` cancels a run, `e` ends a waiting run, `E` ends all waiting runs,
+   `d` drains, `p` switches the tunnel.
 2. **Usage:** grouped by key, model, route, day or hour (up/down). `w` changes the window
    (the days the totals cover).
 3. **Keys:** `n` makes a key. Give a label and optionally the same options as `keys new`.
    `r` revokes a key and `o` rotates it (an expired key is rotated with
    `keys rotate <label> --expires <days>` on the command line).
-4. **Control:** the live limits. Enter changes one.
+4. **Control:** the tunnel switch (`p`) and the live limits. Enter changes a limit.
 5. **Health:** the CLI's version and login (`v`), and a tiny haiku test (`t`). `T` runs a tool
    round trip, which also checks the tool use id. The tab also shows connection snippets for
    OpenAI clients, Anthropic clients and Claude Code, and the effective config.
@@ -620,8 +1098,13 @@ Linux and Windows. It has six tabs:
    log starts anew.
 
 **Everything that changes something, makes a key or calls the model asks for a `y` first**:
-cancel, end, drain, revoke, rotate, a new key, a limit, both self-tests. Only `R` (read the keys
-file again) and `v` (the CLI's version) do not ask; they change nothing.
+cancel, end, drain, the tunnel switch, revoke, rotate, a new key, a limit, both self-tests. Only
+`R` (read the keys file again) and `v` (the CLI's version) do not ask; they change nothing.
+
+**The tunnel switch** (`p`) asks `y` like the rest. Switching off while runs that came in
+through the tunnel are still going asks a second question with three answers: `y` switches off
+and cancels them, `n` switches off and lets them finish, Esc leaves the tunnel on; no other key
+answers it. Without a trusted proxy `p` only says that nothing is public.
 
 **A new key is shown once**, in a popup over the whole width:
 - the key stands alone on its line, never wrapped or cut, with nothing beside it, so marking
@@ -679,7 +1162,10 @@ it starts a process and leaves it behind, for the test that a run's whole proces
 with it.
 `tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
 by the stream parser's unit test. `tests/operator.rs` covers the named keys, the per-key
-limits, the admin channel and the operator commands against the real bridge.
+limits, the admin channel and the operator commands against the real bridge. `tests/tunnel.rs`
+covers the tunnel switch: the bridge is told that 127.0.0.2 is its trusted proxy, and a test
+client that binds its own end to 127.0.0.2 before it connects is the tunnel, one from 127.0.0.1
+a direct client.
 
 Unix-only code (the process-group kill, the admin socket, file modes and owners, the state
 directory, SIGTERM) has tests behind `cfg(unix)`: `the_whole_process_group_is_killed_before_the_leader_is_reaped`
