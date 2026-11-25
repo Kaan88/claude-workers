@@ -476,8 +476,12 @@ pub fn status(state: &State) -> Value {
         .snapshot()
         .into_iter()
         .map(|r| {
+            // The request that started the run, in counts and flags (never its content).
+            let s = r.meta.shape;
             json!({"id": r.id, "age_secs": r.age_secs, "parked_secs": r.parked_secs, "model": r.model,
-                "route": r.meta.route, "protocol": r.meta.protocol, "key": r.meta.label, "public": r.meta.public})
+                "route": r.meta.route, "protocol": r.meta.protocol, "key": r.meta.label, "public": r.meta.public,
+                "tools": s.tools, "images": s.images, "stream": s.stream, "msgs": s.msgs, "sys": s.sys,
+                "fmt": s.fmt})
         })
         .collect();
     let parked = runs.iter().filter(|r| !r["parked_secs"].is_null()).count();
@@ -573,7 +577,14 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
         });
     }
     let (sink, mut events) = mpsc::channel(64);
-    let meta = RunMeta { route: "selftest", protocol: "-", label: "admin".into(), key_id: None, public: false };
+    let meta = RunMeta {
+        route: "selftest",
+        protocol: "-",
+        label: "admin".into(),
+        key_id: None,
+        public: false,
+        shape: req.shape(),
+    };
     if let Err(e) = run::start(state, &req, None, sink, meta, None, false).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }

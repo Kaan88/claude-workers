@@ -217,8 +217,22 @@ pub fn status_text(v: &Value) -> String {
     }
     for run in v["runs"].as_array().into_iter().flatten() {
         let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();
+        // The request that started it, in numbers (a bridge older than these fields sends none).
+        let facts = match (run["tools"].as_u64(), run["msgs"].as_u64()) {
+            (Some(tools), Some(msgs)) => {
+                let yes = |name: &str| if run[name] == true { "yes" } else { "no" };
+                format!(
+                    "; tools={tools} images={} stream={} msgs={msgs} sys={} fmt={}",
+                    run["images"].as_u64().unwrap_or(0),
+                    yes("stream"),
+                    run["sys"].as_u64().unwrap_or(0),
+                    yes("fmt")
+                )
+            }
+            _ => String::new(),
+        };
         out += &format!(
-            "  run {} {} {} {} key {}, age {}{waiting}\n",
+            "  run {} {} {} {} key {}, age {}{waiting}{facts}\n",
             run["id"].as_str().unwrap_or(""),
             run["model"].as_str().unwrap_or(""),
             run["route"].as_str().unwrap_or(""),
@@ -660,12 +674,21 @@ mod tests {
             "stats": {"uptime_secs": 3700, "requests": 5, "runs_started": 2, "busy_429": 1, "errors": {"invalid_api_key": 3}},
             "keys": {"required": true, "unnamed": 1, "named_live": 2, "file": "/k.json"},
             "runs": [{"id": "abcd1234", "model": "haiku", "route": "messages", "protocol": "anthropic",
-                "key": "phone", "age_secs": 30, "parked_secs": 5}]});
+                "key": "phone", "age_secs": 30, "parked_secs": 5},
+                {"id": "ef015678", "model": "opus", "route": "chat", "protocol": "openai", "key": "app",
+                "age_secs": 2, "parked_secs": null, "public": true, "tools": 3, "images": 1, "stream": true,
+                "msgs": 41, "sys": 18234, "fmt": false}]});
         let text = status_text(&v);
         assert!(text.contains("up 61m"));
         assert!(text.contains("1 of 2 slots"));
         assert!(text.contains("DRAINING"));
-        assert!(text.contains("run abcd1234 haiku messages anthropic key phone, age 30s, waiting 5s"));
+        assert!(text.contains("run abcd1234 haiku messages anthropic key phone, age 30s, waiting 5s\n"));
+        assert!(
+            text.contains(
+                "run ef015678 opus chat openai key app, age 2s; tools=3 images=1 stream=yes msgs=41 sys=18234 fmt=no\n"
+            ),
+            "{text}"
+        );
         assert!(text.contains("invalid_api_key 3"));
     }
 }

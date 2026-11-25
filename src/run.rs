@@ -217,6 +217,8 @@ pub struct RunMeta {
     pub key_id: Option<String>,
     /// It was started by a public request: one that came through a trusted proxy (the tunnel).
     pub public: bool,
+    /// The request that started it, in numbers and flags.
+    pub shape: openai::Shape,
 }
 
 /// A live run as the status shows it.
@@ -1561,6 +1563,7 @@ mod tests {
                 label: "phone".into(),
                 key_id: Some("k1".into()),
                 public: false,
+                shape: openai::Shape::default(),
             },
             started: Instant::now(),
         })

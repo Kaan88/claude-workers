@@ -123,8 +123,10 @@ runs 1 of 8 slots in use, 1 waiting for tool results
 requests 9, runs started 8, busy (429) 0, locked-out addresses 0
 keys: required; 0 unnamed, 3 named live in /home/me/.config/kweb-bridge/keys.json
 tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
-  run 9e777fbd haiku chat openai key phone, age 1s, waiting 0s
+  run 9e777fbd haiku chat openai key phone, age 1s, waiting 0s; tools=1 images=0 stream=no msgs=1 sys=0 fmt=no
 ```
+
+(After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
 
 `--json` gives the whole status (`config`, `keys`, `limits`, `public`, `runs`, `slots`, `stats`
 and more). `usage` prints a total and tables by key, model, route, day and hour; when no bridge
@@ -778,10 +780,34 @@ when all are in use, and nothing when none is. The request bodies being read at 
   dependency; the crate forbids the first and avoids the second. Stop the bridge with Ctrl+C or
   SIGTERM (the systemd unit does) and every run is ended and waited for.
 
+<a id="logs"></a>
 Logs: one line per request (time, method, route, status, duration, bytes) and one per run end
 (the reason), on standard error. Nothing of a request or an answer is logged, and errors sent to
 the app are the bridge's own fixed sentences, never the CLI's text. The key and the secrets never
 appear in logs, errors, `Debug` output or the process list.
+
+A request to a run route that the bridge could read also says what it was **in numbers and
+flags**, at the end of its line:
+
+```
+2026-11-25T14:02:11Z api POST /v1/chat/completions 200 5321ms 18422B key=phone tools=12 images=0 stream=yes msgs=41 sys=18234 fmt=no
+```
+
+- `tools`: the tools the model was offered (0 with `tool_choice: "none"`, 1 with a named tool);
+- `images`: the images in the user messages;
+- `stream`: the client asked for a streamed answer;
+- `msgs`: the messages of the request as the bridge reads them, system messages included (an
+  Anthropic `system` field counts as one);
+- `sys`: the bytes of system prompt (what `--max-system` bounds);
+- `fmt`: a JSON answer was asked for (`response_format`, `text.format`).
+
+These are counts and yes/no only; nothing in them is taken from a message, a system prompt, a
+tool's name, description or schema. They tell, for example, a client that offers no tools and
+writes its tool calls as text (`tools=0`) from one that uses the protocol's tool calling. A
+request that was refused before it was read (no key, not JSON, too large) has none. The same six
+are in each run of `status --json` (`tools`, `images`, `stream`, `msgs`, `sys`, `fmt`) and at the
+end of a run's line in `status`: there they describe the request that started the run, not the
+follow-ups that continued it (each of those has its own log line).
 
 ## Which login backs it
 
@@ -1068,7 +1094,7 @@ What the channel can do:
 - It serves status, usage, the log tail, live limits, drain, the tunnel switch, cancel a run,
   end waiting runs, a keys reload, the CLI's version and a small self-test.
 - It shows no content and no key. Runs are named by an 8-character id, model, route, protocol,
-  key label and age.
+  key label and age, with the numbers of the request that started them (see [Logs](#logs)).
 - It is separate from the HTTP port and gives network clients nothing new.
 
 `kweb-bridge status [--json]` prints the status. Use the same `--state-dir` as the bridge.

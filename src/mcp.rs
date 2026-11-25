@@ -30,7 +30,7 @@ pub async fn handle(state: Arc<State>, _peer: SocketAddr, req: Request<Incoming>
     let start = Instant::now();
     let method = http::method_name(req.method());
     let resp = dispatch(&state, req).await;
-    http::logged(resp, "mcp", method, "/mcp", start, None)
+    http::logged(resp, "mcp", method, "/mcp", start, None, None)
 }
 
 fn unauthorized() -> Response<Body> {

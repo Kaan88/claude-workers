@@ -1,7 +1,7 @@
 //! The bridge's log: lines on standard error, never anything of a request or an answer.
 //!
 //! There are two kinds of line: one per HTTP request (time, method, route, status, duration,
-//! bytes) and a few about the bridge itself (start, stop, why a run ended). Callers pass only
+//! bytes, and for a request that was read its counts and flags) and a few about the bridge itself (start, stop, why a run ended). Callers pass only
 //! fixed words and numbers; nothing here takes text that came from a client or from the CLI.
 
 use std::collections::VecDeque;
@@ -44,15 +44,38 @@ pub fn tail(after: u64, max: usize) -> Vec<(u64, String)> {
     newer[newer.len().saturating_sub(max)..].iter().map(|(n, t)| (*n, t.clone())).collect()
 }
 
-/// The request line: `method route status duration bytes`, and the key's label when the
-/// request was let in with a key.
-pub fn request(listener: &str, method: &str, route: &str, status: u16, millis: u128, bytes: u64, who: Option<&str>) {
-    match who {
-        Some(label) if label != "none" => {
-            line(format_args!("{listener} {method} {route} {status} {millis}ms {bytes}B key={label}"))
-        }
-        _ => line(format_args!("{listener} {method} {route} {status} {millis}ms {bytes}B")),
+/// What the request line says.
+pub struct Request<'a> {
+    pub listener: &'a str,
+    pub method: &'a str,
+    pub route: &'a str,
+    pub status: u16,
+    pub millis: u128,
+    pub bytes: u64,
+    /// The key's label, when the request was let in with a key.
+    pub who: Option<&'a str>,
+    /// The request in numbers and flags (`tools=0 images=0 stream=yes msgs=3 sys=120 fmt=no`),
+    /// when it was read: made by the bridge from counts, never from the request's content.
+    pub facts: Option<&'a str>,
+}
+
+/// The request line: `method route status duration bytes`, the key's label when the request was
+/// let in with a key, and the request's numbers when it was read.
+pub fn request(r: &Request<'_>) {
+    line(format_args!("{}", request_text(r)));
+}
+
+fn request_text(r: &Request<'_>) -> String {
+    let mut text = format!("{} {} {} {} {}ms {}B", r.listener, r.method, r.route, r.status, r.millis, r.bytes);
+    if let Some(label) = r.who.filter(|label| *label != "none") {
+        text.push_str(" key=");
+        text.push_str(label);
     }
+    if let Some(facts) = r.facts {
+        text.push(' ');
+        text.push_str(facts);
+    }
+    text
 }
 
 /// Now, as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -97,6 +120,29 @@ mod tests {
         let last = all.last().unwrap().0;
         assert!(tail(last, 10).is_empty());
         assert_eq!(tail(0, 1).len(), 1);
+    }
+
+    #[test]
+    fn the_request_line_has_the_key_and_the_numbers_when_there_are_any() {
+        let mut r = Request {
+            listener: "api",
+            method: "POST",
+            route: "/v1/chat/completions",
+            status: 200,
+            millis: 12,
+            bytes: 345,
+            who: None,
+            facts: None,
+        };
+        assert_eq!(request_text(&r), "api POST /v1/chat/completions 200 12ms 345B");
+        r.who = Some("none");
+        assert_eq!(request_text(&r), "api POST /v1/chat/completions 200 12ms 345B");
+        r.who = Some("phone");
+        r.facts = Some("tools=2 images=0 stream=yes msgs=3 sys=120 fmt=no");
+        assert_eq!(
+            request_text(&r),
+            "api POST /v1/chat/completions 200 12ms 345B key=phone tools=2 images=0 stream=yes msgs=3 sys=120 fmt=no"
+        );
     }
 
     #[test]

@@ -245,7 +245,7 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     let public = auth::is_trusted(peer.ip(), &state.config.trusted_proxies);
     if public && !state.public.is_on() {
         state.public.count_refusal();
-        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None);
+        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None, None);
     }
     let cors = allowed_origin(&state.config.cors_origins, req.headers());
     let mut resp = if let (Some(origin), &Method::OPTIONS, false) = (&cors, req.method(), route == Route::Other) {
@@ -282,7 +282,9 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         state.stats.error("server_error");
     }
     let label = resp.extensions().get::<KeyLabel>().map(|k| k.0.clone());
-    http::logged(resp, "api", method, route.label(), start, label)
+    // Numbers and flags of a request that was read (see `openai::Shape`): never its content.
+    let facts = resp.extensions().get::<openai::Shape>().map(|shape| shape.to_string());
+    http::logged(resp, "api", method, route.label(), start, label, facts)
 }
 
 /// What a public request gets while public access is switched off: a 503 that says only that,
@@ -525,10 +527,16 @@ async fn chat(
     match answer(state, req, key, (&identity, public), route, protocol, &mut meter).await {
         Ok(response) => response,
         Err(refusal) => {
+            // A request refused after it was read still has its numbers in the log.
+            let shape = meter.as_ref().and_then(|m| m.shape);
             if let Some(meter) = meter.as_mut() {
                 meter.failed();
             }
-            refuse(protocol, refusal)
+            let mut response = refuse(protocol, refusal);
+            if let Some(shape) = shape {
+                response.extensions_mut().insert(shape);
+            }
+            response
         }
     }
 }
@@ -586,8 +594,10 @@ async fn answer(
     };
     let chat = parsed.map_err(|refusal| refusal.on_route(route_name))?;
     drop(body);
+    let shape = chat.shape();
     if let Some(meter) = meter.as_mut() {
         meter.model = chat.model.clone();
+        meter.shape = Some(shape);
     }
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
@@ -614,6 +624,7 @@ async fn answer(
                 label: identity.label.clone(),
                 key_id: identity.id.clone(),
                 public,
+                shape,
             };
             match run::start(state, &chat, key, sink, meta, key_cap, room_coming).await {
                 Ok(()) => started = true,
@@ -656,13 +667,15 @@ async fn answer(
             usage: chat.include_usage,
         },
     };
-    if chat.stream {
+    let mut response = if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        Ok(stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter))
+        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter)
     } else {
-        Ok(whole(writer, events, json, protocol, meter).await)
-    }
+        whole(writer, events, json, protocol, meter).await
+    };
+    response.extensions_mut().insert(shape);
+    Ok(response)
 }
 
 /// Counts one answer into the usage history when it is done (or dropped): requests, a run when
@@ -674,12 +687,22 @@ struct Meter {
     route: &'static str,
     start: Instant,
     counts: crate::usage::Counts,
+    /// The request in numbers and flags, once it was read (for the log line of a refusal).
+    shape: Option<openai::Shape>,
 }
 
 impl Meter {
     fn new(state: &Arc<State>, label: &str, model: &str, route: &'static str) -> Meter {
         let counts = crate::usage::Counts { requests: 1, ..Default::default() };
-        Meter { state: state.clone(), label: label.into(), model: model.into(), route, start: Instant::now(), counts }
+        Meter {
+            state: state.clone(),
+            label: label.into(),
+            model: model.into(),
+            route,
+            start: Instant::now(),
+            counts,
+            shape: None,
+        }
     }
 
     fn usage(&mut self, usage: &Usage) {

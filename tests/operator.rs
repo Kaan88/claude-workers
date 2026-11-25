@@ -302,6 +302,114 @@ fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
     let _ = std::fs::remove_dir_all(files);
 }
 
+/// The request log and the status say what a request was in numbers and flags (tools, images,
+/// stream, messages, bytes of system prompt, JSON mode) and nothing of what it said: text placed
+/// in the system prompt, the user's message, a tool's name, description and schema, and a
+/// response format's schema appears in no log line and in no status output.
+#[test]
+fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
+    const SECRETS: [&str; 7] = [
+        "SYSTEM-SECRET-41c7",
+        "USER-SECRET-9d02",
+        "tool_secret_77aa",
+        "DESCRIPTION-SECRET-5be1",
+        "property_secret_c3f0",
+        "ENUM-SECRET-08d4",
+        "FORMAT-SECRET-6a19",
+    ];
+    let files = unique_dir();
+    let (keys, state) = (files.join("keys.json"), files.join("state"));
+    let bridge = Bridge::start(
+        json!({"scenarios": [
+            {"when": "Find my invoices", "steps": [{"tools": [{"name": "tool_secret_77aa", "input": {}}]}, {"echo": true}]},
+            {"when": "Say hello", "steps": [{"text": "{\"hello\": 1}"}]},
+        ]}),
+        &["--state-dir", state.to_str().unwrap()],
+        None,
+    );
+    let system = format!("Be brief. {}", SECRETS[0]);
+    let offered = json!([
+        {"type": "function", "function": {"name": SECRETS[2], "description": format!("Searches. {}", SECRETS[3]),
+            "parameters": {"type": "object", "additionalProperties": false, "required": [SECRETS[4]],
+                "properties": {SECRETS[4]: {"type": "string", "enum": [SECRETS[5]], "description": SECRETS[3]}}}}},
+        {"type": "function", "function": {"name": "list_folders", "description": "List the folders.",
+            "parameters": {"type": "object", "properties": {}}}}
+    ]);
+    // Whole, with tools: the run waits for the tool's result, so the status shows it.
+    let first = bridge.chat(
+        None,
+        &json!({"model": "haiku", "tools": offered, "messages": [
+            {"role": "system", "content": system}, user(&format!("Find my invoices {}", SECRETS[1]))]}),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["choices"][0]["finish_reason"], "tool_calls", "{}", first.body);
+    let numbers = format!("tools=2 images=0 stream=no msgs=2 sys={} fmt=no", system.len());
+
+    let (ok, text, err) = ctl(&["status"], &keys, &state);
+    assert!(ok, "{err}");
+    assert!(text.contains(&format!("; {numbers}\n")), "{text}");
+    let (ok, as_json, err) = ctl(&["status", "--json"], &keys, &state);
+    assert!(ok, "{err}");
+    let status: Value = serde_json::from_str(&as_json).unwrap();
+    let run = &status["runs"][0];
+    assert_eq!(
+        json!([run["tools"], run["images"], run["stream"], run["msgs"], run["sys"], run["fmt"]]),
+        json!([2, 0, false, 2, system.len(), false]),
+        "{run}"
+    );
+    assert!(!run["parked_secs"].is_null(), "the run waits for its tool result: {run}");
+
+    // Streamed, without tools, in JSON mode with a schema.
+    let second = bridge.chat(
+        None,
+        &json!({"model": "haiku", "stream": true,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema":
+                {"type": "object", "properties": {SECRETS[6]: {"type": "string"}}}}},
+            "messages": [{"role": "system", "content": system}, user("first"),
+                {"role": "assistant", "content": format!("an earlier answer {}", SECRETS[1])},
+                user(&format!("Say hello {}", SECRETS[1]))]}),
+    );
+    assert_eq!(second.status, 200, "{}", second.body);
+    let streamed = format!("tools=0 images=0 stream=yes msgs=4 sys={} fmt=yes", system.len());
+    // A request that was not read (not JSON) has no numbers in its line.
+    assert_eq!(bridge.request("POST", "/v1/chat/completions", None, Some(SECRETS[1])).status, 400);
+
+    let start = Instant::now();
+    loop {
+        let log = bridge.log();
+        if log.contains(&numbers) && log.contains(&streamed) && log.contains(" 400 ") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = bridge.log();
+    let line_of = |what: &str| log.lines().find(|l| l.contains(what)).unwrap_or_default().to_string();
+    assert!(line_of(&numbers).contains("api POST /v1/chat/completions 200 "), "{log}");
+    assert!(line_of(&streamed).ends_with(&streamed), "{log}");
+    assert!(!line_of(" 400 ").contains("tools="), "{log}");
+
+    // The log tail of the admin channel is the same log.
+    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let tail = client.call(json!({"cmd": "logs", "after": 0})).unwrap().to_string();
+    assert!(tail.contains(&streamed), "{tail}");
+    let (_, text_again, _) = ctl(&["status"], &keys, &state);
+    let (_, json_again, _) = ctl(&["status", "--json"], &keys, &state);
+    for (name, output) in [
+        ("log", &log),
+        ("log tail", &tail),
+        ("status", &text),
+        ("status --json", &as_json),
+        ("status", &text_again),
+        ("status --json", &json_again),
+    ] {
+        for secret in SECRETS {
+            assert!(!output.contains(secret), "{secret} is in the {name}: {output}");
+        }
+    }
+    bridge.stop();
+}
+
 /// On Unix the state directory must be the user's own and closed to others before the admin
 /// socket is made in it.
 #[cfg(unix)]

@@ -466,6 +466,40 @@ pub struct ChatRequest {
     pub extra_notes: Vec<String>,
 }
 
+/// What a request is, in numbers and flags: for the request's log line and the status of the run
+/// it starts. Counts and yes/no only; nothing here is taken from the content of a message, a
+/// system prompt, a tool or a schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// Tools the model is offered (after `tool_choice`: none with `none`, one with a named tool).
+    pub tools: usize,
+    /// Images in the user messages.
+    pub images: usize,
+    pub stream: bool,
+    /// Messages as the bridge read them, system messages included.
+    pub msgs: usize,
+    /// Bytes of system prompt as the CLI gets it ([`system_len`]), without the bridge's own notes.
+    pub sys: usize,
+    /// A structured answer was asked for (`response_format` / `text.format` JSON).
+    pub fmt: bool,
+}
+
+impl std::fmt::Display for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        write!(
+            f,
+            "tools={} images={} stream={} msgs={} sys={} fmt={}",
+            self.tools,
+            self.images,
+            yes(self.stream),
+            self.msgs,
+            self.sys,
+            yes(self.fmt)
+        )
+    }
+}
+
 /// A structured answer the client asked for (OpenAI `response_format`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Format {
@@ -529,6 +563,18 @@ impl ChatRequest {
 
     pub fn images(&self) -> usize {
         self.messages.iter().map(|m| if let Message::User(c) = m { c.images() } else { 0 }).sum()
+    }
+
+    /// The request in numbers and flags (see [`Shape`]).
+    pub fn shape(&self) -> Shape {
+        Shape {
+            tools: self.tools.len(),
+            images: self.images(),
+            stream: self.stream,
+            msgs: self.messages.len(),
+            sys: system_len(&self.messages),
+            fmt: self.format.is_some(),
+        }
     }
 
     /// The tool messages at the very end, in order.
@@ -1440,6 +1486,31 @@ mod tests {
 
     fn parse(v: Value) -> Result<ChatRequest, Refusal> {
         parse_request(v.to_string().as_bytes(), &Limits::default(), &models())
+    }
+
+    #[test]
+    fn the_shape_of_a_request_is_counts_and_flags_only() {
+        let url = format!("data:image/png;base64,{PNG}");
+        let req = parse(json!({
+            "model": "haiku", "stream": true, "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "SECRET-ONE"},
+                {"role": "user", "content": [{"type": "text", "text": "SECRET-TWO"},
+                    {"type": "image_url", "image_url": {"url": url}}]},
+                {"role": "system", "content": "abc"}],
+            "tools": [{"type": "function", "function": {"name": "secret_three", "description": "SECRET-FOUR",
+                "parameters": {"type": "object", "properties": {"secret_five": {"type": "string"}}}}}]}))
+        .unwrap();
+        let shape = req.shape();
+        // "SECRET-ONE", an empty line, "abc": 10 + 2 + 3 bytes.
+        assert_eq!(shape, Shape { tools: 1, images: 1, stream: true, msgs: 3, sys: 15, fmt: true });
+        assert_eq!(shape.to_string(), "tools=1 images=1 stream=yes msgs=3 sys=15 fmt=yes");
+        // `tool_choice: "none"` offers the model nothing.
+        let none =
+            parse(json!({"model": "haiku", "tool_choice": "none", "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"type": "function", "function": {"name": "t"}}]}))
+            .unwrap();
+        assert_eq!(none.shape().to_string(), "tools=0 images=0 stream=no msgs=1 sys=0 fmt=no");
     }
 
     #[test]

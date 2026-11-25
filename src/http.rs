@@ -31,6 +31,8 @@ const MAX_CONNECTIONS: usize = 64;
 struct LogInfo {
     /// The key label the request was let in with.
     who: Option<String>,
+    /// The request in numbers and flags (`tools=0 images=0 ...`), when it was read.
+    facts: Option<String>,
     listener: &'static str,
     method: &'static str,
     route: &'static str,
@@ -101,7 +103,16 @@ impl Drop for Body {
     fn drop(&mut self) {
         if let Some(l) = self.log.take() {
             let millis = l.start.elapsed().as_millis();
-            log::request(l.listener, l.method, l.route, l.status, millis, self.sent, l.who.as_deref());
+            log::request(&log::Request {
+                listener: l.listener,
+                method: l.method,
+                route: l.route,
+                status: l.status,
+                millis,
+                bytes: self.sent,
+                who: l.who.as_deref(),
+                facts: l.facts.as_deref(),
+            });
         }
     }
 }
@@ -143,9 +154,10 @@ pub fn logged(
     route: &'static str,
     start: Instant,
     who: Option<String>,
+    facts: Option<String>,
 ) -> Response<Body> {
     let status = resp.status().as_u16();
-    resp.body_mut().log = Some(LogInfo { who, listener, method, route, status, start });
+    resp.body_mut().log = Some(LogInfo { who, facts, listener, method, route, status, start });
     resp
 }
 
