@@ -1434,7 +1434,13 @@ The fake begins each run with a `message_start` carrying usage, as the CLI does,
 flood of text (`big_text`, for the test of a client that stops reading), calls a long tool by the
 alias the bridge listed, and records the content types of each tool result. With `spawn_child`
 it starts a process and leaves it behind, for the test that a run's whole process group goes
-with it.
+with it. Its usage carries the service tier, the split of the cache writes and the thinking's
+tokens as CLI 2.1.333 writes them, and with `no_answer` it plays the message the CLI makes up
+when the service gave no answer (as recorded for a conversation the model could not take),
+followed by the error result.
+The requests of Cline, Roo Code, Aider, Continue, Goose and Zed in
+`takes_the_shapes_other_harnesses_send` (src/anthropic.rs, src/openai.rs) are written from what
+is known of those clients, not recorded from them.
 `tests/data/probe-out.jsonl` is a recorded CLI stream (paths removed) used
 by the stream parser's unit test. `tests/operator.rs` covers the named keys, the per-key
 limits, the admin channel and the operator commands against the real bridge. `tests/tunnel.rs`
