@@ -478,7 +478,10 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
         Some("keygen") => {
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
         }
-        Some(sub @ ("tui" | "status" | "usage" | "keys" | "public" | "recent" | "admin-stdio" | "migrate")) => {
+        Some(
+            sub @ ("tui" | "status" | "usage" | "keys" | "public" | "recent" | "blocked" | "block" | "unblock"
+            | "admin-stdio" | "migrate"),
+        ) => {
             let sub = sub.to_string();
             args.remove(0);
             return Ok(Command::Ctl(sub, args));
