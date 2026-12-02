@@ -495,6 +495,14 @@ same way). A conversation of several turns begins with the bridge's own words an
   fresh run with the whole conversation, earlier tool calls and results included, put into the
   prompt as fenced data. A run is continued, refused or ended only by its own key: with another
   key its call ids are ids the bridge does not know, and the run goes on waiting.
+- **A follow-up that offers other tools** than the waiting run was started with (another
+  name, description or schema, a tool more or fewer, a `tool_choice` that leaves others) does
+  not continue that run: a CLI process keeps the tools it began with, and with the services
+  each request says anew which tools the model may call. The waiting run is ended and the
+  request starts a fresh run from the whole conversation with its own tools. Claude Code does
+  this when its tool search has found a tool (below); a client that takes the tools away for a
+  last answer in words gets a run without tools. While the bridge is draining the waiting run
+  is continued with the tools it has.
 - **What a client sends after the results** is one of two things:
   - **Notes of the client itself**: text that is nothing but `<system-reminder>` blocks, as
     Claude Code puts beside its `tool_result` blocks (and system messages there). They do not
@@ -737,6 +745,10 @@ same way). A conversation of several turns begins with the bridge's own words an
     every `--heartbeat` seconds, and `error` on a failure.
   - Images inside a `tool_result` (base64 sources) reach the model as the MCP tool's image
     content, after the result's text (checked on CLI 2.1.330: the model sees them).
+  - `tool_reference` blocks inside a `tool_result` (what Claude Code's `ToolSearch` answers
+    with: the name of a tool that is offered from that request on) are accepted and carry no
+    text: the tool they name is in the request's `tools`, which the bridge offers whole, with
+    or without `defer_loading`.
   - Refused with a 400 in plain words: `document` blocks (PDFs and text files), image `url` and
     `file` sources, server tools (`web_search_...`,
     `code_execution_...`, any tool with a `type` other than `custom`) and `mcp_servers`, a
@@ -758,7 +770,11 @@ same way). A conversation of several turns begins with the bridge's own words an
     tool calls and it runs them. It names full model ids (for example `claude-haiku-5-5`), so
     offer them with `--model`. Every turn is then a CLI run on the bridge's machine. Checked
     with Claude Code 6.28899.6 and CLI 2.1.330: its connectivity check, a `Read` tool round
-    continued in the same run, and the answer.
+    continued in the same run, and the answer. Checked again with Claude Code 2.1.333 run
+    headless (`claude -p --output-format stream-json`) against a bridge whose CLI is the same
+    2.1.333, with `claude-haiku-4-5-20251001`: two `Write` calls in one turn, `Read` and `Bash`
+    in the next and the summary, all in one run; and its tool search (`ToolSearch`, then the
+    tool it found), which the bridge used to answer with a 400.
 - **OpenAI chat streams** look like OpenAI's: the first chunk is `{"role": "assistant",
   "content": "", "refusal": null}`, each choice has `logprobs: null`, and with
   `stream_options.include_usage` every chunk has `"usage": null` until the last, which has the

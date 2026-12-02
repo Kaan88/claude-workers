@@ -669,21 +669,32 @@ async fn chat(
 /// run is ended and the request starts a fresh run from the whole conversation, where they are
 /// the user's message and not part of a tool's output. When no run waits, nothing is changed
 /// either way: the request starts a fresh run as it was sent.
+///
+/// A request that offers other tools than the waiting run was started with is not continued in
+/// it either: a CLI process keeps the tools it began with, and each request says anew which
+/// tools the model may call (Claude Code adds the tools its tool search found; a client may take
+/// them all away for a last answer). The waiting run is ended and the request starts a fresh
+/// run with its own tools.
 fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -> (Vec<openai::ToolOut>, bool) {
     let plain = chat.trailing_results();
+    let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
+        results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
+    };
+    // A bridge that is draining or shutting down starts no fresh run: the request would be
+    // refused, so a waiting run is not ended for it (its results alone can still continue it).
+    let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
+    let other_tools = |runs: &[Arc<run::RunHandle>]| runs.iter().any(|run| run.tools != chat.tools);
     if !plain.is_empty() {
-        return (plain, false);
+        let ended = fresh_allowed && other_tools(&waiting(&plain)) && run::abandon(&state.registry, &plain, key);
+        return (plain, ended);
     }
-    let waits = |results: &[openai::ToolOut]| results.iter().any(|t| state.registry.waiting(&t.id, key).is_some());
     match chat.after_results() {
-        Some(openai::AfterResults::Reminders(with)) if waits(&with) => (with, false),
-        Some(openai::AfterResults::UserTurn(results)) if waits(&results) => {
-            // The request goes on in a fresh run, and a bridge that is draining or shutting down
-            // starts none: the request will be refused, so the waiting run is not ended for it
-            // (its results alone can still continue it).
-            if state.is_draining() || *state.shutdown.borrow() {
-                return (plain, false);
-            }
+        Some(openai::AfterResults::Reminders(with)) => match waiting(&with) {
+            runs if runs.is_empty() => (plain, false),
+            runs if fresh_allowed && other_tools(&runs) => (plain, run::abandon(&state.registry, &with, key)),
+            _ => (with, false),
+        },
+        Some(openai::AfterResults::UserTurn(results)) if fresh_allowed && !waiting(&results).is_empty() => {
             (plain, run::abandon(&state.registry, &results, key))
         }
         _ => (plain, false),

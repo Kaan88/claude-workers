@@ -621,6 +621,10 @@ fn sigterm_kills_every_run_and_stops() {
 
 // ---- added: Anthropic Messages, usage, effort, health, attachments, room, config, unit ------
 
+fn messages_request(bridge: &Bridge, body: &Value) -> Resp {
+    messages(bridge.addr, None, body)
+}
+
 fn anthropic_tools() -> Value {
     json!([
         {"name": "search_mail", "description": "Search the mailbox.",
@@ -2203,6 +2207,54 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
     let last = &events.last().unwrap().1;
     assert_eq!(last["response"]["status"], "failed");
     bridge.assert_no_cli_left();
+}
+
+/// Claude Code's tool search (seen with Claude Code 2.1.333): the model calls `ToolSearch`, the
+/// result is a `tool_reference` block naming the tool that was found, and the same request
+/// offers that tool for the first time. The bridge answered 400 to the block, three times,
+/// until Claude Code gave its tool search up. Now the result is read, and since the request
+/// offers other tools than the waiting run began with, it goes on in a fresh run that has them.
+#[test]
+fn a_follow_up_that_offers_other_tools_starts_a_fresh_run_with_them() {
+    let steps = json!([{"tools": [{"name": "ToolSearch", "input": {"query": "select:WebFetch"}}]}, {"echo": true}]);
+    let bridge = Bridge::start(script(json!([{"when": "Load it", "steps": steps}])), &[], None);
+    let search = json!({"name": "ToolSearch", "description": "Finds tools.", "input_schema": {"type": "object"}});
+    let fetch = json!({"name": "WebFetch", "description": "Fetches.", "input_schema": {"type": "object"},
+        "defer_loading": true});
+    let ask = |messages: &Value, tools: Value| {
+        messages_request(&bridge, &json!({"model": "haiku", "max_tokens": 100, "messages": messages, "tools": tools}))
+    };
+    let first = json!([{"role": "user", "content": "Load it"}]);
+    let call_of =
+        |v: &Value| v["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap().clone();
+    let reference = json!([{"type": "tool_reference", "tool_name": "WebFetch"}]);
+    let with_result = |call: &Value| {
+        let mut all = first.as_array().unwrap().clone();
+        all.push(json!({"role": "assistant", "content": [call]}));
+        all.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call["id"], "content": reference}]}));
+        Value::Array(all)
+    };
+    // The same tools: the waiting run goes on, and the reference is a result without text.
+    let call = call_of(&ask(&first, json!([search])).json());
+    let same = ask(&with_result(&call), json!([search]));
+    assert_eq!(same.status, 200, "{}", same.body);
+    assert_eq!(same.json()["content"][0]["text"], "ToolSearch=;");
+    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    // Another tool beside it: a fresh run, which is offered both and has the conversation.
+    let call = call_of(&ask(&first, json!([search])).json());
+    let more = ask(&with_result(&call), json!([search, fetch]));
+    assert_eq!(more.status, 200, "{}", more.body);
+    let records = bridge.wait_records(3);
+    let fresh = records.iter().find(|r| r["tools"] == json!(["ToolSearch", "WebFetch"])).expect("a run with both");
+    assert!(fresh["prompt"].as_str().unwrap().contains("<tool_result id=\""), "{fresh}");
+    // That run waits in its turn; its results, with the tools it has, continue it.
+    let last = ask(&with_result(&call_of(&more.json())), json!([search, fetch]));
+    assert_eq!(last.json()["content"][0]["text"], "ToolSearch=;", "{}", last.body);
+    assert_eq!(bridge.records().len(), 3);
+    bridge.assert_no_cli_left();
+    let ended = "run ended: it waited for tool results and a new request needed its slot";
+    assert_eq!(bridge.log().matches(ended).count(), 1);
 }
 
 #[test]

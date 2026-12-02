@@ -54,7 +54,9 @@ fn image_of(block: &Value, limits: &Limits) -> Result<Image, Refusal> {
     }
 }
 
-/// A `tool_result`'s content: a string, or text and image blocks.
+/// A `tool_result`'s content: a string, or text and image blocks. A `tool_reference` block (the
+/// result of Claude Code's tool search: the name of a tool that is offered from now on) has no
+/// text of its own; the tool it names comes with the request's `tools`.
 fn result_of(content: Option<&Value>, limits: &Limits, images: &mut usize) -> Result<(String, Vec<Image>), Refusal> {
     let Some(Value::Array(blocks)) = content else { return Ok((text_of(content)?, Vec::new())) };
     let mut text = String::new();
@@ -71,6 +73,7 @@ fn result_of(content: Option<&Value>, limits: &Limits, images: &mut usize) -> Re
                 openai::count_image(images, limits)?;
                 found.push(image_of(block, limits)?);
             }
+            Some("tool_reference") => {}
             Some(kind) => return Err(openai::attachment_refusal(kind).unwrap_or(Refusal::NotChat)),
             None => return Err(Refusal::NotChat),
         }
@@ -566,6 +569,16 @@ mod tests {
         assert_eq!(parse(json!({"messages": ends_with_assistant})).unwrap_err(), Refusal::BadEnding);
         let none = json!({"messages": user, "tools": [{"name": "t"}], "tool_choice": {"type": "none"}});
         assert!(parse(none).unwrap().tools.is_empty());
+        // What Claude Code's tool search answers with: the name of a tool, no text.
+        let loaded = parse(json!({"messages": [
+            {"role": "user", "content": "load"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "ToolSearch", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x",
+                "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}]}],
+            "tools": [{"name": "ToolSearch"}, {"name": "WebFetch", "defer_loading": true}]}))
+        .unwrap();
+        assert_eq!(loaded.trailing_results()[0].text, "");
+        assert_eq!(loaded.tools.len(), 2);
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
