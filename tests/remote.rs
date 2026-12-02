@@ -9,7 +9,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use model_gateway::remote::{Link, Remote};
@@ -307,7 +307,7 @@ fn the_far_end_prints_only_the_protocol() {
     use std::io::Write;
     let state = unique_dir();
     let run = |input: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+        let mut child = operator_command()
             .args(["admin-stdio", "--state-dir"])
             .arg(&state)
             .stdin(Stdio::piped())
@@ -336,7 +336,7 @@ fn the_far_end_prints_only_the_protocol() {
     assert_eq!(out.lines().count(), 1, "{out}");
     // It takes no other option, and never goes on to another machine itself.
     for extra in [&["--remote", "elsewhere"][..], &["status"][..], &["--config", "x"][..]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+        let out = operator_command()
             .args(["admin-stdio", "--state-dir"])
             .arg(&state)
             .args(extra)

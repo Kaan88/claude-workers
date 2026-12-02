@@ -1203,7 +1203,7 @@ fn a_config_file_and_a_key_file_with_two_keys() {
 #[test]
 fn systemd_unit_prints_a_user_unit() {
     let claude = std::path::absolute(env!("CARGO_BIN_EXE_fake-claude")).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+    let out = program()
         .args(["systemd-unit", "--port", "18090", "--claude", claude.to_str().unwrap()])
         .env_remove("MODEL_GATEWAY_KEY")
         .output()
@@ -1213,7 +1213,7 @@ fn systemd_unit_prints_a_user_unit() {
     let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
     assert!(exec.contains("--port 18090 --claude"), "{exec}");
     assert!(text.contains("KillMode=control-group") && text.contains("WantedBy=default.target"));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+    let out = program()
         .args(["systemd-unit", "--host", "10.8.0.1", "--claude", claude.to_str().unwrap()])
         .env("MODEL_GATEWAY_KEY", KEY)
         .output()

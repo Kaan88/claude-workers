@@ -5,7 +5,6 @@
 mod support;
 
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -550,7 +549,7 @@ fn an_image_of_the_request_reaches_codex_as_a_file() {
 fn check_and_status_show_the_codex_cli_and_its_models() {
     let dir = unique_dir();
     let state = dir.join("state");
-    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+    let out = operator_command()
         .args(["check", "--codex", "/opt/codex/bin/codex", "--codex-model", "gpt-6.2-sol", "--state-dir"])
         .arg(&state)
         .env_remove("MODEL_GATEWAY_KEY")
@@ -561,18 +560,14 @@ fn check_and_status_show_the_codex_cli_and_its_models() {
     let line = text.lines().find(|l| l.starts_with("codex ")).unwrap();
     assert!(line.contains("codex") && line.contains("for gpt-6.2-sol"), "{line}");
     assert!(text.lines().any(|l| l.starts_with("models ") && l.ends_with("fable, gpt-6.2-sol")), "{text}");
-    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
-        .args(["check", "--state-dir"])
-        .arg(&state)
-        .env_remove("MODEL_GATEWAY_KEY")
-        .output()
-        .unwrap();
+    let out =
+        operator_command().args(["check", "--state-dir"]).arg(&state).env_remove("MODEL_GATEWAY_KEY").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("none (no --codex)"));
     let _ = std::fs::remove_dir_all(&dir);
 
     let gateway = codex_gateway(plain(), &[]);
     let status = |json: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
+        let mut command = operator_command();
         command.arg("status").arg("--state-dir").arg(gateway.dir.join("state"));
         if json {
             command.arg("--json");

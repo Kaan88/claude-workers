@@ -48,7 +48,7 @@ pub struct Gateway {
 }
 
 fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
+    let mut cmd = program();
     cmd.args(["--port", "0", "--claude", env!("CARGO_BIN_EXE_fake-claude")])
         .args(args)
         .env("CLAUDE_CONFIG_DIR", dir)
@@ -71,13 +71,25 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
     cmd
 }
 
-/// An operator command (`status`, `keys`, ...) that reads no operator config file of whoever
-/// runs the tests: its default place is moved into a directory that does not exist.
-pub fn operator_command() -> Command {
+/// The gateway's program, cut off from the files and secrets of whoever runs the tests. Every
+/// place it looks for something by default (the operator's config file, which may name a remote
+/// gateway and send a command out through ssh; the keys file; the state directory, where a real
+/// gateway's admin channel is found) is moved into a directory that does not exist, and no key
+/// or Cloudflare token comes from the environment. Every test that runs the program starts it
+/// through here; a test that wants one of these sets it again after.
+pub fn program() -> Command {
     let nowhere = std::env::temp_dir().join("model-gateway-test-no-profile");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
-    cmd.env("APPDATA", &nowhere).env("XDG_CONFIG_HOME", &nowhere);
+    for name in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HOME"] {
+        cmd.env(name, &nowhere);
+    }
+    cmd.env_remove(model_gateway::cloudflare::TOKEN_ENV).env_remove("MODEL_GATEWAY_KEY");
     cmd
+}
+
+/// An operator command (`status`, `keys`, ...): the program as [`program`] starts it.
+pub fn operator_command() -> Command {
+    program()
 }
 
 impl Gateway {
