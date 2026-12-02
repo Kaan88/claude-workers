@@ -709,6 +709,91 @@ mod tests {
         }
     }
 
+    /// Requests in the shapes other harnesses give the Messages API. Written from what is known
+    /// of their request code, not recorded from them: none of these was run against the bridge
+    /// (Claude Code was; see tests/bridge.rs). Each must be read without a refusal.
+    #[test]
+    fn takes_the_shapes_other_harnesses_send() {
+        let models: Vec<String> = vec!["claude-sonnet-4-5-20250929".into()];
+        let take = |name: &str, v: Value| match parse_request(v.to_string().as_bytes(), &Limits::default(), &models) {
+            Ok(req) => req,
+            Err(refusal) => panic!("{name}: {}", refusal.text()),
+        };
+        let model = "claude-sonnet-4-5-20250929";
+        let cached = json!({"type": "ephemeral"});
+        // Cline and Roo Code with their Anthropic provider: thinking, cached system and text
+        // blocks, earlier thinking, tools with a choice, a tool result beside the next words.
+        let cline = take(
+            "Cline",
+            json!({"model": model, "max_tokens": 8192, "stream": true,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "system": [{"text": "You are Cline.", "type": "text", "cache_control": cached}],
+            "tools": [{"name": "read_file", "description": "Reads.", "input_schema": {"type": "object",
+                "properties": {"path": {"type": "string"}}, "required": ["path"]}}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "<task>fix it</task>"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "xx"},
+                    {"type": "text", "text": "Reading."},
+                    {"type": "tool_use", "id": "toolu_01A", "name": "read_file", "input": {"path": "a"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01A", "content": [{"type": "text", "text": "x"}]},
+                    {"type": "text", "text": "<environment_details>...</environment_details>",
+                     "cache_control": cached}]}]}),
+        );
+        assert!(cline.stream && !cline.parallel_calls && cline.tools.len() == 1);
+        // Continue: sampling settings, stop sequences, a plain system string.
+        let cont = take(
+            "Continue",
+            json!({"model": model, "max_tokens": 4096, "stream": true, "system": "Be brief.",
+            "temperature": 0.5, "top_p": 0.9, "top_k": 40, "stop_sequences": ["\n\nHuman:", "</edit>"],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cached}]}]}),
+        );
+        assert_eq!(cont.stop.len(), 2);
+        // Goose: a whole answer, tools named `extension__tool`, a failed tool's result.
+        let goose = take(
+            "Goose",
+            json!({"model": model, "max_tokens": 16384,
+            "system": [{"type": "text", "text": "You are goose.", "cache_control": cached}],
+            "tools": [{"name": "developer__shell", "description": "Runs.", "input_schema": {"type": "object"},
+                "cache_control": cached}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "list"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_01B", "name": "developer__shell", "input": {"command": "ls"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01B", "content": "no such file", "is_error": true}]}]}),
+        );
+        assert!(!goose.stream && goose.trailing_results()[0].is_error);
+        // Zed: every field it has is written, the ones it does not use as null or empty.
+        let zed = take(
+            "Zed",
+            json!({"model": model, "max_tokens": 8192, "stream": true, "system": "You are Zed.",
+            "metadata": null, "stop_sequences": [], "temperature": 1.0, "top_k": null, "top_p": null,
+            "thinking": null, "tool_choice": {"type": "auto"},
+            "tools": [{"name": "grep", "description": "Searches.", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "find"}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01C", "name": "grep",
+                    "input": {"regex": "x"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01C", "is_error": false,
+                    "content": [{"type": "text", "text": "a.rs"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}]}),
+        );
+        assert_eq!(zed.trailing_results()[0].images.len(), 1);
+        // Aider through LiteLLM's Anthropic route: text blocks throughout, a large max_tokens.
+        take(
+            "Aider",
+            json!({"model": model, "max_tokens": 64000, "stream": true, "temperature": 0,
+            "system": [{"type": "text", "text": "Act as an expert software developer.", "cache_control": cached}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "change x"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Ok."}]},
+                {"role": "user", "content": [{"type": "text", "text": "now y", "cache_control": cached}]}]}),
+        );
+    }
+
     #[test]
     fn estimates_tokens_and_writes_refusals_and_error_ids() {
         let small = parse(json!({"messages": [{"role": "user", "content": "Hello there, how are you?"}]})).unwrap();

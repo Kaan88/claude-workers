@@ -2050,6 +2050,78 @@ x = 1
         assert!(prompt.ends_with("The conversation continues after the tool results above."));
     }
 
+    /// Requests in the shapes other harnesses give the chat completions API. Written from what
+    /// is known of their request code, not recorded from them: none of these was run against
+    /// the bridge (OpenCode was; see the README). Each must be read without a refusal.
+    #[test]
+    fn takes_the_shapes_other_harnesses_send() {
+        let models: Vec<String> = vec!["claude-haiku-4-5".into()];
+        let take = |name: &str, v: Value| match parse_request(v.to_string().as_bytes(), &Limits::default(), &models) {
+            Ok(req) => req,
+            Err(refusal) => panic!("{name}: {}", refusal.text()),
+        };
+        let model = "claude-haiku-4-5";
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let tool = json!({"type": "function", "function": {"name": "read_file", "description": "Reads.",
+            "strict": false, "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}});
+        let round = json!([
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "x"}]);
+        let with_round = |mut first: Vec<Value>| {
+            first.extend(round.as_array().unwrap().iter().cloned());
+            first
+        };
+        let user_says = |text: &str| json!({"role": "user", "content": text});
+        // Cline and Roo Code with their OpenAI-compatible provider.
+        let cline = take(
+            "Cline",
+            json!({"model": model, "temperature": 0, "stream": true, "stream_options": {"include_usage": true},
+            "reasoning_effort": "medium", "tools": [tool], "tool_choice": "auto", "parallel_tool_calls": true,
+            "max_completion_tokens": 8192,
+            "messages": with_round(vec![json!({"role": "system", "content": "You are Cline."}),
+                json!({"role": "user", "content": [{"type": "text", "text": "<task>fix</task>"},
+                    {"type": "image_url", "image_url": {"url": png}}]})])}),
+        );
+        assert!(cline.include_usage && cline.images() == 1 && cline.trailing_results().len() == 1);
+        // Aider through LiteLLM: plain strings, no tools, whole or streamed.
+        take(
+            "Aider",
+            json!({"model": model, "stream": false, "temperature": 0,
+            "messages": [{"role": "system", "content": "Act as an expert software developer."},
+                {"role": "user", "content": "change x"}, {"role": "assistant", "content": "Ok."},
+                {"role": "user", "content": "now y"}]}),
+        );
+        // Continue: sampling settings and a prediction for an edit.
+        take(
+            "Continue",
+            json!({"model": model, "stream": true, "max_tokens": 4096, "temperature": 0.2, "top_p": 1,
+            "frequency_penalty": 0, "presence_penalty": 0, "stop": ["\n\n", "```"],
+            "prediction": {"type": "content", "content": "fn main() {}"},
+            "messages": [{"role": "user", "content": "rewrite"}]}),
+        );
+        // Goose: a tool round, then the picture a tool made as a user message of its own.
+        let mut all = with_round(vec![json!({"role": "system", "content": "You are goose."}), user_says("look")]);
+        all.push(json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": png}}]}));
+        let goose = take("Goose", json!({"model": model, "tools": [tool], "temperature": 0.7, "messages": all}));
+        assert_eq!(goose.images(), 1);
+        // Zed: every field it has is written, with nulls and empty lists; text parts in a tool
+        // message; a developer message; a cache key.
+        let zed = take(
+            "Zed",
+            json!({"model": model, "stream": true, "stream_options": {"include_usage": true},
+            "max_completion_tokens": 8192, "stop": [], "temperature": null, "tool_choice": "auto",
+            "parallel_tool_calls": false, "tools": [tool], "prompt_cache_key": "thread-1",
+            "reasoning_effort": null, "response_format": null,
+            "messages": [{"role": "developer", "content": "You are Zed."},
+                {"role": "user", "content": [{"type": "text", "text": "find"}]},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "call_2", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": "a.rs"}]}]}),
+        );
+        assert!(!zed.parallel_calls && zed.trailing_results()[0].text == "a.rs");
+    }
+
     #[test]
     fn writes_answers() {
         let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: "{}".into() }];
