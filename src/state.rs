@@ -36,6 +36,8 @@ pub struct State {
     pub proxy_ceiling: ProxyCeiling,
     /// The CLI's whole environment, worked out once.
     pub child_env: Vec<(OsString, OsString)>,
+    /// The Codex CLI's (a run with tools adds its MCP secret for that one process).
+    pub codex_env: Vec<(OsString, OsString)>,
     /// Turns true when the bridge shuts down.
     pub shutdown: watch::Receiver<bool>,
     /// The keys that let requests in (reloaded from `--keys` while running).
@@ -59,6 +61,7 @@ pub struct Parts {
     pub mcp_port: u16,
     pub lockout: Lockout,
     pub child_env: Vec<(OsString, OsString)>,
+    pub codex_env: Vec<(OsString, OsString)>,
     pub shutdown: watch::Receiver<bool>,
     pub keys: KeyStore,
     pub history: History,
@@ -80,6 +83,7 @@ impl State {
             lockout: parts.lockout,
             proxy_ceiling: ProxyCeiling::new(limits.auth_failures, limits.lockout),
             child_env: parts.child_env,
+            codex_env: parts.codex_env,
             shutdown: parts.shutdown,
             keys: parts.keys,
             stats: Stats::default(),
@@ -205,6 +209,7 @@ pub mod tests {
                 mcp_port: 1,
                 lockout: Lockout::new(1, std::time::Duration::from_secs(1)),
                 child_env: vec![("SECRET_NAME".into(), "hunter2-value".into())],
+                codex_env: Vec::new(),
                 shutdown: rx,
                 keys: KeyStore::new(vec![], None).unwrap(),
                 history: History::default(),

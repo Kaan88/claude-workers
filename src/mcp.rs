@@ -6,6 +6,10 @@
 //! tools, and `tools/call`, which waits for the app's result. The result is passed to the CLI
 //! unchanged as the tool's text content (marked as an error when the app says it is one); the
 //! bridge adds nothing to it.
+//!
+//! The Claude CLI says which of the model's tool uses a call belongs to
+//! (`_meta.claudecode/toolUseId`). The Codex CLI does not, and for its runs the call itself is
+//! the model's tool use: its name, its arguments and Codex's own id for it (`_meta.callId`).
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +27,7 @@ use crate::http::{self, Body};
 use crate::image::Image;
 use crate::log;
 use crate::openai;
-use crate::run::McpCall;
+use crate::run::{Asked, Backend, McpCall, RunHandle};
 use crate::state::State;
 
 pub async fn handle(state: Arc<State>, _peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
@@ -87,6 +91,16 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            if Backend::of(&state.config, &run.model) == Backend::Codex {
+                // An id of the bridge's own when Codex gave none: it only tells the calls of a
+                // run apart, and never leaves the bridge.
+                let given = crate::codex::call_id(&params).map(Ok);
+                let Ok(call_id) = given.unwrap_or_else(|| crate::secret::random_hex(16)) else {
+                    return rpc(id, Ok(tool_error(crate::run::INTERNAL)));
+                };
+                let asked = Asked::Call(crate::codex::call_arguments(&params));
+                return held(run.as_ref(), id, call_id, name, asked).await;
+            }
             let tool_use_id = params
                 .get("_meta")
                 .and_then(|m| m.get("claudecode/toolUseId"))
@@ -103,20 +117,25 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 }
                 return rpc(id, Ok(tool_error(NO_ID)));
             };
-            let (reply, answer) = oneshot::channel();
-            if !run.call(McpCall { tool_use_id, name, reply }).await {
-                return rpc(id, Ok(tool_error("the run has ended")));
-            }
-            match answer.await {
-                Ok(reply) => {
-                    let mut content = vec![json!({"type": "text", "text": reply.text})];
-                    content.extend(reply.images.iter().map(Image::mcp_block));
-                    rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
-                }
-                Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
-            }
+            held(run.as_ref(), id, tool_use_id, name, Asked::Result).await
         }
         _ => rpc(id, Err((-32601, "method not found"))),
+    }
+}
+
+/// Hands a call to its run and waits, with the request open, for the app's result.
+async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, asked: Asked) -> Response<Body> {
+    let (reply, answer) = oneshot::channel();
+    if !run.call(McpCall { tool_use_id, name, asked, reply }).await {
+        return rpc(id, Ok(tool_error("the run has ended")));
+    }
+    match answer.await {
+        Ok(reply) => {
+            let mut content = vec![json!({"type": "text", "text": reply.text})];
+            content.extend(reply.images.iter().map(Image::mcp_block));
+            rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
+        }
+        Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
     }
 }
 

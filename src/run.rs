@@ -6,6 +6,11 @@
 //! calls to the app, drops the response (that HTTP exchange ends) and waits, with the CLI's
 //! `tools/call` requests held open, for the app's follow-up request carrying the results.
 //!
+//! A run of the Codex CLI (see `codex`) differs in two ways. Its output has whole messages and
+//! one usage at the end of the turn. And the model's tool call is the `tools/call` request
+//! itself: the actor gathers the requests that come within a moment of each other, hands them
+//! to the app as one turn's calls and holds them open as it does Claude's.
+//!
 //! The run ends, and the child is killed and waited for, when the answer is complete, the CLI
 //! fails or exits, the app does not come back in time, the run lives too long or uses too many
 //! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
@@ -23,7 +28,8 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::cli::{self, RunDir, SystemArg};
-use crate::config::Limits;
+use crate::codex;
+use crate::config::{Config, Limits};
 use crate::image::Image;
 use crate::log;
 use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
@@ -41,6 +47,9 @@ pub enum Event {
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
     ToolCalls(Vec<OutCall>, Usage),
+    /// Images the model generated (a Codex run), at the end of the answer's text and before
+    /// `Done`. They are not text: no stop sequence and no token limit looks at them.
+    Images(Vec<Image>),
     Done(Usage, Finish),
     /// A fixed sentence of the bridge's; never the CLI's own text.
     Error(&'static str),
@@ -120,6 +129,9 @@ impl StopFilter {
 
 pub const CLI_ERROR: &str = "the Claude CLI reported an error";
 pub const CLI_ENDED: &str = "the Claude CLI ended without an answer";
+/// The same two for a run of the Codex CLI.
+pub const CODEX_ERROR: &str = "the Codex CLI reported an error";
+pub const CODEX_ENDED: &str = "the Codex CLI ended without an answer";
 pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
 pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
@@ -138,7 +150,41 @@ pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the bridge's Claude
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the bridge, not a limit the answer ran into.
 pub fn retryable(message: &str) -> bool {
-    [CLI_ERROR, CLI_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+    [CLI_ERROR, CLI_ENDED, CODEX_ERROR, CODEX_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+}
+
+/// Which CLI runs a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Claude,
+    Codex,
+}
+
+impl Backend {
+    /// The CLI that serves `model`: Codex for the `--codex-model` ids, Claude for the rest.
+    pub fn of(config: &Config, model: &str) -> Backend {
+        if config.is_codex(model) {
+            Backend::Codex
+        } else {
+            Backend::Claude
+        }
+    }
+
+    /// The fixed sentence for a failure the CLI reported.
+    pub fn error(self) -> &'static str {
+        match self {
+            Backend::Claude => CLI_ERROR,
+            Backend::Codex => CODEX_ERROR,
+        }
+    }
+
+    /// The fixed sentence for a CLI that ended without an answer.
+    pub fn ended(self) -> &'static str {
+        match self {
+            Backend::Claude => CLI_ENDED,
+            Backend::Codex => CODEX_ENDED,
+        }
+    }
 }
 
 /// How a run's failure is told to the client: the status of a whole answer, and the error's
@@ -192,12 +238,36 @@ impl ToolReply {
     }
 }
 
+/// The answer to a call of a tool the request did not offer (a Codex run; Claude's are left
+/// out of the turn as the stream is read).
+pub const NOT_OFFERED: &str = "this tool is not one the client offers";
+
+/// The answer to a call that cannot belong to the turn (another tool than the model named, or
+/// an id that is already waiting).
+pub const NO_MATCH: &str = "the call does not match the model's request";
+
 /// A `tools/call` request from the CLI, waiting for its result.
 pub struct McpCall {
+    /// The CLI's id for the call: Claude's `toolu_...`, Codex's `callId`.
     pub tool_use_id: String,
     pub name: String,
+    pub asked: Asked,
     pub reply: oneshot::Sender<ToolReply>,
 }
+
+/// What a `tools/call` request is to its run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    /// Claude: the CLI's output names the model's tool use; the request waits for its result.
+    Result,
+    /// Codex: the request itself is the model's tool use, with these arguments (none when they
+    /// could not be read, see `codex::call_arguments`).
+    Call(Option<String>),
+}
+
+/// How long a Codex run gathers `tools/call` requests before it hands them to the app: calls
+/// the model makes together come within a moment of each other and go to the client together.
+const GATHER: Duration = Duration::from_millis(150);
 
 struct FollowUp {
     /// `(toolu id, reply)` in the parked turn's order.
@@ -773,40 +843,74 @@ pub async fn start(
         }
         system.push_str(&note);
     }
-    // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
-    let stream_json = prompt.images() > 0;
-    let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
-    drop(prompt);
+    let backend = Backend::of(&state.config, &req.model);
+    let effort = req.effort.as_deref().or(state.config.effort.as_deref());
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     dir.restrict().await;
-    let mcp_config = if req.tools.is_empty() {
-        None
-    } else {
-        let config = cli::mcp_config_json(state.mcp_port, &run_id, &secret);
-        Some(dir.write_private("mcp.json", config.as_bytes()).map_err(|_| StartError::Internal)?)
-    };
     // Always in a private file: the system prompt is request content and must not show on the
     // CLI's command line, where other users of the machine could read it.
-    let system_file;
-    let system_arg = if system.is_empty() {
-        SystemArg::None
+    let system_file = if system.is_empty() {
+        None
     } else {
-        system_file = dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?;
-        SystemArg::File(&system_file)
+        Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
-
-    let mut command = tokio::process::Command::new(&state.config.claude);
+    let (mut command, input) = match (backend, &state.config.codex) {
+        (Backend::Codex, Some(codex_path)) => {
+            // Codex takes images as files: each goes into the run's private directory, and only
+            // its path, which says nothing of the request, is an argument.
+            let (text, images) = codex::prompt(&prompt);
+            let mut files = Vec::with_capacity(images.len());
+            for (n, image) in images.iter().enumerate() {
+                let bytes = image.bytes().ok_or(StartError::Internal)?;
+                let name = format!("image-{}.{}", n + 1, image.extension());
+                files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
+            }
+            // The tool's own limit from the bridge's limit as it is now, as for Claude below.
+            let endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
+                port: state.mcp_port,
+                run_id: &run_id,
+                tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
+            });
+            let args = codex::arguments(&dir.work, &req.model, effort, system_file.as_deref(), endpoint, &files)
+                .ok_or(StartError::Internal)?;
+            let mut command = tokio::process::Command::new(codex_path);
+            command.args(args).env_clear().envs(state.codex_env.iter().cloned());
+            if endpoint.is_some() {
+                // In the environment of this one process, never on its command line.
+                command.env(codex::SECRET_ENV, secret.expose());
+            }
+            (command, text)
+        }
+        _ => {
+            // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
+            let stream_json = prompt.images() > 0;
+            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+            let mcp_config = if req.tools.is_empty() {
+                None
+            } else {
+                let config = cli::mcp_config_json(state.mcp_port, &run_id, &secret);
+                Some(dir.write_private("mcp.json", config.as_bytes()).map_err(|_| StartError::Internal)?)
+            };
+            let system_arg = system_file.as_deref().map(SystemArg::File).unwrap_or(SystemArg::None);
+            let mut command = tokio::process::Command::new(&state.config.claude);
+            command
+                .args(cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json))
+                .env_clear()
+                .envs(state.child_env.iter().cloned());
+            // Every turn gets the bridge's budget, so thinking never cuts an answer short. A small
+            // client limit is enforced on the answer's visible text instead (about four characters
+            // a token); a large one is "as much as you need" and not enforced.
+            command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
+            // From the limit as it is now, not as it was when the bridge started: a run parks for
+            // the `--followup-timeout` in force, and its CLI must not give up on the call before
+            // that.
+            command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
+            (command, input)
+        }
+    };
+    drop(prompt);
     command
-        .args(cli::arguments(
-            &req.model,
-            req.effort.as_deref().or(state.config.effort.as_deref()),
-            system_arg,
-            mcp_config.as_deref(),
-            stream_json,
-        ))
-        .env_clear()
-        .envs(state.child_env.iter().cloned())
         .current_dir(&dir.work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -815,14 +919,8 @@ pub async fn start(
     // Its own process group, so that the whole tree can be ended (see `finish`).
     #[cfg(unix)]
     command.process_group(0);
-    // Every turn gets the bridge's budget, so thinking never cuts an answer short. A small client
-    // limit is enforced on the answer's visible text instead (about four characters a token); a
-    // large one is "as much as you need" and not enforced.
+    // The request's own token limit, when it is small enough to be meant (see above).
     let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
-    command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
-    // From the limit as it is now, not as it was when the bridge started: a run parks for the
-    // `--followup-timeout` in force, and its CLI must not give up on the call before that.
-    command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -899,6 +997,11 @@ pub async fn start(
         usage: Usage::default(),
         refused: false,
         no_answer: None,
+        codex: (backend == Backend::Codex).then(codex::Translator::default),
+        gathered: Vec::new(),
+        gather_until: None,
+        unsent: String::new(),
+        images: Vec::new(),
         deadline: Instant::now() + limits.run_timeout,
         visible_limit,
         visible_left: visible_limit,
@@ -1077,6 +1180,17 @@ struct Actor {
     refused: bool,
     /// Why the service gave the CLI no answer, when the CLI said so.
     no_answer: Option<stream::Refused>,
+    /// A run of the Codex CLI: the reader of its output.
+    codex: Option<codex::Translator>,
+    /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
+    /// the app, and when they will be (see [`GATHER`]).
+    gathered: Vec<ToolUse>,
+    gather_until: Option<Instant>,
+    /// Codex: a message that came while no response was attached (the turn was parked); it
+    /// opens the next response.
+    unsent: String,
+    /// Codex: the images the model generated, read when its turn completed.
+    images: Vec<Image>,
 }
 
 async fn closed(sink: &Option<mpsc::Sender<Event>>) {
@@ -1117,7 +1231,19 @@ impl Actor {
                     Line::End => return End::CliGone,
                 },
                 Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
-                Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => self.on_follow(follow),
+                Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                    self.on_follow(follow);
+                    if let Some(end) = self.after_follow().await {
+                        return end;
+                    }
+                }
+                _ = sleep_opt(self.gather_until) => {
+                    self.gather_until = None;
+                    let calls = std::mem::take(&mut self.gathered);
+                    if let Some(end) = self.park(calls).await {
+                        return end;
+                    }
+                }
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
                 _ = sleep_until(deadline) => return End::RunTimeout,
@@ -1167,7 +1293,28 @@ impl Actor {
     }
 
     async fn on_line(&mut self, line: &str) -> Option<End> {
-        match stream::parse_line(line) {
+        let events = match self.codex.as_mut() {
+            Some(codex) => codex.line(line),
+            None => vec![stream::parse_line(line)],
+        };
+        for event in events {
+            if let Some(end) = self.on_event(event).await {
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    fn backend(&self) -> Backend {
+        if self.codex.is_some() {
+            Backend::Codex
+        } else {
+            Backend::Claude
+        }
+    }
+
+    async fn on_event(&mut self, event: CliEvent) -> Option<End> {
+        match event {
             CliEvent::MessageStart { usage } => {
                 self.turn_start = Some(usage);
                 self.turn_chars = 0;
@@ -1177,6 +1324,20 @@ impl Actor {
                         return Some(End::ClientGone);
                     }
                 }
+            }
+            CliEvent::Text(text) if self.codex.is_some() => {
+                // Codex writes whole messages, and may write several in a turn (a few words
+                // before its tool calls, then the answer): a blank line keeps them apart.
+                if self.sink.is_none() {
+                    if !self.unsent.is_empty() {
+                        self.unsent.push_str("\n\n");
+                    }
+                    self.unsent.push_str(&text);
+                    return None;
+                }
+                let text = if self.streamed { format!("\n\n{text}") } else { text };
+                self.streamed = true;
+                return self.on_text(&text).await;
             }
             CliEvent::Text(text) => {
                 self.streamed = true;
@@ -1208,7 +1369,7 @@ impl Actor {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
                         Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
                         None if too_long => PROMPT_TOO_LONG,
-                        None => CLI_ERROR,
+                        None => self.backend().error(),
                     };
                     self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);
@@ -1219,6 +1380,9 @@ impl Actor {
                             return Some(end);
                         }
                     }
+                }
+                if self.codex.is_some() {
+                    self.images = self.generated_images().await;
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
                 return Some(match self.done(finish).await {
@@ -1307,9 +1471,36 @@ impl Actor {
         if !self.flush_text().await {
             return End::ClientGone;
         }
+        if !self.images.is_empty() {
+            let images = std::mem::take(&mut self.images);
+            if !self.emit(Event::Images(images)).await {
+                return End::ClientGone;
+            }
+        }
         let usage = self.take_usage();
         self.deliver(usage, Event::Done(usage, finish)).await;
         End::Cut
+    }
+
+    /// Where Codex saved the images of this run's thread, once the thread's id is known.
+    fn generated_dir(&self) -> Option<std::path::PathBuf> {
+        let thread = self.codex.as_ref()?.thread()?;
+        let env = &self.state.codex_env;
+        let root = codex::generated_root(&|name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))?;
+        codex::generated_dir(&root, thread)
+    }
+
+    /// The images the model generated in this run, taken out of Codex's folder: they belong to
+    /// the answer and are not kept on this machine.
+    async fn generated_images(&mut self) -> Vec<Image> {
+        let Some(dir) = self.generated_dir() else { return Vec::new() };
+        let max = self.limits.max_image_bytes;
+        let read = tokio::task::spawn_blocking(move || {
+            let images = codex::read_generated(&dir, max);
+            codex::remove_generated(&dir);
+            images
+        });
+        read.await.unwrap_or_default()
     }
 
     /// The model asked for tools: hand them to the app and wait for its follow-up.
@@ -1367,7 +1558,10 @@ impl Actor {
         // Registered before the app hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
-        let usage = self.take_usage();
+        // Codex names a turn's usage once, at its end: a response that ends with tool calls
+        // has none, and the turn's last response carries all of it.
+        let usage = if self.codex.is_some() { Usage::default() } else { self.take_usage() };
+        self.turn_chars = 0;
         let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
         self.sink = None;
         if !delivered {
@@ -1378,9 +1572,13 @@ impl Actor {
     }
 
     fn on_mcp(&mut self, call: McpCall) {
+        let call = match call.asked {
+            Asked::Result => call,
+            Asked::Call(_) => return self.on_model_call(call),
+        };
         if let Some(name) = self.expected.get(&call.tool_use_id) {
             if *name != call.name {
-                let _ = call.reply.send(ToolReply::error("the call does not match the model's request"));
+                let _ = call.reply.send(ToolReply::error(NO_MATCH));
                 return;
             }
         }
@@ -1395,6 +1593,48 @@ impl Actor {
         // Possibly before its tool_use block was read from the CLI's output: kept until the
         // app's results come.
         self.held.insert(call.tool_use_id, call.reply);
+    }
+
+    /// A `tools/call` of a Codex run: the model's tool use itself. It is held like any other,
+    /// and handed to the app with the calls that come within [`GATHER`] of the first.
+    fn on_model_call(&mut self, call: McpCall) {
+        let Asked::Call(arguments) = call.asked else { return };
+        let refuse = |reply: oneshot::Sender<ToolReply>, why: &str| {
+            let _ = reply.send(ToolReply::error(why));
+        };
+        if self.parked_until.is_some() {
+            // The client has this turn's calls and has not answered them: another cannot join.
+            return refuse(call.reply, ONE_AT_A_TIME);
+        }
+        if !self.tool_names.contains_key(&call.name) {
+            return refuse(call.reply, NOT_OFFERED);
+        }
+        if self.held.contains_key(&call.tool_use_id) {
+            return refuse(call.reply, NO_MATCH);
+        }
+        if self.held.len() >= held_calls(self.limits.max_calls) {
+            return refuse(call.reply, "too many calls are waiting");
+        }
+        self.held.insert(call.tool_use_id.clone(), call.reply);
+        self.gathered.push(ToolUse { id: call.tool_use_id, name: call.name, arguments });
+        self.gather_until.get_or_insert(Instant::now() + GATHER);
+    }
+
+    /// Codex only, when a follow-up was attached: its output has no start of a model turn to
+    /// tell the new response of, and what it wrote while the turn was parked is the response's
+    /// first text.
+    async fn after_follow(&mut self) -> Option<End> {
+        self.codex.as_ref()?;
+        self.announced = true;
+        if !self.emit(Event::Started(Usage::default())).await {
+            return Some(End::ClientGone);
+        }
+        if self.unsent.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.unsent);
+        self.streamed = true;
+        self.on_text(&text).await
     }
 
     fn on_follow(&mut self, follow: FollowUp) {
@@ -1431,7 +1671,7 @@ impl Actor {
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),
             End::Shutdown => Some(SHUTTING_DOWN),
-            End::CliGone => Some(CLI_ENDED),
+            End::CliGone => Some(self.backend().ended()),
             End::Cancelled => Some(CANCELLED),
             _ => None,
         };
@@ -1480,6 +1720,10 @@ impl Actor {
         let _ = timeout(Duration::from_secs(10), self.child.wait()).await;
         if let Some(dir) = self.dir.take() {
             dir.remove().await;
+        }
+        // Images of a Codex run that no answer carried (the run failed or was ended).
+        if let Some(dir) = self.generated_dir() {
+            codex::remove_generated(&dir);
         }
         self.state.stats.run_ended(end.describe());
         let meta = &self.handle.meta;

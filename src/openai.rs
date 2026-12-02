@@ -39,6 +39,8 @@ pub enum Refusal {
     Mismatch,
     RunEnded,
     CliStart,
+    /// The same for the Codex CLI.
+    CodexStart,
     Internal,
     NotFound,
     MethodNotAllowed,
@@ -102,7 +104,7 @@ impl Refusal {
             Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => 403,
             Refusal::Draining => 503,
             Refusal::Internal => 500,
-            Refusal::CliStart => 502,
+            Refusal::CliStart | Refusal::CodexStart => 502,
             _ => 400,
         }
     }
@@ -165,6 +167,7 @@ impl Refusal {
             Refusal::Mismatch => "the tool results do not match the run that is waiting for them",
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
+            Refusal::CodexStart => "the Codex CLI could not be started",
             Refusal::Internal => "the bridge failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
@@ -220,7 +223,7 @@ impl Refusal {
             Refusal::Draining => "draining",
             Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => "permission_denied",
             Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
-            Refusal::CliStart | Refusal::Internal => "server_error",
+            Refusal::CliStart | Refusal::CodexStart | Refusal::Internal => "server_error",
             Refusal::NotFound => "unknown_url",
             Refusal::MethodNotAllowed => "method_not_allowed",
             Refusal::RemoteImage => "image_url_not_supported",
@@ -300,6 +303,7 @@ impl Refusal {
                 | Refusal::KeyBusy
                 | Refusal::Draining
                 | Refusal::CliStart
+                | Refusal::CodexStart
                 | Refusal::Internal
                 | Refusal::Unreadable
         )

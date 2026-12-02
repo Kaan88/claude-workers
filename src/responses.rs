@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::config::Limits;
+use crate::image::Image;
 use crate::openai::{self, CallIn, ChatRequest, Choice, Content, Message, OutCall, Refusal, ToolDef};
 use crate::run::Finish;
 use crate::stream::Usage;
@@ -411,11 +412,26 @@ pub struct Writer {
     /// The open text item: its id and text so far.
     open: Option<(String, String)>,
     output: Vec<Value>,
+    /// Images the model generated, each an output item of its own at the answer's end.
+    images: Vec<Image>,
+}
+
+/// An image the model generated, as the Responses API's own image tool gives one.
+fn image_item(id: &str, image: Option<&Image>) -> Value {
+    match image {
+        Some(image) => json!({"type": "image_generation_call", "id": id, "status": "completed", "result": image.data}),
+        None => json!({"type": "image_generation_call", "id": id, "status": "in_progress", "result": null}),
+    }
 }
 
 impl Writer {
     pub fn new(id: String, model: String, created: u64, echo: Echo) -> Self {
-        Writer { id, model, created, echo, seq: 0, items: 0, open: None, output: Vec::new() }
+        Writer { id, model, created, echo, seq: 0, items: 0, open: None, output: Vec::new(), images: Vec::new() }
+    }
+
+    /// Images the model generated: after the text, an `image_generation_call` item for each.
+    pub fn images(&mut self, images: &[Image]) {
+        self.images.extend_from_slice(images);
     }
 
     /// An output item's id, as long as the response's own and beginning like it, as the API's
@@ -527,6 +543,15 @@ impl Writer {
     pub fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.close_text(&mut out);
+        for image in std::mem::take(&mut self.images) {
+            let index = self.output.len();
+            let id = self.item_id("ig");
+            let added = image_item(&id, None);
+            out.push(self.event("response.output_item.added", json!({"output_index": index, "item": added})));
+            let item = image_item(&id, Some(&image));
+            out.push(self.event("response.output_item.done", json!({"output_index": index, "item": item})));
+            self.output.push(item);
+        }
         for call in calls {
             let index = self.output.len();
             let id = self.item_id("fc");
@@ -571,6 +596,10 @@ impl Writer {
         if !text.is_empty() {
             let id = self.item_id("msg");
             output.push(text_item(&id, text, "completed"));
+        }
+        for image in std::mem::take(&mut self.images) {
+            let id = self.item_id("ig");
+            output.push(image_item(&id, Some(&image)));
         }
         for call in calls {
             let id = self.item_id("fc");

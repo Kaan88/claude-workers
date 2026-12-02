@@ -20,6 +20,7 @@ use crate::cli;
 use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
+use crate::image::Image;
 use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
@@ -779,7 +780,12 @@ async fn answer(
                 Ok(()) => started = true,
                 Err(StartError::Busy) => return Err(Refusal::Busy),
                 Err(StartError::KeyBusy) => return Err(Refusal::KeyBusy),
-                Err(StartError::Cli) => return Err(Refusal::CliStart),
+                Err(StartError::Cli) => {
+                    return Err(match run::Backend::of(&state.config, &chat.model) {
+                        run::Backend::Claude => Refusal::CliStart,
+                        run::Backend::Codex => Refusal::CodexStart,
+                    })
+                }
                 Err(StartError::Internal) => return Err(Refusal::Internal),
             }
         }
@@ -817,12 +823,14 @@ async fn answer(
             usage: chat.include_usage,
         },
     };
+    // What a run that went away without a last word is called: by the CLI that ran it.
+    let ended = run::Backend::of(&state.config, &chat.model).ended();
     let mut response = if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        stream(writer, events, limits.heartbeat, limits.followup_timeout * 2, json, meter)
+        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
     } else {
-        whole(writer, events, json, protocol, meter).await
+        whole(writer, events, json, (protocol, ended), meter).await
     };
     response.extensions_mut().insert(shape);
     Ok(response)
@@ -939,6 +947,14 @@ impl Writer {
         }
     }
 
+    /// Images the model generated. Every route carries them as markdown in the answer's text
+    /// (see [`images_markdown`]); the Responses route also has an output item for each.
+    fn images(&mut self, images: &[Image]) {
+        if let Writer::Responses(w) = self {
+            w.images(images);
+        }
+    }
+
     fn error(&mut self, message: &str) -> Vec<Bytes> {
         let failure = run::failure(message);
         match self {
@@ -961,6 +977,20 @@ impl Writer {
         };
         http::json(200, value.to_string())
     }
+}
+
+/// Generated images as the text that ends an answer: markdown with a `data:` URL, one image a
+/// paragraph, after a blank line when text came before. Neither chat protocol has an image in
+/// an answer, and this is what chat clients show as one.
+fn images_markdown(after_text: bool, images: &[Image]) -> String {
+    let mut out = String::new();
+    for image in images {
+        if after_text || !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&image.markdown());
+    }
+    out
 }
 
 /// The answer to a run that failed after it started (a whole answer).
@@ -987,21 +1017,25 @@ async fn whole(
     mut writer: Writer,
     mut events: mpsc::Receiver<Event>,
     json: bool,
-    protocol: Protocol,
+    (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
     let mut text = String::new();
+    let mut images = Vec::new();
     loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
             Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Images(list)) => images = list,
             Some(Event::ToolCalls(calls, usage)) => {
                 meter.usage(&usage);
                 return writer.whole(&text, &calls, &usage, &Finish::Stop);
             }
             Some(Event::Done(usage, finish)) => {
                 meter.usage(&usage);
-                let answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+                let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+                answer.push_str(&images_markdown(!answer.is_empty(), &images));
+                writer.images(&images);
                 return writer.whole(&answer, &[], &usage, &finish);
             }
             Some(Event::Error(message)) => {
@@ -1010,7 +1044,7 @@ async fn whole(
             }
             None => {
                 meter.failed();
-                return whole_error(protocol, run::CLI_ENDED);
+                return whole_error(protocol, ended);
             }
         }
     }
@@ -1023,9 +1057,9 @@ async fn whole(
 fn stream(
     mut writer: Writer,
     mut events: mpsc::Receiver<Event>,
-    heartbeat: Duration,
-    stall: Duration,
+    (heartbeat, stall): (Duration, Duration),
     json: bool,
+    ended: &'static str,
     mut meter: Meter,
 ) -> Response<Body> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
@@ -1039,6 +1073,8 @@ fn stream(
             return;
         }
         let mut fence = json.then(FenceFilter::default);
+        // Whether the answer has text so far (generated images follow it after a blank line).
+        let mut any_text = false;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
@@ -1072,8 +1108,20 @@ fn stream(
                         None => t,
                     };
                     if !t.is_empty() {
+                        any_text = true;
                         out.extend(writer.text(&t));
                     }
+                    false
+                }
+                Some(Event::Images(images)) => {
+                    // They end the text: what the fence filter held back goes first.
+                    let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
+                    if !rest.is_empty() {
+                        any_text = true;
+                        out.extend(writer.text(&rest));
+                    }
+                    out.extend(writer.text(&images_markdown(any_text, &images)));
+                    writer.images(&images);
                     false
                 }
                 end => {
@@ -1096,7 +1144,7 @@ fn stream(
                         }
                         _ => {
                             meter.failed();
-                            writer.error(run::CLI_ENDED)
+                            writer.error(ended)
                         }
                     });
                     true
@@ -1167,6 +1215,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     // As the limit is at the start; each run sets it again from the limit as it is then.
     let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
+    let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
     // The state directory is this bridge's alone: private (on Unix: its owner's, mode 700), and
@@ -1233,6 +1282,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         mcp_port: mcp_addr.port(),
         lockout,
         child_env,
+        codex_env,
         shutdown: stop_rx.clone(),
         keys,
         history,

@@ -523,6 +523,8 @@ pub fn status(state: &State) -> Value {
             "cors_origins": config.cors_origins, "effort": config.effort,
             "trusted_proxies": config.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
             "claude": config.claude.to_string_lossy(),
+            "codex": config.codex.as_ref().map(|c| c.to_string_lossy()),
+            "codex_models": config.codex_models,
             "credential": match &config.credential {
                 Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the bridge",
                 Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the bridge",
@@ -631,7 +633,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                         Err("the answer was not the word asked for")
                     };
                 }
-                Some(Event::Started(_)) => {}
+                Some(Event::Started(_)) | Some(Event::Images(_)) => {}
                 Some(Event::Error(message)) => return Err(message),
                 None => return Err("the run ended without an answer"),
             }

@@ -21,8 +21,8 @@ pub const MAX_KEYS: usize = 16;
 const MAX_CONFIG: u64 = 64 * 1024;
 
 pub const HELP: &str = "\
-kweb-bridge: the Claude Code CLI behind the OpenAI (chat completions, Responses, legacy
-completions) and the Anthropic Messages protocols, for kweb mail.
+kweb-bridge: the Claude Code CLI, and beside it OpenAI's Codex CLI, behind the OpenAI (chat
+completions, Responses, legacy completions) and the Anthropic Messages protocols, for kweb mail.
 
 USAGE
     kweb-bridge [OPTIONS]                serve
@@ -58,6 +58,13 @@ stream-json user message when it holds images). When a request offers tools, the
 bridge itself is the run's only MCP server (on a separate loopback-only port): the model's tool
 calls go back to the app as tool calls and the run waits for the app's results.
 Nothing of a request or an answer is ever logged.
+
+With --codex and --codex-model, a request for one of those models runs `codex exec` instead:
+a read-only sandbox that never asks, web search and every feature that reaches the machine or
+the network off, your Codex config and rules not read, no session kept, the same empty
+directory, the conversation on standard input, and the same tool endpoint. Codex has no single
+switch that takes every built-in tool away; README.md says what was checked, and with which
+version. Images its model generates come back in the answer.
 
 ROUTES
     POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage, images,
@@ -124,6 +131,11 @@ OPTIONS
                                 `allow-public = true`); # starts a comment line. Options on the
                                 command line come after the file's and win.
     --claude <path>             the Claude CLI to run [default: claude]
+    --codex <path>              the Codex CLI to run for the --codex-model models [default:
+                                none, and no Codex model is offered]
+    --codex-model <id>          a model the Codex CLI serves (repeatable), for example
+                                gpt-6.2-sol: offered beside the others under exactly this id,
+                                and given to Codex as its model. Needs --codex
     --model <name>              also offer this model name (repeatable); the built-in names are
                                 default, haiku, sonnet, opus and fable
     --effort <level>            effort for requests that name none: low, medium, high, xhigh or
@@ -181,6 +193,10 @@ ENVIRONMENT
     CLAUDE_CODE_OAUTH_TOKEN     passed on to the CLI if set and ANTHROPIC_API_KEY is not
     Otherwise the CLI uses the login of the user the bridge runs as. The CLI gets no other
     variables than PATH, the home and temp directories and the few it needs to find its login.
+    CODEX_HOME                  passed on to the Codex CLI if set: where it keeps its login
+                                (`codex login` as the bridge's user) [default: ~/.codex]. It
+                                gets no credential from the bridge and none of the Claude CLI's
+                                variables.
 ";
 
 /// What the command line asks for.
@@ -284,7 +300,12 @@ pub struct Config {
     /// The key came from `KWEB_BRIDGE_KEY` (a unit file would not carry it).
     pub key_from_env: bool,
     pub claude: PathBuf,
+    /// The Codex CLI (`--codex`); without it no model is served by Codex.
+    pub codex: Option<PathBuf>,
+    /// Every model offered: the Claude CLI's, then the Codex CLI's.
     pub models: Vec<String>,
+    /// Of `models`: the ones the Codex CLI serves (`--codex-model`).
+    pub codex_models: Vec<String>,
     /// Browser origins allowed by CORS (`*` for any); empty: no CORS headers at all.
     pub cors_origins: Vec<String>,
     /// Proxies whose client header the lockout believes.
@@ -294,6 +315,13 @@ pub struct Config {
     pub effort: Option<String>,
     pub limits: Limits,
     pub credential: Option<Credential>,
+}
+
+impl Config {
+    /// Whether a request for this model runs the Codex CLI (any other runs the Claude CLI).
+    pub fn is_codex(&self, model: &str) -> bool {
+        self.codex.is_some() && self.codex_models.iter().any(|m| m == model)
+    }
 }
 
 /// Where an address sits, for the bind rules.
@@ -510,7 +538,9 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut keys_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
+    let mut codex: Option<PathBuf> = None;
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
+    let mut codex_models: Vec<String> = Vec::new();
     let mut cors_origins: Vec<String> = Vec::new();
     let mut trusted_proxies: Vec<IpAddr> = Vec::new();
     let mut client_ip_header = ClientIpHeader::default();
@@ -575,6 +605,17 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                     models.push(name);
                 }
             }
+            "--codex" => codex = Some(PathBuf::from(value("--codex")?)),
+            "--codex-model" => {
+                // It ends up on Codex's command line as `-m <id>`: the same strict form.
+                let name = text(value("--codex-model")?, "--codex-model")?;
+                if !valid_model_name(&name) {
+                    return Err("a --codex-model id may hold letters, digits and . _ : - [ ] (at most 64)".into());
+                }
+                if !codex_models.contains(&name) {
+                    codex_models.push(name);
+                }
+            }
             "--effort" => {
                 let level = text(value("--effort")?, "--effort")?;
                 if !EFFORTS.contains(&level.as_str()) {
@@ -591,6 +632,17 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             _ => return Err("unknown argument (see --help)".into()),
         }
     }
+
+    // A model is served by one CLI: which one is decided by its name alone.
+    match (&codex, codex_models.is_empty()) {
+        (None, false) => return Err("--codex-model needs --codex, the Codex CLI to run".into()),
+        (Some(_), true) => return Err("--codex needs at least one --codex-model, a model for it to serve".into()),
+        _ => {}
+    }
+    if codex_models.iter().any(|m| models.contains(m)) {
+        return Err("a --codex-model has the name of a model the Claude CLI serves".into());
+    }
+    models.extend(codex_models.iter().cloned());
 
     let mut key_from_env = false;
     let keys = match &key_file {
@@ -635,7 +687,9 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         state_dir,
         key_from_env,
         claude,
+        codex,
         models,
+        codex_models,
         effort,
         limits,
         credential,
@@ -893,6 +947,32 @@ mod tests {
             parse(args(&["systemd-unit", "--port", "1", "--state-dir", "s"]), &no_env),
             Ok(Command::Unit(..))
         ));
+    }
+
+    #[test]
+    fn codex_models_are_offered_beside_the_others_and_need_the_cli() {
+        let cfg = serve(
+            &["--codex", "/opt/codex", "--codex-model", "gpt-6.2-sol", "--model", "m1", "--codex-model", "gpt-6.2-sol"],
+            &no_env,
+        );
+        assert_eq!(cfg.codex.as_deref(), Some(Path::new("/opt/codex")));
+        assert_eq!(cfg.codex_models, ["gpt-6.2-sol"]);
+        assert_eq!(cfg.models, ["default", "haiku", "sonnet", "opus", "fable", "m1", "gpt-6.2-sol"]);
+        assert!(cfg.is_codex("gpt-6.2-sol") && !cfg.is_codex("haiku") && !cfg.is_codex("m1"));
+        let plain = serve(&[], &no_env);
+        assert!(plain.codex.is_none() && !plain.is_codex("gpt-6.2-sol") && !plain.is_codex("default"));
+        assert!(!plain.models.contains(&"gpt-6.2-sol".to_string()));
+        for (bad, says) in [
+            (&["--codex-model", "gpt-6.2-sol"][..], "needs --codex"),
+            (&["--codex", "codex"], "at least one --codex-model"),
+            (&["--codex", "codex", "--codex-model", "--oss"], "letters, digits"),
+            (&["--codex", "codex", "--codex-model", "a b"], "letters, digits"),
+            (&["--codex", "codex", "--codex-model", "haiku"], "the Claude CLI serves"),
+            (&["--codex", "codex", "--codex-model", "m1", "--model", "m1"], "the Claude CLI serves"),
+        ] {
+            let err = parse(args(bad), &no_env).unwrap_err();
+            assert!(err.contains(says), "{bad:?}: {err}");
+        }
     }
 
     #[test]

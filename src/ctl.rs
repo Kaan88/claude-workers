@@ -131,6 +131,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          state dir     {}\n\
          claude        {}\n\
          login         {credential}\n\
+         codex         {}\n\
          models        {}\n\
          effort        {}\n\
          cors          {}\n\
@@ -144,6 +145,14 @@ pub fn check_text(c: &crate::config::Config) -> String {
         if c.mcp_port == 0 { "any port".to_string() } else { c.mcp_port.to_string() },
         c.state_dir.display(),
         c.claude.display(),
+        match &c.codex {
+            Some(codex) => format!(
+                "{} for {} (its own login, `codex login` as this user)",
+                codex.display(),
+                c.codex_models.join(", ")
+            ),
+            None => "none (no --codex): no Codex model is offered".to_string(),
+        },
         c.models.join(", "),
         c.effort.as_deref().unwrap_or("the CLI's default"),
         if c.cors_origins.is_empty() { "off".to_string() } else { c.cors_origins.join(", ") },
@@ -220,6 +229,11 @@ pub fn status_text(v: &Value) -> String {
     );
     if v["public"].is_object() {
         out += &public_text(&v["public"]);
+    }
+    if let Some(codex) = v.pointer("/config/codex").and_then(Value::as_str) {
+        let models: Vec<&str> =
+            v["config"]["codex_models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        out += &format!("codex: {codex} serves {}\n", models.join(", "));
     }
     for run in v["runs"].as_array().into_iter().flatten() {
         let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();
