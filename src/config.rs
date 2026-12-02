@@ -30,9 +30,6 @@ USAGE
     model-gateway keygen                   print a fresh random key (for a --key-file)
     model-gateway systemd-unit [OPTIONS]   print a systemd user unit that serves with them
     model-gateway check [OPTIONS]          check the options and print the config they make
-    model-gateway tui [--state-dir <dir>] [--keys <path>] [--no-color] [--ascii] [--no-mouse]
-                                           the terminal panel: overview, runs, keys, usage,
-                                           tunnel (with blocking at Cloudflare), settings, log
     model-gateway status [--state-dir <dir>] [--json]
     model-gateway usage [--state-dir <dir>] [--days <n>] [--json]
     model-gateway public [status | on | off [--cancel]] [--state-dir <dir>]
@@ -65,7 +62,7 @@ USAGE
                                            --cloudflare-token-file <file> (or the variable
                                            MODEL_GATEWAY_CF_TOKEN); the call is made from this
                                            machine with the system's curl.
-    Options of tui, status, usage, keys, public and recent:
+    Options of status, usage, keys, public and recent:
       --remote <[user@]host>               the gateway on another machine, through ssh (key
                                            authentication; it never asks). Nothing is opened to
                                            the network: ssh runs `model-gateway admin-stdio`
@@ -259,7 +256,7 @@ pub enum Command {
     Unit(Box<Config>, Vec<OsString>),
     /// Check the options and print the config they make (no secret is printed).
     Check(Box<Config>),
-    /// An operator command (`tui`, `status`, `usage`, `keys`, `public`, `recent`, `blocked`, `block`,
+    /// An operator command (`status`, `usage`, `keys`, `public`, `recent`, `blocked`, `block`,
     /// `unblock`, `admin-stdio` or `migrate`), with the arguments after it (see `ctl`).
     Ctl(String, Vec<OsString>),
     Keygen,
@@ -515,8 +512,8 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
         }
         Some(
-            sub @ ("tui" | "status" | "usage" | "keys" | "public" | "recent" | "blocked" | "block" | "unblock"
-            | "admin-stdio" | "migrate"),
+            sub @ ("status" | "usage" | "keys" | "public" | "recent" | "blocked" | "block" | "unblock" | "admin-stdio"
+            | "migrate"),
         ) => {
             let sub = sub.to_string();
             args.remove(0);

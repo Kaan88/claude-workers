@@ -1,4 +1,4 @@
-//! The admin channel: how `model-gateway tui`, `status` and `usage` talk to a running gateway.
+//! The admin channel: how the panels, `status` and `usage` talk to a running gateway.
 //!
 //! It is reachable only from the gateway's own machine and user: on Unix a socket
 //! `<state-dir>/admin.sock` (made inside the directory, which is the user's own and mode 700

@@ -1,5 +1,5 @@
 //! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `public`, `recent`,
-//! `blocked`, `block`, `unblock`, `tui`, `admin-stdio` and `migrate`.
+//! `blocked`, `block`, `unblock`, `admin-stdio` and `migrate`.
 //!
 //! `status` asks the running gateway over the admin channel (with `--remote`, the gateway of
 //! another machine, through ssh: see `remote`). `blocked`, `block` and `unblock` talk to
@@ -46,10 +46,6 @@ pub struct Opts {
     pub yes: bool,
     /// `block`: replace the gateway's rule at Cloudflare when someone changed it by hand.
     pub overwrite: bool,
-    /// The panel: no colour, plain ASCII, no mouse.
-    pub no_color: bool,
-    pub ascii: bool,
-    pub no_mouse: bool,
     /// Where the Cloudflare API token is read from, the zone, the gateway's public hostname,
     /// and (for tests) another base URL than Cloudflare's.
     pub cf_token_file: Option<PathBuf>,
@@ -101,9 +97,6 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--local" => o.local = true,
             "--yes" => o.yes = true,
             "--overwrite" => o.overwrite = true,
-            "--no-color" => o.no_color = true,
-            "--ascii" => o.ascii = true,
-            "--no-mouse" => o.no_mouse = true,
             "--cloudflare-token-file" => o.cf_token_file = Some(PathBuf::from(value("--cloudflare-token-file")?)),
             "--cloudflare-zone" => o.cf_zone = Some(value("--cloudflare-zone")?),
             "--cloudflare-host" => o.cf_host = Some(value("--cloudflare-host")?),
@@ -119,7 +112,7 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
 }
 
 /// The names an operator's config file may hold: the options that say where the gateway is and
-/// how the panel looks, never one that does something.
+/// where Cloudflare is, never one that does something.
 const CONFIG_NAMES: [&str; 11] = [
     "state-dir",
     "keys",
@@ -133,7 +126,9 @@ const CONFIG_NAMES: [&str; 11] = [
     "cloudflare-host",
     "cloudflare-api",
 ];
-const CONFIG_SWITCHES: [&str; 3] = ["no-color", "ascii", "no-mouse"];
+/// What the terminal panel took, which is gone: still read, so that a file written for it keeps
+/// working, and left aside.
+const CONFIG_GONE: [&str; 3] = ["no-color", "ascii", "no-mouse"];
 
 /// Where the operator's config file is when `--config` names none: `operator.conf` beside the
 /// keys file (`~/.config/model-gateway/operator.conf`, `%APPDATA%\model-gateway\operator.conf`).
@@ -161,12 +156,8 @@ pub fn read_operator_config(path: &std::path::Path) -> Result<Vec<OsString>, Str
             return Err(format!("line {n} of {what} is not `name = value`"));
         };
         let (name, value) = (name.trim(), value.trim());
-        if CONFIG_SWITCHES.contains(&name) {
-            match value {
-                "true" | "yes" | "1" => out.push(OsString::from(format!("--{name}"))),
-                "false" | "no" | "0" => {}
-                _ => return Err(format!("line {n} of {what}: {name} is true or false")),
-            }
+        if CONFIG_GONE.contains(&name) {
+            continue;
         } else if CONFIG_NAMES.contains(&name) && !value.is_empty() {
             out.push(OsString::from(format!("--{name}")));
             out.push(OsString::from(value));
@@ -174,9 +165,8 @@ pub fn read_operator_config(path: &std::path::Path) -> Result<Vec<OsString>, Str
             return Err(format!("line {n} of {what} has no value"));
         } else {
             return Err(format!(
-                "line {n} of {what} names something that cannot be set there (it takes: {}, {})",
-                CONFIG_NAMES.join(", "),
-                CONFIG_SWITCHES.join(", ")
+                "line {n} of {what} names something that cannot be set there (it takes: {})",
+                CONFIG_NAMES.join(", ")
             ));
         }
     }
@@ -274,7 +264,6 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
             "block" => block(&o, true, &crate::cloudflare::Curl::default()),
             "unblock" => block(&o, false, &crate::cloudflare::Curl::default()),
             "admin-stdio" => admin_stdio(&o),
-            "tui" => crate::tui::run(&o),
             _ => Err("unknown command".into()),
         })
     });

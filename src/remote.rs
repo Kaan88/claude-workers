@@ -198,8 +198,8 @@ fn connect(remote: &Remote) -> Result<Session, String> {
     let program = remote.program.clone().unwrap_or_else(|| PathBuf::from("ssh"));
     let mut command = Command::new(&program);
     command.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Without a console of its own ssh cannot ask anything on the operator's terminal, which
-    // the panel holds (BatchMode already forbids it; this is the second lock on that door).
+    // Without a console of its own ssh cannot ask anything on the operator's terminal, where
+    // nobody would answer (BatchMode already forbids it; this is the second lock on that door).
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -350,7 +350,7 @@ impl Link {
     }
 
     /// Connects a remote link now (a local one has nothing to connect); the far side's version.
-    /// For checking, before the panel takes the screen, that ssh gets in at all.
+    /// For checking, before anything else is done, that ssh gets in at all.
     pub fn connect(&self) -> Result<Option<String>, String> {
         match &self.target {
             Target::Local(_) => Ok(None),
@@ -520,7 +520,7 @@ pub fn relay<W: Write + Send + 'static>(state_dir: &Path, input: impl BufRead, o
 pub fn stdio(state_dir: &Path) -> Result<(), String> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
-        return Err("admin-stdio is the far end of `--remote` (started over ssh by `model-gateway tui --remote \
+        return Err("admin-stdio is the far end of `--remote` (started over ssh by `model-gateway status --remote \
                     <host>` and the other commands); it speaks the admin protocol on its standard input and \
                     output and is not run from a terminal"
             .into());
