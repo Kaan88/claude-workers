@@ -129,11 +129,45 @@ pub const INTERNAL: &str = "the bridge failed";
 /// The operator ended the run (the admin channel's cancel, or the tunnel switch): asking again
 /// would only start it again, so it is not to be retried.
 pub const CANCELLED: &str = "the run was cancelled by the operator";
+/// The conversation does not fit the model. It begins with the words the Messages API uses,
+/// which clients look for to shorten a conversation (Claude Code does).
+pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
+/// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
+pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the bridge's Claude login is reached; try again later";
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the bridge, not a limit the answer ran into.
 pub fn retryable(message: &str) -> bool {
     [CLI_ERROR, CLI_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+}
+
+/// How a run's failure is told to the client: the status of a whole answer, and the error's
+/// type and code in each protocol's words (in a stream too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub status: u16,
+    /// The Messages API's error type.
+    pub anthropic: &'static str,
+    /// OpenAI's error type, code and the request field at fault.
+    pub openai: &'static str,
+    pub code: &'static str,
+    pub param: Option<&'static str>,
+}
+
+/// The failure a message of a run's stands for. What the services themselves refuse with a
+/// status of their own keeps that status here: a conversation that is too long is the
+/// request's fault (400; OpenAI's code is `context_length_exceeded`), a limit of the login is a
+/// 429. Everything else is the bridge's or the CLI's failure: 502, or 503 while shutting down.
+pub fn failure(message: &str) -> Failure {
+    let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
+    match message {
+        PROMPT_TOO_LONG => {
+            of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
+        }
+        UPSTREAM_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
+        SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
+        _ => of(502, "api_error", "server_error", "server_error", None),
+    }
 }
 
 /// The answer to a client's follow-up that left a call of the turn out.
@@ -864,6 +898,7 @@ pub async fn start(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
+        no_answer: None,
         deadline: Instant::now() + limits.run_timeout,
         visible_limit,
         visible_left: visible_limit,
@@ -1040,6 +1075,8 @@ struct Actor {
     usage: Usage,
     /// The last model turn ended with `refusal`.
     refused: bool,
+    /// Why the service gave the CLI no answer, when the CLI said so.
+    no_answer: Option<stream::Refused>,
 }
 
 async fn closed(sink: &Option<mpsc::Sender<Event>>) {
@@ -1162,9 +1199,18 @@ impl Actor {
                     return Some(self.done(Finish::Length).await);
                 }
             }
+            CliEvent::Refused(why) => self.no_answer = Some(why),
             CliEvent::Result { is_error, text } => {
                 if is_error {
-                    self.emit(Event::Error(CLI_ERROR)).await;
+                    // The bridge's own sentence for what the CLI said went wrong, never the CLI's.
+                    let too_long = text.as_deref().is_some_and(stream::too_long);
+                    let message = match self.no_answer {
+                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
+                        Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
+                        None if too_long => PROMPT_TOO_LONG,
+                        None => CLI_ERROR,
+                    };
+                    self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);
                 }
                 if !self.streamed {

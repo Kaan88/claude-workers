@@ -21,6 +21,9 @@
 //!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
 //!                                // a signature)
 //!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
+//!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
+//!                                // the service gave no answer: a message of the CLI's own
+//!                                // making that names the failure, then an error result
 //!     {"big_text": 20000000}     // that many bytes of text, in pieces of 64 KiB
 //! ]}]}
 //!
@@ -204,6 +207,16 @@ fn main() -> ExitCode {
             line(event(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
                 "usage": {"input_tokens": 5, "output_tokens": 12}})));
             line(json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error"}));
+            return ExitCode::from(1);
+        } else if let Some(kind) = step["no_answer"].as_str() {
+            // As CLI 2.1.333 writes it (seen for a conversation the model cannot take).
+            let says = step["says"].as_str().unwrap_or("API Error");
+            line(json!({"type": "assistant", "message": {"id": "50c6dc92-1b70", "model": "<synthetic>",
+                "role": "assistant", "type": "message", "stop_reason": "stop_sequence", "stop_sequence": "",
+                "content": [{"type": "text", "text": says}]},
+                "parent_tool_use_id": null, "error": kind, "is_api_error_message": true}));
+            line(json!({"type": "result", "subtype": "success", "is_error": true, "result": says,
+                "terminal_reason": "blocking_limit"}));
             return ExitCode::from(1);
         } else if let Some(reason) = step["stop_reason"].as_str() {
             final_reason = reason.to_string();

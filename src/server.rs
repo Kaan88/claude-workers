@@ -927,12 +927,13 @@ impl Writer {
     }
 
     fn error(&mut self, message: &str) -> Vec<Bytes> {
+        let failure = run::failure(message);
         match self {
             Writer::OpenAi { .. } | Writer::Completions { .. } => {
-                vec![openai::error_event(message), Bytes::from_static(openai::DONE)]
+                vec![openai::error_event(message, &failure), Bytes::from_static(openai::DONE)]
             }
-            Writer::Responses(w) => w.error(message),
-            Writer::Anthropic(_) => vec![anthropic::error_event(message)],
+            Writer::Responses(w) => w.error(message, failure.code),
+            Writer::Anthropic(_) => vec![anthropic::error_event(message, failure.anthropic)],
         }
     }
 
@@ -951,12 +952,18 @@ impl Writer {
 
 /// The answer to a run that failed after it started (a whole answer).
 fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
-    let status = if message == run::SHUTTING_DOWN { 503 } else { 502 };
+    let failure = run::failure(message);
     let kind = match protocol {
-        Protocol::OpenAi(_) => "server_error",
-        Protocol::Anthropic(_) => "api_error",
+        Protocol::OpenAi(_) => failure.openai,
+        Protocol::Anthropic(_) => failure.anthropic,
     };
-    error_response(protocol, status, message, kind, "server_error", None, run::retryable(message))
+    let retry = run::retryable(message);
+    let mut resp = error_response(protocol, failure.status, message, kind, failure.code, failure.param, retry);
+    if !retry {
+        // A limit of the login's is not over in a second.
+        resp.headers_mut().remove(RETRY_AFTER);
+    }
+    resp
 }
 
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this

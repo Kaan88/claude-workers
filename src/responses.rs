@@ -539,12 +539,12 @@ impl Writer {
 
     /// An `error` event, then `response.failed` with the response as it stood (clients that wait
     /// for a terminal response event get one).
-    pub fn error(&mut self, message: &str) -> Vec<Bytes> {
+    pub fn error(&mut self, message: &str, code: &str) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.close_text(&mut out);
-        out.push(self.event("error", json!({"code": "server_error", "message": message, "param": null})));
+        out.push(self.event("error", json!({"code": code, "message": message, "param": null})));
         let mut response = self.object("failed", &self.output, None, None);
-        response["error"] = json!({"code": "server_error", "message": message});
+        response["error"] = json!({"code": code, "message": message});
         out.push(self.event("response.failed", json!({"response": response})));
         out
     }

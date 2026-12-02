@@ -1433,8 +1433,9 @@ pub fn system_fingerprint() -> &'static str {
     })
 }
 
-pub fn error_event(message: &str) -> Bytes {
-    let error = json!({"error": {"message": message, "type": "server_error", "param": null, "code": "server_error"}});
+pub fn error_event(message: &str, failure: &crate::run::Failure) -> Bytes {
+    let error = json!({"error": {"message": message, "type": failure.openai, "param": failure.param,
+        "code": failure.code}});
     Bytes::from(format!("data: {error}\n\n"))
 }
 

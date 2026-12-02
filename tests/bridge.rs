@@ -2113,6 +2113,79 @@ fn busy_and_failed_answers_say_whether_to_retry() {
     bridge.assert_no_cli_left();
 }
 
+/// A conversation the model cannot take, and a login at its limit: the services answer these
+/// with a status and a code of their own, which harnesses act on (Claude Code and OpenCode
+/// shorten the conversation when they read "prompt is too long", Codex on
+/// `context_length_exceeded`). The bridge said 502 "the Claude CLI reported an error" to both,
+/// to be tried again. Each is now told in its protocol's words, whole and in a stream, and
+/// neither is to be retried at once; the CLI's own text still goes nowhere.
+#[test]
+fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_services_tell_them() {
+    let long = json!({"no_answer": "invalid_request", "says": "Prompt is too long"});
+    let limit = json!({"no_answer": "rate_limit", "says": "CLI-LIMIT-TEXT resets 3am"});
+    let other = json!({"no_answer": "invalid_request", "says": "CLI-OTHER-TEXT"});
+    let scenarios = json!([{"when": "too long", "steps": [long]}, {"when": "at the limit", "steps": [limit]},
+        {"when": "something else", "steps": [other]}]);
+    let bridge = Bridge::start(script(scenarios), &[], None);
+    let too_long = "prompt is too long: the conversation is longer than the model's context window";
+    let at_limit = "the rate or usage limit of the bridge's Claude login is reached; try again later";
+    let chat = |text: &str, stream: bool| {
+        bridge.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(text)]}))
+    };
+    let anthropic = |text: &str, stream: bool| {
+        let body = json!({"model": "haiku", "max_tokens": 64, "stream": stream, "messages": [user(text)]});
+        messages(bridge.addr, None, &body)
+    };
+    // Whole answers: the status and the error of each service.
+    let whole = chat("too long", false);
+    assert_eq!(whole.status, 400, "{}", whole.body);
+    assert_eq!(
+        whole.json()["error"],
+        json!({"message": too_long, "type": "invalid_request_error", "param": "messages",
+            "code": "context_length_exceeded"})
+    );
+    assert_eq!(header(&whole, "x-should-retry"), Some("false"));
+    let whole = anthropic("too long", false);
+    assert_eq!(whole.status, 400);
+    assert_eq!(whole.json()["error"], json!({"type": "invalid_request_error", "message": too_long}));
+    let whole = anthropic("at the limit", false);
+    assert_eq!(
+        (whole.status, header(&whole, "x-should-retry"), header(&whole, "retry-after")),
+        (429, Some("false"), None)
+    );
+    assert_eq!(whole.json()["error"], json!({"type": "rate_limit_error", "message": at_limit}));
+    let whole = chat("at the limit", false);
+    assert_eq!(whole.status, 429);
+    assert_eq!(
+        (&whole.json()["error"]["type"], &whole.json()["error"]["code"]),
+        (&json!("requests"), &json!("rate_limit_exceeded"))
+    );
+    // In a stream, where the status is long sent: the same types and codes in the error.
+    let streamed = chat("too long", true);
+    let error = read_sse(&streamed.body).error.expect("an error");
+    assert!(
+        error.contains(too_long) && streamed.body.contains("\"code\":\"context_length_exceeded\""),
+        "{}",
+        streamed.body
+    );
+    let streamed = anthropic("too long", true);
+    assert!(streamed.body.contains("event: error") && streamed.body.contains("\"type\":\"invalid_request_error\""));
+    assert!(streamed.body.contains(too_long), "{}", streamed.body);
+    let streamed = responses(&bridge, None, &json!({"model": "haiku", "input": "too long", "stream": true}));
+    let events = read_events(&streamed.body);
+    let failed = &events.last().unwrap().1["response"];
+    assert_eq!((&failed["status"], &failed["error"]["code"]), (&json!("failed"), &json!("context_length_exceeded")));
+    let streamed = responses(&bridge, None, &json!({"model": "haiku", "input": "at the limit", "stream": true}));
+    assert_eq!(read_events(&streamed.body).last().unwrap().1["response"]["error"]["code"], "rate_limit_exceeded");
+    // Any other failure is the CLI's, as before, and may be tried again.
+    let other = chat("something else", false);
+    assert_eq!((other.status, header(&other, "x-should-retry")), (502, Some("true")));
+    assert_eq!(other.json()["error"]["message"], "the Claude CLI reported an error");
+    bridge.assert_no_cli_left();
+    let log = bridge.stop();
+    assert!(!log.contains("CLI-LIMIT-TEXT") && !log.contains("CLI-OTHER-TEXT"), "{log}");
+}
+
 #[test]
 fn routes_methods_and_ids_as_clients_expect() {
     let bridge =

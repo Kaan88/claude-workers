@@ -150,7 +150,42 @@ pub enum CliEvent {
         is_error: bool,
         text: Option<String>,
     },
+    /// The CLI says why the service gave no answer (see [`Refused`]); its `result` follows.
+    Refused(Refused),
     Other,
+}
+
+/// Why the service gave the CLI no answer, where the bridge can tell the client something more
+/// useful than that the CLI failed. Read from the CLI's own fixed words, never passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The conversation is longer than the model's context window.
+    TooLong,
+    /// The login the CLI runs with has reached a rate or usage limit.
+    RateLimit,
+}
+
+/// What the CLI writes, as the answer's text, for a conversation that does not fit the model
+/// (CLI 2.1.333, with and without a call to the service).
+const PROMPT_TOO_LONG: &str = "Prompt is too long";
+
+/// The message the CLI makes up in the model's place when the service gave no answer: it names
+/// the kind of failure in `error` (the Agent SDK's `rate_limit`, `invalid_request`, ...).
+fn refusal_of(v: &Value) -> CliEvent {
+    let made_up = v.get("message").and_then(|m| m.get("model")).and_then(Value::as_str) == Some("<synthetic>");
+    let text = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.get(0)).and_then(|b| b.get("text"));
+    match v.get("error").and_then(Value::as_str) {
+        Some("rate_limit") if made_up => CliEvent::Refused(Refused::RateLimit),
+        Some("invalid_request") if made_up && text.and_then(Value::as_str).is_some_and(too_long) => {
+            CliEvent::Refused(Refused::TooLong)
+        }
+        _ => CliEvent::Other,
+    }
+}
+
+/// Whether a text of the CLI's own says that the conversation does not fit the model.
+pub fn too_long(text: &str) -> bool {
+    text.starts_with(PROMPT_TOO_LONG)
 }
 
 /// One line of the CLI's output.
@@ -169,6 +204,7 @@ pub fn parse_line(line: &str) -> CliEvent {
             }
             v.get("event").map(stream_event).unwrap_or(CliEvent::Other)
         }
+        Some("assistant") if v.get("parent_tool_use_id").is_none_or(Value::is_null) => refusal_of(&v),
         _ => CliEvent::Other,
     }
 }
@@ -307,7 +343,7 @@ mod tests {
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
                 CliEvent::MessageStart { usage } => start = Some(usage),
-                CliEvent::Other => {}
+                CliEvent::Refused(_) | CliEvent::Other => {}
             }
         }
         assert_eq!(turns.len(), 2);
@@ -376,6 +412,27 @@ mod tests {
         assert_eq!(arguments_of(&[&open, &close, "{}"]), None, "and what follows does not make it whole again");
         assert!(arguments_of(&[&open, "\"}"]).is_some());
         assert_eq!(parse_line(r#"{"type":"result"}"#), CliEvent::Result { is_error: true, text: None });
+    }
+
+    /// What CLI 2.1.333 wrote for a conversation of 600000 tokens and a model that takes 200000
+    /// (shortened): a message of its own making that names the failure, then an error result.
+    #[test]
+    fn reads_why_the_service_gave_no_answer() {
+        let made_up = |error: &str, text: &str| {
+            serde_json::json!({"type": "assistant", "message": {"id": "50c6dc92", "model": "<synthetic>",
+                "role": "assistant", "stop_reason": "stop_sequence", "type": "message",
+                "content": [{"type": "text", "text": text}]},
+                "parent_tool_use_id": null, "error": error, "is_api_error_message": true})
+            .to_string()
+        };
+        assert_eq!(parse_line(&made_up("invalid_request", "Prompt is too long")), CliEvent::Refused(Refused::TooLong));
+        assert_eq!(parse_line(&made_up("rate_limit", "You've hit your limit")), CliEvent::Refused(Refused::RateLimit));
+        // Another invalid request, another failure, and the model's own messages say nothing.
+        assert_eq!(parse_line(&made_up("invalid_request", "Something else")), CliEvent::Other);
+        assert_eq!(parse_line(&made_up("authentication_failed", "Prompt is too long")), CliEvent::Other);
+        let real = r#"{"type":"assistant","message":{"model":"claude-haiku-4-5","content":[{"type":"text","text":"Prompt is too long"}]},"parent_tool_use_id":null,"error":"rate_limit"}"#;
+        assert_eq!(parse_line(real), CliEvent::Other);
+        assert!(too_long("Prompt is too long") && !too_long("The prompt is too long"));
     }
 
     /// The end of a turn as CLI 2.1.333 writes it: the thinking's tokens, and the split of the

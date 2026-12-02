@@ -371,8 +371,8 @@ fn event(name: &str, data: Value) -> Bytes {
     Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }
 
-pub fn error_event(message: &str) -> Bytes {
-    event("error", json!({"type": "error", "error": {"type": "api_error", "message": message}}))
+pub fn error_event(message: &str, kind: &str) -> Bytes {
+    event("error", json!({"type": "error", "error": {"type": kind, "message": message}}))
 }
 
 pub fn ping() -> Bytes {

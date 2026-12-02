@@ -696,8 +696,9 @@ same way). A conversation of several turns begins with the bridge's own words an
   `invalid_api_key` for 401), and every answer of an OpenAI route carries an `x-request-id`
   header (`req_` and 32 hex digits). The answers' own ids are written as OpenAI's are:
   `chatcmpl-` and `cmpl-` with 29 letters and digits, `resp_` with 48 hex digits, and a
-  response's items (`msg_`, `fc_`) with ids that begin as their response's does. A request of the wrong shape names its route ("the request is not a messages
-  request"). A request over one of the size limits is told what it had, what is allowed and
+  response's items (`msg_`, `fc_`) with ids that begin as their response's does. A request of
+  the wrong shape names its route ("the request is not a messages request"). A request over
+  one of the size limits is told what it had, what is allowed and
   which option sets it, for example `the system prompt is 301234 bytes, more than the 262144
   allowed (--max-system)` (likewise `--max-messages`, `--max-tools`, `--max-schema`); the same
   sentence goes to the log as `refused: ...`. Numbers and the option's name only, never anything
@@ -711,6 +712,24 @@ same way). A conversation of several turns begins with the bridge's own words an
   error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
   `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
   model the bridge does not offer is a 404, as with both services.
+- **A run that fails** is told in the bridge's own words: a 502 (503 while shutting down), or the
+  stream's error. Two failures the services answer with a status of their own keep it, because
+  harnesses act on them. The bridge knows them by fixed words of the CLI (the `error` of the
+  message the CLI makes up in the model's place, and its `Prompt is too long`), which are read
+  and not passed on:
+  - **The conversation does not fit the model**: 400 with `prompt is too long: the conversation
+    is longer than the model's context window`; `invalid_request_error`, and on the OpenAI
+    routes `code: "context_length_exceeded"`, `param: "messages"`. Claude Code and OpenCode
+    shorten the conversation when an error says "prompt is too long", Codex on that code.
+    Seen with CLI 2.1.333 and a conversation of 600000 tokens for a model that takes 200000.
+  - **The login the CLI runs with is at a rate or usage limit**: 429 with `the rate or usage
+    limit of the bridge's Claude login is reached; try again later`; `rate_limit_error`, on
+    the OpenAI routes type `requests` and `code: "rate_limit_exceeded"`; `x-should-retry:
+    false` and no `retry-after`, since such a limit is not over in a second. Written from the
+    Agent SDK's `rate_limit` error kind; not seen live.
+  - In a stream the status is sent before the run begins, so there both arrive as the stream's
+    error (`error` event, `data: {"error": ...}`, or `response.failed`), with the same types
+    and codes.
 - **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
   `ANTHROPIC_BASE_URL`, Open WebUI, LibreChat and Continue send):
   - Headers: the key as `x-api-key` or `Authorization: Bearer`; `anthropic-version` and
