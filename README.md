@@ -658,6 +658,17 @@ same way). A conversation of several turns begins with the bridge's own words an
     its `.done`; as in OpenAI's SDK, `.done` carries no `name`, which is in the item), and
     `response.completed` (or `response.incomplete`). A failure is an `error` event followed by
     `response.failed` with the response as it stood. There is no `[DONE]` line.
+  - **Codex** works pointed at the bridge as a model provider of its own (`-c
+    model_providers.<name>.base_url="http://<address>:<port>/v1"`, `env_key`,
+    `wire_api="responses"`, `-m <a model the bridge offers>`). Checked with Codex CLI 0.170.0
+    (`codex exec --json --ephemeral --ignore-user-config`, sandbox `workspace-write`) and
+    `claude-haiku-4-5`: its request with function tools, the `multi_agent_v1` namespace and
+    `web_search`; shell commands over two tool rounds continued in one run, and the summary;
+    and a call of a namespace's tool (`close_agent`), which Codex took and answered. Codex
+    says of every model it has no metadata for, this one included, "Model metadata for ... not
+    found. Defaulting to fallback metadata"; that is Codex's own, whatever the server. The
+    Vercel AI SDK's Responses client was checked as well, through OpenCode 2.4.3 with
+    `@ai-sdk/openai`: two tool rounds and the summary in one run.
   - It keeps no state: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the bridge keeps no stored responses,
@@ -774,6 +785,25 @@ same way). A conversation of several turns begins with the bridge's own words an
     useful only to the service that made it, while the next request goes through the bridge
     again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
     stream has no `thinking_delta` or `signature_delta` events.
+  - **Whether the model thinks is the CLI's decision, not the request's.** With the service a
+    request without `thinking` (or without a reasoning effort) gets an answer without thinking;
+    through the bridge the CLI thinks all the same, out of sight. That costs output tokens
+    (counted, see Usage) and time before the first word. Measured with CLI 2.1.333 and
+    `claude-haiku-4-5`, a one-sentence answer to a one-line question, streamed: 254 thinking
+    tokens and 2.9 s to the first text on the Messages route, 1778 and 9.6 s on the chat route
+    (the same question twice; the amount varies), and 3146 tokens and 27 s for a five-word
+    session title that OpenCode asked for with `reasoning_effort: "low"`. The CLI itself, given
+    `MAX_THINKING_TOKENS=0` in its environment, answered the same kind of question without a
+    thinking block in 8 output tokens instead of 267 and 1.0 s to the first token instead of
+    2.2 s; the bridge does not set it.
+  - **Streaming is coarser than the service's.** The CLI passes text on in pieces of some 30
+    characters (four pieces for a sentence of 132 characters, where the service sends a token
+    or two at a time), and a tool call's arguments arrive whole, when the model's turn has
+    ended.
+  - **Without a system prompt of the client's, the CLI's own is in force** (that of Claude
+    Code, about 6800 input tokens, cached by the CLI): the model then answers as that
+    assistant would, and the usage counts those tokens. With a system prompt the CLI's is
+    replaced, and what remains of the CLI is its Environment section (see `--client-note`).
   - `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence` set),
     `tool_use`, or `refusal` when the model's last turn ended so (the OpenAI routes say
     `content_filter`, the Responses route `incomplete` with `incomplete_details.reason:
@@ -817,7 +847,10 @@ same way). A conversation of several turns begins with the bridge's own words an
     headless (`claude -p --output-format stream-json`) against a bridge whose CLI is the same
     2.1.333, with `claude-haiku-4-5-20251001`: two `Write` calls in one turn, `Read` and `Bash`
     in the next and the summary, all in one run; and its tool search (`ToolSearch`, then the
-    tool it found), which the bridge used to answer with a 400.
+    tool it found), which the bridge used to answer with a 400. The Vercel AI SDK's Anthropic
+    client was checked as well, through OpenCode 2.4.3 with `@ai-sdk/anthropic`: two tool
+    rounds and the summary in one run. Not offered through the bridge: Claude Code's
+    `WebSearch`, which asks the service to run a server tool (refused, above).
 - **OpenAI chat streams** look like OpenAI's: the first chunk is `{"role": "assistant",
   "content": "", "refusal": null}`, each choice has `logprobs: null`, and with
   `stream_options.include_usage` every chunk has `"usage": null` until the last, which has the
@@ -825,7 +858,11 @@ same way). A conversation of several turns begins with the bridge's own words an
   Chat and completion answers and chunks carry a `system_fingerprint`: `fp_` and ten hex digits
   of a hash of the bridge's version, the same for every answer of one build (OpenAI's is a mark
   of its backend's configuration; the bridge's backend is the bridge). No `service_tier` is
-  given on the chat and completions routes.
+  given on the chat and completions routes. Checked with OpenCode 2.4.3 (`opencode run
+  --standalone --format json`, a provider of `@ai-sdk/openai-compatible`) and
+  `claude-haiku-4-5`: three tool calls in one turn, a second tool round and the summary, in one
+  run. OpenCode asks for a session title beside the first turn, in a run of its own, which was
+  still thinking when `opencode run` ended (see "Whether the model thinks").
 - **Usage** is the service's own count, as the CLI passes it on, in each protocol's fields:
   - Messages: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`,
     `output_tokens`, and, in a whole answer and in `message_start`, `cache_creation`
