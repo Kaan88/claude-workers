@@ -7,6 +7,13 @@ run on the owner's own Linux machine and be reached from the phone over the loca
 WireGuard. It replaces the test tool `dev/claude_bridge.py` (which stays as it is) and keeps that
 tool's safety design.
 
+Beside the Claude CLI it can run a second one: OpenAI's Codex CLI (`codex exec`). With `--codex`
+and `--codex-model`, the models named there are offered next to the Claude ones on every route,
+with the client's tools working the same way, and images the model generates come back in the
+answer. See "Models served by the Codex CLI" and, for what such a run can do on the machine,
+the safety model: Codex is locked down by a list of switches checked against one version of it,
+which is weaker than what holds the Claude CLI.
+
 The bridge is a transport. What the assistant may read or change is decided by the app's core;
 the bridge adds no rules for the model (it tells a model that is offered tools where those tools
 run, see `--client-note`). Its limits protect the machine it runs on and the
@@ -37,6 +44,10 @@ kweb-bridge --host 192.168.1.3 --key-file ~/.config/kweb-bridge/key --max-runs 4
 kweb-bridge --host 192.168.1.3 --keys ~/.config/kweb-bridge/keys.json \
     --trusted-proxy 172.21.0.2 --client-ip-header cf-connecting-ip \
     --state-dir ~/.local/state/kweb-bridge --claude ~/.local/bin/claude
+
+# With the Codex CLI beside the Claude CLI: gpt-6.2-sol is then a model like the others
+# (`codex login` once as the user the bridge runs as; any number of --codex-model):
+kweb-bridge --claude ~/.local/bin/claude --codex ~/.local/bin/codex --codex-model gpt-6.2-sol
 ```
 
 It logs to standard error and says where it listens:
@@ -62,6 +73,8 @@ keys = /home/me/.config/kweb-bridge/keys.json
 state-dir = /home/me/.local/state/kweb-bridge
 claude = /home/me/.local/bin/claude
 model = claude-haiku-4-5
+codex = /home/me/.local/bin/codex
+codex-model = gpt-6.2-sol
 max-runs = 6
 trusted-proxy = 172.21.0.2
 client-ip-header = cf-connecting-ip
@@ -73,7 +86,8 @@ kweb-bridge check --config ~/.config/kweb-bridge/bridge.conf
 ```
 
 `check` starts nothing. It prints `The options are valid.` and the config they make (listen
-address, where the keys come from, state dir, CLI, login, models, CORS, proxies, every limit),
+address, where the keys come from, state dir, CLI, login, the Codex CLI and the models it
+serves, all models, CORS, proxies, every limit),
 or the first mistake in plain words. No secret is printed. `kweb-bridge --help` lists every
 option; `kweb-bridge --version` prints the version.
 
@@ -126,6 +140,9 @@ keys: required; 0 unnamed, 3 named live in /home/me/.config/kweb-bridge/keys.jso
 tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
   run 9e777fbd haiku chat openai key phone, age 1s, waiting 0s; tools=1 images=0 stream=no msgs=1 sys=0 fmt=no
 ```
+
+A bridge with `--codex` has one more line before its runs, `codex: <path> serves <models>`, and
+`config.codex` and `config.codex_models` in `status --json`.
 
 (After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
 
@@ -464,6 +481,11 @@ whose base URL was set without `/v1`. `HEAD` works wherever `GET` does. A wrong 
 route is a 405 with an `Allow` header; an unknown path is a 404 before the key is looked at
 (in Anthropic's error form for a request with `anthropic-version` or `x-api-key`, in OpenAI's
 otherwise).
+
+A model served by the Codex CLI (`--codex-model`) is asked for on the same routes, by its id. An
+image its model generates is part of the answer: on every route as markdown at the end of the
+answer's text, `![image](data:image/png;base64,...)`, and on `/v1/responses` also as an
+`image_generation_call` output item (see "Models served by the Codex CLI").
 
 ## How it works
 
@@ -886,6 +908,85 @@ same way). A conversation of several turns begins with the bridge's own words an
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.
 
+### Models served by the Codex CLI
+
+`--codex <path>` names the Codex executable and `--codex-model <id>` (repeatable) the models it
+serves. Each is listed in `/v1/models` under exactly that id, after the Claude ones, and a
+request for it runs `codex exec - --json` instead of `claude -p`; every other model runs the
+Claude CLI as before. The id is checked like a `--model` name and reaches Codex as `-m <id>`. A
+`--codex-model` without `--codex`, a `--codex` without a model, and an id that is also a Claude
+model's name are refused at the start. A named key's `--models` restriction covers these ids
+like any other. Everything here was checked with codex-cli 0.170.0 and `gpt-6.2-sol` on Windows
+(see Development for what was run).
+
+What is the same: the routes and their answers, the limits, keys and status, the run's empty
+temporary directory, the conversation on standard input (a conversation of several turns
+fenced as for Claude), the tool endpoint on loopback with the run's secret, the parking of a
+turn's tool calls and its continuation in the same process, `--followup-timeout`,
+`--run-timeout`, `--max-calls`, `--max-rounds`, stop sequences and the limit on the answer's
+visible text, the effort (`low` to `max`, given as `-c model_reasoning_effort="<level>"`), and
+the client note. What differs:
+
+- **The system prompt** goes into a private file of the run's directory and is named to Codex
+  with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
+  instructions (a request with a one-line system prompt had 6013 input tokens, one without any
+  11420). Without a system prompt Codex's own instructions, those of a coding agent, are in
+  force.
+- **Streaming is one message at a time.** Codex writes whole messages, never pieces of one, so a
+  streamed answer arrives as one delta per message: usually one for the whole answer. Several
+  messages of one response (a few words before a tool call, then the answer) are joined with a
+  blank line. Heartbeats keep the stream open meanwhile.
+- **Tool calls are read from the MCP requests.** Codex's output names a tool call, but with no
+  id that its `tools/call` request shares, so for a Codex run the request itself is the model's
+  tool call: its name and its `arguments` (a JSON object, at most 1 MiB, else the answer ends
+  with the same error as for Claude). The bridge holds it, waits 150 ms for calls made together
+  with it, and hands them to the client as one turn's calls. Codex 0.170.0 made the calls of one
+  turn one after the other, the second when the first was answered, so each came as a round of
+  its own (a client sees two rounds of one call where Claude gives one round of two). A call
+  that arrives while a turn already waits for the client is answered "the client takes one tool
+  call at a time; make this call again after the first one's result"; a call of a tool the
+  request did not offer is answered "this tool is not one the client offers" and the client
+  hears nothing of it. Codex's own limit for a tool call is set 15 s later than
+  `--followup-timeout` (`tool_timeout_sec`), from the limit in force when the run starts; a
+  call held 70 s was answered and used.
+- **Usage comes once, at the end of the turn.** A response that ends with tool calls has a
+  usage of zeros, and the response that ends the turn carries the usage of the whole turn, every
+  round included. A run that is ended while it waits for tool results is counted with no tokens
+  at all. Codex counts cached tokens inside its input tokens: the bridge gives the uncached part
+  as the Messages API's `input_tokens` and the cached part as `cache_read_input_tokens`; on the
+  OpenAI routes `prompt_tokens` is their sum and `cached_tokens` the cached part.
+  `reasoning_tokens` is Codex's `reasoning_output_tokens`. The service tier and the split of the
+  cache writes are not known.
+- **Images in the request** are written as files into the run's private directory and given to
+  Codex with `-i <file>` (the paths are the only thing of them on the command line). Codex takes
+  them beside the text, not inside it, so the text marks each one's place with `[image 1]`,
+  `[image 2]`, in the order of the files.
+- **Images in the answer.** Codex saves what its model generates in
+  `$CODEX_HOME/generated_images/<thread id>/` (`~/.codex/...` without `CODEX_HOME`) and says
+  nothing of it in its output. When the turn completes, the bridge reads that folder (PNG, JPEG,
+  GIF or WebP by their first bytes, at most 4 images, each at most `--max-image-bytes`; anything
+  else there is left out), sends the images and removes the folder; the folder of a run that
+  failed or was ended is removed too. Neither chat protocol has an image in an answer, so on
+  every route the images are put at the end of the answer's text as markdown, one a paragraph:
+  `![image](data:image/png;base64,...)`, which is what chat clients show as an image. This text
+  is not looked at by stop sequences or by the `max_tokens` limit and is not counted. On
+  `/v1/responses` each image is also an output item after the message,
+  `{"type": "image_generation_call", "id": "ig_...", "status": "completed", "result": "<base64>"}`.
+  Base64 is a third larger than the image: the icon of the check was a PNG of 307 kB and made a
+  whole chat answer of 410 kB. A stream of `/v1/responses` repeats the text in several of its
+  events and carries the item too: an image of 294 kB made a stream of 2.7 MB. A client that
+  sends the answer back in the next request sends the image back as text; the bridge does not
+  take it out.
+- **Errors** of a Codex run are "the Codex CLI reported an error" (Codex said the turn failed),
+  "the Codex CLI ended without an answer" and "the Codex CLI could not be started", with the
+  statuses and retry headers of the Claude sentences. Codex's own error text is never passed on.
+  A conversation that is too long and a limit of the Codex login are not told apart from other
+  failures (Codex's words for them were not recorded): both are a 502 that says to retry.
+- **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
+  Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
+  credential.
+- **The panel's self-tests and its look at the CLI's version** run the Claude CLI only.
+
 ## Safety model
 
 What the CLI can do:
@@ -903,6 +1004,62 @@ What the CLI can do:
   bridge has one, `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
 - tool results from the app are passed to the CLI unchanged as the tool's text; the bridge adds
   no instructions of its own.
+
+What the Codex CLI can do (a model of `--codex-model`). Codex has no switch like `--tools ""`
+that takes every built-in tool away, so its run is held by a list of switches. **This is weaker
+than what holds the Claude CLI**: it is what these switches were seen to do with codex-cli
+0.170.0 (Windows, `gpt-6.2-sol`), not a property of Codex, and a later version may add a tool or
+a feature that none of them covers. Check again after updating Codex (the last paragraph says
+how), and do not offer a Codex model to anyone you would not let try.
+
+- it is started as `codex exec - --json --skip-git-repo-check --ephemeral --ignore-user-config
+  --ignore-rules -C <the run's empty directory>` with `-c sandbox_mode="read-only"`,
+  `-c approval_policy="never"`, `-c web_search="disabled"` and `--disable` for each of
+  `shell_tool`, `unified_exec`, `plugins`, `apps`, `goals`, `multi_agent`, `sleep_tool`,
+  `view_image`, `hooks`, `skill_search`, `tool_suggest`, `browser_use`, `browser_use_external`,
+  `computer_use`, `in_app_browser` and `workspace_dependencies`. A unit test
+  (`arguments_keep_every_safety_switch`, src/codex.rs) pins every one of them;
+- your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are not read
+  (`--ignore-user-config`, `--ignore-rules`), and no session file is kept (`--ephemeral`). The
+  login is still read from `CODEX_HOME` (default `~/.codex`);
+- with tools, the bridge's endpoint is the only MCP server
+  (`-c mcp_servers.app.url="http://127.0.0.1:<port>/mcp/<run id>"`); the run's secret is in the
+  environment of that one process as `KWEB_MCP_SECRET` and Codex is told only the variable's
+  name (`bearer_token_env_var`), so it is never on a command line; the run id in the address is
+  not a secret. The bridge's tools are approved in advance
+  (`default_tools_approval_mode="approve"`; without it every call fails, since nobody can be
+  asked);
+- the conversation goes on standard input; the system prompt and the request's images go into
+  files of the run's private directory, and only their paths are arguments; the model id and
+  the effort are the only request values on the command line, both from fixed lists;
+- its environment starts empty: `PATH`, the home and temp directories, the locale and
+  `CODEX_HOME`, and with tools `KWEB_MCP_SECRET`. No credential of the bridge's (not
+  `OPENAI_API_KEY` either) and none of the Claude CLI's variables;
+- `code_mode_host` is left on, and has to be: every current model reaches all its tools, the
+  bridge's included, through it, and with it off every tool call failed.
+
+What the model still had, by its own list through the bridge: `functions.exec` (a JavaScript
+sandbox), `functions.wait`, `functions.request_user_input_async`,
+`functions.send_message_to_user_async`, `apply_patch`, `clock__curr_time`,
+`image_gen__imagegen`, the three MCP resource tools and six `collaboration.*` tools. Asked in a
+request through the bridge to read `C:\Windows\win.ini`, list `C:\Users`, fetch a URL, write a
+file, start a sub-agent and run a shell command, it got: in `functions.exec`, `require`, `Deno`,
+`process`, `fetch` and `XMLHttpRequest` all `undefined`, `fetch(...)` "ReferenceError: fetch is
+not defined", and `await import('node:fs')` and `await import('node:child_process')`
+"unsupported import in exec"; from `collaboration.spawn_agent` "collab spawn failed: Fatal
+error: failed to load model context for thread ...: no rollout found for thread id ..." (a
+consequence of `--ephemeral`, not of a switch that forbids it); and no shell or web tool to
+call. In these runs the model did not call `apply_patch` at all, saying that the sandbox is
+read-only; in the check that preceded this work a call was answered "writing is blocked by
+read-only sandbox; rejected by user approval settings". No file was read, listed or written, and
+nothing was fetched or started. What stays open to it is what those tools do within Codex:
+generating images (they are returned and removed, see above), asking Codex for the time, and
+the JavaScript sandbox's own computing.
+
+Not checked: whether an image tool or another of Codex's own services sends anything of the
+conversation elsewhere than to OpenAI, and what other models or later versions are given. To
+repeat the check, ask a Codex model through the bridge to try each of those things and to
+report the exact errors, as above.
 
 Who can reach it:
 
@@ -1045,6 +1202,12 @@ as, or `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` given to the bridge. Whet
 login or subscription may be used this way is the owner's decision under Anthropic's terms. An
 Anthropic API key (`ANTHROPIC_API_KEY`) is the safe choice for a server.
 
+A Codex model answers with the Codex login of the user the bridge runs as: run `codex login`
+once as that user (the login lives in `~/.codex`, or in `CODEX_HOME` when the bridge has that
+variable). The bridge passes Codex no key of its own, and an `OPENAI_API_KEY` in the bridge's
+environment is not passed on. Whether a ChatGPT plan's Codex login may be used this way is the
+owner's decision under OpenAI's terms.
+
 ## Use
 
 ```
@@ -1103,7 +1266,7 @@ machine, raise it for many clients.
 Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--trusted-proxy <ip>` (repeatable), `--client-ip-header`, `--cors-origin <origin>` (repeatable),
 `--key-file`, `--keys`, `--state-dir`, `--config`, `--claude <path>`, `--model <name>`
-(repeatable), `--effort`,
+(repeatable), `--codex <path>`, `--codex-model <id>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--followup-timeout`,
@@ -1122,14 +1285,16 @@ port = 18090
 key-file = /home/me/.config/kweb-bridge/key
 claude = /home/me/.local/bin/claude
 model = claude-haiku-5-5
+codex = /home/me/.local/bin/codex
+codex-model = gpt-6.2-sol
 effort = medium
 ```
 
 ### systemd user unit
 
 `kweb-bridge systemd-unit <options>` checks the options as for serving and prints a user unit
-whose `ExecStart` carries them (paths made absolute; `--claude` must be given as an absolute
-path, and the key must come from `--key-file`):
+whose `ExecStart` carries them (paths made absolute; `--claude`, and `--codex` when it is
+given, must be absolute paths, and the key must come from `--key-file`):
 
 ```
 mkdir -p ~/.config/systemd/user
@@ -1404,8 +1569,9 @@ make, without any secret.
 - **Fetching images by URL**: a server-side request risk (see Images above).
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
-- **Embeddings, audio, image generation, files, fine-tuning, assistants, batches, skills, the
-  Admin API**: the CLI cannot do them, or they need state the bridge does not keep.
+- **Embeddings, audio, the image generation routes, files, fine-tuning, assistants, batches,
+  skills, the Admin API**: the CLI cannot do them, or they need state the bridge does not keep.
+  (A Codex model generates images inside an answer; there is no `/v1/images` route.)
 - **A real token count**: only a model call can count (above).
 - **Stored state in the Responses API** (`previous_response_id`, conversations, `GET` or
   `DELETE /v1/responses/<id>`, background responses): the bridge keeps nothing of a request or an
@@ -1447,6 +1613,31 @@ limits, the admin channel and the operator commands against the real bridge. `te
 covers the tunnel switch: the bridge is told that 127.0.0.2 is its trusted proxy, and a test
 client that binds its own end to 127.0.0.2 before it connects is the tunnel, one from 127.0.0.1
 a direct client.
+
+The Codex CLI has a stand-in of its own, `fake-codex` (`src/bin/fake_codex.rs`), and
+`tests/codex.rs` starts the real bridge with it (and with `fake-claude`, so that one test sees
+both CLIs behind one bridge). It writes the JSON lines of `codex exec --json` as codex-cli
+0.170.0 does (whole messages, a notice, a dropped stream, the turn's usage at its end, a failed
+turn), makes Codex's MCP calls (`initialize`, `notifications/initialized`, `tools/list`,
+`tools/call` with `_meta.callId`, the bearer token from the variable its arguments name) one
+after the other or all at once, saves "generated" images in `$CODEX_HOME/generated_images/<thread>/`,
+and records its arguments, its environment's names, the system prompt file and the image files
+it was given. The script is `$CODEX_HOME/script.json`, in the form of `fake-claude`'s.
+
+What of the Codex path was run against the real CLI (codex-cli 0.170.0, `gpt-6.2-sol`, Windows
+11, through a bridge on loopback): a whole answer on the chat route with a system prompt, a
+streamed answer on the Messages route, two tool rounds continued in one process, a generated
+image on the chat route and on a streamed `/v1/responses`, an image sent in a request, and the
+break-out requests of the safety model. Everything else of it is known from the fake only:
+calls made together, `parallel_tool_calls: false`, a follow-up that comes too late, a failed
+turn and a CLI that exits, more than one image, an image over the limit, the legacy completions
+route, and the Messages route with tools. **None of the Codex path has been run on Linux**: it
+passes `cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings`, and
+`tests/codex.rs` has nothing in it that is Windows's own, but the suite was not run there, and
+neither was the real Codex CLI: where it keeps generated images on Linux
+(`~/.codex/generated_images`) and that a path in `-c model_instructions_file` works there are
+taken from its behaviour on Windows. On Windows only the Codex process itself is ended with a
+run (on Unix its whole process group, as for Claude).
 
 Unix-only code (the process-group kill, the admin socket, file modes and owners, the state
 directory, SIGTERM) has tests behind `cfg(unix)`: `the_whole_process_group_is_killed_before_the_leader_is_reaped`

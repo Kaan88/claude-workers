@@ -5,7 +5,8 @@
 //! `claude -p` with every built-in tool switched off. When the request offers tools, the bridge is
 //! itself the only MCP server of that run: the CLI's tool calls are handed to the phone as the
 //! protocol's tool calls, the run is parked, and the phone's next request (carrying the tool
-//! results) resumes it. See README.md.
+//! results) resumes it. Models named with `--codex-model` run OpenAI's Codex CLI instead, locked
+//! down by the switches in `codex`, with the same parking of tool calls. See README.md.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]

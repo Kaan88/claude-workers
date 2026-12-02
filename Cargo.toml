@@ -1,6 +1,6 @@
 [package]
 name = "kweb-bridge"
-description = "Companion server for kweb mail: the Claude Code CLI behind the OpenAI chat-completions protocol"
+description = "Companion server for kweb mail: the Claude Code CLI, and beside it the Codex CLI, behind the OpenAI and Anthropic protocols"
 version = "0.0.1"
 edition = "2021"
 license = "MIT"
