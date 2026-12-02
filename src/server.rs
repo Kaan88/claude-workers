@@ -667,6 +667,12 @@ fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -
     match chat.after_results() {
         Some(openai::AfterResults::Reminders(with)) if waits(&with) => (with, false),
         Some(openai::AfterResults::UserTurn(results)) if waits(&results) => {
+            // The request goes on in a fresh run, and a bridge that is draining or shutting down
+            // starts none: the request will be refused, so the waiting run is not ended for it
+            // (its results alone can still continue it).
+            if state.is_draining() || *state.shutdown.borrow() {
+                return (plain, false);
+            }
             (plain, run::abandon(&state.registry, &results, key))
         }
         _ => (plain, false),

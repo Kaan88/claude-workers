@@ -2666,3 +2666,31 @@ fn a_message_that_begins_with_a_slash_reaches_the_cli_as_a_message() {
     assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("plain words /cost")]})).status, 200);
     assert!(bridge.records().iter().any(|r| r["prompt"] == "plain words /cost"));
 }
+
+/// While the bridge is draining, a request that would end a waiting run and go on in a fresh
+/// one (the user's words after the tool results) is refused before the waiting run is touched:
+/// the run still waits, and its results continue it.
+#[test]
+fn a_draining_bridge_refuses_a_new_turn_without_ending_the_waiting_run() {
+    let bridge = tool_bridge(&[]);
+    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    let first = vec![user("Find my invoices")];
+    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let calls = calls_of_whole(&resp.json());
+    assert_eq!(calls.len(), 2, "{}", resp.body);
+    admin.call(json!({"cmd": "drain", "on": true})).unwrap();
+    let plain = follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false);
+    let mut new_turn = plain.clone();
+    new_turn["messages"].as_array_mut().unwrap().push(user("And now something else"));
+    let refused = bridge.chat(None, &new_turn);
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(refused.json()["error"]["code"], "draining");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["parked"], 1, "the run still waits");
+    assert!(!bridge.log().contains("run ended:"), "{}", bridge.log());
+    // Draining or not, the results themselves continue it.
+    let resp = bridge.chat(None, &plain);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
+    bridge.assert_no_cli_left();
+}

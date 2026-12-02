@@ -505,7 +505,8 @@ same way). A conversation of several turns begins with the bridge's own words an
     request starts a fresh run from the whole conversation, where the words are the user's
     message. They are never put into a tool's output: the model reads that as data, and an
     instruction found there is reported as suspicious and not followed (checked with CLI
-    2.1.330 and haiku).
+    2.1.330 and haiku). While the bridge is draining it starts no fresh run: such a request
+    gets its 503 and the waiting run is left as it is, for its results to continue.
   - When no run waits for the results (it timed out, the bridge restarted), nothing is moved
     either way: the request starts a fresh run as it was sent.
 - **Effort**: `reasoning_effort` (OpenAI) or `output_config.effort` (Anthropic) becomes the CLI's
