@@ -2222,6 +2222,15 @@ fn routes_methods_and_ids_as_clients_expect() {
     assert_eq!(header(&wrong, "allow"), Some("GET, HEAD, OPTIONS"));
     let wrong = bridge.request("GET", "/v1/chat/completions", Some(KEY), None);
     assert_eq!(header(&wrong, "allow"), Some("POST, OPTIONS"));
+    // A path the bridge does not serve is a 404 in the form of the client that asked: an
+    // Anthropic client (its SDK reads `error.type` and the request id) gets Anthropic's.
+    let theirs = request_with(bridge.addr, "POST", "/v1/messages/batches", &anthropic_headers(Some(KEY)), Some("{}"));
+    assert_eq!(theirs.status, 404);
+    assert_eq!((&theirs.json()["type"], &theirs.json()["error"]["type"]), (&json!("error"), &json!("not_found_error")));
+    assert_eq!(header(&theirs, "request-id"), theirs.json()["request_id"].as_str());
+    let other = bridge.request("POST", "/v1/embeddings", Some(KEY), Some("{}"));
+    assert_eq!((other.status, &other.json()["error"]["type"]), (404, &json!("invalid_request_error")));
+    assert!(header(&other, "x-request-id").is_some() && header(&other, "request-id").is_none());
     // A model id with brackets, as clients send it in a path.
     let model = bridge.request("GET", "/v1/models/sonnet%5B1m%5D", Some(KEY), None);
     assert_eq!(model.status, 200, "{}", model.body);

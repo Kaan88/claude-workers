@@ -88,13 +88,13 @@ impl Route {
         }
     }
 
-    /// The Messages routes speak Anthropic's form; the models routes do when the request comes
-    /// from an Anthropic client (it sends `anthropic-version` or `x-api-key`); all others
-    /// OpenAI's.
+    /// The Messages routes speak Anthropic's form; the models routes, and the answer to a path
+    /// the bridge does not serve, do when the request comes from an Anthropic client (it sends
+    /// `anthropic-version` or `x-api-key`); all others OpenAI's.
     fn protocol(self, headers: &HeaderMap) -> Protocol {
         let anthropic = match self {
             Route::Messages | Route::CountTokens => true,
-            Route::Models | Route::Model => {
+            Route::Models | Route::Model | Route::Other => {
                 headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")
             }
             _ => false,

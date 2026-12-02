@@ -461,7 +461,9 @@ Either key header works on every route: `Authorization: Bearer <key>` or `x-api-
 a client sends both (one of them a placeholder), the request is let in if either is a key. The
 `/v1` routes also answer without the prefix (`/chat/completions`, `/models`, ...), for clients
 whose base URL was set without `/v1`. `HEAD` works wherever `GET` does. A wrong method on a known
-route is a 405 with an `Allow` header; an unknown path is a 404 before the key is looked at.
+route is a 405 with an `Allow` header; an unknown path is a 404 before the key is looked at
+(in Anthropic's error form for a request with `anthropic-version` or `x-api-key`, in OpenAI's
+otherwise).
 
 ## How it works
 
