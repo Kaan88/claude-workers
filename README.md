@@ -641,6 +641,12 @@ same way). A conversation of several turns begins with the bridge's own words an
     `background: true` are refused with a 400 (`the bridge keeps no stored responses,
     conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
     `metadata`, `service_tier`, `temperature` and `top_p` are accepted and not used.
+  - The response object repeats `instructions`, `tools`, `tool_choice`, `max_output_tokens`,
+    `text` and `metadata`, as the API does (three times in a stream). It repeats them as the
+    bridge read them, within its limits, not as they came: each tool as its name, description,
+    parameters and `strict`; `text` as its format; a `metadata` that is not what the API takes
+    (at most 16 pairs of strings, keys to 64 and values to 512 characters) as `{}`; and with
+    `tool_choice: "none"`, tools that are over a limit or not function tools as `[]`.
 - **Legacy completions** (`/v1/completions`): the `prompt` (a string, or a list of one string)
   becomes the user message, and the system prompt asks the model to continue it exactly where it
   ends (with `suffix`: to fill the gap between the two). One run per request, so several

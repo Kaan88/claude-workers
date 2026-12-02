@@ -61,6 +61,55 @@ fn format_value(body: &Value) -> Option<Value> {
     Some(format.clone())
 }
 
+/// The tools as the response object repeats them: what the bridge read of each (so each is as
+/// small as `--max-schema` makes it, and there are at most `--max-tools`), never the request's
+/// own bytes. `given`: the request's list, for a tool's `strict`.
+fn echo_tools(tools: &[ToolDef], given: Option<&Value>) -> Value {
+    let strict =
+        |i: usize| given.and_then(|list| list.get(i)).and_then(|tool| tool.get("strict")).and_then(Value::as_bool);
+    let list = tools.iter().enumerate().map(|(i, tool)| {
+        let mut out = json!({"type": "function", "name": tool.name, "description": tool.description,
+            "parameters": tool.parameters});
+        if let Some(strict) = strict(i) {
+            out["strict"] = json!(strict);
+        }
+        out
+    });
+    Value::Array(list.collect())
+}
+
+/// `metadata` as the response object repeats it: the request's, when it is what the API takes
+/// (at most 16 pairs of strings, a key of at most 64 characters and a value of at most 512);
+/// otherwise none. It is accepted either way and never used.
+fn echo_metadata(given: Option<&Value>) -> Value {
+    let pairs = given.and_then(Value::as_object).filter(|pairs| {
+        pairs.len() <= 16
+            && pairs
+                .iter()
+                .all(|(k, v)| k.chars().count() <= 64 && v.as_str().is_some_and(|s| s.chars().count() <= 512))
+    });
+    pairs.map_or(json!({}), |pairs| Value::Object(pairs.clone()))
+}
+
+/// `text` as the response object repeats it: the format the bridge read (a schema is at most
+/// `--max-schema`), with the schema's name when it is a short one.
+fn echo_text(format: Option<&openai::Format>, given: &Value) -> Value {
+    let format = match format {
+        None => json!({"type": "text"}),
+        Some(openai::Format::JsonObject) => json!({"type": "json_object"}),
+        Some(openai::Format::JsonSchema(schema)) => {
+            let asked = given.get("text").and_then(|text| text.get("format"));
+            let name = asked.and_then(|f| f.get("name")).and_then(Value::as_str).filter(|n| n.len() <= 64);
+            let mut out = json!({"type": "json_schema", "name": name.unwrap_or("response"), "schema": schema});
+            if let Some(strict) = asked.and_then(|f| f.get("strict")).and_then(Value::as_bool) {
+                out["strict"] = json!(strict);
+            }
+            out
+        }
+    };
+    json!({ "format": format })
+}
+
 /// A function call of the conversation joins the assistant turn before it, as in chat.
 fn push_call(messages: &mut Vec<Message>, call: CallIn) {
     match messages.last_mut() {
@@ -188,21 +237,34 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         }
         Some(_) => return Err(Refusal::BadToolChoice),
     };
+    // The response object repeats what was asked for, as the API does, three times in a stream.
+    // Everything it repeats is something the bridge read and bounded, in the bridge's own
+    // writing: never a field of the request as it came, whose size nothing but the body limit
+    // bounds (with `tool_choice: "none"` not even the tools were looked at).
+    let offered = tools_of(&body, limits);
+    let echoed_choice = match &choice {
+        None => json!("none"),
+        Some(Choice::Auto) => json!("auto"),
+        Some(Choice::Required) => json!("required"),
+        Some(Choice::Named(name)) => json!({"type": "function", "name": name}),
+    };
+    let echoed_tools = echo_tools(offered.as_deref().unwrap_or(&[]), body.get("tools"));
     let (tools, choice) = match choice {
         None => (Vec::new(), Choice::Auto),
-        Some(choice) => openai::apply_choice(tools_of(&body, limits)?, choice)?,
+        Some(choice) => openai::apply_choice(offered?, choice)?,
     };
 
     let mut echo = Map::new();
-    let copy = |k: &str, default: Value| body.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(default);
-    echo.insert("instructions".into(), copy("instructions", Value::Null));
-    echo.insert("tools".into(), copy("tools", json!([])));
-    echo.insert("tool_choice".into(), copy("tool_choice", json!("auto")));
+    // The system prompt, within `--max-system` (checked above with the conversation).
+    let instructions = body.get("instructions").filter(|v| v.is_string()).cloned();
+    echo.insert("instructions".into(), instructions.unwrap_or(Value::Null));
+    echo.insert("tools".into(), echoed_tools);
+    echo.insert("tool_choice".into(), echoed_choice);
     echo.insert("parallel_tool_calls".into(), json!(parallel_calls));
-    echo.insert("max_output_tokens".into(), copy("max_output_tokens", Value::Null));
-    echo.insert("text".into(), copy("text", json!({"format": {"type": "text"}})));
+    echo.insert("max_output_tokens".into(), json!(max_tokens));
+    echo.insert("text".into(), echo_text(format.as_ref(), &body));
     echo.insert("reasoning".into(), json!({"effort": effort, "summary": null}));
-    echo.insert("metadata".into(), copy("metadata", json!({})));
+    echo.insert("metadata".into(), echo_metadata(body.get("metadata")));
     echo.insert("previous_response_id".into(), Value::Null);
     echo.insert("store".into(), json!(false));
     echo.insert("truncation".into(), json!("disabled"));
@@ -435,6 +497,68 @@ mod tests {
         assert_eq!(req.effort.as_deref(), Some("high"));
         assert_eq!(echo.0["store"], false);
         assert_eq!(echo.0["instructions"], "Be brief.");
+    }
+
+    /// The response object repeats what the bridge read, in its own writing, never a field as it
+    /// came: nothing a client sends in `tools`, `tool_choice`, `text` or `metadata` comes back
+    /// larger than the limits allow, and what is ordinary comes back as the API gives it.
+    #[test]
+    fn the_response_repeats_only_what_was_read_and_bounded() {
+        let big = "x".repeat(100_000);
+        let tool = |name: &str| {
+            json!({"type": "function", "name": name, "description": "d", "strict": true,
+            "parameters": {"type": "object", "properties": {}}, "junk": big})
+        };
+        let echo_of = |v: Value| parse(v).unwrap().1 .0;
+        let ask = |extra: Value| {
+            let mut v = json!({"model": "haiku", "input": "Hello"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        // An ordinary request comes back as the API repeats it.
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let echo = echo_of(ask(json!({"tools": [tool("look"), tool("find")], "max_output_tokens": 50,
+            "tool_choice": {"type": "function", "name": "find"}, "metadata": {"trace": "t-1"},
+            "text": {"format": {"type": "json_schema", "name": "answer", "strict": true, "schema": schema}}})));
+        assert_eq!(
+            echo["tools"][1],
+            json!({"type": "function", "name": "find", "description": "d", "strict": true,
+                "parameters": {"type": "object", "properties": {}}})
+        );
+        assert_eq!(echo["tools"].as_array().unwrap().len(), 2, "all that were offered, though one was chosen");
+        assert_eq!(echo["tool_choice"], json!({"type": "function", "name": "find"}));
+        assert_eq!(echo["metadata"], json!({"trace": "t-1"}));
+        assert_eq!(echo["max_output_tokens"], 50);
+        assert_eq!(
+            echo["text"],
+            json!({"format": {"type": "json_schema", "name": "answer", "strict": true, "schema": schema}})
+        );
+        let plain = echo_of(ask(json!({})));
+        assert_eq!(
+            (&plain["tools"], &plain["tool_choice"], &plain["text"], &plain["metadata"], &plain["instructions"]),
+            (&json!([]), &json!("auto"), &json!({"format": {"type": "text"}}), &json!({}), &Value::Null)
+        );
+        // Whatever else a field carries stays behind.
+        let stuffed = ask(json!({
+            "tools": [tool("look")], "tool_choice": {"type": "function", "name": "look", "junk": big},
+            "text": {"format": {"type": "json_object", "junk": big}, "junk": big},
+            "metadata": {"a": big}}));
+        let echo = Value::Object(echo_of(stuffed));
+        assert!(echo.to_string().len() < 2000, "{}", echo.to_string().len());
+        assert_eq!(echo["metadata"], json!({}));
+        assert_eq!(echo["text"], json!({"format": {"type": "json_object"}}));
+        for metadata in [json!([big]), json!({"a": 1}), json!({"k".repeat(65): "v"}), json!("m")] {
+            assert_eq!(echo_of(ask(json!({"metadata": metadata})))["metadata"], json!({}));
+        }
+        // With `tool_choice: "none"` no tool is offered to the model, and tools that are not
+        // within the limits are not repeated either (they are not refused: they are not used).
+        let none = echo_of(ask(json!({"tools": [tool("look")], "tool_choice": "none"})));
+        assert_eq!((none["tools"].as_array().unwrap().len(), &none["tool_choice"]), (1, &json!("none")));
+        let huge = json!({"type": "function", "name": "t", "parameters": {"type": "object", "description": big}});
+        let (req, echo) = parse(ask(json!({"tools": [huge.clone()], "tool_choice": "none"}))).unwrap();
+        assert!(req.tools.is_empty());
+        assert_eq!(echo.0["tools"], json!([]));
+        assert!(matches!(parse(ask(json!({"tools": [huge]}))).unwrap_err(), Refusal::SchemaTooLarge(_)));
     }
 
     #[test]
