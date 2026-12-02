@@ -467,7 +467,12 @@ route is a 405 with an `Allow` header; an unknown path is a 404 before the key i
 
 Every request runs `claude -p` with the conversation on standard input: as plain text, or, when
 the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
-(see Images below).
+(see Images below). A single user message goes in exactly as it was sent, with one exception:
+the CLI takes a prompt that begins with `/` and the name of one of its own commands as that
+command (`/cost` alone was answered by the CLI itself, with the account's usage, and never
+reached the model; checked with CLI 2.1.333 on both input paths), so a lone message that begins
+with `/` gets a line break in front, after which the CLI passes it to the model (checked the
+same way). A conversation of several turns begins with the bridge's own words and needs none.
 
 - **Without tools** the CLI runs with no MCP server at all, as `dev/claude_bridge.py` does.
 - **With tools** the bridge itself is the run's only MCP server, on a separate port that listens

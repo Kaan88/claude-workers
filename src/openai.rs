@@ -407,6 +407,21 @@ impl Content {
             .collect()
     }
 
+    /// The same content, kept from being read as a command of the CLI's own. The CLI takes a
+    /// prompt that begins with `/` and a command's name as that command: `/cost` is answered by
+    /// the CLI with the account's usage and never reaches the model (checked with CLI 2.1.333,
+    /// as plain text and as a stream-json message; a name it does not know goes to the model).
+    /// A line break in front keeps it a message, on both paths: the model then reads the same
+    /// words after an empty line. Text that begins with anything else is not touched.
+    fn not_a_command(mut self) -> Content {
+        if let Some(Part::Text(first)) = self.0.iter_mut().find(|p| matches!(p, Part::Text(_))) {
+            if first.starts_with('/') {
+                first.insert(0, '\n');
+            }
+        }
+        self
+    }
+
     /// One line of the CLI's `--input-format stream-json`: a single user message. Each user line
     /// is a turn of its own and assistant lines are not taken, so the whole conversation goes in
     /// this one message, as the text prompt does.
@@ -1260,13 +1275,15 @@ fn user_block(out: &mut Content, nonce: &str, body: &Content) {
 /// Earlier turns, including earlier tool calls and their results, are put in as data: each part
 /// is fenced by tags that carry `nonce`, a random value of the run, so text inside a mail or a
 /// tool result cannot close its fence and pose as another turn. A single user message is passed
-/// as it is, as `dev/claude_bridge.py` does. Without images the prompt is one piece of text.
+/// as it is, as `dev/claude_bridge.py` does (but for a line break before a `/` it begins with,
+/// see `Content::not_a_command`; a flattened conversation begins with the bridge's own words).
+/// Without images the prompt is one piece of text.
 pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
     let system = messages.iter().filter_map(|m| if let Message::System(s) = m { Some(s.as_str()) } else { None });
     let system = system.collect::<Vec<_>>().join("\n\n");
     let turns: Vec<&Message> = messages.iter().filter(|m| !matches!(m, Message::System(_))).collect();
     if let [Message::User(only)] = turns.as_slice() {
-        return (system, only.clone());
+        return (system, only.clone().not_a_command());
     }
     let (earlier, last_user) = match turns.split_last() {
         Some((Message::User(last), earlier)) => (earlier, Some(last)),
@@ -1704,6 +1721,30 @@ mod tests {
         assert_eq!(system, "S");
         assert_eq!(prompt, Content::from("Hello there"));
         assert_eq!(prompt.text(), "Hello there");
+    }
+
+    #[test]
+    fn a_single_message_that_begins_with_a_slash_is_kept_from_the_clis_commands() {
+        let lone = |text: &str| flatten(&[Message::User(text.into())], "n0nce").1;
+        assert_eq!(lone("/cost").text(), "\n/cost");
+        assert_eq!(lone("/etc/hosts is a file").text(), "\n/etc/hosts is a file");
+        // Only a `/` at the very start is a command to the CLI; everything else is as it was.
+        for plain in [" /cost", "\n/cost", "a/b", "What does /cost do?", ""] {
+            assert_eq!(lone(plain).text(), plain);
+        }
+        // With an image: the first text is guarded wherever it stands, as one stream-json message.
+        let image = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
+        let mut content = Content::default();
+        content.push_image(image);
+        content.push_text("/cost");
+        let prompt = flatten(&[Message::System("S".into()), Message::User(content)], "n0nce").1;
+        assert_eq!((prompt.images(), prompt.text().as_str()), (1, "\n/cost"));
+        assert!(prompt.stream_json_line().contains(r#"{"text":"\n/cost","type":"text"}"#));
+        // A conversation begins with the bridge's own words and needs nothing.
+        let turns = [Message::User("/cost".into()), Message::Assistant { text: "A".into(), calls: vec![] }];
+        let turns = [&turns[..], &[Message::User("/clear".into())]].concat();
+        let text = flatten(&turns, "n0nce").1.text();
+        assert!(text.starts_with("Earlier in this conversation:") && text.ends_with("The user now says:\n/clear"));
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

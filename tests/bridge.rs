@@ -2631,3 +2631,38 @@ fn wrong_keys_under_ever_new_client_addresses_reach_the_proxys_own_ceiling() {
     }
     assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
 }
+
+/// A lone message that begins with `/` would be a command of the CLI's own (`/cost` answers with
+/// the account's usage and the model never sees it): it reaches the CLI after a line break, on
+/// every route, and any other message exactly as it was sent.
+#[test]
+fn a_message_that_begins_with_a_slash_reaches_the_cli_as_a_message() {
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "/cost", "steps": [{"text": "one"}]},
+            {"when": "/status", "steps": [{"text": "two"}]},
+            {"when": "/help", "steps": [{"text": "three"}]},
+            {"when": "plain words", "steps": [{"text": "four"}]},
+        ])),
+        &[],
+        None,
+    );
+    let prompt_of = |answer: &str, n: usize| {
+        let records = bridge.wait_records(n);
+        let record = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(answer)));
+        record.unwrap_or_else(|| panic!("no run for {answer}"))["prompt"].as_str().unwrap().to_string()
+    };
+    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("/cost")]})).status, 200);
+    assert_eq!(prompt_of("/cost", 1), "\n/cost");
+    bridge.assert_no_cli_left();
+    let body = json!({"model": "haiku", "max_tokens": 50, "system": "S", "messages": [user("/status now")]});
+    assert_eq!(messages(bridge.addr, None, &body).status, 200);
+    assert_eq!(prompt_of("/status", 2), "\n/status now");
+    bridge.assert_no_cli_left();
+    let body = json!({"model": "haiku", "input": "/help"}).to_string();
+    assert_eq!(bridge.request("POST", "/v1/responses", None, Some(&body)).status, 200);
+    assert_eq!(prompt_of("/help", 3), "\n/help");
+    bridge.assert_no_cli_left();
+    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("plain words /cost")]})).status, 200);
+    assert!(bridge.records().iter().any(|r| r["prompt"] == "plain words /cost"));
+}
