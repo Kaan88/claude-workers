@@ -8,6 +8,8 @@
 //! a fixed sentence of the bridge's.
 
 use bytes::Bytes;
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 
 use crate::config::Limits;
@@ -15,40 +17,125 @@ use crate::openai::{self, CallIn, ChatRequest, Choice, Content, Message, OutCall
 use crate::run::Finish;
 use crate::stream::Usage;
 
-/// What the response object repeats of the request (as the API does).
+/// What the response object repeats of the request (as the API does), and what the answer needs
+/// of the request's tools.
 #[derive(Debug, Clone, Default)]
-pub struct Echo(Map<String, Value>);
+pub struct Echo {
+    fields: Map<String, Value>,
+    /// The tools that came inside a `namespace` tool, by the name the model knows them by:
+    /// the namespace and the tool's own name, as a call of theirs is written.
+    spaces: HashMap<String, (String, String)>,
+}
 
 fn is_set(v: Option<&Value>) -> bool {
     v.is_some_and(|v| !v.is_null())
 }
 
-fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
+/// Tools the service itself runs. The bridge has none of them and reaches nothing, so they are
+/// accepted and not offered to the model (Codex sends `web_search` with every request); the
+/// response's `tools` leaves them out.
+const HOSTED_TOOLS: [&str; 11] = [
+    "web_search",
+    "web_search_2025_08_26",
+    "web_search_preview",
+    "web_search_preview_2025_03_11",
+    "file_search",
+    "code_interpreter",
+    "image_generation",
+    "computer",
+    "computer_use_preview",
+    "mcp",
+    "tool_search",
+];
+
+/// The name the model knows a tool of a namespace by.
+fn spaced(namespace: &str, name: &str) -> String {
+    format!("{namespace}__{name}")
+}
+
+/// The tools of a request: those offered to the model, and the list as the response repeats it.
+#[derive(Debug, Default)]
+struct Offered {
+    tools: Vec<ToolDef>,
+    echo: Vec<Value>,
+    spaces: HashMap<String, (String, String)>,
+}
+
+/// A function tool as the response object repeats it: what the bridge read of it (so it is as
+/// small as `--max-schema` makes it), never the request's own bytes.
+fn echo_tool(name: &str, tool: &ToolDef, given: &Value) -> Value {
+    let mut out = json!({"type": "function", "name": name, "description": tool.description,
+        "parameters": tool.parameters});
+    if let Some(strict) = given.get("strict").and_then(Value::as_bool) {
+        out["strict"] = json!(strict);
+    }
+    out
+}
+
+fn tools_of(body: &Value, limits: &Limits) -> Result<Offered, Refusal> {
     let list = match body.get("tools") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None | Some(Value::Null) => return Ok(Offered::default()),
         Some(Value::Array(list)) => list,
         Some(_) => return Err(Refusal::NotChat),
     };
-    if list.len() > limits.max_tools {
-        return Err(Refusal::TooManyTools(openai::Over { got: list.len(), max: limits.max_tools }));
-    }
-    let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
+    let mut offered = Offered::default();
+    let room = |tools: &[ToolDef], more: usize| match tools.len().saturating_add(more) {
+        got if got > limits.max_tools => Err(Refusal::TooManyTools(openai::Over { got, max: limits.max_tools })),
+        _ => Ok(()),
+    };
+    room(&[], list.len())?;
     for tool in list {
-        // Hosted tools (web search, file search, code interpreter, ...) are the service's own.
+        let def = |from: &Value, earlier: &[ToolDef]| {
+            openai::tool_def(earlier, from.get("name"), from.get("description"), from.get("parameters"), limits)
+        };
         match tool.get("type").and_then(Value::as_str) {
-            Some("function") => {}
+            Some("function") => {
+                let read = def(tool, &offered.tools)?;
+                offered.echo.push(echo_tool(&read.name, &read, tool));
+                offered.tools.push(read);
+            }
+            // Function tools under one name (Codex groups its sub-agent tools and each MCP
+            // server's so): each is offered as `<namespace>__<name>`, and a call of it goes back
+            // with the two apart, as the API writes it.
+            Some("namespace") => {
+                let space = tool.get("name").and_then(Value::as_str).ok_or(Refusal::NotChat)?;
+                if !openai::valid_tool_name(space) {
+                    return Err(Refusal::BadToolName);
+                }
+                let about = match tool.get("description") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => return Err(Refusal::NotChat),
+                };
+                if about.len() > limits.max_schema {
+                    return Err(Refusal::SchemaTooLarge(openai::Over { got: about.len(), max: limits.max_schema }));
+                }
+                let inner = tool.get("tools").and_then(Value::as_array).ok_or(Refusal::NotChat)?;
+                room(&offered.tools, inner.len())?;
+                let mut echoed = Vec::with_capacity(inner.len());
+                for tool in inner {
+                    if tool.get("type").and_then(Value::as_str) != Some("function") {
+                        return Err(Refusal::ToolType);
+                    }
+                    let mut read = def(tool, &[])?;
+                    echoed.push(echo_tool(&read.name, &read, tool));
+                    let name = spaced(space, &read.name);
+                    if offered.tools.iter().any(|t| t.name == name) {
+                        return Err(Refusal::DuplicateTool);
+                    }
+                    let own = std::mem::replace(&mut read.name, name.clone());
+                    offered.spaces.insert(name, (space.to_string(), own));
+                    offered.tools.push(read);
+                }
+                let space = json!({"type": "namespace", "name": space, "description": about, "tools": echoed});
+                offered.echo.push(space);
+            }
             Some("custom") => return Err(Refusal::CustomTool),
+            Some(kind) if HOSTED_TOOLS.contains(&kind) => {}
             _ => return Err(Refusal::ToolType),
         }
-        tools.push(openai::tool_def(
-            &tools,
-            tool.get("name"),
-            tool.get("description"),
-            tool.get("parameters"),
-            limits,
-        )?);
     }
-    Ok(tools)
+    Ok(offered)
 }
 
 /// `text.format` in the form `openai::format_of` reads (chat's `response_format`).
@@ -59,23 +146,6 @@ fn format_value(body: &Value) -> Option<Value> {
         return Some(json!({"type": "json_schema", "json_schema": {"schema": schema}}));
     }
     Some(format.clone())
-}
-
-/// The tools as the response object repeats them: what the bridge read of each (so each is as
-/// small as `--max-schema` makes it, and there are at most `--max-tools`), never the request's
-/// own bytes. `given`: the request's list, for a tool's `strict`.
-fn echo_tools(tools: &[ToolDef], given: Option<&Value>) -> Value {
-    let strict =
-        |i: usize| given.and_then(|list| list.get(i)).and_then(|tool| tool.get("strict")).and_then(Value::as_bool);
-    let list = tools.iter().enumerate().map(|(i, tool)| {
-        let mut out = json!({"type": "function", "name": tool.name, "description": tool.description,
-            "parameters": tool.parameters});
-        if let Some(strict) = strict(i) {
-            out["strict"] = json!(strict);
-        }
-        out
-    });
-    Value::Array(list.collect())
 }
 
 /// `metadata` as the response object repeats it: the request's, when it is what the API takes
@@ -144,7 +214,11 @@ fn read_item(item: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
                 Some(Value::String(s)) => s.clone(),
                 Some(other) => other.to_string(),
             };
-            push_call(out, CallIn { id: field("call_id")?.to_string(), name: field("name")?.to_string(), arguments });
+            let name = match item.get("namespace").and_then(Value::as_str) {
+                Some(space) => spaced(space, field("name")?),
+                None => field("name")?.to_string(),
+            };
+            push_call(out, CallIn { id: field("call_id")?.to_string(), name, arguments });
         }
         Some("function_call_output") => {
             // A string, or input_text / input_image parts.
@@ -233,7 +307,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         },
         Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("function") => {
             let name = o.get("name").and_then(Value::as_str).ok_or(Refusal::BadToolChoice)?;
-            Some(Choice::Named(name.to_string()))
+            Some(Choice::Named(match o.get("namespace").and_then(Value::as_str) {
+                Some(space) => spaced(space, name),
+                None => name.to_string(),
+            }))
         }
         Some(_) => return Err(Refusal::BadToolChoice),
     };
@@ -242,23 +319,29 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     // writing: never a field of the request as it came, whose size nothing but the body limit
     // bounds (with `tool_choice: "none"` not even the tools were looked at).
     let offered = tools_of(&body, limits);
+    let (echoed_tools, spaces) = match &offered {
+        Ok(offered) => (offered.echo.clone(), offered.spaces.clone()),
+        Err(_) => Default::default(),
+    };
     let echoed_choice = match &choice {
         None => json!("none"),
         Some(Choice::Auto) => json!("auto"),
         Some(Choice::Required) => json!("required"),
-        Some(Choice::Named(name)) => json!({"type": "function", "name": name}),
+        Some(Choice::Named(name)) => match spaces.get(name) {
+            Some((space, own)) => json!({"type": "function", "namespace": space, "name": own}),
+            None => json!({"type": "function", "name": name}),
+        },
     };
-    let echoed_tools = echo_tools(offered.as_deref().unwrap_or(&[]), body.get("tools"));
     let (tools, choice) = match choice {
         None => (Vec::new(), Choice::Auto),
-        Some(choice) => openai::apply_choice(offered?, choice)?,
+        Some(choice) => openai::apply_choice(offered?.tools, choice)?,
     };
 
     let mut echo = Map::new();
     // The system prompt, within `--max-system` (checked above with the conversation).
     let instructions = body.get("instructions").filter(|v| v.is_string()).cloned();
     echo.insert("instructions".into(), instructions.unwrap_or(Value::Null));
-    echo.insert("tools".into(), echoed_tools);
+    echo.insert("tools".into(), Value::Array(echoed_tools));
     echo.insert("tool_choice".into(), echoed_choice);
     echo.insert("parallel_tool_calls".into(), json!(parallel_calls));
     echo.insert("max_output_tokens".into(), json!(max_tokens));
@@ -281,7 +364,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         parallel_calls,
         ..ChatRequest::new(model, messages)
     };
-    Ok((req, Echo(echo)))
+    Ok((req, Echo { fields: echo, spaces }))
 }
 
 // ---- answers --------------------------------------------------------------------------------
@@ -303,9 +386,16 @@ fn text_item(id: &str, text: &str, status: &str) -> Value {
         "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
-fn call_item(id: &str, call: &OutCall, arguments: &str, status: &str) -> Value {
-    json!({"type": "function_call", "id": id, "call_id": call.id, "name": call.name, "arguments": arguments,
-        "status": status})
+/// A function call as an output item. A tool of a namespace is named as the API names it: the
+/// namespace and the tool's own name apart.
+fn call_item(echo: &Echo, id: &str, call: &OutCall, arguments: &str, status: &str) -> Value {
+    let mut item = json!({"type": "function_call", "id": id, "call_id": call.id, "name": call.name,
+        "arguments": arguments, "status": status});
+    if let Some((space, own)) = echo.spaces.get(&call.name) {
+        item["name"] = json!(own);
+        item["namespace"] = json!(space);
+    }
+    item
 }
 
 /// Writes one answer: the response object, whole or as semantic events.
@@ -334,7 +424,7 @@ impl Writer {
 
     /// The response object with this status, output and usage.
     pub fn object(&self, status: &str, output: &[Value], usage: Option<&Usage>, finish: Option<&Finish>) -> Value {
-        let mut v = self.echo.0.clone();
+        let mut v = self.echo.fields.clone();
         v.insert("id".into(), json!(self.id));
         v.insert("object".into(), json!("response"));
         v.insert("created_at".into(), json!(self.created));
@@ -420,7 +510,7 @@ impl Writer {
         for call in calls {
             let index = self.output.len();
             let id = self.item_id("fc");
-            let added = call_item(&id, call, "", "in_progress");
+            let added = call_item(&self.echo, &id, call, "", "in_progress");
             out.push(self.event("response.output_item.added", json!({"output_index": index, "item": added})));
             out.push(self.event(
                 "response.function_call_arguments.delta",
@@ -430,7 +520,7 @@ impl Writer {
                 "response.function_call_arguments.done",
                 json!({"item_id": id, "output_index": index, "arguments": call.arguments}),
             ));
-            let item = call_item(&id, call, &call.arguments, "completed");
+            let item = call_item(&self.echo, &id, call, &call.arguments, "completed");
             out.push(self.event("response.output_item.done", json!({"output_index": index, "item": item})));
             self.output.push(item);
         }
@@ -464,7 +554,7 @@ impl Writer {
         }
         for call in calls {
             let id = self.item_id("fc");
-            output.push(call_item(&id, call, &call.arguments, "completed"));
+            output.push(call_item(&self.echo, &id, call, &call.arguments, "completed"));
         }
         let cut = matches!(finish, Finish::Length | Finish::Refusal) && calls.is_empty();
         let status = if cut { "incomplete" } else { "completed" };
@@ -495,8 +585,8 @@ mod tests {
         assert_eq!(req.messages, vec![Message::System("Be brief.".into()), Message::User("Hello".into())]);
         assert_eq!(req.max_tokens, Some(100));
         assert_eq!(req.effort.as_deref(), Some("high"));
-        assert_eq!(echo.0["store"], false);
-        assert_eq!(echo.0["instructions"], "Be brief.");
+        assert_eq!(echo.fields["store"], false);
+        assert_eq!(echo.fields["instructions"], "Be brief.");
     }
 
     /// The response object repeats what the bridge read, in its own writing, never a field as it
@@ -509,7 +599,7 @@ mod tests {
             json!({"type": "function", "name": name, "description": "d", "strict": true,
             "parameters": {"type": "object", "properties": {}}, "junk": big})
         };
-        let echo_of = |v: Value| parse(v).unwrap().1 .0;
+        let echo_of = |v: Value| parse(v).unwrap().1.fields;
         let ask = |extra: Value| {
             let mut v = json!({"model": "haiku", "input": "Hello"});
             v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -557,7 +647,7 @@ mod tests {
         let huge = json!({"type": "function", "name": "t", "parameters": {"type": "object", "description": big}});
         let (req, echo) = parse(ask(json!({"tools": [huge.clone()], "tool_choice": "none"}))).unwrap();
         assert!(req.tools.is_empty());
-        assert_eq!(echo.0["tools"], json!([]));
+        assert_eq!(echo.fields["tools"], json!([]));
         assert!(matches!(parse(ask(json!({"tools": [huge]}))).unwrap_err(), Refusal::SchemaTooLarge(_)));
     }
 
@@ -605,7 +695,12 @@ mod tests {
         assert_eq!(with("previous_response_id", json!("resp_1")), Refusal::NoState);
         assert_eq!(with("conversation", json!("conv_1")), Refusal::NoState);
         assert_eq!(with("background", json!(true)), Refusal::Background);
-        assert_eq!(with("tools", json!([{"type": "web_search"}])), Refusal::ToolType);
+        assert_eq!(with("tools", json!([{"type": "local_shell"}])), Refusal::ToolType);
+        assert_eq!(with("tools", json!([{"type": "custom", "name": "apply_patch"}])), Refusal::CustomTool);
+        // The service's own tools are taken and not offered.
+        let (req, echo) = parse(json!({"input": "hi", "tools": [{"type": "web_search"}, {"type": "mcp"}]})).unwrap();
+        assert!(req.tools.is_empty());
+        assert_eq!(echo.fields["tools"], json!([]));
         assert_eq!(with("model", json!("gpt-5")), Refusal::UnknownModel);
         assert_eq!(with("input", json!([{"type": "item_reference", "id": "msg_1"}])), Refusal::NoState);
         assert_eq!(

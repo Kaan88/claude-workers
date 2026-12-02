@@ -1313,6 +1313,49 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
     bridge.assert_no_cli_left();
 }
 
+/// What Codex sends with every request: function tools, a `namespace` of function tools and the
+/// service's own `web_search`. The namespace's tools are offered under the namespace's name and
+/// a call of one goes back with namespace and name apart; the hosted tool is not offered.
+#[test]
+fn the_responses_api_takes_namespaces_and_leaves_hosted_tools_out() {
+    let steps = json!([{"tools": [{"name": "agents__spawn", "input": {"task": "tidy"}}]}, {"echo": true}]);
+    let bridge = Bridge::start(script(json!([{"when": "Start one", "steps": steps}])), &[], None);
+    let run = json!({"type": "function", "name": "run", "description": "Runs a command.", "strict": false,
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}});
+    let spawn = json!({"type": "function", "name": "spawn", "description": "Starts an agent.", "strict": false,
+        "parameters": {"type": "object", "properties": {"task": {"type": "string"}}}});
+    let space = json!({"type": "namespace", "name": "agents", "description": "Sub-agents.", "tools": [spawn]});
+    let tools = json!([run, space, {"type": "web_search", "external_web_access": false}]);
+    let first = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start one"}]}]);
+    let body = json!({"model": "haiku", "input": first, "tools": tools, "tool_choice": "auto",
+        "reasoning": {"summary": "auto"}, "include": ["reasoning.encrypted_content"], "prompt_cache_key": "k",
+        "client_metadata": {"thread_id": "t"}});
+    let resp = responses(&bridge, None, &body);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let v = resp.json();
+    let call = v["output"][0].clone();
+    assert_eq!(call["type"], "function_call");
+    assert_eq!((&call["namespace"], &call["name"]), (&json!("agents"), &json!("spawn")));
+    assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), json!({"task": "tidy"}));
+    // The response repeats the tools the model was offered, the namespace as it came.
+    assert_eq!(v["tools"], json!([run, space]));
+    assert_eq!(bridge.wait_records(1)[0]["tools"], json!(["run", "agents__spawn"]));
+    // The follow-up as Codex sends it: the call item back as it was, then its output.
+    let mut input = first.as_array().unwrap().clone();
+    input.push(call.clone());
+    input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "started"}));
+    let whole = responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": tools}));
+    assert_eq!(whole.json()["output"][0]["content"][0]["text"], "agents__spawn=started;", "{}", whole.body);
+    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    // A namespace may hold only function tools, and two tools may not come to the same name.
+    let custom = json!([{"type": "namespace", "name": "agents", "tools": [{"type": "custom", "name": "x"}]}]);
+    assert_eq!(responses(&bridge, None, &json!({"input": "hi", "tools": custom})).status, 400);
+    let twice = json!([{"type": "function", "name": "agents__spawn"}, space]);
+    let refused = responses(&bridge, None, &json!({"input": "hi", "tools": twice}));
+    assert_eq!(refused.json()["error"]["message"], "two tools have the same name");
+    bridge.assert_no_cli_left();
+}
+
 #[test]
 fn the_responses_api_refuses_state_and_limits_tokens() {
     let bridge = Bridge::start(
@@ -1328,9 +1371,9 @@ fn the_responses_api_refuses_state_and_limits_tokens() {
         refused.json()["error"]["message"],
         "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
     );
-    let hosted = responses(&bridge, Some(KEY), &json!({"input": "hi", "tools": [{"type": "web_search"}]}));
+    let unknown = responses(&bridge, Some(KEY), &json!({"input": "hi", "tools": [{"type": "teleport"}]}));
     assert_eq!(
-        hosted.json()["error"]["message"],
+        unknown.json()["error"]["message"],
         "only the client's own tools are supported (no hosted or server tools)"
     );
     assert_eq!(responses(&bridge, None, &json!({"input": "hi"})).status, 401);

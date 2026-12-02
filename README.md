@@ -623,9 +623,19 @@ same way). A conversation of several turns begins with the bridge's own words an
   the response's `output` items and the outputs works as with OpenAI; `reasoning` items are
   skipped. A `function_call_output`'s `output` is a string or a list of `input_text` and
   `input_image` parts (the images go to the model as the tool's images). `instructions` is the
-  system prompt. Only `{"type": "function"}` tools (the flat form) are taken; `custom`
-  (free-form) tools are refused in their own words, and hosted tools (`web_search`,
-  `file_search`, `computer_use`, MCP, ...) are refused. `text.format` `json_object` / `json_schema` works as `response_format` above.
+  system prompt. Tools: `{"type": "function"}` tools (the flat form), and `{"type":
+  "namespace"}` tools, which hold function tools under one name (Codex sends its sub-agent tools
+  and each MCP server's so): a tool `spawn` of the namespace `agents` is offered to the model
+  as `agents__spawn`, and a call of it is written as the API writes it, `"namespace": "agents",
+  "name": "spawn"` (a `function_call` item of the conversation and a `tool_choice` may name
+  it the same way). The service's own tools (`web_search`, `web_search_preview`, `file_search`,
+  `code_interpreter`, `image_generation`, `computer`, `computer_use_preview`, `mcp`,
+  `tool_search`) are accepted and not offered to the model: the bridge has none of them and
+  reaches nothing, and Codex sends `web_search` with every request. The response's `tools`
+  holds the tools the model was offered, so these are not in it. `custom` (free-form) tools
+  are refused in their own words, and every other tool type (`local_shell`, `shell`,
+  `apply_patch`, ...) is refused. `text.format` `json_object` / `json_schema` works as
+  `response_format` above.
   `max_output_tokens` follows the output-token rule above; an answer cut by it has `status:
   "incomplete"` and `incomplete_details.reason: "max_output_tokens"`.
   - Streaming sends OpenAI's semantic events (`event:` plus `data:`, each with `type` and
@@ -640,11 +650,15 @@ same way). A conversation of several turns begins with the bridge's own words an
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the bridge keeps no stored responses,
     conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
-    `metadata`, `service_tier`, `temperature` and `top_p` are accepted and not used.
+    `metadata`, `service_tier`, `temperature`, `top_p`, `reasoning.summary`, `prompt_cache_key`,
+    `prompt_cache_retention`, `safety_identifier`, `user`, `max_tool_calls`, `text.verbosity`,
+    `stream_options` and Codex's `client_metadata` are accepted and not used, as are an item's
+    `id` and `status`.
   - The response object repeats `instructions`, `tools`, `tool_choice`, `max_output_tokens`,
     `text` and `metadata`, as the API does (three times in a stream). It repeats them as the
     bridge read them, within its limits, not as they came: each tool as its name, description,
-    parameters and `strict`; `text` as its format; a `metadata` that is not what the API takes
+    parameters and `strict` (a namespace as its name, description and such tools); `text` as
+    its format; a `metadata` that is not what the API takes
     (at most 16 pairs of strings, keys to 64 and values to 512 characters) as `{}`; and with
     `tool_choice: "none"`, tools that are over a limit or not function tools as `[]`.
 - **Legacy completions** (`/v1/completions`): the `prompt` (a string, or a list of one string)
