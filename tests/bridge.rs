@@ -2731,3 +2731,29 @@ fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
     assert_eq!((fine.status, calls.len()), (200, 1));
     assert_eq!(calls[0].2.len(), r#"{"query":""}"#.len() + 900_000);
 }
+
+/// The panel's self-test never ends a client's waiting run to get a slot, also on a bridge
+/// without a key (where it once counted as the same client): with every slot taken it fails,
+/// and the run that waits is continued by its results afterwards.
+#[test]
+fn the_self_test_does_not_end_a_clients_waiting_run() {
+    let bridge = tool_bridge(&["--max-runs", "1"]);
+    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    let first = vec![user("Find my invoices")];
+    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let calls = calls_of_whole(&resp.json());
+    assert_eq!(calls.len(), 2, "{}", resp.body);
+    for kind in ["text", "tools"] {
+        let test = admin.call(json!({"cmd": "selftest", "kind": kind})).unwrap();
+        assert_eq!(test["pass"], false, "{test}");
+        assert_eq!(test["why"], "the run could not start (Busy)");
+    }
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["parked"], 1);
+    assert!(!bridge.log().contains("run ended:"), "{}", bridge.log());
+    let resp = bridge.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
+    bridge.assert_no_cli_left();
+    // With a slot free it runs as before (the fake CLI answers something else, so it fails on the answer).
+    let test = admin.call(json!({"cmd": "selftest", "kind": "text"})).unwrap();
+    assert_eq!(test["why"], "the answer was not the word asked for", "{test}");
+}

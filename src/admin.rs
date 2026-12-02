@@ -590,7 +590,13 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
         public: false,
         shape: req.shape(),
     };
-    if let Err(e) = run::start(state, &req, None, sink, meta, None, false).await {
+    // Under a key of its own that nobody has: a run that needs a slot may end a waiting run of
+    // its own key to get one, and without a key the self-test would count as every client of a
+    // bridge that asks for none and end one of their waiting runs. With no slot free it fails.
+    let Ok(own_key) = Secret::random(32) else {
+        return json!({"pass": false, "why": "the run could not start (Internal)"});
+    };
+    if let Err(e) = run::start(state, &req, Some(own_key), sink, meta, None, false).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }
     // The self-test is a real run and is counted as one, under the label `admin`.

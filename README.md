@@ -1193,7 +1193,9 @@ A connection that has not shown the token is kept short:
 
 What the channel can do:
 - It serves status, usage, the log tail, live limits, drain, the tunnel switch, cancel a run,
-  end waiting runs, a keys reload, the CLI's version and a small self-test.
+  end waiting runs, a keys reload, the CLI's version and a small self-test. A self-test is a
+  run of its own and needs a free slot: it never ends a client's waiting run to get one (with
+  every slot taken it says `the run could not start (Busy)`).
 - It shows no content and no key. Runs are named by an 8-character id, model, route, protocol,
   key label and age, with the numbers of the request that started them (see [Logs](#logs)).
 - It is separate from the HTTP port and gives network clients nothing new.
