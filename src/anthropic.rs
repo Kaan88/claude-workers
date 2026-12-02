@@ -179,7 +179,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
 /// Reads and checks a Messages request. `models` is the allow-list. Sampling settings, `thinking`
 /// and `metadata` are accepted and not used: the CLI decides those.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| Refusal::BadJson)?;
+    let body = openai::json_body(body, limits)?;
     if !body.is_object() {
         return Err(Refusal::NotChat);
     }

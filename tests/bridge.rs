@@ -2487,3 +2487,25 @@ fn held_connections_on_the_tool_endpoint_do_not_shut_out_a_run() {
     drop(held);
     bridge.assert_no_cli_left();
 }
+
+/// A body that is small in bytes and huge once parsed (nothing but short values) is refused
+/// with its numbers before anything is built from it.
+#[test]
+fn a_body_of_many_short_values_gets_413() {
+    let bridge = Bridge::start(plain_script(), &[], None);
+    let body = format!(
+        r#"{{"model":"haiku","messages":[{{"role":"user","content":"Say hello"}}],"x":[{}0]}}"#,
+        "0,".repeat(250_000)
+    );
+    for path in
+        ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/v1/messages/count_tokens"]
+    {
+        let resp = bridge.request("POST", path, None, Some(&body));
+        assert_eq!(resp.status, 413, "{path}: {}", resp.body);
+        assert!(resp.body.contains("more than the 196608 a request may hold (--max-body)"), "{}", resp.body);
+        assert_eq!(header(&resp, "x-should-retry"), Some("false"));
+    }
+    assert!(bridge.log().contains("refused: the request's JSON holds about 250"), "{}", bridge.log());
+    assert!(bridge.records().is_empty());
+    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
+}

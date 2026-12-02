@@ -804,8 +804,17 @@ so no path leaves it running while the bridge lives).
 **Memory.** Each run is a CLI process of about 200 to 250 MB resident (measured on Windows with
 CLI 2.1.330: 201 to 217 MB working set, 244 MB at its peak, about 540 MB committed), whether it
 is answering or waiting for tool results. The default of 8 runs is therefore up to about 2 GB
-when all are in use, and nothing when none is. The request bodies being read at once add at most
-9 times `--max-body` (216 MiB at the defaults), in practice a few MiB.
+when all are in use, and nothing when none is. A request body is held as it arrived (at most
+`--max-body` each, and at most 9 of that size at once at the defaults) and, for the moment it is
+read, in parsed form beside it: its text once more, and what its JSON values take whatever
+they are, 32 bytes each and up. That part is bounded by counting the values before anything is
+parsed: a body may hold one value per 128 bytes of `--max-body` and at least 65536 (196608 at
+the defaults, where 2048 messages and 128 tools come to a few ten thousand); one with more gets
+a 413 that says both numbers and is logged as `refused: ...`. Measured with serde_json and
+24 MiB bodies made to cost as much as the count allows: 87 MiB parsed at the most (it was 512
+MiB for a body of nothing but `0,`). With the bytes themselves and the conversation built from
+them, one body can hold about six times `--max-body` for that moment, so nine such bodies at
+once come to about 1.3 GiB at the defaults. Ordinary requests take a few MiB.
 
 **What is killed with a run.**
 - **Unix:** the CLI runs as the leader of its own process group, and the whole group is killed

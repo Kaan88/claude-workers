@@ -83,6 +83,8 @@ pub enum Refusal {
     /// `Host` is not this machine's (a name that was pointed at it).
     WebOrigin,
     ForeignHost,
+    /// The body holds more JSON values than a body of the allowed size may (see [`max_values`]).
+    TooManyValues(Over),
 }
 
 impl Refusal {
@@ -93,7 +95,7 @@ impl Refusal {
             Refusal::MethodNotAllowed => 405,
             Refusal::Mismatch => 409,
             Refusal::RunEnded => 410,
-            Refusal::TooLarge => 413,
+            Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy => 429,
             Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => 403,
             Refusal::Draining => 503,
@@ -120,6 +122,10 @@ impl Refusal {
             ),
             Refusal::TooManyMessages(o) => over("the request's messages number", o, "--max-messages"),
             Refusal::TooManyTools(o) => over("the request's tools number", o, "--max-tools"),
+            Refusal::TooManyValues(o) => format!(
+                "the request's JSON holds about {} values, more than the {} a request may hold (--max-body)",
+                o.got, o.max
+            ),
             other => other.message().to_string(),
         }
     }
@@ -132,6 +138,7 @@ impl Refusal {
                 | Refusal::SchemaTooLarge(_)
                 | Refusal::TooManyMessages(_)
                 | Refusal::TooManyTools(_)
+                | Refusal::TooManyValues(_)
         )
     }
 
@@ -149,6 +156,7 @@ impl Refusal {
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
             Refusal::TooLarge => "the request is too large",
+            Refusal::TooManyValues(_) => "the request's JSON holds too many values",
             Refusal::Unreadable => "the request could not be read",
             Refusal::Unauthorized => "unauthorized",
             Refusal::Busy => "the bridge is busy; try again shortly",
@@ -203,7 +211,7 @@ impl Refusal {
         match self {
             Refusal::BadJson => "invalid_json",
             Refusal::UnknownModel => "model_not_found",
-            Refusal::TooLarge => "request_too_large",
+            Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
             Refusal::Draining => "draining",
@@ -876,9 +884,52 @@ pub fn tool_def(
     Ok(ToolDef { name: name.to_string(), description, parameters })
 }
 
+/// The JSON values a request body may hold: one for every 128 bytes of `--max-body`, and at
+/// least 65536 (far more than 2048 messages and 128 tools come to). A parsed value takes 32
+/// bytes and up, whatever it is, where `0,` takes two in the body: without this bound a body of
+/// nothing but short values is held 20 times over while it is parsed. With it, what the values
+/// take beside their text stays near the size of one largest body.
+pub fn max_values(max_body: usize) -> usize {
+    (max_body / 128).max(65_536)
+}
+
+/// The JSON values in `body`, never counted short: every comma and every opening bracket
+/// outside a string, and one (each value but the first of its array or object follows a comma,
+/// and that first one is counted with the bracket). One pass, nothing allocated.
+fn count_values(body: &[u8]) -> usize {
+    let (mut values, mut in_string, mut escaped) = (1usize, false, false);
+    for &byte in body {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b',' | b'[' | b'{' => values += 1,
+                _ => {}
+            }
+        }
+    }
+    values
+}
+
+/// Parses a request body, once it is known to hold no more values than a request may: the
+/// count is made on the bytes, before anything is built from them.
+pub fn json_body(body: &[u8], limits: &Limits) -> Result<Value, Refusal> {
+    let (got, max) = (count_values(body), max_values(limits.max_body));
+    if got > max {
+        return Err(Refusal::TooManyValues(Over { got, max }));
+    }
+    serde_json::from_slice(body).map_err(|_| Refusal::BadJson)
+}
+
 /// Reads and checks a request body. `models` is the allow-list.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| Refusal::BadJson)?;
+    let body = json_body(body, limits)?;
     if !body.is_object() {
         return Err(Refusal::NotChat);
     }
@@ -1499,6 +1550,38 @@ mod tests {
 
     fn parse(v: Value) -> Result<ChatRequest, Refusal> {
         parse_request(v.to_string().as_bytes(), &Limits::default(), &models())
+    }
+
+    #[test]
+    fn a_body_of_many_short_values_is_refused_before_it_is_parsed() {
+        // Never counted short: strings hide what is in them, escapes included.
+        assert_eq!(count_values(b"7"), 1);
+        assert_eq!(count_values(b"[0,0,0]"), 4);
+        assert_eq!(count_values(br#"{"a":1,"b":[true,null]}"#), 5);
+        assert_eq!(count_values(br#"{"a,[{":"x,\"[{,","b\\":",\\"}"#), 3);
+        assert_eq!(count_values(b"[[],{}]"), 5, "an empty array or object counts once more than it is");
+        assert_eq!(max_values(24 << 20), 196_608);
+        assert_eq!(max_values(1000), 65_536, "a small body limit still takes an ordinary request");
+        let limits = Limits::default();
+        // 24 MiB of `0,` was 12.5 million values and 512 MiB as a parsed value.
+        let zeros = format!(r#"{{"model":"haiku","x":[{}0]}}"#, "0,".repeat(200_000));
+        let refused = json_body(zeros.as_bytes(), &limits).unwrap_err();
+        assert_eq!(refused, Refusal::TooManyValues(Over { got: 200_004, max: 196_608 }));
+        assert_eq!((refused.status(), refused.code(), refused.is_limit()), (413, "request_too_large", true));
+        assert_eq!(
+            refused.text(),
+            "the request's JSON holds about 200004 values, more than the 196608 a request may hold (--max-body)"
+        );
+        for route in [parse_request, crate::anthropic::parse_request, crate::completions::parse_request] {
+            assert_eq!(route(zeros.as_bytes(), &limits, &models()).unwrap_err(), refused);
+        }
+        assert_eq!(crate::responses::parse_request(zeros.as_bytes(), &limits, &models()).unwrap_err(), refused);
+        // As many values as a request may hold, and text of any length, are read as before.
+        let most = format!(r#"{{"x":[{}0]}}"#, "0,".repeat(196_605));
+        assert!(json_body(most.as_bytes(), &limits).is_ok());
+        let long = json!({"model": "haiku", "messages": [{"role": "user", "content": ",[{".repeat(300_000)}]});
+        assert!(parse(long).is_ok());
+        assert_eq!(json_body(b"{", &limits).unwrap_err(), Refusal::BadJson);
     }
 
     #[test]

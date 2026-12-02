@@ -117,7 +117,7 @@ fn read_item(item: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
 
 /// Reads and checks a Responses request. `models` is the allow-list.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<(ChatRequest, Echo), Refusal> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| Refusal::BadJson)?;
+    let body = openai::json_body(body, limits)?;
     if !body.is_object() {
         return Err(Refusal::NotChat);
     }

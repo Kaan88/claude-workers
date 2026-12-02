@@ -20,7 +20,7 @@ pub const FILL_NOTE: &str = "The user gives the text before a gap and the text a
 
 /// Reads and checks a completions request. `models` is the allow-list.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
-    let body: Value = serde_json::from_slice(body).map_err(|_| Refusal::BadJson)?;
+    let body = openai::json_body(body, limits)?;
     if !body.is_object() {
         return Err(Refusal::NotChat);
     }
