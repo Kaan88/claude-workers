@@ -177,7 +177,7 @@ impl Gateway {
             Some(remote) => Gateway::remote(remote),
             None => Gateway::local(o.state_dir()?, o.keys.clone()),
         };
-        let gateway = match &o.backup_dir {
+        let gateway = match &o.operator_dir {
             Some(dir) => gateway.with_backup_dir(dir.clone()),
             None => gateway,
         };

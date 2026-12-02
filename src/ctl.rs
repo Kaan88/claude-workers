@@ -1,5 +1,6 @@
 //! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `public`, `recent`,
-//! `blocked`, `block`, `unblock`, `allowed`, `allow`, `disallow`, `admin-stdio` and `migrate`.
+//! `blocked`, `block`, `unblock`, `allowed`, `allow`, `disallow`, `access`, `web`, `admin-stdio`
+//! and `migrate`.
 //!
 //! `status` asks the running gateway over the admin channel (with `--remote`, the gateway of
 //! another machine, through ssh: see `remote`). `blocked`, `block`, `unblock`, `allowed`,
@@ -58,7 +59,18 @@ pub struct Opts {
     pub app: Option<String>,
     /// The folder of the operator's config file (the one named with `--config`, or the default
     /// one): where backups of what is changed at Cloudflare Access go. Not an option.
-    pub backup_dir: Option<PathBuf>,
+    pub operator_dir: Option<PathBuf>,
+    /// The words and options as given on the command line, without the config file's (for
+    /// `web systemd-unit`, which puts them into the unit). Not an option.
+    pub given: Vec<String>,
+    /// `web`: the address and port to listen on, whether every address (or a public one) may be
+    /// meant, the host names it may be reached by, and how long a session lives without use and
+    /// in all, in seconds.
+    pub listen: Option<String>,
+    pub listen_any: bool,
+    pub allow_hosts: Vec<String>,
+    pub session_idle: Option<u64>,
+    pub session_most: Option<u64>,
 }
 
 fn list_of(v: String) -> Vec<String> {
@@ -110,6 +122,11 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--cloudflare-api" => o.cf_api = Some(value("--cloudflare-api")?),
             "--cloudflare-account" => o.cf_account = Some(value("--cloudflare-account")?),
             "--app" => o.app = Some(value("--app")?),
+            "--listen" => o.listen = Some(value("--listen")?),
+            "--listen-any" => o.listen_any = true,
+            "--allow-host" => o.allow_hosts.push(value("--allow-host")?),
+            "--session-idle" => o.session_idle = Some(number(value("--session-idle")?, "--session-idle")?.max(1)),
+            "--session-max" => o.session_most = Some(number(value("--session-max")?, "--session-max")?.max(1)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag} (see --help)")),
             word => o.words.push(word.to_string()),
         }
@@ -272,9 +289,10 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
         let env = |name: &str| std::env::var(name).ok();
         // The far end of `--remote` is always this machine's gateway: no config file sends it on.
         let dir = operator_dir(&args, &env);
+        let given: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         let args = if sub == "admin-stdio" { Ok(args) } else { with_config(args, &env) };
         use crate::cloudflare::{Curl, List};
-        let opts = args.and_then(parse_opts).map(|o| Opts { backup_dir: dir, ..o });
+        let opts = args.and_then(parse_opts).map(|o| Opts { operator_dir: dir, given, ..o });
         opts.and_then(|o| match sub {
             "status" => status(&o),
             "usage" => usage(&o),
@@ -288,6 +306,7 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
             "allow" => change_list(&o, List::Allow, true, &Curl::default()),
             "disallow" => change_list(&o, List::Allow, false, &Curl::default()),
             "access" => access(&o, &Curl::default()),
+            "web" => crate::web::run(&o),
             "admin-stdio" => admin_stdio(&o),
             _ => Err("unknown command".into()),
         })
@@ -714,7 +733,7 @@ fn access(o: &Opts, transport: &dyn crate::cloudflare::Transport) -> Result<Stri
         }
         ["policies", chosen @ ..] => {
             let backups =
-                o.backup_dir.clone().ok_or("cannot find the folder of the operator's config file for the backup")?;
+                o.operator_dir.clone().ok_or("cannot find the folder of the operator's config file for the backup")?;
             let chosen: Vec<String> = chosen.iter().map(|c| c.to_string()).collect();
             let plan = crate::access::plan(transport, &settings, o.app.as_deref(), &chosen, &backups)
                 .map_err(crate::access::NotPlanned::message)?;

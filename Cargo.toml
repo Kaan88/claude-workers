@@ -38,6 +38,8 @@ bytes = "1"
 serde_json = "1"
 # The panel's plain data types (see `panel`) are serialized for the web panel's JSON.
 serde = { version = "1", features = ["derive"] }
+# The web panel's password, kept as an Argon2id hash (memory-hard, salted; see `web::auth`).
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 subtle = "2.6"
 # Hashes of the named keys (salted SHA-256, compared in constant time).
@@ -51,6 +53,13 @@ tokio = { version = "1", features = ["test-util"] }
 # crate forbids it).
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
+
+# A password is hashed in the tests too: unoptimized, Argon2 would take seconds each time.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 opt-level = "s"

@@ -513,7 +513,7 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
         }
         Some(
             sub @ ("status" | "usage" | "keys" | "public" | "recent" | "blocked" | "block" | "unblock" | "allowed"
-            | "allow" | "disallow" | "access" | "admin-stdio" | "migrate"),
+            | "allow" | "disallow" | "access" | "web" | "admin-stdio" | "migrate"),
         ) => {
             let sub = sub.to_string();
             args.remove(0);

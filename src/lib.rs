@@ -40,3 +40,4 @@ pub mod state;
 pub mod stream;
 pub mod unit;
 pub mod usage;
+pub mod web;

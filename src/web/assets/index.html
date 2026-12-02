@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>model-gateway</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<section id="login" class="login" hidden aria-labelledby="login-title">
+  <form id="login-form" class="card login-card" autocomplete="on">
+    <img src="/icon.svg" alt="" width="40" height="40">
+    <h1 id="login-title">model-gateway</h1>
+    <p class="muted">The operator's panel. Log in with the password set by <code>model-gateway web password</code>.</p>
+    <label for="login-password">Password</label>
+    <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit" class="primary">Log in</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</section>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <button id="menu-button" class="icon-button menu-button" type="button" aria-controls="nav" aria-expanded="false">
+      <span aria-hidden="true">&#9776;</span><span class="sr-only">Menu</span>
+    </button>
+    <div class="brand"><img src="/icon.svg" alt="" width="24" height="24"><span>model-gateway</span></div>
+    <div id="top-status" class="top-status" aria-live="polite"></div>
+    <button id="logout" type="button" class="ghost">Log out</button>
+  </header>
+  <nav id="nav" class="nav" aria-label="Sections">
+    <button type="button" data-view="overview">Overview</button>
+    <button type="button" data-view="runs">Runs</button>
+    <button type="button" data-view="keys">Keys</button>
+    <button type="button" data-view="usage">Usage</button>
+    <button type="button" data-view="access">Access</button>
+    <button type="button" data-view="log">Log</button>
+    <button type="button" data-view="settings">Settings</button>
+  </nav>
+  <main id="main" class="main" tabindex="-1">
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <section id="view-overview" class="view" data-title="Overview"></section>
+    <section id="view-runs" class="view" data-title="Runs" hidden></section>
+    <section id="view-keys" class="view" data-title="Keys" hidden></section>
+    <section id="view-usage" class="view" data-title="Usage" hidden></section>
+    <section id="view-access" class="view" data-title="Access" hidden></section>
+    <section id="view-log" class="view" data-title="Log" hidden></section>
+    <section id="view-settings" class="view" data-title="Settings" hidden></section>
+  </main>
+</div>
+
+<dialog id="confirm" class="dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p id="confirm-text"></p>
+    <div id="confirm-extra"></div>
+    <div class="actions">
+      <button value="no" type="submit" class="ghost">No, leave it</button>
+      <button id="confirm-yes" value="yes" type="submit" class="danger">Yes, do it</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="secret" class="dialog" aria-labelledby="secret-title">
+  <form method="dialog">
+    <h2 id="secret-title">New key</h2>
+    <p id="secret-text"></p>
+    <label for="secret-value">The key (shown only now)</label>
+    <div class="copy-row">
+      <input id="secret-value" type="text" readonly spellcheck="false" autocomplete="off">
+      <button id="secret-copy" type="button" class="primary">Copy</button>
+    </div>
+    <p id="secret-copied" class="muted" aria-live="polite"></p>
+    <p id="secret-note" class="muted"></p>
+    <div class="actions">
+      <button value="done" type="submit">I have copied it, close</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

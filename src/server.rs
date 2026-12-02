@@ -1453,7 +1453,7 @@ async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut sto
     }
 }
 
-async fn wait_for_signal() {
+pub(crate) async fn wait_for_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
