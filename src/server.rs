@@ -116,6 +116,11 @@ impl Route {
         }
     }
 
+    /// One of the API's own routes (not a health or connectivity check, nor an unknown path).
+    fn is_api(self) -> bool {
+        !matches!(self, Route::Root | Route::Health | Route::Healthz | Route::Other)
+    }
+
     fn methods(self) -> &'static str {
         match self {
             Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::CountTokens => {
@@ -305,6 +310,14 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     };
     if let Ok(value) = HeaderValue::from_str(id.as_str()) {
         resp.headers_mut().insert(name, value);
+    }
+    if matches!(protocol, Protocol::OpenAi(_)) && route.is_api() {
+        // What OpenAI's answers say of themselves, and its SDKs and proxies log: the API's
+        // version (it has had one, of 2020), and how long the answer took to make (of a stream:
+        // until its start).
+        let took = HeaderValue::from(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+        resp.headers_mut().insert("openai-processing-ms", took);
+        resp.headers_mut().insert("openai-version", HeaderValue::from_static("2020-10-01"));
     }
     state.stats.request();
     if let Some(ErrorKind(kind)) = resp.extensions().get::<ErrorKind>() {
@@ -1099,7 +1112,7 @@ fn stream(
             }
         }
     });
-    let mut resp = http::response(200, Some("text/event-stream"), Body::stream(rx));
+    let mut resp = http::response(200, Some("text/event-stream; charset=utf-8"), Body::stream(rx));
     resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp
 }

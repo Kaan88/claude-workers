@@ -270,14 +270,20 @@ fn stop_of(finish: &Finish) -> (&'static str, Value) {
 
 // ---- answers --------------------------------------------------------------------------------
 
-/// The four counts, as a stream's `message_delta` carries them.
+/// The four counts, as a stream's `message_delta` carries them, and, when the model thought,
+/// the tokens of its thinking (`output_tokens_details.thinking_tokens`, which the service gives
+/// at a turn's end; Claude Code reads it).
 fn usage_json(u: &Usage) -> Value {
-    json!({
+    let mut usage = json!({
         "input_tokens": u.input,
         "cache_creation_input_tokens": u.cache_creation,
         "cache_read_input_tokens": u.cache_read,
         "output_tokens": u.output,
-    })
+    });
+    if u.thinking > 0 {
+        usage["output_tokens_details"] = json!({"thinking_tokens": u.thinking});
+    }
+    usage
 }
 
 /// The usage of a whole answer and of `message_start`: the counts, and what the service said
@@ -318,6 +324,8 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
         "content": content,
         "stop_reason": if calls.is_empty() { reason } else { "tool_use" },
         "stop_sequence": if calls.is_empty() { sequence } else { Value::Null },
+        "stop_details": null,
+        "container": null,
         "usage": full_usage_json(usage),
     })
 }
@@ -399,7 +407,8 @@ impl Events {
             "message_start",
             json!({"type": "message_start", "message": {
                 "id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [],
-                "stop_reason": null, "stop_sequence": null, "usage": full_usage_json(usage)}}),
+                "stop_reason": null, "stop_sequence": null, "stop_details": null, "container": null,
+                "usage": full_usage_json(usage)}}),
         )
     }
 
@@ -432,8 +441,8 @@ impl Events {
     fn end(&mut self, out: &mut Vec<Bytes>, reason: &str, sequence: Value, usage: &Usage) {
         out.push(event(
             "message_delta",
-            json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence},
-                "usage": usage_json(usage)}),
+            json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence,
+                "stop_details": null, "container": null}, "usage": usage_json(usage)}),
         ));
         out.push(event("message_stop", json!({"type": "message_stop"})));
     }
@@ -624,6 +633,14 @@ mod tests {
         assert_eq!(said["service_tier"], "standard");
         let untold = Usage { cache_creation: 9, ..usage };
         assert!(message("msg_1", "haiku", "Hi", &[], &untold, &Finish::Stop)["usage"].get("cache_creation").is_none());
+        // The thinking's tokens are named when there was thinking, as the service does.
+        assert!(whole["usage"].get("output_tokens_details").is_none());
+        let thought = Usage { thinking: 7, ..usage };
+        let said = message("msg_1", "haiku", "Hi", &[], &thought, &Finish::Stop);
+        assert_eq!(said["usage"]["output_tokens_details"], json!({"thinking_tokens": 7}));
+        // The fields a message has whether or not they say anything.
+        assert_eq!((&said["stop_details"], &said["container"]), (&Value::Null, &Value::Null));
+        assert!(said.as_object().unwrap().contains_key("stop_details"));
 
         let mut events = Events::new("msg_1".into(), "haiku".into());
         let mut all: Vec<Bytes> = vec![events.start(&Usage::default())];

@@ -694,7 +694,11 @@ same way). A conversation of several turns begins with the bridge's own words an
   "code"}}`, with OpenAI's types (`invalid_request_error` for 4xx, `requests` for 429,
   `server_error` for 5xx) and codes (for example `code: "model_not_found", param: "model"`;
   `invalid_api_key` for 401), and every answer of an OpenAI route carries an `x-request-id`
-  header (`req_` and 32 hex digits). The answers' own ids are written as OpenAI's are:
+  header (`req_` and 32 hex digits), `openai-version: 2020-10-01` and `openai-processing-ms`
+  (the milliseconds the bridge took to make the answer; of a stream, until it began). No
+  `x-ratelimit-*` or `anthropic-ratelimit-*` header is sent: the bridge's limit is on runs at a
+  time, not on requests or tokens a minute, and a client that slowed itself down by such a
+  number would be misled. The answers' own ids are written as OpenAI's are:
   `chatcmpl-` and `cmpl-` with 29 letters and digits, `resp_` with 48 hex digits, and a
   response's items (`msg_`, `fc_`) with ids that begin as their response's does. A request of
   the wrong shape names its route ("the request is not a messages request"). A request over
@@ -732,6 +736,9 @@ same way). A conversation of several turns begins with the bridge's own words an
     and codes.
 - **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
   `ANTHROPIC_BASE_URL`, Open WebUI, LibreChat and Continue send):
+  - A stream's `content-type` is `text/event-stream; charset=utf-8`, on every route, as from
+    both services; `cache-control` is `no-store` on every answer (the services say `no-cache`
+    on a stream).
   - Headers: the key as `x-api-key` or `Authorization: Bearer`; `anthropic-version` and
     `anthropic-beta` are accepted whatever they say and change nothing (an unknown beta is not
     an error); a query such as Claude Code's `?beta=true` is ignored. Every answer of the
@@ -755,7 +762,9 @@ same way). A conversation of several turns begins with the bridge's own words an
   - `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence` set),
     `tool_use`, or `refusal` when the model's last turn ended so (the OpenAI routes say
     `content_filter`, the Responses route `incomplete` with `incomplete_details.reason:
-    "content_filter"`).
+    "content_filter"`). A message also has `stop_details` and `container`, as the service's
+    have; both are always `null` (the bridge does not pass on why the model declined, and there
+    is no container).
   - Streaming sends the API's events: `message_start` (with the input and cache usage of the
     CLI's own first API call, sent when the CLI starts its turn; the whole usage comes in
     `message_delta`), `content_block_start` / `content_block_delta` (`text_delta`,
@@ -810,7 +819,8 @@ same way). A conversation of several turns begins with the bridge's own words an
     the client sent, so the cache writes show up under `ephemeral_1h_input_tokens` (Claude Code
     prices the two differently). `cache_creation` is left out when the CLI did not say how the
     writes are split, `service_tier` when it named none. A stream's `message_delta` has the four
-    counts.
+    counts. When the model thought, both also have `output_tokens_details.thinking_tokens`, as
+    the service gives it at a turn's end.
   - Chat and completions: `prompt_tokens` (cache reads and writes included),
     `completion_tokens`, `total_tokens`, `prompt_tokens_details` (`cached_tokens`: the cache
     reads; `audio_tokens: 0`) and `completion_tokens_details` (`reasoning_tokens`,

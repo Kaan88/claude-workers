@@ -740,7 +740,7 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
         answer.json()["usage"],
         json!({"input_tokens": 20, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 0, "output_tokens": 9,
             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
-            "service_tier": "standard"})
+            "service_tier": "standard", "output_tokens_details": {"thinking_tokens": 4}})
     );
     let response = responses(&bridge, None, &json!({"model": "haiku", "input": "Say hello"}));
     assert_eq!(response.json()["usage"]["output_tokens_details"], json!({"reasoning_tokens": 4}));
@@ -1706,7 +1706,9 @@ fn a_refusal_and_thinking_from_the_cli_come_out_right() {
     let thought = ask("Think", false).json();
     assert_eq!(thought["content"], json!([{"type": "text", "text": "391"}]));
     let streamed = ask("Think", true).body;
-    assert!(!streamed.contains("thinking") && !streamed.contains("FAKE-SIGNATURE"));
+    // (The only word of it is the count of its tokens in the usage.)
+    let without_count = streamed.replace("\"thinking_tokens\"", "");
+    assert!(!without_count.contains("thinking") && !streamed.contains("FAKE-SIGNATURE"), "{streamed}");
     assert_eq!(read_anthropic_sse(&streamed).0.text, "391");
     bridge.assert_no_cli_left();
 }
@@ -2251,6 +2253,11 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
         .collect();
     assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": "", "refusal": null}));
     assert!(chunks.iter().all(|c| c["system_fingerprint"] == chunks[0]["system_fingerprint"]));
+    // The headers OpenAI's answers carry, on a stream as its own are.
+    assert_eq!(header(&resp, "content-type"), Some("text/event-stream; charset=utf-8"));
+    assert_eq!(header(&resp, "openai-version"), Some("2020-10-01"));
+    assert!(header(&resp, "openai-processing-ms").is_some_and(|ms| ms.parse::<u64>().is_ok()));
+    assert!(header(&resp, "x-request-id").is_some());
     assert!(chunks[0]["system_fingerprint"].as_str().is_some_and(|mark| mark.starts_with("fp_")));
     for c in &chunks[..chunks.len() - 1] {
         assert!(c.as_object().unwrap().contains_key("usage") && c["usage"].is_null(), "{c}");
@@ -2262,9 +2269,22 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
         None,
         &json!({"model": "haiku", "max_tokens": 100, "stream": true, "messages": [user("Say hello")]}),
     );
+    assert_eq!(header(&resp, "content-type"), Some("text/event-stream; charset=utf-8"));
+    assert!(header(&resp, "openai-version").is_none() && header(&resp, "request-id").is_some());
     let first = resp.body.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
     let start: Value = serde_json::from_str(first).unwrap();
     assert_eq!(start["type"], "message_start");
+    // A message's fields that say nothing here are there all the same, as from the service.
+    let message = start["message"].as_object().unwrap();
+    assert!(message.contains_key("stop_details") && message.contains_key("container"), "{start}");
+    let ended = resp.body.lines().filter_map(|l| l.strip_prefix("data: ")).find(|d| d.contains("message_delta"));
+    let ended: Value = serde_json::from_str(ended.unwrap()).unwrap();
+    assert_eq!(
+        ended["delta"],
+        json!({"stop_reason": "end_turn", "stop_sequence": null, "stop_details": null,
+        "container": null})
+    );
+    assert_eq!(ended["usage"]["output_tokens_details"], json!({"thinking_tokens": 4}));
     assert_eq!(start["message"]["usage"]["input_tokens"], 20);
     assert_eq!(start["message"]["usage"]["cache_read_input_tokens"], 3400);
     assert_eq!(start["message"]["usage"]["service_tier"], "standard");
