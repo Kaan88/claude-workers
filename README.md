@@ -477,7 +477,9 @@ same way). A conversation of several turns begins with the bridge's own words an
 - **Without tools** the CLI runs with no MCP server at all, as `dev/claude_bridge.py` does.
 - **With tools** the bridge itself is the run's only MCP server, on a separate port that listens
   on loopback only. When the model asks for tools, the bridge sends them to the app as the
-  protocol's tool calls (ids made by the bridge, unguessable) and ends that HTTP response
+  protocol's tool calls (ids made by the bridge, unguessable, and written as the protocol's own
+  service writes them: `call_` and 24 letters and digits on the OpenAI routes, `toolu_01` and
+  22 on the Messages route) and ends that HTTP response
   (`finish_reason: "tool_calls"` or `stop_reason: "tool_use"`), and keeps the CLI process waiting
   with its MCP `tools/call` requests held open. The app runs the tools on the phone and sends a
   new request ending with the tool results; the bridge recognises the waiting run by the call
@@ -684,7 +686,9 @@ same way). A conversation of several turns begins with the bridge's own words an
   "code"}}`, with OpenAI's types (`invalid_request_error` for 4xx, `requests` for 429,
   `server_error` for 5xx) and codes (for example `code: "model_not_found", param: "model"`;
   `invalid_api_key` for 401), and every answer of an OpenAI route carries an `x-request-id`
-  header. A request of the wrong shape names its route ("the request is not a messages
+  header (`req_` and 32 hex digits). The answers' own ids are written as OpenAI's are:
+  `chatcmpl-` and `cmpl-` with 29 letters and digits, `resp_` with 48 hex digits, and a
+  response's items (`msg_`, `fc_`) with ids that begin as their response's does. A request of the wrong shape names its route ("the request is not a messages
   request"). A request over one of the size limits is told what it had, what is allowed and
   which option sets it, for example `the system prompt is 301234 bytes, more than the 262144
   allowed (--max-system)` (likewise `--max-messages`, `--max-tools`, `--max-schema`); the same
@@ -705,8 +709,8 @@ same way). A conversation of several turns begins with the bridge's own words an
     `anthropic-beta` are accepted whatever they say and change nothing (an unknown beta is not
     an error); a query such as Claude Code's `?beta=true` is ignored. Every answer of the
     Messages routes, and of the models routes when the request has `anthropic-version` or
-    `x-api-key`, carries a `request-id` header (`req_` and 24 hex digits), and its error bodies
-    name the same id.
+    `x-api-key`, carries a `request-id` header (`req_01` and 22 letters and digits), and its
+    error bodies name the same id. An answer's own id is `msg_01` and 22 letters and digits.
   - `system`: a string or text blocks; `cache_control` anywhere is accepted and not used (the
     CLI does its own caching, which the usage's `cache_creation_input_tokens` and
     `cache_read_input_tokens` report). A message with role `system` between the turns (Claude

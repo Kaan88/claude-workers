@@ -27,7 +27,7 @@ use crate::config::Limits;
 use crate::image::Image;
 use crate::log;
 use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
-use crate::secret::{random_hex, Secret};
+use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
 
@@ -628,6 +628,16 @@ pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -
         }
     }
     ended
+}
+
+/// A fresh id for a tool call, as the protocol's own service writes one: `toolu_01` and 22
+/// letters and digits for the Messages API, `call_` and 24 for OpenAI's. Random either way (131
+/// bits and more): a follow-up is matched to its run by these.
+pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
+    match protocol {
+        "anthropic" => Ok(format!("toolu_01{}", random_alnum(22)?)),
+        _ => Ok(format!("call_{}", random_alnum(24)?)),
+    }
 }
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
@@ -1300,11 +1310,10 @@ impl Actor {
         let mut map = Vec::with_capacity(calls.len());
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
-            let Ok(id) = random_hex(16) else {
+            let Ok(bridge_id) = call_id(self.handle.meta.protocol) else {
                 self.emit(Event::Error(INTERNAL)).await;
                 return Some(End::Internal);
             };
-            let bridge_id = format!("call_{id}");
             let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
             map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name });
             out.push(OutCall { id: bridge_id, name, arguments: call.arguments.unwrap_or_default() });

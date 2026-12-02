@@ -416,10 +416,13 @@ impl Writer {
         Writer { id, model, created, echo, seq: 0, items: 0, open: None, output: Vec::new() }
     }
 
+    /// An output item's id, as long as the response's own and beginning like it, as the API's
+    /// do: the item's number takes the place of the last two digits.
     fn item_id(&mut self, prefix: &str) -> String {
         self.items += 1;
         let tail = self.id.strip_prefix("resp_").unwrap_or(&self.id);
-        format!("{prefix}_{tail}{}", self.items)
+        let head = tail.get(..tail.len().saturating_sub(2)).unwrap_or(tail);
+        format!("{prefix}_{head}{:02x}", self.items)
     }
 
     /// The response object with this status, output and usage.

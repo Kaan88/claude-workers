@@ -25,7 +25,7 @@ use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
 use crate::run::{self, Continuation, Event, Finish, RunMeta, StartError};
-use crate::secret::{random_hex, Secret};
+use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
 use crate::stream::Usage;
 use crate::usage::History;
@@ -100,9 +100,9 @@ impl Route {
             _ => false,
         };
         if anthropic {
-            Protocol::Anthropic(RequestId::new())
+            Protocol::Anthropic(RequestId::new(true))
         } else {
-            Protocol::OpenAi(RequestId::new())
+            Protocol::OpenAi(RequestId::new(false))
         }
     }
 
@@ -134,21 +134,32 @@ enum Protocol {
     Anthropic(RequestId),
 }
 
-/// A request's id as Anthropic's API gives one: `req_` and 24 random hex digits.
+/// A request's id as the two services write theirs: `req_01` and 22 letters and digits
+/// (Anthropic's), or `req_` and 32 hex digits (OpenAI's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RequestId([u8; 28]);
+struct RequestId {
+    text: [u8; 36],
+    len: usize,
+}
 
 impl RequestId {
-    fn new() -> Self {
-        let mut id = *b"req_000000000000000000000000";
-        if let Ok(hex) = random_hex(12) {
-            id[4..].copy_from_slice(&hex.as_bytes()[..24]);
+    fn new(anthropic: bool) -> Self {
+        let mut text = *b"req_00000000000000000000000000000000";
+        let (from, len, random) = match anthropic {
+            true => (6, 28, random_alnum(22)),
+            false => (4, 36, random_hex(16)),
+        };
+        if anthropic {
+            text[5] = b'1';
         }
-        RequestId(id)
+        if let Ok(random) = random {
+            text[from..len].copy_from_slice(&random.as_bytes()[..len - from]);
+        }
+        RequestId { text, len }
     }
 
     fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).unwrap_or("req_")
+        std::str::from_utf8(&self.text[..self.len]).unwrap_or("req_")
     }
 }
 
@@ -761,23 +772,24 @@ async fn answer(
         meter.counts.runs = 1;
     }
     let json = chat.format.is_some();
-    let suffix = random_hex(12).unwrap_or_default();
+    // The answer's id, as the route's own service writes one.
+    let alnum = |len: usize| random_alnum(len).unwrap_or_default();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let model = chat.model.clone();
     let writer = match route {
-        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_{suffix}"), model)),
+        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
         Route::Responses => Writer::Responses(responses::Writer::new(
-            format!("resp_{suffix}"),
+            format!("resp_{}", random_hex(24).unwrap_or_default()),
             model,
             created,
             echo.unwrap_or_default(),
         )),
         Route::Completions => Writer::Completions {
-            chunks: completions::Chunks { id: format!("cmpl-{suffix}"), model, created },
+            chunks: completions::Chunks { id: format!("cmpl-{}", alnum(29)), model, created },
             usage: chat.include_usage,
         },
         _ => Writer::OpenAi {
-            chunks: Chunks { id: format!("chatcmpl-{suffix}"), model, created, with_usage: chat.include_usage },
+            chunks: Chunks { id: format!("chatcmpl-{}", alnum(29)), model, created, with_usage: chat.include_usage },
             usage: chat.include_usage,
         },
     };

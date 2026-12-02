@@ -26,6 +26,21 @@ pub fn random_hex(bytes: usize) -> Result<String, RandomError> {
     Ok(hex(&buf))
 }
 
+/// `len` random characters of `0-9`, `A-Z` and `a-z`, as the services write their ids
+/// (`msg_01...`, `toolu_01...`, `chatcmpl-...`, `call_...`); nearly six random bits each.
+pub fn random_alnum(len: usize) -> Result<String, RandomError> {
+    const CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 48];
+    while out.len() < len {
+        getrandom::fill(&mut buf).map_err(|_| RandomError)?;
+        // A byte below 248 (four times 62) falls evenly on the characters; any other is left out.
+        let even = buf.iter().filter(|b| **b < 248).take(len - out.len());
+        out.extend(even.map(|b| char::from(CHARS[usize::from(b % 62)])));
+    }
+    Ok(out)
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -79,6 +94,19 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn random_alnum_has_the_length_and_only_letters_and_digits() {
+        for len in [0, 1, 22, 24, 29, 500] {
+            let id = random_alnum(len).unwrap();
+            assert_eq!(id.len(), len);
+            assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+        }
+        assert_ne!(random_alnum(24).unwrap(), random_alnum(24).unwrap());
+        // Every character can come up.
+        let many = random_alnum(4000).unwrap();
+        assert_eq!(many.chars().collect::<std::collections::BTreeSet<char>>().len(), 62);
     }
 
     #[test]

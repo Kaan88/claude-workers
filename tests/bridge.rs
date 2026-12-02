@@ -110,7 +110,8 @@ fn a_tool_turn_is_parked_and_continued_streaming() {
     assert_eq!(s.finish.as_deref(), Some("tool_calls"));
     assert!(s.done);
     assert_eq!(s.calls.len(), 2);
-    assert!(s.calls.iter().all(|c| c.0.starts_with("call_") && c.0.len() == 37));
+    assert!(s.calls.iter().all(|c| c.0.starts_with("call_") && c.0.len() == 29));
+    assert!(s.calls.iter().all(|c| c.0[5..].chars().all(|c| c.is_ascii_alphanumeric())));
     assert_eq!(s.calls[0].1, "search_mail");
     assert_eq!(serde_json::from_str::<Value>(&s.calls[0].2).unwrap(), json!({"query": "invoice"}));
     assert_eq!(s.calls[1].1, "list_folders");
@@ -648,6 +649,9 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
     assert_eq!(v["content"][0]["text"], "Hello from the fake CLI.");
     assert_eq!(v["stop_reason"], "end_turn");
     assert_eq!(v["usage"]["output_tokens"], 9);
+    // Ids as the Messages API writes them: `msg_01` and 22 letters and digits.
+    let id = v["id"].as_str().unwrap();
+    assert!(id.starts_with("msg_01") && id.len() == 28 && id[4..].chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
 
     // A wrong key: Anthropic's error form.
     let refused = messages(bridge.addr, Some("wrong-key-0123456789abcdef0123456789"), &plain);
@@ -667,6 +671,11 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
     assert!(s.done && s.error.is_none());
     assert_eq!(s.calls.len(), 2);
     assert_eq!(serde_json::from_str::<Value>(&s.calls[0].2).unwrap(), json!({"query": "invoice"}));
+    // A tool use is named as the Messages API names one: `toolu_01` and 22 letters and digits.
+    for (id, _, _) in &s.calls {
+        assert!(id.starts_with("toolu_01") && id.len() == 30, "{id}");
+        assert!(id[6..].chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+    }
     assert_eq!(usage["output_tokens"], 7);
     let records = bridge.wait_records(2);
     let record = records.iter().find(|r| r["prompt"] == "Find my invoices").unwrap();
@@ -1293,6 +1302,11 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
         json!({"query": "invoice"})
     );
     assert!(calls[0]["call_id"].as_str().unwrap().starts_with("call_"));
+    // Ids as the Responses API writes them: `resp_` and 48 hex digits, and items that begin alike.
+    let (id, item) = (done["id"].as_str().unwrap(), calls[0]["id"].as_str().unwrap());
+    assert!(id.starts_with("resp_") && id.len() == 53 && id[5..].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    assert!(item.starts_with("fc_") && item.len() == 51 && item[3..43] == id[5..45], "{item}");
+    assert!(output[0]["id"].as_str().unwrap().starts_with("msg_"));
     assert!(done["usage"]["total_tokens"].as_u64().is_some());
     let record = &bridge.wait_records(1)[0];
     assert_eq!(record["stdin_json"][0]["message"]["content"][1]["type"], "image");
@@ -1526,7 +1540,7 @@ fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
     );
     assert_eq!(ok.status, 200);
     let id = header(&ok, "request-id").expect("request-id").to_string();
-    assert!(id.starts_with("req_") && id.len() == 28, "{id}");
+    assert!(id.starts_with("req_01") && id.len() == 28, "{id}");
     assert_eq!(ok.json()["content"][0]["text"], "Hello from the fake CLI.");
     let record = &bridge.wait_records(1)[0];
     assert!(record["system"].as_str().unwrap().starts_with("Be brief."));
@@ -2058,7 +2072,7 @@ fn busy_and_failed_answers_say_whether_to_retry() {
     let bad = bridge.chat(None, &json!({"model": "nope", "messages": [user("x")]}));
     assert_eq!(header(&bad, "x-should-retry"), Some("false"));
     assert_eq!(bad.json()["error"]["type"], "invalid_request_error");
-    assert!(header(&bad, "x-request-id").is_some_and(|id| id.starts_with("req_")));
+    assert!(header(&bad, "x-request-id").is_some_and(|id| id.starts_with("req_") && id.len() == 36));
     bridge.assert_no_cli_left();
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
     let mut first = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
