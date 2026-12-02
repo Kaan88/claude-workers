@@ -2694,3 +2694,40 @@ fn a_draining_bridge_refuses_a_new_turn_without_ending_the_waiting_run() {
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
     bridge.assert_no_cli_left();
 }
+
+/// A tool call whose arguments the bridge cannot read (over 1 MiB, or not a JSON object) ends
+/// the answer with an error. It never reaches the client as a call with empty arguments, which
+/// would be a valid call the model did not make.
+#[test]
+fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
+    let huge = "x".repeat(1_100_000);
+    let bridge = Bridge::start(
+        script(json!([
+            {"when": "too large", "steps": [{"text": "Looking. "}, {"tools": [{"name": "search_mail", "input": {"query": huge}}]}]},
+            {"when": "not an object", "steps": [{"tools": [{"name": "list_folders", "input": {}}, {"name": "search_mail", "input": [1, 2]}]}]},
+            {"when": "large but fine", "steps": [{"tools": [{"name": "search_mail", "input": {"query": "y".repeat(900_000)}}]}]},
+        ])),
+        &[],
+        None,
+    );
+    let sentence = "the model made a tool call whose arguments are too large or not a JSON object";
+    let ask = |words: &str, stream: bool| {
+        bridge.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(words)], "tools": tools()}))
+    };
+    for words in ["too large", "not an object"] {
+        let whole = ask(words, false);
+        assert_eq!(whole.status, 502, "{words}: {}", &whole.body[..whole.body.len().min(300)]);
+        assert_eq!(whole.json()["error"]["message"], sentence);
+        assert_eq!(header(&whole, "x-should-retry"), Some("false"));
+        let streamed = read_sse(&ask(words, true).body);
+        assert_eq!(streamed.error.as_deref(), Some(sentence), "{words}");
+        assert!(streamed.calls.is_empty() && streamed.finish.is_none(), "{words}: no call went out");
+    }
+    bridge.assert_no_cli_left();
+    assert!(bridge.log().contains("run ended: a tool limit was exceeded"));
+    // Just under the size the call goes out whole.
+    let fine = ask("large but fine", false);
+    let calls = calls_of_whole(&fine.json());
+    assert_eq!((fine.status, calls.len()), (200, 1));
+    assert_eq!(calls[0].2.len(), r#"{"query":""}"#.len() + 900_000);
+}

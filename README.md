@@ -815,7 +815,9 @@ its own limit, see Named keys), 2048 messages, 128 tools,
 64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
 request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the
 model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
-per model turn, 1000 tool rounds per run, 30 minutes for the app's tool results (and for a streaming
+per model turn, 1 MiB of arguments per tool call (a call of the model's with more, or whose
+arguments are not one JSON object, ends the answer with an error: it is never passed on with
+empty arguments), 1000 tool rounds per run, 30 minutes for the app's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
 run, 64 connections at once on the app-facing listener (on the tool endpoint as many as every
 run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,

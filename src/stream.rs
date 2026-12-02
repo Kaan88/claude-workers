@@ -142,15 +142,22 @@ pub struct ToolUse {
     pub id: String,
     /// The app's tool name, without the `mcp__app__` prefix.
     pub name: String,
-    /// The arguments as one compact JSON object text.
-    pub arguments: String,
+    /// The arguments as one compact JSON object text (`{}` when the model gave none). None:
+    /// what the model wrote could not be read as that (more than [`MAX_ARGUMENTS`], or not one
+    /// JSON object). Such a call is never handed to a client as a call with other arguments.
+    pub arguments: Option<String>,
 }
+
+/// The most bytes of arguments one tool call may have.
+pub const MAX_ARGUMENTS: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct Pending {
     id: String,
     name: String,
     json: String,
+    /// The arguments went over [`MAX_ARGUMENTS`]; what came of them was let go.
+    too_large: bool,
 }
 
 /// Gathers the tool_use blocks of one assistant message.
@@ -162,16 +169,17 @@ pub struct Turn {
 
 impl Turn {
     pub fn start(&mut self, index: u64, id: String, name: String) {
-        self.open.insert(index, Pending { id, name, json: String::new() });
+        self.open.insert(index, Pending { id, name, json: String::new(), too_large: false });
     }
 
     pub fn input(&mut self, index: u64, partial: &str) {
         if let Some(p) = self.open.get_mut(&index) {
-            // Arguments are small; a runaway one is cut off and becomes `{}` below.
-            if p.json.len() + partial.len() <= 1024 * 1024 {
+            // Arguments are small; a runaway one is not kept, and the call is marked.
+            if !p.too_large && p.json.len() + partial.len() <= MAX_ARGUMENTS {
                 p.json.push_str(partial);
             } else {
-                p.json = "\u{0}".into();
+                p.too_large = true;
+                p.json = String::new();
             }
         }
     }
@@ -180,9 +188,10 @@ impl Turn {
         let Some(p) = self.open.remove(&index) else { return };
         // Tools of other servers cannot exist (strict MCP config, built-ins off); skip any.
         let Some(name) = p.name.strip_prefix(TOOL_PREFIX) else { return };
-        let arguments = match serde_json::from_str::<Value>(if p.json.trim().is_empty() { "{}" } else { &p.json }) {
-            Ok(v @ Value::Object(_)) => v.to_string(),
-            _ => "{}".to_string(),
+        let given = if p.json.trim().is_empty() { "{}" } else { &p.json };
+        let arguments = match serde_json::from_str::<Value>(given) {
+            Ok(v @ Value::Object(_)) if !p.too_large => Some(v.to_string()),
+            _ => None,
         };
         self.done.push(ToolUse { id: p.id, name: name.to_owned(), arguments });
     }
@@ -232,12 +241,12 @@ mod tests {
                 ToolUse {
                     id: "toolu_012Y1N72oUnXUJsGDSPr7Cf8".into(),
                     name: "search_mail".into(),
-                    arguments: "{\"query\":\"invoice\"}".into()
+                    arguments: Some("{\"query\":\"invoice\"}".into())
                 },
                 ToolUse {
                     id: "toolu_01DQCokdEefYDhPYWStCzWVM".into(),
                     name: "list_folders".into(),
-                    arguments: "{}".into()
+                    arguments: Some("{}".into())
                 },
             ]
         );
@@ -261,7 +270,27 @@ mod tests {
         turn.start(1, "toolu_2".into(), "mcp__app__t".into());
         turn.input(1, "[1,2]");
         turn.stop(1);
-        assert_eq!(turn.take(), vec![ToolUse { id: "toolu_2".into(), name: "t".into(), arguments: "{}".into() }]);
+        // Arguments that are no JSON object, cut short or too large are not made into `{}`:
+        // the call is marked as one that could not be read.
+        assert_eq!(turn.take(), vec![ToolUse { id: "toolu_2".into(), name: "t".into(), arguments: None }]);
+        let arguments_of = |parts: &[&str]| {
+            let mut turn = Turn::default();
+            turn.start(0, "toolu_3".into(), "mcp__app__t".into());
+            for part in parts {
+                turn.input(0, part);
+            }
+            turn.stop(0);
+            turn.take().remove(0).arguments
+        };
+        assert_eq!(arguments_of(&[]).as_deref(), Some("{}"));
+        assert_eq!(arguments_of(&["", " "]).as_deref(), Some("{}"));
+        assert_eq!(arguments_of(&["{\"a\"", ": 1}"]).as_deref(), Some("{\"a\":1}"));
+        assert_eq!(arguments_of(&["{\"a\": "]), None);
+        let half = "x".repeat(MAX_ARGUMENTS / 2);
+        let (open, close) = (format!("{{\"a\":\"{half}"), format!("{half}\"}}"));
+        assert_eq!(arguments_of(&[&open, &close]), None, "over the size");
+        assert_eq!(arguments_of(&[&open, &close, "{}"]), None, "and what follows does not make it whole again");
+        assert!(arguments_of(&[&open, "\"}"]).is_some());
         assert_eq!(parse_line(r#"{"type":"result"}"#), CliEvent::Result { is_error: true, text: None });
     }
 }

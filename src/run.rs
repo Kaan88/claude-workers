@@ -122,6 +122,7 @@ pub const CLI_ERROR: &str = "the Claude CLI reported an error";
 pub const CLI_ENDED: &str = "the Claude CLI ended without an answer";
 pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
+pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
 pub const TOO_LONG: &str = "the run took too long";
 pub const SHUTTING_DOWN: &str = "the bridge is shutting down";
 pub const INTERNAL: &str = "the bridge failed";
@@ -1268,6 +1269,12 @@ impl Actor {
             self.emit(Event::Error(TOO_MANY_CALLS)).await;
             return Some(End::Limit);
         }
+        // A call the bridge could not read is not handed on with arguments of the bridge's own
+        // making (an empty object would be a valid call the model never made): the answer ends.
+        if calls.iter().any(|c| c.arguments.is_none()) {
+            self.emit(Event::Error(BAD_CALL)).await;
+            return Some(End::Limit);
+        }
         self.rounds += 1;
         if self.rounds > self.limits.max_rounds {
             self.emit(Event::Error(TOO_MANY_ROUNDS)).await;
@@ -1300,7 +1307,7 @@ impl Actor {
             let bridge_id = format!("call_{id}");
             let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
             map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name });
-            out.push(OutCall { id: bridge_id, name, arguments: call.arguments });
+            out.push(OutCall { id: bridge_id, name, arguments: call.arguments.unwrap_or_default() });
         }
         // Registered before the app hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
