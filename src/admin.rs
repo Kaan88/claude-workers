@@ -415,6 +415,9 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     if !LIVE_LIMITS.contains(&name) {
         return Err(format!("{name} cannot be changed while running (live: {})", LIVE_LIMITS.join(", ")));
     }
+    // One change at a time: two at once would each start from the limits as they were, and the
+    // later one to write would undo the other (and leave the slots at neither number).
+    let _one = state.changing_limits();
     let mut limits: Limits = (*state.limits()).clone();
     let old_runs = limits.max_runs;
     crate::config::apply_limit(&mut limits, &format!("--{name}"), value.into())?;
@@ -792,6 +795,38 @@ mod tests {
         drop(runs);
         assert_eq!(state.slots.available_permits(), 4);
         assert_eq!(status(&state)["slots"], json!({"max": 4, "free": 4, "per_key_default": 2}));
+    }
+
+    /// Limits changed from several connections at once: no change is lost, and the slots and
+    /// the body budget end at the `max-runs` that was set last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn limits_changed_at_once_do_not_undo_each_other() {
+        let state = Arc::new(crate::state::tests::state());
+        for round in 0..20 {
+            let changes: Vec<_> =
+                [("max-runs", 3 + round % 5), ("max-tools", 40 + round), ("max-runs", 9), ("max-calls", 7)]
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let state = state.clone();
+                        tokio::task::spawn_blocking(move || set_limit(&state, name, &value.to_string()).unwrap())
+                    })
+                    .collect();
+            for change in changes {
+                change.await.unwrap();
+            }
+            let limits = state.limits();
+            assert_eq!((limits.max_tools, limits.max_calls), (40 + round, 7), "round {round}");
+            assert!([3 + round % 5, 9].contains(&limits.max_runs));
+            assert_eq!(state.slots.available_permits(), limits.max_runs, "round {round}");
+            let budget = crate::server::body_budget_kib(limits.max_body, limits.max_runs);
+            for _ in 0..200 {
+                if state.body_budget.available_permits() == budget {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(state.body_budget.available_permits(), budget, "round {round}");
+        }
     }
 
     #[tokio::test]

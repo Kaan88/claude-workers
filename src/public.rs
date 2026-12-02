@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
@@ -61,12 +62,14 @@ pub struct Switch {
     refused: AtomicU64,
     /// Where the state is kept; none: nowhere (tests).
     path: Option<PathBuf>,
+    /// Held while the switch is set, so that the file and the switch are changed as one.
+    change: Mutex<()>,
 }
 
 impl Switch {
     /// A switch that is not kept in a file.
     pub fn unsaved(on: bool) -> Switch {
-        Switch { on: AtomicBool::new(on), refused: AtomicU64::new(0), path: None }
+        Switch { on: AtomicBool::new(on), refused: AtomicU64::new(0), path: None, change: Mutex::new(()) }
     }
 
     /// The switch as the state directory holds it. True with it: the file was there and could
@@ -77,7 +80,9 @@ impl Switch {
             Ok(on) => (on, false),
             Err(Unreadable) => (false, true),
         };
-        (Switch { on: AtomicBool::new(on), refused: AtomicU64::new(0), path: Some(path) }, broken)
+        let switch =
+            Switch { on: AtomicBool::new(on), refused: AtomicU64::new(0), path: Some(path), change: Mutex::new(()) };
+        (switch, broken)
     }
 
     pub fn is_on(&self) -> bool {
@@ -95,7 +100,11 @@ impl Switch {
 
     /// Sets the switch: the file first, so that a switch that could not be kept is not made
     /// (it would come back after a restart). The count of refusals starts anew when it changes.
+    /// One setting at a time: of an on and an off at the same moment, the one that wrote the
+    /// file last is also the one the running bridge has, so the file never says on while the
+    /// door is shut, or off while it is open.
     pub fn set(&self, on: bool) -> Result<(), String> {
+        let _one = self.change.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = &self.path {
             write(path, on).map_err(|_| "the public-access file cannot be written".to_string())?;
         }
@@ -109,6 +118,21 @@ impl Switch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_on_and_an_off_at_once_leave_the_file_and_the_switch_the_same() {
+        let dir = std::env::temp_dir().join(format!("kweb-public-race-{}", crate::secret::random_hex(6).unwrap()));
+        let (switch, _) = Switch::open(&dir);
+        for round in 0..40 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| switch.set(true).unwrap());
+                scope.spawn(|| switch.set(false).unwrap());
+                scope.spawn(|| switch.set(round % 2 == 0).unwrap());
+            });
+            assert_eq!(read(&dir.join(FILE)), Ok(switch.is_on()), "round {round}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_switch_is_kept_and_fails_safe() {

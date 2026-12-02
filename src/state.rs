@@ -46,6 +46,9 @@ pub struct State {
     pub public: Switch,
     /// The limits in force; some can be changed while running (see `admin`).
     limits: RwLock<Arc<Limits>>,
+    /// Held while a limit is changed: reading the limits, changing one and bringing the slots
+    /// and the body budget after it is one step, so two changes at once cannot undo each other.
+    limits_change: Mutex<()>,
     /// No new runs are started; waiting runs may still be continued.
     pub draining: AtomicBool,
 }
@@ -83,6 +86,7 @@ impl State {
             history: Mutex::new(parts.history),
             public: parts.public,
             limits: RwLock::new(Arc::new(limits)),
+            limits_change: Mutex::new(()),
             draining: AtomicBool::new(false),
             config,
         }
@@ -100,6 +104,11 @@ impl State {
         if let Ok(mut l) = self.limits.write() {
             *l = Arc::new(limits);
         }
+    }
+
+    /// For the time a limit is being changed (see `admin::set_limit`): one change at a time.
+    pub fn changing_limits(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.limits_change.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_draining(&self) -> bool {
