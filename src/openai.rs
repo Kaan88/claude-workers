@@ -79,6 +79,10 @@ pub enum Refusal {
     KeyRoute,
     /// The key has as many runs as it may have.
     KeyBusy,
+    /// Without a key: a request a web page made (an `Origin` that is not listed), or one whose
+    /// `Host` is not this machine's (a name that was pointed at it).
+    WebOrigin,
+    ForeignHost,
 }
 
 impl Refusal {
@@ -91,7 +95,7 @@ impl Refusal {
             Refusal::RunEnded => 410,
             Refusal::TooLarge => 413,
             Refusal::Busy | Refusal::KeyBusy => 429,
-            Refusal::KeyModel | Refusal::KeyRoute => 403,
+            Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => 403,
             Refusal::Draining => 503,
             Refusal::Internal => 500,
             Refusal::CliStart => 502,
@@ -189,6 +193,8 @@ impl Refusal {
             Refusal::KeyModel => "this key may not use this model",
             Refusal::KeyRoute => "this key may not use this route",
             Refusal::KeyBusy => "this key has as many runs as it may have; try again shortly",
+            Refusal::WebOrigin => "this web origin may not use the bridge (see --cors-origin)",
+            Refusal::ForeignHost => "the request's Host header does not name this machine",
         }
     }
 
@@ -201,7 +207,7 @@ impl Refusal {
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
             Refusal::Draining => "draining",
-            Refusal::KeyModel | Refusal::KeyRoute => "permission_denied",
+            Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => "permission_denied",
             Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
             Refusal::CliStart | Refusal::Internal => "server_error",
             Refusal::NotFound => "unknown_url",

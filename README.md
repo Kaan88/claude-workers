@@ -650,7 +650,8 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   `Vary: Origin` is always set.
   An origin not on the list gets no CORS header at all, never a reflected one. No
   `Allow-Credentials`: the key goes in a header, not a cookie. The key is still required on
-  every real request.
+  every real request. A bridge without a key refuses every request from an origin that is not
+  listed (see Safety model).
 - **Errors** of the OpenAI routes have OpenAI's form, `{"error": {"message", "type", "param",
   "code"}}`, with OpenAI's types (`invalid_request_error` for 4xx, `requests` for 429,
   `server_error` for 5xx) and codes (for example `code: "model_not_found", param: "model"`;
@@ -755,6 +756,13 @@ Who can reach it:
   fc00::/7, fe80::/10), such as a LAN or WireGuard one, is allowed only with a key; any other
   address needs a key and `--allow-public`. Without a key it refuses to start on anything but
   loopback;
+- without a key, a web page open in a browser on the same machine must not be able to use the
+  bridge, so two things are refused with a 403 before anything is read or run: a request that
+  carries an `Origin` header (a browser adds it to what a page sends to another site) unless
+  the origin is listed with `--cors-origin`, and a request whose `Host` is not `localhost`, a
+  loopback address or the address the bridge listens on (a page can point a name of its own at
+  `127.0.0.1`; such a request names that name). The health routes answer either way. With a
+  key, the key decides and neither header is looked at;
 - the key comes from `--key-file` (on Unix the file must not be readable by group or others) or
   from `KWEB_BRIDGE_KEY`, never from the command line or the config file. A key file may hold up
   to 16 keys, one per line (`#` lines are comments), for example one per device. Every key is

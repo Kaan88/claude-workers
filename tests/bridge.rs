@@ -2164,7 +2164,7 @@ fn request_bodies_share_a_bounded_budget() {
     let bridge = Bridge::start(plain_script(), &["--max-body", "1000", "--max-runs", "1"], None);
     let held = |n: usize| {
         let mut s = std::net::TcpStream::connect(bridge.addr).unwrap();
-        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{{");
+        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{{");
         std::io::Write::write_all(&mut s, head.as_bytes()).unwrap();
         s
     };
@@ -2423,4 +2423,44 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
     assert_eq!(system_of(&off, 2, "Note eleven"), Value::Null);
     let (code, said) = start_fails(&["--client-note", "perhaps"], None);
     assert!(code != Some(0) && said.contains("--client-note is on or off"), "{said}");
+}
+
+/// Without a key the bridge is for this machine's own programs: a request a web page made (it
+/// carries the page's `Origin`) and one that names another host (a name pointed at this machine)
+/// start nothing. With a key, both are ordinary requests.
+#[test]
+fn a_keyless_bridge_refuses_web_pages_and_foreign_hosts() {
+    let bridge = Bridge::start(plain_script(), &["--cors-origin", "https://chat.example.org"], None);
+    let body = json!({"model": "haiku", "messages": [user("Say hello")]}).to_string();
+    let post = |headers: &str| request_with(bridge.addr, "POST", "/v1/chat/completions", headers, Some(&body));
+    // A page's simple request: no preflight, a body of any type, the page's origin.
+    let page = post("Origin: https://evil.example.com\r\n");
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert_eq!(page.json()["error"]["message"], "this web origin may not use the bridge (see --cors-origin)");
+    assert_eq!(header(&page, "x-should-retry"), Some("false"));
+    assert!(!page.head.to_ascii_lowercase().contains("access-control-allow-origin"));
+    assert_eq!(post("Origin: null\r\n").status, 403);
+    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", "Origin: http://evil.example.com\r\n", None).status, 403);
+    // A name that was pointed at this machine, with and without a port.
+    for host in ["evil.example.com", "evil.example.com:18090", "192.0.2.7:18090", "localhost.evil.example.com"] {
+        let rebound = post(&format!("Host: {host}\r\n"));
+        assert_eq!(rebound.status, 403, "{host}");
+        assert_eq!(rebound.json()["error"]["message"], "the request's Host header does not name this machine");
+    }
+    assert!(bridge.records().is_empty(), "nothing ran");
+    // This machine's own names, a listed origin, and the health routes for anyone.
+    let port = bridge.addr.port();
+    for host in [format!("localhost:{port}"), "LOCALHOST".into(), format!("127.0.0.1:{port}"), "[::1]".into()] {
+        assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &format!("Host: {host}\r\n"), None).status, 200);
+    }
+    assert_eq!(request_with(bridge.addr, "GET", "/health", "Host: evil.example.com\r\n", None).status, 204);
+    let listed = post("Origin: https://chat.example.org\r\n");
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(bridge.wait_records(1).len(), 1);
+
+    // With a key the key decides, as before.
+    let keyed = Bridge::start(plain_script(), &[], Some(KEY));
+    let headers =
+        format!("Host: bridge.example.org\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {KEY}\r\n");
+    assert_eq!(request_with(keyed.addr, "GET", "/v1/models", &headers, None).status, 200);
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE};
+use hyper::header::{HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, HOST, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -224,6 +224,26 @@ fn allowed_origin(listed: &[String], headers: &HeaderMap) -> Option<HeaderValue>
     listed.iter().any(|o| o == "*").then(|| HeaderValue::from_static("*"))
 }
 
+/// Whether a request names this machine as its host: `localhost`, a loopback address or the
+/// address the bridge listens on, with or without a port. A web page that reaches the bridge
+/// through a name of its own that it pointed at this machine (DNS rebinding) names that name.
+fn host_is_ours(headers: &HeaderMap, uri: &hyper::Uri, listening: IpAddr) -> bool {
+    let host = match headers.get(HOST) {
+        Some(value) => value.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else { return false };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _port)| name),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<IpAddr>().map(auth::canonical).is_ok_and(|ip| ip.is_loopback() || ip == auth::canonical(listening))
+}
+
 /// The request headers a preflight asks for, when they are plain header names.
 fn requested_headers(headers: &HeaderMap) -> HeaderValue {
     const DEFAULT: &str = "authorization, x-api-key, content-type, anthropic-version, anthropic-beta";
@@ -337,6 +357,18 @@ async fn dispatch(
     let mut key = None;
     let mut identity = Identity::anonymous("none");
     let config = &state.config;
+    if !state.keys.required() {
+        // Without a key the only thing between a web page and a run is that the page is not this
+        // machine's user. A browser says which page a request comes from (`Origin`, on every
+        // request a page makes to another site), and a page that reaches the bridge by a name
+        // of its own names that name in `Host`. Neither is let in.
+        if req.headers().contains_key(ORIGIN) && allowed_origin(&config.cors_origins, req.headers()).is_none() {
+            return refuse(protocol, Refusal::WebOrigin);
+        }
+        if !host_is_ours(req.headers(), req.uri(), state.public_addr.ip()) {
+            return refuse(protocol, Refusal::ForeignHost);
+        }
+    }
     if auth::unnamed_proxy_seen(ip, req.headers(), &config.trusted_proxies) {
         // A proxy on this machine that the bridge was not told about. Said once.
         if !config.trusted_proxies.is_empty() {
