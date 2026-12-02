@@ -2558,10 +2558,15 @@ fn a_cancelled_run_says_so_and_is_not_to_be_retried() {
         let streamed = read_sse(&streamed.join().unwrap().body);
         assert_eq!(streamed.error.as_deref(), Some(sentence));
     });
-    bridge.assert_no_cli_left();
-    // Three runs in all: nothing was started again.
+    // Three runs in all, each ended by the cancel: nothing was started again.
+    let start = Instant::now();
+    while bridge.log().matches("run ended: cancelled by the operator").count() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(15), "{}", bridge.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(bridge.log().matches("run ended:").count(), 3, "{}", bridge.log());
-    assert_eq!(bridge.log().matches("run ended: cancelled by the operator").count(), 3);
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["runs"], json!([]));
 }
 
 /// `followup-timeout` changed while the bridge runs reaches the CLI of the next run: its own
