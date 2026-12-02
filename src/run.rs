@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout};
-use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::cli::{self, RunDir, SystemArg};
@@ -28,7 +28,7 @@ use crate::image::Image;
 use crate::log;
 use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_hex, Secret};
-use crate::state::State;
+use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
 
 /// What a run sends to the HTTP response attached to it.
@@ -702,8 +702,10 @@ pub async fn start(
     let permit = match state.slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         // A run was ended just now for this request (above), or one is ended here: it gives its
-        // slot back once its process is gone.
-        Err(_) if made_room || state.registry.evict_longest_parked(key.as_ref()) => {
+        // slot back once its process is gone. Not while `max-runs` was lowered and slots are
+        // still to be taken back: the slot of a run that ends then goes to no one, so the
+        // waiting run is left alone and the request is told to try again.
+        Err(_) if made_room || (!state.slots_owed() && state.registry.evict_longest_parked(key.as_ref())) => {
             match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
                 _ => return Err(StartError::Busy),
@@ -831,7 +833,7 @@ pub async fn start(
         pid: child.id(),
         child,
         dir: Some(dir),
-        _permit: permit,
+        _permit: Slot::new(state, permit),
         lines: LineReader::new(BufReader::new(stdout), max_line),
         mcp_rx,
         follow_rx,
@@ -980,7 +982,7 @@ struct Actor {
     handle: Arc<RunHandle>,
     child: Child,
     dir: Option<RunDir>,
-    _permit: OwnedSemaphorePermit,
+    _permit: Slot,
     lines: LineReader,
     /// The child's process id (its process group on Unix), kept for `finish`.
     pid: Option<u32>,

@@ -1105,7 +1105,6 @@ pub async fn run(config: Config) -> Result<(), String> {
     let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let max_runs = limits.max_runs;
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
     // The state directory is this bridge's alone: private (on Unix: its owner's, mode 700), and
     // held by one bridge at a time, so that two cannot take each other's admin channel or write
@@ -1230,8 +1229,10 @@ pub async fn run(config: Config) -> Result<(), String> {
     wait_for_signal().await;
     log::line(format_args!("shutting down"));
     let _ = stop_tx.send(true);
-    // Every run holds a slot until its process is gone; taking them all means all are gone.
-    let all = u32::try_from(state.limits().max_runs.max(max_runs)).unwrap_or(u32::MAX);
+    // Every run holds a slot until its process is gone; taking them all means all are gone. All
+    // is `max-runs` as it is now: slots of a higher number it once was are not given back when
+    // their runs end (see `State::resize_slots`), so waiting for those would wait out the time.
+    let all = u32::try_from(state.limits().max_runs).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(Duration::from_secs(15), state.slots.acquire_many(all)).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         let _ = api.await;

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{Lockout, ProxyCeiling};
 use crate::config::{Config, Limits};
@@ -24,6 +24,9 @@ pub struct State {
     pub registry: Registry,
     /// One permit per CLI run, parked runs included.
     pub slots: Arc<Semaphore>,
+    /// Slots that `max-runs` no longer has and that runs still hold: each is taken back when its
+    /// run ends, instead of being given to the next run.
+    slot_debt: Mutex<usize>,
     /// The request body bytes held at once, in KiB.
     pub body_budget: Arc<Semaphore>,
     /// What each named key holds of that budget now, in KiB, by the key's id.
@@ -68,6 +71,7 @@ impl State {
             mcp_port: parts.mcp_port,
             registry: Registry::default(),
             slots: Arc::new(Semaphore::new(limits.max_runs)),
+            slot_debt: Mutex::new(0),
             body_budget: Arc::new(Semaphore::new(body)),
             body_shares: Arc::default(),
             lockout: parts.lockout,
@@ -100,6 +104,55 @@ impl State {
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Brings the run slots from `old` in all to `new`. More are there at once. Fewer: the free
+    /// ones go at once, and each of the rest when the run that holds it ends (see [`Slot`]).
+    /// Nothing waits in the slots' queue for that, so a request that waits for a slot is not
+    /// kept behind it, and when every run has ended exactly `new` slots are free.
+    pub fn resize_slots(&self, old: usize, new: usize) {
+        let mut debt = self.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        if new > old {
+            // First the slots that were still to be taken back: their runs simply keep them.
+            let kept = (new - old).min(*debt);
+            *debt -= kept;
+            self.slots.add_permits(new - old - kept);
+        } else {
+            let fewer = old - new;
+            *debt += fewer - self.slots.forget_permits(fewer);
+        }
+    }
+
+    /// Whether slots are still to be taken back: then a run that ends frees none.
+    pub fn slots_owed(&self) -> bool {
+        *self.slot_debt.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+}
+
+/// A run's slot. Given back when the run is gone, unless `max-runs` was lowered meanwhile and
+/// the slot is one of those it no longer has: then it is taken back for good.
+pub struct Slot {
+    permit: Option<OwnedSemaphorePermit>,
+    state: Arc<State>,
+}
+
+impl Slot {
+    pub fn new(state: &Arc<State>, permit: OwnedSemaphorePermit) -> Slot {
+        Slot { permit: Some(permit), state: state.clone() }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else { return };
+        // Under the lock a change of `max-runs` takes, so the two cannot miss each other.
+        let mut debt = self.state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        if *debt > 0 {
+            *debt -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
     }
 }
 

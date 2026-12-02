@@ -410,7 +410,7 @@ pub const LIVE_LIMITS: [&str; 14] = [
 ];
 
 /// Changes one limit (checked as on the command line). A lower `max-runs` takes its slots back
-/// as runs end; a running run keeps the limits it started with.
+/// as runs end (see `State::resize_slots`); a running run keeps the limits it started with.
 pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     if !LIVE_LIMITS.contains(&name) {
         return Err(format!("{name} cannot be changed while running (live: {})", LIVE_LIMITS.join(", ")));
@@ -421,15 +421,16 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     let new_runs = limits.max_runs;
     let max_body = limits.max_body;
     state.set_limits(limits);
-    resize(&state.slots, old_runs, new_runs);
+    state.resize_slots(old_runs, new_runs);
     // The bytes all request bodies may hold at once follow the number of runs.
     let budget = |runs| crate::server::body_budget_kib(max_body, runs);
     resize(&state.body_budget, budget(old_runs), budget(new_runs));
     Ok(())
 }
 
-/// Brings a semaphore from `old` permits in all to `new`: more are added at once; fewer are
-/// taken back as they come free (whoever holds one keeps it until done).
+/// Brings the body budget from `old` permits in all to `new`: more are added at once; fewer are
+/// taken back as they come free (whoever holds one keeps it until done, which for a request
+/// body is a moment).
 fn resize(semaphore: &Arc<Semaphore>, old: usize, new: usize) {
     if new > old {
         semaphore.add_permits(new - old);
@@ -710,13 +711,7 @@ mod tests {
         assert_eq!(state.slots.available_permits(), 12);
         assert_eq!(state.body_budget.available_permits(), 13 * per_run, "the body budget follows the runs");
         assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": "1"})).await["ok"], true);
-        for _ in 0..50 {
-            if state.slots.available_permits() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(state.slots.available_permits(), 1);
+        assert_eq!(state.slots.available_permits(), 1, "free slots are taken back at once");
         for _ in 0..50 {
             if state.body_budget.available_permits() == 2 * per_run {
                 break;
@@ -757,6 +752,46 @@ mod tests {
         let long = "9".repeat(40);
         assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": long})).await["ok"], false);
         assert_eq!(handle(&state, &json!({"cmd": "nope"})).await["ok"], false);
+    }
+
+    /// `max-runs` lowered under running runs: their slots are taken back as they end, nothing
+    /// waits in the slots' queue meanwhile, and when all have ended the slots that are free are
+    /// exactly the new number, which is what the shutdown waits for.
+    #[tokio::test]
+    async fn slots_of_a_lowered_max_runs_are_taken_back_as_the_runs_end() {
+        let state = Arc::new(crate::state::tests::state());
+        let slot = || crate::state::Slot::new(&state, state.slots.clone().try_acquire_owned().expect("a free slot"));
+        let set = |runs: usize| set_limit(&state, "max-runs", &runs.to_string()).unwrap();
+        let mut runs = vec![slot(), slot(), slot()];
+        // 8 slots, 3 held; down to 2: the 5 free ones go at once, one more is owed.
+        set(2);
+        assert_eq!((state.slots.available_permits(), state.slots_owed()), (0, true));
+        // A request that waits for a slot now is first in line: nothing of the change is.
+        let waiter = tokio::spawn({
+            let slots = state.slots.clone();
+            async move { slots.acquire_owned().await.map(|permit| permit.forget()).is_ok() }
+        });
+        tokio::task::yield_now().await;
+        runs.pop();
+        assert_eq!((state.slots.available_permits(), state.slots_owed()), (0, false), "the owed slot is gone");
+        assert!(!waiter.is_finished());
+        runs.pop();
+        assert!(waiter.await.unwrap(), "the next slot that came free went to the request");
+        state.slots.add_permits(1);
+        runs.pop();
+        assert_eq!(state.slots.available_permits(), 2);
+        let all = tokio::time::timeout(Duration::from_millis(100), state.slots.acquire_many(2)).await;
+        assert!(all.is_ok(), "every slot there is can be taken at once: a shutdown does not wait");
+        drop(all);
+        // Raised again while slots are owed: the runs that hold them keep them.
+        let runs = vec![slot(), slot()];
+        set(1);
+        assert_eq!((state.slots.available_permits(), state.slots_owed()), (0, true));
+        set(4);
+        assert_eq!((state.slots.available_permits(), state.slots_owed()), (2, false));
+        drop(runs);
+        assert_eq!(state.slots.available_permits(), 4);
+        assert_eq!(status(&state)["slots"], json!({"max": 4, "free": 4, "per_key_default": 2}));
     }
 
     #[tokio::test]
