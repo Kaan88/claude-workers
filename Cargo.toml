@@ -17,6 +17,12 @@ name = "fake-claude"
 path = "src/bin/fake_claude.rs"
 test = false
 
+# The same for the Codex CLI: it speaks `codex exec --json` and makes Codex's MCP calls.
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake_codex.rs"
+test = false
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 hyper = { version = "1", features = ["server", "http1"] }

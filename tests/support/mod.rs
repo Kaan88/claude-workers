@@ -1,5 +1,6 @@
-//! Starting the real bridge (as a process, on an ephemeral port, with fake-claude as its CLI),
-//! talking HTTP to it, and checking processes.
+//! Starting the real bridge (as a process, on an ephemeral port, with fake-claude as its CLI,
+//! and fake-codex as its Codex CLI when a test asks for one), talking HTTP to it, and checking
+//! processes.
 
 #![allow(dead_code)]
 
@@ -17,6 +18,13 @@ pub const KEY: &str = "test-key-0123456789abcdef0123456789abcdef";
 /// Set on the bridge; must never reach the CLI.
 pub const CANARY: &str = "KWEB_TEST_CANARY";
 pub const API_KEY: &str = "sk-test-anthropic-key-not-real";
+
+/// The model the tests' Codex CLI serves, and the options that offer it.
+pub const CODEX_MODEL: &str = "gpt-test";
+
+pub fn codex_args() -> [&'static str; 4] {
+    ["--codex", env!("CARGO_BIN_EXE_fake-codex"), "--codex-model", CODEX_MODEL]
+}
 
 pub fn unique_dir() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -42,6 +50,9 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
     cmd.args(["--port", "0", "--claude", env!("CARGO_BIN_EXE_fake-claude")])
         .args(args)
         .env("CLAUDE_CONFIG_DIR", dir)
+        // Where fake-codex finds the same script and writes its records and generated images.
+        .env("CODEX_HOME", dir)
+        .env("OPENAI_API_KEY", "sk-test-openai-key-not-real")
         .env(CANARY, "canary-value-7781")
         .env("ANTHROPIC_API_KEY", API_KEY)
         .env("CLAUDE_CODE_OAUTH_TOKEN", "oauth-token-not-passed")
@@ -376,13 +387,15 @@ pub fn pid_alive(pid: u32) -> bool {
         // Every process these tests ask about is a fake CLI. Windows gives the number of a
         // process that has ended to the next one at once, so on a busy machine a number alone
         // may name some other program by the time it is looked at.
-        let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FI", "IMAGENAME eq fake-claude.exe", "/NH", "/FO", "CSV"])
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
-            Err(_) => true,
-        }
+        ["fake-claude.exe", "fake-codex.exe"].iter().any(|image| {
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"])
+                .output();
+            match out {
+                Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
+                Err(_) => true,
+            }
+        })
     } else if std::path::Path::new("/proc/self/stat").exists() {
         // Linux: a process that has exited but was not yet waited for (a zombie, as an orphan is
         // for a moment, or for good where nothing reaps orphans, as in some containers) is gone
