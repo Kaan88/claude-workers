@@ -1,0 +1,671 @@
+//! The operator's panel without a screen: one API for every panel there is (the web panel,
+//! `model-gateway web`, and a desktop app to come).
+//!
+//! A [`Gateway`] is a handle on one gateway: this machine's, through its admin channel, or one
+//! on another machine, through ssh (see `remote`). Its calls return the plain data of `types`,
+//! which serializes as JSON. It also holds the operator's Cloudflare settings, because blocking
+//! at Cloudflare is done by the operator's process with the operator's token, never by the
+//! serving gateway.
+//!
+//! Every call blocks until it is done (an admin request, a file, ssh, curl): call it from a
+//! thread of your own, never from a screen's event loop. A `Gateway` may be shared between
+//! threads.
+//!
+//! Nothing here asks anybody anything. A call that changes something that cannot simply be
+//! undone (revoke, rotate, prune, cancel, end, drain, public access off, block, unblock) takes
+//! `confirm`: without it nothing is done and the call fails with [`ErrorKind::Confirm`], whose
+//! message is the question to put to the operator, in a sentence that says exactly what will
+//! happen. Asked and answered yes, the same call with `confirm` does it. A new key is in the
+//! answer of the call that made it, once.
+
+pub mod types;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::cloudflare::{self, Net, Settings, Snapshot, Transport};
+use crate::keys::{self, KeyFile, KeyOptions};
+use crate::remote::{Link, Remote};
+pub use types::*;
+
+/// What went wrong, as a kind and a sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// Not done: it needs `confirm`. The message is the question to ask.
+    Confirm,
+    /// The call's own arguments are wrong (an address that is none, a label already taken).
+    Invalid,
+    /// No gateway runs there.
+    NotRunning,
+    /// ssh does not get to the gateway's machine.
+    Unreachable,
+    /// Cloudflare is not set up for this panel; the message says how.
+    NotSetUp,
+    /// It was tried and failed; the message says why.
+    Failed,
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Error {
+        Error { kind, message: message.into() }
+    }
+
+    fn confirm(question: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Confirm, question)
+    }
+
+    fn invalid(message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Invalid, message)
+    }
+
+    fn failed(message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Failed, message)
+    }
+
+    /// An error of the link to the gateway: ssh, no gateway, or the gateway's own refusal.
+    fn link(message: String) -> Error {
+        let kind = if message.starts_with(crate::remote::PREFIX) {
+            ErrorKind::Unreachable
+        } else if not_running(&message) {
+            ErrorKind::NotRunning
+        } else {
+            ErrorKind::Failed
+        };
+        Error { kind, message }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn not_running(message: &str) -> bool {
+    message.contains("no gateway is running") || message.contains("does not answer")
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The last thing read from Cloudflare, so that the recent addresses can be marked with what
+/// blocks them without a call to Cloudflare each time.
+#[derive(Default)]
+struct Seen {
+    snapshot: Option<Snapshot>,
+}
+
+/// A handle on one gateway, and on the operator's Cloudflare settings.
+pub struct Gateway {
+    link: Link,
+    /// This machine's state directory; none for a gateway on another machine.
+    state_dir: Option<PathBuf>,
+    /// The keys file named for the panel. Without one, a local panel works on the file the
+    /// running gateway uses, or on the default file when none runs.
+    keys: Option<PathBuf>,
+    default_keys: Option<PathBuf>,
+    cloudflare: Option<Settings>,
+    cloudflare_note: Option<String>,
+    transport: Arc<dyn Transport>,
+    seen: Mutex<Seen>,
+}
+
+impl Gateway {
+    /// The gateway of this machine with this state directory; `keys` names the keys file to work
+    /// on when it is not the one the running gateway uses.
+    pub fn local(state_dir: PathBuf, keys: Option<PathBuf>) -> Gateway {
+        let env = |name: &str| std::env::var(name).ok();
+        Gateway {
+            link: Link::local(&state_dir),
+            state_dir: Some(state_dir),
+            keys,
+            default_keys: crate::config::default_keys_path(&env),
+            cloudflare: None,
+            cloudflare_note: Some(cloudflare::HOW_TO_ENABLE.to_string()),
+            transport: Arc::new(cloudflare::Curl::default()),
+            seen: Mutex::default(),
+        }
+    }
+
+    /// The gateway of another machine, reached through ssh. It works on its own keys file.
+    pub fn remote(remote: Remote) -> Gateway {
+        Gateway {
+            link: Link::remote(remote),
+            state_dir: None,
+            keys: None,
+            default_keys: None,
+            cloudflare: None,
+            cloudflare_note: Some(cloudflare::HOW_TO_ENABLE.to_string()),
+            transport: Arc::new(cloudflare::Curl::default()),
+            seen: Mutex::default(),
+        }
+    }
+
+    /// The gateway and the Cloudflare settings the operator's options name (the command line
+    /// after `operator.conf`, see `ctl::with_config`). Cloudflare set up wrongly is no error
+    /// here: the panel works without it and [`Location::cloudflare_note`] says what is wrong.
+    pub fn from_opts(
+        o: &crate::ctl::Opts,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Gateway, String> {
+        let gateway = match o.remote_target()? {
+            Some(_) if o.keys.is_some() => {
+                return Err(
+                    "--keys names a file on this machine; with --remote the far gateway works on its own keys file"
+                        .into(),
+                )
+            }
+            Some(remote) => Gateway::remote(remote),
+            None => Gateway::local(o.state_dir()?, o.keys.clone()),
+        };
+        Ok(match cloudflare::settings(o, env) {
+            Ok(settings) => gateway.with_cloudflare(settings, Arc::new(cloudflare::Curl::default())),
+            Err(e) => Gateway { cloudflare_note: Some(e), ..gateway },
+        })
+    }
+
+    /// The Cloudflare settings (none: not set up) and how the calls reach the API.
+    pub fn with_cloudflare(self, settings: Option<Settings>, transport: Arc<dyn Transport>) -> Gateway {
+        let cloudflare_note = settings.is_none().then(|| cloudflare::HOW_TO_ENABLE.to_string());
+        Gateway { cloudflare: settings, cloudflare_note, transport, ..self }
+    }
+
+    /// A remote gateway's ssh session is started now, so that a mistake is found at once (a
+    /// local gateway has nothing to connect). The far side's version.
+    pub fn connect(&self) -> Result<Option<String>> {
+        self.link.connect().map_err(Error::link)
+    }
+
+    /// Ends a remote gateway's ssh session; the next call starts it again.
+    pub fn close(&self) {
+        self.link.close();
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.state_dir.is_none()
+    }
+
+    /// Where the panel points.
+    pub fn location(&self) -> Location {
+        Location {
+            remote: self.link.host().map(str::to_string),
+            state_dir: self.state_dir.as_ref().map(|d| d.display().to_string()),
+            keys_file: self.keys.as_ref().map(|k| k.display().to_string()),
+            cloudflare: self.cloudflare.as_ref().map(|s| CloudflareInfo {
+                zone: s.zone.clone(),
+                host: s.host.clone(),
+                api: s.api.clone(),
+            }),
+            cloudflare_note: self.cloudflare_note.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    fn call(&self, request: Value) -> Result<Value> {
+        self.link.call(request).map_err(Error::link)
+    }
+
+    /// The gateway's status. It never fails: a gateway that does not answer is a status too.
+    pub fn status(&self) -> Status {
+        match self.link.call(json!({"cmd": "status"})) {
+            Ok(v) => Status { conn: Conn::Up, problem: None, gateway: Some(Running::of(&v)) },
+            Err(e) => {
+                let conn = if e.starts_with(crate::remote::PREFIX) {
+                    Conn::Unreachable
+                } else if not_running(&e) {
+                    Conn::NotRunning
+                } else {
+                    Conn::Refused
+                };
+                Status { conn, problem: Some(e), gateway: None }
+            }
+        }
+    }
+
+    /// The runs in progress.
+    pub fn runs(&self) -> Result<Vec<Run>> {
+        let v = self.call(json!({"cmd": "status"}))?;
+        Ok(v["runs"].as_array().into_iter().flatten().map(Run::of).collect())
+    }
+
+    /// Cancels one run (its client gets an error; a waiting one is ended).
+    pub fn cancel_run(&self, id: &str, confirm: bool) -> Result<()> {
+        if !confirm {
+            return Err(Error::confirm(format!(
+                "Cancel run {id}? Its CLI process is ended now and its client gets an error instead of the rest \
+                 of the answer."
+            )));
+        }
+        self.call(json!({"cmd": "cancel", "run": id})).map(|_| ())
+    }
+
+    /// Ends the runs that wait for tool results: one (by id), or all of them. How many.
+    pub fn end_waiting(&self, id: Option<&str>, confirm: bool) -> Result<u64> {
+        if !confirm {
+            return Err(Error::confirm(match id {
+                Some(id) => format!(
+                    "End run {id}, which waits for its client's tool results? If the client sends them after all, \
+                     its conversation goes on in a fresh run."
+                ),
+                None => "End every run that waits for tool results? A client that sends its results after all goes \
+                         on in a fresh run."
+                    .to_string(),
+            }));
+        }
+        Ok(self.call(json!({"cmd": "evict", "run": id}))?["evicted"].as_u64().unwrap_or(0))
+    }
+
+    /// Drains (new runs are refused with 503, follow-ups of running ones go on) or stops draining.
+    pub fn drain(&self, on: bool, confirm: bool) -> Result<bool> {
+        if on && !confirm {
+            return Err(Error::confirm(
+                "Drain the gateway? New runs are refused with 503 until draining is switched off again; the tool \
+                 results of runs in progress are still taken.",
+            ));
+        }
+        Ok(self.call(json!({"cmd": "drain", "on": on}))?["draining"] == true)
+    }
+
+    /// The keys file a local panel works on: the one named, else the one the running gateway
+    /// uses, else the default.
+    fn keys_path(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.keys {
+            return Ok(path.clone());
+        }
+        if let Ok(v) = self.link.call(json!({"cmd": "status"})) {
+            if let Some(file) = v["keys"]["file"].as_str() {
+                return Ok(PathBuf::from(file));
+            }
+        }
+        self.default_keys.clone().ok_or_else(|| Error::invalid("no keys file: give --keys"))
+    }
+
+    /// Asks a local running gateway to read the keys file now; what to say about it.
+    fn reload(&self) -> &'static str {
+        match self.link.call(json!({"cmd": "reload"})) {
+            Ok(_) => " The running gateway has read the keys file again.",
+            Err(_) => " No gateway answered; a running one reads the keys file again within seconds.",
+        }
+    }
+
+    /// The named keys.
+    pub fn keys(&self) -> Result<KeyList> {
+        if self.is_remote() {
+            let v = self.call(json!({"cmd": "keys"}))?;
+            let keys = v["keys"].as_array().into_iter().flatten().map(Key::of).collect();
+            return Ok(KeyList { file: v["file"].as_str().map(str::to_string), from_gateway: true, keys });
+        }
+        let path = self.keys_path()?;
+        let file = KeyFile::load(&path).map_err(Error::failed)?;
+        let keys = file.keys.iter().map(|k| Key::of(&crate::ctl::key_json(k))).collect();
+        Ok(KeyList { file: Some(path.display().to_string()), from_gateway: false, keys })
+    }
+
+    /// Makes a key. The key is in the answer, once.
+    pub fn create_key(&self, new: &NewKey) -> Result<MadeKey> {
+        let label = new.label.trim();
+        if !keys::valid_label(label) {
+            return Err(Error::invalid("a label is 1 to 64 letters, digits, spaces, '.', '_', '-' or '@'"));
+        }
+        if new.expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+            return Err(Error::invalid("the expiry is 1 to 3650 days"));
+        }
+        if new.max_runs.is_some_and(|n| !(1..=1024).contains(&n)) {
+            return Err(Error::invalid("max runs is 1 to 1024"));
+        }
+        let clean = |list: &Option<Vec<String>>| -> Option<Vec<String>> {
+            list.as_ref().map(|l| l.iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        };
+        let (models, routes) = (clean(&new.models), clean(&new.routes));
+        if models.as_ref().is_some_and(|m| m.is_empty() || !m.iter().all(|m| crate::config::valid_model_name(m))) {
+            return Err(Error::invalid("models are model names, like haiku or sonnet"));
+        }
+        if routes.as_ref().is_some_and(|r| r.is_empty() || r.iter().any(|r| !keys::ROUTES.contains(&r.as_str()))) {
+            return Err(Error::invalid("routes are chat, responses, completions and messages"));
+        }
+        if self.is_remote() {
+            // The far side takes the label and the options as one line, as `keys new` would.
+            if label.split_whitespace().count() != 1 {
+                return Err(Error::invalid("a key of a gateway on another machine takes a label without spaces"));
+            }
+            let mut line = label.to_string();
+            if let Some(d) = new.expires_days {
+                line += &format!(" --expires {d}");
+            }
+            if let Some(n) = new.max_runs {
+                line += &format!(" --max-runs {n}");
+            }
+            if let Some(m) = &models {
+                line += &format!(" --models {}", m.join(","));
+            }
+            if let Some(r) = &routes {
+                line += &format!(" --routes {}", r.join(","));
+            }
+            let v = self.call(json!({"cmd": "key_new", "line": line}))?;
+            let key = v["key"]
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| Error::failed("the gateway's answer holds no key"))?;
+            let host = self.link.host().unwrap_or("the other machine");
+            return Ok(MadeKey {
+                key: key.to_string(),
+                label: v["label"].as_str().unwrap_or(label).to_string(),
+                expires: new.expires_days.map(|d| keys::now() + d * 86_400),
+                note: format!(
+                    "It is shown only now and kept only as a hash in the keys file of the gateway on {host}, which \
+                     uses it from now on."
+                ),
+            });
+        }
+        let path = self.keys_path()?;
+        let options = KeyOptions {
+            expires: new.expires_days.map(|d| keys::now() + d * 86_400),
+            max_runs: new.max_runs.map(|n| n as usize),
+            models,
+            routes,
+        };
+        let (secret, record) = keys::update(&path, |f| f.generate(label, options)).map_err(Error::invalid)?;
+        Ok(MadeKey {
+            key: secret.expose().to_string(),
+            label: record.label,
+            expires: record.expires,
+            note: format!("It is shown only now and kept only as a hash in {}.{}", path.display(), self.reload()),
+        })
+    }
+
+    /// Revokes a key, by label or id (an id wins). Its runs go on; its next request is refused.
+    pub fn revoke_key(&self, name: &str, confirm: bool) -> Result<KeyChange> {
+        if !confirm {
+            return Err(Error::confirm(format!(
+                "Revoke the key {name}? Every client that uses it is refused from its next request on. Runs it \
+                 started go on. This cannot be undone: the client needs a new key."
+            )));
+        }
+        if self.is_remote() {
+            let v = self.call(json!({"cmd": "key_revoke", "name": name}))?;
+            return Ok(KeyChange {
+                note: format!(
+                    "revoked {} ({}); its runs go on, its next request is refused",
+                    v["label"].as_str().unwrap_or(""),
+                    v["id"].as_str().unwrap_or("")
+                ),
+            });
+        }
+        let path = self.keys_path()?;
+        let record = keys::update(&path, |f| f.revoke(name)).map_err(Error::invalid)?;
+        Ok(KeyChange {
+            note: format!(
+                "revoked {} ({}); its runs go on, its next request is refused.{}",
+                record.label,
+                record.id,
+                self.reload()
+            ),
+        })
+    }
+
+    /// A new key for a label, the old one revoked and the limits kept. `expires_days` gives it a
+    /// new expiry (needed for a key that has expired). The new key is in the answer, once.
+    pub fn rotate_key(&self, name: &str, expires_days: Option<u64>, confirm: bool) -> Result<MadeKey> {
+        if expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+            return Err(Error::invalid("the expiry is 1 to 3650 days"));
+        }
+        if !confirm {
+            return Err(Error::confirm(format!(
+                "Rotate the key {name}? A new key is made with the same label and limits and shown once; the old \
+                 key is revoked at once, so every client that uses it is refused until it is given the new one."
+            )));
+        }
+        if self.is_remote() {
+            let v = self.call(json!({"cmd": "key_rotate", "name": name, "expires_days": expires_days}))?;
+            let key = v["key"]
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| Error::failed("the gateway's answer holds no key"))?;
+            let host = self.link.host().unwrap_or("the other machine");
+            return Ok(MadeKey {
+                key: key.to_string(),
+                label: v["label"].as_str().unwrap_or(name).to_string(),
+                expires: v["expires"].as_u64(),
+                note: format!(
+                    "The old key is revoked. The new one is shown only now and kept only as a hash in the keys file \
+                     of the gateway on {host}."
+                ),
+            });
+        }
+        let path = self.keys_path()?;
+        let expires = expires_days.map(|d| keys::now() + d * 86_400);
+        let (secret, record) = keys::update(&path, |f| f.rotate(name, expires)).map_err(Error::invalid)?;
+        Ok(MadeKey {
+            key: secret.expose().to_string(),
+            label: record.label,
+            expires: record.expires,
+            note: format!(
+                "The old key is revoked. The new one is shown only now and kept only as a hash in {}.{}",
+                path.display(),
+                self.reload()
+            ),
+        })
+    }
+
+    /// Takes the revoked keys out of the file.
+    pub fn prune_keys(&self, confirm: bool) -> Result<KeyChange> {
+        if !confirm {
+            return Err(Error::confirm(
+                "Remove the revoked keys from the keys file? They are refused already; afterwards the list no longer \
+                 shows them.",
+            ));
+        }
+        if self.is_remote() {
+            let v = self.call(json!({"cmd": "key_prune"}))?;
+            return Ok(KeyChange { note: format!("removed {} revoked keys", v["removed"].as_u64().unwrap_or(0)) });
+        }
+        let path = self.keys_path()?;
+        let removed = keys::update(&path, |f| Ok(f.prune())).map_err(Error::failed)?;
+        Ok(KeyChange { note: format!("removed {removed} revoked keys from {}.{}", path.display(), self.reload()) })
+    }
+
+    /// The usage of today and the `days - 1` days before it (UTC), 1 to 400. When no gateway
+    /// answers, a local panel reads the usage file.
+    pub fn usage(&self, days: u64) -> Result<Usage> {
+        let days = days.clamp(1, 400);
+        match self.link.call(json!({"cmd": "usage", "days": days})) {
+            Ok(v) => Ok(Usage::of(&v["usage"], true)),
+            Err(e) => match &self.state_dir {
+                Some(dir) if not_running(&e) => {
+                    let (history, _) = crate::usage::History::load(&dir.join("usage.json"));
+                    Ok(Usage::of(&history.summary(days as usize, keys::now()), false))
+                }
+                _ => Err(Error::link(e)),
+            },
+        }
+    }
+
+    /// The tunnel switch.
+    pub fn public(&self) -> Result<Public> {
+        Ok(Public::of(&self.call(json!({"cmd": "public"}))?["public"]))
+    }
+
+    /// Switches public access. Off asks first; `cancel_public` also ends the runs that came in
+    /// through the tunnel.
+    pub fn set_public(&self, on: bool, cancel_public: bool, confirm: bool) -> Result<PublicChange> {
+        if on && cancel_public {
+            return Err(Error::invalid("cancelling the public runs goes with switching public access off"));
+        }
+        if !on && !confirm {
+            let p = self.public()?;
+            if !p.configured {
+                return Err(Error::invalid(format!(
+                    "{}: nothing is public, so the switch has no effect",
+                    crate::public::NOT_CONFIGURED
+                )));
+            }
+            let runs = match (p.runs, cancel_public) {
+                (0, _) => String::new(),
+                (n, true) => format!(" The {n} runs that came in through the tunnel are cancelled now."),
+                (n, false) => format!(
+                    " The {n} runs that came in through the tunnel are not ended: they finish, or wait for tool \
+                     results that can no longer come."
+                ),
+            };
+            return Err(Error::confirm(format!(
+                "Switch public access off? Every request that comes through the tunnel (through {}) is refused with \
+                 503 until it is switched on again; the LAN and this machine are not touched, and the tunnel itself \
+                 keeps running.{runs}",
+                p.trusted_proxies.join(", ")
+            )));
+        }
+        let v = self.call(json!({"cmd": "set_public", "on": on, "cancel_public": cancel_public}))?;
+        let public = Public::of(&v["public"]);
+        let cancelled = v["cancelled"].as_u64().unwrap_or(0);
+        let note = if on {
+            "public access ON: public requests are let in again".to_string()
+        } else {
+            format!("public access OFF: public requests are refused; {cancelled} public runs cancelled")
+        };
+        Ok(PublicChange { public, cancelled, note })
+    }
+
+    /// Who came through the tunnel lately, each address marked with what blocks it at Cloudflare
+    /// as last read there (by [`Gateway::firewall`] or a change); this call does not ask Cloudflare.
+    pub fn recent(&self) -> Result<Recent> {
+        let v = self.link.call(json!({"cmd": "recent"})).map_err(|e| {
+            if e == "unknown command" {
+                Error::failed("this gateway is older than the panel and does not report recent addresses")
+            } else {
+                Error::link(e)
+            }
+        })?;
+        let snapshot = self.seen.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
+        let covering = |address: &str, nets: &[Net]| -> Option<String> {
+            let net = Net::parse(address).ok()?;
+            nets.iter().find(|b| b.contains(&net)).map(ToString::to_string)
+        };
+        let blocked = snapshot.as_ref().map(|s| s.nets().to_vec()).unwrap_or_default();
+        let visitors: Vec<Visitor> = v["recent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let address = r["address"].as_str().unwrap_or("").to_string();
+                Visitor {
+                    blocked_by: covering(&address, &blocked),
+                    count: r["count"].as_u64().unwrap_or(0),
+                    denied: r["denied"].as_u64().unwrap_or(0),
+                    first: r["first"].as_u64().unwrap_or(0),
+                    last: r["last"].as_u64().unwrap_or(0),
+                    key: r["key"].as_str().unwrap_or("").to_string(),
+                    locked: r["locked"] == true,
+                    proxy: r["proxy"] == true,
+                    address,
+                }
+            })
+            .collect();
+        let configured = v["configured"] == true;
+        let note = if !configured {
+            Some(format!("{}: no request is public, so there are no addresses to show", crate::public::NOT_CONFIGURED))
+        } else if visitors.is_empty() {
+            Some("no public request has come through the trusted proxy since the gateway started".to_string())
+        } else {
+            None
+        };
+        Ok(Recent {
+            configured,
+            max: v["max"].as_u64().unwrap_or(0),
+            now: v["now"].as_u64().unwrap_or(0),
+            visitors,
+            note,
+        })
+    }
+
+    /// The gateway's log lines after line `after` (0: its last ones), at most 500.
+    pub fn log(&self, after: u64) -> Result<LogLines> {
+        let v = self.call(json!({"cmd": "logs", "after": after}))?;
+        let lines = v["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| Some(LogLine { n: l[0].as_u64()?, text: l[1].as_str()?.to_string() }))
+            .collect();
+        Ok(LogLines { lines })
+    }
+
+    fn settings(&self) -> Result<&Settings> {
+        self.cloudflare.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotSetUp,
+                format!(
+                    "Cloudflare is not set up: {}",
+                    self.cloudflare_note.as_deref().unwrap_or(cloudflare::HOW_TO_ENABLE)
+                ),
+            )
+        })
+    }
+
+    fn remember(&self, snapshot: &Snapshot) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).snapshot = Some(snapshot.clone());
+    }
+
+    fn firewall_of(&self, settings: &Settings, snapshot: &Snapshot, note: Option<String>) -> Firewall {
+        self.remember(snapshot);
+        Firewall {
+            zone: settings.zone.clone(),
+            host: settings.host.clone(),
+            block: RuleView::of(&snapshot.rule),
+            other_rules: snapshot.others,
+            note,
+        }
+    }
+
+    /// What Cloudflare holds of the gateway's (its block list), read from there.
+    pub fn firewall(&self) -> Result<Firewall> {
+        let settings = self.settings()?;
+        let snapshot = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
+        Ok(self.firewall_of(settings, &snapshot, None))
+    }
+
+    /// Blocks (`block`) or unblocks an address or a CIDR at Cloudflare. Without `confirm` the
+    /// error's message is exactly what will change. `overwrite`: a rule that was changed by hand
+    /// is replaced (only for a block). What comes back is what Cloudflare holds afterwards, read
+    /// from it.
+    pub fn change_block(&self, address: &str, block: bool, overwrite: bool, confirm: bool) -> Result<Firewall> {
+        if overwrite && !block {
+            return Err(Error::invalid("an unblock never replaces a rule that was changed by hand"));
+        }
+        let net = Net::parse(address).map_err(Error::invalid)?;
+        let settings = self.settings()?;
+        if !confirm {
+            let before = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
+            self.remember(&before);
+            let after = cloudflare::plan(&before, net, block, overwrite, &settings.host).map_err(Error::invalid)?;
+            return Err(Error::confirm(cloudflare::sentence(&before, net, block, &after, settings)));
+        }
+        let now = cloudflare::change(self.transport.as_ref(), settings, net, block, overwrite).map_err(|e| {
+            let fresh = cloudflare::read(self.transport.as_ref(), settings);
+            if let Ok(fresh) = fresh {
+                self.remember(&fresh);
+            }
+            Error::failed(e)
+        })?;
+        let count = now.nets().len();
+        let note = format!(
+            "{} {net} at Cloudflare, which now holds {count} blocked {}",
+            if block { "blocked" } else { "unblocked" },
+            if count == 1 { "address" } else { "addresses" }
+        );
+        Ok(self.firewall_of(settings, &now, Some(note)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

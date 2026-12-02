@@ -27,6 +27,7 @@ pub mod log;
 pub mod mcp;
 pub mod migrate;
 pub mod openai;
+pub mod panel;
 pub mod public;
 pub mod recent;
 pub mod remote;

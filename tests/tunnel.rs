@@ -7,7 +7,6 @@
 
 mod support;
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,26 +16,6 @@ use support::*;
 const PROXY: &str = "127.0.0.2";
 const DIRECT: &str = "127.0.0.1";
 const OFF: &str = "public access is switched off";
-
-/// One request from the given local address. `headers`: whole header lines, each ending `\r\n`.
-fn from(source: &str, addr: SocketAddr, method: &str, path: &str, headers: &str, body: Option<&str>) -> Resp {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(async {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
-        let mut stream = socket.connect(addr).await.unwrap();
-        let body = body.unwrap_or("");
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut raw = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut raw)).await;
-        parse_response(&raw)
-    })
-}
 
 fn bearer(key: &str) -> String {
     format!("Authorization: Bearer {key}\r\n")
