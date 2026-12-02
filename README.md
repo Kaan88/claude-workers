@@ -664,6 +664,12 @@ same way). A conversation of several turns begins with the bridge's own words an
     `prompt_cache_retention`, `safety_identifier`, `user`, `max_tool_calls`, `text.verbosity`,
     `stream_options` and Codex's `client_metadata` are accepted and not used, as are an item's
     `id` and `status`.
+  - The response object has the API's other fields too, none of them taken from the request:
+    `background: false`, `completed_at` (when the answer was complete; `null` before, and for
+    an answer that is `incomplete` or `failed`), `service_tier` (`auto` until the service has
+    named its tier, then `default` or `priority`), `top_logprobs: 0`, and `max_tool_calls`,
+    `prompt_cache_key`, `safety_identifier`, `user`, `temperature` and `top_p` as `null` (not
+    used, whatever the request said).
   - The response object repeats `instructions`, `tools`, `tool_choice`, `max_output_tokens`,
     `text` and `metadata`, as the API does (three times in a stream). It repeats them as the
     bridge read them, within its limits, not as they came: each tool as its name, description,

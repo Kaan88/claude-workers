@@ -9,6 +9,7 @@
 
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -443,6 +444,21 @@ impl Writer {
         };
         v.insert("incomplete_details".into(), incomplete.unwrap_or(Value::Null));
         v.insert("usage".into(), usage.map(usage_json).unwrap_or(Value::Null));
+        // The rest of what the API's response object has. None of it is taken from the request:
+        // the bridge runs nothing in the background, keeps no cache key, user or safety
+        // identifier, counts no tool calls and gives no logprobs.
+        v.insert("background".into(), json!(false));
+        v.insert("max_tool_calls".into(), Value::Null);
+        v.insert("prompt_cache_key".into(), Value::Null);
+        v.insert("safety_identifier".into(), Value::Null);
+        v.insert("top_logprobs".into(), json!(0));
+        v.insert("user".into(), Value::Null);
+        // When the answer was complete: now, as this is written at its end.
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(self.created);
+        v.insert("completed_at".into(), if status == "completed" { json!(now()) } else { Value::Null });
+        // `auto`, as the API says while it has not chosen; then the tier the service named.
+        let tier = usage.and_then(|u| u.tier.openai()).unwrap_or("auto");
+        v.insert("service_tier".into(), json!(tier));
         Value::Object(v)
     }
 
@@ -759,6 +775,24 @@ mod tests {
         assert_eq!(seqs, (0..14).collect::<Vec<u64>>());
         let done = &data[13]["response"];
         assert_eq!(done["status"], "completed");
+        // The fields of the API's response object that the bridge has nothing to say in.
+        let started = &data[0]["response"];
+        assert_eq!((&started["completed_at"], &started["service_tier"]), (&Value::Null, &json!("auto")));
+        assert!(done["completed_at"].as_u64().is_some_and(|at| at >= 1));
+        for (field, value) in [
+            ("background", json!(false)),
+            ("top_logprobs", json!(0)),
+            ("user", Value::Null),
+            ("max_tool_calls", Value::Null),
+            ("prompt_cache_key", Value::Null),
+            ("safety_identifier", Value::Null),
+        ] {
+            assert_eq!(done[field], value, "{field}");
+            assert!(done.as_object().unwrap().contains_key(field), "{field}");
+        }
+        let named = Usage { tier: crate::stream::Tier::Standard, ..usage };
+        let mut w2 = Writer::new("resp_abc".into(), "haiku".into(), 1, Echo::default());
+        assert_eq!(w2.whole("x", &[], &named, &Finish::Stop)["service_tier"], "default");
         assert_eq!(done["output"][0]["content"][0]["text"], "Hello");
         assert_eq!(done["output"][1]["call_id"], "call_1");
         assert_eq!(done["usage"]["input_tokens"], 7);
