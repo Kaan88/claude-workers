@@ -1091,9 +1091,8 @@ pub async fn run(config: Config) -> Result<(), String> {
     if stale > 0 {
         log::line(format_args!("removed {stale} run directories left by an earlier bridge"));
     }
-    // The CLI must give up on a tool call later than the bridge does, so that a run always ends
-    // through the bridge's own limit.
-    let mcp_timeout = limits.followup_timeout + Duration::from_secs(15);
+    // As the limit is at the start; each run sets it again from the limit as it is then.
+    let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
     let (stop_tx, stop_rx) = watch::channel(false);
     let max_runs = limits.max_runs;

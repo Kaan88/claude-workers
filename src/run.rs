@@ -765,6 +765,9 @@ pub async fn start(
     // large one is "as much as you need" and not enforced.
     let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
     command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
+    // From the limit as it is now, not as it was when the bridge started: a run parks for the
+    // `--followup-timeout` in force, and its CLI must not give up on the call before that.
+    command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 

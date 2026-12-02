@@ -2562,3 +2562,33 @@ fn a_cancelled_run_says_so_and_is_not_to_be_retried() {
     assert_eq!(bridge.log().matches("run ended:").count(), 3, "{}", bridge.log());
     assert_eq!(bridge.log().matches("run ended: cancelled by the operator").count(), 3);
 }
+
+/// `followup-timeout` changed while the bridge runs reaches the CLI of the next run: its own
+/// limit for a tool call stays 15 s above the bridge's, so a longer wait is not cut by the CLI.
+#[test]
+fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
+    let bridge = Bridge::start(plain_script(), &["--followup-timeout", "100"], None);
+    let hello = json!({"model": "haiku", "messages": [user("Say hello")]});
+    let timeouts = |bridge: &Bridge| {
+        let mut seen: Vec<String> =
+            bridge.records().iter().map(|r| r["mcp_tool_timeout"].as_str().unwrap().to_string()).collect();
+        seen.sort();
+        seen
+    };
+    assert_eq!(bridge.chat(None, &hello).status, 200);
+    bridge.assert_no_cli_left();
+    assert_eq!(timeouts(&bridge), ["115000"]);
+    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    admin.call(json!({"cmd": "set", "name": "followup-timeout", "value": "7200"})).unwrap();
+    assert_eq!(bridge.chat(None, &hello).status, 200);
+    bridge.assert_no_cli_left();
+    // (One record when the second CLI got the first one's process id.)
+    assert_eq!(timeouts(&bridge).last().map(String::as_str), Some("7215000"));
+    assert!(bridge.records().iter().all(|r| r["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| *n == "MCP_TOOL_TIMEOUT")
+        .count()
+        == 1));
+}

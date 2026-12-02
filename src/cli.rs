@@ -112,6 +112,12 @@ const PASSED_ON: &[&str] = &[
     "USERNAME",
 ];
 
+/// The CLI's own limit for a tool call (`MCP_TOOL_TIMEOUT`): later than the bridge gives up on
+/// the app's results, so that a run always ends through the bridge's own limit.
+pub fn mcp_tool_timeout(followup_timeout: Duration) -> Duration {
+    followup_timeout + Duration::from_secs(15)
+}
+
 /// The child's whole environment. `source` reads the bridge's own environment.
 pub fn child_env(
     source: &dyn Fn(&str) -> Option<OsString>,
