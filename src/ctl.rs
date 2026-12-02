@@ -1,6 +1,9 @@
-//! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `tui` and `migrate`.
+//! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `public`, `recent`,
+//! `blocked`, `block`, `unblock`, `tui`, `admin-stdio` and `migrate`.
 //!
-//! `status` asks the running gateway over the admin channel. `keys` works on the keys file
+//! `status` asks the running gateway over the admin channel (with `--remote`, the gateway of
+//! another machine, through ssh: see `remote`). `blocked`, `block` and `unblock` talk to
+//! Cloudflare from this process (see `cloudflare`); the gateway has no part in them. `keys` works on the keys file
 //! directly (a running gateway reads it again within seconds, and is asked to at once when it
 //! answers), so keys can be made before the gateway first starts. `usage` asks the running
 //! gateway and reads the usage file when none runs.

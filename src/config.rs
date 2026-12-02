@@ -30,8 +30,9 @@ USAGE
     model-gateway keygen                   print a fresh random key (for a --key-file)
     model-gateway systemd-unit [OPTIONS]   print a systemd user unit that serves with them
     model-gateway check [OPTIONS]          check the options and print the config they make
-    model-gateway tui [--state-dir <dir>] [--keys <path>]
-                                           the terminal panel: status, usage, keys, control, health
+    model-gateway tui [--state-dir <dir>] [--keys <path>] [--no-color] [--ascii] [--no-mouse]
+                                           the terminal panel: overview, runs, keys, usage,
+                                           tunnel (with blocking at Cloudflare), settings, log
     model-gateway status [--state-dir <dir>] [--json]
     model-gateway usage [--state-dir <dir>] [--days <n>] [--json]
     model-gateway public [status | on | off [--cancel]] [--state-dir <dir>]
@@ -49,6 +50,40 @@ USAGE
                                            changed keys file within seconds. A key without
                                            --max-runs may have half of the gateway's --max-runs
                                            at once (at least 1). A key is kweb_<id>_<secret>.
+    model-gateway recent [--json]          the client addresses of the last public requests
+                                           (kept in memory only; gone at a restart)
+    model-gateway blocked [--json]         the addresses blocked at Cloudflare for the gateway's
+                                           hostname, read from Cloudflare
+    model-gateway block <address> [--yes] [--overwrite]
+    model-gateway unblock <address> [--yes]
+                                           block or unblock an IPv4 or IPv6 address or a CIDR at
+                                           Cloudflare: one rule of the gateway's own among the
+                                           zone's custom rules; no other rule is touched. They
+                                           say what will change and ask; --yes does not ask.
+                                           They need --cloudflare-zone <zone id>,
+                                           --cloudflare-host <public hostname> and
+                                           --cloudflare-token-file <file> (or the variable
+                                           MODEL_GATEWAY_CF_TOKEN); the call is made from this
+                                           machine with the system's curl.
+    Options of tui, status, usage, keys, public and recent:
+      --remote <[user@]host>               the gateway on another machine, through ssh (key
+                                           authentication; it never asks). Nothing is opened to
+                                           the network: ssh runs `model-gateway admin-stdio`
+                                           there, which relays the admin channel.
+      --remote-command <path>              the gateway's program on the far side when it is not
+                                           on the PATH of a non-login ssh command, for example
+                                           ~/.local/bin/model-gateway
+      --remote-state-dir <dir>             the far gateway's state directory
+      --ssh-option <Name=value>            passed to ssh as -o (repeatable)
+      --ssh-program <path>                 another ssh than `ssh`
+      --local                              this machine's gateway, whatever the config file says
+      --config <file>                      the operator's config file [default: operator.conf
+                                           beside the keys file, when it is there]: these
+                                           options and the Cloudflare ones, one `name = value`
+                                           per line
+    model-gateway admin-stdio [--state-dir <dir>]
+                                           the far end of --remote: relays the admin channel on
+                                           standard input and output; not run from a terminal
     model-gateway migrate [--apply] [--force]
                                            move an installation made under the old name
                                            (kweb-bridge) to this one: the config and state
@@ -224,7 +259,8 @@ pub enum Command {
     Unit(Box<Config>, Vec<OsString>),
     /// Check the options and print the config they make (no secret is printed).
     Check(Box<Config>),
-    /// `tui`, `status`, `usage`, `keys`, `public` or `migrate`, with the arguments after it (see `ctl`).
+    /// An operator command (`tui`, `status`, `usage`, `keys`, `public`, `recent`, `blocked`, `block`,
+    /// `unblock`, `admin-stdio` or `migrate`), with the arguments after it (see `ctl`).
     Ctl(String, Vec<OsString>),
     Keygen,
     Help,
