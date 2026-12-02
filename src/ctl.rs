@@ -1,4 +1,4 @@
-//! The operator's commands: `model-gateway status`, `usage`, `keys ...` and `tui`.
+//! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `tui` and `migrate`.
 //!
 //! `status` asks the running gateway over the admin channel. `keys` works on the keys file
 //! directly (a running gateway reads it again within seconds, and is asked to at once when it
@@ -89,13 +89,17 @@ impl Opts {
 
 /// Runs an operator command; what it prints goes to standard output, errors to standard error.
 pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
-    let result = parse_opts(args).and_then(|o| match sub {
-        "status" => status(&o),
-        "usage" => usage(&o),
-        "keys" => keys(&o),
-        "public" => public(&o),
-        "tui" => crate::tui::run(&o),
-        _ => Err("unknown command".into()),
+    // `migrate` has options of its own (see `migrate`).
+    let migrate = (sub == "migrate").then(|| crate::migrate::command(args.clone()));
+    let result = migrate.unwrap_or_else(|| {
+        parse_opts(args).and_then(|o| match sub {
+            "status" => status(&o),
+            "usage" => usage(&o),
+            "keys" => keys(&o),
+            "public" => public(&o),
+            "tui" => crate::tui::run(&o),
+            _ => Err("unknown command".into()),
+        })
     });
     match result {
         Ok(text) => {

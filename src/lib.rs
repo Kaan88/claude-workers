@@ -24,6 +24,7 @@ pub mod image;
 pub mod keys;
 pub mod log;
 pub mod mcp;
+pub mod migrate;
 pub mod openai;
 pub mod public;
 pub mod responses;

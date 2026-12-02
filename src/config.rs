@@ -49,6 +49,11 @@ USAGE
                                            changed keys file within seconds. A key without
                                            --max-runs may have half of the gateway's --max-runs
                                            at once (at least 1). A key is kweb_<id>_<secret>.
+    model-gateway migrate [--apply] [--force]
+                                           move an installation made under the old name
+                                           (kweb-bridge) to this one: the config and state
+                                           folders and the systemd user unit. Without --apply it
+                                           only prints what it would do. See README.md.
 
 A client is set to an OpenAI-compatible or an Anthropic service with the address
 http://<host>:<port>/v1 (an Anthropic SDK takes it without the /v1) and the key.
@@ -219,7 +224,7 @@ pub enum Command {
     Unit(Box<Config>, Vec<OsString>),
     /// Check the options and print the config they make (no secret is printed).
     Check(Box<Config>),
-    /// `tui`, `status`, `usage`, `keys` or `public`, with the arguments after it (see `ctl`).
+    /// `tui`, `status`, `usage`, `keys`, `public` or `migrate`, with the arguments after it (see `ctl`).
     Ctl(String, Vec<OsString>),
     Keygen,
     Help,
@@ -473,7 +478,7 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
         Some("keygen") => {
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
         }
-        Some(sub @ ("tui" | "status" | "usage" | "keys" | "public")) => {
+        Some(sub @ ("tui" | "status" | "usage" | "keys" | "public" | "migrate")) => {
             let sub = sub.to_string();
             args.remove(0);
             return Ok(Command::Ctl(sub, args));
