@@ -132,6 +132,7 @@ fn cloudflare_is_asked_with_the_exact_change_and_marks_the_recent_addresses() {
         token: crate::secret::Secret::new("test-token-AbCdEf0123456789_not-real-0000".into()),
         zone: "0123456789abcdef0123456789abcdef".into(),
         host: "gateway.example.org".into(),
+        account: None,
         api: cloudflare::API.into(),
     };
     let rule = json!({"id": "x1", "action": "block", "enabled": true, "description": cloudflare::DESCRIPTION,

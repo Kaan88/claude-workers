@@ -526,6 +526,8 @@ pub struct Location {
     pub cloudflare: Option<CloudflareInfo>,
     /// Why Cloudflare is not set up, or how to set it up.
     pub cloudflare_note: Option<String>,
+    /// Where an Access application is saved before its policies are changed.
+    pub backup_dir: Option<String>,
     /// This panel's version.
     pub version: String,
 }
@@ -534,6 +536,8 @@ pub struct Location {
 pub struct CloudflareInfo {
     pub zone: String,
     pub host: String,
+    /// The account, for Cloudflare Access; none when it is not given.
+    pub account: Option<String>,
     /// The API's base URL (Cloudflare's own unless a test names another).
     pub api: String,
 }

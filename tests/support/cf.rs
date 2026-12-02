@@ -1,6 +1,6 @@
-//! A Cloudflare zone of the tests' own making: the few calls of the Rulesets API that the
-//! gateway uses, answered as Cloudflare answers them, in memory. Nothing here talks to
-//! Cloudflare.
+//! A Cloudflare zone of the tests' own making: the few calls of the Rulesets API and of the
+//! Access API that the gateway uses, answered as Cloudflare answers them, in memory. Nothing
+//! here talks to Cloudflare.
 //!
 //! It is used two ways: straight through the gateway's `Transport` trait, and behind a tiny
 //! HTTP server on 127.0.0.1 for the tests that run the real `curl`.
@@ -17,6 +17,13 @@ pub const ZONE: &str = "0123456789abcdef0123456789abcdef";
 pub const TOKEN: &str = "test-token-AbCdEf0123456789_not-real-0000";
 pub const HOST: &str = "gateway.example.org";
 pub const RULESET: &str = "aaaabbbbccccddddeeeeffff00001111";
+pub const ACCOUNT: &str = "fedcba9876543210fedcba9876543210";
+/// The gateway's Access application, and the account's reusable policies.
+pub const APP: &str = "73ded50f-519a-43d8-bc7f-7e5c963a8389";
+pub const IPS: &str = "1b2c3d4e-0000-4000-8000-00000000a001";
+pub const EVERYONE: &str = "1b2c3d4e-0000-4000-8000-00000000a002";
+pub const DENY: &str = "1b2c3d4e-0000-4000-8000-00000000a003";
+pub const OTHER_APP: &str = "99999999-519a-43d8-bc7f-000000000001";
 
 /// What the token may do, or what the zone does to every request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +45,56 @@ pub struct FakeZone {
     /// Every request it got: "METHOD path".
     pub seen: Mutex<Vec<String>>,
     next_id: Mutex<u32>,
+    /// The account's Access applications and reusable policies, as the API gives them.
+    pub apps: Mutex<Vec<Value>>,
+    pub policies: Mutex<Vec<Value>>,
+    /// What the token may do in Access (`Full`, `ReadOnly`, `Forbidden`).
+    pub access_mode: Mutex<Mode>,
+    /// The bodies of the PUTs of applications.
+    pub puts: Mutex<Vec<Value>>,
+}
+
+/// The account's reusable policies: `ips` (bypass for some addresses), `everyone` (bypass for
+/// all) and `nobody` (deny).
+pub fn reusable_policies() -> Vec<Value> {
+    vec![
+        json!({"id": IPS, "name": "ips", "decision": "bypass", "reusable": true, "app_count": 1,
+            "include": [{"ip": {"ip": "203.0.113.9/32"}}, {"ip": {"ip": "198.51.100.0/24"}}],
+            "exclude": [], "require": [], "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-11-30T03:00:00Z"}),
+        json!({"id": EVERYONE, "name": "everyone", "decision": "bypass", "reusable": true, "app_count": 0,
+            "include": [{"everyone": {}}], "exclude": [], "require": []}),
+        json!({"id": DENY, "name": "nobody", "decision": "deny", "reusable": true, "app_count": 0,
+            "include": [{"everyone": {}}], "exclude": [], "require": []}),
+    ]
+}
+
+/// A policy of the account as an application lists it: the whole policy and its precedence.
+fn in_app(policy: &Value, precedence: u64) -> Value {
+    let mut p = policy.clone();
+    p["precedence"] = json!(precedence);
+    p.as_object_mut().unwrap().remove("app_count");
+    p
+}
+
+/// The gateway's application as it is at Cloudflare: for the API's paths of the hostname, with
+/// the policy `ips`.
+pub fn gateway_app() -> Value {
+    json!({"id": APP, "uid": APP, "aud": "0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd",
+        "name": "kweb-bridge api", "type": "self_hosted", "domain": format!("{HOST}/v1"),
+        "self_hosted_domains": [format!("{HOST}/v1"), format!("{HOST}/v1/*"), format!("{HOST}/healthz"),
+            format!("{HOST}/api/hello")],
+        "destinations": [{"type": "public", "uri": format!("{HOST}/v1")}, {"type": "public", "uri": format!("{HOST}/v1/*")}],
+        "session_duration": "24h", "app_launcher_visible": false, "tags": [],
+        "created_at": "2026-02-01T10:00:00Z", "updated_at": "2026-11-01T10:00:00Z",
+        "policies": [in_app(&reusable_policies()[0], 1)]})
+}
+
+/// Another site's application in the same account: never to be touched.
+pub fn other_app() -> Value {
+    json!({"id": OTHER_APP, "uid": OTHER_APP, "aud": "ffff", "name": "shop admin", "type": "self_hosted",
+        "domain": "shop.example.org/admin", "self_hosted_domains": ["shop.example.org/admin"],
+        "created_at": "2026-02-01T10:00:00Z", "updated_at": "2026-02-01T10:00:00Z",
+        "policies": [in_app(&reusable_policies()[2], 1)]})
 }
 
 /// The other site's rule, as it is in the owner's zone: not the gateway's, never to be touched.
@@ -59,7 +116,84 @@ impl FakeZone {
             mode: Mutex::new(Mode::Full),
             seen: Mutex::default(),
             next_id: Mutex::new(1),
+            apps: Mutex::new(vec![other_app(), gateway_app()]),
+            policies: Mutex::new(reusable_policies()),
+            access_mode: Mutex::new(Mode::Full),
+            puts: Mutex::default(),
         })
+    }
+
+    /// An application of the account, by id.
+    pub fn app(&self, id: &str) -> Option<Value> {
+        self.apps.lock().unwrap().iter().find(|a| a["id"] == id).cloned()
+    }
+
+    /// The Access API: the applications and the reusable policies of the account, in pages; one
+    /// application; and its `PUT`, which takes the application whole, refuses the fields that
+    /// Cloudflare sets itself, and keeps the policies named by id (reusable ones of the account).
+    fn access(&self, method: &str, rest: &str, body: Option<&str>) -> (u16, String) {
+        match *self.access_mode.lock().unwrap() {
+            Mode::Forbidden => return Self::error(403, 10000, "Authentication error"),
+            Mode::ReadOnly if method != "GET" => return Self::error(403, 10000, "Authentication error"),
+            Mode::RateLimited => return Self::error(429, 10429, "Rate limited"),
+            _ => {}
+        }
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let page: usize =
+            query.split('&').find_map(|q| q.strip_prefix("page=")).and_then(|p| p.parse().ok()).unwrap_or(1);
+        let per: usize =
+            query.split('&').find_map(|q| q.strip_prefix("per_page=")).and_then(|p| p.parse().ok()).unwrap_or(25);
+        let paged = |all: Vec<Value>| {
+            let pages = all.len().div_ceil(per).max(1);
+            let items: Vec<Value> = all.into_iter().skip((page - 1) * per).take(per).collect();
+            let info = json!({"page": page, "per_page": per, "count": items.len(), "total_pages": pages});
+            (
+                200,
+                json!({"success": true, "errors": [], "messages": [], "result": items, "result_info": info})
+                    .to_string(),
+            )
+        };
+        let one = |v: &Value| (200, json!({"success": true, "errors": [], "messages": [], "result": v}).to_string());
+        let parts: Vec<&str> = rest.split('/').collect();
+        match (method, parts.as_slice()) {
+            ("GET", ["apps"]) => paged(self.apps.lock().unwrap().clone()),
+            ("GET", ["policies"]) => paged(self.policies.lock().unwrap().clone()),
+            ("GET", ["apps", id]) => match self.app(id) {
+                Some(app) => one(&app),
+                None => Self::error(404, 12130, "access.api.error.not_found"),
+            },
+            ("PUT", ["apps", id]) => {
+                let Some(old) = self.app(id) else { return Self::error(404, 12130, "access.api.error.not_found") };
+                let sent: Value = serde_json::from_str(body.unwrap_or("")).unwrap_or(Value::Null);
+                let Some(fields) = sent.as_object() else { return Self::error(400, 12000, "malformed body") };
+                self.puts.lock().unwrap().push(sent.clone());
+                for name in ["id", "uid", "aud", "created_at", "updated_at"] {
+                    if fields.contains_key(name) {
+                        return Self::error(400, 12000, &format!("{name} is read-only"));
+                    }
+                }
+                let reusable = self.policies.lock().unwrap().clone();
+                let mut policies = Vec::new();
+                for p in sent["policies"].as_array().cloned().unwrap_or_default() {
+                    let Some(known) = reusable.iter().find(|r| r["id"] == p["id"]) else {
+                        return Self::error(400, 12000, "policy not found");
+                    };
+                    policies.push(in_app(known, p["precedence"].as_u64().unwrap_or(1)));
+                }
+                let mut new = sent.clone();
+                for name in ["id", "uid", "aud", "created_at"] {
+                    new[name] = old[name].clone();
+                }
+                new["updated_at"] = json!("2026-12-03T12:00:00Z");
+                new["policies"] = json!(policies);
+                let mut apps = self.apps.lock().unwrap();
+                if let Some(at) = apps.iter().position(|a| a["id"] == *id) {
+                    apps[at] = new.clone();
+                }
+                one(&new)
+            }
+            _ => Self::error(405, 10405, "method not allowed for this path"),
+        }
     }
 
     /// A zone that never had a custom rule: no entrypoint ruleset.
@@ -99,6 +233,9 @@ impl FakeZone {
         self.seen.lock().unwrap().push(format!("{method} {path}"));
         if token != TOKEN {
             return Self::error(401, 10000, "Authentication error");
+        }
+        if let Some(rest) = path.strip_prefix(&format!("accounts/{ACCOUNT}/access/")) {
+            return self.access(method, rest, body);
         }
         let mode = *self.mode.lock().unwrap();
         match mode {
@@ -201,6 +338,7 @@ pub fn settings(api: &str) -> Settings {
         token: model_gateway::secret::Secret::new(TOKEN.to_string()),
         zone: ZONE.to_string(),
         host: HOST.to_string(),
+        account: Some(ACCOUNT.to_string()),
         api: api.to_string(),
     }
 }

@@ -226,6 +226,8 @@ pub struct Settings {
     pub token: Secret,
     pub zone: String,
     pub host: String,
+    /// The account's id, for Cloudflare Access (see `access`); none when it is not given.
+    pub account: Option<String>,
     /// The API's base URL, without a slash at its end.
     pub api: String,
 }
@@ -236,7 +238,7 @@ pub struct Settings {
 /// the environment variable [`TOKEN_ENV`]; never from the command line.
 pub fn settings(o: &crate::ctl::Opts, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<Settings>, String> {
     let from_env = env(TOKEN_ENV).filter(|t| !t.trim().is_empty());
-    if o.cf_zone.is_none() && o.cf_host.is_none() && o.cf_token_file.is_none() {
+    if o.cf_zone.is_none() && o.cf_host.is_none() && o.cf_token_file.is_none() && o.cf_account.is_none() {
         // A token in the environment alone says nothing about which zone: not set up.
         return Ok(None);
     }
@@ -251,6 +253,12 @@ pub fn settings(o: &crate::ctl::Opts, env: &dyn Fn(&str) -> Option<String>) -> R
     let token = token.trim().to_string();
     if zone.len() != 32 || !zone.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("--cloudflare-zone is the zone's id: 32 hex digits (the zone's Overview page shows it)".into());
+    }
+    let account = o.cf_account.as_ref().map(|a| a.to_ascii_lowercase());
+    if account.as_ref().is_some_and(|a| a.len() != 32 || !a.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(
+            "--cloudflare-account is the account's id: 32 hex digits (the dashboard's URL and Overview show it)".into(),
+        );
     }
     let label = |l: &str| {
         !l.is_empty()
@@ -279,7 +287,7 @@ pub fn settings(o: &crate::ctl::Opts, env: &dyn Fn(&str) -> Option<String>) -> R
             api
         }
     };
-    Ok(Some(Settings { token: Secret::new(token), zone, host, api }))
+    Ok(Some(Settings { token: Secret::new(token), zone, host, account, api }))
 }
 
 /// One answer of the API.
@@ -936,6 +944,7 @@ mod tests {
             token: Secret::new(TOKEN.into()),
             zone: ZONE.into(),
             host: "gateway.example.org".into(),
+            account: None,
             api: API.into(),
         };
         let body =
@@ -977,6 +986,7 @@ mod tests {
             token: Secret::new(TOKEN.into()),
             zone: ZONE.into(),
             host: "gateway.example.org".into(),
+            account: None,
             api: API.into(),
         };
         let snap = |rule: Rule| Snapshot { ruleset: "r1".into(), block: rule, allow: Rule::None, others: 1 };
@@ -1047,6 +1057,7 @@ mod tests {
             token: Secret::new(TOKEN.into()),
             zone: ZONE.into(),
             host: "gateway.example.org".into(),
+            account: None,
             api: API.into(),
         };
         let nets = vec![net("198.51.100.4"), net("203.0.113.0/24")];

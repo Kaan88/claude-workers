@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+pub use crate::access::{App as AccessApp, Changed as AccessChanged, Policy as AccessPolicy, View as AccessView};
 pub use crate::cloudflare::List;
 use crate::cloudflare::{self, Net, Settings, Snapshot, Transport};
 use crate::keys::{self, KeyFile, KeyOptions};
@@ -120,6 +121,9 @@ pub struct Gateway {
     cloudflare_note: Option<String>,
     transport: Arc<dyn Transport>,
     seen: Mutex<Seen>,
+    /// Where an Access application is saved before its policies are changed: the folder of the
+    /// operator's config file.
+    backup_dir: Option<PathBuf>,
 }
 
 impl Gateway {
@@ -136,11 +140,13 @@ impl Gateway {
             cloudflare_note: Some(cloudflare::HOW_TO_ENABLE.to_string()),
             transport: Arc::new(cloudflare::Curl::default()),
             seen: Mutex::default(),
+            backup_dir: crate::ctl::default_operator_config(&env).and_then(|f| f.parent().map(PathBuf::from)),
         }
     }
 
     /// The gateway of another machine, reached through ssh. It works on its own keys file.
     pub fn remote(remote: Remote) -> Gateway {
+        let env = |name: &str| std::env::var(name).ok();
         Gateway {
             link: Link::remote(remote),
             state_dir: None,
@@ -150,6 +156,7 @@ impl Gateway {
             cloudflare_note: Some(cloudflare::HOW_TO_ENABLE.to_string()),
             transport: Arc::new(cloudflare::Curl::default()),
             seen: Mutex::default(),
+            backup_dir: crate::ctl::default_operator_config(&env).and_then(|f| f.parent().map(PathBuf::from)),
         }
     }
 
@@ -170,6 +177,10 @@ impl Gateway {
             Some(remote) => Gateway::remote(remote),
             None => Gateway::local(o.state_dir()?, o.keys.clone()),
         };
+        let gateway = match &o.backup_dir {
+            Some(dir) => gateway.with_backup_dir(dir.clone()),
+            None => gateway,
+        };
         Ok(match cloudflare::settings(o, env) {
             Ok(settings) => gateway.with_cloudflare(settings, Arc::new(cloudflare::Curl::default())),
             Err(e) => Gateway { cloudflare_note: Some(e), ..gateway },
@@ -180,6 +191,12 @@ impl Gateway {
     pub fn with_cloudflare(self, settings: Option<Settings>, transport: Arc<dyn Transport>) -> Gateway {
         let cloudflare_note = settings.is_none().then(|| cloudflare::HOW_TO_ENABLE.to_string());
         Gateway { cloudflare: settings, cloudflare_note, transport, ..self }
+    }
+
+    /// Where an Access application is saved before its policies are changed (by default the
+    /// folder of the operator's config file).
+    pub fn with_backup_dir(self, dir: PathBuf) -> Gateway {
+        Gateway { backup_dir: Some(dir), ..self }
     }
 
     /// A remote gateway's ssh session is started now, so that a mistake is found at once (a
@@ -206,8 +223,10 @@ impl Gateway {
             cloudflare: self.cloudflare.as_ref().map(|s| CloudflareInfo {
                 zone: s.zone.clone(),
                 host: s.host.clone(),
+                account: s.account.clone(),
                 api: s.api.clone(),
             }),
+            backup_dir: self.backup_dir.as_ref().map(|d| d.display().to_string()),
             cloudflare_note: self.cloudflare_note.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
@@ -684,6 +703,47 @@ impl Gateway {
             }
         };
         Ok(self.firewall_of(settings, &now, Some(note)))
+    }
+
+    fn access_settings(&self) -> Result<&Settings> {
+        let settings = self.settings()?;
+        if settings.account.is_none() {
+            return Err(Error::new(
+                ErrorKind::NotSetUp,
+                format!("Cloudflare Access is not set up: {}", crate::access::HOW_TO_ENABLE),
+            ));
+        }
+        Ok(settings)
+    }
+
+    /// What Cloudflare Access holds for the gateway's hostname: the applications that cover it,
+    /// with their policies, and the account's reusable policies to choose from.
+    pub fn access(&self) -> Result<AccessView> {
+        let settings = self.access_settings()?;
+        crate::access::read(self.transport.as_ref(), settings).map_err(Error::failed)
+    }
+
+    /// Gives an Access application of the gateway's hostname exactly these reusable policies
+    /// (names or ids), in this order of precedence. `app` names the application (name or id); it
+    /// may be left out when only one covers the hostname. Without `confirm` the error's message
+    /// says exactly what will change, with a warning when none of the policies lets anyone in or
+    /// one of them includes everyone. Only the application's list of policies is written; it is
+    /// saved to a backup file first. What comes back is what Cloudflare holds afterwards.
+    pub fn set_access_policies(&self, app: Option<&str>, policies: &[String], confirm: bool) -> Result<AccessChanged> {
+        let settings = self.access_settings()?;
+        let backups = self
+            .backup_dir
+            .clone()
+            .ok_or_else(|| Error::failed("there is no folder of the operator's config file to keep the backup in"))?;
+        let plan =
+            crate::access::plan(self.transport.as_ref(), settings, app, policies, &backups).map_err(|e| match e {
+                crate::access::NotPlanned::Choice(m) => Error::invalid(m),
+                crate::access::NotPlanned::Failed(m) => Error::failed(m),
+            })?;
+        if !confirm {
+            return Err(Error::confirm(plan.question));
+        }
+        crate::access::apply(self.transport.as_ref(), settings, &plan, &backups).map_err(Error::failed)
     }
 }
 

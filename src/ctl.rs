@@ -52,6 +52,13 @@ pub struct Opts {
     pub cf_zone: Option<String>,
     pub cf_host: Option<String>,
     pub cf_api: Option<String>,
+    /// The Cloudflare account, for the Access view (`model-gateway access`).
+    pub cf_account: Option<String>,
+    /// `access policies`: the Access application to change, by name or id.
+    pub app: Option<String>,
+    /// The folder of the operator's config file (the one named with `--config`, or the default
+    /// one): where backups of what is changed at Cloudflare Access go. Not an option.
+    pub backup_dir: Option<PathBuf>,
 }
 
 fn list_of(v: String) -> Vec<String> {
@@ -101,6 +108,8 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--cloudflare-zone" => o.cf_zone = Some(value("--cloudflare-zone")?),
             "--cloudflare-host" => o.cf_host = Some(value("--cloudflare-host")?),
             "--cloudflare-api" => o.cf_api = Some(value("--cloudflare-api")?),
+            "--cloudflare-account" => o.cf_account = Some(value("--cloudflare-account")?),
+            "--app" => o.app = Some(value("--app")?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag} (see --help)")),
             word => o.words.push(word.to_string()),
         }
@@ -113,7 +122,7 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
 
 /// The names an operator's config file may hold: the options that say where the gateway is and
 /// where Cloudflare is, never one that does something.
-const CONFIG_NAMES: [&str; 11] = [
+const CONFIG_NAMES: [&str; 12] = [
     "state-dir",
     "keys",
     "remote",
@@ -125,6 +134,7 @@ const CONFIG_NAMES: [&str; 11] = [
     "cloudflare-zone",
     "cloudflare-host",
     "cloudflare-api",
+    "cloudflare-account",
 ];
 /// What the terminal panel took, which is gone: still read, so that a file written for it keeps
 /// working, and left aside.
@@ -171,6 +181,14 @@ pub fn read_operator_config(path: &std::path::Path) -> Result<Vec<OsString>, Str
         }
     }
     Ok(out)
+}
+
+/// The folder of the operator's config file: the one `--config` names, or the default one.
+pub fn operator_dir(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let named = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let file = named.or_else(|| default_operator_config(env))?;
+    let file = std::path::absolute(&file).unwrap_or(file);
+    file.parent().map(std::path::Path::to_path_buf)
 }
 
 /// The arguments of an operator command with the config file's in front of them, so that the
@@ -253,9 +271,11 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
     let result = migrate.unwrap_or_else(|| {
         let env = |name: &str| std::env::var(name).ok();
         // The far end of `--remote` is always this machine's gateway: no config file sends it on.
+        let dir = operator_dir(&args, &env);
         let args = if sub == "admin-stdio" { Ok(args) } else { with_config(args, &env) };
         use crate::cloudflare::{Curl, List};
-        args.and_then(parse_opts).and_then(|o| match sub {
+        let opts = args.and_then(parse_opts).map(|o| Opts { backup_dir: dir, ..o });
+        opts.and_then(|o| match sub {
             "status" => status(&o),
             "usage" => usage(&o),
             "keys" => keys(&o),
@@ -267,6 +287,7 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
             "allowed" => listed(&o, List::Allow, &Curl::default()),
             "allow" => change_list(&o, List::Allow, true, &Curl::default()),
             "disallow" => change_list(&o, List::Allow, false, &Curl::default()),
+            "access" => access(&o, &Curl::default()),
             "admin-stdio" => admin_stdio(&o),
             _ => Err("unknown command".into()),
         })
@@ -671,6 +692,46 @@ fn change_list(
     }
     let now = change(transport, &settings, list, net, add, o.overwrite)?;
     Ok(format!("{done} {net}. Cloudflare now holds:\n{}", snapshot_text(&now, list, &settings)))
+}
+
+/// `model-gateway access [--json]`: the Cloudflare Access applications of the gateway's hostname
+/// and the account's reusable policies. `access policies <name|id>... [--app <name|id>]`: gives
+/// that application exactly these reusable policies, in this order, after saying what will change
+/// and asking (`--yes` does not ask); the application is saved to a backup file first.
+fn access(o: &Opts, transport: &dyn crate::cloudflare::Transport) -> Result<String, String> {
+    let settings = cloudflare_settings(o)?;
+    if settings.account.is_none() {
+        return Err(format!("Cloudflare Access is not set up: {}", crate::access::HOW_TO_ENABLE));
+    }
+    let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["show"] => {
+            if o.app.is_some() || o.yes {
+                return Err("--app and --yes go with `access policies`".into());
+            }
+            let view = crate::access::read(transport, &settings)?;
+            Ok(if o.json { format!("{:#}\n", json!(view)) } else { crate::access::view_text(&view) })
+        }
+        ["policies", chosen @ ..] => {
+            let backups =
+                o.backup_dir.clone().ok_or("cannot find the folder of the operator's config file for the backup")?;
+            let chosen: Vec<String> = chosen.iter().map(|c| c.to_string()).collect();
+            let plan = crate::access::plan(transport, &settings, o.app.as_deref(), &chosen, &backups)
+                .map_err(crate::access::NotPlanned::message)?;
+            if !o.yes {
+                eprintln!("{}", plan.question);
+                eprint!("Type y and Enter to do it; anything else leaves it: ");
+                let mut answer = String::new();
+                let _ = std::io::stdin().read_line(&mut answer);
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    return Ok("left as it was: nothing was changed at Cloudflare\n".to_string());
+                }
+            }
+            let changed = crate::access::apply(transport, &settings, &plan, &backups)?;
+            Ok(format!("{}\n", changed.note))
+        }
+        _ => Err("access takes: show [--json], or policies <name|id>... [--app <name|id>] [--yes]".into()),
+    }
 }
 
 /// `model-gateway recent [--json]`: who came through the tunnel lately.

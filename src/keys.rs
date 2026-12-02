@@ -299,15 +299,22 @@ impl KeyFile {
     /// is written into it (see [`restrict_to_me`]); where that fails the file relies on its
     /// directory, and a gateway started with it says so when the directory is not the user's own.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        #[cfg(windows)]
-        let made = |tmp: &Path| {
-            restrict_to_me(tmp, false);
-        };
-        #[cfg(not(windows))]
-        let made = |_: &Path| {};
-        write_private_with(path, format!("{:#}\n", self.to_json()).as_bytes(), &made)
+        write_mine(path, format!("{:#}\n", self.to_json()).as_bytes())
             .map_err(|_| "the keys file cannot be written".to_string())
     }
+}
+
+/// Writes a file that only this user may read, as the keys file is written: atomically, mode 600
+/// on Unix, and on Windows given to this user's account alone before anything is in it (see
+/// [`restrict_to_me`]; where that fails the file relies on its directory).
+pub fn write_mine(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let made = |tmp: &Path| {
+        restrict_to_me(tmp, false);
+    };
+    #[cfg(not(windows))]
+    let made = |_: &Path| {};
+    write_private_with(path, bytes, &made)
 }
 
 /// Gives a file or a directory to this user's account alone on Windows: its inherited
