@@ -2598,3 +2598,36 @@ fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
         .count()
         == 1));
 }
+
+/// Whoever connects from a trusted proxy's address can name a new client with every wrong key
+/// and is never locked out as a client. The proxy's own ceiling (20 times `--auth-failures`)
+/// counts by the connection and stops that: then even the right key is refused, for the lockout.
+#[test]
+fn wrong_keys_under_ever_new_client_addresses_reach_the_proxys_own_ceiling() {
+    let args = ["--auth-failures", "1", "--lockout", "4", "--trusted-proxy", "127.0.0.1"];
+    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
+    // Under the ceiling, a right key through the proxy is let in, and does not start the count anew.
+    std::thread::scope(|scope| {
+        for n in 0..19 {
+            let bridge = &bridge;
+            scope.spawn(move || {
+                assert_eq!(via_proxy(bridge, "/v1/models", Some("wrong"), &format!("203.0.113.{n}")).status, 401)
+            });
+        }
+    });
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+    assert!(!bridge.log().contains("a trusted proxy was locked out"));
+    // The twentieth wrong key, again from an address never seen: the proxy is shut.
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), "203.0.113.200").status, 401);
+    let locked_at = Instant::now();
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 401);
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.99").status, 401);
+    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 401, "the proxy without a header too");
+    assert_eq!(bridge.log().matches("a trusted proxy was locked out").count(), 1, "{}", bridge.log());
+    // The health routes are not behind the key. After the lockout the door is open again.
+    assert_eq!(bridge.request("GET", "/health", None, None).status, 204);
+    while locked_at.elapsed() < Duration::from_millis(4300) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+}

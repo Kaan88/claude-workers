@@ -777,7 +777,12 @@ Who can reach it:
   line holds a whole /64), and an IPv4 address that arrives inside IPv6 (`::ffff:1.2.3.4`, as a
   listener on `::` reports it) is that IPv4 address. A loopback peer is never locked out (it
   is the bridge's own machine) unless it is a `--trusted-proxy`, in which case the client the
-  proxy names counts instead (below);
+  proxy names counts instead (below). The proxy itself has a ceiling too, counted by the
+  connection's own address and not by the header: 20 times `--auth-failures` wrong keys
+  through one proxy within one `--lockout` time (100 in 5 minutes at the defaults), whatever
+  clients it named, and everything that comes through that proxy is refused for the lockout
+  time, the right key included; a warning in the log says so. A right key in between does not
+  start that count anew;
 - the MCP endpoint is on its own loopback-only port; the app-facing port never serves it. Each
   run has its own random secret, kept in a file only the bridge's user can read, never on a
   command line; without it the endpoint answers an empty 401.
@@ -910,7 +915,13 @@ which proxy it is, or the lockout cannot tell clients apart (and loopback is nev
 - **cloudflared** sends `CF-Connecting-IP`: `--trusted-proxy 127.0.0.1 --client-ip-header
   cf-connecting-ip`.
 
-The header is read only from a trusted proxy; from any other peer it is ignored. A bridge that
+The header is read only from a trusted proxy; from any other peer it is ignored. Whoever can
+connect from a trusted address is believed: `--trusted-proxy 127.0.0.1` lets every process on
+the bridge's machine name any client address it likes, and so try keys under a new address each
+time. That is what the proxy's own ceiling is for (see Safety model): it does not read the
+header, and it is high enough that the mistakes of a real proxy's many clients, each locked out
+by itself after 5, do not reach it. It can be reached on purpose, by wrong keys from many
+addresses at once; the door then stays shut for the lockout time, to the right key as well. A bridge that
 was **not** told about its proxy says so once in its log, the first time a request from its own
 machine carries `X-Forwarded-For` or `CF-Connecting-IP` (a warning that names `--trusted-proxy`;
 without a key it warns that the proxy exposes a bridge that asks for none). The named keys are

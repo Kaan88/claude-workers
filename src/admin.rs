@@ -510,7 +510,7 @@ pub fn status(state: &State) -> Value {
             "per_key_default": crate::keys::default_key_runs(limits.max_runs)},
         "runs": runs,
         "parked": parked,
-        "locked_addresses": state.lockout.locked_count(),
+        "locked_addresses": state.lockout.locked_count() + state.proxy_ceiling.locked_count(),
         "stats": state.stats.json(),
         "limits": limits_json(&limits),
         "live_limits": LIVE_LIMITS,

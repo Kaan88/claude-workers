@@ -396,7 +396,11 @@ async fn dispatch(
     if state.keys.required() {
         let client = auth::client_ip(ip, req.headers(), &config.trusted_proxies, config.client_ip_header);
         let presented = auth::presented(req.headers());
-        let locked = client.is_some_and(|c| state.lockout.is_locked(c));
+        // The proxy the request came through, by the connection's own address: the client it
+        // names is whatever it says, so the wrong keys of one proxy have a ceiling of their own.
+        let proxy = public.then_some(ip);
+        let locked = client.is_some_and(|c| state.lockout.is_locked(c))
+            || proxy.is_some_and(|p| state.proxy_ceiling.is_locked(p));
         // Any presented key that is right lets the request in (a client may send a placeholder
         // in the other header).
         let verdict = state.keys.check(&presented);
@@ -421,6 +425,12 @@ async fn dispatch(
                             _ => String::new(),
                         };
                         log::line(format_args!("an address was locked out after too many wrong keys{named}"));
+                    }
+                    if proxy.is_some_and(|p| state.proxy_ceiling.failure(p)) {
+                        log::line(format_args!(
+                            "WARNING: a trusted proxy was locked out: too many wrong keys came through it, whatever \
+                             client addresses it named. Every request through it is refused until the lockout ends"
+                        ));
                     }
                 }
                 tokio::time::sleep(auth::REFUSAL_DELAY).await;

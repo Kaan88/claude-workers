@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::{watch, Semaphore};
 
-use crate::auth::Lockout;
+use crate::auth::{Lockout, ProxyCeiling};
 use crate::config::{Config, Limits};
 use crate::keys::KeyStore;
 use crate::public::Switch;
@@ -29,6 +29,8 @@ pub struct State {
     /// What each named key holds of that budget now, in KiB, by the key's id.
     pub body_shares: Arc<Mutex<HashMap<String, usize>>>,
     pub lockout: Lockout,
+    /// The wrong keys that came through each trusted proxy, whatever client the proxy named.
+    pub proxy_ceiling: ProxyCeiling,
     /// The CLI's whole environment, worked out once.
     pub child_env: Vec<(OsString, OsString)>,
     /// Turns true when the bridge shuts down.
@@ -69,6 +71,7 @@ impl State {
             body_budget: Arc::new(Semaphore::new(body)),
             body_shares: Arc::default(),
             lockout: parts.lockout,
+            proxy_ceiling: ProxyCeiling::new(limits.auth_failures, limits.lockout),
             child_env: parts.child_env,
             shutdown: parts.shutdown,
             keys: parts.keys,

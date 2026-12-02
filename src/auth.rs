@@ -234,10 +234,114 @@ impl Lockout {
     }
 }
 
+/// How many times `--auth-failures` wrong keys may come through one trusted proxy within one
+/// `--lockout` time before the proxy itself is refused (100 in 5 minutes at the defaults). A
+/// real proxy carries many clients, each of which is locked out by itself after
+/// `--auth-failures`, so ordinary mistakes stay far below this.
+pub const PROXY_FACTOR: u32 = 20;
+
+/// Counts the wrong keys that come through each trusted proxy, by the address of the connection
+/// itself. The lockout above counts the client a proxy names, and whoever can connect as the
+/// proxy (any process on this machine, with `--trusted-proxy 127.0.0.1`) can name a new client
+/// with every try and never be locked out by it. This ceiling does not read the header: after
+/// `max` wrong keys within `window` of the first of them, everything that comes through that
+/// proxy is refused for `window`, whatever key it sends. A right key does not start the count
+/// anew: the proxy's other clients would otherwise keep it open for the one who guesses.
+#[derive(Debug)]
+pub struct ProxyCeiling {
+    max: u32,
+    window: Duration,
+    entries: Mutex<HashMap<IpAddr, Span>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    since: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl ProxyCeiling {
+    pub fn new(auth_failures: u32, window: Duration) -> Self {
+        let max = auth_failures.max(1).saturating_mul(PROXY_FACTOR);
+        ProxyCeiling { max, window, entries: Mutex::new(HashMap::new()) }
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Span>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_locked(&self, proxy: IpAddr) -> bool {
+        self.is_locked_at(proxy, Instant::now())
+    }
+
+    /// Counts a wrong key that came through `proxy`; true when this one locked the proxy out.
+    pub fn failure(&self, proxy: IpAddr) -> bool {
+        self.failure_at(proxy, Instant::now())
+    }
+
+    /// How many proxies are locked out now.
+    pub fn locked_count(&self) -> usize {
+        let now = Instant::now();
+        self.entries().values().filter(|e| e.locked_until.is_some_and(|u| now < u)).count()
+    }
+
+    fn is_locked_at(&self, proxy: IpAddr, now: Instant) -> bool {
+        self.entries().get(&canonical(proxy)).and_then(|e| e.locked_until).is_some_and(|until| now < until)
+    }
+
+    /// Only ever called for a trusted proxy, so there are as many entries as there are proxies.
+    fn failure_at(&self, proxy: IpAddr, now: Instant) -> bool {
+        let mut entries = self.entries();
+        let span = entries.entry(canonical(proxy)).or_insert(Span { since: now, failures: 0, locked_until: None });
+        if span.locked_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if span.locked_until.is_some() || now.duration_since(span.since) >= self.window {
+            *span = Span { since: now, failures: 0, locked_until: None };
+        }
+        span.failures = span.failures.saturating_add(1);
+        if span.failures >= self.max {
+            span.locked_until = Some(now + self.window);
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;
+
+    #[test]
+    fn wrong_keys_through_one_proxy_have_a_ceiling_whatever_client_it_names() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ceiling = ProxyCeiling::new(5, Duration::from_secs(300));
+        let (proxy, t0) = (ip("127.0.0.1"), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // 99 wrong keys within the window: still open. The hundredth closes it, for the window.
+        for n in 0..99 {
+            assert!(!ceiling.failure_at(proxy, at(n)), "{n}");
+        }
+        assert!(!ceiling.is_locked_at(proxy, at(99)));
+        assert!(ceiling.failure_at(ip("::ffff:127.0.0.1"), at(99)), "the same proxy in its other form");
+        assert!(ceiling.is_locked_at(proxy, at(100)) && ceiling.is_locked_at(proxy, at(398)));
+        assert_eq!(ceiling.locked_count(), 1);
+        // Tries while it is locked neither count nor make it longer; another proxy is not touched.
+        assert!(!ceiling.failure_at(proxy, at(200)));
+        assert!(!ceiling.is_locked_at(proxy, at(399)), "it ends 300 s after it began");
+        assert!(!ceiling.is_locked_at(ip("10.0.0.2"), at(100)));
+        // Afterwards the count starts anew.
+        assert!(!ceiling.failure_at(proxy, at(400)) && !ceiling.is_locked_at(proxy, at(400)));
+        // Mistakes spread over time never add up: the count starts anew with each window.
+        let slow = ProxyCeiling::new(1, Duration::from_secs(60));
+        for n in 0..200 {
+            assert!(!slow.failure_at(proxy, at(n * 4)), "{n}: 15 a minute, under the 20");
+        }
+        let fast = ProxyCeiling::new(1, Duration::from_secs(60));
+        assert!((0..20).any(|n| fast.failure_at(proxy, at(n))));
+    }
 
     fn headers(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
