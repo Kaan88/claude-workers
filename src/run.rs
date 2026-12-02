@@ -346,6 +346,14 @@ impl Registry {
         self.inner().calls.get(call_id).cloned()
     }
 
+    /// The run that waits for this call's result, when it is a run of this key. A call of
+    /// another key's run names nothing here, exactly as an id that never was: whoever learns a
+    /// call id (they are sent to the client, and a client may log them) can neither continue nor
+    /// end a run that is not its own key's.
+    pub fn waiting(&self, call_id: &str, key: Option<&Secret>) -> Option<Arc<RunHandle>> {
+        self.by_call(call_id).filter(|h| h.key_matches(key))
+    }
+
     pub fn len(&self) -> usize {
         self.inner().runs.len()
     }
@@ -565,10 +573,12 @@ pub enum Continuation {
 }
 
 pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
-    let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.by_call(&t.id)).collect();
+    // Only runs of this key are looked at, before anything of a run is taken or ended.
+    let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.waiting(&t.id, key)).collect();
     let Some(handle) = handles.iter().flatten().next().cloned() else {
-        // No id names a live run: nothing to continue (no tool results, or the run is gone
-        // because the bridge restarted or the run timed out). See `start` for what happens.
+        // No id names a live run of this key: nothing to continue (no tool results, or the run
+        // is gone because the bridge restarted or the run timed out, or the ids are those of
+        // another key's run, which is left alone). See `start` for what happens.
         return Continuation::Fresh;
     };
     let same_run = handles.iter().all(|h| h.as_ref().is_some_and(|h| Arc::ptr_eq(h, &handle)));
@@ -588,7 +598,7 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
         return Continuation::Refuse;
     };
     registry.remove_calls(&parked.calls);
-    if handle.model != model || !handle.key_matches(key) {
+    if handle.model != model {
         handle.abort();
         return Continuation::Refuse;
     }
@@ -607,10 +617,7 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
 pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -> bool {
     let mut ended = false;
     for result in results {
-        let Some(handle) = registry.by_call(&result.id) else { continue };
-        if !handle.key_matches(key) {
-            continue;
-        }
+        let Some(handle) = registry.waiting(&result.id, key) else { continue };
         let taken = handle.parked().take();
         if let Some(turn) = taken {
             handle.evicted.store(true, Ordering::SeqCst);
@@ -1692,11 +1699,23 @@ mod tests {
         registry.add_calls(&parked(), &h);
         assert!(matches!(continuation(&registry, &ok, "opus", Some(&key)), Continuation::Refuse));
 
-        // Wrong key: refused.
+        // Another key (or none) with this run's call ids: they name nothing to it. Its request
+        // starts a fresh run, and the run is neither ended nor taken: it still waits, with its
+        // ids, and its own key continues it.
         let h = handle("haiku", Some("k"));
         registry.add_calls(&parked(), &h);
         let other = Secret::new("other".into());
-        assert!(matches!(continuation(&registry, &ok, "haiku", Some(&other)), Continuation::Refuse));
+        let mixed = results(&[("call_a", "A"), ("call_zzz", "B")]);
+        for theirs in [Some(&other), None] {
+            assert!(matches!(continuation(&registry, &ok, "haiku", theirs), Continuation::Fresh));
+            assert!(matches!(continuation(&registry, &ok, "opus", theirs), Continuation::Fresh));
+            assert!(matches!(continuation(&registry, &mixed, "haiku", theirs), Continuation::Fresh));
+            assert!(!abandon(&registry, &ok, theirs));
+            assert!(registry.waiting("call_a", theirs).is_none());
+        }
+        assert!(h.parked().is_some() && !h.evicted.load(Ordering::SeqCst));
+        assert!(registry.waiting("call_a", Some(&key)).is_some());
+        assert!(matches!(continuation(&registry, &ok, "haiku", Some(&key)), Continuation::Continue(..)));
 
         // One id missing, one unknown: refused.
         let h = handle("haiku", None);

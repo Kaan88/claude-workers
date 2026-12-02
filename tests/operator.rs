@@ -487,3 +487,58 @@ fn one_key_cannot_hold_every_place_for_a_request_body() {
     bridge.stop();
     let _ = std::fs::remove_dir_all(files);
 }
+
+/// A call id of another key's waiting run is, to a request, an id that names nothing: the
+/// request starts a fresh run of its own and the waiting run is neither ended nor continued,
+/// whatever the request says (plain results, another model, the user's words after them).
+#[test]
+fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
+    let files = unique_dir();
+    let (keys, state) = (files.join("keys.json"), files.join("state"));
+    let key = |label: &str| {
+        let (ok, out, err) = ctl(&["keys", "new", label], &keys, &files.join("unused-state"));
+        assert!(ok, "{err}");
+        out.lines().next().unwrap().to_string()
+    };
+    let (owner, stranger) = (key("owner"), key("stranger"));
+    let bridge = Bridge::start(
+        json!({"scenarios": [
+            {"when": "Earlier in this conversation", "steps": [{"text": "A fresh run."}]},
+            {"when": "Find my invoices", "steps": two_tool_steps()},
+        ]}),
+        &["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()],
+        None,
+    );
+    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let waiting = || client.call(json!({"cmd": "status"})).unwrap()["parked"].as_u64().unwrap();
+    let first = [user("Find my invoices")];
+    let asked = bridge.chat(Some(&owner), &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    let calls = calls_of_whole(&asked.json());
+    assert_eq!((calls.len(), waiting()), (2, 1));
+
+    // The stranger sends the owner's ids: as results, with another model, and with a new turn.
+    let plain = follow_up(&first, &calls, &[(0, "X"), (1, "Y")], false);
+    let mut other_model = plain.clone();
+    other_model["model"] = json!("sonnet");
+    let mut new_turn = plain.clone();
+    new_turn["messages"].as_array_mut().unwrap().push(user("And now something else"));
+    for body in [&plain, &other_model, &new_turn] {
+        let theirs = bridge.chat(Some(&stranger), body);
+        assert_eq!(theirs.status, 200, "{}", theirs.body);
+        assert_eq!(theirs.json()["choices"][0]["message"]["content"], "A fresh run.", "the stranger's own run");
+    }
+    let log = bridge.log();
+    assert!(!log.contains("a follow-up did not match") && !log.contains("(key owner"), "{log}");
+    // The owner's run still waits, and the owner's results continue it.
+    let start = Instant::now();
+    while waiting() != 1 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the stranger's own runs did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let continued = bridge.chat(Some(&owner), &follow_up(&first, &calls, &[(0, "A"), (1, "B")], false));
+    assert_eq!(continued.status, 200, "{}", continued.body);
+    assert_eq!(continued.json()["choices"][0]["message"]["content"], "search_mail=A;list_folders=B;");
+    bridge.stop();
+    let _ = std::fs::remove_dir_all(files);
+}

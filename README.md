@@ -482,10 +482,12 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
 - A follow-up must name only calls of the waiting turn, each once, with the same model and key.
   A call it leaves out is answered to the model with "the client sent no result for this call"
   (the app takes at most 8 calls of one turn and answers only those). A follow-up naming a call
-  of no waiting turn, or with another model or key, is refused (409) and the waiting run is
-  ended. Results whose ids name no waiting run (the bridge restarted, the run timed out or was
-  ended to make room) start a fresh run with the whole conversation, earlier tool calls and
-  results included, put into the prompt as fenced data.
+  of no waiting turn, or with another model, is refused (409) and the waiting run is
+  ended. Results whose ids name no waiting run of the request's key (the bridge restarted, the
+  run timed out or was ended to make room, or the ids are those of another key's run) start a
+  fresh run with the whole conversation, earlier tool calls and results included, put into the
+  prompt as fenced data. A run is continued, refused or ended only by its own key: with another
+  key its call ids are ids the bridge does not know, and the run goes on waiting.
 - **What a client sends after the results** is one of two things:
   - **Notes of the client itself**: text that is nothing but `<system-reminder>` blocks, as
     Claude Code puts beside its `tool_result` blocks (and system messages there). They do not

@@ -653,7 +653,7 @@ fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -
     if !plain.is_empty() {
         return (plain, false);
     }
-    let waits = |results: &[openai::ToolOut]| results.iter().any(|t| state.registry.by_call(&t.id).is_some());
+    let waits = |results: &[openai::ToolOut]| results.iter().any(|t| state.registry.waiting(&t.id, key).is_some());
     match chat.after_results() {
         Some(openai::AfterResults::Reminders(with)) if waits(&with) => (with, false),
         Some(openai::AfterResults::UserTurn(results)) if waits(&results) => {
