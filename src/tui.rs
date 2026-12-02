@@ -25,7 +25,7 @@ use ratatui::Frame;
 use serde_json::{json, Value};
 
 use crate::admin::Client;
-use crate::ctl::{self, duration, key_line, Opts};
+use crate::ctl::{duration, key_line, Opts};
 use crate::keys::{self, KeyFile, KeyRecord};
 use crate::secret::Secret;
 
@@ -660,17 +660,7 @@ fn reload_note(places: &Places) -> &'static str {
     }
 }
 
-/// Makes a key from "label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]".
-pub fn new_key(path: &std::path::Path, line: &str) -> Result<(Secret, String), String> {
-    let o = ctl::parse_opts(line.split_whitespace().map(Into::into).collect())?;
-    let [label] = o.words.as_slice() else {
-        return Err("give one label (no spaces), then any options".into());
-    };
-    let options = ctl::key_options(&o)?;
-    // Under the file's lock, like every change to it (see `keys::update`).
-    let (secret, record) = keys::update(path, |file| file.generate(label, options))?;
-    Ok((secret, record.label))
-}
+pub use crate::ctl::new_key;
 
 /// Does one job (on its own thread).
 pub fn work(places: &Places, job: Job) -> Reply {

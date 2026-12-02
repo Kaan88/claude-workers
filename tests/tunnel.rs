@@ -9,7 +9,6 @@ mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -53,8 +52,7 @@ fn hello() -> String {
 }
 
 fn ctl(args: &[&str], state: &Path) -> (bool, String, String) {
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_model-gateway")).args(args).arg("--state-dir").arg(state).output().unwrap();
+    let out = operator_command().args(args).arg("--state-dir").arg(state).output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),

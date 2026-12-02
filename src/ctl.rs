@@ -31,6 +31,26 @@ pub struct Opts {
     pub routes: Option<Vec<String>>,
     /// The words that are not options (a keys subcommand and its label).
     pub words: Vec<String>,
+    /// `--remote [user@]host`: the gateway is on another machine, reached through ssh (see `remote`).
+    pub remote: Option<String>,
+    pub remote_command: Option<String>,
+    pub remote_state_dir: Option<String>,
+    pub ssh_options: Vec<String>,
+    pub ssh_program: Option<PathBuf>,
+    /// `--local`: this machine's gateway after all, whatever the config file says.
+    pub local: bool,
+    /// `block` and `unblock`: do not ask.
+    pub yes: bool,
+    /// The panel: no colour, plain ASCII, no mouse.
+    pub no_color: bool,
+    pub ascii: bool,
+    pub no_mouse: bool,
+    /// Where the Cloudflare API token is read from, the zone, the gateway's public hostname,
+    /// and (for tests) another base URL than Cloudflare's.
+    pub cf_token_file: Option<PathBuf>,
+    pub cf_zone: Option<String>,
+    pub cf_host: Option<String>,
+    pub cf_api: Option<String>,
 }
 
 fn list_of(v: String) -> Vec<String> {
@@ -68,14 +88,157 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             }
             "--models" => o.models = Some(list_of(value("--models")?)),
             "--routes" => o.routes = Some(list_of(value("--routes")?)),
+            "--remote" => o.remote = Some(value("--remote")?),
+            "--remote-command" => o.remote_command = Some(value("--remote-command")?),
+            "--remote-state-dir" => o.remote_state_dir = Some(value("--remote-state-dir")?),
+            "--ssh-option" => o.ssh_options.push(value("--ssh-option")?),
+            "--ssh-program" => o.ssh_program = Some(PathBuf::from(value("--ssh-program")?)),
+            "--local" => o.local = true,
+            "--yes" => o.yes = true,
+            "--no-color" => o.no_color = true,
+            "--ascii" => o.ascii = true,
+            "--no-mouse" => o.no_mouse = true,
+            "--cloudflare-token-file" => o.cf_token_file = Some(PathBuf::from(value("--cloudflare-token-file")?)),
+            "--cloudflare-zone" => o.cf_zone = Some(value("--cloudflare-zone")?),
+            "--cloudflare-host" => o.cf_host = Some(value("--cloudflare-host")?),
+            "--cloudflare-api" => o.cf_api = Some(value("--cloudflare-api")?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag} (see --help)")),
             word => o.words.push(word.to_string()),
         }
     }
+    if o.local {
+        o.remote = None;
+    }
     Ok(o)
 }
 
+/// The names an operator's config file may hold: the options that say where the gateway is and
+/// how the panel looks, never one that does something.
+const CONFIG_NAMES: [&str; 11] = [
+    "state-dir",
+    "keys",
+    "remote",
+    "remote-command",
+    "remote-state-dir",
+    "ssh-option",
+    "ssh-program",
+    "cloudflare-token-file",
+    "cloudflare-zone",
+    "cloudflare-host",
+    "cloudflare-api",
+];
+const CONFIG_SWITCHES: [&str; 3] = ["no-color", "ascii", "no-mouse"];
+
+/// Where the operator's config file is when `--config` names none: `operator.conf` beside the
+/// keys file (`~/.config/model-gateway/operator.conf`, `%APPDATA%\model-gateway\operator.conf`).
+pub fn default_operator_config(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    default_keys_path(env).map(|keys| keys.with_file_name("operator.conf"))
+}
+
+/// The operator's config file as arguments, in its order: one `name = value` per line, the long
+/// option names without the dashes, `#` for a comment line. Errors name the line, never its text.
+pub fn read_operator_config(path: &std::path::Path) -> Result<Vec<OsString>, String> {
+    let what = format!("the operator config file {}", path.display());
+    let meta = std::fs::metadata(path).map_err(|_| format!("{what} cannot be read"))?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(format!("{what} is not a file of at most 64 KiB"));
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| format!("{what} cannot be read (is it UTF-8?)"))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("line {n} of {what} is not `name = value`"));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if CONFIG_SWITCHES.contains(&name) {
+            match value {
+                "true" | "yes" | "1" => out.push(OsString::from(format!("--{name}"))),
+                "false" | "no" | "0" => {}
+                _ => return Err(format!("line {n} of {what}: {name} is true or false")),
+            }
+        } else if CONFIG_NAMES.contains(&name) && !value.is_empty() {
+            out.push(OsString::from(format!("--{name}")));
+            out.push(OsString::from(value));
+        } else if CONFIG_NAMES.contains(&name) {
+            return Err(format!("line {n} of {what} has no value"));
+        } else {
+            return Err(format!(
+                "line {n} of {what} names something that cannot be set there (it takes: {}, {})",
+                CONFIG_NAMES.join(", "),
+                CONFIG_SWITCHES.join(", ")
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The arguments of an operator command with the config file's in front of them, so that the
+/// command line comes after and wins. `--config <file>` names the file; without it the default
+/// one is read when it is there.
+pub fn with_config(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<OsString>, String> {
+    let mut named: Option<PathBuf> = None;
+    let mut rest = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--config" {
+            let path = it.next().ok_or("--config needs a value")?;
+            if named.replace(PathBuf::from(path)).is_some() {
+                return Err("--config may be given once".into());
+            }
+        } else {
+            rest.push(arg);
+        }
+    }
+    let file = match named {
+        Some(path) => Some(path),
+        None => default_operator_config(env).filter(|path| path.is_file()),
+    };
+    let mut all = match file {
+        Some(path) => read_operator_config(&path)?,
+        None => Vec::new(),
+    };
+    all.extend(rest);
+    Ok(all)
+}
+
 impl Opts {
+    /// The gateway this command talks to: the one named with `--remote`, or this machine's.
+    pub fn link(&self) -> Result<crate::remote::Link, String> {
+        match self.remote_target()? {
+            Some(remote) => Ok(crate::remote::Link::remote(remote)),
+            None => Ok(crate::remote::Link::local(&self.state_dir()?)),
+        }
+    }
+
+    /// The remote gateway, when one is named; its options are a mistake without it.
+    pub fn remote_target(&self) -> Result<Option<crate::remote::Remote>, String> {
+        let Some(host) = &self.remote else {
+            let alone = [
+                ("--remote-command", self.remote_command.is_some()),
+                ("--remote-state-dir", self.remote_state_dir.is_some()),
+            ];
+            return match alone.iter().find(|(_, given)| *given && !self.local) {
+                Some((flag, _)) => Err(format!("{flag} goes with --remote")),
+                None => Ok(None),
+            };
+        };
+        let remote = crate::remote::Remote {
+            host: host.clone(),
+            command: self.remote_command.clone(),
+            state_dir: self.remote_state_dir.clone(),
+            options: self.ssh_options.clone(),
+            program: self.ssh_program.clone(),
+        };
+        // Refused here, before anything is started, when it is not plain.
+        remote.ssh_args()?;
+        Ok(Some(remote))
+    }
+
     pub fn state_dir(&self) -> Result<PathBuf, String> {
         let env = |name: &str| std::env::var(name).ok();
         self.state_dir.clone().or_else(|| default_state_dir(&env)).ok_or("give --state-dir".into())
@@ -92,11 +255,16 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
     // `migrate` has options of its own (see `migrate`).
     let migrate = (sub == "migrate").then(|| crate::migrate::command(args.clone()));
     let result = migrate.unwrap_or_else(|| {
-        parse_opts(args).and_then(|o| match sub {
+        let env = |name: &str| std::env::var(name).ok();
+        // The far end of `--remote` is always this machine's gateway: no config file sends it on.
+        let args = if sub == "admin-stdio" { Ok(args) } else { with_config(args, &env) };
+        args.and_then(parse_opts).and_then(|o| match sub {
             "status" => status(&o),
             "usage" => usage(&o),
             "keys" => keys(&o),
             "public" => public(&o),
+            "recent" => recent(&o),
+            "admin-stdio" => admin_stdio(&o),
             "tui" => crate::tui::run(&o),
             _ => Err("unknown command".into()),
         })
@@ -304,7 +472,7 @@ pub fn public_text(p: &Value) -> String {
 /// over the admin channel and switches at once. When none runs, the file in the state directory
 /// is read or written (under the lock a running gateway would hold), for the next start.
 fn public(o: &Opts) -> Result<String, String> {
-    let dir = o.state_dir()?;
+    let dir = if o.remote.is_some() { PathBuf::new() } else { o.state_dir()? };
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
     let set = match words.as_slice() {
         [] | ["status"] => None,
@@ -319,7 +487,12 @@ fn public(o: &Opts) -> Result<String, String> {
         None => json!({"cmd": "public"}),
         Some(on) => json!({"cmd": "set_public", "on": on, "cancel_public": o.cancel}),
     };
-    match Client::new(&dir).and_then(|c| c.call(request)) {
+    // A gateway on another machine is asked and nothing else: its file is not here to work on.
+    let answer = match o.remote_target()? {
+        Some(remote) => Ok(crate::remote::Link::remote(remote).call(request)?),
+        None => Client::new(&dir).and_then(|c| c.call(request)),
+    };
+    match answer {
         Ok(v) if o.json => Ok(format!("{:#}\n", v["public"])),
         Ok(v) => {
             let mut text = public_text(&v["public"]);
@@ -359,8 +532,63 @@ fn public(o: &Opts) -> Result<String, String> {
 }
 
 fn status(o: &Opts) -> Result<String, String> {
-    let v = Client::new(&o.state_dir()?)?.call(json!({"cmd": "status"}))?;
+    let v = o.link()?.call(json!({"cmd": "status"}))?;
     Ok(if o.json { format!("{v:#}\n") } else { status_text(&v) })
+}
+
+/// `model-gateway admin-stdio`: the far end of `--remote` (see `remote`).
+fn admin_stdio(o: &Opts) -> Result<String, String> {
+    if o.remote.is_some() || !o.words.is_empty() {
+        return Err("admin-stdio takes only --state-dir".into());
+    }
+    crate::remote::stdio(&o.state_dir()?).map(|()| String::new())
+}
+
+/// How long ago a time was, for a list: `12s`, `5m`, `3h04m`.
+pub fn ago(now: u64, then: u64) -> String {
+    duration(now.saturating_sub(then))
+}
+
+/// The table of recent public addresses as lines of text.
+pub fn recent_text(v: &Value) -> String {
+    let rows = v["recent"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if v["configured"] != true {
+        return format!("{}: no request is public, so there are no addresses to show\n", crate::public::NOT_CONFIGURED);
+    }
+    if rows.is_empty() {
+        return "no public request has come through the trusted proxy since the gateway started\n".to_string();
+    }
+    let now = v["now"].as_u64().unwrap_or(0);
+    let mut out = format!(
+        "{} addresses of public requests since the gateway started (it remembers the last {}), most recent first\n",
+        rows.len(),
+        v["max"].as_u64().unwrap_or(0)
+    );
+    for r in rows {
+        let mut notes = Vec::new();
+        if r["locked"] == true {
+            notes.push("LOCKED OUT");
+        }
+        if r["proxy"] == true {
+            notes.push("the proxy itself: it named no client");
+        }
+        out += &format!(
+            "  {:<24} {:>6} requests, {:>4} refused, last {:>6} ago, {}{}\n",
+            r["address"].as_str().unwrap_or(""),
+            r["count"].as_u64().unwrap_or(0),
+            r["denied"].as_u64().unwrap_or(0),
+            ago(now, r["last"].as_u64().unwrap_or(0)),
+            r["key"].as_str().unwrap_or(""),
+            if notes.is_empty() { String::new() } else { format!("  ({})", notes.join("; ")) }
+        );
+    }
+    out
+}
+
+/// `model-gateway recent [--json]`: who came through the tunnel lately.
+fn recent(o: &Opts) -> Result<String, String> {
+    let v = o.link()?.call(json!({"cmd": "recent"}))?;
+    Ok(if o.json { format!("{:#}\n", v["recent"]) } else { recent_text(&v) })
 }
 
 /// The usage of the running gateway, or of the file when none runs.
@@ -408,7 +636,15 @@ pub fn usage_text(u: &Value) -> String {
 }
 
 fn usage(o: &Opts) -> Result<String, String> {
-    let (u, live) = usage_value(&o.state_dir()?, o.days.unwrap_or(14));
+    let days = o.days.unwrap_or(14);
+    let (u, live) = match o.remote_target()? {
+        // The usage file of a gateway on another machine is not here to read.
+        Some(remote) => {
+            let v = crate::remote::Link::remote(remote).call(json!({"cmd": "usage", "days": days}))?;
+            (v["usage"].clone(), true)
+        }
+        None => usage_value(&o.state_dir()?, days),
+    };
     if o.json {
         return Ok(format!("{u:#}\n"));
     }
@@ -416,30 +652,60 @@ fn usage(o: &Opts) -> Result<String, String> {
     Ok(format!("usage {from}\n{}", usage_text(&u)))
 }
 
-fn date(secs: u64) -> String {
+pub fn date(secs: u64) -> String {
     crate::log::utc(secs)[..10].to_string()
 }
 
 pub fn key_line(k: &KeyRecord) -> String {
-    let state = match (k.revoked, k.expires) {
+    key_line_from(
+        &k.id,
+        &k.label,
+        k.created,
+        k.expires,
+        k.revoked,
+        k.max_runs.map(|n| n as u64),
+        k.models.clone(),
+        k.routes.clone(),
+    )
+}
+
+/// What a key is now: `live`, `expires <date>`, `expired <date>` or `revoked <date>`.
+pub fn key_state(expires: Option<u64>, revoked: Option<u64>) -> String {
+    match (revoked, expires) {
         (Some(r), _) => format!("revoked {}", date(r)),
         (None, Some(e)) if e <= crate::keys::now() => format!("expired {}", date(e)),
         (None, Some(e)) => format!("expires {}", date(e)),
         (None, None) => "live".to_string(),
-    };
+    }
+}
+
+/// A key's own limits in words; empty when it has none.
+pub fn key_limits(max_runs: Option<u64>, models: Option<&[String]>, routes: Option<&[String]>) -> String {
     let limits = [
-        k.max_runs.map(|n| format!("max {n} runs")),
-        k.models.as_ref().map(|m| format!("models {}", m.join(","))),
-        k.routes.as_ref().map(|r| format!("routes {}", r.join(","))),
+        max_runs.map(|n| format!("max {n} runs")),
+        models.map(|m| format!("models {}", m.join(","))),
+        routes.map(|r| format!("routes {}", r.join(","))),
     ];
-    let limits: Vec<String> = limits.into_iter().flatten().collect();
+    limits.into_iter().flatten().collect::<Vec<_>>().join("; ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_line_from(
+    id: &str,
+    label: &str,
+    created: u64,
+    expires: Option<u64>,
+    revoked: Option<u64>,
+    max_runs: Option<u64>,
+    models: Option<Vec<String>>,
+    routes: Option<Vec<String>>,
+) -> String {
+    let limits = key_limits(max_runs, models.as_deref(), routes.as_deref());
     format!(
-        "{}  {:<24} made {}  {}{}",
-        k.id,
-        k.label,
-        date(k.created),
-        state,
-        if limits.is_empty() { String::new() } else { format!("  ({})", limits.join("; ")) }
+        "{id}  {label:<24} made {}  {}{}",
+        date(created),
+        key_state(expires, revoked),
+        if limits.is_empty() { String::new() } else { format!("  ({limits})") }
     )
 }
 
@@ -491,7 +757,130 @@ fn no_key_options(o: &Opts, allow_expires: bool) -> Result<(), String> {
     }
 }
 
+/// A key as the list shows it: the hash and the salt stay in the file.
+pub fn key_json(k: &KeyRecord) -> Value {
+    json!({"id": k.id, "label": k.label, "created": k.created, "expires": k.expires,
+        "revoked": k.revoked, "max_runs": k.max_runs, "models": k.models, "routes": k.routes})
+}
+
+/// A key's line from what `key_json` gives (the list of a gateway on another machine).
+pub fn key_line_of(k: &Value) -> String {
+    let list = |name: &str| -> Option<Vec<String>> {
+        k[name].as_array().map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
+    };
+    key_line_from(
+        k["id"].as_str().unwrap_or(""),
+        k["label"].as_str().unwrap_or(""),
+        k["created"].as_u64().unwrap_or(0),
+        k["expires"].as_u64(),
+        k["revoked"].as_u64(),
+        k["max_runs"].as_u64(),
+        list("models"),
+        list("routes"),
+    )
+}
+
+/// Makes a key from "label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]", the
+/// line the panel takes and the admin channel carries.
+pub fn new_key(path: &std::path::Path, line: &str) -> Result<(crate::secret::Secret, String), String> {
+    let o = parse_opts(line.split_whitespace().map(Into::into).collect())?;
+    let [label] = o.words.as_slice() else {
+        return Err("give one label (no spaces), then any options".into());
+    };
+    let options = key_options(&o)?;
+    // Under the file's lock, like every change to it (see `keys::update`).
+    let (secret, record) = keys::update(path, |file| file.generate(label, options))?;
+    Ok((secret, record.label))
+}
+
+/// The keys commands for a gateway on another machine: the same words, carried out by that
+/// gateway on its own keys file (the one it was started with) and answered over the channel.
+fn keys_remote(o: &Opts, remote: crate::remote::Remote) -> Result<String, String> {
+    let host = remote.host.clone();
+    let link = crate::remote::Link::remote(remote);
+    if o.keys.is_some() {
+        return Err(
+            "--keys names a file on this machine; with --remote the far gateway works on its own keys file".into()
+        );
+    }
+    let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
+    let shown = |key: &str, label: &str| {
+        format!(
+            "{key}\n\nThis is the key for \"{label}\". It is shown only now and kept only as a hash in the keys file \
+             of the gateway on {host}, which uses it from now on.\n"
+        )
+    };
+    match words.as_slice() {
+        ["list"] | [] => {
+            no_key_options(o, false)?;
+            let v = link.call(json!({"cmd": "keys"}))?;
+            let list = v["keys"].as_array().cloned().unwrap_or_default();
+            if o.json {
+                return Ok(format!("{:#}\n", json!(list)));
+            }
+            if list.is_empty() {
+                return Ok(format!("no keys in {} on {host}\n", v["file"].as_str().unwrap_or("the keys file")));
+            }
+            Ok(list.iter().map(|k| key_line_of(k) + "\n").collect())
+        }
+        ["new", label] => {
+            // Checked here as well, so a mistake is said before anything crosses.
+            key_options(o)?;
+            let mut line = label.to_string();
+            let mut add = |flag: &str, value: Option<String>| {
+                if let Some(value) = value {
+                    line += &format!(" {flag} {value}");
+                }
+            };
+            add("--expires", o.expires_days.map(|d| d.to_string()));
+            add("--max-runs", o.max_runs.map(|n| n.to_string()));
+            add("--models", o.models.as_ref().map(|m| m.join(",")));
+            add("--routes", o.routes.as_ref().map(|r| r.join(",")));
+            if label.split_whitespace().count() != 1 {
+                return Err("give one label (no spaces), then any options".into());
+            }
+            let v = link.call(json!({"cmd": "key_new", "line": line}))?;
+            Ok(shown(v["key"].as_str().unwrap_or(""), v["label"].as_str().unwrap_or(label)))
+        }
+        ["revoke", name] => {
+            no_key_options(o, false)?;
+            let v = link.call(json!({"cmd": "key_revoke", "name": name}))?;
+            Ok(format!(
+                "revoked {} ({}); its runs go on, its next request is refused\n",
+                v["label"].as_str().unwrap_or(""),
+                v["id"].as_str().unwrap_or("")
+            ))
+        }
+        ["rotate", name] => {
+            no_key_options(o, true)?;
+            let v = link.call(json!({"cmd": "key_rotate", "name": name, "expires_days": o.expires_days}))?;
+            let until = match v["expires"].as_u64() {
+                Some(e) => format!("The new key expires {}.\n", date(e)),
+                None => String::new(),
+            };
+            Ok(shown(v["key"].as_str().unwrap_or(""), v["label"].as_str().unwrap_or(name))
+                + "The old key is revoked.\n"
+                + &until)
+        }
+        ["prune"] => {
+            no_key_options(o, false)?;
+            let v = link.call(json!({"cmd": "key_prune"}))?;
+            Ok(format!(
+                "removed {} revoked keys from {} on {host}\n",
+                v["removed"].as_u64().unwrap_or(0),
+                v["file"].as_str().unwrap_or("the keys file")
+            ))
+        }
+        _ => {
+            Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id> [--expires <days>], prune".into())
+        }
+    }
+}
+
 fn keys(o: &Opts) -> Result<String, String> {
+    if let Some(remote) = o.remote_target()? {
+        return keys_remote(o, remote);
+    }
     let path = o.keys_path()?;
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -499,15 +888,7 @@ fn keys(o: &Opts) -> Result<String, String> {
             no_key_options(o, false)?;
             let file = KeyFile::load(&path)?;
             if o.json {
-                // The hashes and salts stay in the file.
-                let list: Vec<Value> = file
-                    .keys
-                    .iter()
-                    .map(|k| {
-                        json!({"id": k.id, "label": k.label, "created": k.created, "expires": k.expires,
-                            "revoked": k.revoked, "max_runs": k.max_runs, "models": k.models, "routes": k.routes})
-                    })
-                    .collect();
+                let list: Vec<Value> = file.keys.iter().map(key_json).collect();
                 return Ok(format!("{:#}\n", json!(list)));
             }
             if file.keys.is_empty() {

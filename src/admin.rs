@@ -17,8 +17,11 @@
 //! One JSON object per line each way. Nothing here carries content: the answers hold counts,
 //! labels, model and route names, limits and the gateway's own log lines (which hold no content
 //! either). It cannot do anything a network client could not do to its own runs, plus the
-//! operator's controls (limits, drain, cancel, evict, reload, self-test); it never hands out a
-//! key, a secret or the CLI's credential.
+//! operator's controls (limits, drain, cancel, evict, reload, self-test) and, for a gateway
+//! started with `--keys`, the same work on its keys file that `model-gateway keys` does on the
+//! file directly (so that it can be done from another machine, see `remote`). It never hands out
+//! the CLI's credential, the admin token or a key that exists: the keys file holds only hashes.
+//! The one key it ever sends is a new one, once, in the answer to the request that made it.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -382,6 +385,9 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             ));
             ok(json!({"public": public_json(state), "cancelled": cancelled}))
         }
+        Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune")) => {
+            keys_command(state, cmd, request).await
+        }
         Some("reload") => match state.keys.reload(true) {
             Ok(changed) => ok(json!({"changed": changed})),
             Err(e) => err(&e),
@@ -389,6 +395,67 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
         Some("health") => ok(health(state).await),
         Some("selftest") => ok(self_test(state, arg("kind").unwrap_or("text")).await),
         _ => err("unknown command"),
+    }
+}
+
+/// What a keys command is told by a gateway that has no keys file.
+pub const NO_KEYS_FILE: &str = "the gateway was started without --keys and has no keys file to work on";
+
+/// The keys commands, on the file the gateway was started with: list (never a hash or a salt),
+/// make, revoke, rotate, prune. Each change is made under the file's lock like every other
+/// (see `keys::update`) and is in force when the answer goes out. A new key is in the answer to
+/// the request that made it and nowhere else.
+async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
+    let Some(path) = state.keys.path().map(Path::to_path_buf) else { return err(NO_KEYS_FILE) };
+    let text =
+        |name: &str| request.get(name).and_then(Value::as_str).filter(|t| t.len() <= 512).unwrap_or("").to_string();
+    let (cmd, line, name) = (cmd.to_string(), text("line"), text("name"));
+    let expires_days = request.get("expires_days").and_then(Value::as_u64);
+    let file = path.to_string_lossy().into_owned();
+    // The file's lock may be waited for, and the file is read and written: not on the runtime's threads.
+    let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<String>), String> {
+        use crate::keys::{update, KeyFile};
+        match cmd.as_str() {
+            "keys" => {
+                let keys: Vec<Value> = KeyFile::load(&path)?.keys.iter().map(crate::ctl::key_json).collect();
+                Ok((json!({"keys": keys, "file": file}), None))
+            }
+            "key_new" => {
+                let (key, label) = crate::ctl::new_key(&path, &line)?;
+                Ok((json!({"key": key.expose(), "label": label}), Some(format!("a key was made ({label})"))))
+            }
+            "key_revoke" => {
+                let record = update(&path, |f| f.revoke(&name))?;
+                let said = format!("a key was revoked ({})", record.label);
+                Ok((json!({"label": record.label, "id": record.id}), Some(said)))
+            }
+            "key_rotate" => {
+                if expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+                    return Err("--expires is 1 to 3650 days".into());
+                }
+                let expires = expires_days.map(|d| crate::keys::now() + d * 86_400);
+                let (key, record) = update(&path, |f| f.rotate(&name, expires))?;
+                let said = format!("a key was rotated ({})", record.label);
+                Ok((json!({"key": key.expose(), "label": record.label, "expires": record.expires}), Some(said)))
+            }
+            _ => {
+                let removed = update(&path, |f| Ok(f.prune()))?;
+                Ok((json!({"removed": removed, "file": file}), Some(format!("{removed} revoked keys were removed"))))
+            }
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok((answer, said))) => {
+            if let Some(said) = said {
+                log::line(format_args!("admin: {said}"));
+                // In force before the answer: a revoked key's next request is refused.
+                let _ = state.keys.reload(true);
+            }
+            ok(answer)
+        }
+        Ok(Err(e)) => err(&e),
+        Err(_) => err("the keys file could not be worked on"),
     }
 }
 

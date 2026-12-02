@@ -23,6 +23,12 @@ name = "fake-codex"
 path = "src/bin/fake_codex.rs"
 test = false
 
+# The same for the ssh client that `--remote` starts: it runs the far side's command on this machine.
+[[bin]]
+name = "fake-ssh"
+path = "src/bin/fake_ssh.rs"
+test = false
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 hyper = { version = "1", features = ["server", "http1"] }

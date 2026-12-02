@@ -4,21 +4,13 @@
 mod support;
 
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use support::*;
 
 fn ctl(args: &[&str], keys: &Path, state: &Path) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
-        .args(args)
-        .arg("--keys")
-        .arg(keys)
-        .arg("--state-dir")
-        .arg(state)
-        .output()
-        .unwrap();
+    let out = operator_command().args(args).arg("--keys").arg(keys).arg("--state-dir").arg(state).output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -197,7 +189,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     // A gateway that stops in order saves its usage and takes its admin file away.
     #[cfg(unix)]
     {
-        let status = Command::new("kill").args(["-TERM", &gateway.pid().to_string()]).status().unwrap();
+        let status = std::process::Command::new("kill").args(["-TERM", &gateway.pid().to_string()]).status().unwrap();
         assert!(status.success());
         gateway.wait_exit(Duration::from_secs(20)).expect("the gateway did not stop");
         assert!(!state.join("admin.json").exists(), "the admin file goes with the gateway");

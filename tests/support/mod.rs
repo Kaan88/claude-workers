@@ -69,6 +69,15 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
     cmd
 }
 
+/// An operator command (`status`, `keys`, ...) that reads no operator config file of whoever
+/// runs the tests: its default place is moved into a directory that does not exist.
+pub fn operator_command() -> Command {
+    let nowhere = std::env::temp_dir().join("model-gateway-test-no-profile");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
+    cmd.env("APPDATA", &nowhere).env("XDG_CONFIG_HOME", &nowhere);
+    cmd
+}
+
 impl Gateway {
     pub fn start(script: Value, args: &[&str], key: Option<&str>) -> Gateway {
         let dir = unique_dir();
