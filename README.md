@@ -1317,3 +1317,12 @@ and 3 tunnel tests), so the process-group kill, the admin socket, the file modes
 directory checks do work on Linux. Run `cargo test` on your own Linux before relying on a later
 change to them. `cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings`
 checks that all of it builds for the static target; the musl build itself has not been run.
+
+Windows-only code (giving the keys file and a run's directory to the user's account alone with
+`icacls`) has tests behind `cfg(windows)` that ask `icacls` what came of it:
+`the_keys_file_is_given_to_this_account_alone_on_windows` (src/keys.rs) and
+`a_runs_files_are_this_accounts_alone_on_windows` (src/cli.rs). They were run on Windows 11.
+The fixes that followed the audit of commit 21a9337 (among them the lock that marks a live
+run's directory, which is `flock` on Unix, and the slots of a lowered `max-runs`) were run on
+Windows only; for Linux they pass `cargo clippy --target x86_64-unknown-linux-gnu --all-targets
+-- -D warnings` and have not been run there.
