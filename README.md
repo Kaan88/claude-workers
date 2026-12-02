@@ -448,7 +448,7 @@ clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
 | Route | What |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions: streamed or whole, tools, images, `usage` (also `stream_options.include_usage`), `reasoning_effort`, `max_tokens`, `stop`, `response_format`, `tool_choice`, `parallel_tool_calls` |
-| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage` (with the cache fields), `output_config.effort`, `max_tokens`, `stop_sequences`, `tool_choice`, `system` as text or text blocks, system messages between turns; a `request-id` header (below) |
+| `POST /v1/messages` | Anthropic Messages: streamed or whole, `tool_use`/`tool_result` (with `is_error`), images, `usage` (with the cache fields), `output_config.effort`, `output_config.format`, `max_tokens`, `stop_sequences`, `tool_choice`, `system` as text or text blocks, system messages between turns; a `request-id` header (below) |
 | `POST /v1/messages/count_tokens` | an **estimate** of the input tokens, `{"input_tokens": n}`, marked by the header `kweb-token-count: estimate`; runs nothing (below) |
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
@@ -758,8 +758,15 @@ same way). A conversation of several turns begins with the bridge's own words an
     follow-up from continuing its waiting run, which keeps the system prompt it started with.
   - Accepted and not used: `temperature`, `top_p`, `top_k`, `metadata`, `service_tier`,
     `thinking` (enabled, adaptive or disabled; the CLI decides), `context_management`,
-    `container`, earlier `thinking` and `redacted_thinking` blocks. `output_config.effort` is
-    used (above).
+    `container`, earlier `thinking` and `redacted_thinking` blocks, a tool's `cache_control`,
+    `defer_loading`, `strict`, `eager_input_streaming` and `input_examples`. `output_config.effort`
+    is used (above).
+  - **Structured outputs**: `output_config.format` (or `output_format`, its name as a beta)
+    with `{"type": "json_schema", "schema": {...}}` works as OpenAI's `response_format` does
+    (above): the model is asked for one JSON object that matches the schema, a code fence
+    around the answer is taken off, and the schema is not enforced, where the service would
+    hold the model to it. Any other format is a 400. Written from the API's documentation; no
+    harness was seen to send it.
   - **Thinking is not passed on**: the CLI receives the model's thinking with its text left out
     (an empty `thinking` block with a signature, as checked on CLI 2.1.330), and a signature is
     useful only to the service that made it, while the next request goes through the bridge

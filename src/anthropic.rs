@@ -208,6 +208,17 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         Some(Value::String(word)) => Some(openai::effort_of(word)?),
         Some(_) => return Err(Refusal::BadEffort),
     };
+    // Structured outputs: `output_config.format` (`output_format` while it was a beta) with a
+    // JSON schema. Asked of the model in words, as OpenAI's `response_format` is.
+    let asked = body.get("output_config").and_then(|c| c.get("format")).filter(|f| !f.is_null());
+    let format = match asked.or_else(|| body.get("output_format").filter(|f| !f.is_null())) {
+        None => None,
+        Some(asked) if asked.get("type").and_then(Value::as_str) == Some("json_schema") => {
+            let schema = asked.get("schema").filter(|s| s.is_object()).ok_or(Refusal::BadOutputFormat)?;
+            openai::format_of(Some(&json!({"type": "json_schema", "json_schema": {"schema": schema}})), limits)?
+        }
+        Some(_) => return Err(Refusal::BadOutputFormat),
+    };
     let list = body.get("messages").and_then(Value::as_array).ok_or(Refusal::NotChat)?;
     if list.is_empty() {
         return Err(Refusal::NoUserMessage);
@@ -252,6 +263,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         effort,
         max_tokens,
         stop,
+        format,
         choice,
         parallel_calls,
         ..ChatRequest::new(model, messages)
@@ -680,6 +692,21 @@ mod tests {
         let mcp = json!({"messages": [{"role": "user", "content": "hi"}],
             "mcp_servers": [{"type": "url", "url": "https://example.com/mcp", "name": "x"}]});
         assert_eq!(parse(mcp).unwrap_err(), Refusal::ToolType);
+        // Structured outputs, under the field's name of today and of the beta.
+        let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+        let ask = |field: &str, value: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+            body[field] = value;
+            parse(body)
+        };
+        let format = json!({"type": "json_schema", "schema": schema});
+        for asked in [ask("output_config", json!({"format": format, "effort": "low"})), ask("output_format", format)] {
+            assert_eq!(asked.unwrap().format, Some(openai::Format::JsonSchema(schema.clone())));
+        }
+        assert_eq!(ask("output_config", json!({"effort": "low"})).unwrap().format, None);
+        for bad in [json!({"type": "json_object"}), json!({"type": "json_schema"}), json!("json")] {
+            assert_eq!(ask("output_config", json!({"format": bad})).unwrap_err(), Refusal::BadOutputFormat);
+        }
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub enum Refusal {
     BadMaxTokens,
     BadStop,
     BadFormat,
+    /// The Messages API's `output_config.format` is not a JSON schema format.
+    BadOutputFormat,
     BadToolChoice,
     Logprobs,
     NoState,
@@ -182,6 +184,7 @@ impl Refusal {
             Refusal::BadMaxTokens => "max_tokens and max_completion_tokens must be a whole number of at least 1",
             Refusal::BadStop => "stop must be a string or a list of at most 16 strings of 1 to 256 bytes",
             Refusal::BadFormat => "response_format must be text, json_object or json_schema",
+            Refusal::BadOutputFormat => "output_config.format must be a json_schema format with a schema",
             Refusal::BadToolChoice => "tool_choice is not understood or names a tool the request does not offer",
             Refusal::Logprobs => "the bridge cannot return logprobs",
             Refusal::NoState => {

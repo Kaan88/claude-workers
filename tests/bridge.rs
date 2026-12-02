@@ -1069,7 +1069,25 @@ fn json_answers_are_asked_for_and_checked() {
     let system = good["system"].as_str().unwrap();
     assert!(system.starts_with("Be brief.\n\nAnswer with a single JSON object"), "{system}");
     assert!(system.contains(r#""properties":{"a":{"type":"integer"}}"#));
+    // The Messages API's structured outputs (`output_config.format`) are asked for and tidied
+    // the same way, whole and streamed.
+    let body = json!({"model": "haiku", "max_tokens": 1024, "system": "Be exact.", "messages": [user("good")],
+        "output_config": {"format": {"type": "json_schema", "schema": schema}}});
+    let resp = messages(bridge.addr, None, &body);
+    assert_eq!(resp.json()["content"], json!([{"type": "text", "text": "{\"a\": 1}"}]), "{}", resp.body);
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    assert_eq!(read_anthropic_sse(&messages(bridge.addr, None, &streamed).body).0.text, "{\"a\": 1}");
+    let records = bridge.wait_records(5);
+    let asked = records.iter().find(|r| r["system"].as_str().is_some_and(|s| s.starts_with("Be exact."))).unwrap();
+    assert!(asked["system"].as_str().unwrap().contains(r#""properties":{"a":{"type":"integer"}}"#), "{asked}");
+    let bad = json!({"model": "haiku", "max_tokens": 8, "messages": [user("good")],
+        "output_config": {"format": {"type": "xml"}}});
+    let refused = messages(bridge.addr, None, &bad);
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json()["error"]["message"], "output_config.format must be a json_schema format with a schema");
     bridge.assert_no_cli_left();
+    assert!(bridge.log().contains("fmt=yes"));
 }
 
 #[test]
