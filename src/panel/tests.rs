@@ -143,16 +143,16 @@ fn cloudflare_is_asked_with_the_exact_change_and_marks_the_recent_addresses() {
         (fw.block.state, fw.block.addresses.clone(), fw.other_rules),
         ("ours", vec!["203.0.113.0/24".into()], 0)
     );
-    let e = g.change_block("198.51.100.4", true, false, false).unwrap_err();
+    let e = g.change_list(List::Block, "198.51.100.4", true, false, false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Confirm);
     assert!(
-        e.message.starts_with("Block 198.51.100.4 at Cloudflare? This changes the gateway's rule"),
+        e.message.starts_with("Block 198.51.100.4 at Cloudflare? This changes the gateway's block rule"),
         "{}",
         e.message
     );
-    assert_eq!(g.change_block("203.0.113.9", true, false, false).unwrap_err().kind, ErrorKind::Invalid);
-    assert_eq!(g.change_block("example.org", true, false, true).unwrap_err().kind, ErrorKind::Invalid);
-    let e = g.change_block("198.51.100.4", true, false, true).unwrap_err();
+    assert_eq!(g.change_list(List::Block, "203.0.113.9", true, false, false).unwrap_err().kind, ErrorKind::Invalid);
+    assert_eq!(g.change_list(List::Block, "example.org", true, false, true).unwrap_err().kind, ErrorKind::Invalid);
+    let e = g.change_list(List::Block, "198.51.100.4", true, false, true).unwrap_err();
     assert!(e.kind == ErrorKind::Failed && e.message.contains("(403)"), "{e:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

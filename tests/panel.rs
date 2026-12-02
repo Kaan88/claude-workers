@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use model_gateway::panel::{Conn, ErrorKind, Gateway, NewKey};
+use model_gateway::panel::{Conn, ErrorKind, Gateway, List, NewKey};
 use model_gateway::remote::Remote;
 use serde_json::{json, Value};
 use support::cf::{self, Direct, FakeZone};
@@ -147,20 +147,39 @@ fn the_panel_works_on_this_machines_gateway() {
     let g = g.with_cloudflare(Some(cf::settings("unused")), Arc::new(Direct(zone.clone())));
     let fw = g.firewall().unwrap();
     assert_eq!((fw.block.state, fw.other_rules), ("none", 1));
-    let ask = g.change_block("203.0.113.0/24", true, false, false).unwrap_err();
+    let ask = g.change_list(List::Block, "203.0.113.0/24", true, false, false).unwrap_err();
     assert!(
         ask.kind == ErrorKind::Confirm && ask.message.starts_with("Block 203.0.113.0/24 at Cloudflare?"),
         "{ask:?}"
     );
     assert!(zone.ours().is_none(), "asking changed nothing");
-    let fw = g.change_block("203.0.113.0/24", true, false, true).unwrap();
+    let fw = g.change_list(List::Block, "203.0.113.0/24", true, false, true).unwrap();
     assert_eq!(fw.block.addresses, ["203.0.113.0/24"]);
     assert!(fw.note.unwrap().starts_with("blocked 203.0.113.0/24 at Cloudflare"));
     let visitor = |g: &Gateway| g.recent().unwrap().visitors.into_iter().find(|v| v.address == "203.0.113.9").unwrap();
     assert_eq!(visitor(&g).blocked_by.as_deref(), Some("203.0.113.0/24"));
-    let fw = g.change_block("203.0.113.0/24", false, false, true).unwrap();
+    let fw = g.change_list(List::Block, "203.0.113.0/24", false, false, true).unwrap();
     assert_eq!(fw.block.state, "none");
     assert_eq!(visitor(&g).blocked_by, None);
+    // The allow list: the first address is asked with what it means for every other one.
+    let ask = g.change_list(List::Allow, "198.51.100.4", true, false, false).unwrap_err();
+    assert!(ask.kind == ErrorKind::Confirm && ask.message.contains("refuse every other address"), "{ask:?}");
+    let fw = g.change_list(List::Allow, "198.51.100.4", true, false, true).unwrap();
+    assert_eq!(
+        (fw.allow.state, fw.allow.addresses.clone(), fw.block.state),
+        ("ours", vec!["198.51.100.4".into()], "none")
+    );
+    let v = visitor(&g);
+    assert!(v.outside_allow_list && v.allowed_by.is_none(), "{v:?}");
+    g.change_list(List::Allow, "203.0.113.9", true, false, true).unwrap();
+    let v = visitor(&g);
+    assert!(!v.outside_allow_list && v.allowed_by.as_deref() == Some("203.0.113.9"), "{v:?}");
+    let e = g.change_list(List::Allow, "203.0.113.9", false, true, true).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    for address in ["203.0.113.9", "198.51.100.4"] {
+        g.change_list(List::Allow, address, false, false, true).unwrap();
+    }
+    assert!(!visitor(&g).outside_allow_list);
     assert_eq!(zone.rules(), [cf::other_rule()], "the other rule, untouched");
 
     // The gateway stops: a status that says so, and the files still work.

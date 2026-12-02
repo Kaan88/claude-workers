@@ -79,6 +79,11 @@ impl FakeZone {
         self.rules().into_iter().find(|r| r["description"] == model_gateway::cloudflare::DESCRIPTION)
     }
 
+    /// The rule that carries the description of the gateway's allow list.
+    pub fn allow_rule(&self) -> Option<Value> {
+        self.rules().into_iter().find(|r| r["description"] == model_gateway::cloudflare::ALLOW_DESCRIPTION)
+    }
+
     pub fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }

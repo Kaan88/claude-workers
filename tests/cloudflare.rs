@@ -9,7 +9,7 @@ mod support;
 use std::path::Path;
 use std::process::Stdio;
 
-use model_gateway::cloudflare::{self, Net, Rule, DESCRIPTION};
+use model_gateway::cloudflare::{self, List, Net, Rule, ALLOW_DESCRIPTION, DESCRIPTION};
 use serde_json::{json, Value};
 use support::cf::*;
 use support::*;
@@ -41,13 +41,13 @@ fn one_rule_of_its_own_is_added_changed_and_deleted_and_no_other_is_touched() {
 
     // Nothing of the gateway's yet.
     let before = cloudflare::read(&direct, &s).unwrap();
-    assert_eq!((before.ruleset.as_str(), &before.rule, before.others), (RULESET, &Rule::None, 1));
-    assert!(cloudflare::snapshot_text(&before, &s)
+    assert_eq!((before.ruleset.as_str(), &before.block, before.others), (RULESET, &Rule::None, 1));
+    assert!(cloudflare::snapshot_text(&before, List::Block, &s)
         .starts_with("no address is blocked at Cloudflare for gateway.example.org"));
 
     // The first address adds the rule: one POST of one rule.
-    let now = cloudflare::change(&direct, &s, net("203.0.113.9"), true, false).unwrap();
-    assert_eq!(now.nets(), [net("203.0.113.9")]);
+    let now = cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), true, false).unwrap();
+    assert_eq!(now.nets(List::Block), [net("203.0.113.9")]);
     assert_eq!(writes(&zone), [format!("POST zones/{ZONE}/rulesets/{RULESET}/rules")]);
     let rule = zone.ours().unwrap();
     assert_eq!(
@@ -64,9 +64,9 @@ fn one_rule_of_its_own_is_added_changed_and_deleted_and_no_other_is_touched() {
     assert_eq!(zone.rules().len(), 2);
 
     // More addresses change that one rule: a PATCH on it each time.
-    cloudflare::change(&direct, &s, net("2001:db8:1:2::/64"), true, false).unwrap();
-    let now = cloudflare::change(&direct, &s, net("198.51.100.4"), true, false).unwrap();
-    assert_eq!(now.nets(), [net("198.51.100.4"), net("203.0.113.9"), net("2001:db8:1:2::/64")]);
+    cloudflare::change(&direct, &s, List::Block, net("2001:db8:1:2::/64"), true, false).unwrap();
+    let now = cloudflare::change(&direct, &s, List::Block, net("198.51.100.4"), true, false).unwrap();
+    assert_eq!(now.nets(List::Block), [net("198.51.100.4"), net("203.0.113.9"), net("2001:db8:1:2::/64")]);
     assert_eq!(
         zone.ours().unwrap()["expression"],
         "(http.host eq \"gateway.example.org\" and ip.src in {198.51.100.4 203.0.113.9 2001:db8:1:2::/64})"
@@ -75,31 +75,31 @@ fn one_rule_of_its_own_is_added_changed_and_deleted_and_no_other_is_touched() {
     assert_eq!(writes(&zone)[1..], [patch.clone(), patch.clone()]);
     assert_eq!(zone.ours().unwrap()["id"], id.as_str(), "the same rule, not another");
     other_is_untouched();
-    let text = cloudflare::snapshot_text(&now, &s);
+    let text = cloudflare::snapshot_text(&now, List::Block, &s);
     assert!(text.contains("  203.0.113.9\n") && text.contains("3 addresses blocked."), "{text}");
     assert!(text.contains("1 other custom rule is not the gateway's and is never touched"), "{text}");
 
     // What does nothing is refused before anything is sent.
     let sent = writes(&zone).len();
     assert_eq!(
-        cloudflare::change(&direct, &s, net("203.0.113.9"), true, false).unwrap_err(),
+        cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), true, false).unwrap_err(),
         "203.0.113.9 is blocked already"
     );
     assert_eq!(
-        cloudflare::change(&direct, &s, net("192.0.2.1"), false, false).unwrap_err(),
+        cloudflare::change(&direct, &s, List::Block, net("192.0.2.1"), false, false).unwrap_err(),
         "192.0.2.1 is not blocked"
     );
     assert_eq!(writes(&zone).len(), sent);
 
     // Unblocking changes the rule, and the last address deletes it.
-    cloudflare::change(&direct, &s, net("198.51.100.4"), false, false).unwrap();
-    cloudflare::change(&direct, &s, net("2001:db8:1:2::/64"), false, false).unwrap();
+    cloudflare::change(&direct, &s, List::Block, net("198.51.100.4"), false, false).unwrap();
+    cloudflare::change(&direct, &s, List::Block, net("2001:db8:1:2::/64"), false, false).unwrap();
     assert_eq!(
         zone.ours().unwrap()["expression"],
         "(http.host eq \"gateway.example.org\" and ip.src in {203.0.113.9})"
     );
-    let now = cloudflare::change(&direct, &s, net("203.0.113.9"), false, false).unwrap();
-    assert_eq!(now.rule, Rule::None);
+    let now = cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), false, false).unwrap();
+    assert_eq!(now.block, Rule::None);
     assert!(zone.ours().is_none(), "an empty list deletes the rule");
     assert_eq!(writes(&zone).last().unwrap(), &format!("DELETE zones/{ZONE}/rulesets/{RULESET}/rules/{id}"));
     assert_eq!(zone.rules().len(), 1);
@@ -115,8 +115,8 @@ fn refusals_of_the_api_are_explained_and_change_nothing() {
     let zone = FakeZone::with(vec![other_rule()]);
     *zone.mode.lock().unwrap() = Mode::ReadOnly;
     let (direct, s) = (Direct(zone.clone()), settings("unused"));
-    assert_eq!(cloudflare::read(&direct, &s).unwrap().rule, Rule::None);
-    let e = cloudflare::change(&direct, &s, net("203.0.113.9"), true, false).unwrap_err();
+    assert_eq!(cloudflare::read(&direct, &s).unwrap().block, Rule::None);
+    let e = cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), true, false).unwrap_err();
     assert!(e.contains("(403)") && e.contains("Zone > Zone WAF > Edit") && e.contains("may read"), "{e}");
     assert_eq!(zone.rules(), [other_rule()]);
 
@@ -124,7 +124,7 @@ fn refusals_of_the_api_are_explained_and_change_nothing() {
     *zone.mode.lock().unwrap() = Mode::Forbidden;
     let e = cloudflare::read(&direct, &s).unwrap_err();
     assert!(e.contains("refused to show") && e.contains("Zone > Zone WAF > Edit"), "{e}");
-    assert!(cloudflare::change(&direct, &s, net("203.0.113.9"), true, false).is_err());
+    assert!(cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), true, false).is_err());
 
     // The rate limit.
     *zone.mode.lock().unwrap() = Mode::RateLimited;
@@ -145,7 +145,7 @@ fn refusals_of_the_api_are_explained_and_change_nothing() {
     let direct = Direct(empty.clone());
     for result in [
         cloudflare::read(&direct, &s).map(|_| ()),
-        cloudflare::change(&direct, &s, net("203.0.113.9"), true, false).map(|_| ()),
+        cloudflare::change(&direct, &s, List::Block, net("203.0.113.9"), true, false).map(|_| ()),
     ] {
         let e = result.unwrap_err();
         assert!(e.contains("no custom-rules ruleset yet (404)") && e.contains("Security > WAF > Custom rules"), "{e}");
@@ -159,7 +159,7 @@ fn refusals_of_the_api_are_explained_and_change_nothing() {
             zone.ruleset.lock().unwrap().as_mut().unwrap().as_object_mut().unwrap().remove("rules");
         }
         let read = cloudflare::read(&Direct(zone), &s).unwrap();
-        assert_eq!((read.rule, read.others), (Rule::None, 0));
+        assert_eq!((read.block, read.others), (Rule::None, 0));
     }
 }
 
@@ -196,26 +196,26 @@ fn a_rule_changed_by_hand_is_shown_and_not_overwritten_unless_that_is_said() {
         let zone = FakeZone::with(vec![other_rule(), rule.clone()]);
         let direct = Direct(zone.clone());
         let read = cloudflare::read(&direct, &s).unwrap();
-        let Rule::Edited { expression, why: said, .. } = &read.rule else { panic!("not seen as edited: {read:?}") };
+        let Rule::Edited { expression, why: said, .. } = &read.block else { panic!("not seen as edited: {read:?}") };
         assert!(said.contains(why), "{said}");
         assert_eq!(expression, rule["expression"].as_str().unwrap());
-        assert!(read.nets().is_empty());
-        let text = cloudflare::snapshot_text(&read, &s);
+        assert!(read.nets(List::Block).is_empty());
+        let text = cloudflare::snapshot_text(&read, List::Block, &s);
         assert!(text.contains("changed by hand") && text.contains(rule["expression"].as_str().unwrap()), "{text}");
         // Neither a block nor an unblock touches it.
         for block in [true, false] {
-            let e = cloudflare::change(&direct, &s, net("192.0.2.1"), block, false).unwrap_err();
+            let e = cloudflare::change(&direct, &s, List::Block, net("192.0.2.1"), block, false).unwrap_err();
             assert!(e.contains("changed by hand and is not overwritten"), "{e}");
         }
         assert!(
-            cloudflare::change(&direct, &s, net("192.0.2.1"), false, true).is_err(),
+            cloudflare::change(&direct, &s, List::Block, net("192.0.2.1"), false, true).is_err(),
             "an unblock never replaces it"
         );
         assert!(writes(&zone).is_empty());
         assert_eq!(zone.rules(), [other_rule(), rule.clone()]);
         // Said explicitly, a block replaces it: the same rule, now the gateway's again.
-        let now = cloudflare::change(&direct, &s, net("192.0.2.1"), true, true).unwrap();
-        assert_eq!(now.nets(), [net("192.0.2.1")]);
+        let now = cloudflare::change(&direct, &s, List::Block, net("192.0.2.1"), true, true).unwrap();
+        assert_eq!(now.nets(List::Block), [net("192.0.2.1")]);
         let mended = zone.ours().unwrap();
         assert_eq!(
             (
@@ -235,8 +235,8 @@ fn a_rule_changed_by_hand_is_shown_and_not_overwritten_unless_that_is_said() {
     }
     // Two rules with the gateway's description: it cannot know which is its own, and touches neither.
     let twice = FakeZone::with(vec![ours("(ip.src eq 1.2.3.4)"), other_rule(), ours("(ip.src eq 5.6.7.8)")]);
-    let e = cloudflare::change(&Direct(twice.clone()), &s, net("192.0.2.1"), true, true).unwrap_err();
-    assert!(e.contains("2 rules of the zone carry the gateway's description"), "{e}");
+    let e = cloudflare::change(&Direct(twice.clone()), &s, List::Block, net("192.0.2.1"), true, true).unwrap_err();
+    assert!(e.contains("2 rules of the zone carry the description of the gateway's block rule"), "{e}");
     assert!(writes(&twice).is_empty());
 }
 
@@ -339,7 +339,10 @@ fn the_commands_block_and_unblock_with_the_systems_curl() {
         "{out}{err}"
     );
     let (ok, out, err) = run(&["unblock", "2001:db8:1:2::/64"], "y\n");
-    assert!(ok && err.contains("deletes the gateway's rule") && out.contains("no address is blocked"), "{out}{err}");
+    assert!(
+        ok && err.contains("deletes the gateway's block rule") && out.contains("no address is blocked"),
+        "{out}{err}"
+    );
     assert!(zone.ours().is_none());
     assert_eq!(serde_json::to_string(&zone.rules()[0]).unwrap(), other_before, "the other site's rule, byte for byte");
     assert!(!zone.seen().iter().any(|r| r.starts_with("PUT ")));
@@ -379,5 +382,147 @@ fn the_commands_block_and_unblock_with_the_systems_curl() {
     let gone = Served::nowhere();
     let (ok, _, err) = cf_command(&["blocked"], &gone, &token_file, "");
     assert!(!ok && err.contains("curl cannot connect"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_allow_list_is_a_second_rule_of_its_own_and_the_two_never_touch_each_other() {
+    let zone = FakeZone::with(vec![other_rule()]);
+    let other_before = serde_json::to_string(&zone.rules()[0]).unwrap();
+    let (direct, s) = (Direct(zone.clone()), settings("unused"));
+    let other_is_untouched = || {
+        let rules = zone.rules();
+        let other = rules.iter().find(|r| r["description"] == "shop: challenge abroad").expect("the other site's rule");
+        assert_eq!(serde_json::to_string(other).unwrap(), other_before, "byte for byte");
+    };
+    let before = cloudflare::read(&direct, &s).unwrap();
+    assert_eq!((&before.block, &before.allow, before.others), (&Rule::None, &Rule::None, 1));
+    assert!(cloudflare::snapshot_text(&before, List::Allow, &s).starts_with("no allow list at Cloudflare"));
+
+    // A block rule first, then the allow rule beside it: each one POST of its own.
+    cloudflare::change(&direct, &s, List::Block, net("198.51.100.4"), true, false).unwrap();
+    let block_rule = zone.ours().unwrap();
+    let now = cloudflare::change(&direct, &s, List::Allow, net("203.0.113.0/24"), true, false).unwrap();
+    assert_eq!(now.nets(List::Allow), [net("203.0.113.0/24")]);
+    assert_eq!(now.nets(List::Block), [net("198.51.100.4")]);
+    assert_eq!(now.others, 1, "neither of the gateway's rules is counted as another");
+    let allow = zone.allow_rule().unwrap();
+    assert_eq!(
+        (
+            allow["description"].as_str(),
+            allow["action"].as_str(),
+            allow["enabled"].as_bool(),
+            allow["expression"].as_str()
+        ),
+        (
+            Some(ALLOW_DESCRIPTION),
+            Some("block"),
+            Some(true),
+            Some("(http.host eq \"gateway.example.org\" and not ip.src in {203.0.113.0/24})")
+        )
+    );
+    let allow_id = allow["id"].as_str().unwrap().to_string();
+    assert_eq!(writes(&zone)[1], format!("POST zones/{ZONE}/rulesets/{RULESET}/rules"));
+    assert_eq!(zone.ours().unwrap(), block_rule, "the block rule is not touched by the allow list");
+    other_is_untouched();
+
+    // More allowed addresses: a PATCH of the allow rule alone.
+    cloudflare::change(&direct, &s, List::Allow, net("2001:db8:1:2::/64"), true, false).unwrap();
+    assert_eq!(writes(&zone).last().unwrap(), &format!("PATCH zones/{ZONE}/rulesets/{RULESET}/rules/{allow_id}"));
+    assert_eq!(zone.ours().unwrap(), block_rule);
+    // A change of the block list leaves the allow rule as it is.
+    let allow_now = zone.allow_rule().unwrap();
+    cloudflare::change(&direct, &s, List::Block, net("192.0.2.7"), true, false).unwrap();
+    assert_eq!(zone.allow_rule().unwrap(), allow_now);
+    let text = cloudflare::snapshot_text(&cloudflare::read(&direct, &s).unwrap(), List::Allow, &s);
+    assert!(text.contains("  203.0.113.0/24\n  2001:db8:1:2::/64\n2 addresses allowed; every other"), "{text}");
+
+    // Refusals before anything is sent.
+    let sent = writes(&zone).len();
+    let e = cloudflare::change(&direct, &s, List::Allow, net("203.0.113.9"), true, false).unwrap_err();
+    assert_eq!(e, "203.0.113.9 is allowed already, by 203.0.113.0/24");
+    assert!(cloudflare::change(&direct, &s, List::Allow, net("192.0.2.1"), false, false).is_err());
+    assert_eq!(writes(&zone).len(), sent);
+
+    // Down to the empty list, which deletes the allow rule and only that.
+    cloudflare::change(&direct, &s, List::Allow, net("203.0.113.0/24"), false, false).unwrap();
+    let now = cloudflare::change(&direct, &s, List::Allow, net("2001:db8:1:2::/64"), false, false).unwrap();
+    assert_eq!(now.allow, Rule::None);
+    assert_eq!(writes(&zone).last().unwrap(), &format!("DELETE zones/{ZONE}/rulesets/{RULESET}/rules/{allow_id}"));
+    assert!(zone.allow_rule().is_none());
+    assert_eq!(now.nets(List::Block), [net("192.0.2.7"), net("198.51.100.4")]);
+    other_is_untouched();
+    assert!(!zone.seen().iter().any(|r| r.starts_with("PUT ")), "{:?}", zone.seen());
+
+    // An allow rule changed by hand is refused, and the block list still works beside it.
+    let edited = json!({"id": "9999888877776666aaaabbbbccccdddd", "action": "block", "enabled": true,
+        "description": ALLOW_DESCRIPTION, "expression": "(http.host eq \"gateway.example.org\" and ip.src ne 1.2.3.4)"});
+    zone.ruleset.lock().unwrap().as_mut().unwrap()["rules"].as_array_mut().unwrap().push(edited.clone());
+    let read = cloudflare::read(&direct, &s).unwrap();
+    assert!(matches!(&read.allow, Rule::Edited { why, .. } if why.contains("and not ip.src in")), "{read:?}");
+    let e = cloudflare::change(&direct, &s, List::Allow, net("203.0.113.9"), true, false).unwrap_err();
+    assert!(e.contains("allow rule at Cloudflare was changed by hand"), "{e}");
+    cloudflare::change(&direct, &s, List::Block, net("192.0.2.7"), false, false).unwrap();
+    assert_eq!(zone.allow_rule().unwrap(), edited, "the edited allow rule, untouched");
+    other_is_untouched();
+    // Two rules with the allow list's description: neither is touched, nor is anything else.
+    let twice = FakeZone::with(vec![edited.clone(), other_rule(), edited.clone()]);
+    let e = cloudflare::change(&Direct(twice.clone()), &s, List::Block, net("192.0.2.1"), true, false).unwrap_err();
+    assert!(e.contains("2 rules of the zone carry the description of the gateway's allow rule"), "{e}");
+    assert!(writes(&twice).is_empty());
+}
+
+#[test]
+fn the_commands_allow_and_disallow_with_the_systems_curl() {
+    if !has_curl() {
+        eprintln!("no curl on this machine: the commands' own calls are not tested here");
+        return;
+    }
+    let dir = unique_dir();
+    let token_file = dir.join("cf-token");
+    model_gateway::keys::write_private(&token_file, format!("{TOKEN}\n").as_bytes()).unwrap();
+    let zone = FakeZone::with(vec![other_rule()]);
+    let served = serve(zone.clone());
+    let run = |args: &[&str], input: &str| cf_command(args, &served, &token_file, input);
+
+    let (ok, out, err) = run(&["allowed"], "");
+    assert!(ok && out.starts_with("no allow list at Cloudflare for gateway.example.org"), "{out}{err}");
+    // The first address: the question says that every other address is refused, Access or not.
+    let (ok, out, err) = run(&["allow", "203.0.113.9"], "n\n");
+    assert!(ok && out.contains("nothing was changed") && writes(&zone).is_empty(), "{out}");
+    assert!(err.contains("Allow 203.0.113.9 at Cloudflare, and refuse every other address?"), "{err}");
+    assert!(err.contains("whether Cloudflare Access would let it through"), "{err}");
+    let (ok, out, err) = run(&["allow", "203.0.113.9"], "y\n");
+    assert!(ok, "{err}");
+    assert!(out.starts_with("allowed 203.0.113.9. Cloudflare now holds:\nonly these addresses"), "{out}");
+    let (ok, out, err) = run(&["allow", "198.51.100.0/24", "--yes"], "");
+    assert!(ok && err.is_empty() && out.contains("2 addresses allowed"), "{out}{err}");
+    let (ok, out, _) = run(&["allowed", "--json"], "");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(ok);
+    assert_eq!(v, json!({"rule": "ours", "addresses": ["198.51.100.0/24", "203.0.113.9"], "other_rules": 1}));
+    // A block beside it: the two lists are two rules.
+    let (ok, _, err) = run(&["block", "192.0.2.1", "--yes"], "");
+    assert!(ok, "{err}");
+    let (ok, out, _) = run(&["blocked", "--json"], "");
+    assert!(ok && serde_json::from_str::<Value>(&out).unwrap()["addresses"] == json!(["192.0.2.1"]), "{out}");
+    for (args, said) in [
+        (&["allow"][..], "takes one address"),
+        (&["allow", "203.0.113.9", "--yes"][..], "is allowed already"),
+        (&["disallow", "192.0.2.99", "--yes"][..], "is not allowed"),
+        (&["disallow", "203.0.113.9", "--overwrite"][..], "--overwrite goes with allow"),
+        (&["allowed", "x"][..], "allowed takes no word"),
+    ] {
+        let (ok, _, err) = run(args, "");
+        assert!(!ok && err.contains(said), "{args:?}: {err}");
+    }
+    // The last one out: the question says the host is open again.
+    let (ok, _, err) = run(&["disallow", "198.51.100.0/24", "--yes"], "");
+    assert!(ok, "{err}");
+    let (ok, out, err) = run(&["disallow", "203.0.113.9"], "y\n");
+    assert!(ok && err.contains("is open to every address again") && out.contains("no allow list"), "{out}{err}");
+    assert!(zone.allow_rule().is_none() && zone.ours().is_some());
+    assert_eq!(zone.rules()[0], other_rule());
+    assert!(!zone.seen().iter().any(|r| r.starts_with("PUT ")));
     let _ = std::fs::remove_dir_all(dir);
 }

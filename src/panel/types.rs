@@ -447,6 +447,11 @@ pub struct Visitor {
     pub proxy: bool,
     /// The entry of the block list at Cloudflare that covers it, as last read.
     pub blocked_by: Option<String>,
+    /// The entry of the allow list at Cloudflare that covers it, as last read.
+    pub allowed_by: Option<String>,
+    /// There is an allow list at Cloudflare (as last read) and it does not cover this address:
+    /// it is refused there.
+    pub outside_allow_list: bool,
 }
 
 /// Lines of the gateway's log, numbered; only those after the number asked for.
@@ -499,8 +504,11 @@ impl RuleView {
 pub struct Firewall {
     pub zone: String,
     pub host: String,
+    /// The addresses that are blocked.
     pub block: RuleView,
-    /// The zone's custom rules that are not the gateway's: never touched.
+    /// The addresses that alone are let through; with none, every address may come.
+    pub allow: RuleView,
+    /// The zone's custom rules that are neither of the gateway's two: never touched.
     pub other_rules: usize,
     /// What the last change did, in words; none for a plain read.
     pub note: Option<String>,

@@ -1,17 +1,24 @@
-//! Blocking client addresses at Cloudflare, where the tunnel's requests come from.
+//! The gateway's two lists of client addresses at Cloudflare, where the tunnel's requests come
+//! from: the addresses that are blocked, and the addresses that alone are let through.
 //!
-//! The gateway keeps exactly one rule of its own among the zone's custom firewall rules (the
-//! entrypoint ruleset of the phase `http_request_firewall_custom`), known by its description,
-//! [`DESCRIPTION`]: action `block`, expression
-//! `(http.host eq "<the gateway's public hostname>" and ip.src in {<addresses>})`. Every other
-//! rule of the zone belongs to something else and is never read further than its description,
-//! never changed and never sent back: the rule is added with POST, changed with PATCH and, when
-//! its list becomes empty, removed with DELETE, each on the one rule. The whole ruleset is never
-//! written (a PUT would replace the other rules).
+//! The gateway keeps at most two rules of its own among the zone's custom firewall rules (the
+//! entrypoint ruleset of the phase `http_request_firewall_custom`), each known by its own fixed
+//! description, both with action `block`:
+//! - the block list, [`DESCRIPTION`]:
+//!   `(http.host eq "<the gateway's public hostname>" and ip.src in {<addresses>})`;
+//! - the allow list, [`ALLOW_DESCRIPTION`]:
+//!   `(http.host eq "<the gateway's public hostname>" and not ip.src in {<addresses>})`, which
+//!   refuses every address that is not on it.
 //!
-//! All of this runs in the operator's process (the panel, or the `blocked`, `block` and
-//! `unblock` commands), with the operator's API token. The serving gateway never holds the
-//! token and never talks to Cloudflare.
+//! Every other rule of the zone belongs to something else and is never read further than its
+//! description, never changed and never sent back: a rule is added with POST, changed with PATCH
+//! and, when its list becomes empty, removed with DELETE, each on the one rule. The whole ruleset
+//! is never written (a PUT would replace the other rules), and a change of one of the two lists
+//! never touches the other one.
+//!
+//! All of this runs in the operator's process (the panel, or the `blocked`, `block`, `unblock`,
+//! `allowed`, `allow` and `disallow` commands), with the operator's API token. The serving
+//! gateway never holds the token and never talks to Cloudflare.
 //!
 //! The crate has no HTTPS client, so the calls are made with the system's `curl`. A request is
 //! given to it as a config on its standard input (`curl --config -`), so the token is never on
@@ -27,14 +34,51 @@ use serde_json::{json, Value};
 
 use crate::secret::Secret;
 
-/// What the gateway's own rule is known by.
+/// What the gateway's block rule is known by.
 pub const DESCRIPTION: &str = "model-gateway: blocked addresses (managed, do not edit)";
+/// What the gateway's allow rule is known by.
+pub const ALLOW_DESCRIPTION: &str = "model-gateway: only these addresses are let through (managed, do not edit)";
 /// Cloudflare's API.
 pub const API: &str = "https://api.cloudflare.com/client/v4";
 /// The variable the token may come from instead of a file.
 pub const TOKEN_ENV: &str = "MODEL_GATEWAY_CF_TOKEN";
 /// The longest expression a custom rule may have, in characters.
 pub const MAX_EXPRESSION: usize = 4096;
+
+/// Which of the gateway's two rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum List {
+    /// The addresses that are blocked.
+    Block,
+    /// The addresses that alone are let through; every other one is blocked.
+    Allow,
+}
+
+impl List {
+    /// The rule's description, by which it is found.
+    pub fn description(self) -> &'static str {
+        match self {
+            List::Block => DESCRIPTION,
+            List::Allow => ALLOW_DESCRIPTION,
+        }
+    }
+
+    /// What stands between the hostname and the list in the expression.
+    fn test(self) -> &'static str {
+        match self {
+            List::Block => " and ip.src in {",
+            List::Allow => " and not ip.src in {",
+        }
+    }
+
+    /// The rule in words: `block rule`, `allow rule`.
+    pub fn rule_name(self) -> &'static str {
+        match self {
+            List::Block => "block rule",
+            List::Allow => "allow rule",
+        }
+    }
+}
 
 const PHASE: &str = "http_request_firewall_custom";
 
@@ -136,25 +180,26 @@ impl std::fmt::Display for Net {
     }
 }
 
-/// The rule's expression for a hostname and a list of addresses.
-pub fn expression(host: &str, nets: &[Net]) -> String {
-    let list: Vec<String> = nets.iter().map(Net::to_string).collect();
-    format!("(http.host eq \"{host}\" and ip.src in {{{}}})", list.join(" "))
+/// A rule's expression for a hostname and a list of addresses.
+pub fn expression(list: List, host: &str, nets: &[Net]) -> String {
+    let items: Vec<String> = nets.iter().map(Net::to_string).collect();
+    format!("(http.host eq \"{host}\"{}{}}})", list.test(), items.join(" "))
 }
 
-/// The addresses of an expression the gateway wrote for `host`, or why it is not one.
-pub fn parse_expression(text: &str, host: &str) -> Result<Vec<Net>, String> {
+/// The addresses of an expression the gateway wrote for `host` in the rule of `list`, or why it
+/// is not one.
+pub fn parse_expression(text: &str, host: &str, list: List) -> Result<Vec<Net>, String> {
     let rest = text.trim().strip_prefix("(http.host eq \"").ok_or("it does not start as the gateway writes it")?;
     let (its_host, rest) = rest.split_once('"').ok_or("its hostname is not closed")?;
     if !its_host.eq_ignore_ascii_case(host) {
         return Err(format!("it is for the hostname {}, not {host}", clean(its_host, 80)));
     }
-    let list = rest
-        .strip_prefix(" and ip.src in {")
-        .and_then(|rest| rest.strip_suffix("})"))
-        .ok_or("after the hostname it is not `and ip.src in {...})`")?;
+    let items = rest.strip_prefix(list.test()).and_then(|rest| rest.strip_suffix("})")).ok_or(match list {
+        List::Block => "after the hostname it is not `and ip.src in {...})`",
+        List::Allow => "after the hostname it is not `and not ip.src in {...})`",
+    })?;
     let mut nets = Vec::new();
-    for item in list.split_whitespace() {
+    for item in items.split_whitespace() {
         nets.push(Net::parse(item).map_err(|_| format!("`{}` in its list is no address", clean(item, 40)))?);
     }
     if nets.is_empty() {
@@ -345,10 +390,10 @@ impl Transport for Curl {
     }
 }
 
-/// The gateway's own rule in the zone.
+/// One of the gateway's rules in the zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
-    /// There is none: nothing is blocked.
+    /// There is none: nothing is listed.
     None,
     /// The rule as the gateway writes it.
     Ours { id: String, nets: Vec<Net> },
@@ -363,15 +408,25 @@ pub enum Rule {
 pub struct Snapshot {
     /// The entrypoint ruleset's id.
     pub ruleset: String,
-    pub rule: Rule,
-    /// The zone's custom rules that are not the gateway's. Never touched.
+    /// The block list.
+    pub block: Rule,
+    /// The allow list.
+    pub allow: Rule,
+    /// The zone's custom rules that are neither of the gateway's two. Never touched.
     pub others: usize,
 }
 
 impl Snapshot {
-    /// The addresses blocked now (none when the rule is missing or was edited).
-    pub fn nets(&self) -> &[Net] {
-        match &self.rule {
+    pub fn rule(&self, list: List) -> &Rule {
+        match list {
+            List::Block => &self.block,
+            List::Allow => &self.allow,
+        }
+    }
+
+    /// The addresses of a list now (none when its rule is missing or was edited).
+    pub fn nets(&self, list: List) -> &[Net] {
+        match self.rule(list) {
             Rule::Ours { nets, .. } => nets,
             _ => &[],
         }
@@ -437,75 +492,94 @@ pub fn read(transport: &dyn Transport, settings: &Settings) -> Result<Snapshot, 
     let v: Value = serde_json::from_str(&response.body).map_err(|_| "Cloudflare's answer is not JSON".to_string())?;
     let ruleset = id_of(&v["result"]["id"]).ok_or("Cloudflare's answer names no ruleset")?;
     let rules = v["result"]["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let ours: Vec<&Value> = rules.iter().filter(|r| r["description"] == DESCRIPTION).collect();
-    let rule = match ours.as_slice() {
-        [] => Rule::None,
-        [rule] => {
-            let id = id_of(&rule["id"]).ok_or("the gateway's rule has no id in Cloudflare's answer")?;
-            let text = rule["expression"].as_str().unwrap_or("");
-            let action = rule["action"].as_str().unwrap_or("");
-            let edited = |why: String| Rule::Edited { id: id.clone(), expression: clean(text, 600), why };
-            match parse_expression(text, &settings.host) {
-                _ if action != "block" => edited(format!("its action is `{}`, not `block`", clean(action, 30))),
-                _ if rule["enabled"] == false => edited("it is switched off".to_string()),
-                Ok(nets) => Rule::Ours { id, nets },
-                Err(why) => edited(why),
+    let find = |list: List| -> Result<(Rule, usize), String> {
+        let ours: Vec<&Value> = rules.iter().filter(|r| r["description"] == list.description()).collect();
+        let rule = match ours.as_slice() {
+            [] => Rule::None,
+            [rule] => {
+                let id = id_of(&rule["id"]).ok_or("the gateway's rule has no id in Cloudflare's answer")?;
+                let text = rule["expression"].as_str().unwrap_or("");
+                let action = rule["action"].as_str().unwrap_or("");
+                let edited = |why: String| Rule::Edited { id: id.clone(), expression: clean(text, 600), why };
+                match parse_expression(text, &settings.host, list) {
+                    _ if action != "block" => edited(format!("its action is `{}`, not `block`", clean(action, 30))),
+                    _ if rule["enabled"] == false => edited("it is switched off".to_string()),
+                    Ok(nets) => Rule::Ours { id, nets },
+                    Err(why) => edited(why),
+                }
             }
-        }
-        _ => {
-            return Err(format!(
-                "{} rules of the zone carry the gateway's description; it keeps exactly one and cannot tell which \
-                 is meant. Delete the extra ones in the Cloudflare dashboard (Security > WAF > Custom rules)",
-                ours.len()
-            ))
-        }
+            _ => {
+                return Err(format!(
+                    "{} rules of the zone carry the description of the gateway's {} (\"{}\"); it keeps exactly one \
+                     and cannot tell which is meant. Delete the extra ones in the Cloudflare dashboard (Security > \
+                     WAF > Custom rules)",
+                    ours.len(),
+                    list.rule_name(),
+                    list.description()
+                ))
+            }
+        };
+        Ok((rule, ours.len()))
     };
-    Ok(Snapshot { ruleset, rule, others: rules.len() - ours.len() })
+    let (block, blocks) = find(List::Block)?;
+    let (allow, allows) = find(List::Allow)?;
+    Ok(Snapshot { ruleset, block, allow, others: rules.len() - blocks - allows })
 }
 
-/// What a block or an unblock would do to the list as it is in `snapshot`: the list after it,
-/// or why there is nothing to do. `overwrite`: an edited rule is replaced (only for a block).
-pub fn plan(snapshot: &Snapshot, net: Net, block: bool, overwrite: bool, host: &str) -> Result<Vec<Net>, String> {
-    let nets = match &snapshot.rule {
-        Rule::Edited { .. } if block && overwrite => Vec::new(),
+/// What adding (`add`) or removing an address would do to a list as it is in `snapshot`: the
+/// list after it, or why there is nothing to do. `overwrite`: an edited rule is replaced (only
+/// when adding).
+pub fn plan(
+    snapshot: &Snapshot,
+    list: List,
+    net: Net,
+    add: bool,
+    overwrite: bool,
+    host: &str,
+) -> Result<Vec<Net>, String> {
+    let (listed, verb) = match list {
+        List::Block => ("blocked", "unblock"),
+        List::Allow => ("allowed", "remove"),
+    };
+    let nets = match snapshot.rule(list) {
+        Rule::Edited { .. } if add && overwrite => Vec::new(),
         Rule::Edited { expression, why, .. } => {
             return Err(format!(
-                "the gateway's rule at Cloudflare was changed by hand and is not overwritten: {why}. Its expression \
-                 is: {expression} . Mend or delete the rule in the dashboard, or block an address and confirm \
-                 that the rule is to be replaced"
+                "the gateway's {} at Cloudflare was changed by hand and is not overwritten: {why}. Its expression \
+                 is: {expression} . Mend or delete the rule in the dashboard, or add an address and confirm that the \
+                 rule is to be replaced",
+                list.rule_name()
             ))
         }
-        other => match other {
-            Rule::Ours { nets, .. } => nets.clone(),
-            _ => Vec::new(),
-        },
+        Rule::Ours { nets, .. } => nets.clone(),
+        Rule::None => Vec::new(),
     };
     let mut after = nets.clone();
-    if block {
+    if add {
         if let Some(by) = nets.iter().find(|n| n.contains(&net)) {
             return Err(if *by == net {
-                format!("{net} is blocked already")
+                format!("{net} is {listed} already")
             } else {
-                format!("{net} is blocked already, by {by}")
+                format!("{net} is {listed} already, by {by}")
             });
         }
         // What the new network covers needs no entry of its own any more.
         after.retain(|n| !net.contains(n));
         after.push(net);
         after.sort();
-        let length = expression(host, &after).chars().count();
+        let length = expression(list, host, &after).chars().count();
         if length > MAX_EXPRESSION {
             return Err(format!(
                 "the list is full: with {net} the rule's expression would be {length} characters and Cloudflare \
-                 takes {MAX_EXPRESSION}. Unblock addresses that are no longer needed, or block a network instead \
+                 takes {MAX_EXPRESSION}. Take out addresses that are no longer needed, or name a network instead \
                  of its single addresses"
             ));
         }
     } else {
         if !nets.contains(&net) {
             return Err(match nets.iter().find(|n| n.contains(&net)) {
-                Some(by) => format!("{net} has no entry of its own: it is blocked by {by}; unblock that"),
-                None => format!("{net} is not blocked"),
+                Some(by) => format!("{net} has no entry of its own: it is {listed} by {by}; {verb} that"),
+                None => format!("{net} is not {listed}"),
             });
         }
         after.retain(|n| *n != net);
@@ -513,52 +587,105 @@ pub fn plan(snapshot: &Snapshot, net: Net, block: bool, overwrite: bool, host: &
     Ok(after)
 }
 
-/// The confirmation's sentence: exactly what a block or an unblock will change at Cloudflare.
-pub fn sentence(snapshot: &Snapshot, net: Net, block: bool, after: &[Net], settings: &Settings) -> String {
+/// The confirmation's sentence: exactly what adding or removing an address will change at
+/// Cloudflare.
+pub fn sentence(snapshot: &Snapshot, list: List, net: Net, add: bool, after: &[Net], settings: &Settings) -> String {
     let (zone, host) = (&settings.zone, &settings.host);
     let count = |n: usize| if n == 1 { "1 address".to_string() } else { format!("{n} addresses") };
-    let others = match snapshot.others {
+    let mut untouched = match snapshot.others {
         0 => String::new(),
         1 => " The zone's 1 other custom rule is not touched.".to_string(),
         n => format!(" The zone's {n} other custom rules are not touched."),
     };
-    let what = match (&snapshot.rule, block) {
-        (Rule::None, _) => format!(
-            "This adds one rule to the custom firewall rules of zone {zone}: \"{DESCRIPTION}\", action block, for \
-             requests to {host} from {net}."
+    let other = match list {
+        List::Block => List::Allow,
+        List::Allow => List::Block,
+    };
+    if *snapshot.rule(other) != Rule::None {
+        untouched += &format!(" The gateway's {} is not touched.", other.rule_name());
+    }
+    // An address on both lists is kept out: the block rule wins.
+    let both = match (list, add) {
+        (List::Block, true) if snapshot.nets(List::Allow).iter().any(|n| n.contains(&net)) => {
+            " It is on the allow list too; the block rule keeps it out all the same."
+        }
+        (List::Allow, true) if snapshot.nets(List::Block).iter().any(|n| n.contains(&net)) => {
+            " It is on the block list too, which keeps it out all the same."
+        }
+        _ => "",
+    };
+    let rule = snapshot.rule(list);
+    let text = match (list, rule, add) {
+        (List::Block, Rule::None, _) => format!(
+            "Block {net} at Cloudflare? This adds one rule to the custom firewall rules of zone {zone}: \
+             \"{DESCRIPTION}\", action block, for requests to {host} from {net}."
         ),
-        (Rule::Edited { expression, .. }, _) => format!(
-            "The gateway's rule in zone {zone} was changed by hand. This REPLACES its expression, which is now: \
-             {expression} , with one that blocks only {net} for {host}, sets its action to block and switches it on."
+        (List::Block, Rule::Edited { expression, .. }, _) => format!(
+            "Block {net} at Cloudflare? The gateway's block rule in zone {zone} was changed by hand. This REPLACES \
+             its expression, which is now: {expression} , with one that blocks only {net} for {host}, sets its \
+             action to block and switches it on."
         ),
-        (Rule::Ours { nets, .. }, true) => format!(
-            "This changes the gateway's rule in zone {zone} from {} to {}: requests to {host} from {net} are \
-             blocked too.",
+        (List::Block, Rule::Ours { nets, .. }, true) => format!(
+            "Block {net} at Cloudflare? This changes the gateway's block rule in zone {zone} from {} to {}: \
+             requests to {host} from {net} are blocked too.",
             count(nets.len()),
             count(after.len())
         ),
-        (Rule::Ours { .. }, false) if after.is_empty() => format!(
-            "{net} is the last address in the list: this deletes the gateway's rule from zone {zone}, and nothing \
-             is blocked for {host} any more."
+        (List::Block, Rule::Ours { .. }, false) if after.is_empty() => format!(
+            "Unblock {net} at Cloudflare? {net} is the last address in the list: this deletes the gateway's block \
+             rule from zone {zone}, and nothing is blocked for {host} any more."
         ),
-        (Rule::Ours { nets, .. }, false) => format!(
-            "This changes the gateway's rule in zone {zone} from {} to {}: requests to {host} from {net} are let \
-             through again.",
+        (List::Block, Rule::Ours { nets, .. }, false) => format!(
+            "Unblock {net} at Cloudflare? This changes the gateway's block rule in zone {zone} from {} to {}: \
+             requests to {host} from {net} are let through again.",
+            count(nets.len()),
+            count(after.len())
+        ),
+        (List::Allow, Rule::None, _) => format!(
+            "Allow {net} at Cloudflare, and refuse every other address? This adds one rule to the custom firewall \
+             rules of zone {zone}: \"{ALLOW_DESCRIPTION}\", action block, for requests to {host} from every address \
+             but {net}. From then on every other address is refused at Cloudflare for {host}, whether Cloudflare \
+             Access would let it through (a bypass policy) or not: the zone's custom rules run before Access."
+        ),
+        (List::Allow, Rule::Edited { expression, .. }, _) => format!(
+            "Allow {net} at Cloudflare, and refuse every other address? The gateway's allow rule in zone {zone} was \
+             changed by hand. This REPLACES its expression, which is now: {expression} , with one that lets only \
+             {net} through to {host} and refuses every other address, sets its action to block and switches it on."
+        ),
+        (List::Allow, Rule::Ours { nets, .. }, true) => format!(
+            "Allow {net} at Cloudflare? This changes the gateway's allow rule in zone {zone} from {} to {}: requests \
+             to {host} from {net} are let through too (Cloudflare Access and the keys still apply).",
+            count(nets.len()),
+            count(after.len())
+        ),
+        (List::Allow, Rule::Ours { .. }, false) if after.is_empty() => format!(
+            "Remove {net}, the last allowed address, at Cloudflare? This deletes the gateway's allow rule from zone \
+             {zone}: {host} is open to every address again, as far as Cloudflare Access, the block rule and the \
+             keys let it."
+        ),
+        (List::Allow, Rule::Ours { nets, .. }, false) => format!(
+            "Remove {net} from the allowed addresses at Cloudflare? This changes the gateway's allow rule in zone \
+             {zone} from {} to {}: requests to {host} from {net} are refused at Cloudflare.",
             count(nets.len()),
             count(after.len())
         ),
     };
-    let verb = if block { "Block" } else { "Unblock" };
-    format!("{verb} {net} at Cloudflare? {what}{others}")
+    format!("{text}{both}{untouched}")
 }
 
-/// Brings the gateway's rule to `after`, starting from `snapshot`: one request on the one rule.
-fn write(transport: &dyn Transport, settings: &Settings, snapshot: &Snapshot, after: &[Net]) -> Result<(), String> {
+/// Brings the rule of `list` to `after`, starting from `snapshot`: one request on the one rule.
+fn write(
+    transport: &dyn Transport,
+    settings: &Settings,
+    snapshot: &Snapshot,
+    list: List,
+    after: &[Net],
+) -> Result<(), String> {
     let rules = format!("zones/{}/rulesets/{}/rules", settings.zone, snapshot.ruleset);
-    let body = json!({"description": DESCRIPTION, "action": "block", "enabled": true,
-        "expression": expression(&settings.host, after)})
+    let body = json!({"description": list.description(), "action": "block", "enabled": true,
+        "expression": expression(list, &settings.host, after)})
     .to_string();
-    let id = match &snapshot.rule {
+    let id = match snapshot.rule(list) {
         Rule::None => None,
         Rule::Ours { id, .. } | Rule::Edited { id, .. } => Some(id),
     };
@@ -574,61 +701,75 @@ fn write(transport: &dyn Transport, settings: &Settings, snapshot: &Snapshot, af
     Ok(())
 }
 
-/// Blocks or unblocks one address: reads the zone, changes the gateway's rule, and reads the
-/// zone again. What comes back is what Cloudflare holds after the change, read from it, not
-/// what was sent.
+/// Adds an address to a list or removes it: reads the zone, changes the gateway's rule of that
+/// list, and reads the zone again. What comes back is what Cloudflare holds after the change,
+/// read from it, not what was sent.
 pub fn change(
     transport: &dyn Transport,
     settings: &Settings,
+    list: List,
     net: Net,
-    block: bool,
+    add: bool,
     overwrite: bool,
 ) -> Result<Snapshot, String> {
     let before = read(transport, settings)?;
-    let after = plan(&before, net, block, overwrite, &settings.host)?;
-    write(transport, settings, &before, &after)?;
+    let after = plan(&before, list, net, add, overwrite, &settings.host)?;
+    write(transport, settings, &before, list, &after)?;
     let now = read(transport, settings)
         .map_err(|e| format!("the change was sent and Cloudflare took it, but reading the rule back failed: {e}"))?;
-    if now.nets() != after.as_slice() || matches!(now.rule, Rule::Edited { .. }) {
-        let holds: Vec<String> = now.nets().iter().map(Net::to_string).collect();
+    if now.nets(list) != after.as_slice() || matches!(now.rule(list), Rule::Edited { .. }) {
+        let holds: Vec<String> = now.nets(list).iter().map(Net::to_string).collect();
         return Err(format!(
             "Cloudflare took the change, but the rule it holds now is not what was asked for (someone else changed \
-             it at the same moment?). It blocks: {}",
+             it at the same moment?). It lists: {}",
             if holds.is_empty() { "nothing".to_string() } else { holds.join(" ") }
         ));
     }
     Ok(now)
 }
 
-/// What the zone holds, as lines of text (for `model-gateway blocked`).
-pub fn snapshot_text(snapshot: &Snapshot, settings: &Settings) -> String {
+/// What the zone holds of one list, as lines of text (for `model-gateway blocked` and `allowed`).
+pub fn snapshot_text(snapshot: &Snapshot, list: List, settings: &Settings) -> String {
     let others = match snapshot.others {
         0 => "The zone has no other custom rule.".to_string(),
         1 => "The zone's 1 other custom rule is not the gateway's and is never touched.".to_string(),
         n => format!("The zone's {n} other custom rules are not the gateway's and are never touched."),
     };
-    match &snapshot.rule {
-        Rule::None => format!(
-            "no address is blocked at Cloudflare for {} (the gateway has no rule in zone {})\n{others}\n",
-            settings.host, settings.zone
+    let (host, zone) = (&settings.host, &settings.zone);
+    let addresses = |n: usize| if n == 1 { "1 address".to_string() } else { format!("{n} addresses") };
+    match (list, snapshot.rule(list)) {
+        (List::Block, Rule::None) => format!(
+            "no address is blocked at Cloudflare for {host} (the gateway has no block rule in zone {zone})\n{others}\n"
         ),
-        Rule::Ours { nets, .. } => {
+        (List::Allow, Rule::None) => format!(
+            "no allow list at Cloudflare for {host}: every address may come (the gateway has no allow rule in zone \
+             {zone})\n{others}\n"
+        ),
+        (List::Block, Rule::Ours { nets, .. }) => {
+            let mut out = format!("blocked at Cloudflare for {host} (zone {zone}, rule \"{DESCRIPTION}\"):\n");
+            for net in nets {
+                out += &format!("  {net}\n");
+            }
+            out + &format!("{} blocked. {others}\n", addresses(nets.len()))
+        }
+        (List::Allow, Rule::Ours { nets, .. }) => {
             let mut out = format!(
-                "blocked at Cloudflare for {} (zone {}, rule \"{DESCRIPTION}\"):\n",
-                settings.host, settings.zone
+                "only these addresses are let through at Cloudflare for {host} (zone {zone}, rule \
+                 \"{ALLOW_DESCRIPTION}\"):\n"
             );
             for net in nets {
                 out += &format!("  {net}\n");
             }
-            out + &format!(
-                "{} blocked. {others}\n",
-                if nets.len() == 1 { "1 address".into() } else { format!("{} addresses", nets.len()) }
-            )
+            out + &format!("{} allowed; every other address is refused. {others}\n", addresses(nets.len()))
         }
-        Rule::Edited { expression, why, .. } => format!(
-            "the gateway's rule in zone {} was changed by hand and cannot be read: {why}\nits expression: \
-             {expression}\nIt is not overwritten unless you say so (`block <address> --overwrite`). {others}\n",
-            settings.zone
+        (_, Rule::Edited { expression, why, .. }) => format!(
+            "the gateway's {} in zone {zone} was changed by hand and cannot be read: {why}\nits expression: \
+             {expression}\nIt is not overwritten unless you say so (`{} <address> --overwrite`). {others}\n",
+            list.rule_name(),
+            match list {
+                List::Block => "block",
+                List::Allow => "allow",
+            }
         ),
     }
 }
@@ -692,13 +833,13 @@ mod tests {
     #[test]
     fn the_expression_is_written_and_read_back() {
         let nets = vec![net("198.51.100.4"), net("203.0.113.0/24"), net("2001:db8:1:2::/64")];
-        let text = expression("gateway.example.org", &nets);
+        let text = expression(List::Block, "gateway.example.org", &nets);
         assert_eq!(
             text,
             "(http.host eq \"gateway.example.org\" and ip.src in {198.51.100.4 203.0.113.0/24 2001:db8:1:2::/64})"
         );
-        assert_eq!(parse_expression(&text, "gateway.example.org").unwrap(), nets);
-        assert_eq!(parse_expression(&text, "Gateway.Example.org").unwrap(), nets);
+        assert_eq!(parse_expression(&text, "gateway.example.org", List::Block).unwrap(), nets);
+        assert_eq!(parse_expression(&text, "Gateway.Example.org", List::Block).unwrap(), nets);
         for (edited, why) in [
             ("(http.host eq \"other.example.org\" and ip.src in {198.51.100.4})", "for the hostname other.example.org"),
             ("(ip.src in {198.51.100.4})", "does not start"),
@@ -708,7 +849,7 @@ mod tests {
             ("(http.host eq \"gateway.example.org\" and not ip.src in {198.51.100.4})", "after the hostname"),
             ("", "does not start"),
         ] {
-            let said = parse_expression(edited, "gateway.example.org").unwrap_err();
+            let said = parse_expression(edited, "gateway.example.org", List::Block).unwrap_err();
             assert!(said.contains(why), "{edited}: {said}");
         }
     }
@@ -798,7 +939,8 @@ mod tests {
             api: API.into(),
         };
         let body =
-            json!({"expression": expression(&s.host, &[net("203.0.113.9")]), "description": DESCRIPTION}).to_string();
+            json!({"expression": expression(List::Block, &s.host, &[net("203.0.113.9")]), "description": DESCRIPTION})
+                .to_string();
         let config = curl_config(&s, "PATCH", "zones/z/rulesets/r/rules/x", Some(&body)).unwrap();
         let lines: Vec<&str> = config.lines().collect();
         assert_eq!(lines[0], "url = \"https://api.cloudflare.com/client/v4/zones/z/rulesets/r/rules/x\"");
@@ -837,45 +979,45 @@ mod tests {
             host: "gateway.example.org".into(),
             api: API.into(),
         };
-        let snap = |rule: Rule| Snapshot { ruleset: "r1".into(), rule, others: 1 };
+        let snap = |rule: Rule| Snapshot { ruleset: "r1".into(), block: rule, allow: Rule::None, others: 1 };
         let ours = |list: &[&str]| Rule::Ours { id: "x1".into(), nets: list.iter().map(|n| net(n)).collect() };
         let a = net("203.0.113.9");
         // The first address adds the rule.
         let none = snap(Rule::None);
-        let after = plan(&none, a, true, false, &s.host).unwrap();
+        let after = plan(&none, List::Block, a, true, false, &s.host).unwrap();
         assert_eq!(after, [a]);
-        let said = sentence(&none, a, true, &after, &s);
+        let said = sentence(&none, List::Block, a, true, &after, &s);
         assert!(said.starts_with("Block 203.0.113.9 at Cloudflare? This adds one rule"), "{said}");
         assert!(said.contains(DESCRIPTION) && said.contains(ZONE) && said.contains("gateway.example.org"), "{said}");
         assert!(said.ends_with("The zone's 1 other custom rule is not touched."), "{said}");
-        assert!(plan(&none, a, false, false, &s.host).unwrap_err().contains("is not blocked"));
+        assert!(plan(&none, List::Block, a, false, false, &s.host).unwrap_err().contains("is not blocked"));
         // A second one changes it; a network takes the place of the addresses it covers.
         let one = snap(ours(&["203.0.113.9"]));
         let b = net("198.51.100.4");
-        let after = plan(&one, b, true, false, &s.host).unwrap();
+        let after = plan(&one, List::Block, b, true, false, &s.host).unwrap();
         assert_eq!(after, [b, a], "kept in order");
-        assert!(sentence(&one, b, true, &after, &s).contains("from 1 address to 2 addresses"));
-        assert_eq!(plan(&one, a, true, false, &s.host).unwrap_err(), "203.0.113.9 is blocked already");
+        assert!(sentence(&one, List::Block, b, true, &after, &s).contains("from 1 address to 2 addresses"));
+        assert_eq!(plan(&one, List::Block, a, true, false, &s.host).unwrap_err(), "203.0.113.9 is blocked already");
         let wide = net("203.0.113.0/24");
-        assert_eq!(plan(&one, wide, true, false, &s.host).unwrap(), [wide]);
+        assert_eq!(plan(&one, List::Block, wide, true, false, &s.host).unwrap(), [wide]);
         let covered = snap(ours(&["203.0.113.0/24"]));
         assert_eq!(
-            plan(&covered, a, true, false, &s.host).unwrap_err(),
+            plan(&covered, List::Block, a, true, false, &s.host).unwrap_err(),
             "203.0.113.9 is blocked already, by 203.0.113.0/24"
         );
-        let e = plan(&covered, a, false, false, &s.host).unwrap_err();
+        let e = plan(&covered, List::Block, a, false, false, &s.host).unwrap_err();
         assert!(e.contains("blocked by 203.0.113.0/24; unblock that"), "{e}");
         // Unblocking the last one deletes the rule, and says so.
-        let after = plan(&one, a, false, false, &s.host).unwrap();
+        let after = plan(&one, List::Block, a, false, false, &s.host).unwrap();
         assert!(after.is_empty());
-        let said = sentence(&one, a, false, &after, &s);
+        let said = sentence(&one, List::Block, a, false, &after, &s);
         assert!(
-            said.starts_with("Unblock 203.0.113.9 at Cloudflare?") && said.contains("deletes the gateway's rule"),
+            said.starts_with("Unblock 203.0.113.9 at Cloudflare?") && said.contains("deletes the gateway's block rule"),
             "{said}"
         );
         let two = snap(ours(&["198.51.100.4", "203.0.113.9"]));
-        let after = plan(&two, a, false, false, &s.host).unwrap();
-        assert!(sentence(&two, a, false, &after, &s).contains("from 2 addresses to 1 address"));
+        let after = plan(&two, List::Block, a, false, false, &s.host).unwrap();
+        assert!(sentence(&two, List::Block, a, false, &after, &s).contains("from 2 addresses to 1 address"));
         // A rule changed by hand: shown, refused, and replaced only when that is said.
         let edited = snap(Rule::Edited {
             id: "x1".into(),
@@ -883,17 +1025,82 @@ mod tests {
             why: "it does not start as the gateway writes it".into(),
         });
         for block in [true, false] {
-            let e = plan(&edited, a, block, false, &s.host).unwrap_err();
+            let e = plan(&edited, List::Block, a, block, false, &s.host).unwrap_err();
             assert!(e.contains("changed by hand") && e.contains("(ip.src eq 1.2.3.4)"), "{e}");
         }
-        assert!(plan(&edited, a, false, true, &s.host).is_err(), "an unblock never replaces it");
-        let after = plan(&edited, a, true, true, &s.host).unwrap();
+        assert!(plan(&edited, List::Block, a, false, true, &s.host).is_err(), "an unblock never replaces it");
+        let after = plan(&edited, List::Block, a, true, true, &s.host).unwrap();
         assert_eq!(after, [a]);
-        let said = sentence(&edited, a, true, &after, &s);
+        let said = sentence(&edited, List::Block, a, true, &after, &s);
         assert!(said.contains("REPLACES") && said.contains("(ip.src eq 1.2.3.4)"), "{said}");
         // The list has an end: Cloudflare's limit on an expression.
         let many: Vec<Net> = (0..400u32).map(|n| net(&format!("203.{}.{}.77", n / 250, n % 250))).collect();
         let full = snap(Rule::Ours { id: "x1".into(), nets: many });
-        assert!(plan(&full, net("198.51.100.200"), true, false, &s.host).unwrap_err().contains("the list is full"));
+        assert!(plan(&full, List::Block, net("198.51.100.200"), true, false, &s.host)
+            .unwrap_err()
+            .contains("the list is full"));
+    }
+
+    #[test]
+    fn the_allow_list_is_written_read_and_asked_for_in_its_own_words() {
+        let s = Settings {
+            token: Secret::new(TOKEN.into()),
+            zone: ZONE.into(),
+            host: "gateway.example.org".into(),
+            api: API.into(),
+        };
+        let nets = vec![net("198.51.100.4"), net("203.0.113.0/24")];
+        let text = expression(List::Allow, &s.host, &nets);
+        assert_eq!(text, "(http.host eq \"gateway.example.org\" and not ip.src in {198.51.100.4 203.0.113.0/24})");
+        assert_eq!(parse_expression(&text, &s.host, List::Allow).unwrap(), nets);
+        // Each rule reads only its own form: a block expression is no allow list, and the other way round.
+        assert!(parse_expression(&text, &s.host, List::Block).unwrap_err().contains("and ip.src in"));
+        let block = expression(List::Block, &s.host, &nets);
+        assert!(parse_expression(&block, &s.host, List::Allow).unwrap_err().contains("and not ip.src in"));
+        assert!(parse_expression(&format!("{text} or true"), &s.host, List::Allow).is_err());
+
+        let snap = |block: Rule, allow: Rule| Snapshot { ruleset: "r1".into(), block, allow, others: 2 };
+        let ours = |list: &[&str]| Rule::Ours { id: "x1".into(), nets: list.iter().map(|n| net(n)).collect() };
+        let a = net("203.0.113.9");
+        // The first address: every other address is refused, Access or not.
+        let none = snap(Rule::None, Rule::None);
+        let after = plan(&none, List::Allow, a, true, false, &s.host).unwrap();
+        let said = sentence(&none, List::Allow, a, true, &after, &s);
+        assert!(said.starts_with("Allow 203.0.113.9 at Cloudflare, and refuse every other address?"), "{said}");
+        assert!(said.contains(ALLOW_DESCRIPTION) && said.contains("every other address is refused at Cloudflare"));
+        assert!(said.contains("whether Cloudflare Access would let it through") && said.contains("before Access"));
+        assert!(said.ends_with("The zone's 2 other custom rules are not touched."), "{said}");
+        // A second one; one on the block list is said to stay out; the block rule is named as untouched.
+        let one = snap(ours(&["203.0.113.9"]), ours(&["198.51.100.4"]));
+        let after = plan(&one, List::Allow, a, true, false, &s.host).unwrap();
+        let said = sentence(&one, List::Allow, a, true, &after, &s);
+        assert!(said.contains("from 1 address to 2 addresses") && said.contains("on the block list too"), "{said}");
+        assert!(said.ends_with("The gateway's block rule is not touched."), "{said}");
+        assert_eq!(
+            plan(&one, List::Allow, net("198.51.100.4"), true, false, &s.host).unwrap_err(),
+            "198.51.100.4 is allowed already"
+        );
+        assert_eq!(plan(&one, List::Allow, a, false, false, &s.host).unwrap_err(), "203.0.113.9 is not allowed");
+        // The last one out: open again, as far as Access, the block rule and the keys let it.
+        let after = plan(&one, List::Allow, net("198.51.100.4"), false, false, &s.host).unwrap();
+        let said = sentence(&one, List::Allow, net("198.51.100.4"), false, &after, &s);
+        assert!(said.starts_with("Remove 198.51.100.4, the last allowed address, at Cloudflare?"), "{said}");
+        assert!(said.contains("is open to every address again"), "{said}");
+        let two = snap(Rule::None, ours(&["198.51.100.4", "203.0.113.9"]));
+        let after = plan(&two, List::Allow, a, false, false, &s.host).unwrap();
+        let said = sentence(&two, List::Allow, a, false, &after, &s);
+        assert!(said.contains("from 2 addresses to 1 address") && said.contains("are refused at Cloudflare"), "{said}");
+        // A block of an allowed address says that the block wins.
+        let after = plan(&two, List::Block, a, true, false, &s.host).unwrap();
+        assert!(sentence(&two, List::Block, a, true, &after, &s).contains("on the allow list too"));
+        // An edited allow rule is refused, and replaced only when that is said.
+        let edited = snap(
+            Rule::None,
+            Rule::Edited { id: "x2".into(), expression: "(ip.src ne 1.2.3.4)".into(), why: "it does not start".into() },
+        );
+        assert!(plan(&edited, List::Allow, a, true, false, &s.host).unwrap_err().contains("allow rule"));
+        assert!(plan(&edited, List::Block, a, true, false, &s.host).is_ok(), "the block list is another rule");
+        let after = plan(&edited, List::Allow, a, true, true, &s.host).unwrap();
+        assert!(sentence(&edited, List::Allow, a, true, &after, &s).contains("REPLACES"));
     }
 }

@@ -1,10 +1,10 @@
 //! The operator's commands: `model-gateway status`, `usage`, `keys ...`, `public`, `recent`,
-//! `blocked`, `block`, `unblock`, `admin-stdio` and `migrate`.
+//! `blocked`, `block`, `unblock`, `allowed`, `allow`, `disallow`, `admin-stdio` and `migrate`.
 //!
 //! `status` asks the running gateway over the admin channel (with `--remote`, the gateway of
-//! another machine, through ssh: see `remote`). `blocked`, `block` and `unblock` talk to
-//! Cloudflare from this process (see `cloudflare`); the gateway has no part in them. `keys` works on the keys file
-//! directly (a running gateway reads it again within seconds, and is asked to at once when it
+//! another machine, through ssh: see `remote`). `blocked`, `block`, `unblock`, `allowed`,
+//! `allow` and `disallow` talk to Cloudflare from this process (see `cloudflare`); the gateway
+//! has no part in them. `keys` works on the keys file directly (a running gateway reads it again within seconds, and is asked to at once when it
 //! answers), so keys can be made before the gateway first starts. `usage` asks the running
 //! gateway and reads the usage file when none runs.
 
@@ -254,15 +254,19 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
         let env = |name: &str| std::env::var(name).ok();
         // The far end of `--remote` is always this machine's gateway: no config file sends it on.
         let args = if sub == "admin-stdio" { Ok(args) } else { with_config(args, &env) };
+        use crate::cloudflare::{Curl, List};
         args.and_then(parse_opts).and_then(|o| match sub {
             "status" => status(&o),
             "usage" => usage(&o),
             "keys" => keys(&o),
             "public" => public(&o),
             "recent" => recent(&o),
-            "blocked" => blocked(&o, &crate::cloudflare::Curl::default()),
-            "block" => block(&o, true, &crate::cloudflare::Curl::default()),
-            "unblock" => block(&o, false, &crate::cloudflare::Curl::default()),
+            "blocked" => listed(&o, List::Block, &Curl::default()),
+            "block" => change_list(&o, List::Block, true, &Curl::default()),
+            "unblock" => change_list(&o, List::Block, false, &Curl::default()),
+            "allowed" => listed(&o, List::Allow, &Curl::default()),
+            "allow" => change_list(&o, List::Allow, true, &Curl::default()),
+            "disallow" => change_list(&o, List::Allow, false, &Curl::default()),
             "admin-stdio" => admin_stdio(&o),
             _ => Err("unknown command".into()),
         })
@@ -587,58 +591,77 @@ pub fn recent_text(v: &Value) -> String {
 fn cloudflare_settings(o: &Opts) -> Result<crate::cloudflare::Settings, String> {
     let env = |name: &str| std::env::var(name).ok();
     crate::cloudflare::settings(o, &env)?
-        .ok_or_else(|| format!("blocking at Cloudflare is not set up: {}", crate::cloudflare::HOW_TO_ENABLE))
+        .ok_or_else(|| format!("Cloudflare is not set up: {}", crate::cloudflare::HOW_TO_ENABLE))
 }
 
-/// `model-gateway blocked [--json]`: the addresses blocked at Cloudflare, read from there.
-fn blocked(o: &Opts, transport: &dyn crate::cloudflare::Transport) -> Result<String, String> {
-    use crate::cloudflare::Rule;
+/// `model-gateway blocked [--json]` and `allowed [--json]`: a list of the gateway's at
+/// Cloudflare, read from there.
+fn listed(
+    o: &Opts,
+    list: crate::cloudflare::List,
+    transport: &dyn crate::cloudflare::Transport,
+) -> Result<String, String> {
+    use crate::cloudflare::{List, Rule};
     if !o.words.is_empty() {
-        return Err("blocked takes no word (see block <address> and unblock <address>)".into());
+        return Err(match list {
+            List::Block => "blocked takes no word (see block <address> and unblock <address>)",
+            List::Allow => "allowed takes no word (see allow <address> and disallow <address>)",
+        }
+        .into());
     }
     let settings = cloudflare_settings(o)?;
     let snapshot = crate::cloudflare::read(transport, &settings)?;
     if !o.json {
-        return Ok(crate::cloudflare::snapshot_text(&snapshot, &settings));
+        return Ok(crate::cloudflare::snapshot_text(&snapshot, list, &settings));
     }
-    let addresses: Vec<String> = snapshot.nets().iter().map(|n| n.to_string()).collect();
-    let mut v = json!({"addresses": addresses, "other_rules": snapshot.others, "rule": match &snapshot.rule {
+    let addresses: Vec<String> = snapshot.nets(list).iter().map(|n| n.to_string()).collect();
+    let mut v = json!({"addresses": addresses, "other_rules": snapshot.others, "rule": match snapshot.rule(list) {
         Rule::None => "none",
         Rule::Ours { .. } => "ours",
         Rule::Edited { .. } => "edited",
     }});
-    if let Rule::Edited { expression, why, .. } = &snapshot.rule {
+    if let Rule::Edited { expression, why, .. } = snapshot.rule(list) {
         v["expression"] = json!(expression);
         v["why"] = json!(why);
     }
     Ok(format!("{v:#}\n"))
 }
 
-/// `model-gateway block <address>` and `unblock <address>`: says exactly what will change at
-/// Cloudflare and asks (on standard error, so the answer on standard output stays clean for a
-/// script); `--yes` does not ask. Afterwards the rule is read back and what Cloudflare now
+/// `model-gateway block <address>`, `unblock`, `allow` and `disallow`: says exactly what will
+/// change at Cloudflare and asks (on standard error, so the answer on standard output stays clean
+/// for a script); `--yes` does not ask. Afterwards the rule is read back and what Cloudflare now
 /// holds is printed.
-fn block(o: &Opts, block: bool, transport: &dyn crate::cloudflare::Transport) -> Result<String, String> {
-    use crate::cloudflare::{change, plan, read, sentence, snapshot_text, Net, Rule};
-    let word = if block { "block" } else { "unblock" };
+fn change_list(
+    o: &Opts,
+    list: crate::cloudflare::List,
+    add: bool,
+    transport: &dyn crate::cloudflare::Transport,
+) -> Result<String, String> {
+    use crate::cloudflare::{change, plan, read, sentence, snapshot_text, List, Net, Rule};
+    let (word, done) = match (list, add) {
+        (List::Block, true) => ("block", "blocked"),
+        (List::Block, false) => ("unblock", "unblocked"),
+        (List::Allow, true) => ("allow", "allowed"),
+        (List::Allow, false) => ("disallow", "took out of the allowed addresses"),
+    };
     let [address] = o.words.as_slice() else {
         return Err(format!("{word} takes one address: an IPv4 or IPv6 address or a CIDR"));
     };
-    if o.overwrite && !block {
-        return Err("--overwrite goes with block".into());
+    if o.overwrite && !add {
+        return Err(format!("--overwrite goes with {}", if list == List::Block { "block" } else { "allow" }));
     }
     let net = Net::parse(address)?;
     let settings = cloudflare_settings(o)?;
     let before = read(transport, &settings)?;
-    let after = plan(&before, net, block, o.overwrite, &settings.host).map_err(|e| {
-        if block && matches!(before.rule, Rule::Edited { .. }) {
-            format!("{e} (`block <address> --overwrite`)")
+    let after = plan(&before, list, net, add, o.overwrite, &settings.host).map_err(|e| {
+        if add && matches!(before.rule(list), Rule::Edited { .. }) {
+            format!("{e} (`{word} <address> --overwrite`)")
         } else {
             e
         }
     })?;
     if !o.yes {
-        eprintln!("{}", sentence(&before, net, block, &after, &settings));
+        eprintln!("{}", sentence(&before, list, net, add, &after, &settings));
         eprint!("Type y and Enter to do it; anything else leaves it: ");
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
@@ -646,8 +669,8 @@ fn block(o: &Opts, block: bool, transport: &dyn crate::cloudflare::Transport) ->
             return Ok("left as it was: nothing was changed at Cloudflare\n".to_string());
         }
     }
-    let now = change(transport, &settings, net, block, o.overwrite)?;
-    Ok(format!("{word}ed {net}. Cloudflare now holds:\n{}", snapshot_text(&now, &settings)))
+    let now = change(transport, &settings, list, net, add, o.overwrite)?;
+    Ok(format!("{done} {net}. Cloudflare now holds:\n{}", snapshot_text(&now, list, &settings)))
 }
 
 /// `model-gateway recent [--json]`: who came through the tunnel lately.

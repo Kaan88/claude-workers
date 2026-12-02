@@ -12,11 +12,11 @@
 //! threads.
 //!
 //! Nothing here asks anybody anything. A call that changes something that cannot simply be
-//! undone (revoke, rotate, prune, cancel, end, drain, public access off, block, unblock) takes
-//! `confirm`: without it nothing is done and the call fails with [`ErrorKind::Confirm`], whose
-//! message is the question to put to the operator, in a sentence that says exactly what will
-//! happen. Asked and answered yes, the same call with `confirm` does it. A new key is in the
-//! answer of the call that made it, once.
+//! undone (revoke, rotate, prune, cancel, end, drain, public access off, a change of the lists at
+//! Cloudflare) takes `confirm`: without it nothing is done and the call fails with
+//! [`ErrorKind::Confirm`], whose message is the question to put to the operator, in a sentence
+//! that says exactly what will happen. Asked and answered yes, the same call with `confirm` does
+//! it. A new key is in the answer of the call that made it, once.
 
 pub mod types;
 
@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+pub use crate::cloudflare::List;
 use crate::cloudflare::{self, Net, Settings, Snapshot, Transport};
 use crate::keys::{self, KeyFile, KeyOptions};
 use crate::remote::{Link, Remote};
@@ -551,15 +552,19 @@ impl Gateway {
             let net = Net::parse(address).ok()?;
             nets.iter().find(|b| b.contains(&net)).map(ToString::to_string)
         };
-        let blocked = snapshot.as_ref().map(|s| s.nets().to_vec()).unwrap_or_default();
+        let nets = |list: List| snapshot.as_ref().map(|s| s.nets(list).to_vec()).unwrap_or_default();
+        let (blocked, allowed) = (nets(List::Block), nets(List::Allow));
         let visitors: Vec<Visitor> = v["recent"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|r| {
                 let address = r["address"].as_str().unwrap_or("").to_string();
+                let allowed_by = covering(&address, &allowed);
                 Visitor {
                     blocked_by: covering(&address, &blocked),
+                    outside_allow_list: !allowed.is_empty() && allowed_by.is_none(),
+                    allowed_by,
                     count: r["count"].as_u64().unwrap_or(0),
                     denied: r["denied"].as_u64().unwrap_or(0),
                     first: r["first"].as_u64().unwrap_or(0),
@@ -621,48 +626,63 @@ impl Gateway {
         Firewall {
             zone: settings.zone.clone(),
             host: settings.host.clone(),
-            block: RuleView::of(&snapshot.rule),
+            block: RuleView::of(&snapshot.block),
+            allow: RuleView::of(&snapshot.allow),
             other_rules: snapshot.others,
             note,
         }
     }
 
-    /// What Cloudflare holds of the gateway's (its block list), read from there.
+    /// What Cloudflare holds of the gateway's (its block list and its allow list), read from there.
     pub fn firewall(&self) -> Result<Firewall> {
         let settings = self.settings()?;
         let snapshot = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
         Ok(self.firewall_of(settings, &snapshot, None))
     }
 
-    /// Blocks (`block`) or unblocks an address or a CIDR at Cloudflare. Without `confirm` the
-    /// error's message is exactly what will change. `overwrite`: a rule that was changed by hand
-    /// is replaced (only for a block). What comes back is what Cloudflare holds afterwards, read
-    /// from it.
-    pub fn change_block(&self, address: &str, block: bool, overwrite: bool, confirm: bool) -> Result<Firewall> {
-        if overwrite && !block {
-            return Err(Error::invalid("an unblock never replaces a rule that was changed by hand"));
+    /// Adds (`add`) an address or a CIDR to one of the gateway's lists at Cloudflare, or takes it
+    /// out: [`List::Block`] blocks it, [`List::Allow`] lets it through where every address that
+    /// is not on that list is refused. Without `confirm` the error's message is exactly what will
+    /// change. `overwrite`: a rule that was changed by hand is replaced (only when adding). What
+    /// comes back is what Cloudflare holds afterwards, read from it.
+    pub fn change_list(
+        &self,
+        list: List,
+        address: &str,
+        add: bool,
+        overwrite: bool,
+        confirm: bool,
+    ) -> Result<Firewall> {
+        if overwrite && !add {
+            return Err(Error::invalid("taking an address out never replaces a rule that was changed by hand"));
         }
         let net = Net::parse(address).map_err(Error::invalid)?;
         let settings = self.settings()?;
+        let before = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
+        self.remember(&before);
+        let after = cloudflare::plan(&before, list, net, add, overwrite, &settings.host).map_err(Error::invalid)?;
         if !confirm {
-            let before = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
-            self.remember(&before);
-            let after = cloudflare::plan(&before, net, block, overwrite, &settings.host).map_err(Error::invalid)?;
-            return Err(Error::confirm(cloudflare::sentence(&before, net, block, &after, settings)));
+            return Err(Error::confirm(cloudflare::sentence(&before, list, net, add, &after, settings)));
         }
-        let now = cloudflare::change(self.transport.as_ref(), settings, net, block, overwrite).map_err(|e| {
-            let fresh = cloudflare::read(self.transport.as_ref(), settings);
-            if let Ok(fresh) = fresh {
+        let now = cloudflare::change(self.transport.as_ref(), settings, list, net, add, overwrite).map_err(|e| {
+            if let Ok(fresh) = cloudflare::read(self.transport.as_ref(), settings) {
                 self.remember(&fresh);
             }
             Error::failed(e)
         })?;
-        let count = now.nets().len();
-        let note = format!(
-            "{} {net} at Cloudflare, which now holds {count} blocked {}",
-            if block { "blocked" } else { "unblocked" },
-            if count == 1 { "address" } else { "addresses" }
-        );
+        let count = now.nets(list).len();
+        let addresses = if count == 1 { "1 address".to_string() } else { format!("{count} addresses") };
+        let note = match (list, add) {
+            (List::Block, true) => format!("blocked {net} at Cloudflare, which now blocks {addresses}"),
+            (List::Block, false) => format!("unblocked {net} at Cloudflare, which now blocks {addresses}"),
+            (List::Allow, true) => format!("allowed {net} at Cloudflare, which now lets {addresses} through"),
+            (List::Allow, false) if count == 0 => {
+                format!("took {net} out of the allowed addresses: there is no allow list any more")
+            }
+            (List::Allow, false) => {
+                format!("took {net} out of the allowed addresses at Cloudflare, which now lets {addresses} through")
+            }
+        };
         Ok(self.firewall_of(settings, &now, Some(note)))
     }
 }
