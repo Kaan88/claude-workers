@@ -14,6 +14,7 @@ pub mod admin;
 pub mod anthropic;
 pub mod auth;
 pub mod cli;
+pub mod codex;
 pub mod completions;
 pub mod config;
 pub mod ctl;

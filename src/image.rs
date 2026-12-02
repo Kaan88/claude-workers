@@ -1,5 +1,6 @@
 //! Images in a request: read from an OpenAI `data:` URL or an Anthropic base64 source, checked,
-//! and passed to the CLI unchanged as an Anthropic image block.
+//! and passed to the CLI unchanged as an Anthropic image block (to the Codex CLI: as a file).
+//! And images of an answer: the files the Codex CLI's model generated, read and encoded.
 //!
 //! Only inline base64 data of PNG, JPEG, GIF or WebP is taken. The bridge never fetches a URL
 //! (that would let a client make the bridge's machine reach any address). The base64 is checked
@@ -79,6 +80,53 @@ impl Image {
         }
         Ok(Image { media_type: name, data: data.to_string() })
     }
+
+    /// An image file's bytes (one the Codex CLI's model generated): taken when they begin with
+    /// the signature of a format the bridge knows, whatever the file is called.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Image> {
+        let (name, _) = FORMATS.iter().find(|(_, sniff)| sniff(bytes))?;
+        Some(Image { media_type: name, data: encode(bytes) })
+    }
+
+    /// The image's bytes. None for data that is not the base64 [`Image::from_base64`] lets in.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        let size = decoded_len(&self.data)?;
+        let mut out = Vec::with_capacity(size + 2);
+        for quad in self.data.as_bytes().chunks(4) {
+            let bits = quad.iter().fold(0u32, |acc, &c| (acc << 6) | u32::from(value(c).unwrap_or(0)));
+            out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+        }
+        out.truncate(size);
+        Some(out)
+    }
+
+    /// The file name's ending for the format (`png`, `jpeg`, `gif`, `webp`).
+    pub fn extension(&self) -> &'static str {
+        self.media_type.strip_prefix("image/").unwrap_or("png")
+    }
+
+    /// The image as markdown with a `data:` URL: how an answer carries it where the protocol
+    /// has no image output.
+    pub fn markdown(&self) -> String {
+        format!("![image](data:{};base64,{})", self.media_type, self.data)
+    }
+}
+
+/// Standard, padded base64 of some bytes.
+pub fn encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let bits = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((bits >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 fn value(c: u8) -> Option<u8> {
@@ -183,6 +231,26 @@ mod tests {
         assert_eq!(decoded_len(""), None);
         assert_eq!(decode_head("TWFuTWFu", 4), b"ManM");
         assert_eq!(decode_head("TQ==", 4), b"M");
+    }
+
+    #[test]
+    fn encodes_and_decodes_whole_images() {
+        for (bytes, text) in [(&b"M"[..], "TQ=="), (b"Ma", "TWE="), (b"Man", "TWFu"), (b"ManM", "TWFuTQ=="), (b"", "")]
+        {
+            assert_eq!(encode(bytes), text);
+        }
+        let all: Vec<u8> = (0..=255u8).chain(0..7).collect();
+        let image = Image { media_type: "image/png", data: encode(&all) };
+        assert_eq!(image.bytes().as_deref(), Some(&all[..]));
+        // A file's bytes are taken by their signature; what is no image is not taken.
+        let png = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
+        let read = Image::from_bytes(&png.bytes().unwrap()).unwrap();
+        assert_eq!((read.media_type, read.data.as_str(), read.extension()), ("image/png", PNG, "png"));
+        assert_eq!(read.markdown(), format!("![image](data:image/png;base64,{PNG})"));
+        const JPEG_HEAD: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00];
+        assert_eq!(Image::from_bytes(JPEG_HEAD).map(|i| i.media_type), Some("image/jpeg"));
+        assert!(Image::from_bytes(b"<svg/>").is_none() && Image::from_bytes(b"").is_none());
+        assert!(Image { media_type: "image/png", data: "not base64".into() }.bytes().is_none());
     }
 
     #[test]

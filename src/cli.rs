@@ -79,7 +79,7 @@ pub fn arguments(
 
 /// Variables the CLI may see, when the bridge has them: the search path, the home and temporary
 /// directories, the locale, and what the CLI needs to find its login on each system.
-const PASSED_ON: &[&str] = &[
+pub(crate) const PASSED_ON: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
