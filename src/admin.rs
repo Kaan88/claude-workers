@@ -359,6 +359,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             ok(json!({"evicted": n}))
         }
         Some("public") => ok(json!({"public": public_json(state)})),
+        Some("recent") => ok(recent_json(state)),
         Some("set_public") => {
             // Both must be said as what they are: a switch is not set by a word that looks like one.
             let Some(on) = request.get("on").and_then(Value::as_bool) else {
@@ -473,6 +474,14 @@ pub fn public_json(state: &State) -> Value {
         "refused": state.public.refused(),
         "runs": state.registry.public_count(),
     })
+}
+
+/// The client addresses of the last public requests (see `recent`), the most recent first,
+/// each with whether it is locked out now.
+pub fn recent_json(state: &State) -> Value {
+    let locked = |ip: std::net::IpAddr| state.lockout.is_locked(ip);
+    json!({"recent": state.recent.json(&locked), "max": crate::recent::MAX, "now": crate::keys::now(),
+        "configured": !state.config.trusted_proxies.is_empty()})
 }
 
 /// What the status shows: no content, no key, no secret.

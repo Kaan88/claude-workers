@@ -404,6 +404,84 @@ fn switching_off_can_cancel_the_public_runs_and_only_those() {
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }
 
+/// The table of recent public addresses: who came through the tunnel, with what for a key, and
+/// nothing of a direct request, a key or a request's content.
+#[test]
+fn the_admin_channel_reports_who_came_through_the_tunnel() {
+    let state = state_dir();
+    let gateway = start(&state, &["--trusted-proxy", PROXY, "--auth-failures", "2"]);
+    let addr = gateway.addr;
+    let client = model_gateway::admin::Client::new(&state).unwrap();
+    let recent = || client.call(json!({"cmd": "recent"})).unwrap();
+    assert_eq!(recent()["recent"], json!([]));
+    assert_eq!(recent()["configured"], true);
+    let cf = |ip: &str, key: Option<&str>| {
+        format!(
+            "CF-Connecting-IP: {ip}
+{}",
+            key.map(bearer).unwrap_or_default()
+        )
+    };
+    let chat = |source: &str, headers: &str| {
+        from(source, addr, "POST", "/v1/chat/completions", headers, Some(&hello())).status
+    };
+    // A good key, no key, a wrong key twice (which locks that address out), a health check.
+    assert_eq!(chat(PROXY, &cf("203.0.113.9", Some(KEY))), 200);
+    assert_eq!(chat(PROXY, &cf("203.0.113.9", Some(KEY))), 200);
+    assert_eq!(chat(PROXY, &cf("198.51.100.4", None)), 401);
+    assert_eq!(chat(PROXY, &cf("2001:db8:1:2::7", Some("wrong-key-secret-text"))), 401);
+    assert_eq!(chat(PROXY, &cf("2001:db8:1:2:9::1", Some("wrong-key-secret-text"))), 401);
+    assert_eq!(chat(PROXY, &cf("2001:db8:1:2::7", Some(KEY))), 401, "locked out, whatever it sends");
+    assert_eq!(from(PROXY, addr, "GET", "/healthz", &cf("192.0.2.77", None), None).status, 200);
+    // A direct request is not public and is not in the table, whatever header it carries.
+    assert_eq!(chat(DIRECT, &cf("192.0.2.200", Some(KEY))), 200);
+    // The proxy names nobody: the address is its own, and marked so.
+    assert_eq!(chat(PROXY, &bearer(KEY)), 200);
+    let v = recent();
+    let rows = v["recent"].as_array().unwrap();
+    let row = |address: &str| rows.iter().find(|r| r["address"] == address).cloned().unwrap_or(Value::Null);
+    let facts = |address: &str| {
+        let r = row(address);
+        (r["count"].as_u64(), r["denied"].as_u64(), r["key"].as_str().map(str::to_string), r["locked"].as_bool())
+    };
+    assert_eq!(rows.len(), 5, "{v}");
+    assert_eq!(rows[0]["address"], PROXY, "the most recent first");
+    assert_eq!(rows[0]["proxy"], true);
+    assert_eq!(facts("203.0.113.9"), (Some(2), Some(0), Some("key-file".into()), Some(false)));
+    assert_eq!(facts("198.51.100.4"), (Some(1), Some(1), Some("no key".into()), Some(false)));
+    assert_eq!(facts("2001:db8:1:2::/64"), (Some(3), Some(3), Some("locked out".into()), Some(true)));
+    assert_eq!(facts("192.0.2.77"), (Some(1), Some(0), Some("not asked".into()), Some(false)));
+    assert_eq!(row("192.0.2.200"), Value::Null);
+    let now = model_gateway::keys::now();
+    assert!(rows.iter().all(|r| r["last"].as_u64().unwrap() <= now && r["last"].as_u64().unwrap() + 120 > now));
+    let text = v.to_string();
+    assert!(!text.contains(KEY) && !text.contains("wrong-key-secret-text") && !text.contains("Say hello"), "{text}");
+    // With public access off the request is refused at the door, and still seen.
+    assert!(ctl(&["public", "off"], &state).0);
+    assert_eq!(chat(PROXY, &cf("203.0.113.9", Some(KEY))), 503);
+    assert_eq!(facts_of(&recent(), "203.0.113.9"), (3, 1, "public off".to_string()));
+    // Nothing of it is written anywhere: the state directory holds no address.
+    for entry in std::fs::read_dir(&state).unwrap().flatten() {
+        // (The lock file cannot be read on Windows while the gateway holds it; it is empty.)
+        if let Some(bytes) = entry.path().is_file().then(|| std::fs::read(entry.path()).ok()).flatten() {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(!text.contains("203.0.113.9") && !text.contains("2001:db8"), "{:?}", entry.path());
+        }
+    }
+    // It is gone at a restart.
+    gateway.stop();
+    let gateway = start(&state, &["--trusted-proxy", PROXY]);
+    let client = model_gateway::admin::Client::new(&state).unwrap();
+    assert_eq!(client.call(json!({"cmd": "recent"})).unwrap()["recent"], json!([]));
+    gateway.stop();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+fn facts_of(v: &Value, address: &str) -> (u64, u64, String) {
+    let r = v["recent"].as_array().unwrap().iter().find(|r| r["address"] == address).cloned().unwrap_or(Value::Null);
+    (r["count"].as_u64().unwrap_or(0), r["denied"].as_u64().unwrap_or(0), r["key"].as_str().unwrap_or("").to_string())
+}
+
 /// One raw line to the admin channel.
 fn raw_admin(info: &Value, line: &str) -> Value {
     use std::io::{BufRead, BufReader, Write};

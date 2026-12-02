@@ -280,8 +280,14 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     // preflight, before the path, the key and the body are looked at, and without touching the
     // lockout, the usage or any key. A direct request (the LAN, this machine) goes on.
     let public = auth::is_trusted(peer.ip(), &state.config.trusted_proxies);
+    // Who a public request comes from, for the operator's table of recent addresses: what the
+    // proxy names, as the lockout reads it, and nothing else of the request.
+    let came = public.then(|| Came::of(&state, peer.ip(), req.headers())).flatten();
     if public && !state.public.is_on() {
         state.public.count_refusal();
+        if let Some(came) = &came {
+            state.recent.record(came.client, crate::keys::now(), crate::recent::OFF, true, came.proxy);
+        }
         return http::logged(public_off(route, protocol), "api", method, route.label(), start, None, None);
     }
     let cors = allowed_origin(&state.config.cors_origins, req.headers());
@@ -327,9 +333,54 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         state.stats.error("server_error");
     }
     let label = resp.extensions().get::<KeyLabel>().map(|k| k.0.clone());
+    if let Some(came) = &came {
+        let key = came.key_word(label.as_deref(), resp.status().as_u16());
+        // Not let in: refused for its key (or the lack of one). What a key may not do is the
+        // key's business and is in the usage.
+        let denied = label.is_none() && resp.status().as_u16() == 401;
+        state.recent.record(came.client, crate::keys::now(), key, denied, came.proxy);
+    }
     // Numbers and flags of a request that was read (see `openai::Shape`): never its content.
     let facts = resp.extensions().get::<openai::Shape>().map(|shape| shape.to_string());
     http::logged(resp, "api", method, route.label(), start, label, facts)
+}
+
+/// A public request as the table of recent addresses sees it, taken before the request is
+/// handed on: the client the proxy names, and what was there to see of a key.
+struct Came {
+    client: IpAddr,
+    /// The proxy named no client: the address is the proxy's own.
+    proxy: bool,
+    /// No key was sent at all.
+    no_key: bool,
+    /// The address was locked out when the request came.
+    locked: bool,
+}
+
+impl Came {
+    fn of(state: &State, peer: IpAddr, headers: &HeaderMap) -> Option<Came> {
+        let config = &state.config;
+        let client = auth::client_ip(peer, headers, &config.trusted_proxies, config.client_ip_header)?;
+        Some(Came {
+            client,
+            proxy: client == auth::canonical(peer),
+            no_key: auth::presented(headers).is_empty(),
+            locked: state.lockout.is_locked(client) || state.proxy_ceiling.is_locked(peer),
+        })
+    }
+
+    /// What the request showed for a key: the label it was let in with, or a fixed word.
+    fn key_word<'a>(&self, label: Option<&'a str>, status: u16) -> &'a str {
+        match (label, status) {
+            // A gateway that asks for no key lets every request in as `none`.
+            (Some("none"), _) => crate::recent::NO_KEY,
+            (Some(label), _) => label,
+            (None, 401) if self.locked => crate::recent::LOCKED,
+            (None, 401) if self.no_key => crate::recent::NO_KEY,
+            (None, 401) => crate::recent::WRONG_KEY,
+            (None, _) => crate::recent::NOT_ASKED,
+        }
+    }
 }
 
 /// What a public request gets while public access is switched off: a 503 that says only that,

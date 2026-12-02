@@ -185,6 +185,12 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");
     assert!(client.call(json!({"cmd": "drain", "on": false})).is_ok());
     assert_eq!(client.call(json!({"cmd": "evict", "run": 5})).unwrap_err(), "run must be a run id");
+    // No trusted proxy: nothing is public, so the table of recent public addresses is empty, and says why.
+    let recent = client.call(json!({"cmd": "recent"})).unwrap();
+    assert_eq!(
+        (recent["recent"].clone(), recent["configured"].clone(), recent["max"].clone()),
+        (json!([]), json!(false), json!(256))
+    );
     let logs = client.call(json!({"cmd": "logs", "after": 0})).unwrap();
     assert!(logs["lines"].as_array().unwrap().iter().any(|l| l[1].as_str().unwrap_or("").contains("key=tablet")));
 

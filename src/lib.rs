@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod migrate;
 pub mod openai;
 pub mod public;
+pub mod recent;
 pub mod responses;
 pub mod run;
 pub mod secret;

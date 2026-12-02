@@ -46,6 +46,8 @@ pub struct State {
     pub history: Mutex<History>,
     /// Whether requests that come through a trusted proxy (the tunnel) are let in at all.
     pub public: Switch,
+    /// The client addresses of the last public requests (in memory only; see `recent`).
+    pub recent: crate::recent::Recent,
     /// The limits in force; some can be changed while running (see `admin`).
     limits: RwLock<Arc<Limits>>,
     /// Held while a limit is changed: reading the limits, changing one and bringing the slots
@@ -89,6 +91,7 @@ impl State {
             stats: Stats::default(),
             history: Mutex::new(parts.history),
             public: parts.public,
+            recent: crate::recent::Recent::default(),
             limits: RwLock::new(Arc::new(limits)),
             limits_change: Mutex::new(()),
             draining: AtomicBool::new(false),
