@@ -369,14 +369,15 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 
 // ---- answers --------------------------------------------------------------------------------
 
-/// The API's usage object. Cache reads and writes count as input tokens.
+/// The API's usage object. Cache reads and writes count as input tokens, and the model's
+/// thinking, which the answer does not show, is the output's `reasoning_tokens`.
 fn usage_json(u: &Usage) -> Value {
     let input = u.prompt();
     json!({
         "input_tokens": input,
         "input_tokens_details": {"cached_tokens": u.cache_read},
         "output_tokens": u.output,
-        "output_tokens_details": {"reasoning_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": u.thinking},
         "total_tokens": input.saturating_add(u.output),
     })
 }

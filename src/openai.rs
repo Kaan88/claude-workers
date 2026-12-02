@@ -1365,6 +1365,7 @@ impl Chunks {
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": system_fingerprint(),
             "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}],
         });
         if self.with_usage {
@@ -1374,7 +1375,7 @@ impl Chunks {
     }
 
     pub fn role(&self) -> Bytes {
-        self.chunk(json!({"role": "assistant", "content": ""}), None)
+        self.chunk(json!({"role": "assistant", "content": "", "refusal": null}), None)
     }
 
     pub fn text(&self, text: &str) -> Bytes {
@@ -1396,6 +1397,7 @@ impl Chunks {
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": system_fingerprint(),
             "choices": [],
             "usage": usage_json(usage),
         });
@@ -1403,14 +1405,31 @@ impl Chunks {
     }
 }
 
-/// OpenAI's usage object. Cache reads and writes count as prompt tokens.
+/// OpenAI's usage object. Cache reads and writes count as prompt tokens, and the model's
+/// thinking, which the answer does not show, is the completion's `reasoning_tokens`.
 pub fn usage_json(u: &Usage) -> Value {
     let prompt = u.prompt();
     json!({
         "prompt_tokens": prompt,
         "completion_tokens": u.output,
         "total_tokens": prompt.saturating_add(u.output),
-        "prompt_tokens_details": {"cached_tokens": u.cache_read},
+        "prompt_tokens_details": {"cached_tokens": u.cache_read, "audio_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": u.thinking, "audio_tokens": 0,
+            "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
+    })
+}
+
+/// `system_fingerprint`, OpenAI's mark of the backend configuration an answer came from. Here
+/// that is the bridge's own build: `fp_` and ten hex digits of a hash of its version, the same
+/// for every answer of one build.
+pub fn system_fingerprint() -> &'static str {
+    static MARK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MARK.get_or_init(|| {
+        // FNV-1a, 64 bits: stable across runs and builds.
+        let build = concat!("kweb-bridge ", env!("CARGO_PKG_VERSION"));
+        let hash =
+            build.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!("fp_{:010x}", hash & 0xff_ffff_ffff)
     })
 }
 
@@ -1435,6 +1454,8 @@ pub fn completion(
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));
     message.insert("content".into(), if text.is_empty() && !calls.is_empty() { Value::Null } else { json!(text) });
+    message.insert("refusal".into(), Value::Null);
+    message.insert("annotations".into(), json!([]));
     if !calls.is_empty() {
         message.insert("tool_calls".into(), calls.iter().enumerate().map(|(i, c)| call_json(i, c)).collect());
     }
@@ -1444,6 +1465,7 @@ pub fn completion(
         "object": "chat.completion",
         "created": created,
         "model": model,
+        "system_fingerprint": system_fingerprint(),
         "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish}],
         "usage": usage_json(usage),
     })
@@ -2027,10 +2049,20 @@ x = 1
     #[test]
     fn writes_answers() {
         let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: "{}".into() }];
-        let usage = Usage { input: 3, cache_read: 4, output: 5, ..Default::default() };
+        let usage = Usage { input: 3, cache_read: 4, output: 5, thinking: 2, ..Default::default() };
         let whole = completion("c", "haiku", 1, "", &calls, &usage, "stop");
         assert_eq!(whole["usage"]["prompt_tokens"], 7);
         assert_eq!(whole["usage"]["total_tokens"], 12);
+        assert_eq!(whole["usage"]["prompt_tokens_details"], json!({"cached_tokens": 4, "audio_tokens": 0}));
+        assert_eq!(
+            whole["usage"]["completion_tokens_details"],
+            json!({"reasoning_tokens": 2, "audio_tokens": 0, "accepted_prediction_tokens": 0,
+                "rejected_prediction_tokens": 0})
+        );
+        let message = whole["choices"][0]["message"].as_object().unwrap();
+        assert_eq!((&message["refusal"], &message["annotations"]), (&Value::Null, &json!([])));
+        let mark = whole["system_fingerprint"].as_str().unwrap();
+        assert!(mark.starts_with("fp_") && mark.len() == 13 && mark == system_fingerprint(), "{mark}");
         assert_eq!(whole["choices"][0]["message"]["content"], Value::Null);
         assert_eq!(whole["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(whole["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{}");

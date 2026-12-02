@@ -727,6 +727,19 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
     let whole = bridge.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], false));
     assert_eq!(whole.json()["usage"]["prompt_tokens"], 23);
     assert_eq!(whole.json()["usage"]["completion_tokens"], 9);
+    // What the CLI passes on of the service's own usage reaches the client in each protocol's
+    // words: the thinking's tokens, how long the cache writes are kept, the service tier.
+    assert_eq!(whole.json()["usage"]["completion_tokens_details"]["reasoning_tokens"], 4);
+    let answer =
+        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 64, "messages": [user("Say hello")]}));
+    assert_eq!(
+        answer.json()["usage"],
+        json!({"input_tokens": 20, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 0, "output_tokens": 9,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
+            "service_tier": "standard"})
+    );
+    let response = responses(&bridge, None, &json!({"model": "haiku", "input": "Say hello"}));
+    assert_eq!(response.json()["usage"]["output_tokens_details"], json!({"reasoning_tokens": 4}));
 
     // A request that names no effort gets the bridge's --effort.
     let plain = bridge.chat(None, &json!({"model": "haiku", "messages": [user("no tools here")]}));
@@ -2159,7 +2172,9 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
         .filter(|d| *d != "[DONE]")
         .map(|d| serde_json::from_str(d).unwrap())
         .collect();
-    assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": ""}));
+    assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": "", "refusal": null}));
+    assert!(chunks.iter().all(|c| c["system_fingerprint"] == chunks[0]["system_fingerprint"]));
+    assert!(chunks[0]["system_fingerprint"].as_str().is_some_and(|mark| mark.starts_with("fp_")));
     for c in &chunks[..chunks.len() - 1] {
         assert!(c.as_object().unwrap().contains_key("usage") && c["usage"].is_null(), "{c}");
     }
@@ -2175,6 +2190,11 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
     assert_eq!(start["type"], "message_start");
     assert_eq!(start["message"]["usage"]["input_tokens"], 20);
     assert_eq!(start["message"]["usage"]["cache_read_input_tokens"], 3400);
+    assert_eq!(start["message"]["usage"]["service_tier"], "standard");
+    assert_eq!(
+        start["message"]["usage"]["cache_creation"],
+        json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3})
+    );
     // A Responses stream that fails ends with response.failed after the error.
     let failed = responses(&bridge, None, &json!({"model": "haiku", "input": "fail", "stream": true}));
     let names: Vec<String> = read_events(&failed.body).into_iter().map(|(n, _)| n).collect();

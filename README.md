@@ -760,8 +760,31 @@ same way). A conversation of several turns begins with the bridge's own words an
     with Claude Code 6.28899.6 and CLI 2.1.330: its connectivity check, a `Read` tool round
     continued in the same run, and the answer.
 - **OpenAI chat streams** look like OpenAI's: the first chunk is `{"role": "assistant",
-  "content": ""}`, each choice has `logprobs: null`, and with `stream_options.include_usage`
-  every chunk has `"usage": null` until the last, which has the usage and no choices.
+  "content": "", "refusal": null}`, each choice has `logprobs: null`, and with
+  `stream_options.include_usage` every chunk has `"usage": null` until the last, which has the
+  usage and no choices. A whole answer's message has `refusal: null` and `annotations: []`.
+  Chat and completion answers and chunks carry a `system_fingerprint`: `fp_` and ten hex digits
+  of a hash of the bridge's version, the same for every answer of one build (OpenAI's is a mark
+  of its backend's configuration; the bridge's backend is the bridge). No `service_tier` is
+  given on the chat and completions routes.
+- **Usage** is the service's own count, as the CLI passes it on, in each protocol's fields:
+  - Messages: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`,
+    `output_tokens`, and, in a whole answer and in `message_start`, `cache_creation`
+    (`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`) and `service_tier`, as the
+    service named them. The cache is the CLI's: it writes for an hour whatever `cache_control`
+    the client sent, so the cache writes show up under `ephemeral_1h_input_tokens` (Claude Code
+    prices the two differently). `cache_creation` is left out when the CLI did not say how the
+    writes are split, `service_tier` when it named none. A stream's `message_delta` has the four
+    counts.
+  - Chat and completions: `prompt_tokens` (cache reads and writes included),
+    `completion_tokens`, `total_tokens`, `prompt_tokens_details` (`cached_tokens`: the cache
+    reads; `audio_tokens: 0`) and `completion_tokens_details` (`reasoning_tokens`,
+    `audio_tokens: 0`, `accepted_prediction_tokens: 0`, `rejected_prediction_tokens: 0`).
+  - Responses: `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`,
+    `output_tokens_details.reasoning_tokens`, `total_tokens`.
+  - `reasoning_tokens` is the service's count of the model's thinking (the CLI's
+    `output_tokens_details.thinking_tokens`, checked with CLI 2.1.333), which the answer does
+    not show (see "Thinking is not passed on"); it is part of the output tokens.
 - **Tool names** may be 64 characters, as both services allow. The CLI takes at most 63 behind
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.

@@ -267,6 +267,7 @@ fn stop_of(finish: &Finish) -> (&'static str, Value) {
 
 // ---- answers --------------------------------------------------------------------------------
 
+/// The four counts, as a stream's `message_delta` carries them.
 fn usage_json(u: &Usage) -> Value {
     json!({
         "input_tokens": u.input,
@@ -274,6 +275,21 @@ fn usage_json(u: &Usage) -> Value {
         "cache_read_input_tokens": u.cache_read,
         "output_tokens": u.output,
     })
+}
+
+/// The usage of a whole answer and of `message_start`: the counts, and what the service said
+/// beside them when the CLI passed it on: how long the cache writes are kept (`cache_creation`;
+/// the CLI's own choice, an hour, whatever `cache_control` the client sent) and the service tier.
+fn full_usage_json(u: &Usage) -> Value {
+    let mut usage = usage_json(u);
+    if u.cache_split_known() {
+        usage["cache_creation"] =
+            json!({"ephemeral_5m_input_tokens": u.cache_5m, "ephemeral_1h_input_tokens": u.cache_1h});
+    }
+    if let Some(tier) = u.tier.anthropic() {
+        usage["service_tier"] = json!(tier);
+    }
+    usage
 }
 
 /// A call's arguments as the object they are (the bridge always holds an object's text).
@@ -299,7 +315,7 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
         "content": content,
         "stop_reason": if calls.is_empty() { reason } else { "tool_use" },
         "stop_sequence": if calls.is_empty() { sequence } else { Value::Null },
-        "usage": usage_json(usage),
+        "usage": full_usage_json(usage),
     })
 }
 
@@ -380,7 +396,7 @@ impl Events {
             "message_start",
             json!({"type": "message_start", "message": {
                 "id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [],
-                "stop_reason": null, "stop_sequence": null, "usage": usage_json(usage)}}),
+                "stop_reason": null, "stop_sequence": null, "usage": full_usage_json(usage)}}),
         )
     }
 
@@ -585,6 +601,16 @@ mod tests {
         assert_eq!(whole["stop_reason"], "tool_use");
         assert_eq!(whole["content"][1]["input"], json!({"a": 1}));
         assert_eq!(whole["usage"]["output_tokens"], 2);
+        assert_eq!(whole["usage"]["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+        assert!(whole["usage"].get("service_tier").is_none(), "the CLI named none");
+        // What the service said beside the counts is passed on, and a split that is not known
+        // is not made up.
+        let told = Usage { cache_creation: 9, cache_5m: 4, cache_1h: 5, tier: crate::stream::Tier::Standard, ..usage };
+        let said = &message("msg_1", "haiku", "Hi", &[], &told, &Finish::Stop)["usage"];
+        assert_eq!(said["cache_creation"], json!({"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 5}));
+        assert_eq!(said["service_tier"], "standard");
+        let untold = Usage { cache_creation: 9, ..usage };
+        assert!(message("msg_1", "haiku", "Hi", &[], &untold, &Finish::Stop)["usage"].get("cache_creation").is_none());
 
         let mut events = Events::new("msg_1".into(), "haiku".into());
         let mut all: Vec<Bytes> = vec![events.start(&Usage::default())];

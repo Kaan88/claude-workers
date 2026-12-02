@@ -18,6 +18,46 @@ pub struct Usage {
     pub cache_creation: u64,
     pub cache_read: u64,
     pub output: u64,
+    /// Of `cache_creation`: the tokens written for five minutes and for an hour, as the service
+    /// split them (the CLI chooses the time, not the client).
+    pub cache_5m: u64,
+    pub cache_1h: u64,
+    /// Of `output`: the tokens of the model's thinking, which the answer does not show.
+    pub thinking: u64,
+    /// The service tier the service said it answered in.
+    pub tier: Tier,
+}
+
+/// The service tier of a model turn, in the Messages API's words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tier {
+    /// The CLI did not say.
+    #[default]
+    Unknown,
+    Standard,
+    Priority,
+    Batch,
+}
+
+impl Tier {
+    /// The Messages API's word (`usage.service_tier`).
+    pub fn anthropic(self) -> Option<&'static str> {
+        match self {
+            Tier::Unknown => None,
+            Tier::Standard => Some("standard"),
+            Tier::Priority => Some("priority"),
+            Tier::Batch => Some("batch"),
+        }
+    }
+
+    /// OpenAI's word for the same tier (`service_tier`), where it has one.
+    pub fn openai(self) -> Option<&'static str> {
+        match self {
+            Tier::Standard => Some("default"),
+            Tier::Priority => Some("priority"),
+            Tier::Unknown | Tier::Batch => None,
+        }
+    }
 }
 
 impl Usage {
@@ -26,6 +66,12 @@ impl Usage {
         self.cache_creation = self.cache_creation.saturating_add(other.cache_creation);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.output = self.output.saturating_add(other.output);
+        self.cache_5m = self.cache_5m.saturating_add(other.cache_5m);
+        self.cache_1h = self.cache_1h.saturating_add(other.cache_1h);
+        self.thinking = self.thinking.saturating_add(other.thinking);
+        if other.tier != Tier::Unknown {
+            self.tier = other.tier;
+        }
     }
 
     /// Every input token: uncached, written to the cache and read from it.
@@ -33,13 +79,45 @@ impl Usage {
         self.input.saturating_add(self.cache_creation).saturating_add(self.cache_read)
     }
 
+    /// Whether the split of the cache writes is known: the two parts come to the whole.
+    pub fn cache_split_known(&self) -> bool {
+        self.cache_5m.saturating_add(self.cache_1h) == self.cache_creation
+    }
+
+    /// The usage of a turn's end, with what only the turn's start said: the service tier.
+    pub fn after(mut self, start: Option<&Usage>) -> Usage {
+        if let (Tier::Unknown, Some(start)) = (self.tier, start) {
+            self.tier = start.tier;
+        }
+        self
+    }
+
     fn of(v: Option<&Value>) -> Usage {
         let n = |k: &str| v.and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
+        let split = |from: &Value, k: &str| from.get("cache_creation").and_then(|c| c.get(k)).and_then(Value::as_u64);
+        // A turn's start names the split itself; its end names it for each of its API calls.
+        let calls = v.and_then(|u| u.get("iterations")).and_then(Value::as_array);
+        let written = |k: &str| {
+            v.and_then(|u| split(u, k))
+                .or_else(|| calls.map(|list| list.iter().filter_map(|call| split(call, k)).sum()))
+                .unwrap_or(0)
+        };
+        let tier = match v.and_then(|u| u.get("service_tier")).and_then(Value::as_str) {
+            Some("standard") => Tier::Standard,
+            Some("priority") => Tier::Priority,
+            Some("batch") => Tier::Batch,
+            _ => Tier::Unknown,
+        };
+        let details = v.and_then(|u| u.get("output_tokens_details"));
         Usage {
             input: n("input_tokens"),
             cache_creation: n("cache_creation_input_tokens"),
             cache_read: n("cache_read_input_tokens"),
             output: n("output_tokens"),
+            cache_5m: written("ephemeral_5m_input_tokens"),
+            cache_1h: written("ephemeral_1h_input_tokens"),
+            thinking: details.and_then(|d| d.get("thinking_tokens")).and_then(Value::as_u64).unwrap_or(0),
+            tier,
         }
     }
 }
@@ -216,6 +294,7 @@ mod tests {
         let mut turns = Vec::new();
         let mut result = None;
         let mut total = Usage::default();
+        let mut start = None;
         for line in PROBE.lines() {
             match parse_line(line) {
                 CliEvent::Text(t) => text.push_str(&t),
@@ -223,16 +302,21 @@ mod tests {
                 CliEvent::ToolInput { index, partial } => turn.input(index, &partial),
                 CliEvent::BlockStop { index } => turn.stop(index),
                 CliEvent::MessageEnd { stop_reason, usage } => {
-                    total.add(&usage);
+                    total.add(&usage.after(start.as_ref()));
                     turns.push((stop_reason, turn.take()))
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
-                CliEvent::MessageStart { .. } | CliEvent::Other => {}
+                CliEvent::MessageStart { usage } => start = Some(usage),
+                CliEvent::Other => {}
             }
         }
         assert_eq!(turns.len(), 2);
-        // The two API calls of the probe: their message_delta usage, added up.
-        assert_eq!(total, Usage { input: 4, cache_creation: 1848, cache_read: 1621, output: 151 });
+        // The two API calls of the probe: their message_delta usage, added up, with the split of
+        // the cache writes (all for an hour, as the CLI asks) and the tier their starts named.
+        let counted = Usage { input: 4, cache_creation: 1848, cache_read: 1621, output: 151, ..Usage::default() };
+        assert_eq!(total, Usage { cache_1h: 1848, tier: Tier::Standard, ..counted });
+        assert!(total.cache_split_known());
+        assert_eq!(start.map(|s| (s.cache_1h, s.tier)), Some((227, Tier::Standard)));
         let (reason, calls) = &turns[0];
         assert_eq!(reason, "tool_use");
         assert_eq!(
@@ -292,5 +376,23 @@ mod tests {
         assert_eq!(arguments_of(&[&open, &close, "{}"]), None, "and what follows does not make it whole again");
         assert!(arguments_of(&[&open, "\"}"]).is_some());
         assert_eq!(parse_line(r#"{"type":"result"}"#), CliEvent::Result { is_error: true, text: None });
+    }
+
+    /// The end of a turn as CLI 2.1.333 writes it: the thinking's tokens, and the split of the
+    /// cache writes under each API call of the turn.
+    #[test]
+    fn reads_thinking_tokens_and_the_split_of_a_turns_end() {
+        let end = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":694,"cache_creation_input_tokens":30,"cache_read_input_tokens":5,"output_tokens":267,"output_tokens_details":{"thinking_tokens":164},"iterations":[{"input_tokens":694,"output_tokens":267,"cache_read_input_tokens":5,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"type":"message"}]}}}"#;
+        let CliEvent::MessageEnd { usage, .. } = parse_line(end) else { panic!("a turn's end") };
+        assert_eq!((usage.thinking, usage.cache_5m, usage.cache_1h, usage.tier), (164, 10, 20, Tier::Unknown));
+        let start = Usage { tier: Tier::Priority, ..Usage::default() };
+        assert_eq!(usage.after(Some(&start)).tier, Tier::Priority);
+        assert_eq!(
+            (Tier::Standard.openai(), Tier::Batch.openai(), Tier::Batch.anthropic()),
+            (Some("default"), None, Some("batch"))
+        );
+        // Without a split, none is known unless nothing was written.
+        let bare = Usage { cache_creation: 3, ..Usage::default() };
+        assert!(!bare.cache_split_known() && Usage::default().cache_split_known());
     }
 }

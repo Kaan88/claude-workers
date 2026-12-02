@@ -120,7 +120,8 @@ fn main() -> ExitCode {
     line(json!({"type": "system", "subtype": "init", "tools": [], "model": "fake"}));
     line(event(json!({"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
         "content": [], "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3,
-        "cache_read_input_tokens": 3400, "output_tokens": 1}}})));
+        "cache_read_input_tokens": 3400, "output_tokens": 1, "service_tier": "standard",
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3}}}})));
     let listed: Vec<String> = record["tools"]
         .as_array()
         .map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
@@ -236,8 +237,14 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
     }
+    // A turn's end as CLI 2.1.333 writes it: the thinking's tokens, and the split of the cache
+    // writes under the turn's one API call.
     line(event(json!({"type": "message_delta", "delta": {"stop_reason": final_reason},
-        "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3, "output_tokens": 9}})));
+        "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3, "output_tokens": 9,
+            "output_tokens_details": {"thinking_tokens": 4},
+            "iterations": [{"input_tokens": 20, "output_tokens": 9, "cache_creation_input_tokens": 3,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
+                "type": "message"}]}})));
     line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
     ExitCode::SUCCESS
 }

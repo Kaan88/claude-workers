@@ -1150,7 +1150,7 @@ impl Actor {
             CliEvent::BlockStop { index } => self.turn.stop(index),
             CliEvent::MessageEnd { stop_reason, usage } => {
                 // The turn's own figures replace what was known from its start.
-                self.turn_start = None;
+                let usage = usage.after(self.turn_start.take().as_ref());
                 self.turn_chars = 0;
                 self.usage.add(&usage);
                 self.refused = stop_reason == "refusal";

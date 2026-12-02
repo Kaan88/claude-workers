@@ -96,6 +96,7 @@ impl Chunks {
             "object": "text_completion",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": openai::system_fingerprint(),
             "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}],
         });
         Bytes::from(format!("data: {value}\n\n"))
@@ -115,6 +116,7 @@ impl Chunks {
             "object": "text_completion",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": openai::system_fingerprint(),
             "choices": [],
             "usage": openai::usage_json(usage),
         });
@@ -127,6 +129,7 @@ impl Chunks {
             "object": "text_completion",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": openai::system_fingerprint(),
             "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish.openai()}],
             "usage": openai::usage_json(usage),
         })
