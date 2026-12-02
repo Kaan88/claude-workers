@@ -100,7 +100,8 @@ fn tool_bridge(extra: &[&str]) -> Bridge {
 
 #[test]
 fn a_tool_turn_is_parked_and_continued_streaming() {
-    let bridge = tool_bridge(&["--followup-timeout", "3"]);
+    // Long enough for the look at the process list between the two requests on a busy machine.
+    let bridge = tool_bridge(&["--followup-timeout", "8"]);
     let first = vec![user("Find my invoices")];
     let resp = bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()}));
     assert_eq!(resp.status, 200);
