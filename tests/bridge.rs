@@ -2509,3 +2509,56 @@ fn a_body_of_many_short_values_gets_413() {
     assert!(bridge.records().is_empty());
     assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
 }
+
+/// A run the operator cancels tells its client so, whole or streamed, in a sentence of its own
+/// that is not to be retried: an SDK that retried would start the run again.
+#[test]
+fn a_cancelled_run_says_so_and_is_not_to_be_retried() {
+    let steps = json!([{"text": "busy"}, {"hang_ms": 30000}]);
+    let bridge = Bridge::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
+    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    let cancel_the_run = || {
+        let start = Instant::now();
+        loop {
+            let status = admin.call(json!({"cmd": "status"})).unwrap();
+            if let Some(id) = status["runs"][0]["id"].as_str() {
+                // A moment later, so that an answer has most likely begun.
+                std::thread::sleep(Duration::from_millis(300));
+                admin.call(json!({"cmd": "cancel", "run": id})).unwrap();
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no run");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let sentence = "the run was cancelled by the operator";
+    std::thread::scope(|scope| {
+        let whole = scope.spawn(|| bridge.chat(None, &json!({"model": "haiku", "messages": [user("hang")]})));
+        cancel_the_run();
+        let whole = whole.join().unwrap();
+        assert_eq!(whole.status, 502, "{}", whole.body);
+        assert_eq!(whole.json()["error"]["message"], sentence);
+        assert_eq!(header(&whole, "x-should-retry"), Some("false"));
+    });
+    bridge.assert_no_cli_left();
+    let body = json!({"model": "haiku", "max_tokens": 100, "messages": [user("hang")]});
+    std::thread::scope(|scope| {
+        let whole = scope.spawn(|| messages(bridge.addr, None, &body));
+        cancel_the_run();
+        let whole = whole.join().unwrap();
+        assert_eq!((whole.status, header(&whole, "x-should-retry")), (502, Some("false")), "{}", whole.body);
+        assert_eq!(whole.json()["error"], json!({"type": "api_error", "message": sentence}));
+    });
+    bridge.assert_no_cli_left();
+    let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]});
+    std::thread::scope(|scope| {
+        let streamed = scope.spawn(|| bridge.chat(None, &body));
+        cancel_the_run();
+        let streamed = read_sse(&streamed.join().unwrap().body);
+        assert_eq!(streamed.error.as_deref(), Some(sentence));
+    });
+    bridge.assert_no_cli_left();
+    // Three runs in all: nothing was started again.
+    assert_eq!(bridge.log().matches("run ended:").count(), 3, "{}", bridge.log());
+    assert_eq!(bridge.log().matches("run ended: cancelled by the operator").count(), 3);
+}

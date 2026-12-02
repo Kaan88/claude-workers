@@ -662,7 +662,9 @@ the conversation holds an image, as one user message of the CLI's `--input-forma
   allowed (--max-system)` (likewise `--max-messages`, `--max-tools`, `--max-schema`); the same
   sentence goes to the log as `refused: ...`. Numbers and the option's name only, never anything
   of the request. Every error answer says `x-should-retry: true` (busy, the CLI could not start or
-  failed, the bridge failed or is shutting down) or `false` (everything else), which the OpenAI
+  failed, the bridge failed or is shutting down) or `false` (everything else; a run the operator
+  cancelled is one of these: its client gets `the run was cancelled by the operator`, as a 502 or
+  as the stream's error, and an SDK does not start it again), which the OpenAI
   and Anthropic SDKs follow over their own guess from the status; a 429 also says
   `retry-after: 1`. The Messages routes have
   Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's

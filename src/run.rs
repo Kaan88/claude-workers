@@ -125,6 +125,9 @@ pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
 pub const TOO_LONG: &str = "the run took too long";
 pub const SHUTTING_DOWN: &str = "the bridge is shutting down";
 pub const INTERNAL: &str = "the bridge failed";
+/// The operator ended the run (the admin channel's cancel, or the tunnel switch): asking again
+/// would only start it again, so it is not to be retried.
+pub const CANCELLED: &str = "the run was cancelled by the operator";
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the bridge, not a limit the answer ran into.
@@ -1354,6 +1357,7 @@ impl Actor {
             End::RunTimeout => Some(TOO_LONG),
             End::Shutdown => Some(SHUTTING_DOWN),
             End::CliGone => Some(CLI_ENDED),
+            End::Cancelled => Some(CANCELLED),
             _ => None,
         };
         if let (Some(message), Some(sink)) = (message, &self.sink) {
