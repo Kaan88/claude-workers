@@ -246,6 +246,9 @@ model-gateway blocked --json
 model-gateway block 203.0.113.9            # says what will change at Cloudflare and asks
 model-gateway block 2001:db8:1:2::/64 --yes   # --yes: do not ask (for scripts)
 model-gateway unblock 203.0.113.9 --yes
+model-gateway allowed                      # the allow list: when it has addresses, every other one is refused
+model-gateway allow 198.51.100.0/24        # says what will change at Cloudflare and asks
+model-gateway disallow 198.51.100.0/24 --yes
 ```
 
 `recent` asks the running gateway:
@@ -281,48 +284,52 @@ blocked at Cloudflare for gateway.example.org (zone 0123456789abcdef0123456789ab
 ```
 
 The question goes to standard error and the answer to standard output. An address is an IPv4
-or IPv6 address or a CIDR (at widest /16 for IPv4, /32 for IPv6). More in [Blocking addresses
-at Cloudflare](#blocking-addresses-at-cloudflare).
+or IPv6 address or a CIDR (at widest /16 for IPv4, /32 for IPv6). `allow` keeps a second rule of
+the gateway's own, an allow list: once it holds an address, every address that is not on it is
+refused at Cloudflare for the hostname, whatever Cloudflare Access would say. More in [Blocking
+addresses at Cloudflare](#blocking-addresses-at-cloudflare) and [Allowing only some addresses at
+Cloudflare](#allowing-only-some-addresses-at-cloudflare).
 
-### The terminal panel
+### Cloudflare Access
 
 ```
-model-gateway tui
-model-gateway tui --state-dir ~/.local/state/model-gateway --keys ~/.config/model-gateway/keys.json
-model-gateway tui --remote me@server          # the gateway on another machine, through ssh
-model-gateway tui --no-color --ascii          # no colour, no box or symbol characters
-model-gateway tui --no-mouse                  # leave the mouse to the terminal
+model-gateway access                                  # the Access applications of the hostname, their policies,
+                                                      # and the account's reusable policies
+model-gateway access --json
+model-gateway access policies ips                     # give the application exactly these reusable policies
+model-gateway access policies ips office --app "kweb-bridge api" --yes
 ```
 
-Seven tabs. The first line always says whether the gateway is up, whether public access is on,
-the runs in use and waiting, and the lockouts; the last line (or two) always lists the keys
-that work right now; `?` explains them for the tab in front.
+Who may come through the tunnel at all is decided by Cloudflare Access, before the gateway asks
+for a key. `access` shows it; `access policies` changes one thing only, the list of policies of
+the Access application of the gateway's hostname, after saying what will change and saving the
+application to a backup file beside operator.conf. It needs `--cloudflare-account <account id>`
+(or `cloudflare-account` in operator.conf) and a token with Account > Access: Apps and Policies >
+Read (Edit to change). More in [Cloudflare Access](#cloudflare-access-1).
 
-| Key, on every tab | Does |
-|---|---|
-| `1` to `7` | go to a tab; Left/Right (or `h`/`l`) go to the one beside it; Tab too, except on the Tunnel tab |
-| Up/Down, `j`/`k`, PgUp/PgDn, Home/End | move in the list; the mouse wheel too, and a click selects a row or a tab |
-| Enter | everything about the selected row |
-| `/` | filter the list in front (Runs, Keys, the Tunnel tab's two lists, Log): type, Enter keeps it, Esc clears it |
-| `?` | help for the tab in front |
-| `q`, Ctrl+C | quit (Esc never quits) |
+### The web panel
 
-| Tab | Shows | Its keys |
-|---|---|---|
-| 1 Overview | the service (up or draining, version, address), public access, runs in use and waiting, lockouts, keys, requests and errors with the rates of the last minute, and every run in progress with its age, key, model, route and whether it came through the tunnel | `d` drain, `p` public access on/off, `E` end all waiting runs, `s` the counts (errors by kind, why runs ended, runs by model), Enter goes to Runs |
-| 2 Runs | the runs, to select | `c` cancel the selected run, `e` end it if it waits for tool results, `E` end all waiting runs, `d` drain, Enter details, `/` filter |
-| 3 Keys | the keys file | `n` new key (a label, then options as for `keys new`), `r` revoke, `o` rotate, `R` have the gateway read the file again, Enter details, `/` filter |
-| 4 Usage | the usage table | `g`/`G` grouping: by key, model, route, day, hour; `w` window: 1, 7, 14, 30, 90, 400 days; Enter the exact numbers |
-| 5 Tunnel | public access, the client addresses of the last public requests, the addresses blocked at Cloudflare | `p` public access on/off, Tab to the other list, `b` block the selected recent address, `a` block an address you type, `u` unblock the selected blocked address, `r` read both again, Enter details, `/` filter |
-| 6 Settings | the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts, the client note, thinking), the CLI, its login, the self-test | Enter: type a new value for the selected limit; `d` drain, `p` public access on/off, `v` the CLI's version, `t` a tiny real test, `T` a tool round trip, `i` the whole config and how clients connect, `R` read the keys file again |
-| 7 Log | the gateway's last log lines, long ones wrapped | Up/Down scroll, `f` follow again, `/` filter |
+```
+model-gateway web password                                    # once: the panel's password (asked, never on the command line)
+model-gateway web --listen 192.168.1.3:18091                  # on the server, as the operator
+model-gateway web systemd-unit --listen 192.168.1.3:18091 \
+    > ~/.config/systemd/user/model-gateway-web.service       # as a service beside the gateway
+systemctl --user daemon-reload && systemctl --user enable --now model-gateway-web
+```
 
-Whatever changes something, makes a key, calls the model or changes Cloudflare asks first, in a
-sentence that says what will happen: `y` does it; `n`, Esc and Enter do not; any other key
-leaves the question standing. A new key is shown once, on a line of its own; only Enter or Esc
-closes it. More in [The terminal panel](#the-terminal-panel-1).
+Then open `http://192.168.1.3:18091/` in a browser on the LAN and log in. Seven sections, each a
+button in the sidebar: Overview, Runs, Keys, Usage, Access (the public switch, recent visitors
+with Block and Allow, the block and allow lists at Cloudflare, Cloudflare Access), Log and
+Settings. Everything is a visible button, form or toggle; nothing needs a key to be pressed.
+Whatever cannot simply be undone (revoke, rotate, cancel, public access off, a change at
+Cloudflare) is asked first, in a sentence that says what will happen. A new key is shown once,
+with a copy button.
 
-The panel, `status`, `usage`, `public`, `recent` and the reload after a `keys` command all use
+It is plain http for the LAN: it listens on the one address named with `--listen` (never every
+address unless `--listen-any`), refuses every request that comes through Cloudflare, and needs
+the password. Do not put it behind the tunnel. More in [The web panel](#the-web-panel-1).
+
+The web panel, `status`, `usage`, `public`, `recent` and the reload after a `keys` command all use
 the **admin channel**: a Unix socket in the state directory (a loopback port on Windows) that
 only you can use, with a token made anew at each start. It carries counts, labels and controls,
 never an existing key or anything of a request. More in [Admin channel and
@@ -332,7 +339,7 @@ status](#admin-channel-and-status).
 
 ```
 model-gateway status --remote me@server
-model-gateway tui --remote me@server --remote-command ~/.local/bin/model-gateway
+model-gateway web --listen 127.0.0.1:18091 --remote me@server --remote-command ~/.local/bin/model-gateway
 model-gateway keys new phone --max-runs 2 --remote me@server
 model-gateway public off --cancel --remote me@server
 model-gateway recent --remote me@server --ssh-option Port=2222
@@ -341,7 +348,7 @@ model-gateway recent --remote me@server --ssh-option Port=2222
 `--remote [user@]host` reaches the gateway on another machine through your own `ssh` (key
 authentication; it never asks for a password). Nothing is opened to the network: ssh runs
 `model-gateway admin-stdio` on the far side, which relays the far gateway's admin channel for
-as long as the ssh session lasts. It works for `tui`, `status`, `usage`, `keys`, `public` and
+as long as the ssh session lasts. It works for `web`, `status`, `usage`, `keys`, `public` and
 `recent`.
 
 - `--remote-command <path>`: the gateway's program on the far side when it is not on the PATH
@@ -361,6 +368,7 @@ remote-command = ~/.local/bin/model-gateway
 cloudflare-zone = 0123456789abcdef0123456789abcdef
 cloudflare-host = gateway.example.org
 cloudflare-token-file = C:\Users\me\AppData\Roaming\model-gateway\cf-token
+cloudflare-account = fedcba9876543210fedcba9876543210
 ```
 
 More in [A gateway on another machine](#a-gateway-on-another-machine---remote).
@@ -585,7 +593,7 @@ With `cloudflared` on the same host:
    ```
 
 5. **Block a client address at Cloudflare's edge**, so that its requests never reach the
-   tunnel. `model-gateway recent` (or the panel's Tunnel tab) shows who came through;
+   tunnel. `model-gateway recent` (or the web panel's Access section) shows who came through;
    `model-gateway block <address>` blocks one. It needs a Cloudflare API token with the
    permission Zone > Zone WAF > Edit for the zone, the zone's id and the hostname:
 
@@ -825,8 +833,8 @@ same way). A conversation of several turns begins with the gateway's own words a
     about what the client sent. It costs about 110 input tokens per run, cached by the CLI
     with the rest of the system prompt.
   - **To switch it off:** start the gateway with `--client-note off` (in a config file:
-    `client-note = off`), or change `client-note` in the panel's Settings tab while it runs
-    (for new runs). `model-gateway check` and `status --json` (`limits`) show which it is.
+    `client-note = off`), or change `client-note` over the admin channel while it runs (for
+    new runs). `model-gateway check` and `status --json` (`limits`) show which it is.
   - Checked with CLI 2.1.330 on Windows, a `run_command` tool and "show the files in my home
     folder": without the paragraph haiku and opus ran `ls -lah ~` at once; with it opus first
     asked the machine what it is (`uname -a 2>/dev/null || ver`) and haiku did so in one of three
@@ -1183,7 +1191,7 @@ the client note. What differs:
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
-- **The panel's self-tests and its look at the CLI's version** run the Claude CLI only.
+- **The admin channel's self-tests and its look at the CLI's version** run the Claude CLI only.
 
 ## Safety model
 
@@ -1212,7 +1220,7 @@ What the operator's side can do, and cannot:
   connection. Whoever can log in over ssh as the gateway's user could read that token anyway,
   and whoever cannot gets nothing new.
 - **The host and the far side's command come only from your own command line or config file**,
-  never from the gateway, a request or anything the panel shows. They go to ssh as separate
+  never from the gateway, a request or anything a panel shows. They go to ssh as separate
   arguments, with no shell in between on your side, after `--`, and `BatchMode=yes` is the
   first option so that no later one can bring ssh's prompts back. The far side's shell does see
   the command line, so the two values that end up in it (`--remote-command`,
@@ -1227,10 +1235,16 @@ What the operator's side can do, and cannot:
   It could always be done by the same user by writing the file. An existing key is never sent
   (only hashes exist); a new one is sent once, to the request that made it, and is in no log.
 - **The Cloudflare token stays with the operator.** The serving gateway never has it and never
-  talks to Cloudflare. The commands and the panel read it from a private file (or the
-  environment), hand it to curl on curl's standard input, and never print it. The one rule
-  they manage is known by its description; every other rule of the zone is never changed and
-  never sent back. Every change is asked for first, with what will change.
+  talks to Cloudflare. The commands and the web panel (a process of the operator's own) read it
+  from a private file (or the environment), hand it to curl on curl's standard input, and never
+  print it. The two rules they manage are known by their descriptions; every other rule of the
+  zone is never changed and never sent back. In Cloudflare Access only the list of policies of
+  the hostname's application is ever written, after a backup. Every change is asked for first,
+  with what will change.
+- **The web panel** is plain http on one LAN address, behind a password (an Argon2id hash),
+  with sessions in `SameSite=Strict` cookies, a lockout for guessing, changes only as JSON with
+  a header of its own and the panel's own Origin, and a refusal of anything that comes through
+  Cloudflare. See [The web panel](#the-web-panel-1).
 - **The table of recent addresses** holds addresses the gateway saw anyway, counts, times and
   key labels; it is in memory only and gone at a restart.
 
@@ -1576,7 +1590,7 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   SID, with `icacls`, as for `admin.json` below); where that fails, a gateway whose keys file
   lies outside your user profile warns at its start.
 - **Every change is made under a lock** (`keys.json.lock` beside the file): a command, the
-  panel and another command at the same moment each work on the file as it is then, so no
+  web panel and another command at the same moment each work on the file as it is then, so no
   change is lost and a revoke is never undone by a write that began before it. A command waits
   up to 10 s for another one and then says so.
 - Per key you can set an expiry in days, at most N runs at once (`--max-runs`), the models it
@@ -1629,7 +1643,7 @@ What is counted:
   itself. (A few tokens can still be missed: an answer handed over in the very moment its
   client leaves.) A turn the gateway cut short is counted by its input and an estimate of its
   output (see Output tokens);
-- the panel's self-tests, under the key `admin` and the route `selftest`.
+- the self-tests asked over the admin channel, under the key `admin` and the route `selftest`.
 
 The counts are never content, and they are bounded (at most 20 000 rows). They are kept in
 `<state dir>/usage.json`:
@@ -1645,7 +1659,7 @@ hour is always the last 24 hours.
 ### Tunnel switch (public access)
 
 The gateway can shut its door to the outside world while it goes on serving the LAN: "Tunnel
-on/off" in the panel, `model-gateway public on|off` on the command line
+on/off" in the web panel's Access section, `model-gateway public on|off` on the command line
 ([examples](#tunnel-onoff)).
 
 - **What is public.** A request is public when the address it comes from, the peer of its
@@ -1656,7 +1670,7 @@ on/off" in the panel, `model-gateway public on|off` on the command line
   direct request (and from the gateway's own machine it is named once in the log, as a proxy the
   gateway was not told about).
 - **Without a `--trusted-proxy` nothing is public** and the switch has no effect. The status,
-  the command and the panel then say `no trusted proxy configured, nothing is public` instead of
+  the command and the web panel then say `no trusted proxy configured, nothing is public` instead of
   showing a switch that does nothing.
 - **Off** refuses every public request at the door with `503` and the words `public access is
   switched off`: in OpenAI's error form on the OpenAI routes (`code: "public_access_off"`), in
@@ -1669,16 +1683,16 @@ on/off" in the panel, `model-gateway public on|off` on the command line
 - **Direct requests are not touched**, on or off.
 - **The runs that came in public.** Switching off does not by itself end runs that public
   requests started earlier; they finish, or wait for tool results that can no longer come
-  through the tunnel until `--followup-timeout` ends them. `public off --cancel` (in the panel:
-  the question after the `y`) ends exactly those runs and no other; they are logged as
+  through the tunnel until `--followup-timeout` ends them. `public off --cancel` (in the web panel:
+  the box beside the switch) ends exactly those runs and no other; they are logged as
   `cancelled by the operator`. The status marks each run as public or not.
 - **It is kept.** The state is in `<state dir>/public.json` (written atomically, mode 600) and
   read at start. No file means on, so nothing changes for a gateway that never used the switch.
   A file that cannot be read or understood means **off**, with one line in the log; `public on`
   or `public off` writes it anew. When no gateway runs, the command works on the file (holding
   the lock a gateway would hold) for the next start.
-- **The status** (`status`, `status --json` under `public`, the panel's first line and its
-  Overview and Tunnel tabs) shows on or off, the trusted proxies, the public runs now, and the
+- **The status** (`status`, `status --json` under `public`, the web panel's top bar and its
+  Overview and Access sections) shows on or off, the trusted proxies, the public runs now, and the
   public requests refused since the switch was last changed (kept in memory only, not in the
   usage history).
 
@@ -1696,7 +1710,7 @@ operator's token, not by the serving gateway.
 ### Recent public addresses
 
 The gateway remembers who came through the tunnel lately, so that you can see it and, if need
-be, block an address at Cloudflare: `model-gateway recent`, the panel's Tunnel tab, `recent` on
+be, block an address at Cloudflare: `model-gateway recent`, the web panel's Access section, `recent` on
 the admin channel.
 
 - **What it is.** A table of the client addresses of the last public requests: the address the
@@ -1723,9 +1737,9 @@ the admin channel.
 Public access goes through Cloudflare, so that is where an address is kept out: before its
 requests reach the tunnel at all. `model-gateway blocked`, `block <address>` and `unblock
 <address>` do it from the command line ([examples](#who-came-through-the-tunnel-and-blocking-an-address-at-cloudflare)),
-the panel's Tunnel tab with `b`, `a` and `u`.
+the web panel's Access section with its Block and Unblock buttons.
 
-- **Who talks to Cloudflare.** The operator's process: the command or the panel, on the
+- **Who talks to Cloudflare.** The operator's process: the command or the web panel, on the
   machine where it runs (with `--remote`, your own machine). The serving gateway never talks to
   Cloudflare and never has the token.
 - **The settings.** `--cloudflare-zone <zone id>` (32 hex digits), `--cloudflare-host <the
@@ -1733,8 +1747,8 @@ the panel's Tunnel tab with `b`, `a` and `u`.
   refused when group or others can read it, like the key file) or, without one, from the
   environment variable `MODEL_GATEWAY_CF_TOKEN`. The token is never taken on the command line.
   All three may stand in [`operator.conf`](#the-operators-config-file). Without them the
-  commands say how to set them, and the panel's Tunnel tab shows the public switch and the
-  recent addresses and says the same in one line.
+  commands say how to set them, and the web panel's Access section shows the public switch and
+  the recent addresses and says the same in one line.
 - **The token** needs one permission, for the one zone: Zone > Zone WAF > Edit. (Cloudflare's
   older IP Access Rules need another permission and are not used.)
 - **The rule.** The gateway keeps exactly one rule of its own among the zone's custom firewall
@@ -1771,8 +1785,8 @@ the panel's Tunnel tab with `b`, `a` and `u`.
     changed; wait and try again.
   - *The rule was changed by hand* (its expression is not one the gateway writes, its action is
     not `block`, or it is switched off): it is shown as it is and not overwritten. `unblock` is
-    refused. `block <address> --overwrite` replaces it, and in the panel a block replaces it
-    after asking twice.
+    refused. `block <address> --overwrite` replaces it, and in the web panel the button
+    "Replace it" does, after asking.
   - *Two rules carry the gateway's description*: neither is touched; delete one in the
     dashboard.
   - *No `curl`*, no network, an answer that is not Cloudflare's: said as that.
@@ -1786,6 +1800,75 @@ the panel's Tunnel tab with `b`, `a` and `u`.
 **Not yet done against Cloudflare itself.** All of this is tested against a zone of the tests'
 own making that answers as Cloudflare's API is documented to answer. The first call to the real
 API is still to be made: begin with `model-gateway blocked`, which only reads.
+
+### Allowing only some addresses at Cloudflare
+
+Beside the block list the gateway can keep an allow list at Cloudflare: `model-gateway allowed`,
+`allow <address>` and `disallow <address>`
+([examples](#who-came-through-the-tunnel-and-blocking-an-address-at-cloudflare)), the web
+panel's Access section with its Allow and Remove buttons (and Allow beside each recent visitor).
+
+- **The rule.** A second rule of the gateway's own among the zone's custom rules, with its own
+  fixed description:
+
+  ```
+  description  model-gateway: only these addresses are let through (managed, do not edit)
+  action       block
+  expression   (http.host eq "gateway.example.org" and not ip.src in {198.51.100.0/24 203.0.113.9})
+  ```
+
+  It refuses every address that is not on it, for the gateway's hostname only.
+- **What it means.** Once it holds an address, every other address is refused at Cloudflare for
+  the hostname, whether Cloudflare Access would let it through (a bypass policy) or not: the
+  zone's custom rules run before Access. The first `allow` says so in its question. Taking out
+  the last address deletes the rule, and its question says that the hostname is then open to
+  every address again, as far as Access, the block list and the keys let it.
+- **The two lists never touch each other.** Each is its own rule, added with POST, changed with
+  PATCH and deleted with DELETE when its list empties; the whole ruleset is never written, and no
+  other rule is read further than its description. An address on both lists is kept out (the
+  block rule wins), and the question says so. "The zone's N other custom rules" counts neither
+  of the gateway's two.
+- **Everything else is as for the block list**: the same addresses and widths, the same limit
+  of some 250 addresses, the same refusals (403, 404, 429), a rule changed by hand shown and not
+  overwritten (`allow <address> --overwrite` replaces it), and what Cloudflare holds read back
+  after each change.
+
+### Cloudflare Access
+
+Public access to the hostname is limited by Cloudflare Access (Zero Trust), not by the gateway:
+an Access application whose domains cover the gateway's paths (`<host>/v1`, `<host>/v1/*`, ...)
+and the policies it has. `model-gateway access` and the web panel's Access section show them, and
+let you choose which of the account's reusable policies the application has
+([examples](#cloudflare-access)).
+
+- **The settings.** The Cloudflare options above and `--cloudflare-account <account id>` (32 hex
+  digits, in the dashboard's URL), or `cloudflare-account` in operator.conf. The token needs
+  Account > Access: Apps and Policies > Read to show them and > Edit to change an application's
+  policies; a 403 says which one is missing.
+- **What is shown.** Every Access application of the account whose domains (`domain`,
+  `self_hosted_domains`, public `destinations`) are for the hostname (or a wildcard that covers
+  it): its name, type, domains, and each policy in order of precedence with its decision
+  (allow, deny, bypass, non_identity), whether it is reusable, and its rules (include, exclude,
+  require: `everyone`, `ip ...`, `country ...`, e-mail domains, groups, service tokens, ...),
+  each listed and counted. Beside them, the account's reusable policies, with how many
+  applications use each. No application covers the hostname: said, as what it means.
+- **What is changed, and nothing else.** `access policies <name|id>... [--app <name|id>]` (in the
+  panel: the boxes, Up and Down, and Save) gives the application exactly those reusable policies,
+  in that order. The application is read (`GET accounts/<account>/access/apps/<id>`), saved whole
+  to `access-app-<id>-<time>.json` beside operator.conf (a file only you can read; its place is
+  said), sent back with `PUT` without the fields Cloudflare sets itself (`id`, `uid`, `aud`,
+  `created_at`, `updated_at`) and with `policies` replaced by the chosen ids and their
+  precedence, and read again to check. No application or policy is ever made or deleted, no
+  policy's rules are edited, and no other application is touched. With several applications for
+  the hostname, `--app` names one.
+- **What is refused or warned of.** An empty list is refused (an application without a policy
+  lets nobody in). The question warns when none of the chosen policies lets anyone in (no bypass
+  or allow policy that includes someone), and when one of them includes everyone: that opens the
+  API to every address, and the keys are then the only guard.
+
+**Not yet done against Cloudflare itself.** The Access calls are tested against an account of the
+tests' own making that answers as Cloudflare's API was seen to answer; the PUT recipe was checked
+by hand against the real API. Begin with `model-gateway access`, which only reads.
 
 ### State directory
 
@@ -1861,7 +1944,7 @@ Draining refuses new runs with 503 while follow-ups of running ones go on.
 
 ### A gateway on another machine (`--remote`)
 
-`--remote [user@]host` makes `tui`, `status`, `usage`, `keys`, `public` and `recent` work on the
+`--remote [user@]host` makes `web`, `status`, `usage`, `keys`, `public` and `recent` work on the
 gateway of another machine, for example from a Windows PC on a gateway on a Linux server
 ([examples](#from-another-machine)).
 
@@ -1877,19 +1960,18 @@ gateway of another machine, for example from a Windows PC on a gateway on a Linu
   either side closes. It refuses to run on a terminal, prints nothing but the protocol on
   standard output, and puts errors on standard error.
 - **One connection for the whole session.** The relay carries request after request, each
-  with a number that its answer carries back, so the panel keeps one ssh session open and a
+  with a number that its answer carries back, so the web panel keeps one ssh session open and a
   slow request (a self-test takes up to two minutes) does not hold up the others. A single
   command (`status --remote`) opens one session for its one request.
-- **No prompts.** `BatchMode` forbids ssh to ask anything, and the panel could not answer for
-  it. A host that wants a password, or whose host key ssh does not know, fails at once, before
-  the panel takes the screen, with what to do: set up a key (`ssh-copy-id`), or connect once by
+- **No prompts.** `BatchMode` forbids ssh to ask anything, and the web panel could not answer
+  for it. A host that wants a password, or whose host key ssh does not know, fails at once, before
+  the web panel starts, with what to do: set up a key (`ssh-copy-id`), or connect once by
   hand to accept the host key. A far side that does not find `model-gateway` says so and names
   `--remote-command`.
-- **When the connection drops** the panel shows `UNREACHABLE` with ssh's last words and
+- **When the connection drops** the web panel shows `UNREACHABLE` with ssh's last words and
   connects again by itself, waiting 1, 2, 4, 8 and then 15 s between tries. When ssh gets
-  there but no gateway runs, it shows `NOT RUNNING`, as on the gateway's own machine. The
-  terminal is given back on every way out.
-- **Versions.** The far gateway may be older or newer than the panel. The panel says so
+  there but no gateway runs, it shows `NOT RUNNING`, as on the gateway's own machine.
+- **Versions.** The far gateway may be older or newer than the panel. The web panel says so
   (`another version` in its first line, and a sentence on the Overview); what an older gateway
   does not know (the recent addresses, the keys commands, `admin-stdio` itself) is said as
   that, not guessed.
@@ -1907,136 +1989,117 @@ The operator's commands read `operator.conf` beside the keys file when it is the
 (`~/.config/model-gateway/operator.conf`, or `%APPDATA%\model-gateway\operator.conf`), or the file
 named with `--config <file>`: one `name = value` per line, `#` for a comment line, options on
 the command line after it and winning. It takes only the options that say where the gateway is
-and how the panel looks: `state-dir`, `keys`, `remote`, `remote-command`, `remote-state-dir`,
+and where Cloudflare is: `state-dir`, `keys`, `remote`, `remote-command`, `remote-state-dir`,
 `ssh-option` (repeatable), `ssh-program`, `cloudflare-zone`, `cloudflare-host`,
-`cloudflare-token-file`, `cloudflare-api`, and `no-color`, `ascii`, `no-mouse` (`true` or
-`false`). Anything else is refused with its line number. `--local` on the command line sets a
+`cloudflare-token-file`, `cloudflare-api` and `cloudflare-account`. (`no-color`, `ascii` and
+`no-mouse`, which the terminal panel took, are read and left aside.) Anything else is refused
+with its line number. The web panel's password file (`web-password`) and the backups of Access
+applications are kept in the same folder. `--local` on the command line sets a
 `remote` in the file aside. (The serving gateway's own `--config` is another file and takes
 other options.)
 
-### The terminal panel
+### The web panel
 
-`model-gateway tui` works in any terminal, over ssh too, on Linux and Windows, in a window of
-80x24 as well as in a wide one. Options: `--state-dir <dir>`, `--keys <path>`, `--remote
-[user@]host` and its options, the Cloudflare options, `--no-color` (also when the environment
-variable `NO_COLOR` is set), `--ascii`, `--no-mouse`.
+`model-gateway web` is the operator's panel in a browser. It is a process of its own, run as the
+operator on the gateway's machine (a systemd user service beside the gateway), that talks to the
+gateway over the admin channel and to Cloudflare with the operator's token, exactly as the
+commands do; the serving gateway never serves it and never holds the token. With `--remote` it
+can also point at a gateway on another machine, through ssh.
 
-**What is always on the screen.** The first line: the gateway's state in a word (`UP` and for
-how long, `DRAINING`, `CONNECTING`, `NOT RUNNING`, `UNREACHABLE`, `REFUSED`), `public ON` or
-`OFF`, the runs in use of those there are, the runs waiting for tool results, and the
-locked-out addresses when there are any. The second line: the tabs, the one in front in
-brackets. Above the last line: what the last action said (a long message takes the lines it
-needs). The last line, or two: the keys that work right now.
+**Setting it up.**
 
-**The keys of every tab:** `1` to `7` go to a tab, Left/Right and `h`/`l` to the one beside it
-(Tab and Shift+Tab too, except on the Tunnel tab, where they switch between its two lists);
-Up/Down, `j`/`k`, PgUp/PgDn, Home/End move in the list in front; Enter shows everything about
-the selected row; `/` filters the list in front; `?` is the help for the tab in front; `q` and
-Ctrl+C quit. Esc closes what is open and clears a filter; it never quits.
+```
+model-gateway web password
+model-gateway web systemd-unit --listen 192.168.1.3:18091 > ~/.config/systemd/user/model-gateway-web.service
+systemctl --user daemon-reload && systemctl --user enable --now model-gateway-web
+journalctl --user -u model-gateway-web -f          # its log: logins, wrong passwords, every change
+```
 
-1. **Overview:** is it healthy, who is using it, is anything stuck, without pressing a key.
-   The service (state, version, pid, address), public access and through which proxies, runs
-   in use and waiting (with the longest wait), locked-out addresses, the keys, requests, runs
-   started, 429s and errors by kind, the requests and errors a minute over the last minute and
-   a bar for each of the last seconds (both from what the panel itself has watched, so they
-   begin when it starts), and every run in progress: id, age, how long it has waited for tool
-   results, whether it came through the tunnel or directly, key, model, route. In a tall window
-   also why runs ended and the runs by model; otherwise `s` shows those counts. `d` drains, `p`
-   switches public access, `E` ends all waiting runs, Enter goes to the Runs tab.
-2. **Runs:** the same runs, to select. `c` cancels the selected run, `e` ends it if it waits
-   for tool results, `E` ends all waiting runs, `d` drains. Enter shows all of a run (protocol,
-   and the numbers of the request that started it: tools, images, messages, the size of the
-   system prompt, streamed or not). `/` filters by id, key, model, route, protocol, `tunnel` or
-   `direct`.
-3. **Keys:** the keys file: id, label, state (live, expires, expired, revoked), made, the key's
-   own limits. `n` makes a key: give a label and optionally the same options as `keys new`.
-   `r` revokes the selected key and `o` rotates it (an expired key is rotated with `keys rotate
-   <label> --expires <days>` on the command line). `R` has the running gateway read the file
-   again. Enter shows all of a key but the key. `/` filters by label, id, state or limits.
-4. **Usage:** the total and one row per key, model, route, day or hour (`g` goes to the next
-   grouping, `G` back). `w` changes the window (the days the totals cover: 1, 7, 14, 30, 90,
-   400). Where the window is narrow the large numbers are short (`7.9M`); Enter shows a row's
-   exact numbers.
-5. **Tunnel:** three parts.
-   - *Public access:* on or off, through which proxies, the public runs now, and Cloudflare in
-     a line: the zone, the hostname, how many addresses are blocked and how many other rules
-     the zone has. `p` switches public access.
-   - *Recent public addresses:* who came through the tunnel, most recent first: the address,
-     its requests, how many were refused for the key, when the last one came, what it showed
-     for a key, and `LOCKED` (locked out by the gateway), `BLOCKED` (at Cloudflare) or `proxy`
-     (the proxy's own address). `b` blocks the selected one at Cloudflare.
-   - *Blocked at Cloudflare:* the addresses of the gateway's rule, read from Cloudflare, and
-     how many of the recent addresses each covers. `u` unblocks the selected one; `a` blocks an
-     address or a CIDR that you type.
-   Tab goes from one list to the other; `/` filters the one in front; `r` reads both again
-   (Cloudflare is otherwise read when the tab is opened and once a minute while it is in
-   front). Without the Cloudflare options the first two parts work and the third says in one
-   line how to set them. See [Blocking addresses at Cloudflare](#blocking-addresses-at-cloudflare).
-6. **Settings:** the live limits; Enter changes the selected one (for new runs). Beside them:
-   whether new runs are taken, the CLI and its login, the CLI's version (`v` asks), the
-   self-test (`t`: a tiny haiku test; `T`: a tool round trip, which also checks the tool use
-   id), the keys file and the state directory. `i` shows the whole config (every limit, the
-   routes, the proxies) and connection snippets for OpenAI clients, Anthropic clients, Claude
-   Code and curl. `d` drains, `p` switches public access, `R` reads the keys file again.
-7. **Log:** the gateway's recent log lines (its last 1000), long lines wrapped. Up/Down scroll
-   (the view stays on its lines while new ones come), `f` follows again, `/` filters. After a
-   restart of the gateway the log starts anew.
+- `web password` asks for the password twice on the terminal (not shown, on Unix) or reads one
+  line from standard input; never from the command line. At least 10 characters. It is kept as
+  an Argon2id hash (19 MiB, 2 passes, a random salt) in `web-password` beside operator.conf, a
+  file only you can read. A running panel takes a new one at the next login; the Settings
+  section changes it too and logs every other session out.
+- `--listen <address:port>` is required: the server's LAN address, like `192.168.1.3:18091`, or
+  `127.0.0.1:18091` for the machine alone. Every address (`0.0.0.0`, `::`) and a public address
+  are refused unless `--listen-any` says that this is meant.
+- It answers only requests whose `Host` is that address; a name you want to use for it
+  (`gateway.lan`) is given with `--allow-host <name>` (repeatable). This keeps a DNS name of
+  someone else's, made to point at the panel, from reaching it from your browser.
+- The gateway it points at, the keys file and Cloudflare come from the usual options and
+  operator.conf: `--state-dir`, `--keys`, `--remote` and its options, the Cloudflare options.
+- `--session-idle <secs>` (default 1800) and `--session-max <secs>` (default 43200): how long a
+  session lives without use and in all.
+- `web systemd-unit <options>` checks the options as the panel does and prints a unit with them
+  in `ExecStart` (paths made absolute), `After=model-gateway.service`.
 
-**Everything that changes something, makes a key, calls the model or changes Cloudflare asks
-first**, in a sentence that says what will happen: cancel, end, drain, the public switch,
-revoke, rotate, a new key, a limit, both self-tests, block and unblock. `y` does it. `n`, Esc
-and Enter do not, so the key that opened a question never answers it yes; any other key leaves
-the question standing. Only `R` (read the keys file again), `v` (the CLI's version) and `r` on
-the Tunnel tab (read again) do not ask; they change nothing.
+**Plain http, on the LAN only.** The panel has no TLS. Its session cookie is therefore not
+`Secure` (a browser would not send a `Secure` cookie over http), and anyone who can read the
+traffic on the LAN could take a session while it lasts. Use it on a network you trust, or reach
+it through WireGuard or an ssh tunnel (`ssh -L 18091:127.0.0.1:18091 me@server` with `--listen
+127.0.0.1:18091`). Never route it through the Cloudflare tunnel: it refuses every request that
+carries a header Cloudflare adds (`cf-connecting-ip`, `cf-ray`, `cf-visitor`, `CDN-Loop:
+cloudflare`, ...).
 
-**The public switch** (`p`) asks `y` like the rest. Switching off while runs that came in
-through the tunnel are still going asks a second question with three answers: `y` switches off
-and cancels them, `n` switches off and lets them finish, Esc leaves public access on; no other
-key answers it. Without a trusted proxy `p` only says that nothing is public.
+**What keeps it to you.**
+- A login gives a session: a random 256-bit id in a cookie that is `HttpOnly`,
+  `SameSite=Strict`, `Path=/`, with a `Max-Age` of the session's time in all. The panel keeps
+  only the SHA-256 of each id, in memory: a restart of the panel logs everyone out. Logout ends
+  the session at once.
+- Five wrong passwords from one address (an IPv6 /64 counts as one) lock it out for five minutes,
+  during which even the right password is refused without being looked at. At most two
+  passwords are hashed at once. Wrong passwords and lockouts are in its log.
+- A change is a `POST` of JSON that must carry the header `x-panel-request: 1` and an `Origin`
+  that is the panel's own address (and, where the browser sends it, `Sec-Fetch-Site:
+  same-origin`). With the `SameSite=Strict` cookie, a page of another site can neither send a
+  change nor read an answer.
+- Every answer has `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
+  'self'; ...; frame-ancestors 'none'` (the panel's own files only, no inline script),
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`. Request bodies are capped at 16 KiB; at most 64 connections, 16 from
+  one address.
+- The page puts nothing the server sends into the page as HTML: every value is set as text.
 
-**Blocking at Cloudflare** asks with the exact change: which rule in which zone, from how many
-addresses to how many, and that the zone's other rules are not touched. When the gateway's rule
-was changed by hand, a block asks twice before it replaces the rule, and shows the expression
-that would be lost. After the change the list is read back from Cloudflare.
+**The page.** Plain HTML, CSS and JavaScript, built into the program, with no build step and
+nothing loaded from elsewhere. It follows the system's light or dark mode, fits a phone (the
+sidebar becomes a menu button), has labels for every field and a visible focus. It asks for the
+status every 3 s, for the log every 3 s while the Log section is open, for the recent visitors
+while Access is open, and reads Cloudflare when Access is opened, after a change, on "Read
+Cloudflare again" and once a minute.
 
-**A new key is shown once**, in a popup over the whole width:
-- the key stands alone on its line, never wrapped or cut, with nothing beside it, so marking
-  the line takes exactly the key. In a terminal narrower than the key (78 columns) the popup
-  says so and keeps the key until the terminal is wide enough;
-- only Enter or Esc closes it, and no key at all in its first second and a half, so a key
-  pressed before it appeared (or Ctrl+C) cannot close it;
-- while it is shown the panel gives the mouse back to the terminal, so the line can be marked
-  with it as in any other program;
-- a second key made meanwhile waits and is shown after the first.
+- **Overview:** the gateway's state, runs in use and waiting, requests, public access, lockouts,
+  keys, its address, the runs in progress, errors by kind, the models; Drain and End all
+  waiting runs.
+- **Runs:** every run (id, age, working or waiting, tunnel or direct, key, model, route, the
+  request in numbers), a filter, and End or Cancel on each.
+- **Keys:** a form for a new key (label, expiry, runs at once, models, routes); the list (id,
+  label, state, made, limits) with Rotate and Revoke; Remove the revoked keys. A new key is shown
+  once in a dialog with a copy button (on plain http the browser may not let the page write to
+  the clipboard; then the key is selected for you to copy).
+- **Usage:** the period (today to 400 days) and the rows (by key, model, route, day, hour).
+- **Access:** the public switch (with a box to also cancel the public runs), the recent visitors
+  (with locked out, blocked by, allowed by or not on the allow list) with Block and Allow, the
+  block list and the allow list at Cloudflare with Unblock and Remove and a field for each, and
+  Cloudflare Access: the hostname's applications with their policies, and the reusable policies
+  to tick and order, with Save.
+- **Log:** the gateway's last log lines, following new ones, with a filter.
+- **Settings:** where the panel points (local or remote, state directory, keys file, Cloudflare
+  zone, hostname and account, where Access backups go), the gateway's config and limits, and the
+  password change.
 
-**When no gateway answers** the panel says which of four things is the matter, on every tab
-that needs the gateway, and goes on asking: `CONNECTING` (no answer yet), `NOT RUNNING` (with
-how to start it), `UNREACHABLE` (ssh does not get to a remote gateway's machine) and `REFUSED`
-(something is there but does not let the panel in: another user's gateway, an admin file that
-others can read). It fills in by itself when the gateway answers. Meanwhile the Keys and Usage
-tabs work from the files (for a gateway on this machine). A gateway of another version than the
-panel is named as one.
+**Every change that cannot simply be undone asks first**, in a dialog with the core's own
+sentence: revoke, rotate, prune, cancel, end, drain, public access off, block, unblock, allow,
+remove from the allow list, and a change of Access policies (with its warnings). No and Escape
+leave it. Public access on, a new key and stopping a drain do not ask.
 
-**Nothing is cut without a sign.** The layout follows the width: facts move to the next line,
-the least important columns of a list give way (Enter shows them), long log lines and messages
-are wrapped, and what still has to be shortened ends in `…` (`~` with `--ascii`). A list that
-is longer than its window says in its bottom border how many rows are above and below.
-
-**Colour means something** (green: as it should be; yellow: look; red: wrong or refused) and
-nothing depends on it: every state is also a word, the selected row has a marker, the tab in
-front stands in brackets, and the list the keys go to has a marker in its title. `--no-color`
-(or `NO_COLOR`) switches colour off; `--ascii` also replaces the box and symbol characters.
-
-**The mouse** works where the terminal reports it: the wheel moves in the list under it, a
-click goes to a tab, selects a row or answers a question by one of its shown choices. Nothing
-needs it. While the panel has the mouse, marking text takes Shift in most terminals;
-`--no-mouse` leaves the mouse to the terminal.
-
-Without `--keys`, the panel manages the file the running gateway uses; when the running gateway
-was started without `--keys`, the Keys tab says that it does not use the file.
-
-`model-gateway check <options>` validates options (and a config file) and prints the config they
-make, without any secret.
+**The JSON API** is the panel's core (`src/panel/`) over HTTP, for whoever wants to script it
+from the same browser session: `GET /api/session`, `/api/location`, `/api/status`, `/api/keys`,
+`/api/usage?days=N`, `/api/recent`, `/api/log?after=N`, `/api/firewall`, `/api/access`; `POST
+/api/login`, `/api/logout`, `/api/password`, `/api/keys`, `/api/keys/revoke`, `/api/keys/rotate`,
+`/api/keys/prune`, `/api/public`, `/api/runs/cancel`, `/api/runs/end`, `/api/drain`,
+`/api/firewall`, `/api/access`. An error is `{"error": {"kind": ..., "message": ...}}`; a change
+that needs confirming answers 409 with kind `confirm` and the question, and is done when sent
+again with `"confirm": true`.
 
 ## Coming from kweb-bridge
 
@@ -2257,22 +2320,30 @@ ssh's place, gets the very arguments ssh would get (and refuses to run unless `B
 the first option) and runs the far side's command, `model-gateway admin-stdio`, on this machine;
 with made-up options it says what ssh says when a login fails or a host key is unknown, prints a
 banner, or drops the connection after a number of lines. The tests drive `status`, the keys
-commands, `public`, `usage` and `recent` through it, the operator's config file, the panel's
-own logic over the relay, and a session that is lost and found again. No ssh connection to any
+commands, `public`, `usage` and `recent` through it, the operator's config file, and a session
+that is lost and found again. No ssh connection to any
 host is made by the tests, and `admin-stdio`'s refusal to run on a terminal is not covered by a
 test (a test has no terminal to give it). `tests/cloudflare.rs` covers the blocking against a
 zone of the tests' own making (`tests/support/cf.rs`): through the `Transport` trait, and
 through the real commands and the system's `curl` against the same zone behind an HTTP server on
 127.0.0.1 (skipped, with a line saying so, where there is no curl). They check that the other
 site's rule stays byte for byte as it was, that the whole ruleset is never written, the 401,
-403, 404 and 429 answers, an empty list deleting the rule and a rule changed by hand. Cloudflare
-itself is never called.
+403, 404 and 429 answers, an empty list deleting the rule and a rule changed by hand, for the
+block list and the allow list and the two side by side. `tests/access.rs` covers Cloudflare
+Access against the same fake account: the view, pages of applications, the one PUT of an
+application's policies after its backup, every refusal and warning, the 403s, and the `access`
+command with curl. Cloudflare itself is never called.
 
-The panel (`src/tui/`) is tested without a terminal: what keys, clicks and answers do to its
-state (`app`), and what every tab draws into ratatui's `TestBackend` at 80x24 and 140x40, in
-colour and with `--no-color --ascii`, with every popup, down to a terminal of one cell.
-`cargo test --lib tui::tests::show -- --ignored --nocapture` prints every tab as text (with
-`SHOW_SIZE=wide` at 140x40, with `SHOW_MORE=1` the popups and the states without a gateway too).
+`tests/panel.rs` drives the panel's core (`src/panel/`) against the real gateway, on this
+machine and through `fake-ssh`, with the fake zone for Cloudflare. `tests/web.rs` runs `model-gateway
+web` as a process: where it may listen, the password and its file, the cookie's flags, the
+refusals (no header, another Origin, `Sec-Fetch-Site`, Cloudflare's headers, another Host), the
+lockout, idle sessions, the password change, the static files and their headers, and the JSON
+API against the gateway and the fake zone. Every test starts the program with APPDATA,
+LOCALAPPDATA, XDG_CONFIG_HOME, XDG_STATE_HOME and HOME moved into a directory that does not exist
+(`tests/support/mod.rs`, `program()`), so no test reads the operator.conf, keys or state of
+whoever runs it. The page's JavaScript is not run by the tests; it was checked by hand in a
+browser against a test gateway.
 
 The Codex CLI has a stand-in of its own, `fake-codex` (`src/bin/fake_codex.rs`), and
 `tests/codex.rs` starts the real gateway with it (and with `fake-claude`, so that one test sees

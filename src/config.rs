@@ -30,6 +30,22 @@ USAGE
     model-gateway keygen                   print a fresh random key (for a --key-file)
     model-gateway systemd-unit [OPTIONS]   print a systemd user unit that serves with them
     model-gateway check [OPTIONS]          check the options and print the config they make
+    model-gateway web --listen <address:port> [--listen-any] [--allow-host <name>]
+                      [--session-idle <secs>] [--session-max <secs>]
+                                           the operator's panel in a browser, on the LAN (plain
+                                           http): overview, runs, keys, usage, access (public
+                                           switch, recent visitors, the lists at Cloudflare,
+                                           Cloudflare Access), log, settings. A process of its
+                                           own, beside the gateway. --listen is one loopback or
+                                           private address; every address or a public one only
+                                           with --listen-any. It refuses whatever comes through
+                                           Cloudflare. Takes the options of status and the
+                                           Cloudflare ones.
+    model-gateway web password             set the panel's password (asked on the terminal, or one
+                                           line on standard input; kept as an Argon2id hash in
+                                           web-password beside operator.conf)
+    model-gateway web systemd-unit --listen <address:port> [options]
+                                           print a systemd user unit that runs the panel
     model-gateway status [--state-dir <dir>] [--json]
     model-gateway usage [--state-dir <dir>] [--days <n>] [--json]
     model-gateway public [status | on | off [--cancel]] [--state-dir <dir>]
@@ -62,7 +78,24 @@ USAGE
                                            --cloudflare-token-file <file> (or the variable
                                            MODEL_GATEWAY_CF_TOKEN); the call is made from this
                                            machine with the system's curl.
-    Options of status, usage, keys, public and recent:
+    model-gateway allowed [--json]         the gateway's allow list at Cloudflare
+    model-gateway allow <address> [--yes] [--overwrite]
+    model-gateway disallow <address> [--yes]
+                                           a second rule of the gateway's own: once it holds an
+                                           address, every address not on it is refused at
+                                           Cloudflare for the hostname, whatever Cloudflare Access
+                                           says (custom rules run before Access). The two rules
+                                           never touch each other or any other rule.
+    model-gateway access [--json]          the Cloudflare Access applications of the hostname,
+                                           their policies, and the account's reusable policies
+    model-gateway access policies <name|id>... [--app <name|id>] [--yes]
+                                           give the hostname's Access application exactly these
+                                           reusable policies, in this order. Only its list of
+                                           policies is written, after it is saved to a backup
+                                           file beside operator.conf; it says what will change
+                                           and asks. They need --cloudflare-account <account id>
+                                           beside the options above.
+    Options of web, status, usage, keys, public and recent:
       --remote <[user@]host>               the gateway on another machine, through ssh (key
                                            authentication; it never asks). Nothing is opened to
                                            the network: ssh runs `model-gateway admin-stdio`
@@ -76,8 +109,9 @@ USAGE
       --local                              this machine's gateway, whatever the config file says
       --config <file>                      the operator's config file [default: operator.conf
                                            beside the keys file, when it is there]: these
-                                           options and the Cloudflare ones, one `name = value`
-                                           per line
+                                           options and the Cloudflare ones (cloudflare-zone,
+                                           cloudflare-host, cloudflare-token-file,
+                                           cloudflare-account), one `name = value` per line
     model-gateway admin-stdio [--state-dir <dir>]
                                            the far end of --remote: relays the admin channel on
                                            standard input and output; not run from a terminal
