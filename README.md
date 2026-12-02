@@ -790,7 +790,9 @@ request, wherever it stands, joined as the CLI gets them; it goes to the CLI in 
 model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 1000 tool rounds per run, 30 minutes for the app's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
-run, 64 connections per listener, 30 s without a byte while a request body arrives (a slow line
+run, 64 connections at once on the app-facing listener (on the tool endpoint as many as every
+run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,
+times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives (a slow line
 may take longer in all), the bodies being read at once at most one largest body per run and one
 more (429 beyond that), and one line of the CLI's output at most twice the body limit (16 MiB at
 least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are

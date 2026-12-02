@@ -956,6 +956,11 @@ impl<R: tokio::io::AsyncBufRead + Unpin> LineReader<R> {
 /// Most `tools/call` requests held at once: twice the calls a turn may have, and at least this.
 const HELD_MIN: usize = 32;
 
+/// The `tools/call` requests one run may hold open at once, with this many calls allowed a turn.
+pub fn held_calls(max_calls: usize) -> usize {
+    max_calls.saturating_mul(2).max(HELD_MIN)
+}
+
 struct Actor {
     state: Arc<State>,
     limits: Limits,
@@ -1305,7 +1310,7 @@ impl Actor {
             let _ = call.reply.send(reply);
             return;
         }
-        if self.held.len() >= self.limits.max_calls.saturating_mul(2).max(HELD_MIN) {
+        if self.held.len() >= held_calls(self.limits.max_calls) {
             let _ = call.reply.send(ToolReply::error("too many calls are waiting"));
             return;
         }

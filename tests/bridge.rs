@@ -2464,3 +2464,26 @@ fn a_keyless_bridge_refuses_web_pages_and_foreign_hosts() {
         format!("Host: bridge.example.org\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {KEY}\r\n");
     assert_eq!(request_with(keyed.addr, "GET", "/v1/models", &headers, None).status, 200);
 }
+
+/// The tool endpoint has room for the calls every run may hold: connections that sit on it (as
+/// the held calls of other runs do, more than the 64 the listener once took in all) do not keep
+/// a new run's CLI from reaching it.
+#[test]
+fn held_connections_on_the_tool_endpoint_do_not_shut_out_a_run() {
+    let bridge = tool_bridge(&[]);
+    let log = bridge.log();
+    let port = log.split("tool endpoint on 127.0.0.1:").nth(1).and_then(|rest| rest.split(' ').next()).unwrap();
+    let endpoint: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let held: Vec<std::net::TcpStream> = (0..100).map(|_| std::net::TcpStream::connect(endpoint).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let first = vec![user("Find my invoices")];
+    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let calls = calls_of_whole(&resp.json());
+    assert_eq!(calls.len(), 2, "{}", resp.body);
+    let resp = bridge.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
+    assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
+    assert_eq!(bridge.records()[0]["handshake"], json!([200, 200, 202, 405]));
+    drop(held);
+    bridge.assert_no_cli_left();
+}

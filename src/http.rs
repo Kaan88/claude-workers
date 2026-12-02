@@ -9,6 +9,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -21,12 +22,21 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch};
 
 use crate::log;
 
-/// Open connections at most, per listener.
-const MAX_CONNECTIONS: usize = 64;
+/// Open connections at most on the app-facing listener.
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// One open connection's place among a listener's; given back when dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct LogInfo {
     /// The key label the request was let in with.
@@ -161,13 +171,19 @@ pub fn logged(
     resp
 }
 
-/// Serves HTTP/1.1 on `listener` until `shutdown` turns true.
-pub async fn serve<F, Fut>(listener: TcpListener, mut shutdown: watch::Receiver<bool>, handler: F)
-where
+/// Serves HTTP/1.1 on `listener` until `shutdown` turns true. `places`: how many connections
+/// may be open at once, asked at each new connection (the tool endpoint's number follows the
+/// limits as they are changed); one over that is closed at once.
+pub async fn serve<F, Fut>(
+    listener: TcpListener,
+    mut shutdown: watch::Receiver<bool>,
+    places: impl Fn() -> usize,
+    handler: F,
+) where
     F: Fn(SocketAddr, Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<Body>> + Send + 'static,
 {
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let open = Arc::new(AtomicUsize::new(0));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -178,10 +194,13 @@ where
                         continue;
                     }
                 };
-                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                // Only this loop adds to the count, so the look and the taking are one step.
+                if open.load(Ordering::SeqCst) >= places() {
                     drop(stream);
                     continue;
-                };
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let place = Place(open.clone());
                 let handler = handler.clone();
                 let service = service_fn(move |req| {
                     let handler = handler.clone();
@@ -200,7 +219,7 @@ where
                             let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
                         }
                     }
-                    drop(permit);
+                    drop(place);
                 });
             }
             _ = shutdown.changed() => break,

@@ -997,6 +997,17 @@ pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
     (max_body.div_ceil(1024)).saturating_mul(max_runs.saturating_add(1)).min(Semaphore::MAX_PERMITS)
 }
 
+/// The connections the tool endpoint takes at once. Every `tools/call` a run holds while it
+/// waits for the app keeps its connection, so each run that may exist needs room for all the
+/// calls it may hold, and a few more for the CLI's start (`initialize`, `tools/list`); on top,
+/// some for connections that have not yet shown a run's secret. With fewer places the waiting
+/// calls of some runs would keep the CLI of another from reaching the endpoint at all.
+pub fn mcp_places(limits: &crate::config::Limits) -> usize {
+    const START: usize = 4;
+    const STRANGERS: usize = 64;
+    run::held_calls(limits.max_calls).saturating_add(START).saturating_mul(limits.max_runs).saturating_add(STRANGERS)
+}
+
 /// Runs the bridge until Ctrl+C or SIGTERM.
 pub async fn run(config: Config) -> Result<(), String> {
     let public = TcpListener::bind(SocketAddr::new(config.host, config.port))
@@ -1097,9 +1108,22 @@ pub async fn run(config: Config) -> Result<(), String> {
     tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
 
     let s = state.clone();
-    let api = tokio::spawn(http::serve(public, stop_rx.clone(), move |peer, req| handle(s.clone(), peer, req)));
+    let api = tokio::spawn(http::serve(
+        public,
+        stop_rx.clone(),
+        || http::MAX_CONNECTIONS,
+        move |peer, req| handle(s.clone(), peer, req),
+    ));
     let s = state.clone();
-    let tools = tokio::spawn(http::serve(mcp, stop_rx, move |peer, req| crate::mcp::handle(s.clone(), peer, req)));
+    // The limits as they are now, and never fewer places than there were: a run keeps the limits
+    // it started with, so the calls it holds are not counted by a limit that was lowered since.
+    let (limits_of, most) = (state.clone(), std::sync::atomic::AtomicUsize::new(0));
+    let mcp_room = move || {
+        let now = mcp_places(&limits_of.limits());
+        most.fetch_max(now, std::sync::atomic::Ordering::Relaxed).max(now)
+    };
+    let tools =
+        tokio::spawn(http::serve(mcp, stop_rx, mcp_room, move |peer, req| crate::mcp::handle(s.clone(), peer, req)));
 
     wait_for_signal().await;
     log::line(format_args!("shutting down"));
@@ -1176,5 +1200,25 @@ async fn wait_for_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tool_endpoint_has_room_for_every_run() {
+        let mut limits = crate::state::tests::config().limits;
+        // 8 runs that each hold up to 128 calls (twice the 64 of a turn) and start up, and strangers.
+        assert_eq!((limits.max_runs, limits.max_calls), (8, 64));
+        assert_eq!(mcp_places(&limits), 8 * (128 + 4) + 64);
+        limits.max_calls = 8;
+        assert_eq!(mcp_places(&limits), 8 * (32 + 4) + 64, "a run may always hold 32");
+        limits.max_runs = 1024;
+        limits.max_calls = 64;
+        assert_eq!(mcp_places(&limits), 1024 * 132 + 64);
+        limits.max_runs = usize::MAX;
+        assert_eq!(mcp_places(&limits), usize::MAX, "no overflow");
     }
 }
