@@ -347,3 +347,117 @@ fn the_far_end_prints_only_the_protocol() {
     }
     let _ = std::fs::remove_dir_all(state);
 }
+
+/// The panel's own logic over the relay: what its keys ask for is carried out by the far gateway,
+/// and what comes back is taken in, as in the real loop (which only adds the terminal).
+#[test]
+fn the_panel_works_over_the_relay() {
+    use model_gateway::tui::app::{App, Conn, Key, Level, Mode, KEYS, TUNNEL};
+    use model_gateway::tui::work::{work, Backend, Job};
+    use std::sync::Arc;
+    let files = unique_dir();
+    let (gateway, keys, state) = start(&files);
+    let backend = |options: &[&str]| Backend {
+        link: Arc::new(Link::remote(remote(&state, options))),
+        state_dir: None,
+        keys_path: PathBuf::new(),
+        cloudflare: None,
+        transport: Arc::new(model_gateway::cloudflare::Curl::default()),
+    };
+    // Every job the panel asks for is done, and what it asks for in turn, until it asks for nothing.
+    fn pump(app: &mut App, backend: &Backend, mut jobs: Vec<Job>) {
+        while let Some(job) = jobs.pop() {
+            jobs.extend(app.apply(work(backend, job)));
+        }
+    }
+    let press = |app: &mut App, backend: &Backend, text: &str| {
+        for c in text.chars() {
+            let jobs = app.on_key(if c == '\n' { Key::Enter } else { Key::Char(c) });
+            pump(app, backend, jobs);
+        }
+    };
+    let b = backend(&[]);
+    let mut app = App { remote: Some("me@far.example".into()), hold: Duration::ZERO, ..App::default() };
+    assert_eq!(app.conn, Conn::Connecting);
+    let jobs = app.poll(true);
+    pump(&mut app, &b, jobs);
+    assert!(app.up(), "{:?}", app.conn);
+    assert_eq!(app.status["pid"], gateway.pid());
+    assert!(app.version_note().is_none(), "the far side is this version");
+    let jobs = app.poll(true);
+    pump(&mut app, &b, jobs);
+    assert!(app.usage_live && app.keys.is_empty() && app.keys_error.is_none());
+    assert!(app.logs.iter().any(|(_, line)| line.contains("listening on")), "the far gateway's log");
+
+    // A key is made on the far gateway and shown here once.
+    press(&mut app, &b, "3ntablet --max-runs 1\ny");
+    let Mode::Shown(secret, label) = &app.mode else { panic!("no key shown: {:?} {:?}", app.mode, app.message) };
+    assert_eq!(label, "tablet");
+    let tablet = secret.expose().to_string();
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 200);
+    assert!(std::fs::read_to_string(&keys).unwrap().contains("\"tablet\""), "in the far gateway's own file");
+    press(&mut app, &b, "\n");
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!((app.tab, app.keys.len(), app.keys[0].label.as_str()), (KEYS, 1, "tablet"));
+    // Rotated, then revoked, from here.
+    press(&mut app, &b, "oy");
+    let Mode::Shown(rotated, _) = &app.mode else { panic!("no rotated key: {:?}", app.message) };
+    let rotated = rotated.expose().to_string();
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 401);
+    assert_eq!(gateway.chat(Some(&rotated), &hello()).status, 200);
+    press(&mut app, &b, "\n");
+    // The list holds the old key (revoked) and the new one; the new one is revoked.
+    let live = app.keys.iter().position(|k| k.live()).unwrap();
+    app.key_sel = live;
+    press(&mut app, &b, "ry");
+    assert_eq!(app.message, Some(("revoked tablet; its next request is refused".to_string(), Level::Good)));
+    assert_eq!(gateway.chat(Some(&rotated), &hello()).status, 401);
+    assert!(app.keys.iter().all(|k| !k.live()));
+
+    // The public switch and the recent addresses.
+    press(&mut app, &b, "5py");
+    assert_eq!(app.tab, TUNNEL);
+    assert_eq!(app.status["public"]["on"], false);
+    assert!(app.message.as_ref().unwrap().0.starts_with("public access OFF"));
+    assert_eq!(app.recent["configured"], true);
+    press(&mut app, &b, "py");
+    assert_eq!(app.status["public"]["on"], true);
+    // Blocking is not set up on this side: said, and nothing is asked of Cloudflare.
+    press(&mut app, &b, "a");
+    assert!(matches!(app.mode, Mode::Normal) && app.message.as_ref().unwrap().0.contains("--cloudflare-zone"));
+
+    // The far gateway stops: ssh still gets there, and the panel says that the gateway is not running.
+    gateway.stop();
+    let jobs = app.poll(false);
+    pump(&mut app, &b, jobs);
+    assert!(matches!(app.conn, Conn::NotRunning(_)), "{:?}", app.conn);
+    let (gateway, _, _) = start(&files);
+    let jobs = app.poll(false);
+    pump(&mut app, &b, jobs);
+    assert!(app.up() && app.logs.len() < 20, "another gateway, and its log from the start");
+
+    // The connection itself drops (after the hello and one answer): unreachable, then up again by itself.
+    let dropping = backend(&["FakeDieAfter=2"]);
+    let mut app = App { remote: Some("me@far.example".into()), ..App::default() };
+    let ask = |app: &mut App| {
+        app.waiting.clear();
+        let jobs = app.poll(false);
+        let status: Vec<Job> =
+            jobs.into_iter().filter(|j| matches!(j, Job::Admin(model_gateway::tui::work::Tag::Status, _))).collect();
+        pump(app, &dropping, status);
+    };
+    ask(&mut app);
+    assert!(app.up());
+    ask(&mut app);
+    assert!(matches!(&app.conn, Conn::Unreachable(why) if why.contains("was lost")), "{:?}", app.conn);
+    ask(&mut app);
+    assert!(matches!(&app.conn, Conn::Unreachable(why) if why.contains("trying again in")), "{:?}", app.conn);
+    let start_at = Instant::now();
+    while !app.up() {
+        assert!(start_at.elapsed() < Duration::from_secs(20), "{:?}", app.conn);
+        std::thread::sleep(Duration::from_millis(200));
+        ask(&mut app);
+    }
+    gateway.stop();
+    let _ = std::fs::remove_dir_all(files);
+}
