@@ -1079,6 +1079,19 @@ pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
     (max_body.div_ceil(1024)).saturating_mul(max_runs.saturating_add(1)).min(Semaphore::MAX_PERMITS)
 }
 
+/// The connections one address may have open on the app-facing listener at once: half of the
+/// places there are. A connection that says nothing keeps its place for the 10 s a request's
+/// head may take, so without a share one address that keeps opening them holds every place and
+/// nobody else gets in. This machine and the trusted proxies, through which everyone else's
+/// connections come, may have them all.
+fn address_share(ip: IpAddr, trusted: &[IpAddr]) -> usize {
+    if auth::canonical(ip).is_loopback() || auth::is_trusted(ip, trusted) {
+        http::MAX_CONNECTIONS
+    } else {
+        http::MAX_CONNECTIONS / 2
+    }
+}
+
 /// The connections the tool endpoint takes at once. Every `tools/call` a run holds while it
 /// waits for the app keeps its connection, so each run that may exist needs room for all the
 /// calls it may hold, and a few more for the CLI's start (`initialize`, `tools/list`); on top,
@@ -1219,16 +1232,21 @@ pub async fn run(config: Config) -> Result<(), String> {
     let api = tokio::spawn(http::serve(
         public,
         stop_rx.clone(),
-        || http::MAX_CONNECTIONS,
+        {
+            let trusted = state.config.trusted_proxies.clone();
+            move |ip| (http::MAX_CONNECTIONS, address_share(ip, &trusted))
+        },
         move |peer, req| handle(s.clone(), peer, req),
     ));
     let s = state.clone();
     // The limits as they are now, and never fewer places than there were: a run keeps the limits
     // it started with, so the calls it holds are not counted by a limit that was lowered since.
     let (limits_of, most) = (state.clone(), std::sync::atomic::AtomicUsize::new(0));
-    let mcp_room = move || {
+    // Every peer of the tool endpoint is this machine: there is no share of one address.
+    let mcp_room = move |_| {
         let now = mcp_places(&limits_of.limits());
-        most.fetch_max(now, std::sync::atomic::Ordering::Relaxed).max(now)
+        let all = most.fetch_max(now, std::sync::atomic::Ordering::Relaxed).max(now);
+        (all, all)
     };
     let tools =
         tokio::spawn(http::serve(mcp, stop_rx, mcp_room, move |peer, req| crate::mcp::handle(s.clone(), peer, req)));
@@ -1342,6 +1360,18 @@ mod tests {
         assert!(KeyShare::take(&state, "abc", 600, 1000).is_some());
         drop(second);
         assert!(state.body_shares.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_address_has_a_share_of_the_connections_unless_it_carries_everyones() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let trusted = [ip("172.21.0.2")];
+        for one in ["192.168.1.20", "203.0.113.9", "2001:db8::1", "172.21.0.3"] {
+            assert_eq!(address_share(ip(one), &trusted), 32, "{one}");
+        }
+        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.21.0.2", "::ffff:172.21.0.2"] {
+            assert_eq!(address_share(ip(all), &trusted), 64, "{all}");
+        }
     }
 
     #[test]

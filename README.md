@@ -819,7 +819,9 @@ per model turn, 1 MiB of arguments per tool call (a call of the model's with mor
 arguments are not one JSON object, ends the answer with an error: it is never passed on with
 empty arguments), 1000 tool rounds per run, 30 minutes for the app's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
-run, 64 connections at once on the app-facing listener (on the tool endpoint as many as every
+run, 64 connections at once on the app-facing listener, at most 32 of them from one address
+(an IPv6 /64 counts as one address; this machine and a `--trusted-proxy` may have all 64, and
+a connection that sends no request is closed after 10 s) (on the tool endpoint as many as every
 run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,
 times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives, and
 in all 30 s and a second for every 32 KiB of the size it declares (of `--max-body` when it

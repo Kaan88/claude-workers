@@ -120,7 +120,7 @@ pub fn unnamed_proxy_seen(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr])
 
 /// What the lockout counts as one client: an IPv4 address, or an IPv6 /64 (one customer line
 /// holds a whole /64, so counting single IPv6 addresses would count nothing).
-fn bucket(ip: IpAddr) -> IpAddr {
+pub fn bucket(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
         IpAddr::V6(v6) => {
             let s = v6.segments();

@@ -5,12 +5,12 @@
 //! routes and needs no extractors or middleware, so axum would add tower, matchit and their
 //! dependencies for nothing. hyper is the HTTP implementation either way.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -29,12 +29,45 @@ use crate::log;
 /// Open connections at most on the app-facing listener.
 pub const MAX_CONNECTIONS: usize = 64;
 
+/// The open connections of a listener: in all, and from each address (an IPv6 /64 is one).
+#[derive(Debug, Default)]
+struct Open {
+    all: usize,
+    by_address: HashMap<IpAddr, usize>,
+}
+
 /// One open connection's place among a listener's; given back when dropped.
-struct Place(Arc<AtomicUsize>);
+struct Place {
+    open: Arc<Mutex<Open>>,
+    address: IpAddr,
+}
+
+impl Place {
+    /// A place for a connection from `peer`, if fewer than `all` are open and fewer than
+    /// `each` from its address.
+    fn take(open: &Arc<Mutex<Open>>, peer: IpAddr, (all, each): (usize, usize)) -> Option<Place> {
+        let address = crate::auth::bucket(peer);
+        let mut counts = open.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = counts.by_address.get(&address).copied().unwrap_or(0);
+        if counts.all >= all || mine >= each {
+            return None;
+        }
+        counts.all += 1;
+        counts.by_address.insert(address, mine + 1);
+        Some(Place { open: open.clone(), address })
+    }
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut counts = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        counts.all = counts.all.saturating_sub(1);
+        match counts.by_address.get_mut(&self.address) {
+            Some(mine) if *mine > 1 => *mine -= 1,
+            _ => {
+                counts.by_address.remove(&self.address);
+            }
+        }
     }
 }
 
@@ -172,18 +205,19 @@ pub fn logged(
 }
 
 /// Serves HTTP/1.1 on `listener` until `shutdown` turns true. `places`: how many connections
-/// may be open at once, asked at each new connection (the tool endpoint's number follows the
-/// limits as they are changed); one over that is closed at once.
+/// may be open at once, in all and from the address of the one that just came, asked at each
+/// new connection (the tool endpoint's number follows the limits as they are changed); one over
+/// either is closed at once.
 pub async fn serve<F, Fut>(
     listener: TcpListener,
     mut shutdown: watch::Receiver<bool>,
-    places: impl Fn() -> usize,
+    places: impl Fn(IpAddr) -> (usize, usize),
     handler: F,
 ) where
     F: Fn(SocketAddr, Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<Body>> + Send + 'static,
 {
-    let open = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(Mutex::new(Open::default()));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -194,13 +228,10 @@ pub async fn serve<F, Fut>(
                         continue;
                     }
                 };
-                // Only this loop adds to the count, so the look and the taking are one step.
-                if open.load(Ordering::SeqCst) >= places() {
+                let Some(place) = Place::take(&open, peer.ip(), places(peer.ip())) else {
                     drop(stream);
                     continue;
-                }
-                open.fetch_add(1, Ordering::SeqCst);
-                let place = Place(open.clone());
+                };
                 let handler = handler.clone();
                 let service = service_fn(move |req| {
                     let handler = handler.clone();
@@ -224,5 +255,35 @@ pub async fn serve<F, Fut>(
             }
             _ = shutdown.changed() => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_address_cannot_take_every_place_of_a_listener() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let open = Arc::new(Mutex::new(Open::default()));
+        let limits = (6, 3);
+        // One address gets its share and no more, however many places are free.
+        let mut held: Vec<Place> =
+            (0..3).map(|_| Place::take(&open, ip("192.168.1.20"), limits).expect("room")).collect();
+        assert!(Place::take(&open, ip("192.168.1.20"), limits).is_none());
+        assert!(Place::take(&open, ip("::ffff:192.168.1.20"), limits).is_none(), "the same address inside IPv6");
+        // Others still get in, an IPv6 /64 counting as one address, until all places are taken.
+        held.extend((0..2).map(|_| Place::take(&open, ip("2001:db8:1:2::1"), limits).expect("room")));
+        held.push(Place::take(&open, ip("2001:db8:1:2:ffff::9"), limits).expect("room"));
+        assert!(Place::take(&open, ip("2001:db8:1:2::7"), limits).is_none(), "its /64 has its share");
+        assert!(Place::take(&open, ip("10.0.0.1"), limits).is_none(), "and all six are taken");
+        // An address that may have every place (this machine, a proxy) is held only by the total.
+        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6)).is_none());
+        held.truncate(3);
+        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6)).is_some());
+        // Places come back with their connections, and nothing is remembered of an address.
+        held.clear();
+        let counts = open.lock().unwrap();
+        assert!(counts.all == 0 && counts.by_address.is_empty(), "{counts:?}");
     }
 }
