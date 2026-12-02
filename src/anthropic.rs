@@ -179,8 +179,9 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
     Ok(tools)
 }
 
-/// Reads and checks a Messages request. `models` is the allow-list. Sampling settings, `thinking`
-/// and `metadata` are accepted and not used: the CLI decides those.
+/// Reads and checks a Messages request. `models` is the allow-list. Sampling settings and
+/// `metadata` are accepted and not used: the CLI decides those. `thinking` is read for
+/// `--thinking request` and never refused, whatever it holds.
 pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
     let body = openai::json_body(body, limits)?;
     if !body.is_object() {
@@ -261,6 +262,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         stream,
         tools,
         effort,
+        thinking: openai::thinking_of(body.get("thinking")),
         max_tokens,
         stop,
         format,

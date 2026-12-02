@@ -139,7 +139,8 @@ pub fn check_text(c: &crate::config::Config) -> String {
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
          \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
          \x20             followup-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
-         client note   {}\n",
+         client note   {}\n\
+         thinking      {}\n",
         c.host,
         c.port,
         if c.mcp_port == 0 { "any port".to_string() } else { c.mcp_port.to_string() },
@@ -181,6 +182,12 @@ pub fn check_text(c: &crate::config::Config) -> String {
             "on (requests with tools are told that the tools run on the client's machine)"
         } else {
             "off"
+        },
+        match l.thinking {
+            crate::config::ThinkingMode::Request => {
+                "request (a Claude run thinks when its request asks for thinking or for an effort above low)"
+            }
+            crate::config::ThinkingMode::Always => "always (the Claude CLI thinks before every answer)",
         },
     )
 }

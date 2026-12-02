@@ -135,6 +135,7 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
             "CLAUDE_CONFIG_DIR",
             "MCP_TOOL_TIMEOUT",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "MAX_THINKING_TOKENS",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "KWEB_MCP_SECRET",
         ] {
@@ -200,6 +201,12 @@ fn whole_messages_stream_one_at_a_time_and_another_model_still_runs_claude() {
     let claude: Vec<&Value> = records.iter().filter(|r| r["cli"] != "codex").collect();
     assert_eq!(claude.len(), 1);
     assert!(claude[0]["args"].as_array().unwrap().iter().any(|a| a == "--tools"));
+    // `--thinking request` is for the Claude CLI alone: its run, which asked for no thinking,
+    // has the variable, and no Codex run has it, though none of them asked either.
+    assert_eq!(claude[0]["max_thinking_tokens"], "0");
+    for codex in records.iter().filter(|r| r["cli"] == "codex") {
+        assert!(!env_of(codex).contains(&"MAX_THINKING_TOKENS".to_string()), "{codex}");
+    }
     bridge.assert_no_cli_left();
 }
 

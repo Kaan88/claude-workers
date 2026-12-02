@@ -479,6 +479,32 @@ pub struct ToolOut {
     pub images: Vec<Image>,
 }
 
+/// A request's own word on thinking: the Messages API's `thinking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    /// `{"type": "disabled"}`.
+    Off,
+    /// `enabled` (with its `budget_tokens`, when that is a number the CLI can be given) or
+    /// `adaptive`; also a `thinking` the bridge cannot read, which is taken as asking.
+    On(Option<u32>),
+}
+
+/// The largest `budget_tokens` passed on: the CLI reads at most nine digits there.
+const MAX_THINKING_BUDGET: u32 = 999_999_999;
+
+/// Reads the Messages API's `thinking`. None: the request does not say (absent or null).
+pub fn thinking_of(value: Option<&Value>) -> Option<Thinking> {
+    let value = value.filter(|v| !v.is_null())?;
+    Some(match value.get("type").and_then(Value::as_str) {
+        Some("disabled") => Thinking::Off,
+        Some("enabled") => {
+            let budget = value.get("budget_tokens").and_then(Value::as_u64);
+            Thinking::On(budget.and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=MAX_THINKING_BUDGET).contains(n)))
+        }
+        _ => Thinking::On(None),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub model: String,
@@ -487,6 +513,8 @@ pub struct ChatRequest {
     pub tools: Vec<ToolDef>,
     /// One of [`EFFORTS`], when the request names one.
     pub effort: Option<String>,
+    /// What the request says about thinking (the Messages API's `thinking`), when it says it.
+    pub thinking: Option<Thinking>,
     /// OpenAI `stream_options.include_usage`: a last chunk with the usage.
     pub include_usage: bool,
     /// The most output tokens of each model turn (the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`); a
@@ -567,6 +595,7 @@ impl ChatRequest {
             messages,
             tools: Vec::new(),
             effort: None,
+            thinking: None,
             include_usage: false,
             max_tokens: None,
             stop: Vec::new(),

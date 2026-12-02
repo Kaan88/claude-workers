@@ -174,6 +174,15 @@ OPTIONS
                                 that the tools run on the client's machine, whose system is
                                 unknown. off adds nothing. A request without tools never gets
                                 it [default: on]
+    --thinking <request|always> whether the Claude CLI's model thinks before it answers. With
+                                request it does when the request asks: an Anthropic `thinking`
+                                of type enabled or adaptive, or an effort above low
+                                (output_config.effort, reasoning_effort, reasoning.effort), or
+                                the bridge's own --effort when the request names none. Any
+                                other run gets MAX_THINKING_TOKENS=0, which switches thinking
+                                off on the models where the CLI can. always sets nothing: the
+                                CLI thinks before every answer. Codex runs are not touched
+                                [default: request]
     --followup-timeout <secs>   how long a run waits for the app's tool results, and how long
                                 it waits for a streaming client that has stopped reading
                                 [default: 1800]
@@ -245,11 +254,33 @@ pub struct Limits {
     /// Whether a request that offers tools gets [`crate::openai::CLIENT_NOTE`] in its system
     /// prompt. Not a bound, but set and changed like one.
     pub client_note: bool,
+    /// Whether a Claude run thinks only when its request asks (see [`crate::cli::thinking_tokens`]).
+    /// Not a bound either.
+    pub thinking: ThinkingMode,
     pub followup_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
     pub lockout: Duration,
     pub heartbeat: Duration,
+}
+
+/// `--thinking`: when the Claude CLI's model thinks before it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingMode {
+    /// Only when the request asks for it.
+    #[default]
+    Request,
+    /// Before every answer, as the CLI does by itself: the bridge sets nothing.
+    Always,
+}
+
+impl ThinkingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThinkingMode::Request => "request",
+            ThinkingMode::Always => "always",
+        }
+    }
 }
 
 /// The largest value each numeric option takes: far beyond any real use, and small enough that
@@ -274,6 +305,7 @@ impl Default for Limits {
             output_tokens: 128_000,
             ignore_max_tokens_from: 32_000,
             client_note: true,
+            thinking: ThinkingMode::Request,
             followup_timeout: Duration::from_secs(1800),
             run_timeout: Duration::from_secs(10800),
             auth_failures: 5,
@@ -697,7 +729,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
 }
 
 /// The flags that set a limit.
-pub const LIMIT_FLAGS: [&str; 18] = [
+pub const LIMIT_FLAGS: [&str; 19] = [
     "--max-runs",
     "--max-body",
     "--max-messages",
@@ -711,6 +743,7 @@ pub const LIMIT_FLAGS: [&str; 18] = [
     "--output-tokens",
     "--ignore-max-tokens-from",
     "--client-note",
+    "--thinking",
     "--followup-timeout",
     "--run-timeout",
     "--auth-failures",
@@ -745,6 +778,13 @@ pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), S
                 Some("on" | "true" | "yes" | "1") => true,
                 Some("off" | "false" | "no" | "0") => false,
                 _ => return Err("--client-note is on or off".into()),
+            }
+        }
+        "--thinking" => {
+            limits.thinking = match v.to_str() {
+                Some("request") => ThinkingMode::Request,
+                Some("always") => ThinkingMode::Always,
+                _ => return Err("--thinking is request or always".into()),
             }
         }
         "--followup-timeout" => limits.followup_timeout = secs(v, "--followup-timeout")?,
@@ -881,6 +921,15 @@ mod tests {
         assert_eq!(
             apply_limit(&mut limits, "--client-note", "maybe".into()).unwrap_err(),
             "--client-note is on or off"
+        );
+        assert_eq!(cfg.limits.thinking, ThinkingMode::Request, "thinking follows the request unless told otherwise");
+        assert_eq!(serve(&["--thinking", "always"], &no_env).limits.thinking, ThinkingMode::Always);
+        apply_limit(&mut limits, "--thinking", "always".into()).unwrap();
+        apply_limit(&mut limits, "--thinking", "request".into()).unwrap();
+        assert_eq!(limits.thinking.as_str(), "request");
+        assert_eq!(
+            apply_limit(&mut limits, "--thinking", "never".into()).unwrap_err(),
+            "--thinking is request or always"
         );
         assert!(cfg.cors_origins.is_empty());
         let cfg = serve(
@@ -1019,12 +1068,13 @@ mod tests {
         let file = temp_file(
             "cfg",
             "# the bridge\nport = 18091\nmodel = claude-haiku-5-5\neffort = low\nallow-public = false\n\
-             max-runs = 3\n",
+             max-runs = 3\nthinking = always\n",
         );
         let path = file.to_str().unwrap();
         let cfg = serve(&["--config", path, "--port", "18092"], &no_env);
         assert_eq!(cfg.port, 18092);
         assert_eq!(cfg.limits.max_runs, 3);
+        assert_eq!(cfg.limits.thinking, ThinkingMode::Always);
         assert_eq!(cfg.effort.as_deref(), Some("low"));
         assert!(cfg.models.contains(&"claude-haiku-5-5".to_string()));
         let _ = std::fs::remove_file(file);

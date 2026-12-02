@@ -2675,6 +2675,123 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
     assert!(code != Some(0) && said.contains("--client-note is on or off"), "{said}");
 }
 
+/// What a route's request for `marker` looks like, with `extra` laid over it.
+fn thinking_request(route: &str, marker: &str, extra: &Value) -> (&'static str, Value) {
+    let (path, mut body) = match route {
+        "chat" => ("/v1/chat/completions", json!({"model": "haiku", "messages": [user(marker)]})),
+        "messages" => ("/v1/messages", json!({"model": "haiku", "max_tokens": 64, "messages": [user(marker)]})),
+        "responses" => ("/v1/responses", json!({"model": "haiku", "input": marker})),
+        _ => ("/v1/completions", json!({"model": "haiku", "prompt": marker})),
+    };
+    for (name, value) in extra.as_object().into_iter().flatten() {
+        body[name.as_str()] = value.clone();
+    }
+    (path, body)
+}
+
+/// Sends one request on `route` and gives what the CLI it started had in `MAX_THINKING_TOKENS`
+/// (null: the variable was not set).
+fn thinking_of_a_run(bridge: &Bridge, route: &str, extra: Value) -> Value {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let marker = format!("Think {:04}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let (path, body) = thinking_request(route, &marker, &extra);
+    let resp = bridge.request("POST", path, None, Some(&body.to_string()));
+    assert_eq!(resp.status, 200, "{route} {extra}: {}", resp.body);
+    let start = Instant::now();
+    loop {
+        let records = bridge.records();
+        if let Some(r) = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(&marker))) {
+            let named = r["env"].as_array().unwrap().iter().any(|e| e == "MAX_THINKING_TOKENS");
+            assert_eq!(named, r["max_thinking_tokens"].is_string(), "{r}");
+            return r["max_thinking_tokens"].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no run for {route} {extra}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `--thinking request` (the default): the Claude CLI gets `MAX_THINKING_TOKENS=0` unless the
+/// request asks for thinking, on every route; `--thinking always` never sets it; the switch
+/// can be changed while the bridge runs.
+#[test]
+fn thinking_follows_the_request_on_every_route() {
+    let scenarios = script(json!([{"when": "Think", "steps": [{"text": "ok"}]}]));
+    let (off, unset) = (json!("0"), Value::Null);
+    let state = unique_dir().join("state");
+    let bridge = Bridge::start(scenarios.clone(), &["--state-dir", state.to_str().unwrap()], None);
+    let run = |route: &str, extra: Value| thinking_of_a_run(&bridge, route, extra);
+
+    // A request that says nothing about thinking or effort: off, on each route.
+    for route in ["chat", "messages", "responses", "completions"] {
+        assert_eq!(run(route, json!({})), off, "{route}");
+    }
+    // An effort above the lowest asks for thinking; the lowest (and OpenAI's words below it) does not.
+    for (level, expected) in [("none", &off), ("minimal", &off), ("low", &off), ("medium", &unset), ("max", &unset)] {
+        assert_eq!(&run("chat", json!({"reasoning_effort": level})), expected, "chat {level}");
+        assert_eq!(&run("responses", json!({"reasoning": {"effort": level}})), expected, "responses {level}");
+    }
+    for (level, expected) in [("low", &off), ("medium", &unset), ("high", &unset), ("xhigh", &unset)] {
+        assert_eq!(&run("messages", json!({"output_config": {"effort": level}})), expected, "messages {level}");
+    }
+    // The Messages API's `thinking`: enabled (its budget is passed on) and adaptive ask, disabled
+    // never does, and it counts before an effort. What cannot be read is taken as asking.
+    let thinking = |value: Value| run("messages", json!({"thinking": value}));
+    assert_eq!(thinking(json!({"type": "enabled", "budget_tokens": 2048})), json!("2048"));
+    assert_eq!(thinking(json!({"type": "enabled"})), unset);
+    assert_eq!(thinking(json!({"type": "enabled", "budget_tokens": 0})), unset);
+    assert_eq!(thinking(json!({"type": "enabled", "budget_tokens": 5_000_000_000u64})), unset);
+    assert_eq!(thinking(json!({"type": "enabled", "budget_tokens": "many"})), unset);
+    assert_eq!(thinking(json!({"type": "adaptive"})), unset);
+    assert_eq!(thinking(json!({"type": "disabled"})), off);
+    assert_eq!(thinking(json!({"type": "something-new"})), unset);
+    assert_eq!(thinking(json!("yes")), unset);
+    assert_eq!(thinking(Value::Null), off);
+    let both = |kind: &str, level: &str| {
+        run("messages", json!({"thinking": {"type": kind}, "output_config": {"effort": level}}))
+    };
+    assert_eq!(both("disabled", "max"), off);
+    assert_eq!(both("adaptive", "low"), unset);
+    // The OpenAI routes have no such field: one sent there says nothing.
+    assert_eq!(run("chat", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}})), off);
+
+    // Changed while the bridge runs: the next run follows it.
+    let admin = kweb_bridge::admin::Client::new(&state).unwrap();
+    let status = admin.call(json!({"cmd": "status"})).unwrap();
+    assert_eq!(status["limits"]["thinking"], "request");
+    assert!(status["live_limits"].as_array().unwrap().contains(&json!("thinking")));
+    admin.call(json!({"cmd": "set", "name": "thinking", "value": "always"})).unwrap();
+    assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["limits"]["thinking"], "always");
+    assert_eq!(run("chat", json!({})), unset);
+    assert!(admin.call(json!({"cmd": "set", "name": "thinking", "value": "never"})).is_err());
+    admin.call(json!({"cmd": "set", "name": "thinking", "value": "request"})).unwrap();
+    assert_eq!(run("chat", json!({})), off);
+    bridge.assert_no_cli_left();
+    bridge.stop();
+
+    // The bridge's own --effort, whatever its level, asks for thinking where the request names no
+    // effort; a request's own low effort and a disabled `thinking` still switch it off.
+    let with_effort = Bridge::start(scenarios.clone(), &["--effort", "low"], None);
+    for route in ["chat", "messages", "responses", "completions"] {
+        assert_eq!(thinking_of_a_run(&with_effort, route, json!({})), unset, "{route}");
+    }
+    assert_eq!(thinking_of_a_run(&with_effort, "chat", json!({"reasoning_effort": "low"})), off);
+    assert_eq!(thinking_of_a_run(&with_effort, "messages", json!({"thinking": {"type": "disabled"}})), off);
+    with_effort.stop();
+
+    // --thinking always: the variable is never set, whatever the request says.
+    let always = Bridge::start(scenarios, &["--thinking", "always"], None);
+    for route in ["chat", "messages", "responses", "completions"] {
+        assert_eq!(thinking_of_a_run(&always, route, json!({})), unset, "{route}");
+    }
+    assert_eq!(thinking_of_a_run(&always, "chat", json!({"reasoning_effort": "low"})), unset);
+    for value in [json!({"type": "disabled"}), json!({"type": "enabled", "budget_tokens": 2048})] {
+        assert_eq!(thinking_of_a_run(&always, "messages", json!({"thinking": value})), unset);
+    }
+    always.stop();
+    let (code, said) = start_fails(&["--thinking", "never"], None);
+    assert!(code != Some(0) && said.contains("--thinking is request or always"), "{said}");
+}
+
 /// Without a key the bridge is for this machine's own programs: a request a web page made (it
 /// carries the page's `Origin`) and one that names another host (a name pointed at this machine)
 /// start nothing. With a key, both are ordinary requests.

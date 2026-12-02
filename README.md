@@ -239,7 +239,7 @@ Six tabs, switched with `1` to `6`, Tab or the arrow keys; `?` is the help, `q` 
 | 1 Status | the tunnel switch, runs, slots, counts | `c` cancel the selected run, `e` end it if it waits for tool results, `E` end all waiting runs, `d` drain, `p` tunnel on/off |
 | 2 Usage | the usage tables | up/down: by key, model, route, day, hour; `w`: 1, 7, 14, 30, 90, 400 days |
 | 3 Keys | the keys file | `n` new key (a label, then options as for `keys new`), `r` revoke, `o` rotate, `R` read the file again |
-| 4 Control | the tunnel switch and the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts, the client note) | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
+| 4 Control | the tunnel switch and the live limits (runs, messages, tools, schema and system-prompt sizes, rounds, timeouts, the client note, thinking) | up/down and Enter: type a new value for the limit; `p` tunnel on/off; `d` drain |
 | 5 Health | CLI, login, config, connection snippets | `v` the CLI's version, `t` a tiny real test, `T` a tool round trip |
 | 6 Log | the bridge's last log lines | up/down scroll |
 
@@ -547,7 +547,55 @@ same way). A conversation of several turns begins with the bridge's own words an
   `--effort` (`low`, `medium`, `high`, `xhigh`, `max`; OpenAI's `minimal` and `none` become
   `low`); `--effort` on the bridge sets it for requests that name none. Other words are refused,
   so only these reach the CLI's command line. The app sends effort with its Anthropic service
-  only.
+  only. An effort above `low` also asks for thinking (next).
+- **Thinking follows the request** (`--thinking request`, the default; `--thinking always`
+  keeps how it was before). Left alone, the Claude CLI has its model think before every answer,
+  asked or not, which costs output tokens and time before the first word. The CLI reads one
+  variable for it, `MAX_THINKING_TOKENS`: `0` switches thinking off, a number is the thinking
+  budget, and without it the CLI thinks as it does by itself. With `--thinking request` the
+  bridge decides for each run of the Claude CLI, by the first of these that applies:
+  1. The request has the Messages API's `thinking` with `"type": "disabled"`: the run gets
+     `MAX_THINKING_TOKENS=0`. This holds whatever effort the request or the bridge names.
+  2. It has `thinking` with `"type": "enabled"`: the run gets `MAX_THINKING_TOKENS=<budget_tokens>`
+     when `budget_tokens` is a whole number from 1 to 999999999, and otherwise the variable is
+     not set. With `"type": "adaptive"` the variable is not set. A `thinking` of any other form
+     that is not `null` (another type, no type, not an object) is taken as asking: the variable
+     is not set. A `thinking` is never a reason to refuse a request.
+  3. The request names an effort (`output_config.effort` on the Messages route,
+     `reasoning_effort` on the chat route, `reasoning.effort` on the Responses route): for
+     `medium`, `high`, `xhigh` and `max` the variable is not set; for `low`, and for OpenAI's
+     `minimal` and `none`, which are read as `low`, the run gets `MAX_THINKING_TOKENS=0`.
+  4. The request names no effort and the bridge was started with `--effort`, whatever its level
+     (`low` too): the variable is not set.
+  5. Anything else, so a request that says nothing about thinking or effort to a bridge without
+     `--effort`: the run gets `MAX_THINKING_TOKENS=0`.
+
+  "Not set" is exactly how it was before, the CLI's own thinking included, so whatever the
+  bridge cannot tell falls on that side. `thinking` is read on the Messages route only; on the
+  OpenAI routes, which have no such field, it says nothing (rules 3 to 5 decide), and the
+  legacy completions route has no effort either (rules 4 and 5). The decision is made when a
+  run starts and holds for the whole run, its tool rounds included. With `--thinking always`
+  the variable is never set. `thinking` is a live limit: `request` or `always`, for the runs
+  that start after the change. **Codex runs are not touched**: Codex has its own effort
+  setting (see "Models served by the Codex CLI"), and no Codex run gets the variable.
+
+  What the variable does is the CLI's, and it differs by model. Read from CLI 2.1.333 and
+  measured with it, one question (three small puzzles) per run:
+  - `claude-haiku-4-5`: without the variable 14469 thinking tokens and 86 s; with `0` no
+    thinking block at all, 976 output tokens, 7 s; with `1024` 3443 thinking tokens, 27 s. So
+    `0` switches thinking off and a number is taken as the budget (the CLI raises a smaller
+    one to 1024 and keeps it under the turn's output tokens; the model may go over it).
+  - `haiku`, which that CLI resolves to `claude-haiku-5-5`: 3543 thinking tokens without the
+    variable, 3006 with `0`, 2164 with `1024`. **Nothing changed.** The CLI keeps a list of the
+    models that accept "thinking disabled" (the Claude 3 models, Opus 4.0 to 4.8 and 5, Sonnet
+    4.0 to 5, Haiku 4.5); for every other model it does not send "disabled" to the service, and
+    such a model goes on thinking as it does by itself. For these models `--thinking request`
+    changes nothing, and neither does anything else the bridge could give the CLI; a low
+    effort is what is left to the client. A model with adaptive thinking also takes no budget:
+    a number only says that thinking is on.
+  - Read from the CLI and not run: on a model that ties its highest efforts to thinking (Opus 5
+    in that list), a run with thinking off and an effort above `high` ends with the CLI's
+    error, which is what a request with `thinking` disabled and such an effort gets.
 - **Stop**: the app stops a streaming answer by closing the connection; the run ends at once and
   its process is killed (a whole, non-streamed request is treated the same). The app stops
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
@@ -792,10 +840,11 @@ same way). A conversation of several turns begins with the bridge's own words an
     Code sends them) joins the system prompt; one after tool results does not keep the
     follow-up from continuing its waiting run, which keeps the system prompt it started with.
   - Accepted and not used: `temperature`, `top_p`, `top_k`, `metadata`, `service_tier`,
-    `thinking` (enabled, adaptive or disabled; the CLI decides), `context_management`,
-    `container`, earlier `thinking` and `redacted_thinking` blocks, a tool's `cache_control`,
-    `defer_loading`, `strict`, `eager_input_streaming` and `input_examples`. `output_config.effort`
-    is used (above).
+    `context_management`, `container`, earlier `thinking` and `redacted_thinking` blocks, a
+    tool's `cache_control`, `defer_loading`, `strict`, `eager_input_streaming` and
+    `input_examples`. `output_config.effort` is used, and so is `thinking`: it decides whether
+    the model thinks, and an `enabled` one's `budget_tokens` is passed on (see "Thinking follows
+    the request" above for the exact rule).
   - **Structured outputs**: `output_config.format` (or `output_format`, its name as a beta)
     with `{"type": "json_schema", "schema": {...}}` works as OpenAI's `response_format` does
     (above): the model is asked for one JSON object that matches the schema, a code fence
@@ -807,17 +856,20 @@ same way). A conversation of several turns begins with the bridge's own words an
     useful only to the service that made it, while the next request goes through the bridge
     again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
     stream has no `thinking_delta` or `signature_delta` events.
-  - **Whether the model thinks is the CLI's decision, not the request's.** With the service a
-    request without `thinking` (or without a reasoning effort) gets an answer without thinking;
-    through the bridge the CLI thinks all the same, out of sight. That costs output tokens
-    (counted, see Usage) and time before the first word. Measured with CLI 2.1.333 and
-    `claude-haiku-4-5`, a one-sentence answer to a one-line question, streamed: 254 thinking
-    tokens and 2.9 s to the first text on the Messages route, 1778 and 9.6 s on the chat route
-    (the same question twice; the amount varies), and 3146 tokens and 27 s for a five-word
-    session title that OpenCode asked for with `reasoning_effort: "low"`. The CLI itself, given
+  - **Whether the model thinks follows the request** (see "Thinking follows the request"
+    above), as far as the CLI lets it. With the service a request without `thinking` (or
+    without a reasoning effort) gets an answer without thinking; the CLI by itself thinks all
+    the same, out of sight, which costs output tokens (counted, see Usage) and time before the
+    first word. Measured with CLI 2.1.333 and `claude-haiku-4-5` before the bridge set
+    anything, a one-sentence answer to a one-line question, streamed: 254 thinking tokens and
+    2.9 s to the first text on the Messages route, 1778 and 9.6 s on the chat route (the same
+    question twice; the amount varies), and 3146 tokens and 27 s for a five-word session title
+    that OpenCode asked for with `reasoning_effort: "low"`. The CLI itself, given
     `MAX_THINKING_TOKENS=0` in its environment, answered the same kind of question without a
     thinking block in 8 output tokens instead of 267 and 1.0 s to the first token instead of
-    2.2 s; the bridge does not set it.
+    2.2 s. The bridge now sets it for every run whose request does not ask for thinking; with
+    `--thinking always` it does not. On a model the CLI will not switch thinking off for (see
+    above) the numbers stay as they were.
   - **Streaming is coarser than the service's.** The CLI passes text on in pieces of some 30
     characters (four pieces for a sentence of 132 characters, where the service sends a token
     or two at a time), and a tool call's arguments arrive whole, when the model's turn has
@@ -926,6 +978,9 @@ turn's tool calls and its continuation in the same process, `--followup-timeout`
 `--run-timeout`, `--max-calls`, `--max-rounds`, stop sequences and the limit on the answer's
 visible text, the effort (`low` to `max`, given as `-c model_reasoning_effort="<level>"`), and
 the client note. What differs:
+
+- **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`, and a
+  request's `thinking` says nothing to it: how much a Codex model reasons is its effort alone.
 
 - **The system prompt** goes into a private file of the run's directory and is named to Codex
   with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
@@ -1269,7 +1324,8 @@ Options (see `kweb-bridge --help`): `--host`, `--port`, `--mcp-port`, `--allow-p
 (repeatable), `--codex <path>`, `--codex-model <id>` (repeatable), `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
-`--ignore-max-tokens-from`, `--client-note <on|off>`, `--followup-timeout`,
+`--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
+`--followup-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -1511,7 +1567,8 @@ Limits that can change while the bridge runs apply to new runs:
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
 - `followup-timeout`, `run-timeout`, `heartbeat`;
-- `client-note` (`on` or `off`).
+- `client-note` (`on` or `off`);
+- `thinking` (`request` or `always`).
 
 The rest (sizes, addresses, keys, lockout) need a restart.
 
@@ -1603,7 +1660,10 @@ it starts a process and leaves it behind, for the test that a run's whole proces
 with it. Its usage carries the service tier, the split of the cache writes and the thinking's
 tokens as CLI 2.1.333 writes them, and with `no_answer` it plays the message the CLI makes up
 when the service gave no answer (as recorded for a conversation the model could not take),
-followed by the error result.
+followed by the error result. It records the value it was given in `MAX_THINKING_TOKENS`, so
+`thinking_follows_the_request_on_every_route` checks for each route when the variable reaches
+the CLI and with what; what the variable then does was measured with the real CLI (see
+"Thinking follows the request").
 The requests of Cline, Roo Code, Aider, Continue, Goose and Zed in
 `takes_the_shapes_other_harnesses_send` (src/anthropic.rs, src/openai.rs) are written from what
 is known of those clients, not recorded from them.

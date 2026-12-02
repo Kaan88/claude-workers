@@ -35,7 +35,8 @@
 //! With `--input-format stream-json` it reads the lines as the CLI does, matches the scenario on
 //! the text blocks of the user messages, and records the lines as it got them (`stdin_json`).
 //!
-//! Each run writes what it saw (arguments, environment names, prompt, MCP secret, results) to
+//! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
+//! MCP secret, results) to
 //! `$CLAUDE_CONFIG_DIR/run-<pid>.json` for the tests to check.
 
 use std::io::{Read, Write};
@@ -93,6 +94,7 @@ fn main() -> ExitCode {
         "stdin_json": stdin_json,
         "system": arg_after(&args, "--system-prompt-file").and_then(|p| std::fs::read_to_string(p).ok()),
         "max_output_tokens": std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").ok(),
+        "max_thinking_tokens": std::env::var("MAX_THINKING_TOKENS").ok(),
         "cwd_entries": cwd_entries,
         "calls": [],
     });

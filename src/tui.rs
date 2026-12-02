@@ -219,7 +219,8 @@ impl App {
 
     pub fn live_limits(&self) -> Vec<(String, String)> {
         let names = self.status["live_limits"].as_array().cloned().unwrap_or_default();
-        names.iter().filter_map(Value::as_str).map(|n| (n.to_string(), self.status["limits"][n].to_string())).collect()
+        let shown = |v: &Value| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+        names.iter().filter_map(Value::as_str).map(|n| (n.to_string(), shown(&self.status["limits"][n]))).collect()
     }
 
     fn selected_run(&self) -> Option<String> {

@@ -902,6 +902,12 @@ pub async fn start(
             // client limit is enforced on the answer's visible text instead (about four characters
             // a token); a large one is "as much as you need" and not enforced.
             command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
+            // Thinking follows the request (`--thinking request`); see `cli::thinking_tokens`.
+            let own_effort = state.config.effort.as_deref();
+            if let Some(tokens) = cli::thinking_tokens(limits.thinking, req.thinking, req.effort.as_deref(), own_effort)
+            {
+                command.env(cli::THINKING_ENV, tokens.to_string());
+            }
             // From the limit as it is now, not as it was when the bridge started: a run parks for
             // the `--followup-timeout` in force, and its CLI must not give up on the call before
             // that.

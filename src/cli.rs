@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::config::{Credential, EFFORTS};
+use crate::config::{Credential, ThinkingMode, EFFORTS};
+use crate::openai::Thinking;
 use crate::secret::Secret;
 
 /// How the system prompt reaches the CLI: never on the command line, always in a private file.
@@ -135,6 +136,44 @@ pub fn child_env(
     // No auto-update, telemetry or error reports from a process that handles mail.
     env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
     env
+}
+
+/// The CLI's variable for the thinking of a run: `0` switches thinking off (on the models
+/// where the CLI can; for the others it sends the service nothing about thinking), a number is
+/// the thinking budget (on a model with adaptive thinking it only says that thinking is on),
+/// and without it the CLI thinks as it does by itself. Read from CLI 2.1.333 and measured there.
+pub const THINKING_ENV: &str = "MAX_THINKING_TOKENS";
+
+/// What [`THINKING_ENV`] is set to for a run, if it is set at all. With `--thinking always`
+/// never. With `--thinking request`, the first of these that applies:
+///
+/// 1. the request's `thinking` is `disabled`: `0`;
+/// 2. it is `enabled`: its `budget_tokens`, or nothing when it names none the CLI can be
+///    given; `adaptive`, or anything else that is not null: nothing;
+/// 3. the request names an effort: nothing for one above `low`, `0` for `low` (which is also
+///    what OpenAI's `minimal` and `none` were read as);
+/// 4. the bridge has an `--effort` of its own, whatever its level: nothing;
+/// 5. otherwise `0`.
+///
+/// "Nothing" leaves the CLI as it is by itself, thinking included, so every case the bridge
+/// cannot tell falls on the side of how it was before.
+pub fn thinking_tokens(
+    mode: ThinkingMode,
+    asked: Option<Thinking>,
+    request_effort: Option<&str>,
+    own_effort: Option<&str>,
+) -> Option<u32> {
+    if mode == ThinkingMode::Always {
+        return None;
+    }
+    match (asked, request_effort) {
+        (Some(Thinking::Off), _) => Some(0),
+        (Some(Thinking::On(budget)), _) => budget,
+        (None, Some("low")) => Some(0),
+        (None, Some(_)) => None,
+        (None, None) if own_effort.is_some() => None,
+        (None, None) => Some(0),
+    }
 }
 
 /// The MCP config naming the bridge's endpoint for one run.
@@ -354,6 +393,33 @@ mod tests {
             ["PATH", "HOME", "CLAUDE_CODE_OAUTH_TOKEN", "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
         );
         assert!(env.contains(&("MCP_TOOL_TIMEOUT".into(), "130000".into())));
+    }
+
+    #[test]
+    fn thinking_follows_the_request() {
+        use ThinkingMode::{Always, Request};
+        let on = |budget| Some(Thinking::On(budget));
+        let off = Some(Thinking::Off);
+        // Nothing asked: off, unless the bridge has an effort of its own.
+        assert_eq!(thinking_tokens(Request, None, None, None), Some(0));
+        assert_eq!(thinking_tokens(Request, None, None, Some("low")), None);
+        assert_eq!(thinking_tokens(Request, None, None, Some("high")), None);
+        // The request's effort: above low asks, low does not, and it counts before the bridge's.
+        for level in ["medium", "high", "xhigh", "max"] {
+            assert_eq!(thinking_tokens(Request, None, Some(level), None), None, "{level}");
+        }
+        assert_eq!(thinking_tokens(Request, None, Some("low"), None), Some(0));
+        assert_eq!(thinking_tokens(Request, None, Some("low"), Some("max")), Some(0));
+        // The request's `thinking` counts before any effort.
+        assert_eq!(thinking_tokens(Request, off, Some("max"), Some("max")), Some(0));
+        assert_eq!(thinking_tokens(Request, on(None), Some("low"), None), None);
+        assert_eq!(thinking_tokens(Request, on(Some(2048)), None, None), Some(2048));
+        // `always`: never set.
+        for asked in [None, off, on(None), on(Some(2048))] {
+            for effort in [None, Some("low"), Some("high")] {
+                assert_eq!(thinking_tokens(Always, asked, effort, None), None);
+            }
+        }
     }
 
     /// The sweep of one bridge and the run directories of another: a live run's directory
