@@ -206,7 +206,7 @@ async fn restrict_to_me(path: &Path) -> bool {
 
 /// The SID in `whoami /user /fo csv /nh` output: `"machine\\user","S-1-5-21-..."`.
 #[cfg(any(windows, test))]
-fn sid_of(csv: &str) -> Option<String> {
+pub(crate) fn sid_of(csv: &str) -> Option<String> {
     let sid = csv.trim().rsplit('"').find(|part| part.starts_with("S-1-"))?;
     let plain = sid.len() <= 184 && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S');
     plain.then(|| sid.to_string())

@@ -295,10 +295,47 @@ impl KeyFile {
         }
     }
 
+    /// Writes the file. On Windows it is given to this user's account alone before anything
+    /// is written into it (see [`restrict_to_me`]); where that fails the file relies on its
+    /// directory, and a bridge started with it says so when the directory is not the user's own.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        write_private(path, format!("{:#}\n", self.to_json()).as_bytes())
+        #[cfg(windows)]
+        let made = |tmp: &Path| {
+            restrict_to_me(tmp, false);
+        };
+        #[cfg(not(windows))]
+        let made = |_: &Path| {};
+        write_private_with(path, format!("{:#}\n", self.to_json()).as_bytes(), &made)
             .map_err(|_| "the keys file cannot be written".to_string())
     }
+}
+
+/// Gives a file or a directory to this user's account alone on Windows: its inherited
+/// permissions are removed and the user's own SID gets full control, with the system's `icacls`
+/// (the SID is read once, from `whoami`, so no name has to be quoted or guessed). `inherit`:
+/// what is made inside a directory gets the same. False when it could not be done. There is no
+/// way to set an ACL from safe Rust without another crate, hence the system's own tool. It
+/// waits for that tool: from a task of the runtime, call it on a blocking thread.
+#[cfg(windows)]
+pub fn restrict_to_me(path: &Path, inherit: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let tool = |name: &str| {
+        let mut command = std::process::Command::new(root.join("System32").join(name));
+        command.stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    let sid = SID.get_or_init(|| {
+        let who = tool("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
+        crate::admin::sid_of(&String::from_utf8_lossy(&who.stdout))
+    });
+    let Some(sid) = sid else { return false };
+    let grant = if inherit { format!("*{sid}:(OI)(CI)(F)") } else { format!("*{sid}:(F)") };
+    let mut icacls = tool("icacls.exe");
+    icacls.arg(path).args(["/inheritance:r", "/grant:r", &grant]).stdout(Stdio::null());
+    icacls.status().is_ok_and(|status| status.success())
 }
 
 const FULL: &str = "the keys file is full (1000 keys); `kweb-bridge keys prune` removes the revoked ones";
@@ -482,6 +519,11 @@ pub fn update<T>(path: &Path, change: impl FnOnce(&mut KeyFile) -> Result<T, Str
 /// Writes a file atomically (a temporary file in the same directory, renamed over it), mode 600
 /// on Unix; the directory is made (mode 700 on Unix) when missing.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_with(path, bytes, &|_| {})
+}
+
+/// The same; `made` is given the temporary file once it exists and before anything is in it.
+fn write_private_with(path: &Path, bytes: &[u8], made: &dyn Fn(&Path)) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         make_private_dir(dir)?;
@@ -497,6 +539,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let result = (|| {
         let mut file = options.open(&tmp)?;
+        made(&tmp);
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -710,6 +753,39 @@ mod tests {
         assert!(file.generate("a\nb", KeyOptions::default()).is_err());
         let bad = KeyOptions { routes: Some(vec!["admin".into()]), ..KeyOptions::default() };
         assert!(file.generate("x", bad).is_err());
+    }
+
+    /// The permissions of a file or directory as `icacls` lists them: one entry a line.
+    #[cfg(windows)]
+    pub fn acl_of(path: &Path) -> Vec<String> {
+        let out = std::process::Command::new("icacls").arg(path).output().expect("icacls");
+        let text = String::from_utf8_lossy(&out.stdout).replace(&*path.to_string_lossy(), "");
+        text.lines().map(str::trim).filter(|l| l.contains(":(")).map(str::to_owned).collect()
+    }
+
+    /// On Windows the keys file is this account's alone, however often it is written: no
+    /// inherited entry (which is how other users of the machine would get in), one entry in all.
+    #[cfg(windows)]
+    #[test]
+    fn the_keys_file_is_given_to_this_account_alone_on_windows() {
+        let dir = std::env::temp_dir().join(format!("kweb-keys-acl-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let loose = dir.join("loose.txt");
+        std::fs::write(&loose, "x").unwrap();
+        assert!(acl_of(&loose).iter().all(|entry| entry.contains("(I)")), "a new file inherits: {:?}", acl_of(&loose));
+        assert!(restrict_to_me(&loose, false));
+        let own = acl_of(&loose);
+        assert!(own.len() == 1 && own[0].ends_with(":(F)") && !own[0].contains("(I)"), "{own:?}");
+        let path = dir.join("keys.json");
+        let mut file = KeyFile::default();
+        for label in ["a", "b"] {
+            let (key, _) = file.generate(label, KeyOptions::default()).unwrap();
+            file.save(&path).unwrap();
+            assert_eq!(acl_of(&path), own, "after writing key {label}");
+            assert!(matches!(KeyFile::load(&path).unwrap().check(key.expose().as_bytes(), now()), Check::Valid(_)));
+        }
+        assert!(!restrict_to_me(&dir.join("not-there"), false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

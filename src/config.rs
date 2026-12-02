@@ -275,6 +275,8 @@ pub struct Config {
     pub allow_public: bool,
     /// The keys the app may send; empty means none is asked for (loopback only).
     pub keys: Vec<Secret>,
+    /// Where the unnamed keys were read from (`--key-file`), when they came from a file.
+    pub key_file: Option<PathBuf>,
     /// The named keys' file (`--keys`), hashed keys reloaded while the bridge runs.
     pub keys_path: Option<PathBuf>,
     /// Where the usage history and the admin channel live (`--state-dir`).
@@ -591,8 +593,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     }
 
     let mut key_from_env = false;
-    let keys = match key_file {
-        Some(path) => read_key_file(&path)?,
+    let keys = match &key_file {
+        Some(path) => read_key_file(path)?,
         None => match env("KWEB_BRIDGE_KEY") {
             Some(k) if !k.trim().is_empty() => {
                 let k = k.trim().to_string();
@@ -628,6 +630,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         trusted_proxies,
         client_ip_header,
         keys,
+        key_file,
         keys_path,
         state_dir,
         key_from_env,

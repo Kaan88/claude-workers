@@ -767,7 +767,9 @@ Who can reach it:
   loopback address or the address the bridge listens on (a page can point a name of its own at
   `127.0.0.1`; such a request names that name). The health routes answer either way. With a
   key, the key decides and neither header is looked at;
-- the key comes from `--key-file` (on Unix the file must not be readable by group or others) or
+- the key comes from `--key-file` (on Unix the file must not be readable by group or others; on
+  Windows, where a file has no such mode, the bridge leaves the file as it is and warns at its
+  start when it lies outside your user profile, where other users may be able to read it) or
   from `KWEB_BRIDGE_KEY`, never from the command line or the config file. A key file may hold up
   to 16 keys, one per line (`#` lines are comments), for example one per device. Every key is
   compared in constant time. A wrong or missing key gets a fixed 401 after a short delay. An
@@ -1005,7 +1007,11 @@ kweb-bridge --keys ~/.config/kweb-bridge/keys.json --host 192.168.1.3
   presented key is checked in constant time. The file is written atomically, mode 600 in a 700
   directory. On Unix it is refused when group or others can read it or when it belongs to
   another user; it is opened once and checked through that handle, so a link is judged by the
-  file it leads to and cannot be swapped between the check and the read.
+  file it leads to and cannot be swapped between the check and the read. On Windows the file
+  is given to your account alone each time it is written, before anything is in it, and once
+  more when a bridge starts with it (inherited permissions removed, full control for your own
+  SID, with `icacls`, as for `admin.json` below); where that fails, a bridge whose keys file
+  lies outside your user profile warns at its start.
 - **Every change is made under a lock** (`keys.json.lock` beside the file): a command, the
   panel and another command at the same moment each work on the file as it is then, so no
   change is lost and a revoke is never undone by a write that began before it. A command waits

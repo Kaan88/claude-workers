@@ -1125,6 +1125,33 @@ pub async fn run(config: Config) -> Result<(), String> {
              not. Prefer a --state-dir under your own profile"
         ));
     }
+    // On Unix a key file or keys file that others can read is refused when it is read. Windows
+    // has no mode to look at: the keys file, the bridge's own, is given to this account alone
+    // here (as each time it is written), and of a key file outside the profile, which is the
+    // user's own file, the bridge only says what it cannot know.
+    #[cfg(windows)]
+    {
+        let env = |name: &str| std::env::var_os(name);
+        if config.key_file.as_deref().is_some_and(|file| !crate::admin::inside_profile(file, &env)) {
+            log::line(format_args!(
+                "WARNING: the key file is outside your user profile, so other users of this machine may be able to \
+                 read the key in it. Keep it under your own profile, or give it to your account alone (icacls <file> \
+                 /inheritance:r /grant:r <your account>:F)"
+            ));
+        }
+        if let Some(file) = config.keys_path.clone().filter(|file| file.is_file()) {
+            let outside = !crate::admin::inside_profile(&file, &env);
+            let restrict = tokio::task::spawn_blocking(move || crate::keys::restrict_to_me(&file, false));
+            let restricted = matches!(tokio::time::timeout(Duration::from_secs(15), restrict).await, Ok(Ok(true)));
+            if !restricted && outside {
+                log::line(format_args!(
+                    "WARNING: the keys file is outside your user profile and could not be restricted to your account \
+                     (icacls), so other users of this machine may be able to read or change it. Prefer a --keys file \
+                     under your own profile"
+                ));
+            }
+        }
+    }
     let usage_path = config.state_dir.join("usage.json");
     let (history, note) = History::load(&usage_path);
     if let Some(note) = note {
