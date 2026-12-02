@@ -153,20 +153,34 @@ pub fn mcp_config_json(port: u16, run_id: &str, secret: &Secret) -> String {
 
 /// A run's temporary directory: `work/` (the CLI's empty working directory) and `cfg/` (the MCP
 /// config and a long system prompt), readable only by the bridge's user on Unix. Removed by
-/// [`RunDir::remove`], or on drop as a fallback.
+/// [`RunDir::remove`], or on drop as a fallback. While it lives the bridge holds a lock on the
+/// file `lock` in it, which is how another bridge's sweep knows it from one left behind.
 #[derive(Debug)]
 pub struct RunDir {
     root: PathBuf,
     pub work: PathBuf,
     pub cfg: PathBuf,
     removed: bool,
+    lock: Option<crate::keys::FileLock>,
 }
+
+/// The lock file in a run directory.
+const LOCK: &str = "lock";
 
 impl RunDir {
     pub fn create(tag: &str) -> io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("kweb-bridge-{tag}"));
+        Self::create_in(&std::env::temp_dir(), tag)
+    }
+
+    fn create_in(temp: &Path, tag: &str) -> io::Result<Self> {
+        let root = temp.join(format!("kweb-bridge-{tag}"));
         make_private_dir(&root)?;
-        let dir = RunDir { work: root.join("work"), cfg: root.join("cfg"), root, removed: false };
+        let mut dir = RunDir { work: root.join("work"), cfg: root.join("cfg"), root, removed: false, lock: None };
+        // Held for as long as the directory is in use; it goes with the process, however it ends.
+        dir.lock = crate::keys::lock_file(&dir.root.join(LOCK), None).ok().flatten();
+        if dir.lock.is_none() {
+            return Err(io::Error::other("the run directory cannot be locked"));
+        }
         make_private_dir(&dir.work)?;
         make_private_dir(&dir.cfg)?;
         Ok(dir)
@@ -191,6 +205,8 @@ impl RunDir {
     /// Removes the directory, retrying briefly (on Windows a just-killed process may still hold
     /// its working directory for a moment).
     pub async fn remove(mut self) {
+        // The lock file is in the directory: it is let go before it can be removed.
+        self.lock = None;
         for _ in 0..20 {
             match std::fs::remove_dir_all(&self.root) {
                 Ok(()) => break,
@@ -205,16 +221,29 @@ impl RunDir {
 impl Drop for RunDir {
     fn drop(&mut self) {
         if !self.removed {
+            self.lock = None;
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 }
 
+/// How old a run directory is before the sweep looks at it: one that is being made has its
+/// lock a moment after it exists.
+const SETTLE: Duration = Duration::from_secs(60);
+
 /// Removes run directories that a bridge killed without warning (SIGKILL, power loss) left
-/// behind, when they are older than `older_than`. Only names this bridge makes are touched
-/// (`kweb-bridge-` and 32 hex digits). Returns how many were removed.
+/// behind. Only names a bridge makes are touched (`kweb-bridge-` and 32 hex digits). Several
+/// bridges of one user share the temporary directory, each with limits of its own, so a
+/// directory's age says nothing about whether its run still lives: a live run's directory is
+/// known by its lock, which the bridge that made it holds and which is free once that bridge
+/// is gone. A directory without a lock file (made by an earlier version) is removed by age
+/// alone, when it is older than `older_than`. Returns how many were removed.
 pub fn sweep_stale(older_than: Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
+    sweep_in(&std::env::temp_dir(), older_than, SETTLE)
+}
+
+fn sweep_in(temp: &Path, older_than: Duration, settle: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp) else { return 0 };
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -222,13 +251,16 @@ pub fn sweep_stale(older_than: Duration) -> usize {
         if tag.len() != 32 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > older_than);
-        if old && entry.file_type().is_ok_and(|t| t.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        let Some(age) = age.filter(|_| entry.file_type().is_ok_and(|t| t.is_dir())) else { continue };
+        let lock = entry.path().join(LOCK);
+        let left_behind = if lock.is_file() {
+            // Taken and let go again at once: it could be taken, so no bridge holds it.
+            age >= settle && matches!(crate::keys::lock_file(&lock, None), Ok(Some(_)))
+        } else {
+            age > older_than
+        };
+        if left_behind && std::fs::remove_dir_all(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -300,6 +332,45 @@ mod tests {
             ["PATH", "HOME", "CLAUDE_CODE_OAUTH_TOKEN", "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
         );
         assert!(env.contains(&("MCP_TOOL_TIMEOUT".into(), "130000".into())));
+    }
+
+    /// The sweep of one bridge and the run directories of another: a live run's directory
+    /// stays however old the sweeping bridge thinks a directory may get, and one whose bridge is
+    /// gone goes however young.
+    #[test]
+    fn the_sweep_leaves_a_live_runs_directory_and_takes_one_left_behind() {
+        let temp = std::env::temp_dir().join(format!("kweb-sweep-{}", crate::secret::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let tag = |n: u8| format!("{:032x}", u128::from(n) + 0xabc0);
+        let (none, hour) = (Duration::ZERO, Duration::from_secs(3600));
+        // A run of a bridge that is alive (this one), far older than the sweeper's own limit allows.
+        let live = RunDir::create_in(&temp, &tag(1)).unwrap();
+        live.write_private("mcp.json", b"{}").unwrap();
+        // Left behind by a bridge that is gone: the lock file is there and nobody holds it.
+        let dead = temp.join(format!("kweb-bridge-{}", tag(2)));
+        std::fs::create_dir_all(dead.join("cfg")).unwrap();
+        std::fs::write(dead.join(LOCK), b"").unwrap();
+        std::fs::write(dead.join("cfg").join("mcp.json"), b"{}").unwrap();
+        // Made by a version that left no lock, and things that are not a run directory.
+        let old = temp.join(format!("kweb-bridge-{}", tag(3)));
+        std::fs::create_dir_all(&old).unwrap();
+        let other = temp.join("kweb-bridge-test-1-2-3");
+        std::fs::create_dir_all(&other).unwrap();
+        let file = temp.join(format!("kweb-bridge-{}", tag(4)));
+        std::fs::write(&file, b"").unwrap();
+
+        assert_eq!(sweep_in(&temp, hour, SETTLE), 0, "nothing is old enough to be looked at or removed");
+        assert!(dead.exists() && old.exists());
+        assert_eq!(sweep_in(&temp, hour, none), 1, "the one whose bridge is gone");
+        assert!(!dead.exists() && live.cfg.join("mcp.json").exists() && old.exists());
+        assert_eq!(sweep_in(&temp, none, none), 1, "without a lock file: by age, as before");
+        assert!(!old.exists() && live.work.exists() && other.exists() && file.exists());
+        // Still locked after being looked at three times; gone with its run.
+        assert!(matches!(crate::keys::lock_file(&live.root.join(LOCK), None), Ok(None)));
+        let root = live.root.clone();
+        drop(live);
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

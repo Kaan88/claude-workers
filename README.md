@@ -846,7 +846,12 @@ once come to about 1.3 GiB at the defaults. Ordinary requests take a few MiB.
 - **A bridge that is killed hard** (`kill -9`, Task Manager, a power cut) cannot end its runs:
   on Unix and on Windows the CLI processes it had started go on until they finish or their own
   tool timeout ends them (about `--followup-timeout` plus 15 s for a run that waits for tool
-  results), and their temporary directories are removed by the next start. Tying them to the
+  results), and their temporary directories are removed by the next start of a bridge of the
+  same user. Each run's directory holds a lock file that its bridge keeps locked while it
+  lives, so a start removes only directories whose bridge is gone, never those of another
+  bridge that is running beside it, whatever the two `--run-timeout`s are (a directory without
+  a lock file, from an earlier version, is removed when it is older than twice `--run-timeout`
+  and an hour). Tying them to the
   bridge on Windows needs a job object, which cannot be made without `unsafe` code or another
   dependency; the crate forbids the first and avoids the second. Stop the bridge with Ctrl+C or
   SIGTERM (the systemd unit does) and every run is ended and waited for.

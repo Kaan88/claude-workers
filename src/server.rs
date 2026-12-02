@@ -1096,7 +1096,8 @@ pub async fn run(config: Config) -> Result<(), String> {
     let mcp_addr = mcp.local_addr().map_err(|_| "cannot read the tool endpoint address".to_string())?;
 
     let limits = &config.limits;
-    // Another bridge of the same user may be running; its directories are younger than this.
+    // Another bridge of the same user may be running: its runs' directories are locked and are
+    // left alone whatever their age. The age is for directories without a lock (an older version's).
     let stale = cli::sweep_stale((limits.run_timeout * 2).max(Duration::from_secs(3600)));
     if stale > 0 {
         log::line(format_args!("removed {stale} run directories left by an earlier bridge"));
