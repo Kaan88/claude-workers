@@ -793,7 +793,11 @@ Who can reach it:
   start that count anew;
 - the MCP endpoint is on its own loopback-only port; the app-facing port never serves it. Each
   run has its own random secret, kept in a file only the bridge's user can read, never on a
-  command line; without it the endpoint answers an empty 401.
+  command line; without it the endpoint answers an empty 401. That file and the system prompt
+  file are in the run's own temporary directory: mode 700 on Unix (the files 600); on Windows
+  the directory is given to your account alone before anything is written into it (inherited
+  permissions removed, full control for your own SID, with `icacls`, one call per run), and a
+  warning in the log says so once if that fails.
 
 Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 MiB for images: a
 phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),

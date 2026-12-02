@@ -186,6 +186,28 @@ impl RunDir {
         Ok(dir)
     }
 
+    /// Windows: gives the directory, and with it everything made in it afterwards (the run's
+    /// MCP secret, the system prompt), to this user's account alone, as `admin.json` is (see
+    /// `keys::restrict_to_me`): a directory has no mode there and would otherwise only have
+    /// what it inherits from the temporary directory. Called before anything is written into
+    /// it. Where it cannot be done the files rely on the temporary directory, and the log says
+    /// so once. Elsewhere the directory was made with mode 700 and nothing is left to do.
+    pub async fn restrict(&self) {
+        #[cfg(windows)]
+        {
+            let root = self.root.clone();
+            let done = tokio::task::spawn_blocking(move || crate::keys::restrict_to_me(&root, true));
+            let restricted = matches!(tokio::time::timeout(Duration::from_secs(15), done).await, Ok(Ok(true)));
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !restricted && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::log::line(format_args!(
+                    "WARNING: a run's directory could not be restricted to your account (icacls); the run's secret \
+                     and system prompt rely on the permissions of the temporary directory"
+                ));
+            }
+        }
+    }
+
     /// Writes a file into `cfg/` that only the bridge's user can read.
     pub fn write_private(&self, name: &str, contents: &[u8]) -> io::Result<PathBuf> {
         use std::io::Write;
@@ -369,6 +391,34 @@ mod tests {
         assert!(matches!(crate::keys::lock_file(&live.root.join(LOCK), None), Ok(None)));
         let root = live.root.clone();
         drop(live);
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    /// On Windows a run's files are this account's alone: after `restrict`, what is written
+    /// into the directory has one entry, inherited from the directory, and none from above it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_runs_files_are_this_accounts_alone_on_windows() {
+        use crate::keys::tests::acl_of;
+        let temp = std::env::temp_dir().join(format!("kweb-acl-{}", crate::secret::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let dir = RunDir::create_in(&temp, &"c".repeat(32)).unwrap();
+        assert!(acl_of(&dir.cfg).len() > 1, "as made, it has what the temporary directory gives it");
+        dir.restrict().await;
+        let secret = dir.write_private("mcp.json", b"{}").unwrap();
+        let top = acl_of(&dir.root);
+        assert!(top.len() == 1 && top[0].ends_with(":(OI)(CI)(F)"), "{top:?}");
+        for path in [&secret, &dir.cfg, &dir.work, &dir.root.join(LOCK)] {
+            let entries = acl_of(path);
+            assert_eq!(entries.len(), 1, "{path:?}: {entries:?}");
+            assert!(entries[0].contains("(I)") && entries[0].ends_with("(F)"), "{entries:?}");
+            assert_eq!(entries[0].split(':').next(), top[0].split(':').next(), "the same account");
+        }
+        // The bridge and what it starts still read and write there, and it can be removed.
+        assert_eq!(std::fs::read(&secret).unwrap(), b"{}");
+        let root = dir.root.clone();
+        dir.remove().await;
         assert!(!root.exists());
         let _ = std::fs::remove_dir_all(temp);
     }

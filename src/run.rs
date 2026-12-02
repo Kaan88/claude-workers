@@ -734,6 +734,7 @@ pub async fn start(
     drop(prompt);
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
+    dir.restrict().await;
     let mcp_config = if req.tools.is_empty() {
         None
     } else {

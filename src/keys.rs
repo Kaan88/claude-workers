@@ -698,7 +698,7 @@ fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
 pub const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
