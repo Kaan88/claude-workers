@@ -427,23 +427,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kweb-bridge"
-version = "0.0.1"
-dependencies = [
- "bytes",
- "getrandom",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ratatui",
- "rustix",
- "serde_json",
- "sha2",
- "subtle",
- "tokio",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -516,6 +499,23 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "model-gateway"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ratatui",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! The real bridge with fake-codex standing in for the Codex CLI (and fake-claude for Claude's):
+//! The real gateway with fake-codex standing in for the Codex CLI (and fake-claude for Claude's):
 //! the models served by Codex on every route, its tool calls parked and continued, the images
 //! its model generates, and how safely it is started.
 
@@ -19,10 +19,10 @@ fn script(scenarios: Value) -> Value {
     json!({ "scenarios": scenarios })
 }
 
-fn codex_bridge(scenarios: Value, extra: &[&str]) -> Bridge {
+fn codex_gateway(scenarios: Value, extra: &[&str]) -> Gateway {
     let mut args = codex_args().to_vec();
     args.extend_from_slice(extra);
-    Bridge::start(script(scenarios), &args, None)
+    Gateway::start(script(scenarios), &args, None)
 }
 
 fn plain() -> Value {
@@ -58,8 +58,8 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
-    let bridge = codex_bridge(plain(), &["--effort", "low"]);
-    let ids: Vec<String> = bridge.request("GET", "/v1/models", None, None).json()["data"]
+    let gateway = codex_gateway(plain(), &["--effort", "low"]);
+    let ids: Vec<String> = gateway.request("GET", "/v1/models", None, None).json()["data"]
         .as_array()
         .unwrap()
         .iter()
@@ -68,7 +68,7 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
     assert_eq!(ids, ["default", "haiku", "sonnet", "opus", "fable", CODEX_MODEL]);
 
     let messages = json!([{"role": "system", "content": "Be brief."}, user("Say hello")]);
-    let v = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": messages})).json();
+    let v = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": messages})).json();
     assert_eq!(v["choices"][0]["message"]["content"], "Hello from the fake Codex.");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(v["model"], CODEX_MODEL);
@@ -79,23 +79,23 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
     assert_eq!(v["usage"]["completion_tokens_details"]["reasoning_tokens"], 4);
 
     let body = json!({"model": CODEX_MODEL, "max_tokens": 64, "system": "Be brief.", "messages": [user("Say hello")]});
-    let v = messages_route(&bridge, &body).json();
+    let v = messages_route(&gateway, &body).json();
     assert_eq!(v["content"][0]["text"], "Hello from the fake Codex.");
     assert_eq!(v["stop_reason"], "end_turn");
     assert_eq!((&v["usage"]["input_tokens"], &v["usage"]["cache_read_input_tokens"]), (&json!(20), &json!(3400)));
     assert_eq!(v["usage"]["output_tokens"], 9);
 
     let body = json!({"model": CODEX_MODEL, "instructions": "Be brief.", "input": "Say hello"});
-    let v = bridge.request("POST", "/v1/responses", None, Some(&body.to_string())).json();
+    let v = gateway.request("POST", "/v1/responses", None, Some(&body.to_string())).json();
     assert_eq!(v["status"], "completed");
     assert_eq!(v["output"][0]["content"][0]["text"], "Hello from the fake Codex.");
     assert_eq!(v["output"].as_array().unwrap().len(), 1);
 
     let body = json!({"model": CODEX_MODEL, "prompt": "Say hello"});
-    let v = bridge.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
+    let v = gateway.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
     assert_eq!(v["choices"][0]["text"], "Hello from the fake Codex.");
 
-    let records = bridge.wait_records(4);
+    let records = gateway.wait_records(4);
     assert_eq!(records.len(), 4);
     for r in &records {
         assert_eq!(r["cli"], "codex");
@@ -123,12 +123,12 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
         assert!(!args.iter().any(|a| a.contains("Say hello") || a.contains("Be brief")));
         assert_eq!(r["prompt"], "Say hello");
         assert_eq!((&r["cwd_is_work"], &r["work_entries"]), (&json!(true), &json!(0)), "an empty directory");
-        // Its environment: nothing of the bridge's, no credential, none of Claude's own.
+        // Its environment: nothing of the gateway's, no credential, none of Claude's own.
         let env = env_of(r);
         assert!(env.contains(&"CODEX_HOME".to_string()) && env.contains(&"PATH".to_string()));
         for never in [
             CANARY,
-            "KWEB_BRIDGE_KEY",
+            "MODEL_GATEWAY_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
@@ -137,34 +137,34 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
             "MAX_THINKING_TOKENS",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-            "KWEB_MCP_SECRET",
+            "MODEL_GATEWAY_MCP_SECRET",
         ] {
             assert!(!env.contains(&never.to_string()), "{never}");
         }
     }
     let with_system = records.iter().filter(|r| r["system"] == "Be brief.").count();
     assert_eq!(with_system, 3, "the three routes that sent a system prompt: {records:?}");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     // The run's directory, with the system prompt in it, is gone with the run.
     for r in &records {
         let args = args_of(r);
         let work = &args[args.iter().position(|a| a == "-C").unwrap() + 1];
-        assert!(work.contains("kweb-bridge-") && !Path::new(work).exists(), "{work}");
+        assert!(work.contains("model-gateway-") && !Path::new(work).exists(), "{work}");
     }
 }
 
-fn messages_route(bridge: &Bridge, body: &Value) -> Resp {
-    messages(bridge.addr, None, body)
+fn messages_route(gateway: &Gateway, body: &Value) -> Resp {
+    messages(gateway.addr, None, body)
 }
 
 #[test]
 fn whole_messages_stream_one_at_a_time_and_another_model_still_runs_claude() {
     let mut scenarios = plain();
     scenarios.as_array_mut().unwrap().push(json!({"when": "Ask Claude", "steps": [{"text": "Hello from Claude."}]}));
-    let bridge = codex_bridge(scenarios, &[]);
+    let gateway = codex_gateway(scenarios, &[]);
     let body = json!({"model": CODEX_MODEL, "stream": true, "stream_options": {"include_usage": true},
         "messages": [user("Say two things")]});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert!(resp.head.to_ascii_lowercase().contains("text/event-stream"));
     let s = read_sse(&resp.body);
     // Two messages of one turn, a blank line between them; each came as one piece.
@@ -183,21 +183,21 @@ fn whole_messages_stream_one_at_a_time_and_another_model_still_runs_claude() {
     assert!(resp.body.contains("\"prompt_tokens\":3420"));
 
     let body = json!({"model": CODEX_MODEL, "max_tokens": 64, "stream": true, "messages": [user("Say two things")]});
-    let (s, usage) = read_anthropic_sse(&messages_route(&bridge, &body).body);
+    let (s, usage) = read_anthropic_sse(&messages_route(&gateway, &body).body);
     assert_eq!(s.text, "First.\n\nSecond.");
     assert_eq!(s.finish.as_deref(), Some("end_turn"));
     assert!(s.done);
     assert_eq!(usage["output_tokens"], 9);
 
     let body = json!({"model": CODEX_MODEL, "stream": true, "input": "Say two things"});
-    let resp = bridge.request("POST", "/v1/responses", None, Some(&body.to_string()));
+    let resp = gateway.request("POST", "/v1/responses", None, Some(&body.to_string()));
     assert!(resp.body.contains("event: response.completed"));
     assert!(resp.body.contains("\"text\":\"First.\\n\\nSecond.\""));
 
-    // On the same bridge, a model that is not Codex's runs the Claude CLI as ever.
-    let v = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Ask Claude")]})).json();
+    // On the same gateway, a model that is not Codex's runs the Claude CLI as ever.
+    let v = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Ask Claude")]})).json();
     assert_eq!(v["choices"][0]["message"]["content"], "Hello from Claude.");
-    let records = bridge.wait_records(4);
+    let records = gateway.wait_records(4);
     let claude: Vec<&Value> = records.iter().filter(|r| r["cli"] != "codex").collect();
     assert_eq!(claude.len(), 1);
     assert!(claude[0]["args"].as_array().unwrap().iter().any(|a| a == "--tools"));
@@ -207,45 +207,45 @@ fn whole_messages_stream_one_at_a_time_and_another_model_still_runs_claude() {
     for codex in records.iter().filter(|r| r["cli"] == "codex") {
         assert!(!env_of(codex).contains(&"MAX_THINKING_TOKENS".to_string()), "{codex}");
     }
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
-fn a_failed_turn_and_a_cli_that_goes_away_are_told_in_the_bridges_own_words() {
-    let bridge = codex_bridge(plain(), &[]);
+fn a_failed_turn_and_a_cli_that_goes_away_are_told_in_the_gateways_own_words() {
+    let gateway = codex_gateway(plain(), &[]);
     let body = json!({"model": CODEX_MODEL, "stream": true, "messages": [user("fail please")]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, "partial");
     assert_eq!(s.error.as_deref(), Some("the Codex CLI reported an error"));
     assert!(s.done);
-    let resp = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("fail please")]}));
+    let resp = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("fail please")]}));
     assert_eq!(resp.status, 502);
     assert_eq!(resp.json()["error"]["message"], "the Codex CLI reported an error");
     assert!(resp.head.to_ascii_lowercase().contains("x-should-retry: true"));
     assert!(!resp.body.contains("CODEX-INTERNAL-ERROR-TEXT"));
 
-    let resp = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("vanish please")]}));
+    let resp = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("vanish please")]}));
     assert_eq!(resp.status, 502);
     assert_eq!(resp.json()["error"]["message"], "the Codex CLI ended without an answer");
     let body = json!({"model": CODEX_MODEL, "max_tokens": 64, "messages": [user("vanish please")]});
-    let resp = messages_route(&bridge, &body);
+    let resp = messages_route(&gateway, &body);
     assert_eq!(resp.status, 502);
     assert_eq!(resp.json()["error"]["message"], "the Codex CLI ended without an answer");
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert!(!log.contains("CODEX-INTERNAL-ERROR-TEXT") && !log.contains("fail please"));
 }
 
 #[test]
 fn a_codex_model_needs_the_codex_cli() {
     // Without --codex no such model is offered, and nothing is started for it.
-    let bridge = Bridge::start(script(plain()), &[], None);
-    let resp = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Say hello")]}));
+    let gateway = Gateway::start(script(plain()), &[], None);
+    let resp = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 404);
     assert_eq!(resp.json()["error"]["code"], "model_not_found");
-    assert!(!bridge.request("GET", "/v1/models", None, None).body.contains(CODEX_MODEL));
-    assert!(bridge.records().is_empty());
-    drop(bridge);
+    assert!(!gateway.request("GET", "/v1/models", None, None).body.contains(CODEX_MODEL));
+    assert!(gateway.records().is_empty());
+    drop(gateway);
 
     let (code, err) = start_fails(&["--codex-model", CODEX_MODEL], None);
     assert_ne!(code, Some(0));
@@ -253,9 +253,10 @@ fn a_codex_model_needs_the_codex_cli() {
     let (_, err) = start_fails(&["--codex", "codex", "--codex-model", "haiku"], None);
     assert!(err.contains("the Claude CLI serves"), "{err}");
 
-    // A Codex CLI that is not there: the request is told so, in the bridge's words.
-    let bridge = Bridge::start(script(plain()), &["--codex", "/no/such/codex-cli", "--codex-model", CODEX_MODEL], None);
-    let resp = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Say hello")]}));
+    // A Codex CLI that is not there: the request is told so, in the gateway's words.
+    let gateway =
+        Gateway::start(script(plain()), &["--codex", "/no/such/codex-cli", "--codex-model", CODEX_MODEL], None);
+    let resp = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 502);
     assert_eq!(resp.json()["error"]["message"], "the Codex CLI could not be started");
 }
@@ -272,12 +273,12 @@ fn tool_steps() -> Value {
 /// and all of them are answered in the one process.
 #[test]
 fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
-    let bridge =
-        codex_bridge(json!([{"when": "Find my invoices", "steps": tool_steps()}]), &["--followup-timeout", "8"]);
+    let gateway =
+        codex_gateway(json!([{"when": "Find my invoices", "steps": tool_steps()}]), &["--followup-timeout", "8"]);
     let first = vec![user("Find my invoices")];
     let body = json!({"model": CODEX_MODEL, "stream": true, "stream_options": {"include_usage": true},
         "messages": first, "tools": tools()});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200);
     let s = read_sse(&resp.body);
     assert_eq!(s.text, "Let me look.");
@@ -289,7 +290,7 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     // A response that ends with tool calls has no usage of Codex's to give.
     assert!(resp.body.contains("\"prompt_tokens\":0") && resp.body.contains("\"completion_tokens\":0"));
 
-    let records = bridge.wait_records(1);
+    let records = gateway.wait_records(1);
     let pid = records[0]["pid"].as_u64().unwrap() as u32;
     assert!(pid_alive(pid));
     assert_eq!(records[0]["tools"], json!(["search_mail", "list_folders"]));
@@ -297,15 +298,15 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     // The secret came in the environment, under the name the arguments give, and is in no argument.
     let (args, env) = (args_of(&records[0]), env_of(&records[0]));
     let secret = records[0]["mcp_secret"].as_str().unwrap();
-    assert!(secret.len() >= 32 && env.contains(&"KWEB_MCP_SECRET".to_string()));
-    assert_eq!(records[0]["mcp_secret_variable"], "KWEB_MCP_SECRET");
+    assert!(secret.len() >= 32 && env.contains(&"MODEL_GATEWAY_MCP_SECRET".to_string()));
+    assert_eq!(records[0]["mcp_secret_variable"], "MODEL_GATEWAY_MCP_SECRET");
     assert!(!args.iter().any(|a| a.contains(secret)));
     assert!(records[0]["mcp_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
     assert!(args.contains(&"mcp_servers.app.default_tools_approval_mode=\"approve\"".to_string()));
-    assert_eq!(records[0]["tool_timeout_sec"], "23", "15 s later than the bridge gives up");
+    assert_eq!(records[0]["tool_timeout_sec"], "23", "15 s later than the gateway gives up");
 
     // The second call arrives when the first is answered: the next response carries it.
-    let resp = bridge.chat(None, &for_codex(follow_up(&first, &s.calls, &[(0, "2 invoices")], false)));
+    let resp = gateway.chat(None, &for_codex(follow_up(&first, &s.calls, &[(0, "2 invoices")], false)));
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
@@ -321,19 +322,19 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     history.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": s.calls[0].0, "type": "function",
         "function": {"name": "search_mail", "arguments": s.calls[0].2}}]}));
     history.push(json!({"role": "tool", "tool_call_id": s.calls[0].0, "content": "2 invoices"}));
-    let resp = bridge.chat(None, &for_codex(follow_up(&history, &second, &[(0, "Inbox, Archive")], false)));
+    let resp = gateway.chat(None, &for_codex(follow_up(&history, &second, &[(0, "Inbox, Archive")], false)));
     let v = resp.json();
     assert_eq!(v["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox, Archive;");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(v["usage"]["prompt_tokens"], 3420);
 
-    let records = bridge.records();
+    let records = gateway.records();
     assert_eq!(records.len(), 1, "one process for the whole conversation");
     let calls = records[0]["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|c| c["status"] == 200 && c["is_error"] == false));
-    bridge.assert_no_cli_left();
-    assert!(!bridge.stop().contains("invoice"));
+    gateway.assert_no_cli_left();
+    assert!(!gateway.stop().contains("invoice"));
 }
 
 /// Calls the model makes together reach the client together, on the Messages route too; a
@@ -350,7 +351,7 @@ fn calls_made_together_are_one_turn() {
             "together": true},
         {"echo": true}
     ]);
-    let bridge = codex_bridge(
+    let gateway = codex_gateway(
         json!([{"when": "Both at once", "steps": together}, {"when": "One at a time", "steps": twice}]),
         &["--followup-timeout", "8"],
     );
@@ -361,7 +362,7 @@ fn calls_made_together_are_one_turn() {
     ]);
     let first = json!({"role": "user", "content": "Both at once"});
     let body = json!({"model": CODEX_MODEL, "max_tokens": 1024, "messages": [first], "tools": anthropic_tools});
-    let v = messages_route(&bridge, &body).json();
+    let v = messages_route(&gateway, &body).json();
     assert_eq!(v["stop_reason"], "tool_use");
     let uses: Vec<&Value> = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").collect();
     assert_eq!(uses.len(), 2, "{v}");
@@ -375,27 +376,27 @@ fn calls_made_together_are_one_turn() {
         .collect();
     let body = json!({"model": CODEX_MODEL, "max_tokens": 1024, "tools": anthropic_tools, "messages": [
         first, {"role": "assistant", "content": v["content"]}, {"role": "user", "content": results}]});
-    let v = messages_route(&bridge, &body).json();
+    let v = messages_route(&gateway, &body).json();
     assert_eq!(v["content"][0]["text"], "search_mail=R-search_mail;list_folders=R-list_folders;");
     assert_eq!(v["stop_reason"], "end_turn");
-    assert_eq!(bridge.records().len(), 1);
+    assert_eq!(gateway.records().len(), 1);
 
     let first = vec![user("One at a time")];
     let body = json!({"model": CODEX_MODEL, "messages": first, "tools": tools(), "parallel_tool_calls": false});
-    let v = bridge.chat(None, &body).json();
+    let v = gateway.chat(None, &body).json();
     let calls = calls_of_whole(&v);
     assert_eq!(calls.len(), 1);
     let mut body = for_codex(follow_up(&first, &calls, &[(0, "found")], false));
     body["parallel_tool_calls"] = json!(false);
-    let text = bridge.chat(None, &body).json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let text = gateway.chat(None, &body).json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
     assert!(text.contains("search_mail=found;"), "{text}");
     assert!(text.contains("search_mail!=the client takes one tool call at a time"), "{text}");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn calls_that_cannot_be_handed_on_and_a_client_that_never_answers() {
-    let bridge = codex_bridge(
+    let gateway = codex_gateway(
         json!([
             {"when": "Call a stranger", "steps": [{"tools": [{"name": "delete_everything", "input": {}}]}, {"echo": true}]},
             {"when": "Call badly", "steps": [{"tools": [{"name": "search_mail", "arguments": [1, 2]}]}, {"echo": true}]},
@@ -405,12 +406,12 @@ fn calls_that_cannot_be_handed_on_and_a_client_that_never_answers() {
     );
     // A tool the request never offered: the model is told, the client hears nothing of it.
     let body = json!({"model": CODEX_MODEL, "messages": [user("Call a stranger")], "tools": tools()});
-    let v = bridge.chat(None, &body).json();
+    let v = gateway.chat(None, &body).json();
     assert_eq!(v["choices"][0]["message"]["content"], "delete_everything!=this tool is not one the client offers;");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
-    // Arguments that are no JSON object are not made into a call of the bridge's own making.
+    // Arguments that are no JSON object are not made into a call of the gateway's own making.
     let body = json!({"model": CODEX_MODEL, "messages": [user("Call badly")], "tools": tools()});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 502);
     assert_eq!(
         resp.json()["error"]["message"],
@@ -419,15 +420,15 @@ fn calls_that_cannot_be_handed_on_and_a_client_that_never_answers() {
 
     // No results in time: the run and its process end.
     let body = json!({"model": CODEX_MODEL, "messages": [user("Find my invoices")], "tools": tools()});
-    let v = bridge.chat(None, &body).json();
+    let v = gateway.chat(None, &body).json();
     let calls = calls_of_whole(&v);
     assert_eq!(calls.len(), 1);
-    wait_for("the parked run ends", || bridge.log().contains("no tool results in time"));
-    bridge.assert_no_cli_left();
+    wait_for("the parked run ends", || gateway.log().contains("no tool results in time"));
+    gateway.assert_no_cli_left();
     // The results come too late: the conversation goes on in a fresh run, as for Claude.
     let late = for_codex(follow_up(&[user("Find my invoices")], &calls, &[(0, "late")], false));
-    assert_eq!(bridge.chat(None, &late).status, 200);
-    assert_eq!(bridge.wait_records(4).len(), 4);
+    assert_eq!(gateway.chat(None, &late).status, 200);
+    assert_eq!(gateway.wait_records(4).len(), 4);
 }
 
 fn image_steps() -> Value {
@@ -436,7 +437,7 @@ fn image_steps() -> Value {
 
 #[test]
 fn generated_images_come_back_in_the_answer_and_leave_the_machine() {
-    let bridge = codex_bridge(
+    let gateway = codex_gateway(
         json!([
             {"when": "Draw a bridge", "steps": image_steps()},
             {"when": "Only the picture", "steps": [{"image": "png"}]},
@@ -449,22 +450,22 @@ fn generated_images_come_back_in_the_answer_and_leave_the_machine() {
 
     // Whole and streamed, in the text; a stop sequence that is in the image's data cuts nothing.
     let body = json!({"model": CODEX_MODEL, "messages": [user("Draw a bridge")], "stop": ["iVBOR"], "max_tokens": 8});
-    let v = bridge.chat(None, &body).json();
+    let v = gateway.chat(None, &body).json();
     assert_eq!(v["choices"][0]["message"]["content"].as_str().unwrap(), both);
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     let body = json!({"model": CODEX_MODEL, "stream": true, "messages": [user("Draw a bridge")]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, both);
     assert!(s.done && s.error.is_none());
     let body = json!({"model": CODEX_MODEL, "max_tokens": 1024, "messages": [user("Draw a bridge")]});
-    assert_eq!(messages_route(&bridge, &body).json()["content"][0]["text"].as_str().unwrap(), both);
+    assert_eq!(messages_route(&gateway, &body).json()["content"][0]["text"].as_str().unwrap(), both);
     let body = json!({"model": CODEX_MODEL, "prompt": "Only the picture"});
-    let v = bridge.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
+    let v = gateway.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
     assert_eq!(v["choices"][0]["text"].as_str().unwrap(), png, "no blank line before the only thing there is");
 
     // The Responses route: the same text, and an output item for each image.
     let body = json!({"model": CODEX_MODEL, "input": "Draw a bridge"});
-    let v = bridge.request("POST", "/v1/responses", None, Some(&body.to_string())).json();
+    let v = gateway.request("POST", "/v1/responses", None, Some(&body.to_string())).json();
     let output = v["output"].as_array().unwrap();
     assert_eq!(output.len(), 3, "{v}");
     assert_eq!(output[0]["content"][0]["text"].as_str().unwrap(), both);
@@ -473,7 +474,7 @@ fn generated_images_come_back_in_the_answer_and_leave_the_machine() {
     assert!(output[1]["id"].as_str().unwrap().starts_with("ig_"));
     assert_eq!(output[2]["result"], JPEG);
     let body = json!({"model": CODEX_MODEL, "stream": true, "input": "Draw a bridge"});
-    let resp = bridge.request("POST", "/v1/responses", None, Some(&body.to_string()));
+    let resp = gateway.request("POST", "/v1/responses", None, Some(&body.to_string()));
     let events: Vec<Value> =
         resp.body.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
     let done: Vec<&Value> = events
@@ -487,37 +488,37 @@ fn generated_images_come_back_in_the_answer_and_leave_the_machine() {
     assert_eq!(last["response"]["output"].as_array().unwrap().len(), 3);
 
     // A run that fails after it generated one: nothing is sent, nothing is kept.
-    let resp = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Draw and fail")]}));
+    let resp = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Draw and fail")]}));
     assert_eq!(resp.status, 502);
-    bridge.assert_no_cli_left();
-    let records = bridge.records();
+    gateway.assert_no_cli_left();
+    let records = gateway.records();
     assert_eq!(records.len(), 7);
     for r in &records {
         let dir = r["generated_dir"].as_str().unwrap();
         assert!(dir.contains("generated_images") && !Path::new(dir).exists(), "{dir} was left behind");
     }
-    assert!(bridge.dir.join("generated_images").exists(), "only the runs' own folders are removed");
-    let log = bridge.stop();
+    assert!(gateway.dir.join("generated_images").exists(), "only the runs' own folders are removed");
+    let log = gateway.stop();
     assert!(!log.contains(PNG) && !log.contains("iVBOR"));
 }
 
 #[test]
 fn an_image_over_the_limit_is_left_out() {
     let steps = json!([{"text": "Two."}, {"image": "png", "bytes": 4000}, {"image": "png"}]);
-    let bridge = codex_bridge(json!([{"when": "Draw a bridge", "steps": steps}]), &["--max-image-bytes", "1000"]);
-    let v = bridge.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Draw a bridge")]})).json();
+    let gateway = codex_gateway(json!([{"when": "Draw a bridge", "steps": steps}]), &["--max-image-bytes", "1000"]);
+    let v = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Draw a bridge")]})).json();
     assert_eq!(
         v["choices"][0]["message"]["content"].as_str().unwrap(),
         format!("Two.\n\n![image](data:image/png;base64,{PNG})")
     );
-    bridge.assert_no_cli_left();
-    let dir = bridge.records()[0]["generated_dir"].as_str().unwrap().to_string();
+    gateway.assert_no_cli_left();
+    let dir = gateway.records()[0]["generated_dir"].as_str().unwrap().to_string();
     assert!(!Path::new(&dir).exists());
 }
 
 #[test]
 fn an_image_of_the_request_reaches_codex_as_a_file() {
-    let bridge = codex_bridge(json!([{"when": "What is this", "steps": [{"text": "A dot."}]}]), &[]);
+    let gateway = codex_gateway(json!([{"when": "What is this", "steps": [{"text": "A dot."}]}]), &[]);
     let content = json!([
         {"type": "text", "text": "What is this? "},
         {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG}")}},
@@ -525,9 +526,9 @@ fn an_image_of_the_request_reaches_codex_as_a_file() {
         {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{JPEG}")}}
     ]);
     let body = json!({"model": CODEX_MODEL, "messages": [{"role": "user", "content": content}]});
-    let v = bridge.chat(None, &body).json();
+    let v = gateway.chat(None, &body).json();
     assert_eq!(v["choices"][0]["message"]["content"], "A dot.");
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     // The text says where each image was; the images are files of the run's private directory.
     assert_eq!(record["prompt"], "What is this? [image 1] And this? [image 2]");
     let images = record["images"].as_array().unwrap();
@@ -538,10 +539,10 @@ fn an_image_of_the_request_reaches_codex_as_a_file() {
     let n = args.len();
     assert_eq!((args[n - 4].as_str(), args[n - 2].as_str()), ("-i", "-i"), "the images are the last arguments");
     assert_eq!((&json!(args[n - 3]), &json!(args[n - 1])), (&images[0]["path"], &images[1]["path"]));
-    assert!(args[n - 3].contains("kweb-bridge-") && args[n - 3].ends_with("image-1.png"));
+    assert!(args[n - 3].contains("model-gateway-") && args[n - 3].ends_with("image-1.png"));
     assert!(args[n - 1].ends_with("image-2.jpeg"));
     assert!(!args.iter().any(|a| a.contains(PNG) || a.contains("What is this")));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     assert!(!Path::new(&args[n - 3]).exists(), "the file went with the run's directory");
 }
 
@@ -549,10 +550,10 @@ fn an_image_of_the_request_reaches_codex_as_a_file() {
 fn check_and_status_show_the_codex_cli_and_its_models() {
     let dir = unique_dir();
     let state = dir.join("state");
-    let out = Command::new(env!("CARGO_BIN_EXE_kweb-bridge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
         .args(["check", "--codex", "/opt/codex/bin/codex", "--codex-model", "gpt-6.2-sol", "--state-dir"])
         .arg(&state)
-        .env_remove("KWEB_BRIDGE_KEY")
+        .env_remove("MODEL_GATEWAY_KEY")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -560,19 +561,19 @@ fn check_and_status_show_the_codex_cli_and_its_models() {
     let line = text.lines().find(|l| l.starts_with("codex ")).unwrap();
     assert!(line.contains("codex") && line.contains("for gpt-6.2-sol"), "{line}");
     assert!(text.lines().any(|l| l.starts_with("models ") && l.ends_with("fable, gpt-6.2-sol")), "{text}");
-    let out = Command::new(env!("CARGO_BIN_EXE_kweb-bridge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
         .args(["check", "--state-dir"])
         .arg(&state)
-        .env_remove("KWEB_BRIDGE_KEY")
+        .env_remove("MODEL_GATEWAY_KEY")
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("none (no --codex)"));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let bridge = codex_bridge(plain(), &[]);
+    let gateway = codex_gateway(plain(), &[]);
     let status = |json: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kweb-bridge"));
-        command.arg("status").arg("--state-dir").arg(bridge.dir.join("state"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
+        command.arg("status").arg("--state-dir").arg(gateway.dir.join("state"));
         if json {
             command.arg("--json");
         }

@@ -3,8 +3,8 @@
 
 use std::process::ExitCode;
 
-use kweb_bridge::config::{self, Command, HELP};
-use kweb_bridge::{log, secret, server, unit};
+use model_gateway::config::{self, Command, HELP};
+use model_gateway::{log, secret, server, unit};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -15,13 +15,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
-            println!("kweb-bridge {}", env!("CARGO_PKG_VERSION"));
+            println!("model-gateway {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Ok(Command::Unit(config, given)) => {
             let exe = std::env::current_exe().ok().and_then(|p| std::path::absolute(p).ok());
             let Some(exe) = exe else {
-                eprintln!("kweb-bridge: cannot find the path of this program");
+                eprintln!("model-gateway: cannot find the path of this program");
                 return ExitCode::FAILURE;
             };
             match unit::unit_text(&exe, &given, &config) {
@@ -30,23 +30,23 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(message) => {
-                    eprintln!("kweb-bridge: {message}");
+                    eprintln!("model-gateway: {message}");
                     ExitCode::from(2)
                 }
             }
         }
         Ok(Command::Check(config)) => {
-            print!("{}", kweb_bridge::ctl::check_text(&config));
+            print!("{}", model_gateway::ctl::check_text(&config));
             ExitCode::SUCCESS
         }
-        Ok(Command::Ctl(sub, args)) => kweb_bridge::ctl::run(&sub, args),
+        Ok(Command::Ctl(sub, args)) => model_gateway::ctl::run(&sub, args),
         Ok(Command::Keygen) => match secret::random_hex(32) {
             Ok(key) => {
                 println!("{key}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("kweb-bridge: {e}");
+                eprintln!("model-gateway: {e}");
                 ExitCode::FAILURE
             }
         },
@@ -54,20 +54,20 @@ fn main() -> ExitCode {
             let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(_) => {
-                    log::line(format_args!("kweb-bridge: cannot start the async runtime"));
+                    log::line(format_args!("model-gateway: cannot start the async runtime"));
                     return ExitCode::FAILURE;
                 }
             };
             match runtime.block_on(server::run(*config)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(message) => {
-                    log::line(format_args!("kweb-bridge: {message}"));
+                    log::line(format_args!("model-gateway: {message}"));
                     ExitCode::FAILURE
                 }
             }
         }
         Err(message) => {
-            eprintln!("kweb-bridge: {message}");
+            eprintln!("model-gateway: {message}");
             ExitCode::from(2)
         }
     }

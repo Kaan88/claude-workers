@@ -1,20 +1,20 @@
-//! CLI runs: starting one, parking it while the app runs its tools, and continuing it.
+//! CLI runs: starting one, parking it while the client runs its tools, and continuing it.
 //!
 //! Each run is owned by one task (the "actor") that holds the child process, reads its output,
-//! answers the MCP `tools/call` requests the CLI makes to the bridge, and sends [`Event`]s to the
+//! answers the MCP `tools/call` requests the CLI makes to the gateway, and sends [`Event`]s to the
 //! HTTP response currently attached to it. When the model asks for tools, the actor hands the
-//! calls to the app, drops the response (that HTTP exchange ends) and waits, with the CLI's
-//! `tools/call` requests held open, for the app's follow-up request carrying the results.
+//! calls to the client, drops the response (that HTTP exchange ends) and waits, with the CLI's
+//! `tools/call` requests held open, for the client's follow-up request carrying the results.
 //!
 //! A run of the Codex CLI (see `codex`) differs in two ways. Its output has whole messages and
 //! one usage at the end of the turn. And the model's tool call is the `tools/call` request
 //! itself: the actor gathers the requests that come within a moment of each other, hands them
-//! to the app as one turn's calls and holds them open as it does Claude's.
+//! to the client as one turn's calls and holds them open as it does Claude's.
 //!
 //! The run ends, and the child is killed and waited for, when the answer is complete, the CLI
-//! fails or exits, the app does not come back in time, the run lives too long or uses too many
+//! fails or exits, the client does not come back in time, the run lives too long or uses too many
 //! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
-//! bridge shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
+//! gateway shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -51,7 +51,7 @@ pub enum Event {
     /// `Done`. They are not text: no stop sequence and no token limit looks at them.
     Images(Vec<Image>),
     Done(Usage, Finish),
-    /// A fixed sentence of the bridge's; never the CLI's own text.
+    /// A fixed sentence of the gateway's; never the CLI's own text.
     Error(&'static str),
 }
 
@@ -136,8 +136,8 @@ pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at onc
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
 pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
 pub const TOO_LONG: &str = "the run took too long";
-pub const SHUTTING_DOWN: &str = "the bridge is shutting down";
-pub const INTERNAL: &str = "the bridge failed";
+pub const SHUTTING_DOWN: &str = "the gateway is shutting down";
+pub const INTERNAL: &str = "the gateway failed";
 /// The operator ended the run (the admin channel's cancel, or the tunnel switch): asking again
 /// would only start it again, so it is not to be retried.
 pub const CANCELLED: &str = "the run was cancelled by the operator";
@@ -145,10 +145,10 @@ pub const CANCELLED: &str = "the run was cancelled by the operator";
 /// which clients look for to shorten a conversation (Claude Code does).
 pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
 /// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
-pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the bridge's Claude login is reached; try again later";
+pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
-/// or the bridge, not a limit the answer ran into.
+/// or the gateway, not a limit the answer ran into.
 pub fn retryable(message: &str) -> bool {
     [CLI_ERROR, CLI_ENDED, CODEX_ERROR, CODEX_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
 }
@@ -203,7 +203,7 @@ pub struct Failure {
 /// The failure a message of a run's stands for. What the services themselves refuse with a
 /// status of their own keeps that status here: a conversation that is too long is the
 /// request's fault (400; OpenAI's code is `context_length_exceeded`), a limit of the login is a
-/// 429. Everything else is the bridge's or the CLI's failure: 502, or 503 while shutting down.
+/// 429. Everything else is the gateway's or the CLI's failure: 502, or 503 while shutting down.
 pub fn failure(message: &str) -> Failure {
     let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
     match message {
@@ -223,8 +223,8 @@ pub const NO_RESULT: &str = "the client sent no result for this call";
 pub const ONE_AT_A_TIME: &str =
     "the client takes one tool call at a time; make this call again after the first one's result";
 
-/// What a held `tools/call` is answered with: the app's result text (an error if the app says
-/// so), or one of the bridge's fixed sentences as an error.
+/// What a held `tools/call` is answered with: the client's result text (an error if the client says
+/// so), or one of the gateway's fixed sentences as an error.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolReply {
     pub text: String,
@@ -265,7 +265,7 @@ pub enum Asked {
     Call(Option<String>),
 }
 
-/// How long a Codex run gathers `tools/call` requests before it hands them to the app: calls
+/// How long a Codex run gathers `tools/call` requests before it hands them to the client: calls
 /// the model makes together come within a moment of each other and go to the client together.
 const GATHER: Duration = Duration::from_millis(150);
 
@@ -275,16 +275,16 @@ struct FollowUp {
     sink: mpsc::Sender<Event>,
 }
 
-/// A turn waiting for the app's results.
+/// A turn waiting for the client's results.
 struct Parked {
     calls: Vec<CallMap>,
     since: Instant,
 }
 
-/// One call of a parked turn: the id the app sees, the CLI's id and the tool's name.
+/// One call of a parked turn: the id the client sees, the CLI's id and the tool's name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallMap {
-    pub bridge_id: String,
+    pub gateway_id: String,
     pub tool_use_id: String,
     pub name: String,
 }
@@ -586,14 +586,14 @@ impl Registry {
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) {
         let mut inner = self.inner();
         for c in ids {
-            inner.calls.insert(c.bridge_id.clone(), handle.clone());
+            inner.calls.insert(c.gateway_id.clone(), handle.clone());
         }
     }
 
     fn remove_calls(&self, ids: &[CallMap]) {
         let mut inner = self.inner();
         for c in ids {
-            inner.calls.remove(&c.bridge_id);
+            inner.calls.remove(&c.gateway_id);
         }
     }
 
@@ -607,7 +607,7 @@ impl Registry {
     }
 
     /// Ends the run with this key that has waited longest for tool results, to make room.
-    /// False if there is none. (The app stops a chat by not sending the results, so a parked run
+    /// False if there is none. (The client stops a chat by not sending the results, so a parked run
     /// may wait for a follow-up that never comes.) Only ever a run of the same key: no request
     /// can end another key's run.
     fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
@@ -649,18 +649,18 @@ impl Registry {
 /// The results of a follow-up, in the parked turn's order and keyed by the CLI's ids, if the
 /// follow-up names only calls of the turn, each at most once, and at least one. A call it leaves
 /// out is answered with [`NO_RESULT`] as an error (a client may take fewer calls of a turn than
-/// the model made, as the app does beyond its own limit).
+/// the model made, as the client does beyond its own limit).
 pub fn map_results(parked: &[CallMap], trailing: &[ToolOut]) -> Option<Vec<(String, ToolReply)>> {
     if trailing.is_empty() || trailing.len() > parked.len() {
         return None;
     }
     let mut by_id = HashMap::new();
     for out in trailing {
-        if !parked.iter().any(|c| c.bridge_id == out.id) || by_id.insert(out.id.as_str(), out).is_some() {
+        if !parked.iter().any(|c| c.gateway_id == out.id) || by_id.insert(out.id.as_str(), out).is_some() {
             return None;
         }
     }
-    let reply = |c: &CallMap| match by_id.get(c.bridge_id.as_str()) {
+    let reply = |c: &CallMap| match by_id.get(c.gateway_id.as_str()) {
         Some(out) => ToolReply { text: out.text.clone(), is_error: out.is_error, images: out.images.clone() },
         None => ToolReply::error(NO_RESULT),
     };
@@ -682,7 +682,7 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
     let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.waiting(&t.id, key)).collect();
     let Some(handle) = handles.iter().flatten().next().cloned() else {
         // No id names a live run of this key: nothing to continue (no tool results, or the run
-        // is gone because the bridge restarted or the run timed out, or the ids are those of
+        // is gone because the gateway restarted or the run timed out, or the ids are those of
         // another key's run, which is left alone). See `start` for what happens.
         return Continuation::Fresh;
     };
@@ -764,12 +764,12 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 /// Starts a run for `req`, attached to `sink`.
 ///
 /// A request that ends with tool results also comes here when no live run waits for them (the
-/// bridge restarted, or the run timed out and was killed): a CLI process cannot be rebuilt from
+/// gateway restarted, or the run timed out and was killed): a CLI process cannot be rebuilt from
 /// the outside, so the whole conversation, earlier tool calls and results included, is flattened
 /// into the new run's prompt as fenced data and the model carries on from there.
 ///
 /// `key_cap`: the most runs the named key of `meta` may have at once. At that number the key's
-/// own longest-waiting run is ended to make room (as at the bridge's own limit); a key whose
+/// own longest-waiting run is ended to make room (as at the gateway's own limit); a key whose
 /// runs are all busy is refused. The count and the start are one step: the place is taken under
 /// the registry's lock and held until the run is registered, so requests at the same moment
 /// cannot go over the cap together.
@@ -866,7 +866,7 @@ pub async fn start(
                 let name = format!("image-{}.{}", n + 1, image.extension());
                 files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
             }
-            // The tool's own limit from the bridge's limit as it is now, as for Claude below.
+            // The tool's own limit from the gateway's limit as it is now, as for Claude below.
             let endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
                 port: state.mcp_port,
                 run_id: &run_id,
@@ -898,7 +898,7 @@ pub async fn start(
                 .args(cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json))
                 .env_clear()
                 .envs(state.child_env.iter().cloned());
-            // Every turn gets the bridge's budget, so thinking never cuts an answer short. A small
+            // Every turn gets the gateway's budget, so thinking never cuts an answer short. A small
             // client limit is enforced on the answer's visible text instead (about four characters
             // a token); a large one is "as much as you need" and not enforced.
             command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
@@ -908,7 +908,7 @@ pub async fn start(
             {
                 command.env(cli::THINKING_ENV, tokens.to_string());
             }
-            // From the limit as it is now, not as it was when the bridge started: a run parks for
+            // From the limit as it is now, not as it was when the gateway started: a run parks for
             // the `--followup-timeout` in force, and its CLI must not give up on the call before
             // that.
             command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
@@ -1037,7 +1037,7 @@ enum End {
     Internal,
     /// The streaming client stopped reading for too long.
     Stalled,
-    /// The CLI wrote a line longer than the bridge reads.
+    /// The CLI wrote a line longer than the gateway reads.
     LineTooLong,
     /// The operator ended it.
     Cancelled,
@@ -1056,10 +1056,10 @@ impl End {
             End::Evicted => "it waited for tool results and a new request needed its slot",
             End::Limit => "a tool limit was exceeded",
             End::Cut => "the answer reached a stop sequence or its token limit",
-            End::Shutdown => "the bridge is shutting down",
+            End::Shutdown => "the gateway is shutting down",
             End::Internal => "internal failure",
             End::Stalled => "the client stopped reading",
-            End::LineTooLong => "the CLI wrote a line longer than the bridge reads",
+            End::LineTooLong => "the CLI wrote a line longer than the gateway reads",
             End::Cancelled => "cancelled by the operator",
         }
     }
@@ -1165,7 +1165,7 @@ struct Actor {
     /// Why a send to the response gave up, when it did not simply go away.
     emit_end: Option<End>,
     /// The usage the service gave at the start of the model turn that is going on; none between
-    /// turns. A turn's whole usage comes only at its end, so when the bridge ends an answer in
+    /// turns. A turn's whole usage comes only at its end, so when the gateway ends an answer in
     /// the middle of a turn (a stop sequence, the text limit) this is what is known of it.
     turn_start: Option<Usage>,
     /// The characters of text the turn that is going on has given the response.
@@ -1189,7 +1189,7 @@ struct Actor {
     /// A run of the Codex CLI: the reader of its output.
     codex: Option<codex::Translator>,
     /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
-    /// the app, and when they will be (see [`GATHER`]).
+    /// the client, and when they will be (see [`GATHER`]).
     gathered: Vec<ToolUse>,
     gather_until: Option<Instant>,
     /// Codex: a message that came while no response was attached (the turn was parked); it
@@ -1262,7 +1262,7 @@ impl Actor {
 
     /// Sends to the attached response; false if it has gone away, or has read nothing for
     /// `--followup-timeout` (a streaming client that stopped reading), or the run must end
-    /// meanwhile (its time is up, the bridge shuts down, it was refused). The send is raced
+    /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
         let Some(sink) = self.sink.clone() else { return true };
@@ -1369,7 +1369,7 @@ impl Actor {
             CliEvent::Refused(why) => self.no_answer = Some(why),
             CliEvent::Result { is_error, text } => {
                 if is_error {
-                    // The bridge's own sentence for what the CLI said went wrong, never the CLI's.
+                    // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
                     let too_long = text.as_deref().is_some_and(stream::too_long);
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
@@ -1509,7 +1509,7 @@ impl Actor {
         read.await.unwrap_or_default()
     }
 
-    /// The model asked for tools: hand them to the app and wait for its follow-up.
+    /// The model asked for tools: hand them to the client and wait for its follow-up.
     async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
         let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains_key(&c.name)).collect();
         if calls.is_empty() {
@@ -1522,7 +1522,7 @@ impl Actor {
             self.emit(Event::Error(TOO_MANY_CALLS)).await;
             return Some(End::Limit);
         }
-        // A call the bridge could not read is not handed on with arguments of the bridge's own
+        // A call the gateway could not read is not handed on with arguments of the gateway's own
         // making (an empty object would be a valid call the model never made): the answer ends.
         if calls.iter().any(|c| c.arguments.is_none()) {
             self.emit(Event::Error(BAD_CALL)).await;
@@ -1553,15 +1553,15 @@ impl Actor {
         let mut map = Vec::with_capacity(calls.len());
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
-            let Ok(bridge_id) = call_id(self.handle.meta.protocol) else {
+            let Ok(gateway_id) = call_id(self.handle.meta.protocol) else {
                 self.emit(Event::Error(INTERNAL)).await;
                 return Some(End::Internal);
             };
             let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
-            map.push(CallMap { bridge_id: bridge_id.clone(), tool_use_id: call.id, name: call.name });
-            out.push(OutCall { id: bridge_id, name, arguments: call.arguments.unwrap_or_default() });
+            map.push(CallMap { gateway_id: gateway_id.clone(), tool_use_id: call.id, name: call.name });
+            out.push(OutCall { id: gateway_id, name, arguments: call.arguments.unwrap_or_default() });
         }
-        // Registered before the app hears of the ids, so an immediate follow-up finds them.
+        // Registered before the client hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
         // Codex names a turn's usage once, at its end: a response that ends with tool calls
@@ -1597,12 +1597,12 @@ impl Actor {
             return;
         }
         // Possibly before its tool_use block was read from the CLI's output: kept until the
-        // app's results come.
+        // client's results come.
         self.held.insert(call.tool_use_id, call.reply);
     }
 
     /// A `tools/call` of a Codex run: the model's tool use itself. It is held like any other,
-    /// and handed to the app with the calls that come within [`GATHER`] of the first.
+    /// and handed to the client with the calls that come within [`GATHER`] of the first.
     fn on_model_call(&mut self, call: McpCall) {
         let Asked::Call(arguments) = call.asked else { return };
         let refuse = |reply: oneshot::Sender<ToolReply>, why: &str| {
@@ -1744,7 +1744,7 @@ impl Actor {
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: u32) -> Result<(), i32> {
     use rustix::process::{kill_process_group, Pid, Signal};
-    // Never 0 (the bridge's own group) and never 1 (every process).
+    // Never 0 (the gateway's own group) and never 1 (every process).
     let Some(group) = i32::try_from(pid).ok().filter(|p| *p > 1).and_then(Pid::from_raw) else {
         return Ok(());
     };
@@ -1844,8 +1844,8 @@ mod tests {
 
     fn parked() -> Vec<CallMap> {
         vec![
-            CallMap { bridge_id: "call_a".into(), tool_use_id: "toolu_1".into(), name: "search_mail".into() },
-            CallMap { bridge_id: "call_b".into(), tool_use_id: "toolu_2".into(), name: "list_folders".into() },
+            CallMap { gateway_id: "call_a".into(), tool_use_id: "toolu_1".into(), name: "search_mail".into() },
+            CallMap { gateway_id: "call_b".into(), tool_use_id: "toolu_2".into(), name: "list_folders".into() },
         ]
     }
 

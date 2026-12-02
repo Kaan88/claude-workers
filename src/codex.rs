@@ -30,12 +30,12 @@ use crate::stream::{CliEvent, Usage, MAX_ARGUMENTS};
 
 /// The variable the run's MCP secret travels in. Codex is told its name
 /// (`bearer_token_env_var`), never its value.
-pub const SECRET_ENV: &str = "KWEB_MCP_SECRET";
+pub const SECRET_ENV: &str = "MODEL_GATEWAY_MCP_SECRET";
 
 /// The features switched off, each by `--disable`. Together with the read-only sandbox they
 /// leave the model no shell, no file access, no network and no helpers of Codex's own.
 /// `code_mode_host` is not in the list and must not be: every current model reaches its tools,
-/// the bridge's MCP tools included, only through it.
+/// the gateway's MCP tools included, only through it.
 pub const DISABLED: [&str; 16] = [
     "shell_tool",
     "unified_exec",
@@ -55,12 +55,12 @@ pub const DISABLED: [&str; 16] = [
     "workspace_dependencies",
 ];
 
-/// The bridge's MCP endpoint for one run, as Codex is told of it.
+/// The gateway's MCP endpoint for one run, as Codex is told of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint<'a> {
     pub port: u16,
     pub run_id: &'a str,
-    /// How long Codex waits for a tool's result: later than the bridge gives up on the app's
+    /// How long Codex waits for a tool's result: later than the gateway gives up on the client's
     /// results (see `cli::mcp_tool_timeout`). Its own default is 60 s.
     pub tool_timeout: Duration,
 }
@@ -140,7 +140,7 @@ pub fn arguments(
 }
 
 /// Codex's whole environment but for the run's secret: what the Claude CLI gets of the
-/// bridge's own variables (the search path, the home and temporary directories, the locale),
+/// gateway's own variables (the search path, the home and temporary directories, the locale),
 /// with `CODEX_HOME`, where Codex keeps its login, in the place of Claude's directory. No
 /// credential and none of the Claude CLI's own settings.
 pub fn child_env(source: &dyn Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
@@ -176,7 +176,7 @@ pub struct Translator {
 
 impl Translator {
     /// One line of `codex exec --json` as the events the actor handles. A message comes whole
-    /// (`Text`); the end of the turn is the end of the one model turn the bridge sees
+    /// (`Text`); the end of the turn is the end of the one model turn the gateway sees
     /// (`MessageEnd` with the turn's whole usage) and of the run (`Result`). The stream's own
     /// `mcp_tool_call` items are not tool calls here (the MCP request is), and neither a notice
     /// (an item of type `error`) nor a top-level `error` (a dropped stream that is tried again,
@@ -202,7 +202,7 @@ impl Translator {
             }
             Some("turn.completed") => {
                 let n = |k: &str| v.get("usage").and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
-                // Codex counts the cached tokens inside the input; the bridge counts them apart.
+                // Codex counts the cached tokens inside the input; the gateway counts them apart.
                 let usage = Usage {
                     input: n("input_tokens").saturating_sub(n("cached_input_tokens")),
                     cache_read: n("cached_input_tokens"),
@@ -274,7 +274,7 @@ pub fn read_generated(dir: &Path, max_bytes: usize) -> Vec<Image> {
 }
 
 /// Removes a thread's directory of generated images (they are part of an answer and are not
-/// kept on the bridge's machine).
+/// kept on the gateway's machine).
 pub fn remove_generated(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -380,7 +380,7 @@ mod tests {
         assert!(set.contains(&"model_instructions_file=\"/tmp/x/cfg/system-prompt.txt\""));
         // The endpoint: the address with the run's id, the secret by the name of its variable.
         assert!(set.contains(&"mcp_servers.app.url=\"http://127.0.0.1:4242/mcp/abc\""));
-        assert!(set.contains(&"mcp_servers.app.bearer_token_env_var=\"KWEB_MCP_SECRET\""));
+        assert!(set.contains(&"mcp_servers.app.bearer_token_env_var=\"MODEL_GATEWAY_MCP_SECRET\""));
         assert!(set.contains(&"mcp_servers.app.tool_timeout_sec=1815"));
         assert!(set.contains(&"mcp_servers.app.default_tools_approval_mode=\"approve\""));
         assert!(!args.iter().any(|a| a.contains("Bearer") || a.contains("bearer_token=")));
@@ -401,10 +401,11 @@ mod tests {
     fn a_path_is_written_as_a_toml_string() {
         assert_eq!(toml_string("C:\\Users\\O\"Brien\\cfg\\s.txt"), "\"C:\\\\Users\\\\O\\\"Brien\\\\cfg\\\\s.txt\"");
         assert_eq!(toml_string("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
-        let windows = Path::new("C:\\Temp\\kweb-bridge-0f\\cfg\\system-prompt.txt");
+        let windows = Path::new("C:\\Temp\\model-gateway-0f\\cfg\\system-prompt.txt");
         let args = strings(arguments(Path::new("w"), "m", None, Some(windows), None, &[]).unwrap());
-        assert!(args
-            .contains(&"model_instructions_file=\"C:\\\\Temp\\\\kweb-bridge-0f\\\\cfg\\\\system-prompt.txt\"".into()));
+        assert!(args.contains(
+            &"model_instructions_file=\"C:\\\\Temp\\\\model-gateway-0f\\\\cfg\\\\system-prompt.txt\"".into()
+        ));
     }
 
     #[test]
@@ -415,11 +416,11 @@ mod tests {
                 | "HOME"
                 | "CODEX_HOME"
                 | "CLAUDE_CONFIG_DIR"
-                | "KWEB_BRIDGE_KEY"
+                | "MODEL_GATEWAY_KEY"
                 | "OPENAI_API_KEY"
                 | "ANTHROPIC_API_KEY"
                 | "CLAUDE_CODE_OAUTH_TOKEN"
-                | "KWEB_MCP_SECRET"
+                | "MODEL_GATEWAY_MCP_SECRET"
                 | "AWS_SECRET_ACCESS_KEY" => Some(format!("value-of-{name}").into()),
                 _ => None,
             }
@@ -518,7 +519,7 @@ mod tests {
         assert_eq!(found, Some(Path::new("h").join(".codex").join("generated_images")));
         assert_eq!(generated_root(&env(&[])), None);
 
-        let root = std::env::temp_dir().join(format!("kweb-codex-{}", crate::secret::random_hex(6).unwrap()));
+        let root = std::env::temp_dir().join(format!("gateway-codex-{}", crate::secret::random_hex(6).unwrap()));
         let dir = generated_dir(&root, "01a2376e-be0e").unwrap();
         std::fs::create_dir_all(dir.join("sub.png")).unwrap();
         let png = b"\x89PNG\r\n\x1a\n-one";

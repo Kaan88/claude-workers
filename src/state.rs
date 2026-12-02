@@ -17,7 +17,7 @@ use crate::usage::{History, Stats};
 
 pub struct State {
     pub config: Config,
-    /// The address the app-facing listener actually has.
+    /// The address the client-facing listener actually has.
     pub public_addr: SocketAddr,
     /// The port the MCP endpoint actually listens on (loopback only).
     pub mcp_port: u16,
@@ -38,7 +38,7 @@ pub struct State {
     pub child_env: Vec<(OsString, OsString)>,
     /// The Codex CLI's (a run with tools adds its MCP secret for that one process).
     pub codex_env: Vec<(OsString, OsString)>,
-    /// Turns true when the bridge shuts down.
+    /// Turns true when the gateway shuts down.
     pub shutdown: watch::Receiver<bool>,
     /// The keys that let requests in (reloaded from `--keys` while running).
     pub keys: KeyStore,

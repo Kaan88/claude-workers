@@ -2,8 +2,8 @@
 //! and passed to the CLI unchanged as an Anthropic image block (to the Codex CLI: as a file).
 //! And images of an answer: the files the Codex CLI's model generated, read and encoded.
 //!
-//! Only inline base64 data of PNG, JPEG, GIF or WebP is taken. The bridge never fetches a URL
-//! (that would let a client make the bridge's machine reach any address). The base64 is checked
+//! Only inline base64 data of PNG, JPEG, GIF or WebP is taken. The gateway never fetches a URL
+//! (that would let a client make the gateway's machine reach any address). The base64 is checked
 //! character by character and its first bytes must be the declared format's signature. An image's
 //! data never appears in a log, an error or `Debug` output.
 
@@ -82,7 +82,7 @@ impl Image {
     }
 
     /// An image file's bytes (one the Codex CLI's model generated): taken when they begin with
-    /// the signature of a format the bridge knows, whatever the file is called.
+    /// the signature of a format the gateway knows, whatever the file is called.
     pub fn from_bytes(bytes: &[u8]) -> Option<Image> {
         let (name, _) = FORMATS.iter().find(|(_, sniff)| sniff(bytes))?;
         Some(Image { media_type: name, data: encode(bytes) })

@@ -2,10 +2,10 @@
 //! [`ChatRequest`] the other routes make, so runs, images, parking and follow-ups work the same
 //! way, and writing the answer as a response object or as the API's semantic server-sent events.
 //!
-//! The bridge keeps no state: `previous_response_id`, `conversation`, stored prompts and item
+//! The gateway keeps no state: `previous_response_id`, `conversation`, stored prompts and item
 //! references are refused, and `store` is ignored. A client continues a conversation, tool calls
 //! included, by sending the whole of it in `input`, as with chat completions. Every error here is
-//! a fixed sentence of the bridge's.
+//! a fixed sentence of the gateway's.
 
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -33,7 +33,7 @@ fn is_set(v: Option<&Value>) -> bool {
     v.is_some_and(|v| !v.is_null())
 }
 
-/// Tools the service itself runs. The bridge has none of them and reaches nothing, so they are
+/// Tools the service itself runs. The gateway has none of them and reaches nothing, so they are
 /// accepted and not offered to the model (Codex sends `web_search` with every request); the
 /// response's `tools` leaves them out.
 const HOSTED_TOOLS: [&str; 11] = [
@@ -63,7 +63,7 @@ struct Offered {
     spaces: HashMap<String, (String, String)>,
 }
 
-/// A function tool as the response object repeats it: what the bridge read of it (so it is as
+/// A function tool as the response object repeats it: what the gateway read of it (so it is as
 /// small as `--max-schema` makes it), never the request's own bytes.
 fn echo_tool(name: &str, tool: &ToolDef, given: &Value) -> Value {
     let mut out = json!({"type": "function", "name": name, "description": tool.description,
@@ -163,7 +163,7 @@ fn echo_metadata(given: Option<&Value>) -> Value {
     pairs.map_or(json!({}), |pairs| Value::Object(pairs.clone()))
 }
 
-/// `text` as the response object repeats it: the format the bridge read (a schema is at most
+/// `text` as the response object repeats it: the format the gateway read (a schema is at most
 /// `--max-schema`), with the schema's name when it is a short one.
 fn echo_text(format: Option<&openai::Format>, given: &Value) -> Value {
     let format = match format {
@@ -317,7 +317,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         Some(_) => return Err(Refusal::BadToolChoice),
     };
     // The response object repeats what was asked for, as the API does, three times in a stream.
-    // Everything it repeats is something the bridge read and bounded, in the bridge's own
+    // Everything it repeats is something the gateway read and bounded, in the gateway's own
     // writing: never a field of the request as it came, whose size nothing but the body limit
     // bounds (with `tool_choice: "none"` not even the tools were looked at).
     let offered = tools_of(&body, limits);
@@ -461,7 +461,7 @@ impl Writer {
         v.insert("incomplete_details".into(), incomplete.unwrap_or(Value::Null));
         v.insert("usage".into(), usage.map(usage_json).unwrap_or(Value::Null));
         // The rest of what the API's response object has. None of it is taken from the request:
-        // the bridge runs nothing in the background, keeps no cache key, user or safety
+        // the gateway runs nothing in the background, keeps no cache key, user or safety
         // identifier, counts no tool calls and gives no logprobs.
         v.insert("background".into(), json!(false));
         v.insert("max_tool_calls".into(), Value::Null);
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(echo.fields["instructions"], "Be brief.");
     }
 
-    /// The response object repeats what the bridge read, in its own writing, never a field as it
+    /// The response object repeats what the gateway read, in its own writing, never a field as it
     /// came: nothing a client sends in `tools`, `tool_choice`, `text` or `metadata` comes back
     /// larger than the limits allow, and what is ordinary comes back as the API gives it.
     #[test]
@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(seqs, (0..14).collect::<Vec<u64>>());
         let done = &data[13]["response"];
         assert_eq!(done["status"], "completed");
-        // The fields of the API's response object that the bridge has nothing to say in.
+        // The fields of the API's response object that the gateway has nothing to say in.
         let started = &data[0]["response"];
         assert_eq!((&started["completed_at"], &started["service_tier"]), (&Value::Null, &json!("auto")));
         assert!(done["completed_at"].as_u64().is_some_and(|at| at >= 1));

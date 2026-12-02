@@ -1,4 +1,4 @@
-//! `kweb-bridge tui`: the operator's screen.
+//! `model-gateway tui`: the operator's screen.
 //!
 //! It talks to a running bridge only over the admin channel (the same one `status` uses) and
 //! works on the keys and usage files directly, so the Keys and Usage tabs work when no bridge
@@ -462,7 +462,7 @@ impl App {
     }
 
     fn normal(&mut self, key: Key) -> Vec<Job> {
-        let offline = "no bridge answers; this needs a running bridge";
+        let offline = "no gateway answers; this needs a running gateway";
         match key {
             Key::Char('q') | Key::Esc => {
                 self.quit = true;
@@ -522,7 +522,7 @@ impl App {
                     self.message = offline.into();
                 } else if !configured {
                     // Nothing to switch: said plainly instead of a switch that does nothing.
-                    self.message = format!("{}: start the bridge with --trusted-proxy", crate::public::NOT_CONFIGURED);
+                    self.message = format!("{}: start the gateway with --trusted-proxy", crate::public::NOT_CONFIGURED);
                 } else {
                     self.mode = Mode::Confirm(Confirm::Public(!on));
                 }
@@ -655,7 +655,7 @@ fn admin_call(places: &Places, request: Value) -> Result<Value, String> {
 
 fn reload_note(places: &Places) -> &'static str {
     match admin_call(places, json!({"cmd": "reload"})) {
-        Ok(_) => "; the running bridge has read the keys file again",
+        Ok(_) => "; the running gateway has read the keys file again",
         Err(_) => "",
     }
 }
@@ -906,14 +906,14 @@ pub fn draw(f: &mut Frame, app: &App, places: &Places) {
     let state = if app.online {
         Span::styled(
             format!(
-                "bridge {} up {}",
+                "gateway {} up {}",
                 app.status["version"].as_str().unwrap_or(""),
                 duration(n(&app.status["stats"]["uptime_secs"]))
             ),
             good(),
         )
     } else {
-        Span::styled("no bridge answers", bad().add_modifier(Modifier::BOLD))
+        Span::styled("no gateway answers", bad().add_modifier(Modifier::BOLD))
     };
     let titles: Vec<Line> = TABS
         .iter()
@@ -1067,7 +1067,7 @@ fn draw_popup(f: &mut Frame, app: &App, area: Rect) {
 
 fn offline(f: &mut Frame, area: Rect, what: &str) {
     let text = format!(
-        "No bridge answers on the admin channel.\n\n{what}\n\nStart the bridge (with the same --state-dir) and this screen fills in."
+        "No gateway answers on the admin channel.\n\n{what}\n\nStart the gateway (with the same --state-dir) and this screen fills in."
     );
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(framed("Not connected", bad())), area);
 }
@@ -1120,7 +1120,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(head_text).block(panel("Bridge")), head);
+    f.render_widget(Paragraph::new(head_text).block(panel("Gateway")), head);
     let rows: Vec<Row> = app
         .runs()
         .iter()
@@ -1220,7 +1220,7 @@ fn draw_usage(f: &mut Frame, app: &App, area: Rect) {
 /// without `--keys` (it never picks a keys file up by itself).
 fn keys_note(app: &App) -> &'static str {
     if app.online && app.status["keys"]["file"].is_null() {
-        " (the running bridge was started without --keys and does not use this file)"
+        " (the running gateway was started without --keys and does not use this file)"
     } else {
         ""
     }
@@ -1244,8 +1244,8 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
     )));
     if empty {
         let text = format!(
-            "No named keys yet in {}{}.\n\nn makes one. The bridge uses the file when started with --keys {}.\n\
-             A key without --max-runs may have half of the bridge's runs at once.",
+            "No named keys yet in {}{}.\n\nn makes one. The gateway uses the file when started with --keys {}.\n\
+             A key without --max-runs may have half of the gateway's runs at once.",
             places.keys_path.display(),
             keys_note(app),
             places.keys_path.display()
@@ -1259,12 +1259,12 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect, places: &Places) {
 
 fn draw_control(f: &mut Frame, app: &App, area: Rect) {
     if !app.online {
-        return offline(f, area, "Limits are changed in a running bridge.");
+        return offline(f, area, "Limits are changed in a running gateway.");
     }
     let [tunnel, area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
     let (configured, on, ..) = app.tunnel();
     let how = match (configured, on) {
-        (false, _) => "p would switch it, once the bridge is started with --trusted-proxy".to_string(),
+        (false, _) => "p would switch it, once the gateway is started with --trusted-proxy".to_string(),
         (true, true) => "p switches it off: every request through the trusted proxy is refused (asks y)".to_string(),
         (true, false) => "p switches it on again (asks y)".to_string(),
     };
@@ -1299,7 +1299,7 @@ pub fn snippets(listen: &str) -> String {
 
 fn draw_health(f: &mut Frame, app: &App, area: Rect) {
     if !app.online {
-        return offline(f, area, "The health checks run inside the bridge.");
+        return offline(f, area, "The health checks run inside the gateway.");
     }
     let s = &app.status;
     let [checks, snip, conf] =
@@ -1367,7 +1367,7 @@ fn draw_health(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_log(f: &mut Frame, app: &App, area: Rect) {
     if !app.online && app.logs.is_empty() {
-        return offline(f, area, "The log tail comes from the running bridge.");
+        return offline(f, area, "The log tail comes from the running gateway.");
     }
     let height = area.height.saturating_sub(2) as usize;
     let end = app.logs.len().saturating_sub(app.log_back);
@@ -1571,13 +1571,13 @@ mod tests {
         assert!(app.logs.is_empty());
         let jobs = app.poll(false);
         assert!(jobs.contains(&Job::Admin(Tag::Logs, json!({"cmd": "logs", "after": 0}))), "{jobs:?}");
-        app.apply(Reply::Admin(Tag::Logs, Ok(json!({"lines": [[1, "new bridge"], [2, "second"]]}))));
+        app.apply(Reply::Admin(Tag::Logs, Ok(json!({"lines": [[1, "new gateway"], [2, "second"]]}))));
         assert_eq!(app.logs.last().unwrap().1, "second");
     }
 
     #[test]
     fn the_worker_makes_and_revokes_keys_on_the_file() {
-        let dir = std::env::temp_dir().join(format!("kweb-tui-{}", crate::secret::random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("gateway-tui-{}", crate::secret::random_hex(6).unwrap()));
         let places = Places { state_dir: dir.join("state"), keys_path: dir.join("keys.json") };
         let Reply::Made(Ok((secret, label))) = work(&places, Job::NewKey("phone --routes messages".into())) else {
             panic!("no key made");
@@ -1653,7 +1653,7 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         let mut app = App::default();
         app.on_key(Key::Char('p'));
-        assert!(matches!(app.mode, Mode::Normal) && app.message.contains("no bridge answers"));
+        assert!(matches!(app.mode, Mode::Normal) && app.message.contains("no gateway answers"));
     }
 
     #[test]

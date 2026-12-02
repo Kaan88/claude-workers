@@ -1,17 +1,17 @@
 //! The public-access switch, shown to the owner as "Tunnel on/off".
 //!
 //! A request is public when its peer is one of the `--trusted-proxy` addresses: the tunnel or
-//! reverse proxy through which the outside world reaches the bridge (see `auth::is_trusted`).
-//! Everything else is direct: the LAN and the bridge's own machine. With the switch off every
+//! reverse proxy through which the outside world reaches the gateway (see `auth::is_trusted`).
+//! Everything else is direct: the LAN and the gateway's own machine. With the switch off every
 //! public request is refused at the door, before its path, its key or its body are looked at;
 //! direct requests are not touched. Without a trusted proxy nothing is public and the switch has
 //! no effect.
 //!
-//! The switch only closes the bridge's own door. The tunnel, the proxy and whatever else they
-//! serve are not the bridge's to stop and are never touched.
+//! The switch only closes the gateway's own door. The tunnel, the proxy and whatever else they
+//! serve are not the gateway's to stop and are never touched.
 //!
 //! Its state is kept in `<state-dir>/public.json` (written atomically, mode 600 on Unix) so that
-//! it survives a restart. No file means on: nothing changes for a bridge that never used the
+//! it survives a restart. No file means on: nothing changes for a gateway that never used the
 //! switch. A file that cannot be read or understood means off: when it is not known whether the
 //! owner closed the door, it stays closed.
 
@@ -24,18 +24,18 @@ use serde_json::{json, Value};
 /// The file in the state directory.
 pub const FILE: &str = "public.json";
 
-/// What a public request is told while the switch is off: nothing about the bridge.
+/// What a public request is told while the switch is off: nothing about the gateway.
 pub const OFF_MESSAGE: &str = "public access is switched off";
 
 /// What the status says when no trusted proxy is configured.
 pub const NOT_CONFIGURED: &str = "no trusted proxy configured, nothing is public";
 
-/// The file is there and cannot be read, or is not the bridge's.
+/// The file is there and cannot be read, or is not the gateway's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable;
 
 /// The switch as the file says it: on when there is no file, an error when the file cannot be
-/// read or is not the bridge's.
+/// read or is not the gateway's.
 pub fn read(path: &Path) -> Result<bool, Unreadable> {
     let text = match crate::keys::read_private(path, "the public-access file", 4096) {
         Ok(Some(text)) => text,
@@ -54,11 +54,11 @@ pub fn write(path: &Path, on: bool) -> std::io::Result<()> {
     crate::keys::write_private(path, format!("{}\n", json!({"version": 1, "public": on})).as_bytes())
 }
 
-/// The switch of a running bridge.
+/// The switch of a running gateway.
 #[derive(Debug)]
 pub struct Switch {
     on: AtomicBool,
-    /// Public requests refused since the switch was last changed (or the bridge started).
+    /// Public requests refused since the switch was last changed (or the gateway started).
     refused: AtomicU64,
     /// Where the state is kept; none: nowhere (tests).
     path: Option<PathBuf>,
@@ -101,7 +101,7 @@ impl Switch {
     /// Sets the switch: the file first, so that a switch that could not be kept is not made
     /// (it would come back after a restart). The count of refusals starts anew when it changes.
     /// One setting at a time: of an on and an off at the same moment, the one that wrote the
-    /// file last is also the one the running bridge has, so the file never says on while the
+    /// file last is also the one the running gateway has, so the file never says on while the
     /// door is shut, or off while it is open.
     pub fn set(&self, on: bool) -> Result<(), String> {
         let _one = self.change.lock().unwrap_or_else(|e| e.into_inner());
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn an_on_and_an_off_at_once_leave_the_file_and_the_switch_the_same() {
-        let dir = std::env::temp_dir().join(format!("kweb-public-race-{}", crate::secret::random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("gateway-public-race-{}", crate::secret::random_hex(6).unwrap()));
         let (switch, _) = Switch::open(&dir);
         for round in 0..40 {
             std::thread::scope(|scope| {
@@ -136,13 +136,13 @@ mod tests {
 
     #[test]
     fn the_switch_is_kept_and_fails_safe() {
-        let dir = std::env::temp_dir().join(format!("kweb-public-{}", crate::secret::random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("gateway-public-{}", crate::secret::random_hex(6).unwrap()));
         let path = dir.join(FILE);
         // No file: on, and nothing is written by looking.
         assert_eq!(read(&path), Ok(true));
         let (switch, broken) = Switch::open(&dir);
         assert!(switch.is_on() && !broken && !path.exists());
-        // Off is kept, and a bridge started later reads it.
+        // Off is kept, and a gateway started later reads it.
         switch.count_refusal();
         switch.set(false).unwrap();
         assert!(!switch.is_on());
@@ -161,7 +161,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        // A file that is not the bridge's, in any way: off, and said.
+        // A file that is not the gateway's, in any way: off, and said.
         for bad in [
             "",
             "{",
@@ -182,7 +182,7 @@ mod tests {
             let (switch, broken) = Switch::open(&dir);
             assert!(!switch.is_on() && broken, "{bad}");
         }
-        // Too large to be the bridge's.
+        // Too large to be the gateway's.
         std::fs::write(&path, " ".repeat(5000)).unwrap();
         assert_eq!(read(&path), Err(Unreadable));
         // Switching it writes a good file again.

@@ -1,6 +1,6 @@
-//! The admin channel: how `kweb-bridge tui`, `status` and `usage` talk to a running bridge.
+//! The admin channel: how `model-gateway tui`, `status` and `usage` talk to a running gateway.
 //!
-//! It is reachable only from the bridge's own machine and user: on Unix a socket
+//! It is reachable only from the gateway's own machine and user: on Unix a socket
 //! `<state-dir>/admin.sock` (made inside the directory, which is the user's own and mode 700
 //! before the socket exists; the socket itself mode 600); on Windows a listener on 127.0.0.1
 //! with a random port. Either way every request carries a random token from
@@ -15,7 +15,7 @@
 //! user can open the socket.)
 //!
 //! One JSON object per line each way. Nothing here carries content: the answers hold counts,
-//! labels, model and route names, limits and the bridge's own log lines (which hold no content
+//! labels, model and route names, limits and the gateway's own log lines (which hold no content
 //! either). It cannot do anything a network client could not do to its own runs, plus the
 //! operator's controls (limits, drain, cancel, evict, reload, self-test); it never hands out a
 //! key, a secret or the CLI's credential.
@@ -62,8 +62,8 @@ pub fn info_path(state_dir: &Path) -> PathBuf {
 impl Endpoint {
     pub fn read(state_dir: &Path) -> Result<Endpoint, String> {
         let text = crate::keys::read_private(&info_path(state_dir), "the admin file", 4096)?
-            .ok_or("no bridge is running with this state directory")?;
-        let v: Value = serde_json::from_str(&text).map_err(|_| "the admin file is not the bridge's".to_string())?;
+            .ok_or("no gateway is running with this state directory")?;
+        let v: Value = serde_json::from_str(&text).map_err(|_| "the admin file is not the gateway's".to_string())?;
         let token = v.get("token").and_then(Value::as_str).ok_or("the admin file has no token")?;
         Ok(Endpoint {
             token: Secret::new(token.to_string()),
@@ -135,7 +135,7 @@ pub async fn listen(state: &Arc<State>) -> Result<(String, impl Future<Output = 
         if !restricted {
             log::line(format_args!(
                 "WARNING: the admin file could not be restricted to your account (icacls); whoever can read \
-                 the state directory can control the bridge"
+                 the state directory can control the gateway"
             ));
         }
         let mut stop = state.shutdown.clone();
@@ -391,7 +391,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
     }
 }
 
-/// The limits that can be changed while the bridge runs.
+/// The limits that can be changed while the gateway runs.
 pub const LIVE_LIMITS: [&str; 15] = [
     "max-runs",
     "max-messages",
@@ -528,8 +528,8 @@ pub fn status(state: &State) -> Value {
             "codex": config.codex.as_ref().map(|c| c.to_string_lossy()),
             "codex_models": config.codex_models,
             "credential": match &config.credential {
-                Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the bridge",
-                Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the bridge",
+                Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the gateway",
+                Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the gateway",
                 None => "the CLI's own login of this user",
             },
         },
@@ -562,7 +562,7 @@ async fn health(state: &State) -> Value {
         "login": status(state)["config"]["credential"].clone()})
 }
 
-/// A small real run through the bridge's own machinery: `text` asks haiku for one word; `tools`
+/// A small real run through the gateway's own machinery: `text` asks haiku for one word; `tools`
 /// offers a tool and checks that the model's call comes back through the MCP endpoint (which
 /// needs the CLI's tool use id). Only pass or fail and the time are returned, never the answer.
 async fn self_test(state: &Arc<State>, kind: &str) -> Value {
@@ -571,7 +571,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     let mut req = ChatRequest::new(model, Vec::new());
     let tools = kind == "tools";
     let prompt = if tools {
-        "Call the tool bridge_check once, with no arguments. Do not answer in text."
+        "Call the tool gateway_check once, with no arguments. Do not answer in text."
     } else {
         "Reply with the single word OK and nothing else."
     };
@@ -580,8 +580,8 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     req.messages.push(Message::User(content));
     if tools {
         req.tools.push(ToolDef {
-            name: "bridge_check".into(),
-            description: "Checks the bridge. Call it once.".into(),
+            name: "gateway_check".into(),
+            description: "Checks the gateway. Call it once.".into(),
             parameters: json!({"type": "object", "properties": {}}),
         });
     }
@@ -596,7 +596,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     };
     // Under a key of its own that nobody has: a run that needs a slot may end a waiting run of
     // its own key to get one, and without a key the self-test would count as every client of a
-    // bridge that asks for none and end one of their waiting runs. With no slot free it fails.
+    // gateway that asks for none and end one of their waiting runs. With no slot free it fails.
     let Ok(own_key) = Secret::random(32) else {
         return json!({"pass": false, "why": "the run could not start (Internal)"});
     };
@@ -612,7 +612,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                 Some(Event::Text(t)) => text.push_str(&t),
                 Some(Event::ToolCalls(calls, usage)) => {
                     counts.tokens(&usage);
-                    let named = calls.iter().any(|c| c.name == "bridge_check");
+                    let named = calls.iter().any(|c| c.name == "gateway_check");
                     // The run waits for the result; end it.
                     if let Some(call) = calls.first() {
                         if let Some(handle) = state.registry.by_call(&call.id) {
@@ -620,7 +620,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                         }
                     }
                     return if named {
-                        Ok("a tool call came back through the bridge")
+                        Ok("a tool call came back through the gateway")
                     } else {
                         Err("another tool was called")
                     };
@@ -673,7 +673,7 @@ impl Client {
         let line = format!("{request}\n");
         let timeout = Duration::from_secs(150);
         let mut answer = String::new();
-        let not_running = "the bridge does not answer (is it running?)";
+        let not_running = "the gateway does not answer (is it running?)";
         #[cfg(unix)]
         {
             let path = self.endpoint.socket.as_ref().ok_or("the admin file names no socket")?;
@@ -697,7 +697,7 @@ impl Client {
         let v: Value = serde_json::from_str(&answer).map_err(|_| not_running.to_string())?;
         match v.get("ok").and_then(Value::as_bool) {
             Some(true) => Ok(v),
-            _ => Err(v.get("error").and_then(Value::as_str).unwrap_or("the bridge refused").to_string()),
+            _ => Err(v.get("error").and_then(Value::as_str).unwrap_or("the gateway refused").to_string()),
         }
     }
 }
@@ -880,7 +880,7 @@ mod tests {
         }
     }
 
-    /// One end of an admin connection: what the bridge answers to these lines, and whether it
+    /// One end of an admin connection: what the gateway answers to these lines, and whether it
     /// then closed the connection.
     async fn talk(shared: &Shared, lines: &[String]) -> (Vec<Value>, bool) {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -984,10 +984,10 @@ mod tests {
         assert_eq!(sid_of("\"x\",\"S-1-5-21;calc\""), None);
         assert_eq!(sid_of("nothing here"), None);
         let env = |name: &str| (name == "USERPROFILE").then(|| "C:\\Users\\Me".into());
-        assert!(inside_profile(Path::new("c:/users/me/AppData/Local/kweb-bridge"), &env));
+        assert!(inside_profile(Path::new("c:/users/me/AppData/Local/model-gateway"), &env));
         assert!(inside_profile(Path::new("C:\\Users\\Me"), &env));
         assert!(!inside_profile(Path::new("C:\\Users\\Meredith\\state"), &env));
-        assert!(!inside_profile(Path::new("D:\\kweb"), &env));
+        assert!(!inside_profile(Path::new("D:\\gateway"), &env));
         assert!(!inside_profile(Path::new("C:\\Users\\Me"), &|_| None));
     }
 }

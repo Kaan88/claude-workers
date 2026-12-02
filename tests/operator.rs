@@ -1,4 +1,4 @@
-//! The operator's side, against the real bridge: named keys from a file, the admin channel and
+//! The operator's side, against the real gateway: named keys from a file, the admin channel and
 //! the `keys`, `status` and `usage` commands.
 
 mod support;
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use support::*;
 
 fn ctl(args: &[&str], keys: &Path, state: &Path) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_kweb-bridge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
         .args(args)
         .arg("--keys")
         .arg(keys)
@@ -57,7 +57,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     let keys = files.join("keys.json");
     let early_state = files.join("unused-state");
 
-    // Keys are made before the bridge first starts, straight in the file.
+    // Keys are made before the gateway first starts, straight in the file.
     let (ok, out, err) =
         ctl(&["keys", "new", "phone", "--max-runs", "1", "--routes", "chat,responses"], &keys, &early_state);
     assert!(ok, "{err}");
@@ -74,7 +74,7 @@ fn named_keys_admin_channel_and_operator_commands() {
         assert_eq!(std::fs::metadata(&keys).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         json!({"scenarios": [{"when": "Say hello", "steps": [{"text": "Hello."}]}]}),
         &["--keys", keys.to_str().unwrap(), "--state-dir", files.join("state").to_str().unwrap()],
         None,
@@ -82,25 +82,25 @@ fn named_keys_admin_channel_and_operator_commands() {
     let state = files.join("state");
 
     // The keys are required now, even on loopback, and each one keeps to its own limits.
-    assert_eq!(bridge.chat(None, &hello()).status, 401);
-    assert_eq!(bridge.chat(Some(&phone), &hello()).status, 200);
+    assert_eq!(gateway.chat(None, &hello()).status, 401);
+    assert_eq!(gateway.chat(Some(&phone), &hello()).status, 200);
     let refused = messages(
-        bridge.addr,
+        gateway.addr,
         Some(&phone),
         &json!({"model": "haiku", "max_tokens": 50, "messages": [user("Say hello")]}),
     );
     assert_eq!(refused.status, 403, "the phone's key is for chat and responses only");
     // Counting tokens is part of the Messages route: the same key may not do that either.
     let count = json!({"model": "haiku", "messages": [user("Say hello")]}).to_string();
-    assert_eq!(bridge.request("POST", "/v1/messages/count_tokens", Some(&phone), Some(&count)).status, 403);
-    assert_eq!(bridge.request("POST", "/v1/messages/count_tokens/", Some(&phone), Some(&count)).status, 403);
-    assert_eq!(bridge.chat(Some(&laptop), &hello()).status, 403, "the laptop's key is for sonnet only");
+    assert_eq!(gateway.request("POST", "/v1/messages/count_tokens", Some(&phone), Some(&count)).status, 403);
+    assert_eq!(gateway.request("POST", "/v1/messages/count_tokens/", Some(&phone), Some(&count)).status, 403);
+    assert_eq!(gateway.chat(Some(&laptop), &hello()).status, 403, "the laptop's key is for sonnet only");
     let start = Instant::now();
-    while !bridge.log().contains("key=phone") {
+    while !gateway.log().contains("key=phone") {
         assert!(start.elapsed() < Duration::from_secs(10), "the log names the key");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!bridge.log().contains(&phone));
+    assert!(!gateway.log().contains(&phone));
 
     // The admin channel refuses a wrong token, and holds no secret in what it says.
     assert_eq!(raw_admin(&state, "{\"token\":\"wrong\",\"cmd\":\"status\"}\n")["error"], "unauthorized");
@@ -115,7 +115,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert!(status["stats"]["requests"].as_u64().unwrap() >= 4);
 
     let (ok, out, _) = ctl(&["usage"], &keys, &state);
-    assert!(ok && out.contains("from the running bridge") && out.contains("phone"), "{out}");
+    assert!(ok && out.contains("from the running gateway") && out.contains("phone"), "{out}");
     // Refused requests are counted too, as errors: the phone's on the Messages route (before its
     // model was read, so under the model "-") and the laptop's for a model it may not name.
     let (ok, out, _) = ctl(&["usage", "--json", "--days", "1"], &keys, &state);
@@ -135,12 +135,12 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert_eq!(row("by_model", "-")["errors"], 1);
     assert_eq!(usage["total"]["runs"], 1, "only the phone's hello started a run");
 
-    // The state directory belongs to this bridge: a second one with the same directory refuses
+    // The state directory belongs to this gateway: a second one with the same directory refuses
     // to start, and the first goes on untouched.
     let (code, said) = start_fails(&["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()], None);
     assert_ne!(code, Some(0));
-    assert!(said.contains("another bridge is running with this state directory"), "{said}");
-    assert!(ctl(&["status"], &keys, &state).0, "the first bridge still answers");
+    assert!(said.contains("another gateway is running with this state directory"), "{said}");
+    assert!(ctl(&["status"], &keys, &state).0, "the first gateway still answers");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -148,18 +148,18 @@ fn named_keys_admin_channel_and_operator_commands() {
         assert_eq!(mode(&state), 0o700);
         assert_eq!(mode(&state.join("admin.sock")), 0o600);
         assert_eq!(mode(&state.join("admin.json")), 0o600);
-        assert_eq!(mode(&state.join("bridge.lock")), 0o600);
+        assert_eq!(mode(&state.join("gateway.lock")), 0o600);
     }
 
     // Revoking takes effect at once, without a restart.
     let (ok, out, _) = ctl(&["keys", "revoke", "phone"], &keys, &state);
     assert!(ok && out.contains("has read the keys file again"), "{out}");
-    assert_eq!(bridge.chat(Some(&phone), &hello()).status, 401);
-    // A key made while the bridge runs works at once too.
+    assert_eq!(gateway.chat(Some(&phone), &hello()).status, 401);
+    // A key made while the gateway runs works at once too.
     let (ok, out, _) = ctl(&["keys", "new", "tablet"], &keys, &state);
     assert!(ok);
     let tablet = out.lines().next().unwrap().to_string();
-    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 200);
     let (_, list, _) = ctl(&["keys", "list"], &keys, &state);
     assert!(list.contains("revoked") && list.contains("tablet") && !list.contains(&tablet));
     // A rotated key works, the one before it does not; pruning takes the revoked ones out.
@@ -167,49 +167,49 @@ fn named_keys_admin_channel_and_operator_commands() {
     assert!(ok && out.contains("The old key is revoked") && out.contains("The new key expires"), "{out}{err}");
     let old_tablet = tablet;
     let tablet = out.lines().next().unwrap().to_string();
-    assert_eq!(bridge.chat(Some(&old_tablet), &hello()).status, 401);
-    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
+    assert_eq!(gateway.chat(Some(&old_tablet), &hello()).status, 401);
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 200);
     let (ok, out, _) = ctl(&["keys", "prune"], &keys, &state);
     assert!(ok && out.starts_with("removed 2 revoked keys"), "{out}");
     let (_, list, _) = ctl(&["keys", "list"], &keys, &state);
     assert!(!list.contains("revoked") && list.contains("tablet") && list.contains("laptop"), "{list}");
-    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 200);
-    assert_eq!(bridge.chat(Some(&old_tablet), &hello()).status, 401, "a pruned key is still refused");
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 200);
+    assert_eq!(gateway.chat(Some(&old_tablet), &hello()).status, 401, "a pruned key is still refused");
 
     // Live limits change through the channel and are checked as on the command line.
-    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let client = model_gateway::admin::Client::new(&state).unwrap();
     assert!(client.call(json!({"cmd": "set", "name": "max-runs", "value": "3"})).is_ok());
     assert!(client.call(json!({"cmd": "set", "name": "max-body", "value": "3"})).is_err());
     assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["slots"]["max"], 3);
     assert!(client.call(json!({"cmd": "drain", "on": true})).is_ok());
-    assert_eq!(bridge.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");
+    assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");
     assert!(client.call(json!({"cmd": "drain", "on": false})).is_ok());
     assert_eq!(client.call(json!({"cmd": "evict", "run": 5})).unwrap_err(), "run must be a run id");
     let logs = client.call(json!({"cmd": "logs", "after": 0})).unwrap();
     assert!(logs["lines"].as_array().unwrap().iter().any(|l| l[1].as_str().unwrap_or("").contains("key=tablet")));
 
-    // A bridge that stops in order saves its usage and takes its admin file away.
+    // A gateway that stops in order saves its usage and takes its admin file away.
     #[cfg(unix)]
     {
-        let status = Command::new("kill").args(["-TERM", &bridge.pid().to_string()]).status().unwrap();
+        let status = Command::new("kill").args(["-TERM", &gateway.pid().to_string()]).status().unwrap();
         assert!(status.success());
-        bridge.wait_exit(Duration::from_secs(20)).expect("the bridge did not stop");
-        assert!(!state.join("admin.json").exists(), "the admin file goes with the bridge");
+        gateway.wait_exit(Duration::from_secs(20)).expect("the gateway did not stop");
+        assert!(!state.join("admin.json").exists(), "the admin file goes with the gateway");
         let (ok, out, _) = ctl(&["usage"], &keys, &state);
         assert!(ok && out.contains("from the usage file") && out.contains("tablet"), "{out}");
     }
     #[cfg(not(unix))]
-    bridge.stop();
+    gateway.stop();
     let (ok, _, err) = ctl(&["status"], &keys, &state);
     // After a kill the admin file is left behind; the command still says plainly that none runs.
-    assert!(!ok && (err.contains("no bridge") || err.contains("does not answer")), "{err}");
+    assert!(!ok && (err.contains("no gateway") || err.contains("does not answer")), "{err}");
     let _ = std::fs::remove_dir_all(files);
 }
 
 /// A named key's own limit: at it, the key's own longest-waiting run is ended for the new
-/// request (as the app needs: it stops a chat by never sending the tool results), a run of
+/// request (as the client needs: it stops a chat by never sending the tool results), a run of
 /// another key is never touched, and a key whose runs are all at work is refused. A key without
-/// a limit of its own may have half the bridge's runs.
+/// a limit of its own may have half the gateway's runs.
 #[test]
 fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
     let files = unique_dir();
@@ -224,7 +224,7 @@ fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
     let phone = key(&["phone", "--max-runs", "1"]);
     let desk = key(&["desk", "--max-runs", "1"]);
     let free = key(&["free"]);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         json!({"scenarios": [
             {"when": "Find my invoices", "steps": two_tool_steps()},
             {"when": "Say hello", "steps": [{"text": "Hello."}]},
@@ -234,7 +234,7 @@ fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
         None,
     );
     let ask = json!({"model": "haiku", "messages": [user("Find my invoices")], "tools": tools()});
-    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let client = model_gateway::admin::Client::new(&state).unwrap();
     let runs_of = |label: &str| {
         let status = client.call(json!({"cmd": "status"})).unwrap();
         status["runs"].as_array().unwrap().iter().filter(|r| r["key"] == label).count()
@@ -242,63 +242,63 @@ fn a_keys_limit_ends_its_own_waiting_run_and_no_other() {
     assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["slots"]["per_key_default"], 2);
 
     // The phone and the desk each leave a run waiting for tool results.
-    let phone_first = bridge.chat(Some(&phone), &ask);
+    let phone_first = gateway.chat(Some(&phone), &ask);
     assert_eq!(phone_first.status, 200, "{}", phone_first.body);
-    let desk_first = bridge.chat(Some(&desk), &ask);
+    let desk_first = gateway.chat(Some(&desk), &ask);
     assert_eq!(desk_first.status, 200);
     assert_eq!((runs_of("phone"), runs_of("desk")), (1, 1));
     // The phone asks something new, at its limit of one: its own waiting run makes room.
-    let again = bridge.chat(Some(&phone), &hello());
+    let again = gateway.chat(Some(&phone), &hello());
     assert_eq!(again.status, 200, "{}", again.body);
     let start = Instant::now();
-    while !bridge.log().contains("needed its slot (key phone") {
-        assert!(start.elapsed() < Duration::from_secs(10), "{}", bridge.log());
+    while !gateway.log().contains("needed its slot (key phone") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", gateway.log());
         std::thread::sleep(Duration::from_millis(50));
     }
     // The desk's waiting run was not touched: its results still continue that same run.
     assert_eq!(runs_of("desk"), 1);
     let follow =
         follow_up(&[user("Find my invoices")], &calls_of_whole(&desk_first.json()), &[(0, "A"), (1, "B")], false);
-    let continued = bridge.chat(Some(&desk), &follow);
+    let continued = gateway.chat(Some(&desk), &follow);
     assert_eq!(continued.status, 200, "{}", continued.body);
     let text = continued.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
     assert!(text.starts_with("search_mail=A;list_folders=B;"), "{text}");
-    assert!(!bridge.log().contains("(key desk, chat)") || !bridge.log().contains("needed its slot (key desk"));
+    assert!(!gateway.log().contains("(key desk, chat)") || !gateway.log().contains("needed its slot (key desk"));
 
     // A key whose one run is at work, not waiting: the second request is refused, to try again.
     std::thread::scope(|scope| {
         let busy =
-            scope.spawn(|| bridge.chat(Some(&phone), &json!({"model": "haiku", "messages": [user("Work a while")]})));
+            scope.spawn(|| gateway.chat(Some(&phone), &json!({"model": "haiku", "messages": [user("Work a while")]})));
         let start = Instant::now();
         while runs_of("phone") == 0 {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(50));
         }
-        let refused = bridge.chat(Some(&phone), &hello());
+        let refused = gateway.chat(Some(&phone), &hello());
         assert_eq!(refused.status, 429, "{}", refused.body);
         assert!(refused.json()["error"]["message"].as_str().unwrap().contains("this key has as many runs"));
         // Another key is not held up by that.
-        assert_eq!(bridge.chat(Some(&desk), &hello()).status, 200);
+        assert_eq!(gateway.chat(Some(&desk), &hello()).status, 200);
         let done = busy.join().unwrap();
         assert_eq!(done.json()["choices"][0]["message"]["content"], "Working. Done.");
     });
 
-    // A key without a limit of its own: half of the bridge's four runs. Two wait; the third
+    // A key without a limit of its own: half of the gateway's four runs. Two wait; the third
     // request ends the one that has waited longest and is answered.
-    assert_eq!(bridge.chat(Some(&free), &ask).status, 200);
-    assert_eq!(bridge.chat(Some(&free), &ask).status, 200);
+    assert_eq!(gateway.chat(Some(&free), &ask).status, 200);
+    assert_eq!(gateway.chat(Some(&free), &ask).status, 200);
     assert_eq!(runs_of("free"), 2);
-    assert_eq!(bridge.chat(Some(&free), &hello()).status, 200);
+    assert_eq!(gateway.chat(Some(&free), &hello()).status, 200);
     assert_eq!(runs_of("free"), 1, "one of its two waiting runs made room, the other still waits");
     // Many at once never take the key over its limit.
     std::thread::scope(|scope| {
-        let all: Vec<_> = (0..6).map(|_| scope.spawn(|| bridge.chat(Some(&free), &ask).status)).collect();
+        let all: Vec<_> = (0..6).map(|_| scope.spawn(|| gateway.chat(Some(&free), &ask).status)).collect();
         let codes: Vec<u16> = all.into_iter().map(|t| t.join().unwrap()).collect();
         assert!(codes.iter().all(|c| *c == 200 || *c == 429), "{codes:?}");
     });
     assert!(runs_of("free") <= 2, "{}", runs_of("free"));
     assert_eq!(runs_of("phone"), 0);
-    bridge.stop();
+    gateway.stop();
     let _ = std::fs::remove_dir_all(files);
 }
 
@@ -319,7 +319,7 @@ fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
     ];
     let files = unique_dir();
     let (keys, state) = (files.join("keys.json"), files.join("state"));
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         json!({"scenarios": [
             {"when": "Find my invoices", "steps": [{"tools": [{"name": "tool_secret_77aa", "input": {}}]}, {"echo": true}]},
             {"when": "Say hello", "steps": [{"text": "{\"hello\": 1}"}]},
@@ -336,7 +336,7 @@ fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
             "parameters": {"type": "object", "properties": {}}}}
     ]);
     // Whole, with tools: the run waits for the tool's result, so the status shows it.
-    let first = bridge.chat(
+    let first = gateway.chat(
         None,
         &json!({"model": "haiku", "tools": offered, "messages": [
             {"role": "system", "content": system}, user(&format!("Find my invoices {}", SECRETS[1]))]}),
@@ -360,7 +360,7 @@ fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
     assert!(!run["parked_secs"].is_null(), "the run waits for its tool result: {run}");
 
     // Streamed, without tools, in JSON mode with a schema.
-    let second = bridge.chat(
+    let second = gateway.chat(
         None,
         &json!({"model": "haiku", "stream": true,
             "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema":
@@ -372,25 +372,25 @@ fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
     assert_eq!(second.status, 200, "{}", second.body);
     let streamed = format!("tools=0 images=0 stream=yes msgs=4 sys={} fmt=yes", system.len());
     // A request that was not read (not JSON) has no numbers in its line.
-    assert_eq!(bridge.request("POST", "/v1/chat/completions", None, Some(SECRETS[1])).status, 400);
+    assert_eq!(gateway.request("POST", "/v1/chat/completions", None, Some(SECRETS[1])).status, 400);
 
     let start = Instant::now();
     loop {
-        let log = bridge.log();
+        let log = gateway.log();
         if log.contains(&numbers) && log.contains(&streamed) && log.contains(" 400 ") {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(10), "{log}");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let log = bridge.log();
+    let log = gateway.log();
     let line_of = |what: &str| log.lines().find(|l| l.contains(what)).unwrap_or_default().to_string();
     assert!(line_of(&numbers).contains("api POST /v1/chat/completions 200 "), "{log}");
     assert!(line_of(&streamed).ends_with(&streamed), "{log}");
     assert!(!line_of(" 400 ").contains("tools="), "{log}");
 
     // The log tail of the admin channel is the same log.
-    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let client = model_gateway::admin::Client::new(&state).unwrap();
     let tail = client.call(json!({"cmd": "logs", "after": 0})).unwrap().to_string();
     assert!(tail.contains(&streamed), "{tail}");
     let (_, text_again, _) = ctl(&["status"], &keys, &state);
@@ -407,7 +407,7 @@ fn the_log_and_the_status_hold_a_requests_numbers_and_none_of_its_text() {
             assert!(!output.contains(secret), "{secret} is in the {name}: {output}");
         }
     }
-    bridge.stop();
+    gateway.stop();
 }
 
 /// On Unix the state directory must be the user's own and closed to others before the admin
@@ -427,14 +427,14 @@ fn a_loose_state_directory_is_closed_or_refused() {
     assert!(said.contains("open to group or others; chmod 700 it"), "{said}");
     assert_eq!(mode(&shared), 0o755);
     assert!(!shared.join("admin.sock").exists());
-    // The bridge's own directory, opened up: closed again, and said in the log.
-    let own = files.join("kweb-bridge");
+    // The gateway's own directory, opened up: closed again, and said in the log.
+    let own = files.join("model-gateway");
     std::fs::create_dir(&own).unwrap();
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let bridge = Bridge::start(json!({"scenarios": []}), &["--state-dir", own.to_str().unwrap()], None);
+    let gateway = Gateway::start(json!({"scenarios": []}), &["--state-dir", own.to_str().unwrap()], None);
     assert_eq!(mode(&own), 0o700);
     assert_eq!(mode(&own.join("admin.sock")), 0o600);
-    let log = bridge.stop();
+    let log = gateway.stop();
     assert!(log.contains("it is now mode 700"), "{log}");
     let _ = std::fs::remove_dir_all(files);
 }
@@ -455,14 +455,14 @@ fn one_key_cannot_hold_every_place_for_a_request_body() {
     // Room for three bodies of at most 1000 bytes; a key without a limit of its own may have one
     // run of the two, so two bodies.
     let args = ["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()];
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         json!({"scenarios": [{"when": "Say hello", "steps": [{"text": "Hello."}]}]}),
         &[&args[..], &["--max-body", "1000", "--max-runs", "2"]].concat(),
         None,
     );
     let held = || {
         use std::io::Write;
-        let mut s = std::net::TcpStream::connect(bridge.addr).unwrap();
+        let mut s = std::net::TcpStream::connect(gateway.addr).unwrap();
         let head = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow}\r\n\
              Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{"
@@ -472,19 +472,19 @@ fn one_key_cannot_hold_every_place_for_a_request_body() {
     };
     let (a, b) = (held(), held());
     std::thread::sleep(Duration::from_millis(300));
-    let third = bridge.chat(Some(&slow), &hello());
+    let third = gateway.chat(Some(&slow), &hello());
     assert_eq!(third.status, 429, "{}", third.body);
-    assert_eq!(third.json()["error"]["message"], "the bridge is busy; try again shortly");
-    let answered = bridge.chat(Some(&other), &hello());
+    assert_eq!(third.json()["error"]["message"], "the gateway is busy; try again shortly");
+    let answered = gateway.chat(Some(&other), &hello());
     assert_eq!(answered.status, 200, "{}", answered.body);
     // Its share comes back with its connections.
     drop((a, b));
     let start = Instant::now();
-    while bridge.chat(Some(&slow), &hello()).status != 200 {
+    while gateway.chat(Some(&slow), &hello()).status != 200 {
         assert!(start.elapsed() < Duration::from_secs(10), "the key's share never came back");
         std::thread::sleep(Duration::from_millis(200));
     }
-    bridge.stop();
+    gateway.stop();
     let _ = std::fs::remove_dir_all(files);
 }
 
@@ -501,7 +501,7 @@ fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
         out.lines().next().unwrap().to_string()
     };
     let (owner, stranger) = (key("owner"), key("stranger"));
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         json!({"scenarios": [
             {"when": "Earlier in this conversation", "steps": [{"text": "A fresh run."}]},
             {"when": "Find my invoices", "steps": two_tool_steps()},
@@ -509,10 +509,10 @@ fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
         &["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()],
         None,
     );
-    let client = kweb_bridge::admin::Client::new(&state).unwrap();
+    let client = model_gateway::admin::Client::new(&state).unwrap();
     let waiting = || client.call(json!({"cmd": "status"})).unwrap()["parked"].as_u64().unwrap();
     let first = [user("Find my invoices")];
-    let asked = bridge.chat(Some(&owner), &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let asked = gateway.chat(Some(&owner), &json!({"model": "haiku", "messages": first, "tools": tools()}));
     assert_eq!(asked.status, 200, "{}", asked.body);
     let calls = calls_of_whole(&asked.json());
     assert_eq!((calls.len(), waiting()), (2, 1));
@@ -524,11 +524,11 @@ fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
     let mut new_turn = plain.clone();
     new_turn["messages"].as_array_mut().unwrap().push(user("And now something else"));
     for body in [&plain, &other_model, &new_turn] {
-        let theirs = bridge.chat(Some(&stranger), body);
+        let theirs = gateway.chat(Some(&stranger), body);
         assert_eq!(theirs.status, 200, "{}", theirs.body);
         assert_eq!(theirs.json()["choices"][0]["message"]["content"], "A fresh run.", "the stranger's own run");
     }
-    let log = bridge.log();
+    let log = gateway.log();
     assert!(!log.contains("a follow-up did not match") && !log.contains("(key owner"), "{log}");
     // The owner's run still waits, and the owner's results continue it.
     let start = Instant::now();
@@ -536,9 +536,9 @@ fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
         assert!(start.elapsed() < Duration::from_secs(10), "the stranger's own runs did not end");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let continued = bridge.chat(Some(&owner), &follow_up(&first, &calls, &[(0, "A"), (1, "B")], false));
+    let continued = gateway.chat(Some(&owner), &follow_up(&first, &calls, &[(0, "A"), (1, "B")], false));
     assert_eq!(continued.status, 200, "{}", continued.body);
     assert_eq!(continued.json()["choices"][0]["message"]["content"], "search_mail=A;list_folders=B;");
-    bridge.stop();
+    gateway.stop();
     let _ = std::fs::remove_dir_all(files);
 }

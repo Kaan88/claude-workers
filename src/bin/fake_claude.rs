@@ -1,4 +1,4 @@
-//! fake-claude: a stand-in for the Claude Code CLI, for kweb-bridge's integration tests only.
+//! fake-claude: a stand-in for the Claude Code CLI, for model-gateway's integration tests only.
 //!
 //! It behaves like `claude -p --output-format stream-json --include-partial-messages` as seen on
 //! CLI 2.1.325: it reads the prompt from standard input, writes stream-json lines, and when it
@@ -6,7 +6,7 @@
 //! (`server/discover`, `initialize`, `notifications/initialized`, a GET, `tools/list`, then one
 //! `tools/call` at a time with `_meta."claudecode/toolUseId"`).
 //!
-//! What it does is scripted. The script is `$CLAUDE_CONFIG_DIR/script.json` (the bridge passes
+//! What it does is scripted. The script is `$CLAUDE_CONFIG_DIR/script.json` (the gateway passes
 //! `CLAUDE_CONFIG_DIR` on, as the real CLI needs it to find its login):
 //!
 //! ```json
@@ -14,10 +14,10 @@
 //!     {"text": "Hello"},
 //!     {"tools": [{"name": "search_mail", "input": {"query": "x"}}]},
 //!     {"echo": true},            // writes "name=result;" for each result of the last tools step
-//!                                // ("name!=result;" when the bridge marked it an error)
+//!                                // ("name!=result;" when the gateway marked it an error)
 //!     {"sleep_ms": 100}, {"hang_ms": 30000}, {"error": "message"}, {"exit": 3},
 //!     {"max_tokens": true},      // a turn cut at the token limit, then (as the CLI does) a
-//!                                // resumed turn whose text the bridge must never pass on
+//!                                // resumed turn whose text the gateway must never pass on
 //!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
 //!                                // a signature)
 //!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
@@ -28,7 +28,7 @@
 //! ]}]}
 //!
 //! Every run begins with a `message_start` carrying input usage, as the CLI's first API call
-//! does. A scripted tool name longer than the CLI takes is called by the name the bridge listed
+//! does. A scripted tool name longer than the CLI takes is called by the name the gateway listed
 //! for it (its alias).
 //! ```
 //!
@@ -131,7 +131,7 @@ fn main() -> ExitCode {
         .as_array()
         .map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
-    // The name the CLI knows a scripted tool by: the bridge's alias for a long one.
+    // The name the CLI knows a scripted tool by: the gateway's alias for a long one.
     let cli_name = |name: &str| -> String {
         if name.len() <= 63 {
             return name.to_string();

@@ -1,4 +1,4 @@
-//! The app-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
+//! The client-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
 //! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`, `/healthz`), CORS,
 //! starting both listeners, and shutting down.
 
@@ -90,7 +90,7 @@ impl Route {
     }
 
     /// The Messages routes speak Anthropic's form; the models routes, and the answer to a path
-    /// the bridge does not serve, do when the request comes from an Anthropic client (it sends
+    /// the gateway does not serve, do when the request comes from an Anthropic client (it sends
     /// `anthropic-version` or `x-api-key`); all others OpenAI's.
     fn protocol(self, headers: &HeaderMap) -> Protocol {
         let anthropic = match self {
@@ -242,7 +242,7 @@ fn allowed_origin(listed: &[String], headers: &HeaderMap) -> Option<HeaderValue>
 }
 
 /// Whether a request names this machine as its host: `localhost`, a loopback address or the
-/// address the bridge listens on, with or without a port. A web page that reaches the bridge
+/// address the gateway listens on, with or without a port. A web page that reaches the gateway
 /// through a name of its own that it pointed at this machine (DNS rebinding) names that name.
 fn host_is_ours(headers: &HeaderMap, uri: &hyper::Uri, listening: IpAddr) -> bool {
     let host = match headers.get(HOST) {
@@ -334,7 +334,7 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
 
 /// What a public request gets while public access is switched off: a 503 that says only that,
 /// in the form of the route's protocol for the API routes and as plain text for everything else
-/// (the health routes and unknown paths alike, so nothing is told about what the bridge serves).
+/// (the health routes and unknown paths alike, so nothing is told about what the gateway serves).
 /// Not to be tried again (`x-should-retry: false`, no `retry-after`).
 fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
     let message = crate::public::OFF_MESSAGE;
@@ -362,7 +362,7 @@ async fn dispatch(
     protocol: Protocol,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    // The health checks and `/` need no key and say nothing but that the bridge answers.
+    // The health checks and `/` need no key and say nothing but that the gateway answers.
     if matches!(route, Route::Health | Route::Healthz | Route::Root) {
         return match (route, req.method()) {
             (Route::Health, &Method::GET | &Method::HEAD) => http::response(204, None, Body::empty()),
@@ -385,7 +385,7 @@ async fn dispatch(
     if !state.keys.required() {
         // Without a key the only thing between a web page and a run is that the page is not this
         // machine's user. A browser says which page a request comes from (`Origin`, on every
-        // request a page makes to another site), and a page that reaches the bridge by a name
+        // request a page makes to another site), and a page that reaches the gateway by a name
         // of its own names that name in `Host`. Neither is let in.
         if req.headers().contains_key(ORIGIN) && allowed_origin(&config.cors_origins, req.headers()).is_none() {
             return refuse(protocol, Refusal::WebOrigin);
@@ -395,7 +395,7 @@ async fn dispatch(
         }
     }
     if auth::unnamed_proxy_seen(ip, req.headers(), &config.trusted_proxies) {
-        // A proxy on this machine that the bridge was not told about. Said once.
+        // A proxy on this machine that the gateway was not told about. Said once.
         if !config.trusted_proxies.is_empty() {
             log::line(format_args!(
                 "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
@@ -407,13 +407,13 @@ async fn dispatch(
             log::line(format_args!(
                 "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
                  CF-Connecting-IP), but no --trusted-proxy is set: every client behind that proxy counts as this \
-                 machine and is never locked out for wrong keys. Start the bridge with --trusted-proxy 127.0.0.1 \
+                 machine and is never locked out for wrong keys. Start the gateway with --trusted-proxy 127.0.0.1 \
                  (and --client-ip-header cf-connecting-ip behind cloudflared)"
             ));
         } else {
             log::line(format_args!(
-                "WARNING: a request from this machine carries a proxy's client header, and the bridge runs \
-                 without a key: whoever reaches that proxy can use the bridge. Give it a key (--key-file or --keys) \
+                "WARNING: a request from this machine carries a proxy's client header, and the gateway runs \
+                 without a key: whoever reaches that proxy can use the gateway. Give it a key (--key-file or --keys) \
                  and name the proxy with --trusted-proxy"
             ));
         }
@@ -557,7 +557,7 @@ impl Drop for KeyShare {
 }
 
 /// The most a named key's bodies may hold of the body budget at once, in KiB: one largest body
-/// for each run the key may have and one more, as the bridge's own budget is made, but never
+/// for each run the key may have and one more, as the gateway's own budget is made, but never
 /// the whole of it: one largest body always stays for the other keys.
 fn key_share_kib(identity: &Identity, limits: &crate::config::Limits) -> usize {
     let runs = identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(limits.max_runs));
@@ -566,7 +566,7 @@ fn key_share_kib(identity: &Identity, limits: &crate::config::Limits) -> usize {
 }
 
 /// Reads a request body of at most `--max-body` bytes. Its declared length (or the most, when
-/// it declares none) is reserved from the bridge's budget first, so that many large bodies at
+/// it declares none) is reserved from the gateway's budget first, so that many large bodies at
 /// once cannot exhaust memory (429 when the budget is spent, or when a named key holds as much
 /// of it as one key may). A slow sender is given up after `BODY_IDLE` without a byte, and after
 /// `body_time` in all, which grows with the size, so a large body on a slow line still arrives.
@@ -614,7 +614,7 @@ async fn read_body(
 }
 
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
-/// answer is the bridge's estimate (marked so in a header).
+/// answer is the gateway's estimate (marked so in a header).
 async fn count_tokens(
     state: &Arc<State>,
     req: Request<Incoming>,
@@ -634,7 +634,7 @@ async fn count_tokens(
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
-            resp.headers_mut().insert("kweb-token-count", HeaderValue::from_static("estimate"));
+            resp.headers_mut().insert("model-gateway-token-count", HeaderValue::from_static("estimate"));
             resp
         }
         Err(refusal) => refuse(protocol, refusal.on_route("messages")),
@@ -694,7 +694,7 @@ fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -
     let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
         results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
     };
-    // A bridge that is draining or shutting down starts no fresh run: the request would be
+    // A gateway that is draining or shutting down starts no fresh run: the request would be
     // refused, so a waiting run is not ended for it (its results alone can still continue it).
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
     let other_tools = |runs: &[Arc<run::RunHandle>]| runs.iter().any(|run| run.tools != chat.tools);
@@ -760,7 +760,7 @@ async fn answer(
             if state.is_draining() {
                 return Err(Refusal::Draining);
             }
-            // A named key's own limit, or half the bridge's when it has none (at least one).
+            // A named key's own limit, or half the gateway's when it has none (at least one).
             let key_cap = identity
                 .id
                 .as_ref()
@@ -1170,7 +1170,7 @@ pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
     (max_body.div_ceil(1024)).saturating_mul(max_runs.saturating_add(1)).min(Semaphore::MAX_PERMITS)
 }
 
-/// The connections one address may have open on the app-facing listener at once: half of the
+/// The connections one address may have open on the client-facing listener at once: half of the
 /// places there are. A connection that says nothing keeps its place for the 10 s a request's
 /// head may take, so without a share one address that keeps opening them holds every place and
 /// nobody else gets in. This machine and the trusted proxies, through which everyone else's
@@ -1184,7 +1184,7 @@ fn address_share(ip: IpAddr, trusted: &[IpAddr]) -> usize {
 }
 
 /// The connections the tool endpoint takes at once. Every `tools/call` a run holds while it
-/// waits for the app keeps its connection, so each run that may exist needs room for all the
+/// waits for the client keeps its connection, so each run that may exist needs room for all the
 /// calls it may hold, and a few more for the CLI's start (`initialize`, `tools/list`); on top,
 /// some for connections that have not yet shown a run's secret. With fewer places the waiting
 /// calls of some runs would keep the CLI of another from reaching the endpoint at all.
@@ -1194,7 +1194,7 @@ pub fn mcp_places(limits: &crate::config::Limits) -> usize {
     run::held_calls(limits.max_calls).saturating_add(START).saturating_mul(limits.max_runs).saturating_add(STRANGERS)
 }
 
-/// Runs the bridge until Ctrl+C or SIGTERM.
+/// Runs the gateway until Ctrl+C or SIGTERM.
 pub async fn run(config: Config) -> Result<(), String> {
     let public = TcpListener::bind(SocketAddr::new(config.host, config.port))
         .await
@@ -1206,11 +1206,11 @@ pub async fn run(config: Config) -> Result<(), String> {
     let mcp_addr = mcp.local_addr().map_err(|_| "cannot read the tool endpoint address".to_string())?;
 
     let limits = &config.limits;
-    // Another bridge of the same user may be running: its runs' directories are locked and are
+    // Another gateway of the same user may be running: its runs' directories are locked and are
     // left alone whatever their age. The age is for directories without a lock (an older version's).
     let stale = cli::sweep_stale((limits.run_timeout * 2).max(Duration::from_secs(3600)));
     if stale > 0 {
-        log::line(format_args!("removed {stale} run directories left by an earlier bridge"));
+        log::line(format_args!("removed {stale} run directories left by an earlier gateway"));
     }
     // As the limit is at the start; each run sets it again from the limit as it is then.
     let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
@@ -1218,13 +1218,13 @@ pub async fn run(config: Config) -> Result<(), String> {
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
-    // The state directory is this bridge's alone: private (on Unix: its owner's, mode 700), and
-    // held by one bridge at a time, so that two cannot take each other's admin channel or write
+    // The state directory is this gateway's alone: private (on Unix: its owner's, mode 700), and
+    // held by one gateway at a time, so that two cannot take each other's admin channel or write
     // over each other's usage file. The lock goes when the process ends, however it ends.
     let dir_note = crate::keys::private_dir(&config.state_dir)?;
-    let _instance = crate::keys::lock_file(&config.state_dir.join("bridge.lock"), None)
+    let _instance = crate::keys::lock_file(&config.state_dir.join("gateway.lock"), None)
         .map_err(|_| "cannot make the lock file in the state directory (see --state-dir)".to_string())?
-        .ok_or("another bridge is running with this state directory; give each bridge its own --state-dir")?;
+        .ok_or("another gateway is running with this state directory; give each gateway its own --state-dir")?;
     if let Some(note) = dir_note {
         log::line(format_args!("{note}"));
     }
@@ -1237,9 +1237,9 @@ pub async fn run(config: Config) -> Result<(), String> {
         ));
     }
     // On Unix a key file or keys file that others can read is refused when it is read. Windows
-    // has no mode to look at: the keys file, the bridge's own, is given to this account alone
+    // has no mode to look at: the keys file, the gateway's own, is given to this account alone
     // here (as each time it is written), and of a key file outside the profile, which is the
-    // user's own file, the bridge only says what it cannot know.
+    // user's own file, the gateway only says what it cannot know.
     #[cfg(windows)]
     {
         let env = |name: &str| std::env::var_os(name);
@@ -1274,7 +1274,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     if public_broken {
         log::line(format_args!(
             "WARNING: the public-access file in the state directory cannot be read; public access is OFF until it \
-             is switched on again (kweb-bridge public on)"
+             is switched on again (model-gateway public on)"
         ));
     }
     let parts = Parts {
@@ -1316,7 +1316,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         log::line(format_args!("public access (requests through a trusted proxy) is {now}"));
     }
     log::line(format_args!(
-        "kweb-bridge {} listening on http://{public_addr}/v1 ({key_note})",
+        "model-gateway {} listening on http://{public_addr}/v1 ({key_note})",
         env!("CARGO_PKG_VERSION")
     ));
     tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));

@@ -1,11 +1,11 @@
-//! The bridge's own MCP endpoint: the only MCP server of each CLI run that has tools.
+//! The gateway's own MCP endpoint: the only MCP server of each CLI run that has tools.
 //!
 //! It listens on loopback only, on its own port, at `/mcp/<run id>`, and answers nothing (an
 //! empty 401) unless the request carries that run's random secret. It speaks just enough
-//! JSON-RPC over plain `application/json` for the CLI: `initialize`, `tools/list` with the app's
-//! tools, and `tools/call`, which waits for the app's result. The result is passed to the CLI
-//! unchanged as the tool's text content (marked as an error when the app says it is one); the
-//! bridge adds nothing to it.
+//! JSON-RPC over plain `application/json` for the CLI: `initialize`, `tools/list` with the client's
+//! tools, and `tools/call`, which waits for the client's result. The result is passed to the CLI
+//! unchanged as the tool's text content (marked as an error when the client says it is one); the
+//! gateway adds nothing to it.
 //!
 //! The Claude CLI says which of the model's tool uses a call belongs to
 //! (`_meta.claudecode/toolUseId`). The Codex CLI does not, and for its runs the call itself is
@@ -72,7 +72,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "kweb-bridge", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "model-gateway", "version": env!("CARGO_PKG_VERSION")},
                 })),
             )
         }
@@ -92,8 +92,8 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             if Backend::of(&state.config, &run.model) == Backend::Codex {
-                // An id of the bridge's own when Codex gave none: it only tells the calls of a
-                // run apart, and never leaves the bridge.
+                // An id of the gateway's own when Codex gave none: it only tells the calls of a
+                // run apart, and never leaves the gateway.
                 let given = crate::codex::call_id(&params).map(Ok);
                 let Ok(call_id) = given.unwrap_or_else(|| crate::secret::random_hex(16)) else {
                     return rpc(id, Ok(tool_error(crate::run::INTERNAL)));
@@ -112,7 +112,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 if !NO_TOOL_USE_ID.swap(true, Ordering::Relaxed) {
                     log::line(format_args!(
                         "WARNING: a tool call came without the CLI's tool use id (_meta.claudecode/toolUseId); \
-                         this CLI version is not supported by the bridge, and no tool call can work"
+                         this CLI version is not supported by the gateway, and no tool call can work"
                     ));
                 }
                 return rpc(id, Ok(tool_error(NO_ID)));
@@ -123,7 +123,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
     }
 }
 
-/// Hands a call to its run and waits, with the request open, for the app's result.
+/// Hands a call to its run and waits, with the request open, for the client's result.
 async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, asked: Asked) -> Response<Body> {
     let (reply, answer) = oneshot::channel();
     if !run.call(McpCall { tool_use_id, name, asked, reply }).await {
@@ -143,7 +143,7 @@ async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, ask
 static NO_TOOL_USE_ID: AtomicBool = AtomicBool::new(false);
 
 /// The tool's error when the CLI sent no tool use id.
-pub const NO_ID: &str = "the bridge cannot run this tool call: the Claude CLI did not say which tool use it \
+pub const NO_ID: &str = "the gateway cannot run this tool call: the Claude CLI did not say which tool use it \
      belongs to (claudecode/toolUseId is missing; the CLI version is not supported)";
 
 fn tool_error(message: &str) -> Value {

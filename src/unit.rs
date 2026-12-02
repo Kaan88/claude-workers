@@ -1,4 +1,4 @@
-//! `kweb-bridge systemd-unit [OPTIONS]`: a systemd user unit that serves with these options.
+//! `model-gateway systemd-unit [OPTIONS]`: a systemd user unit that serves with these options.
 //!
 //! The options are checked as for serving (the key file is read, the bind rules apply), then put
 //! into `ExecStart` as given, with the paths of `--key-file`, `--keys`, `--state-dir`, `--config`
@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::config::Config;
 
 /// One argument as systemd's `ExecStart` reads it: `%` and `$` doubled, quoted when needed.
-fn quote(arg: &str) -> Result<String, String> {
+pub fn quote(arg: &str) -> Result<String, String> {
     if arg.contains(['\n', '\r']) {
         return Err("an argument holds a line break, which a unit file cannot carry".into());
     }
@@ -24,10 +24,13 @@ fn absolute(path: &OsString) -> Result<String, String> {
     path.into_os_string().into_string().map_err(|_| "a path is not valid text".to_string())
 }
 
+/// What the unit says it is.
+pub const DESCRIPTION: &str = "model-gateway: the Claude Code and Codex CLIs behind the OpenAI and Anthropic APIs";
+
 /// The unit's text. `exe` is this program; `given` the options after `systemd-unit`.
 pub fn unit_text(exe: &Path, given: &[OsString], config: &Config) -> Result<String, String> {
     if config.key_from_env {
-        return Err("the key comes from KWEB_BRIDGE_KEY, which the unit would not carry; use --key-file".into());
+        return Err("the key comes from MODEL_GATEWAY_KEY, which the unit would not carry; use --key-file".into());
     }
     if !config.claude.is_absolute() {
         return Err("give --claude as an absolute path (a user unit's PATH does not reach ~/.local/bin)".into());
@@ -35,7 +38,7 @@ pub fn unit_text(exe: &Path, given: &[OsString], config: &Config) -> Result<Stri
     if config.codex.as_ref().is_some_and(|codex| !codex.is_absolute()) {
         return Err("give --codex as an absolute path (a user unit's PATH does not reach ~/.local/bin)".into());
     }
-    let exe = exe.to_str().ok_or("the path of kweb-bridge is not valid text")?;
+    let exe = exe.to_str().ok_or("the path of model-gateway is not valid text")?;
     let mut exec = vec![quote(exe)?];
     let mut it = given.iter();
     while let Some(arg) = it.next() {
@@ -48,13 +51,13 @@ pub fn unit_text(exe: &Path, given: &[OsString], config: &Config) -> Result<Stri
     }
     Ok(format!(
         "\
-# kweb-bridge as a systemd user service. To install:
+# model-gateway as a systemd user service. To install:
 #   mkdir -p ~/.config/systemd/user
-#   kweb-bridge systemd-unit <options> > ~/.config/systemd/user/kweb-bridge.service
-#   systemctl --user daemon-reload && systemctl --user enable --now kweb-bridge
+#   model-gateway systemd-unit <options> > ~/.config/systemd/user/model-gateway.service
+#   systemctl --user daemon-reload && systemctl --user enable --now model-gateway
 #   loginctl enable-linger \"$USER\"   # to run without a login session
 [Unit]
-Description=kweb mail Claude bridge
+Description={description}
 After=network-online.target
 
 [Service]
@@ -68,11 +71,12 @@ KillMode=control-group
 TimeoutStopSec=30
 NoNewPrivileges=yes
 # ANTHROPIC_API_KEY=... may go in this file (chmod 600) instead of using the CLI's login.
-EnvironmentFile=-%h/.config/kweb-bridge/env
+EnvironmentFile=-%h/.config/model-gateway/env
 
 [Install]
 WantedBy=default.target
 ",
+        description = DESCRIPTION,
         exec = exec.join(" ")
     ))
 }
@@ -85,7 +89,7 @@ mod tests {
     #[test]
     fn quotes_for_systemd() {
         assert_eq!(quote("--port").unwrap(), "--port");
-        assert_eq!(quote("/opt/kweb bridge/x").unwrap(), "\"/opt/kweb bridge/x\"");
+        assert_eq!(quote("/opt/model gateway/x").unwrap(), "\"/opt/model gateway/x\"");
         assert_eq!(quote("50%$").unwrap(), "\"50%%$$\"");
         assert_eq!(quote("a\"b").unwrap(), "\"a\\\"b\"");
         assert_eq!(quote("").unwrap(), "\"\"");
@@ -99,20 +103,22 @@ mod tests {
         let given: Vec<OsString> = ["--port", "18090", "--claude", claude, "--model", "x-1"].map(OsString::from).into();
         let state = |n: &str| (n == "XDG_STATE_HOME" || n == "LOCALAPPDATA").then(|| "/state".to_string());
         let Ok(Command::Serve(cfg)) = parse(given.clone(), &state) else { panic!() };
-        let text = unit_text(Path::new("/opt/kweb-bridge"), &given, &cfg).unwrap();
+        let text = unit_text(Path::new("/opt/model-gateway"), &given, &cfg).unwrap();
         let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
-        assert!(exec.starts_with("ExecStart=/opt/kweb-bridge --port 18090 --claude "), "{exec}");
+        assert!(exec.starts_with("ExecStart=/opt/model-gateway --port 18090 --claude "), "{exec}");
         assert!(exec.ends_with("--model x-1"), "{exec}");
         assert!(text.contains("WantedBy=default.target"));
+        assert!(text.contains(&format!("Description={DESCRIPTION}\n")));
+        assert!(text.contains("EnvironmentFile=-%h/.config/model-gateway/env\n"));
 
         let relative: Vec<OsString> = ["--claude", "claude"].map(OsString::from).into();
         let Ok(Command::Serve(cfg)) = parse(relative.clone(), &state) else { panic!() };
-        assert!(unit_text(Path::new("/opt/kweb-bridge"), &relative, &cfg).is_err());
+        assert!(unit_text(Path::new("/opt/model-gateway"), &relative, &cfg).is_err());
 
         let key = "0123456789abcdef0123456789abcdef";
-        let env = |name: &str| if name == "KWEB_BRIDGE_KEY" { Some(key.to_string()) } else { state(name) };
+        let env = |name: &str| if name == "MODEL_GATEWAY_KEY" { Some(key.to_string()) } else { state(name) };
         let Ok(Command::Serve(cfg)) = parse(given.clone(), &env) else { panic!() };
-        let err = unit_text(Path::new("/opt/kweb-bridge"), &given, &cfg).unwrap_err();
+        let err = unit_text(Path::new("/opt/model-gateway"), &given, &cfg).unwrap_err();
         assert!(!err.contains(key));
     }
 }

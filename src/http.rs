@@ -1,7 +1,7 @@
 //! The HTTP plumbing on hyper: a response body that is either whole or fed from a channel, the
 //! one log line per request (written when the response body is done), and the accept loop.
 //!
-//! hyper (with hyper-util's tokio glue) is used directly rather than axum: the bridge has three
+//! hyper (with hyper-util's tokio glue) is used directly rather than axum: the gateway has three
 //! routes and needs no extractors or middleware, so axum would add tower, matchit and their
 //! dependencies for nothing. hyper is the HTTP implementation either way.
 
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::log;
 
-/// Open connections at most on the app-facing listener.
+/// Open connections at most on the client-facing listener.
 pub const MAX_CONNECTIONS: usize = 64;
 
 /// The open connections of a listener: in all, and from each address (an IPv6 /64 is one).

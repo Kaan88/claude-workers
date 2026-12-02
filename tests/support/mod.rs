@@ -1,4 +1,4 @@
-//! Starting the real bridge (as a process, on an ephemeral port, with fake-claude as its CLI,
+//! Starting the real gateway (as a process, on an ephemeral port, with fake-claude as its CLI,
 //! and fake-codex as its Codex CLI when a test asks for one), talking HTTP to it, and checking
 //! processes.
 
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 pub const KEY: &str = "test-key-0123456789abcdef0123456789abcdef";
-/// Set on the bridge; must never reach the CLI.
-pub const CANARY: &str = "KWEB_TEST_CANARY";
+/// Set on the gateway; must never reach the CLI.
+pub const CANARY: &str = "GATEWAY_TEST_CANARY";
 pub const API_KEY: &str = "sk-test-anthropic-key-not-real";
 
 /// The model the tests' Codex CLI serves, and the options that offer it.
@@ -30,7 +30,7 @@ pub fn unique_dir() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "kweb-bridge-test-{}-{}-{nanos}",
+        "model-gateway-test-{}-{}-{nanos}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
@@ -38,7 +38,7 @@ pub fn unique_dir() -> PathBuf {
     dir
 }
 
-pub struct Bridge {
+pub struct Gateway {
     child: Child,
     pub addr: SocketAddr,
     pub dir: PathBuf,
@@ -46,7 +46,7 @@ pub struct Bridge {
 }
 
 fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kweb-bridge"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_model-gateway"));
     cmd.args(["--port", "0", "--claude", env!("CARGO_BIN_EXE_fake-claude")])
         .args(args)
         .env("CLAUDE_CONFIG_DIR", dir)
@@ -56,7 +56,7 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
         .env(CANARY, "canary-value-7781")
         .env("ANTHROPIC_API_KEY", API_KEY)
         .env("CLAUDE_CODE_OAUTH_TOKEN", "oauth-token-not-passed")
-        .env_remove("KWEB_BRIDGE_KEY")
+        .env_remove("MODEL_GATEWAY_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -64,13 +64,13 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
         cmd.arg("--state-dir").arg(dir.join("state"));
     }
     if let Some(key) = key {
-        cmd.env("KWEB_BRIDGE_KEY", key);
+        cmd.env("MODEL_GATEWAY_KEY", key);
     }
     cmd
 }
 
-impl Bridge {
-    pub fn start(script: Value, args: &[&str], key: Option<&str>) -> Bridge {
+impl Gateway {
+    pub fn start(script: Value, args: &[&str], key: Option<&str>) -> Gateway {
         let dir = unique_dir();
         std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
         let mut child = command(&dir, args, key).spawn().unwrap();
@@ -89,8 +89,8 @@ impl Bridge {
                 log.push('\n');
             }
         });
-        let addr = rx.recv_timeout(Duration::from_secs(30)).expect("the bridge did not start");
-        Bridge { child, addr: addr.parse().unwrap(), dir, log }
+        let addr = rx.recv_timeout(Duration::from_secs(30)).expect("the gateway did not start");
+        Gateway { child, addr: addr.parse().unwrap(), dir, log }
     }
 
     pub fn log(&self) -> String {
@@ -133,7 +133,7 @@ impl Bridge {
         }
     }
 
-    /// Every fake-claude process this bridge started is gone (waits a little).
+    /// Every fake-claude process this gateway started is gone (waits a little).
     pub fn assert_no_cli_left(&self) {
         for record in self.records() {
             let pid = record["pid"].as_u64().unwrap() as u32;
@@ -152,7 +152,7 @@ impl Bridge {
         self.child.id()
     }
 
-    /// Waits for the bridge to exit by itself (after a signal); returns its log.
+    /// Waits for the gateway to exit by itself (after a signal); returns its log.
     pub fn wait_exit(mut self, within: Duration) -> Option<String> {
         let start = Instant::now();
         while start.elapsed() < within {
@@ -173,9 +173,9 @@ impl Bridge {
     }
 }
 
-impl Drop for Bridge {
+impl Drop for Gateway {
     fn drop(&mut self) {
-        // Let runs that are finishing clean up (process, directory) before the bridge is killed.
+        // Let runs that are finishing clean up (process, directory) before the gateway is killed.
         let start = Instant::now();
         while self.log().matches("run ended:").count() < self.records().len()
             && start.elapsed() < Duration::from_secs(5)
@@ -188,7 +188,7 @@ impl Drop for Bridge {
     }
 }
 
-/// Runs the bridge expecting it to refuse to start; returns its exit code and output.
+/// Runs the gateway expecting it to refuse to start; returns its exit code and output.
 pub fn start_fails(args: &[&str], key: Option<&str>) -> (Option<i32>, String) {
     let dir = unique_dir();
     let out = command(&dir, args, key).output().unwrap();
@@ -234,7 +234,7 @@ pub fn send_with(
     stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let body = body.unwrap_or("");
     let connection = if close { "close" } else { "keep-alive" };
-    // The bridge's own address, as a client on this machine names it, unless the test names one.
+    // The gateway's own address, as a client on this machine names it, unless the test names one.
     let host = if headers.to_ascii_lowercase().contains("host:") { String::new() } else { format!("Host: {addr}\r\n") };
     let request = format!(
         "{method} {path} HTTP/1.1\r\n{host}{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
@@ -256,7 +256,7 @@ pub fn request_with(addr: SocketAddr, method: &str, path: &str, headers: &str, b
     parse_response(&raw)
 }
 
-/// A Messages request as the app's Anthropic adapter sends it (`x-api-key`, `anthropic-version`).
+/// A Messages request as the client's Anthropic adapter sends it (`x-api-key`, `anthropic-version`).
 pub fn messages(addr: SocketAddr, key: Option<&str>, body: &Value) -> Resp {
     let mut headers = String::from("anthropic-version: 2026-10-21\r\n");
     if let Some(k) = key {

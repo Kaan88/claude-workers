@@ -1,5 +1,5 @@
 //! The legacy OpenAI text completions (`POST /v1/completions`), on the same runs as chat: one
-//! prompt string becomes one user message, and the bridge asks the model in the system prompt to
+//! prompt string becomes one user message, and the gateway asks the model in the system prompt to
 //! continue the text (or, with `suffix`, to fill the gap between prompt and suffix). No tools.
 
 use bytes::Bytes;
@@ -10,11 +10,11 @@ use crate::openai::{self, ChatRequest, Content, Message, Refusal};
 use crate::run::Finish;
 use crate::stream::Usage;
 
-/// What the bridge asks of the model for a plain completion.
+/// What the gateway asks of the model for a plain completion.
 pub const CONTINUE_NOTE: &str = "Continue the text the user gives from exactly where it ends. Answer with the \
      continuation only: no introduction, no comment, and do not repeat the given text.";
 
-/// What the bridge asks of the model when a `suffix` is given (fill in the middle).
+/// What the gateway asks of the model when a `suffix` is given (fill in the middle).
 pub const FILL_NOTE: &str = "The user gives the text before a gap and the text after it. Answer with only the \
      text that belongs in the gap: no introduction, no comment, and neither given part.";
 

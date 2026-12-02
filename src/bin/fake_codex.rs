@@ -1,4 +1,4 @@
-//! fake-codex: a stand-in for OpenAI's Codex CLI, for kweb-bridge's integration tests only.
+//! fake-codex: a stand-in for OpenAI's Codex CLI, for model-gateway's integration tests only.
 //!
 //! It behaves like `codex exec - --json` as seen on codex-cli 0.170.0: it reads the prompt from
 //! standard input, writes one JSON object per line (`thread.started`, `turn.started`, whole
@@ -10,7 +10,7 @@
 //! the MCP request.
 //!
 //! What it does is scripted, as fake-claude is. The script is `$CODEX_HOME/script.json` (the
-//! bridge passes `CODEX_HOME` on, as the real CLI needs it to find its login):
+//! gateway passes `CODEX_HOME` on, as the real CLI needs it to find its login):
 //!
 //! ```json
 //! {"scenarios": [{"when": "text in the prompt", "steps": [
@@ -21,7 +21,7 @@
 //!     {"tools": [...], "no_call_id": true}, // without `_meta.callId`
 //!     {"tools": [{"name": "t", "arguments": [1, 2]}]},  // arguments that are no object
 //!     {"echo": true},            // writes "name=result;" for each result of the last tools step
-//!                                // ("name!=result;" when the bridge marked it an error)
+//!                                // ("name!=result;" when the gateway marked it an error)
 //!     {"image": "png"},          // a generated image: a file in the thread's folder under
 //!                                // $CODEX_HOME/generated_images ("png", "jpeg", or "text" for
 //!                                // a file that is no image); {"image": "png", "bytes": n} pads it

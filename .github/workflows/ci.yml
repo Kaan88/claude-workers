@@ -30,9 +30,9 @@ jobs:
       - name: Build the static Linux binary
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-          cargo build --release --locked --target x86_64-unknown-linux-musl --bin kweb-bridge
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin model-gateway
       - uses: actions/upload-artifact@v4
         with:
-          name: kweb-bridge-x86_64-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/kweb-bridge
+          name: model-gateway-x86_64-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/model-gateway
           if-no-files-found: error

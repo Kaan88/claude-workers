@@ -1,4 +1,4 @@
-//! The real bridge, on an ephemeral port, with fake-claude standing in for the CLI.
+//! The real gateway, on an ephemeral port, with fake-claude standing in for the CLI.
 
 mod support;
 
@@ -21,23 +21,23 @@ fn plain_script() -> Value {
 
 #[test]
 fn models_are_listed() {
-    let bridge = Bridge::start(plain_script(), &["--model", "claude-haiku-5-5"], None);
-    let resp = bridge.request("GET", "/v1/models", None, None);
+    let gateway = Gateway::start(plain_script(), &["--model", "claude-haiku-5-5"], None);
+    let resp = gateway.request("GET", "/v1/models", None, None);
     assert_eq!(resp.status, 200);
     let ids: Vec<String> =
         resp.json()["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
     assert_eq!(ids, ["default", "haiku", "sonnet", "opus", "fable", "claude-haiku-5-5"]);
     assert_eq!(resp.json()["object"], "list");
     // The public port never serves the MCP endpoint.
-    assert_eq!(bridge.request("POST", "/mcp/abc", None, Some("{}")).status, 404);
+    assert_eq!(gateway.request("POST", "/mcp/abc", None, Some("{}")).status, 404);
 }
 
 #[test]
 fn plain_answers_stream_and_whole_with_a_safe_cli() {
-    let bridge = Bridge::start(plain_script(), &[], None);
+    let gateway = Gateway::start(plain_script(), &[], None);
     let messages = json!([{"role": "system", "content": "Be brief."}, user("Say hello")]);
 
-    let resp = bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages}));
     assert_eq!(resp.status, 200);
     assert!(resp.head.to_ascii_lowercase().contains("text/event-stream"));
     let s = read_sse(&resp.body);
@@ -45,13 +45,13 @@ fn plain_answers_stream_and_whole_with_a_safe_cli() {
     assert_eq!(s.finish.as_deref(), Some("stop"));
     assert!(s.done && s.error.is_none() && s.calls.is_empty());
 
-    let resp = bridge.chat(None, &json!({"model": "default", "messages": messages}));
+    let resp = gateway.chat(None, &json!({"model": "default", "messages": messages}));
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["choices"][0]["message"]["content"], "Hello from the fake CLI.");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
 
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     assert_eq!(records.len(), 2);
     for r in &records {
         let args: Vec<&str> = r["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
@@ -68,7 +68,7 @@ fn plain_answers_stream_and_whole_with_a_safe_cli() {
         assert_eq!(r["cwd_entries"], 0, "the working directory is empty");
         let env: Vec<&str> = r["env"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
         assert!(!env.iter().any(|e| e.eq_ignore_ascii_case(CANARY)));
-        assert!(!env.iter().any(|e| e.eq_ignore_ascii_case("KWEB_BRIDGE_KEY")));
+        assert!(!env.iter().any(|e| e.eq_ignore_ascii_case("MODEL_GATEWAY_KEY")));
         assert!(env.iter().any(|e| e.eq_ignore_ascii_case("ANTHROPIC_API_KEY")));
         assert!(!env.iter().any(|e| e.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_TOKEN")), "exactly one credential");
         assert!(r["mcp_tool_timeout"].as_str().is_some());
@@ -76,34 +76,34 @@ fn plain_answers_stream_and_whole_with_a_safe_cli() {
     let models: Vec<bool> =
         records.iter().map(|r| r["args"].as_array().unwrap().iter().any(|a| a == "haiku")).collect();
     assert!(models.contains(&true) && models.contains(&false), "--model only for a named model");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
-fn a_cli_error_is_reported_in_the_bridges_own_words() {
-    let bridge = Bridge::start(plain_script(), &[], None);
+fn a_cli_error_is_reported_in_the_gateways_own_words() {
+    let gateway = Gateway::start(plain_script(), &[], None);
     let body = json!({"model": "haiku", "stream": true, "messages": [user("fail please")]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.error.as_deref(), Some("the Claude CLI reported an error"));
     assert!(s.done);
     let body = json!({"model": "haiku", "messages": [user("fail please")]});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 502);
     assert!(!resp.body.contains("CLI-INTERNAL-ERROR-TEXT"));
-    bridge.assert_no_cli_left();
-    assert!(!bridge.stop().contains("CLI-INTERNAL-ERROR-TEXT"));
+    gateway.assert_no_cli_left();
+    assert!(!gateway.stop().contains("CLI-INTERNAL-ERROR-TEXT"));
 }
 
-fn tool_bridge(extra: &[&str]) -> Bridge {
-    Bridge::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), extra, None)
+fn tool_gateway(extra: &[&str]) -> Gateway {
+    Gateway::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), extra, None)
 }
 
 #[test]
 fn a_tool_turn_is_parked_and_continued_streaming() {
     // Long enough for the look at the process list between the two requests on a busy machine.
-    let bridge = tool_bridge(&["--followup-timeout", "8"]);
+    let gateway = tool_gateway(&["--followup-timeout", "8"]);
     let first = vec![user("Find my invoices")];
-    let resp = bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()}));
     assert_eq!(resp.status, 200);
     let s = read_sse(&resp.body);
     assert_eq!(s.text, "Let me look. ");
@@ -117,8 +117,8 @@ fn a_tool_turn_is_parked_and_continued_streaming() {
     assert_eq!(s.calls[1].1, "list_folders");
     assert_eq!(s.calls[1].2, "{}");
 
-    // The CLI is parked, alive, and asked the bridge for the right tools.
-    let records = bridge.wait_records(1);
+    // The CLI is parked, alive, and asked the gateway for the right tools.
+    let records = gateway.wait_records(1);
     let pid = records[0]["pid"].as_u64().unwrap() as u32;
     assert!(pid_alive(pid));
     assert_eq!(records[0]["tools"], json!(["search_mail", "list_folders"]));
@@ -126,33 +126,33 @@ fn a_tool_turn_is_parked_and_continued_streaming() {
 
     // Results in reverse order: each must reach its own call.
     let body = follow_up(&first, &s.calls, &[(1, "Inbox, Archive"), (0, "2 invoices")], true);
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200);
     let s2 = read_sse(&resp.body);
     assert_eq!(s2.text, "search_mail=2 invoices;list_folders=Inbox, Archive;");
     assert_eq!(s2.finish.as_deref(), Some("stop"));
     assert!(s2.done);
-    let record = &bridge.records()[0];
+    let record = &gateway.records()[0];
     let calls = record["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!((calls[0]["name"].as_str(), calls[0]["text"].as_str()), (Some("search_mail"), Some("2 invoices")));
     assert_eq!(calls[1]["text"], "Inbox, Archive");
     assert_eq!(calls[0]["is_error"], false);
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
+    gateway.assert_no_cli_left();
 
     // The ids were single-use: sending the same follow-up again starts a fresh run instead.
-    let again = bridge.chat(None, &body);
+    let again = gateway.chat(None, &body);
     assert_eq!(again.status, 200);
-    assert_eq!(bridge.wait_records(2).len(), 2);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.wait_records(2).len(), 2);
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_tool_turn_is_parked_and_continued_whole() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = vec![user("Find my invoices")];
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
@@ -160,12 +160,12 @@ fn a_tool_turn_is_parked_and_continued_whole() {
     let calls = calls_of_whole(&v);
     assert_eq!(calls.len(), 2);
     let body = follow_up(&first, &calls, &[(0, "R0"), (1, "R1")], false);
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["choices"][0]["message"]["content"], "search_mail=R0;list_folders=R1;");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
@@ -175,65 +175,65 @@ fn a_second_tool_round_continues_the_same_run() {
         {"tools": [{"name": "list_folders", "input": {}}]},
         {"echo": true}
     ]);
-    let bridge = Bridge::start(script(json!([{"when": "two rounds", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "two rounds", "steps": steps}])), &[], None);
     let first = vec![user("two rounds")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 1);
     assert_eq!(s.calls[0].1, "search_mail");
     let body = follow_up(&first, &s.calls, &[(0, "first result")], true);
-    let s2 = read_sse(&bridge.chat(None, &body).body);
+    let s2 = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s2.finish.as_deref(), Some("tool_calls"));
     assert_eq!(s2.calls.len(), 1);
     assert_eq!(s2.calls[0].1, "list_folders");
     assert_ne!(s2.calls[0].0, s.calls[0].0);
-    // The app appends the second round to the conversation.
+    // The client appends the second round to the conversation.
     let mut messages = body["messages"].as_array().unwrap().clone();
     messages
         .push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": s2.calls[0].0, "type": "function",
         "function": {"name": "list_folders", "arguments": "{}"}}]}));
     messages.push(json!({"role": "tool", "tool_call_id": s2.calls[0].0, "content": "second result"}));
     let s3 = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages, "tools": tools()})).body,
     );
     assert_eq!(s3.text, "list_folders=second result;");
     assert_eq!(s3.finish.as_deref(), Some("stop"));
-    let records = bridge.records();
+    let records = gateway.records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["calls"][0]["text"], "first result");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_follow_up_that_leaves_a_call_out_continues_with_an_error_for_it() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 2);
-    // The app takes fewer calls of a turn than the model made when it is over its own limit.
+    // The client takes fewer calls of a turn than the model made when it is over its own limit.
     let body = follow_up(&first, &s.calls[..1], &[(0, "only one")], true);
-    let s2 = read_sse(&bridge.chat(None, &body).body);
+    let s2 = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s2.text, "search_mail=only one;list_folders!=the client sent no result for this call;");
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_follow_up_naming_a_call_of_no_turn_is_refused_and_ends_the_run() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     let mut calls = s.calls.clone();
     calls[1].0 = "call_not_from_this_turn".into();
-    let resp = bridge.chat(None, &follow_up(&first, &calls, &[(0, "a"), (1, "b")], true));
+    let resp = gateway.chat(None, &follow_up(&first, &calls, &[(0, "a"), (1, "b")], true));
     assert_eq!(resp.status, 409);
     assert!(!resp.body.contains("call_not"));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
@@ -241,39 +241,39 @@ fn many_calls_in_one_turn_go_out_together_and_come_back_in_one_follow_up() {
     let calls: Vec<Value> =
         (0..12).map(|i| json!({"name": "search_mail", "input": {"query": format!("q{i}")}})).collect();
     let steps = json!([{"tools": calls}, {"echo": true}]);
-    let bridge = Bridge::start(script(json!([{"when": "many", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "many", "steps": steps}])), &[], None);
     let first = vec![user("many")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
-    assert_eq!(s.calls.len(), 12, "more than the app's 8 is not the bridge's business");
-    // The app answers the first 8 and leaves the rest out.
+    assert_eq!(s.calls.len(), 12, "more than the client's 8 is not the gateway's business");
+    // The client answers the first 8 and leaves the rest out.
     let results: Vec<(usize, String)> = (0..8).map(|i| (i, format!("r{i}"))).collect();
     let results: Vec<(usize, &str)> = results.iter().map(|(i, t)| (*i, t.as_str())).collect();
-    let s2 = read_sse(&bridge.chat(None, &follow_up(&first, &s.calls[..8], &results, true)).body);
+    let s2 = read_sse(&gateway.chat(None, &follow_up(&first, &s.calls[..8], &results, true)).body);
     assert!(s2.text.starts_with("search_mail=r0;search_mail=r1;"), "{}", s2.text);
     assert_eq!(s2.text.matches("search_mail!=").count(), 4);
-    let record = &bridge.records()[0];
+    let record = &gateway.records()[0];
     assert_eq!(record["calls"].as_array().unwrap().len(), 12);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_follow_up_with_another_model_is_refused() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     let mut body = follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true);
     body["model"] = json!("sonnet");
-    assert_eq!(bridge.chat(None, &body).status, 409);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.chat(None, &body).status, 409);
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn unknown_ids_start_a_fresh_run_with_the_history_as_data() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(
             json!([{"when": "The conversation continues after the tool results", "steps": [{"text": "fresh answer"}]}]),
         ),
@@ -282,42 +282,42 @@ fn unknown_ids_start_a_fresh_run_with_the_history_as_data() {
     );
     let first = vec![user("Find my invoices")];
     let calls =
-        vec![("call_from_an_old_bridge".to_string(), "search_mail".to_string(), "{\"query\":\"x\"}".to_string())];
+        vec![("call_from_an_old_gateway".to_string(), "search_mail".to_string(), "{\"query\":\"x\"}".to_string())];
     let body = follow_up(&first, &calls, &[(0, "OLD RESULT TEXT")], true);
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, "fresh answer");
-    let records = bridge.wait_records(1);
+    let records = gateway.wait_records(1);
     let prompt = records[0]["prompt"].as_str().unwrap();
     assert!(prompt.contains("Find my invoices"));
-    assert!(prompt.contains("<tool_call id=\"call_from_an_old_bridge\" name=\"search_mail\""));
+    assert!(prompt.contains("<tool_call id=\"call_from_an_old_gateway\" name=\"search_mail\""));
     assert!(prompt.contains("OLD RESULT TEXT\n</tool_result k=\""));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_parked_run_is_killed_when_the_follow_up_does_not_come() {
-    let bridge = tool_bridge(&["--followup-timeout", "1"]);
+    let gateway = tool_gateway(&["--followup-timeout", "1"]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 2);
-    let pid = bridge.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
+    let pid = gateway.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
     assert!(wait_gone(pid, Duration::from_secs(10)), "the parked CLI was not killed");
-    assert!(bridge.log().contains("run ended: no tool results in time"));
+    assert!(gateway.log().contains("run ended: no tool results in time"));
     // The ids are gone with the run: a late follow-up becomes a fresh run.
-    let late = bridge.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true));
+    let late = gateway.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true));
     assert_eq!(late.status, 200);
-    assert_eq!(bridge.wait_records(2).len(), 2);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.wait_records(2).len(), 2);
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_client_that_goes_away_ends_the_run() {
     let steps = json!([{"text": "first words"}, {"hang_ms": 30000}, {"text": "never"}]);
-    let bridge = Bridge::start(script(json!([{"when": "hang", "steps": steps}])), &["--heartbeat", "1"], None);
+    let gateway = Gateway::start(script(json!([{"when": "hang", "steps": steps}])), &["--heartbeat", "1"], None);
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
-    let mut stream = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let mut stream = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
     while !String::from_utf8_lossy(&seen).contains("\"content\"") {
@@ -325,25 +325,25 @@ fn a_client_that_goes_away_ends_the_run() {
         assert!(n > 0);
         seen.extend_from_slice(&buf[..n]);
     }
-    let pid = bridge.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
+    let pid = gateway.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
     assert!(pid_alive(pid));
     let dropped = Instant::now();
     drop(stream);
     assert!(wait_gone(pid, Duration::from_secs(10)), "the CLI outlived its client");
     assert!(dropped.elapsed() < Duration::from_secs(10));
-    assert!(bridge.log().contains("run ended: the client went away"));
+    assert!(gateway.log().contains("run ended: the client went away"));
 }
 
 #[test]
 fn the_run_cap_gives_429() {
     let steps = json!([{"text": "busy"}, {"hang_ms": 30000}]);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "hang", "steps": steps}, {"when": "quick", "steps": [{"text": "ok"}]}])),
         &["--max-runs", "1", "--heartbeat", "1"],
         None,
     );
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
-    let mut first = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let mut first = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
     let mut buf = [0u8; 4096];
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("\"content\"") {
@@ -351,15 +351,15 @@ fn the_run_cap_gives_429() {
         assert!(n > 0);
         seen.extend_from_slice(&buf[..n]);
     }
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
     assert_eq!(resp.status, 429);
-    assert_eq!(resp.json()["error"]["message"], "the bridge is busy; try again shortly");
+    assert_eq!(resp.json()["error"]["message"], "the gateway is busy; try again shortly");
     drop(first);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     // The slot comes back.
     let start = Instant::now();
     loop {
-        let resp = bridge.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
+        let resp = gateway.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
         if resp.status == 200 {
             break;
         }
@@ -369,21 +369,21 @@ fn the_run_cap_gives_429() {
 }
 
 /// A request through a proxy at 127.0.0.1 that names `client` in X-Forwarded-For.
-fn via_proxy(bridge: &Bridge, path: &str, key: Option<&str>, client: &str) -> Resp {
+fn via_proxy(gateway: &Gateway, path: &str, key: Option<&str>, client: &str) -> Resp {
     let mut headers = format!("X-Forwarded-For: {client}\r\n");
     if let Some(k) = key {
         headers.push_str(&format!("Authorization: Bearer {k}\r\n"));
     }
-    request_with(bridge.addr, "GET", path, &headers, None)
+    request_with(gateway.addr, "GET", path, &headers, None)
 }
 
 #[test]
 fn wrong_keys_get_401_and_a_lockout() {
     let args = ["--auth-failures", "3", "--lockout", "3", "--trusted-proxy", "127.0.0.1"];
-    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
-    let ok = bridge.request("GET", "/v1/models", Some(KEY), None);
+    let gateway = Gateway::start(plain_script(), &args, Some(KEY));
+    let ok = gateway.request("GET", "/v1/models", Some(KEY), None);
     assert_eq!(ok.status, 200);
-    let none = bridge.request("GET", "/v1/models", None, None);
+    let none = gateway.request("GET", "/v1/models", None, None);
     assert_eq!(none.status, 401);
     assert_eq!(
         none.json(),
@@ -392,83 +392,83 @@ fn wrong_keys_get_401_and_a_lockout() {
     );
     assert_eq!(header(&none, "x-should-retry"), Some("false"));
     let started = Instant::now();
-    let wrong = bridge.request("POST", "/v1/chat/completions", Some("wrong-key"), Some("{}"));
+    let wrong = gateway.request("POST", "/v1/chat/completions", Some("wrong-key"), Some("{}"));
     assert_eq!(wrong.status, 401);
     assert!(started.elapsed() >= Duration::from_millis(200), "refusals are delayed");
 
     let client = "203.0.113.9";
     // Not counted: a missing key, an unknown path (404 before the key is looked at).
     for _ in 0..5 {
-        assert_eq!(via_proxy(&bridge, "/v1/models", None, client).status, 401);
-        assert_eq!(via_proxy(&bridge, "/nothing", Some("wrong"), client).status, 404);
+        assert_eq!(via_proxy(&gateway, "/v1/models", None, client).status, 401);
+        assert_eq!(via_proxy(&gateway, "/nothing", Some("wrong"), client).status, 404);
     }
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 200);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), client).status, 200);
     // Three wrong keys that were sent: now even the right key is refused from that client.
     for _ in 0..3 {
-        assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), client).status, 401);
+        assert_eq!(via_proxy(&gateway, "/v1/models", Some("wrong"), client).status, 401);
     }
     let locked_at = Instant::now();
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 401);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), client).status, 401);
     // Another client behind the proxy, and the proxy itself, are not locked.
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
-    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 200);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+    assert_eq!(gateway.request("GET", "/v1/models", Some(KEY), None).status, 200);
     // The client cannot get out by writing another address on the left: the rightmost address
     // the proxy did not add is the one that counts.
     let spoofed = format!("198.51.100.20, {client}");
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), &spoofed).status, 401);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), &spoofed).status, 401);
     // Tries while locked do not make the lockout longer: it ends 3 s after it began.
     while locked_at.elapsed() < Duration::from_millis(2500) {
-        assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), client).status, 401);
+        assert_eq!(via_proxy(&gateway, "/v1/models", Some("wrong"), client).status, 401);
         std::thread::sleep(Duration::from_millis(300));
     }
     while locked_at.elapsed() < Duration::from_millis(3300) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), client).status, 200);
-    assert!(bridge.records().is_empty());
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), client).status, 200);
+    assert!(gateway.records().is_empty());
 }
 
 #[test]
 fn loopback_is_never_locked_out_and_any_presented_key_may_be_the_right_one() {
-    let bridge = Bridge::start(plain_script(), &["--auth-failures", "2", "--lockout", "60"], Some(KEY));
+    let gateway = Gateway::start(plain_script(), &["--auth-failures", "2", "--lockout", "60"], Some(KEY));
     for _ in 0..4 {
-        assert_eq!(bridge.request("GET", "/v1/models", Some("wrong"), None).status, 401);
+        assert_eq!(gateway.request("GET", "/v1/models", Some("wrong"), None).status, 401);
     }
-    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 200);
+    assert_eq!(gateway.request("GET", "/v1/models", Some(KEY), None).status, 200);
     // A placeholder in one header and the key in the other: let in.
     let both = format!("Authorization: Bearer placeholder\r\nx-api-key: {KEY}\r\n");
-    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &both, None).status, 200);
+    assert_eq!(request_with(gateway.addr, "GET", "/v1/models", &both, None).status, 200);
     let both = format!("Authorization: Bearer {KEY}\r\nx-api-key: placeholder\r\n");
-    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &both, None).status, 200);
+    assert_eq!(request_with(gateway.addr, "GET", "/v1/models", &both, None).status, 200);
 }
 
 #[test]
 fn bodies_that_are_too_large_get_413() {
-    let bridge = Bridge::start(plain_script(), &["--max-body", "1000"], None);
+    let gateway = Gateway::start(plain_script(), &["--max-body", "1000"], None);
     let body = json!({"model": "haiku", "messages": [user(&"x".repeat(2000))]});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 413);
     assert!(!resp.body.contains("xxxx"));
-    assert!(bridge.records().is_empty());
+    assert!(gateway.records().is_empty());
 }
 
 #[test]
 fn models_off_the_list_are_refused() {
-    let bridge = Bridge::start(plain_script(), &["--model", "my-model"], None);
-    let resp = bridge.chat(None, &json!({"model": "--dangerously-skip-permissions", "messages": [user("Say hello")]}));
+    let gateway = Gateway::start(plain_script(), &["--model", "my-model"], None);
+    let resp = gateway.chat(None, &json!({"model": "--dangerously-skip-permissions", "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 404);
-    assert_eq!(resp.json()["error"]["message"], "this model is not offered by the bridge");
+    assert_eq!(resp.json()["error"]["message"], "this model is not offered by the gateway");
     assert_eq!(resp.json()["error"]["code"], "model_not_found");
     assert_eq!(resp.json()["error"]["param"], "model");
-    let resp = bridge.chat(None, &json!({"model": "gpt-4o", "messages": [user("Say hello")]}));
+    let resp = gateway.chat(None, &json!({"model": "gpt-4o", "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 404);
-    assert!(bridge.records().is_empty(), "no CLI was started");
-    let resp = bridge.chat(None, &json!({"model": "my-model", "messages": [user("Say hello")]}));
+    assert!(gateway.records().is_empty(), "no CLI was started");
+    let resp = gateway.chat(None, &json!({"model": "my-model", "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 200);
-    let records = bridge.wait_records(1);
+    let records = gateway.wait_records(1);
     assert!(records[0]["args"].as_array().unwrap().iter().any(|a| a == "my-model"));
     let bad_tool = json!([{"type": "function", "function": {"name": "../../etc"}}]);
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")], "tools": bad_tool}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")], "tools": bad_tool}));
     assert_eq!(resp.status, 400);
 }
 
@@ -490,20 +490,20 @@ fn refuses_to_start_on_a_private_or_public_address_without_what_it_needs() {
 
 #[test]
 fn the_mcp_port_answers_nothing_without_the_run_secret() {
-    let bridge = tool_bridge(&["--followup-timeout", "3"]);
+    let gateway = tool_gateway(&["--followup-timeout", "3"]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 2);
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     let url = record["mcp_url"].as_str().unwrap();
     let secret = record["mcp_secret"].as_str().unwrap();
     let rest = url.strip_prefix("http://").unwrap();
     let (host, path) = rest.split_once('/').unwrap();
     let mcp: std::net::SocketAddr = host.parse().unwrap();
     assert!(mcp.ip().is_loopback());
-    assert_ne!(mcp.port(), bridge.addr.port());
+    assert_ne!(mcp.port(), gateway.addr.port());
     let path = format!("/{path}");
     let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     for (key, p) in [
@@ -523,10 +523,10 @@ fn the_mcp_port_answers_nothing_without_the_run_secret() {
     // Another run's secret does not open this run: the secret is per run.
     let second = vec![user("Find my invoices again")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": second, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": second, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 2);
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     // The records come in directory order, not in the order the runs started: take the other run's.
     let other = records.iter().find(|r| r["mcp_secret"].as_str() != Some(secret)).expect("a second run's record");
     let other_secret = other["mcp_secret"].as_str().unwrap();
@@ -537,7 +537,7 @@ fn the_mcp_port_answers_nothing_without_the_run_secret() {
     assert_eq!(request(mcp, "POST", &path, Some(other_secret), Some(list)).status, 401);
     assert_eq!(request(mcp, "POST", &other_path, Some(secret), Some(list)).status, 401);
     assert_eq!(request(mcp, "POST", &other_path, Some(other_secret), Some(list)).status, 200);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn nothing_of_a_request_answer_key_or_secret_reaches_the_log_or_an_error() {
         {"tools": [{"name": "search_mail", "input": {"query": "SECRET-ARGUMENT"}}]},
         {"echo": true}
     ]);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "SECRET-REQUEST-TEXT", "steps": steps},
             {"when": "please fail", "steps": [{"error": "SECRET-CLI-ERROR"}]},
@@ -557,22 +557,22 @@ fn nothing_of_a_request_answer_key_or_secret_reaches_the_log_or_an_error() {
     );
     let first = vec![json!({"role": "system", "content": "SECRET-SYSTEM-TEXT"}), user("SECRET-REQUEST-TEXT")];
     let s = read_sse(
-        &bridge.chat(Some(KEY), &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(Some(KEY), &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 1);
     let body = follow_up(&first, &s.calls, &[(0, "SECRET-RESULT-TEXT")], false);
-    let resp = bridge.chat(Some(KEY), &body);
+    let resp = gateway.chat(Some(KEY), &body);
     assert_eq!(resp.status, 200);
     assert!(resp.body.contains("SECRET-RESULT-TEXT"));
-    let failed = bridge.chat(Some(KEY), &json!({"model": "haiku", "messages": [user("please fail")]}));
+    let failed = gateway.chat(Some(KEY), &json!({"model": "haiku", "messages": [user("please fail")]}));
     assert_eq!(failed.status, 502);
     let mut error_bodies = vec![failed.body.clone()];
     error_bodies
-        .push(bridge.chat(Some(KEY), &json!({"model": "nope", "messages": [user("SECRET-REQUEST-TEXT")]})).body);
-    error_bodies.push(bridge.chat(Some("not-the-key"), &json!({"messages": [user("SECRET-REQUEST-TEXT")]})).body);
-    let secret = bridge.records().iter().find_map(|r| r["mcp_secret"].as_str().map(str::to_owned)).unwrap();
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+        .push(gateway.chat(Some(KEY), &json!({"model": "nope", "messages": [user("SECRET-REQUEST-TEXT")]})).body);
+    error_bodies.push(gateway.chat(Some("not-the-key"), &json!({"messages": [user("SECRET-REQUEST-TEXT")]})).body);
+    let secret = gateway.records().iter().find_map(|r| r["mcp_secret"].as_str().map(str::to_owned)).unwrap();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert!(log.contains("api POST /v1/chat/completions 200"), "{log}");
     assert!(log.contains("mcp POST /mcp 200"), "{log}");
     for needle in [
@@ -600,9 +600,9 @@ fn nothing_of_a_request_answer_key_or_secret_reaches_the_log_or_an_error() {
 #[test]
 fn sigterm_kills_every_run_and_stops() {
     let steps = json!([{"text": "started"}, {"hang_ms": 30000}]);
-    let bridge = Bridge::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
-    let mut stream = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let mut stream = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
     while !String::from_utf8_lossy(&seen).contains("\"content\"") {
@@ -610,19 +610,19 @@ fn sigterm_kills_every_run_and_stops() {
         assert!(n > 0);
         seen.extend_from_slice(&buf[..n]);
     }
-    let pid = bridge.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
-    let status = std::process::Command::new("kill").args(["-TERM", &bridge.pid().to_string()]).status().unwrap();
+    let pid = gateway.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
+    let status = std::process::Command::new("kill").args(["-TERM", &gateway.pid().to_string()]).status().unwrap();
     assert!(status.success());
-    assert!(wait_gone(pid, Duration::from_secs(15)), "the CLI outlived the bridge");
-    let log = bridge.wait_exit(Duration::from_secs(20)).expect("the bridge did not stop");
-    assert!(log.contains("run ended: the bridge is shutting down"), "{log}");
+    assert!(wait_gone(pid, Duration::from_secs(15)), "the CLI outlived the gateway");
+    let log = gateway.wait_exit(Duration::from_secs(20)).expect("the gateway did not stop");
+    assert!(log.contains("run ended: the gateway is shutting down"), "{log}");
     assert!(log.contains("stopped"), "{log}");
 }
 
 // ---- added: Anthropic Messages, usage, effort, health, attachments, room, config, unit ------
 
-fn messages_request(bridge: &Bridge, body: &Value) -> Resp {
-    messages(bridge.addr, None, body)
+fn messages_request(gateway: &Gateway, body: &Value) -> Resp {
+    messages(gateway.addr, None, body)
 }
 
 fn anthropic_tools() -> Value {
@@ -635,7 +635,7 @@ fn anthropic_tools() -> Value {
 
 #[test]
 fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "Find my invoices", "steps": two_tool_steps()},
             {"when": "Say hello", "steps": [{"text": "Hello from the fake CLI."}]},
@@ -646,7 +646,7 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
     // A plain whole answer.
     let plain = json!({"model": "haiku", "max_tokens": 32000, "system": "Be brief.",
         "messages": [{"role": "user", "content": "Say hello"}]});
-    let resp = messages(bridge.addr, Some(KEY), &plain);
+    let resp = messages(gateway.addr, Some(KEY), &plain);
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["type"], "message");
@@ -658,7 +658,7 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
     assert!(id.starts_with("msg_01") && id.len() == 28 && id[4..].chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
 
     // A wrong key: Anthropic's error form.
-    let refused = messages(bridge.addr, Some("wrong-key-0123456789abcdef0123456789"), &plain);
+    let refused = messages(gateway.addr, Some("wrong-key-0123456789abcdef0123456789"), &plain);
     assert_eq!(refused.status, 401);
     assert_eq!(refused.json()["type"], "error");
     assert_eq!(refused.json()["error"]["type"], "authentication_error");
@@ -667,7 +667,7 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
     let first = json!([{"role": "user", "content": "Find my invoices"}]);
     let body = json!({"model": "haiku", "max_tokens": 32000, "stream": true, "messages": first,
         "tools": anthropic_tools(), "output_config": {"effort": "high"}});
-    let resp = messages(bridge.addr, Some(KEY), &body);
+    let resp = messages(gateway.addr, Some(KEY), &body);
     assert_eq!(resp.status, 200);
     let (s, usage) = read_anthropic_sse(&resp.body);
     assert_eq!(s.text, "Let me look. ");
@@ -681,12 +681,12 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
         assert!(id[6..].chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
     }
     assert_eq!(usage["output_tokens"], 7);
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     let record = records.iter().find(|r| r["prompt"] == "Find my invoices").unwrap();
     let args: Vec<&str> = record["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
     assert!(args.windows(2).any(|w| w == ["--effort", "high"]), "{args:?}");
 
-    // The follow-up as the app sends it: the assistant turn's blocks back, then tool_result
+    // The follow-up as the client sends it: the assistant turn's blocks back, then tool_result
     // blocks; the second is an error.
     let assistant: Vec<Value> = std::iter::once(json!({"type": "text", "text": "Let me look. "}))
         .chain(s.calls.iter().map(|(id, name, input)| {
@@ -700,21 +700,21 @@ fn the_messages_endpoint_streams_parks_and_continues_with_error_results() {
         {"type": "tool_result", "tool_use_id": s.calls[1].0, "content": "folder list failed", "is_error": true}]}));
     let body =
         json!({"model": "haiku", "max_tokens": 32000, "stream": true, "messages": list, "tools": anthropic_tools()});
-    let (s2, _) = read_anthropic_sse(&messages(bridge.addr, Some(KEY), &body).body);
+    let (s2, _) = read_anthropic_sse(&messages(gateway.addr, Some(KEY), &body).body);
     assert_eq!(s2.text, "search_mail=2 invoices;list_folders!=folder list failed;");
     assert_eq!(s2.finish.as_deref(), Some("end_turn"));
     assert!(s2.done);
-    assert_eq!(bridge.records().len(), 2, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 2, "the same run was continued");
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn usage_is_reported_and_effort_reaches_the_cli() {
-    let bridge = tool_bridge(&["--effort", "low"]);
+    let gateway = tool_gateway(&["--effort", "low"]);
     let first = vec![user("Find my invoices")];
     let body = json!({"model": "haiku", "stream": true, "stream_options": {"include_usage": true},
         "messages": first, "tools": tools(), "reasoning_effort": "xhigh"});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     let s = read_sse(&resp.body);
     assert_eq!(s.calls.len(), 2);
     let usage_chunk = resp
@@ -728,27 +728,27 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
     assert_eq!(usage_chunk["choices"], json!([]));
     assert_eq!(usage_chunk["usage"]["prompt_tokens"], 110);
     assert_eq!(usage_chunk["usage"]["completion_tokens"], 7);
-    let whole = bridge.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], false));
+    let whole = gateway.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], false));
     assert_eq!(whole.json()["usage"]["prompt_tokens"], 23);
     assert_eq!(whole.json()["usage"]["completion_tokens"], 9);
     // What the CLI passes on of the service's own usage reaches the client in each protocol's
     // words: the thinking's tokens, how long the cache writes are kept, the service tier.
     assert_eq!(whole.json()["usage"]["completion_tokens_details"]["reasoning_tokens"], 4);
     let answer =
-        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 64, "messages": [user("Say hello")]}));
+        messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 64, "messages": [user("Say hello")]}));
     assert_eq!(
         answer.json()["usage"],
         json!({"input_tokens": 20, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 0, "output_tokens": 9,
             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
             "service_tier": "standard", "output_tokens_details": {"thinking_tokens": 4}})
     );
-    let response = responses(&bridge, None, &json!({"model": "haiku", "input": "Say hello"}));
+    let response = responses(&gateway, None, &json!({"model": "haiku", "input": "Say hello"}));
     assert_eq!(response.json()["usage"]["output_tokens_details"], json!({"reasoning_tokens": 4}));
 
-    // A request that names no effort gets the bridge's --effort.
-    let plain = bridge.chat(None, &json!({"model": "haiku", "messages": [user("no tools here")]}));
+    // A request that names no effort gets the gateway's --effort.
+    let plain = gateway.chat(None, &json!({"model": "haiku", "messages": [user("no tools here")]}));
     assert_eq!(plain.status, 200);
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     let efforts: Vec<String> = records
         .iter()
         .map(|r| {
@@ -757,34 +757,34 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
         })
         .collect();
     assert!(efforts.contains(&"xhigh".to_string()) && efforts.contains(&"low".to_string()), "{efforts:?}");
-    let bad = bridge.chat(None, &json!({"messages": [user("x")], "reasoning_effort": "--model"}));
+    let bad = gateway.chat(None, &json!({"messages": [user("x")], "reasoning_effort": "--model"}));
     assert_eq!(bad.status, 400);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn health_needs_no_key_and_single_models_can_be_read() {
-    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
-    let health = bridge.request("GET", "/health", None, None);
+    let gateway = Gateway::start(plain_script(), &[], Some(KEY));
+    let health = gateway.request("GET", "/health", None, None);
     assert_eq!(health.status, 204);
     assert_eq!(health.body, "");
-    assert_eq!(bridge.request("GET", "/v1/models", None, None).status, 401);
-    let one = bridge.request("GET", "/v1/models/haiku", Some(KEY), None);
+    assert_eq!(gateway.request("GET", "/v1/models", None, None).status, 401);
+    let one = gateway.request("GET", "/v1/models/haiku", Some(KEY), None);
     assert_eq!(one.status, 200);
     assert_eq!(one.json()["id"], "haiku");
-    assert_eq!(bridge.request("GET", "/v1/models/gpt-4", Some(KEY), None).status, 404);
+    assert_eq!(gateway.request("GET", "/v1/models/gpt-4", Some(KEY), None).status, 404);
     // The list serves both kinds of client: OpenAI's fields and Anthropic's.
     let headers = format!("x-api-key: {KEY}\r\nanthropic-version: 2026-10-21\r\n");
-    let list = request_with(bridge.addr, "GET", "/v1/models?limit=1000", &headers, None).json();
+    let list = request_with(gateway.addr, "GET", "/v1/models?limit=1000", &headers, None).json();
     assert_eq!(list["has_more"], false);
     assert_eq!(list["data"][1]["display_name"], "haiku");
     assert_eq!(list["data"][1]["capabilities"]["effort"]["max"]["supported"], true);
-    assert!(bridge.log().contains("api GET /health 204"));
+    assert!(gateway.log().contains("api GET /health 204"));
 }
 
 #[test]
 fn attachments_that_cannot_be_carried_are_refused_in_fixed_words() {
-    let bridge = Bridge::start(plain_script(), &[], None);
+    let gateway = Gateway::start(plain_script(), &[], None);
     let with = |part: Value| {
         json!({"model": "haiku", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "Say hello"}, part]}]})
@@ -802,25 +802,25 @@ fn attachments_that_cannot_be_carried_are_refused_in_fixed_words() {
         (json!({"type": "file", "file": {"file_data": "SECRETPIXELS", "filename": "a.pdf"}}), "unsupported_content"),
     ];
     for (part, code) in cases {
-        let resp = bridge.chat(None, &with(part));
+        let resp = gateway.chat(None, &with(part));
         assert_eq!(resp.status, 400);
         assert_eq!(resp.json()["error"]["code"], code);
         assert_eq!(resp.json()["error"]["param"], "messages");
         assert!(!resp.body.contains("SECRETPIXELS"));
     }
-    let url = bridge.chat(None, &with(json!({"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}})));
+    let url = gateway.chat(None, &with(json!({"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}})));
     assert_eq!(
         url.json()["error"]["message"],
-        "the bridge does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
+        "the gateway does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
     );
     let image = json!({"model": "haiku", "max_tokens": 10, "messages": [{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "SECRETPIXELS"}}]}]});
-    let resp = messages(bridge.addr, None, &image);
+    let resp = messages(gateway.addr, None, &image);
     assert_eq!(resp.status, 400);
     assert_eq!(resp.json()["type"], "error");
     assert!(!resp.body.contains("SECRETPIXELS"));
-    assert!(bridge.records().is_empty(), "no CLI was started");
-    assert!(!bridge.stop().contains("SECRETPIXELS"));
+    assert!(gateway.records().is_empty(), "no CLI was started");
+    assert!(!gateway.stop().contains("SECRETPIXELS"));
 }
 
 /// A 1x1 PNG.
@@ -832,7 +832,7 @@ fn args_of(record: &Value) -> Vec<String> {
 
 #[test]
 fn an_image_request_reaches_the_cli_as_one_stream_json_user_message() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "What colour", "steps": [{"text": "Red."}]},
             {"when": "Say hello", "steps": [{"text": "Hello."}]}])),
         &[],
@@ -845,13 +845,13 @@ fn an_image_request_reaches_the_cli_as_one_stream_json_user_message() {
         {"role": "assistant", "content": "OK."},
         {"role": "user", "content": [{"type": "text", "text": "What colour is this?"},
             {"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, "Red.");
     assert_eq!(s.finish.as_deref(), Some("stop"));
     // A text-only request still goes as plain text.
-    let plain = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
+    let plain = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
     assert_eq!(plain.status, 200);
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     let image_run = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("What colour")).unwrap();
     let args = args_of(image_run);
     assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]), "{args:?}");
@@ -882,21 +882,21 @@ What colour is this?"
     let text_run = records.iter().find(|r| r["prompt"] == "Say hello").unwrap();
     assert!(!args_of(text_run).contains(&"--input-format".to_string()));
     assert_eq!(text_run["stdin_json"], json!([]));
-    bridge.assert_no_cli_left();
-    assert!(!bridge.stop().contains(&PNG[..40]), "image data never reaches the log");
+    gateway.assert_no_cli_left();
+    assert!(!gateway.stop().contains(&PNG[..40]), "image data never reaches the log");
 }
 
 #[test]
 fn an_anthropic_image_request_with_tools_is_parked_and_continued() {
-    let bridge = Bridge::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
     let first = json!([{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}},
         {"type": "text", "text": "Find my invoices like this one"}]}]);
     let body =
         json!({"model": "haiku", "max_tokens": 1000, "stream": true, "messages": first, "tools": anthropic_tools()});
-    let (s, _) = read_anthropic_sse(&messages(bridge.addr, None, &body).body);
+    let (s, _) = read_anthropic_sse(&messages(gateway.addr, None, &body).body);
     assert_eq!(s.calls.len(), 2);
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     let content = &record["stdin_json"][0]["message"]["content"];
     assert_eq!(content[0]["type"], "image");
     assert_eq!(content[1], json!({"type": "text", "text": "Find my invoices like this one"}));
@@ -911,16 +911,16 @@ fn an_anthropic_image_request_with_tools_is_parked_and_continued() {
         {"type": "tool_result", "tool_use_id": s.calls[1].0, "content": "B"}]}));
     let body =
         json!({"model": "haiku", "max_tokens": 1000, "stream": true, "messages": list, "tools": anthropic_tools()});
-    let (s2, _) = read_anthropic_sse(&messages(bridge.addr, None, &body).body);
+    let (s2, _) = read_anthropic_sse(&messages(gateway.addr, None, &body).body);
     assert_eq!(s2.text, "search_mail=A;list_folders=B;");
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn image_limits_hold() {
-    let few = Bridge::start(plain_script(), &["--max-images", "1"], None);
-    let small = Bridge::start(plain_script(), &["--max-image-bytes", "50"], None);
+    let few = Gateway::start(plain_script(), &["--max-images", "1"], None);
+    let small = Gateway::start(plain_script(), &["--max-image-bytes", "50"], None);
     let url = format!("data:image/png;base64,{PNG}");
     let image = json!({"type": "image_url", "image_url": {"url": url}});
     let two = json!({"model": "haiku", "messages": [{"role": "user", "content": [image, image]}]});
@@ -936,29 +936,29 @@ fn image_limits_hold() {
 
 #[test]
 fn max_tokens_ends_the_answer_at_the_first_cut_turn() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "Count", "steps": [{"text": "one, two, "}, {"max_tokens": true}]}])),
         &[],
         None,
     );
     let body = json!({"model": "haiku", "stream": true, "max_completion_tokens": 7, "messages": [user("Count")]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, "one, two, ");
     assert_eq!(s.finish.as_deref(), Some("length"));
     assert!(s.done && s.error.is_none());
-    let whole = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 9, "messages": [user("Count")]}));
+    let whole = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 9, "messages": [user("Count")]}));
     assert_eq!(whole.json()["choices"][0]["finish_reason"], "length");
     assert_eq!(whole.json()["choices"][0]["message"]["content"], "one, two, ");
     assert_eq!(whole.json()["usage"]["completion_tokens"], 12);
     let anthropic =
-        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 11, "messages": [user("Count")]}));
+        messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 11, "messages": [user("Count")]}));
     assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
-    let records = bridge.wait_records(3);
+    let records = gateway.wait_records(3);
     let limits: Vec<String> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap().to_string()).collect();
-    // The CLI's turns always get the bridge's budget, so thinking cannot use up a small limit.
+    // The CLI's turns always get the gateway's budget, so thinking cannot use up a small limit.
     assert_eq!(limits, ["128000", "128000", "128000"]);
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert!(log.contains("run ended: the answer reached a stop sequence or its token limit"), "{log}");
 }
 
@@ -966,9 +966,9 @@ fn max_tokens_ends_the_answer_at_the_first_cut_turn() {
 fn a_small_max_tokens_cuts_the_visible_text_at_about_four_characters_a_token() {
     let steps = json!([{"text": "Hello from "}, {"text": "the fake CLI."}, {"hang_ms": 20000}]);
     let exact = json!([{"text": "12345678"}]);
-    let bridge =
-        Bridge::start(script(json!([{"when": "Hi", "steps": steps}, {"when": "Exactly", "steps": exact}])), &[], None);
-    let whole = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Hi")]}));
+    let gateway =
+        Gateway::start(script(json!([{"when": "Hi", "steps": steps}, {"when": "Exactly", "steps": exact}])), &[], None);
+    let whole = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Hi")]}));
     assert_eq!(whole.json()["choices"][0]["message"]["content"], "Hello fr");
     assert_eq!(whole.json()["choices"][0]["finish_reason"], "length");
     // The turn was cut in its middle, so the service's own count for it never came: the usage is
@@ -980,33 +980,33 @@ fn a_small_max_tokens_cuts_the_visible_text_at_about_four_characters_a_token() {
     assert_eq!(usage["completion_tokens"], 2);
     assert_eq!(usage["total_tokens"], 3425);
     // An answer that fits the limit exactly is not cut: it ends as the model ended it.
-    let fits = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Exactly")]}));
+    let fits = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 2, "messages": [user("Exactly")]}));
     assert_eq!(fits.json()["choices"][0]["message"]["content"], "12345678");
     assert_eq!(fits.json()["choices"][0]["finish_reason"], "stop");
     assert_eq!(fits.json()["usage"]["completion_tokens"], 9, "the service's own count of a whole turn");
     let body = json!({"model": "haiku", "stream": true, "max_tokens": 4, "messages": [user("Hi")]});
-    let s = read_sse(&bridge.chat(None, &body).body);
+    let s = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(s.text, "Hello from the f");
     assert_eq!(s.finish.as_deref(), Some("length"));
-    let anthropic = messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 3, "messages": [user("Hi")]}));
+    let anthropic = messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 3, "messages": [user("Hi")]}));
     assert_eq!(anthropic.json()["content"][0]["text"], "Hello from t");
     assert_eq!(anthropic.json()["stop_reason"], "max_tokens");
     let usage = &anthropic.json()["usage"];
     assert_eq!((usage["input_tokens"].as_u64(), usage["output_tokens"].as_u64()), (Some(20), Some(3)), "{usage}");
     assert_eq!(usage["cache_read_input_tokens"], 3400);
     // The hanging CLI is ended at once.
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn stop_sequences_cut_the_answer() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "Go", "steps": [{"text": "alpha beta STOP gamma"}, {"hang_ms": 20000}]}])),
         &[],
         None,
     );
     let s = read_sse(
-        &bridge
+        &gateway
             .chat(
                 None,
                 &json!({"model": "haiku", "stream": true, "stop": ["STOP", "zzz"],
@@ -1018,7 +1018,7 @@ fn stop_sequences_cut_the_answer() {
     assert_eq!(s.finish.as_deref(), Some("stop"));
     assert!(s.done);
     let whole = messages(
-        bridge.addr,
+        gateway.addr,
         None,
         &json!({"model": "haiku", "max_tokens": 100, "stop_sequences": ["STOP"],
         "messages": [user("Go")]}),
@@ -1031,12 +1031,12 @@ fn stop_sequences_cut_the_answer() {
     // from the eleven characters sent.
     assert_eq!((v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()), (Some(20), Some(3)));
     // The CLI was hanging after the stop; it is ended at once.
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn json_answers_are_asked_for_and_checked() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "good", "steps": [{"text": "```json\n{\"a\": 1}\n```"}]},
             {"when": "bad", "steps": [{"text": "Sure! a=1"}]},
@@ -1047,24 +1047,24 @@ fn json_answers_are_asked_for_and_checked() {
     let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
     let body = json!({"model": "haiku", "messages": [{"role": "system", "content": "Be brief."}, user("good")],
         "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema, "strict": true}}});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200);
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "{\"a\": 1}");
-    let bad = bridge.chat(
+    let bad = gateway.chat(
         None,
         &json!({"model": "haiku", "messages": [user("bad")],
         "response_format": {"type": "json_object"}}),
     );
-    // Not JSON: given as it is, as OpenAI's JSON mode does (the bridge asked for JSON).
+    // Not JSON: given as it is, as OpenAI's JSON mode does (the gateway asked for JSON).
     assert_eq!(bad.status, 200);
     assert_eq!(bad.json()["choices"][0]["message"]["content"], "Sure! a=1");
     // Streamed, the fence comes off as well.
     let mut streamed = body.clone();
     streamed["stream"] = json!(true);
-    let s = read_sse(&bridge.chat(None, &streamed).body);
+    let s = read_sse(&gateway.chat(None, &streamed).body);
     assert_eq!(s.text, "{\"a\": 1}");
     assert!(s.done && s.error.is_none());
-    let records = bridge.wait_records(3);
+    let records = gateway.wait_records(3);
     let good = records.iter().find(|r| r["prompt"] == "good").unwrap();
     let system = good["system"].as_str().unwrap();
     assert!(system.starts_with("Be brief.\n\nAnswer with a single JSON object"), "{system}");
@@ -1073,29 +1073,29 @@ fn json_answers_are_asked_for_and_checked() {
     // the same way, whole and streamed.
     let body = json!({"model": "haiku", "max_tokens": 1024, "system": "Be exact.", "messages": [user("good")],
         "output_config": {"format": {"type": "json_schema", "schema": schema}}});
-    let resp = messages(bridge.addr, None, &body);
+    let resp = messages(gateway.addr, None, &body);
     assert_eq!(resp.json()["content"], json!([{"type": "text", "text": "{\"a\": 1}"}]), "{}", resp.body);
     let mut streamed = body.clone();
     streamed["stream"] = json!(true);
-    assert_eq!(read_anthropic_sse(&messages(bridge.addr, None, &streamed).body).0.text, "{\"a\": 1}");
-    let records = bridge.wait_records(5);
+    assert_eq!(read_anthropic_sse(&messages(gateway.addr, None, &streamed).body).0.text, "{\"a\": 1}");
+    let records = gateway.wait_records(5);
     let asked = records.iter().find(|r| r["system"].as_str().is_some_and(|s| s.starts_with("Be exact."))).unwrap();
     assert!(asked["system"].as_str().unwrap().contains(r#""properties":{"a":{"type":"integer"}}"#), "{asked}");
     let bad = json!({"model": "haiku", "max_tokens": 8, "messages": [user("good")],
         "output_config": {"format": {"type": "xml"}}});
-    let refused = messages(bridge.addr, None, &bad);
+    let refused = messages(gateway.addr, None, &bad);
     assert_eq!(refused.status, 400);
     assert_eq!(refused.json()["error"]["message"], "output_config.format must be a json_schema format with a schema");
-    bridge.assert_no_cli_left();
-    assert!(bridge.log().contains("fmt=yes"));
+    gateway.assert_no_cli_left();
+    assert!(gateway.log().contains("fmt=yes"));
 }
 
 #[test]
 fn without_parallel_tool_calls_one_call_goes_out_and_the_model_hears_why() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge
+        &gateway
             .chat(
                 None,
                 &json!({"model": "haiku", "stream": true, "messages": first,
@@ -1107,31 +1107,31 @@ fn without_parallel_tool_calls_one_call_goes_out_and_the_model_hears_why() {
     assert_eq!(s.calls[0].1, "search_mail");
     let mut body = follow_up(&first, &s.calls, &[(0, "R")], true);
     body["parallel_tool_calls"] = json!(false);
-    let s2 = read_sse(&bridge.chat(None, &body).body);
+    let s2 = read_sse(&gateway.chat(None, &body).body);
     assert_eq!(
         s2.text,
         "search_mail=R;list_folders!=the client takes one tool call at a time; make this call again after the first one's result;"
     );
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_named_tool_choice_offers_only_that_tool() {
-    let bridge = tool_bridge(&["--followup-timeout", "2"]);
+    let gateway = tool_gateway(&["--followup-timeout", "2"]);
     let body = json!({"model": "haiku", "stream": true, "messages": [user("Find my invoices")], "tools": tools(),
         "tool_choice": {"type": "function", "function": {"name": "search_mail"}}});
-    let s = read_sse(&bridge.chat(None, &body).body);
-    // The fake's second call names a tool that is not offered; the bridge does not hand it out.
+    let s = read_sse(&gateway.chat(None, &body).body);
+    // The fake's second call names a tool that is not offered; the gateway does not hand it out.
     assert_eq!(s.calls.len(), 1);
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     assert_eq!(record["tools"], json!(["search_mail"]));
     assert!(record["system"].as_str().unwrap().contains("Answer by calling the tool search_mail."));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_new_request_ends_the_longest_parked_run_when_no_slot_is_free() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             // The fresh run made from the evicted conversation's history matches this first.
             {"when": "The conversation continues after the tool results", "steps": [{"text": "fresh"}]},
@@ -1143,36 +1143,36 @@ fn a_new_request_ends_the_longest_parked_run_when_no_slot_is_free() {
     );
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     assert_eq!(s.calls.len(), 2);
-    let parked_pid = bridge.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
+    let parked_pid = gateway.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
     // The user pressed Stop on the phone: no results come; the next question still gets through.
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "Hello.");
     assert!(wait_gone(parked_pid, Duration::from_secs(10)));
-    assert!(bridge.log().contains("run ended: it waited for tool results and a new request needed its slot"));
+    assert!(gateway.log().contains("run ended: it waited for tool results and a new request needed its slot"));
     // Results for the evicted run start a fresh run with the history.
-    let late = bridge.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true));
+    let late = gateway.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true));
     assert_eq!(late.status, 200);
-    assert_eq!(bridge.wait_records(3).len(), 3);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.wait_records(3).len(), 3);
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn a_whole_request_whose_client_goes_away_ends_the_run() {
     let steps = json!([{"text": "first words"}, {"hang_ms": 30000}, {"text": "never"}]);
-    let bridge = Bridge::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
     let body = json!({"model": "haiku", "messages": [user("hang")]}).to_string();
-    let stream = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
-    let records = bridge.wait_records(1);
+    let stream = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let records = gateway.wait_records(1);
     let pid = records[0]["pid"].as_u64().unwrap() as u32;
     std::thread::sleep(Duration::from_millis(300));
     assert!(pid_alive(pid));
     drop(stream);
     assert!(wait_gone(pid, Duration::from_secs(10)), "the CLI outlived its client");
-    assert!(bridge.log().contains("run ended: the client went away"));
+    assert!(gateway.log().contains("run ended: the client went away"));
 }
 
 #[test]
@@ -1186,26 +1186,26 @@ fn a_config_file_and_a_key_file_with_two_keys() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let config = dir.join("bridge.conf");
+    let config = dir.join("gateway.conf");
     std::fs::write(&config, format!("# test\nmodel = cfg-model\nkey-file = {}\nmax-runs = 3\n", key_file.display()))
         .unwrap();
-    let bridge = Bridge::start(plain_script(), &["--config", config.to_str().unwrap()], None);
+    let gateway = Gateway::start(plain_script(), &["--config", config.to_str().unwrap()], None);
     for key in [KEY, second] {
-        let resp = bridge.request("GET", "/v1/models", Some(key), None);
+        let resp = gateway.request("GET", "/v1/models", Some(key), None);
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("cfg-model"));
     }
-    assert_eq!(bridge.request("GET", "/v1/models", Some("third-key-0123456789abcdef0123456789"), None).status, 401);
-    assert!(bridge.log().contains("2 keys"));
+    assert_eq!(gateway.request("GET", "/v1/models", Some("third-key-0123456789abcdef0123456789"), None).status, 401);
+    assert!(gateway.log().contains("2 keys"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn systemd_unit_prints_a_user_unit() {
     let claude = std::path::absolute(env!("CARGO_BIN_EXE_fake-claude")).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kweb-bridge"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_model-gateway"))
         .args(["systemd-unit", "--port", "18090", "--claude", claude.to_str().unwrap()])
-        .env_remove("KWEB_BRIDGE_KEY")
+        .env_remove("MODEL_GATEWAY_KEY")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1213,9 +1213,9 @@ fn systemd_unit_prints_a_user_unit() {
     let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
     assert!(exec.contains("--port 18090 --claude"), "{exec}");
     assert!(text.contains("KillMode=control-group") && text.contains("WantedBy=default.target"));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kweb-bridge"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_model-gateway"))
         .args(["systemd-unit", "--host", "10.8.0.1", "--claude", claude.to_str().unwrap()])
-        .env("KWEB_BRIDGE_KEY", KEY)
+        .env("MODEL_GATEWAY_KEY", KEY)
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1223,13 +1223,13 @@ fn systemd_unit_prints_a_user_unit() {
 }
 
 #[test]
-fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budget() {
+fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_gateways_budget() {
     let steps = json!([{"text": "one, "}, {"max_tokens": true}]);
-    let bridge = Bridge::start(script(json!([{"when": "Count", "steps": steps}])), &[], None);
-    // 32000 (what the app sends) is "as much as you need": the cut turn is not the end, and what
+    let gateway = Gateway::start(script(json!([{"when": "Count", "steps": steps}])), &[], None);
+    // 32000 (what the client sends) is "as much as you need": the cut turn is not the end, and what
     // the CLI does next (here: resume, then fail) reaches the client.
     let s = read_sse(
-        &bridge
+        &gateway
             .chat(None, &json!({"model": "haiku", "stream": true, "max_tokens": 32000, "messages": [user("Count")]}))
             .body,
     );
@@ -1237,41 +1237,41 @@ fn a_large_client_max_tokens_is_not_enforced_and_the_turn_gets_the_bridges_budge
     assert_ne!(s.finish.as_deref(), Some("length"));
     assert_eq!(s.error.as_deref(), Some("the Claude CLI reported an error"));
     // A small one still ends the answer at the first cut turn (the CLI's turn still gets the
-    // bridge's budget).
-    let small = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 31999, "messages": [user("Count")]}));
+    // gateway's budget).
+    let small = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 31999, "messages": [user("Count")]}));
     assert_eq!(small.json()["choices"][0]["finish_reason"], "length");
     assert_eq!(small.json()["choices"][0]["message"]["content"], "one, ");
-    // No limit at all: the bridge's budget.
-    let none = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Count")]}));
+    // No limit at all: the gateway's budget.
+    let none = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Count")]}));
     assert_eq!(none.status, 502);
-    let records = bridge.wait_records(3);
+    let records = gateway.wait_records(3);
     let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
     seen.sort();
     assert_eq!(seen, ["128000", "128000", "128000"]);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn the_output_token_flags_move_the_budget_and_the_threshold() {
     let steps = json!([{"text": "one, "}, {"max_tokens": true}]);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "Count", "steps": steps}])),
         &["--output-tokens", "5000", "--ignore-max-tokens-from", "100"],
         None,
     );
-    let cut = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 99, "messages": [user("Count")]}));
+    let cut = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 99, "messages": [user("Count")]}));
     assert_eq!(cut.json()["choices"][0]["finish_reason"], "length");
-    let not_cut = bridge.chat(None, &json!({"model": "haiku", "max_tokens": 100, "messages": [user("Count")]}));
+    let not_cut = gateway.chat(None, &json!({"model": "haiku", "max_tokens": 100, "messages": [user("Count")]}));
     assert_eq!(not_cut.status, 502, "not enforced: the fake's resumed turn fails");
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     let mut seen: Vec<&str> = records.iter().map(|r| r["max_output_tokens"].as_str().unwrap()).collect();
     seen.sort();
     assert_eq!(seen, ["5000", "5000"]);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
-fn responses(bridge: &Bridge, key: Option<&str>, body: &Value) -> Resp {
-    bridge.request("POST", "/v1/responses", key, Some(&body.to_string()))
+fn responses(gateway: &Gateway, key: Option<&str>, body: &Value) -> Resp {
+    gateway.request("POST", "/v1/responses", key, Some(&body.to_string()))
 }
 
 /// The events of a Responses stream, in order, as (event name, data).
@@ -1300,12 +1300,12 @@ fn response_tools() -> Value {
 
 #[test]
 fn the_responses_api_streams_calls_and_continues_the_run() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     let first = json!([{"role": "user", "content": [{"type": "input_text", "text": "Find my invoices"},
         {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")}]}]);
     let body = json!({"model": "haiku", "stream": true, "instructions": "Be brief.", "input": first,
         "tools": response_tools(), "store": true, "temperature": 0.2});
-    let resp = responses(&bridge, None, &body);
+    let resp = responses(&gateway, None, &body);
     assert_eq!(resp.status, 200);
     assert!(resp.head.to_ascii_lowercase().contains("text/event-stream"));
     let events = read_events(&resp.body);
@@ -1343,7 +1343,7 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
     assert!(item.starts_with("fc_") && item.len() == 51 && item[3..43] == id[5..45], "{item}");
     assert!(output[0]["id"].as_str().unwrap().starts_with("msg_"));
     assert!(done["usage"]["total_tokens"].as_u64().is_some());
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     assert_eq!(record["stdin_json"][0]["message"]["content"][1]["type"], "image");
     assert!(record["system"].as_str().unwrap().starts_with("Be brief."));
 
@@ -1353,13 +1353,13 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
     input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"], "output": "Inbox"}));
     input.push(json!({"type": "function_call_output", "call_id": calls[0]["call_id"], "output": "2 invoices"}));
     let body = json!({"model": "haiku", "input": input, "tools": response_tools()});
-    let whole = responses(&bridge, None, &body);
+    let whole = responses(&gateway, None, &body);
     assert_eq!(whole.status, 200);
     let v = whole.json();
     assert_eq!(v["status"], "completed");
     assert_eq!(v["output"][0]["content"][0]["text"], "search_mail=2 invoices;list_folders=Inbox;");
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
+    gateway.assert_no_cli_left();
 }
 
 /// What Codex sends with every request: function tools, a `namespace` of function tools and the
@@ -1368,7 +1368,7 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
 #[test]
 fn the_responses_api_takes_namespaces_and_leaves_hosted_tools_out() {
     let steps = json!([{"tools": [{"name": "agents__spawn", "input": {"task": "tidy"}}]}, {"echo": true}]);
-    let bridge = Bridge::start(script(json!([{"when": "Start one", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Start one", "steps": steps}])), &[], None);
     let run = json!({"type": "function", "name": "run", "description": "Runs a command.", "strict": false,
         "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}});
     let spawn = json!({"type": "function", "name": "spawn", "description": "Starts an agent.", "strict": false,
@@ -1379,7 +1379,7 @@ fn the_responses_api_takes_namespaces_and_leaves_hosted_tools_out() {
     let body = json!({"model": "haiku", "input": first, "tools": tools, "tool_choice": "auto",
         "reasoning": {"summary": "auto"}, "include": ["reasoning.encrypted_content"], "prompt_cache_key": "k",
         "client_metadata": {"thread_id": "t"}});
-    let resp = responses(&bridge, None, &body);
+    let resp = responses(&gateway, None, &body);
     assert_eq!(resp.status, 200, "{}", resp.body);
     let v = resp.json();
     let call = v["output"][0].clone();
@@ -1388,62 +1388,62 @@ fn the_responses_api_takes_namespaces_and_leaves_hosted_tools_out() {
     assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), json!({"task": "tidy"}));
     // The response repeats the tools the model was offered, the namespace as it came.
     assert_eq!(v["tools"], json!([run, space]));
-    assert_eq!(bridge.wait_records(1)[0]["tools"], json!(["run", "agents__spawn"]));
+    assert_eq!(gateway.wait_records(1)[0]["tools"], json!(["run", "agents__spawn"]));
     // The follow-up as Codex sends it: the call item back as it was, then its output.
     let mut input = first.as_array().unwrap().clone();
     input.push(call.clone());
     input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "started"}));
-    let whole = responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": tools}));
+    let whole = responses(&gateway, None, &json!({"model": "haiku", "input": input, "tools": tools}));
     assert_eq!(whole.json()["output"][0]["content"][0]["text"], "agents__spawn=started;", "{}", whole.body);
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
     // A namespace may hold only function tools, and two tools may not come to the same name.
     let custom = json!([{"type": "namespace", "name": "agents", "tools": [{"type": "custom", "name": "x"}]}]);
-    assert_eq!(responses(&bridge, None, &json!({"input": "hi", "tools": custom})).status, 400);
+    assert_eq!(responses(&gateway, None, &json!({"input": "hi", "tools": custom})).status, 400);
     let twice = json!([{"type": "function", "name": "agents__spawn"}, space]);
-    let refused = responses(&bridge, None, &json!({"input": "hi", "tools": twice}));
+    let refused = responses(&gateway, None, &json!({"input": "hi", "tools": twice}));
     assert_eq!(refused.json()["error"]["message"], "two tools have the same name");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn the_responses_api_refuses_state_and_limits_tokens() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "Count", "steps": [{"text": "one, "}, {"max_tokens": true}]}])),
         &[],
         Some(KEY),
     );
     let refused =
-        responses(&bridge, Some(KEY), &json!({"model": "haiku", "input": "hi", "previous_response_id": "resp_1"}));
+        responses(&gateway, Some(KEY), &json!({"model": "haiku", "input": "hi", "previous_response_id": "resp_1"}));
     assert_eq!(refused.status, 400);
     assert_eq!(refused.json()["error"]["param"], "previous_response_id");
     assert_eq!(
         refused.json()["error"]["message"],
-        "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
+        "the gateway keeps no stored responses, conversations or prompts; send the whole conversation in input"
     );
-    let unknown = responses(&bridge, Some(KEY), &json!({"input": "hi", "tools": [{"type": "teleport"}]}));
+    let unknown = responses(&gateway, Some(KEY), &json!({"input": "hi", "tools": [{"type": "teleport"}]}));
     assert_eq!(
         unknown.json()["error"]["message"],
         "only the client's own tools are supported (no hosted or server tools)"
     );
-    assert_eq!(responses(&bridge, None, &json!({"input": "hi"})).status, 401);
-    let cut = responses(&bridge, Some(KEY), &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8}));
+    assert_eq!(responses(&gateway, None, &json!({"input": "hi"})).status, 401);
+    let cut = responses(&gateway, Some(KEY), &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8}));
     let v = cut.json();
     assert_eq!(v["status"], "incomplete");
     assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
     assert_eq!(v["output"][0]["content"][0]["text"], "one, ");
     let streamed = responses(
-        &bridge,
+        &gateway,
         Some(KEY),
         &json!({"model": "haiku", "input": "Count", "max_output_tokens": 8, "stream": true}),
     );
     assert_eq!(read_events(&streamed.body).last().unwrap().0, "response.incomplete");
-    assert!(bridge.wait_records(2).iter().all(|r| r["max_output_tokens"] == "128000"));
-    bridge.assert_no_cli_left();
+    assert!(gateway.wait_records(2).iter().all(|r| r["max_output_tokens"] == "128000"));
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn legacy_completions_stream_and_whole() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(
             json!([{"when": "fn main", "steps": [{"text": "    println!(1);\n}\n\nfn other"}, {"hang_ms": 20000}]}]),
         ),
@@ -1451,14 +1451,14 @@ fn legacy_completions_stream_and_whole() {
         None,
     );
     let body = json!({"model": "haiku", "prompt": "fn main() {\n", "max_tokens": 100, "stop": ["\n\n"]});
-    let v = bridge.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
+    let v = gateway.request("POST", "/v1/completions", None, Some(&body.to_string())).json();
     assert_eq!(v["object"], "text_completion");
     assert_eq!(v["choices"][0]["text"], "    println!(1);\n}");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(v["choices"][0]["logprobs"], Value::Null);
     let body = json!({"model": "haiku", "prompt": ["fn main() {\n"], "stream": true, "stop": "\n\n",
         "stream_options": {"include_usage": true}});
-    let resp = bridge.request("POST", "/v1/completions", None, Some(&body.to_string()));
+    let resp = gateway.request("POST", "/v1/completions", None, Some(&body.to_string()));
     let chunks: Vec<Value> = resp
         .body
         .lines()
@@ -1472,50 +1472,50 @@ fn legacy_completions_stream_and_whole() {
     assert!(chunks.iter().all(|c| c["object"] == "text_completion"));
     assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
     assert!(chunks.last().unwrap()["usage"].is_object());
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     assert!(records.iter().all(|r| r["prompt"] == "fn main() {\n"));
     assert!(records[0]["system"].as_str().unwrap().starts_with("Continue the text the user gives"));
-    let two = bridge.request("POST", "/v1/completions", None, Some(r#"{"prompt": ["a", "b"]}"#));
+    let two = gateway.request("POST", "/v1/completions", None, Some(r#"{"prompt": ["a", "b"]}"#));
     assert_eq!((two.status, two.json()["error"]["param"].as_str()), (400, Some("prompt")));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn health_checks_and_routes_without_the_v1_prefix() {
-    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
-    let healthz = bridge.request("GET", "/healthz", None, None);
+    let gateway = Gateway::start(plain_script(), &[], Some(KEY));
+    let healthz = gateway.request("GET", "/healthz", None, None);
     assert_eq!((healthz.status, healthz.body.as_str()), (200, "ok"));
-    assert_eq!(bridge.request("GET", "/health", None, None).status, 204);
-    assert_eq!(bridge.request("POST", "/healthz", None, Some("{}")).status, 405);
-    assert_eq!(bridge.request("GET", "/models", None, None).status, 401);
-    let models = bridge.request("GET", "/models", Some(KEY), None);
+    assert_eq!(gateway.request("GET", "/health", None, None).status, 204);
+    assert_eq!(gateway.request("POST", "/healthz", None, Some("{}")).status, 405);
+    assert_eq!(gateway.request("GET", "/models", None, None).status, 401);
+    let models = gateway.request("GET", "/models", Some(KEY), None);
     assert_eq!(models.json()["object"], "list");
-    let chat = bridge.request(
+    let chat = gateway.request(
         "POST",
         "/chat/completions",
         Some(KEY),
         Some(&json!({"model": "haiku", "messages": [user("Say hello")]}).to_string()),
     );
     assert_eq!(chat.json()["choices"][0]["message"]["content"], "Hello from the fake CLI.");
-    assert_eq!(bridge.request("GET", "/v1/responses", Some(KEY), None).status, 405);
+    assert_eq!(gateway.request("GET", "/v1/responses", Some(KEY), None).status, 405);
 }
 
-fn preflight(bridge: &Bridge, path: &str, origin: &str) -> Resp {
+fn preflight(gateway: &Gateway, path: &str, origin: &str) -> Resp {
     let headers = format!(
         "Origin: {origin}\r\nAccess-Control-Request-Method: POST\r\n\
          Access-Control-Request-Headers: authorization, content-type, x-stainless-os\r\n"
     );
-    request_with(bridge.addr, "OPTIONS", path, &headers, None)
+    request_with(gateway.addr, "OPTIONS", path, &headers, None)
 }
 
 #[test]
 fn cors_is_off_unless_an_origin_is_listed_and_never_reflects_another() {
-    let off = Bridge::start(plain_script(), &[], Some(KEY));
+    let off = Gateway::start(plain_script(), &[], Some(KEY));
     let resp = preflight(&off, "/v1/chat/completions", "https://chat.example.org");
     assert_eq!(resp.status, 401, "no CORS: a preflight is an ordinary request");
     assert!(!resp.head.to_ascii_lowercase().contains("access-control"));
 
-    let on = Bridge::start(plain_script(), &["--cors-origin", "https://chat.example.org"], Some(KEY));
+    let on = Gateway::start(plain_script(), &["--cors-origin", "https://chat.example.org"], Some(KEY));
     let resp = preflight(&on, "/v1/chat/completions", "https://chat.example.org");
     assert_eq!(resp.status, 204);
     let head = resp.head.to_ascii_lowercase();
@@ -1536,7 +1536,7 @@ fn cors_is_off_unless_an_origin_is_listed_and_never_reflects_another() {
     assert_eq!(ok.status, 200);
     assert!(ok.head.to_ascii_lowercase().contains("access-control-allow-origin: https://chat.example.org"));
 
-    let any = Bridge::start(plain_script(), &["--cors-origin", "*"], Some(KEY));
+    let any = Gateway::start(plain_script(), &["--cors-origin", "*"], Some(KEY));
     let resp = preflight(&any, "/v1/responses", "https://anything.example");
     assert_eq!(resp.status, 204);
     assert!(resp.head.to_ascii_lowercase().contains("access-control-allow-origin: *"));
@@ -1561,13 +1561,13 @@ fn anthropic_headers(key: Option<&str>) -> String {
 
 #[test]
 fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
-    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
+    let gateway = Gateway::start(plain_script(), &[], Some(KEY));
     let body = json!({"model": "haiku", "max_tokens": 1024, "messages": [{"role": "user", "content": "Say hello"}],
         "system": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
         "metadata": {"user_id": "u-1"}, "temperature": 0.5, "top_k": 3,
         "thinking": {"type": "enabled", "budget_tokens": 1024}});
     let ok = request_with(
-        bridge.addr,
+        gateway.addr,
         "POST",
         "/v1/messages?beta=true",
         &anthropic_headers(Some(KEY)),
@@ -1577,29 +1577,29 @@ fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
     let id = header(&ok, "request-id").expect("request-id").to_string();
     assert!(id.starts_with("req_01") && id.len() == 28, "{id}");
     assert_eq!(ok.json()["content"][0]["text"], "Hello from the fake CLI.");
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     assert!(record["system"].as_str().unwrap().starts_with("Be brief."));
 
     let streamed = json!({"model": "haiku", "max_tokens": 1024, "stream": true,
         "messages": [{"role": "user", "content": "Say hello"}]});
     let s =
-        request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some(&streamed.to_string()));
+        request_with(gateway.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some(&streamed.to_string()));
     assert!(header(&s, "request-id").is_some_and(|other| other != id));
 
     for (resp, status, kind) in [
         (
-            request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(None), Some(&body.to_string())),
+            request_with(gateway.addr, "POST", "/v1/messages", &anthropic_headers(None), Some(&body.to_string())),
             401,
             "authentication_error",
         ),
         (
-            request_with(bridge.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some("{not json")),
+            request_with(gateway.addr, "POST", "/v1/messages", &anthropic_headers(Some(KEY)), Some("{not json")),
             400,
             "invalid_request_error",
         ),
         (
             request_with(
-                bridge.addr,
+                gateway.addr,
                 "POST",
                 "/v1/messages",
                 &anthropic_headers(Some(KEY)),
@@ -1609,7 +1609,7 @@ fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
             "not_found_error",
         ),
         (
-            request_with(bridge.addr, "GET", "/v1/messages", &anthropic_headers(Some(KEY)), None),
+            request_with(gateway.addr, "GET", "/v1/messages", &anthropic_headers(Some(KEY)), None),
             405,
             "invalid_request_error",
         ),
@@ -1621,22 +1621,28 @@ fn anthropic_answers_carry_a_request_id_and_errors_name_it() {
         assert_eq!(v["request_id"].as_str(), header(&resp, "request-id"), "{}", resp.head);
     }
     // The OpenAI routes keep OpenAI's form and no request-id.
-    let openai = bridge.request("POST", "/v1/chat/completions", None, Some("{}"));
+    let openai = gateway.request("POST", "/v1/chat/completions", None, Some("{}"));
     assert!(openai.json()["error"]["code"].is_string());
     assert!(header(&openai, "request-id").is_none());
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn count_tokens_gives_a_marked_estimate_and_runs_nothing() {
-    let bridge = Bridge::start(plain_script(), &[], Some(KEY));
+    let gateway = Gateway::start(plain_script(), &[], Some(KEY));
     let count = |body: &Value, key: Option<&str>| {
-        request_with(bridge.addr, "POST", "/v1/messages/count_tokens", &anthropic_headers(key), Some(&body.to_string()))
+        request_with(
+            gateway.addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &anthropic_headers(key),
+            Some(&body.to_string()),
+        )
     };
     let short = json!({"model": "haiku", "messages": [{"role": "user", "content": "Hello, Claude"}]});
     let resp = count(&short, Some(KEY));
     assert_eq!(resp.status, 200);
-    assert_eq!(header(&resp, "kweb-token-count"), Some("estimate"));
+    assert_eq!(header(&resp, "model-gateway-token-count"), Some("estimate"));
     assert!(header(&resp, "request-id").is_some());
     let small = resp.json()["input_tokens"].as_u64().unwrap();
     assert!(small > 0 && small < 30, "{small}");
@@ -1650,7 +1656,7 @@ fn count_tokens_gives_a_marked_estimate_and_runs_nothing() {
         {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]});
     let refused = count(&remote, Some(KEY));
     assert_eq!((refused.status, refused.json()["error"]["type"].as_str()), (400, Some("invalid_request_error")));
-    assert!(bridge.records().is_empty(), "count_tokens never starts the CLI");
+    assert!(gateway.records().is_empty(), "count_tokens never starts the CLI");
 }
 
 #[test]
@@ -1660,8 +1666,8 @@ fn the_models_list_pages_for_anthropic_clients() {
     for n in &names {
         args.extend(["--model", n.as_str()]);
     }
-    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
-    let get = |path: &str, headers: &str| request_with(bridge.addr, "GET", path, headers, None);
+    let gateway = Gateway::start(plain_script(), &args, Some(KEY));
+    let get = |path: &str, headers: &str| request_with(gateway.addr, "GET", path, headers, None);
     let anthropic = anthropic_headers(Some(KEY));
     let first = get("/v1/models", &anthropic);
     assert!(header(&first, "request-id").is_some());
@@ -1693,7 +1699,7 @@ fn the_models_list_pages_for_anthropic_clients() {
 
 #[test]
 fn a_refusal_and_thinking_from_the_cli_come_out_right() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "Refuse", "steps": [{"text": "I can't help with that."}, {"stop_reason": "refusal"}]},
             {"when": "Think", "steps": [{"thinking": true}, {"text": "391"}]},
@@ -1703,7 +1709,7 @@ fn a_refusal_and_thinking_from_the_cli_come_out_right() {
     );
     let ask = |text: &str, stream: bool| {
         messages(
-            bridge.addr,
+            gateway.addr,
             None,
             &json!({"model": "haiku", "max_tokens": 1024, "stream": stream,
             "messages": [{"role": "user", "content": text}]}),
@@ -1714,13 +1720,13 @@ fn a_refusal_and_thinking_from_the_cli_come_out_right() {
     assert_eq!(whole["content"][0]["text"], "I can't help with that.");
     let (s, _) = read_anthropic_sse(&ask("Refuse", true).body);
     assert_eq!(s.finish.as_deref(), Some("refusal"));
-    let chat = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Refuse")]}));
+    let chat = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Refuse")]}));
     assert_eq!(chat.json()["choices"][0]["finish_reason"], "content_filter");
     let resp =
-        bridge.request("POST", "/v1/responses", None, Some(&json!({"model": "haiku", "input": "Refuse"}).to_string()));
+        gateway.request("POST", "/v1/responses", None, Some(&json!({"model": "haiku", "input": "Refuse"}).to_string()));
     assert_eq!(resp.json()["incomplete_details"]["reason"], "content_filter");
 
-    // The CLI shows thinking with its text left out: the bridge passes no thinking block on.
+    // The CLI shows thinking with its text left out: the gateway passes no thinking block on.
     let thought = ask("Think", false).json();
     assert_eq!(thought["content"], json!([{"type": "text", "text": "391"}]));
     let streamed = ask("Think", true).body;
@@ -1728,21 +1734,21 @@ fn a_refusal_and_thinking_from_the_cli_come_out_right() {
     let without_count = streamed.replace("\"thinking_tokens\"", "");
     assert!(!without_count.contains("thinking") && !streamed.contains("FAKE-SIGNATURE"), "{streamed}");
     assert_eq!(read_anthropic_sse(&streamed).0.text, "391");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
-    let bridge = Bridge::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
     let first = json!([
         {"role": "system", "content": [{"type": "text", "text": "Mid-conversation note.", "cache_control": {"type": "ephemeral"}}]},
         {"role": "user", "content": "Find my invoices"}
     ]);
     let body = json!({"model": "haiku", "max_tokens": 1024, "system": "Be brief.", "messages": first,
         "tools": anthropic_tools()});
-    let v = messages(bridge.addr, None, &body).json();
+    let v = messages(gateway.addr, None, &body).json();
     assert_eq!(v["stop_reason"], "tool_use");
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     let system = record["system"].as_str().unwrap();
     assert!(system.contains("Be brief.") && system.contains("Mid-conversation note."), "{system}");
     let mut list = first.as_array().unwrap().clone();
@@ -1753,24 +1759,24 @@ fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
         {"type": "tool_result", "tool_use_id": calls[1]["id"], "content": "B"}]}));
     list.push(json!({"role": "system", "content": "A note after the results."}));
     let body = json!({"model": "haiku", "max_tokens": 1024, "messages": list, "tools": anthropic_tools()});
-    let v = messages(bridge.addr, None, &body).json();
+    let v = messages(gateway.addr, None, &body).json();
     assert_eq!(v["content"][0]["text"], "search_mail=A;list_folders=B;");
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
+    gateway.assert_no_cli_left();
 }
 
 /// A request over a size limit is told which limit and by how much, in both error shapes and in
-/// the log, and the limit can be raised while the bridge runs.
+/// the log, and the limit can be raised while the gateway runs.
 #[test]
 fn a_system_prompt_over_the_limit_says_so_in_numbers_and_the_limit_is_live() {
-    let bridge = Bridge::start(plain_script(), &["--max-system", "100", "--max-tools", "1"], None);
+    let gateway = Gateway::start(plain_script(), &["--max-system", "100", "--max-tools", "1"], None);
     let secret = "SECRET-SYSTEM-TEXT-";
     let system = secret.repeat(6); // 114 bytes
     let want = "the system prompt is 116 bytes, more than the 100 allowed (--max-system)";
     // OpenAI: two system messages count together, as the CLI gets them (114 + 2 for the join).
     let openai = json!({"model": "haiku", "messages": [
         {"role": "system", "content": &system[..57]}, user("Say hello"), {"role": "developer", "content": &system[57..]}]});
-    let resp = bridge.chat(None, &openai);
+    let resp = gateway.chat(None, &openai);
     assert_eq!(resp.status, 400, "{}", resp.body);
     let v = resp.json();
     assert_eq!(v["error"]["message"], want);
@@ -1782,49 +1788,49 @@ fn a_system_prompt_over_the_limit_says_so_in_numbers_and_the_limit_is_live() {
     // Anthropic: the system field and a system message between the turns.
     let anthropic = json!({"model": "haiku", "max_tokens": 100, "system": &system[..57], "messages": [
         user("Say hello"), {"role": "system", "content": &system[57..]}, user("Say hello")]});
-    let resp = messages(bridge.addr, None, &anthropic);
+    let resp = messages(gateway.addr, None, &anthropic);
     assert_eq!(resp.status, 400, "{}", resp.body);
     let v = resp.json();
     assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")));
     assert_eq!(v["error"]["message"], want);
     // Responses, and count_tokens, which checks a request as /v1/messages does.
-    let resp = responses(&bridge, None, &json!({"model": "haiku", "instructions": system, "input": "Say hello"}));
+    let resp = responses(&gateway, None, &json!({"model": "haiku", "instructions": system, "input": "Say hello"}));
     assert_eq!(
         resp.json()["error"]["message"],
         "the system prompt is 114 bytes, more than the 100 allowed (--max-system)"
     );
-    let count = bridge.request("POST", "/v1/messages/count_tokens", None, Some(&anthropic.to_string()));
+    let count = gateway.request("POST", "/v1/messages/count_tokens", None, Some(&anthropic.to_string()));
     assert_eq!((count.status, count.json()["error"]["message"].as_str()), (400, Some(want)));
     // The tools limit says its numbers too.
     let mut with_tools = json!({"model": "haiku", "messages": [user("Say hello")]});
     with_tools["tools"] = tools();
-    let resp = bridge.chat(None, &with_tools);
+    let resp = gateway.chat(None, &with_tools);
     assert_eq!(resp.json()["error"]["message"], "the request's tools number 2, more than the 1 allowed (--max-tools)");
     assert_eq!(resp.json()["error"]["param"], "tools");
     // The log has the same sentences, and nothing of the prompt.
-    let log = bridge.log();
+    let log = gateway.log();
     assert_eq!(log.matches(&format!("refused: {want}")).count(), 3, "{log}");
     assert!(log.contains("refused: the request's tools number 2, more than the 1 allowed (--max-tools)"), "{log}");
     assert!(!log.contains("SECRET-SYSTEM"), "{log}");
-    assert!(bridge.records().is_empty(), "nothing ran");
+    assert!(gateway.records().is_empty(), "nothing ran");
 
-    // Raised while the bridge runs: the same requests are taken at once, no restart.
-    let client = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    // Raised while the gateway runs: the same requests are taken at once, no restart.
+    let client = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
     assert!(client.call(json!({"cmd": "set", "name": "max-system", "value": "116"})).is_ok());
-    assert_eq!(bridge.chat(None, &openai).status, 200);
-    assert_eq!(messages(bridge.addr, None, &anthropic).status, 200);
+    assert_eq!(gateway.chat(None, &openai).status, 200);
+    assert_eq!(messages(gateway.addr, None, &anthropic).status, 200);
     assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["limits"]["max-system"], 116);
     // One byte less and it is refused again, with the new number.
     assert!(client.call(json!({"cmd": "set", "name": "max-system", "value": "115"})).is_ok());
-    let resp = bridge.chat(None, &openai);
+    let resp = gateway.chat(None, &openai);
     assert_eq!(
         resp.json()["error"]["message"],
         "the system prompt is 116 bytes, more than the 115 allowed (--max-system)"
     );
     // The prompt that was let in reached the CLI whole, as one system prompt.
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     assert!(records.iter().all(|r| r["system"].as_str().unwrap().len() == 116), "{records:?}");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 // ---- The review's fixes ----
@@ -1834,7 +1840,7 @@ fn a_system_prompt_over_the_limit_says_so_in_numbers_and_the_limit_is_live() {
 /// the user's turn: not a part of a tool's output, which the model reads as data.
 #[test]
 fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "what about March", "steps": [{"text": "March it is."}]},
             {"when": "and April", "steps": [{"text": "April too."}]},
@@ -1842,7 +1848,7 @@ fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
         &[],
         None,
     );
-    // OpenAI: results for a call no run waits for (the bridge was restarted, say), then the
+    // OpenAI: results for a call no run waits for (the gateway was restarted, say), then the
     // user's next message.
     let body = json!({"model": "haiku", "tools": tools(), "messages": [
         user("Find my invoices"),
@@ -1850,7 +1856,7 @@ fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
             {"id": "call_gone", "type": "function", "function": {"name": "search_mail", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "call_gone", "content": "two invoices found"},
         user("and what about March?")]});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "March it is.");
     // Anthropic: the result and the text in one user turn, as Claude Code sends them.
@@ -1860,10 +1866,10 @@ fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
         {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "toolu_gone", "content": "two invoices found"},
             {"type": "text", "text": "and April?"}]}]});
-    let resp = messages(bridge.addr, None, &body);
+    let resp = messages(gateway.addr, None, &body);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(resp.json()["content"][0]["text"], "April too.");
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     for (question, said) in [("and what about March?", "March"), ("and April?", "April")] {
         let record = records.iter().find(|r| r["prompt"].as_str().unwrap().contains(question)).expect("its run");
         let prompt = record["prompt"].as_str().unwrap();
@@ -1873,16 +1879,16 @@ fn a_user_message_after_tool_results_stays_a_user_turn_when_no_run_waits() {
         let result = prompt.split("<tool_result").nth(1).unwrap().split("</tool_result").next().unwrap();
         assert!(result.contains("two invoices found") && !result.contains(said), "{result}");
     }
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// On Unix the CLI runs in a process group of its own, and the whole group is killed with it:
-/// what the CLI started and left behind goes too, whether the answer was complete or the bridge
+/// what the CLI started and left behind goes too, whether the answer was complete or the gateway
 /// ended the run.
 #[cfg(unix)]
 #[test]
 fn what_the_cli_started_is_killed_with_the_run() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "Say hello", "steps": [{"spawn_child": true}, {"text": "Hello."}]},
             {"when": "Then hang", "steps": [{"spawn_child": true}, {"text": "one STOP two"}, {"hang_ms": 60000}]},
@@ -1891,33 +1897,33 @@ fn what_the_cli_started_is_killed_with_the_run() {
         None,
     );
     // A run that finished: the child it left behind still holds the CLI's output open.
-    let done = bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
+    let done = gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]}));
     assert_eq!(done.json()["choices"][0]["message"]["content"], "Hello.");
-    // A run the bridge ends itself (a stop sequence) while the CLI still runs.
-    let cut = bridge.chat(None, &json!({"model": "haiku", "stop": ["STOP"], "messages": [user("Then hang")]}));
+    // A run the gateway ends itself (a stop sequence) while the CLI still runs.
+    let cut = gateway.chat(None, &json!({"model": "haiku", "stop": ["STOP"], "messages": [user("Then hang")]}));
     assert_eq!(cut.json()["choices"][0]["message"]["content"], "one ");
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     assert_eq!(records.len(), 2);
     for record in &records {
         let child = record["child_pid"].as_u64().expect("the fake CLI started a child") as u32;
         assert!(wait_gone(child, Duration::from_secs(15)), "a process the CLI started outlived its run");
     }
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert!(!log.contains("process group could not be ended"), "{log}");
 }
 
 #[test]
 fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
-    let bridge = tool_bridge(&[]);
+    let gateway = tool_gateway(&[]);
     // OpenAI chat: tool messages, then a user message.
     let first = vec![user("Find my invoices")];
     let s = read_sse(
-        &bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
+        &gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": first, "tools": tools()})).body,
     );
     let mut body = follow_up(&first, &s.calls, &[(0, "R0"), (1, "R1")], false);
     body["messages"].as_array_mut().unwrap().push(user("<system-reminder>be quick</system-reminder>"));
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     assert_eq!(resp.status, 200, "{}", resp.body);
     let text = resp.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
     assert!(text.starts_with("search_mail=R0;list_folders=R1"), "{text}");
@@ -1926,7 +1932,7 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
     // Anthropic: tool_result blocks and a text block in the same user turn (as Claude Code sends).
     let first = json!([{"role": "user", "content": "Find my invoices"}]);
     let resp = messages(
-        bridge.addr,
+        gateway.addr,
         None,
         &json!({"model": "haiku", "max_tokens": 1000, "messages": first, "tools": anthropic_tools()}),
     );
@@ -1941,7 +1947,7 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
         {"type": "tool_result", "tool_use_id": uses[1]["id"], "content": [{"type": "text", "text": "A1"}]},
         {"type": "text", "text": "<system-reminder>note</system-reminder>"}]}));
     let resp = messages(
-        bridge.addr,
+        gateway.addr,
         None,
         &json!({"model": "haiku", "max_tokens": 1000, "messages": all, "tools": anthropic_tools()}),
     );
@@ -1951,7 +1957,7 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
 
     // Responses: function_call_output items, then a message (and one output as a list of parts).
     let first = json!([{"role": "user", "content": "Find my invoices"}]);
-    let resp = responses(&bridge, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
+    let resp = responses(&gateway, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
     let output = resp.json()["output"].as_array().unwrap().clone();
     let calls: Vec<&Value> = output.iter().filter(|o| o["type"] == "function_call").collect();
     let mut input = first.as_array().unwrap().clone();
@@ -1961,17 +1967,17 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
         "output": [{"type": "input_text", "text": "B1"}]}));
     input.push(json!({"role": "system", "content": "<system-reminder>keep it short</system-reminder>"}));
     input.push(json!({"role": "user", "content": " <system-reminder>one</system-reminder>\n<system-reminder>two</system-reminder>"}));
-    let resp = responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
+    let resp = responses(&gateway, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
     assert_eq!(resp.status, 200, "{}", resp.body);
     let text = resp.json()["output"][0]["content"][0]["text"].as_str().unwrap().to_string();
     assert!(text.starts_with("search_mail=B0;list_folders=B1"), "{text}");
     assert!(text.contains("<system-reminder>two</system-reminder>"), "{text}");
 
     // Three runs, each continued: no fresh run was started for a follow-up.
-    assert_eq!(bridge.wait_records(3).len(), 3);
+    assert_eq!(gateway.wait_records(3).len(), 3);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(bridge.records().len(), 3);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 3);
+    gateway.assert_no_cli_left();
 }
 
 /// The user's own words after tool results are a new turn of the user's, also when a run waits
@@ -1980,7 +1986,7 @@ fn text_beside_tool_results_continues_the_parked_run_in_every_protocol() {
 #[test]
 fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one() {
     // One slot: the fresh run can only start because the waiting one gives its slot up.
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "No, look in March", "steps": [{"text": "Looking in March."}]},
             {"when": "Find my invoices", "steps": two_tool_steps()},
@@ -1992,19 +1998,19 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
         let said = "No, look in March instead.";
         // The one slot is free again once the runs before have ended (a moment after their answers).
         let start = Instant::now();
-        while bridge.log().matches("run ended:").count() < 2 * n {
-            assert!(start.elapsed() < Duration::from_secs(15), "{}", bridge.log());
+        while gateway.log().matches("run ended:").count() < 2 * n {
+            assert!(start.elapsed() < Duration::from_secs(15), "{}", gateway.log());
             std::thread::sleep(Duration::from_millis(50));
         }
         let answer = match protocol {
             "openai" => {
                 let first = vec![user("Find my invoices")];
-                let whole = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+                let whole = gateway.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
                 let calls = calls_of_whole(&whole.json());
                 assert_eq!(calls.len(), 2, "{}", whole.body);
                 let mut body = follow_up(&first, &calls, &[(0, "R0"), (1, "R1")], false);
                 body["messages"].as_array_mut().unwrap().push(user(said));
-                let resp = bridge.chat(None, &body);
+                let resp = gateway.chat(None, &body);
                 assert_eq!(resp.status, 200, "{}", resp.body);
                 resp.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string()
             }
@@ -2012,7 +2018,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
                 let first = json!([{"role": "user", "content": "Find my invoices"}]);
                 let tools = anthropic_tools();
                 let v = messages(
-                    bridge.addr,
+                    gateway.addr,
                     None,
                     &json!({"model": "haiku", "max_tokens": 1000, "messages": first, "tools": tools}),
                 )
@@ -2029,7 +2035,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
                     {"type": "text", "text": "<system-reminder>note</system-reminder>"},
                     {"type": "text", "text": said}]}));
                 let resp = messages(
-                    bridge.addr,
+                    gateway.addr,
                     None,
                     &json!({"model": "haiku", "max_tokens": 1000, "messages": all, "tools": tools}),
                 );
@@ -2039,7 +2045,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
             _ => {
                 let first = json!([{"role": "user", "content": "Find my invoices"}]);
                 let resp =
-                    responses(&bridge, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
+                    responses(&gateway, None, &json!({"model": "haiku", "input": first, "tools": response_tools()}));
                 let output = resp.json()["output"].as_array().unwrap().clone();
                 let calls: Vec<&Value> = output.iter().filter(|o| o["type"] == "function_call").collect();
                 assert_eq!(calls.len(), 2, "{}", resp.body);
@@ -2049,7 +2055,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
                 input.push(json!({"type": "function_call_output", "call_id": calls[1]["call_id"], "output": "B1"}));
                 input.push(json!({"role": "user", "content": said}));
                 let resp =
-                    responses(&bridge, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
+                    responses(&gateway, None, &json!({"model": "haiku", "input": input, "tools": response_tools()}));
                 assert_eq!(resp.status, 200, "{}", resp.body);
                 resp.json()["output"][0]["content"][0]["text"].as_str().unwrap().to_string()
             }
@@ -2057,7 +2063,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
         assert_eq!(answer, "Looking in March.", "{protocol}");
         // Two runs for this protocol: the one that waited, and the fresh one, whose prompt ends
         // with the user's words as the user's turn.
-        let records = bridge.wait_records(2 * (n + 1));
+        let records = gateway.wait_records(2 * (n + 1));
         assert_eq!(records.len(), 2 * (n + 1), "{protocol}");
         let fresh: Vec<&Value> =
             records.iter().filter(|r| r["prompt"].as_str().unwrap().contains("The user now says:")).collect();
@@ -2072,8 +2078,8 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
             assert!(inside_results.iter().all(|r| !r.contains("March")), "{prompt}");
         }
     }
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert_eq!(log.matches("it waited for tool results and a new request needed its slot").count(), 3, "{log}");
     assert_eq!(log.matches(" 429 ").count(), 0, "{log}");
 }
@@ -2081,38 +2087,39 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
 #[test]
 fn a_streaming_client_that_stops_reading_does_not_keep_the_run() {
     let steps = json!([{"big_text": 30_000_000}, {"hang_ms": 30000}]);
-    let bridge = Bridge::start(script(json!([{"when": "flood", "steps": steps}])), &["--followup-timeout", "2"], None);
+    let gateway =
+        Gateway::start(script(json!([{"when": "flood", "steps": steps}])), &["--followup-timeout", "2"], None);
     let body = json!({"model": "haiku", "stream": true, "messages": [user("flood")]}).to_string();
     // Sent, and never read.
-    let unread = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
-    let records = bridge.wait_records(1);
+    let unread = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let records = gateway.wait_records(1);
     let pid = records[0]["pid"].as_u64().unwrap() as u32;
     assert!(wait_gone(pid, Duration::from_secs(20)), "the run kept going for a client that does not read");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     drop(unread);
-    let log = bridge.stop();
+    let log = gateway.stop();
     assert!(log.contains("run ended: the client stopped reading"), "{log}");
 }
 
 #[test]
 fn busy_and_failed_answers_say_whether_to_retry() {
     let steps = json!([{"text": "busy"}, {"hang_ms": 30000}]);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "hang", "steps": steps}, {"when": "fail", "steps": [{"error": "x"}]}])),
         &["--max-runs", "1"],
         None,
     );
-    let failed = bridge.chat(None, &json!({"model": "haiku", "messages": [user("fail")]}));
+    let failed = gateway.chat(None, &json!({"model": "haiku", "messages": [user("fail")]}));
     assert_eq!(failed.status, 502);
     assert_eq!(header(&failed, "x-should-retry"), Some("true"));
     assert_eq!(failed.json()["error"]["type"], "server_error");
-    let bad = bridge.chat(None, &json!({"model": "nope", "messages": [user("x")]}));
+    let bad = gateway.chat(None, &json!({"model": "nope", "messages": [user("x")]}));
     assert_eq!(header(&bad, "x-should-retry"), Some("false"));
     assert_eq!(bad.json()["error"]["type"], "invalid_request_error");
     assert!(header(&bad, "x-request-id").is_some_and(|id| id.starts_with("req_") && id.len() == 36));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]}).to_string();
-    let mut first = send(bridge.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
+    let mut first = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body), false);
     let mut buf = [0u8; 4096];
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("\"sy\"") {
@@ -2120,23 +2127,23 @@ fn busy_and_failed_answers_say_whether_to_retry() {
         assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
         seen.extend_from_slice(&buf[..n]);
     }
-    let busy = bridge.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
+    let busy = gateway.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
     assert_eq!(busy.status, 429);
     assert_eq!(header(&busy, "retry-after"), Some("1"));
     assert_eq!(header(&busy, "x-should-retry"), Some("true"));
     assert_eq!(busy.json()["error"]["type"], "requests");
-    let busy = messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 10, "messages": [user("quick")]}));
+    let busy = messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 10, "messages": [user("quick")]}));
     assert_eq!(busy.status, 429);
     assert_eq!(busy.json()["error"]["type"], "rate_limit_error");
     assert_eq!(header(&busy, "retry-after"), Some("1"));
     drop(first);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// A conversation the model cannot take, and a login at its limit: the services answer these
 /// with a status and a code of their own, which harnesses act on (Claude Code and OpenCode
 /// shorten the conversation when they read "prompt is too long", Codex on
-/// `context_length_exceeded`). The bridge said 502 "the Claude CLI reported an error" to both,
+/// `context_length_exceeded`). The gateway said 502 "the Claude CLI reported an error" to both,
 /// to be tried again. Each is now told in its protocol's words, whole and in a stream, and
 /// neither is to be retried at once; the CLI's own text still goes nowhere.
 #[test]
@@ -2146,15 +2153,15 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let other = json!({"no_answer": "invalid_request", "says": "CLI-OTHER-TEXT"});
     let scenarios = json!([{"when": "too long", "steps": [long]}, {"when": "at the limit", "steps": [limit]},
         {"when": "something else", "steps": [other]}]);
-    let bridge = Bridge::start(script(scenarios), &[], None);
+    let gateway = Gateway::start(script(scenarios), &[], None);
     let too_long = "prompt is too long: the conversation is longer than the model's context window";
-    let at_limit = "the rate or usage limit of the bridge's Claude login is reached; try again later";
+    let at_limit = "the rate or usage limit of the gateway's Claude login is reached; try again later";
     let chat = |text: &str, stream: bool| {
-        bridge.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(text)]}))
+        gateway.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(text)]}))
     };
     let anthropic = |text: &str, stream: bool| {
         let body = json!({"model": "haiku", "max_tokens": 64, "stream": stream, "messages": [user(text)]});
-        messages(bridge.addr, None, &body)
+        messages(gateway.addr, None, &body)
     };
     // Whole answers: the status and the error of each service.
     let whole = chat("too long", false);
@@ -2191,78 +2198,78 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let streamed = anthropic("too long", true);
     assert!(streamed.body.contains("event: error") && streamed.body.contains("\"type\":\"invalid_request_error\""));
     assert!(streamed.body.contains(too_long), "{}", streamed.body);
-    let streamed = responses(&bridge, None, &json!({"model": "haiku", "input": "too long", "stream": true}));
+    let streamed = responses(&gateway, None, &json!({"model": "haiku", "input": "too long", "stream": true}));
     let events = read_events(&streamed.body);
     let failed = &events.last().unwrap().1["response"];
     assert_eq!((&failed["status"], &failed["error"]["code"]), (&json!("failed"), &json!("context_length_exceeded")));
-    let streamed = responses(&bridge, None, &json!({"model": "haiku", "input": "at the limit", "stream": true}));
+    let streamed = responses(&gateway, None, &json!({"model": "haiku", "input": "at the limit", "stream": true}));
     assert_eq!(read_events(&streamed.body).last().unwrap().1["response"]["error"]["code"], "rate_limit_exceeded");
     // Any other failure is the CLI's, as before, and may be tried again.
     let other = chat("something else", false);
     assert_eq!((other.status, header(&other, "x-should-retry")), (502, Some("true")));
     assert_eq!(other.json()["error"]["message"], "the Claude CLI reported an error");
-    bridge.assert_no_cli_left();
-    let log = bridge.stop();
+    gateway.assert_no_cli_left();
+    let log = gateway.stop();
     assert!(!log.contains("CLI-LIMIT-TEXT") && !log.contains("CLI-OTHER-TEXT"), "{log}");
 }
 
 #[test]
 fn routes_methods_and_ids_as_clients_expect() {
-    let bridge =
-        Bridge::start(plain_script(), &["--model", "sonnet[1m]", "--cors-origin", "https://app.test"], Some(KEY));
+    let gateway =
+        Gateway::start(plain_script(), &["--model", "sonnet[1m]", "--cors-origin", "https://app.test"], Some(KEY));
     // Claude Code's connectivity check, without a key.
-    assert_eq!(bridge.request("HEAD", "/", None, None).status, 200);
-    assert_eq!(bridge.request("GET", "/", None, None).status, 200);
-    assert_eq!(bridge.request("HEAD", "/api/hello", None, None).status, 200);
-    assert_eq!(bridge.request("HEAD", "/v1", None, None).status, 200);
+    assert_eq!(gateway.request("HEAD", "/", None, None).status, 200);
+    assert_eq!(gateway.request("GET", "/", None, None).status, 200);
+    assert_eq!(gateway.request("HEAD", "/api/hello", None, None).status, 200);
+    assert_eq!(gateway.request("HEAD", "/v1", None, None).status, 200);
     // HEAD where GET is offered; 405 says what is.
-    assert_eq!(bridge.request("HEAD", "/v1/models", Some(KEY), None).status, 200);
-    let wrong = bridge.request("DELETE", "/v1/models", Some(KEY), None);
+    assert_eq!(gateway.request("HEAD", "/v1/models", Some(KEY), None).status, 200);
+    let wrong = gateway.request("DELETE", "/v1/models", Some(KEY), None);
     assert_eq!(wrong.status, 405);
     assert_eq!(header(&wrong, "allow"), Some("GET, HEAD, OPTIONS"));
-    let wrong = bridge.request("GET", "/v1/chat/completions", Some(KEY), None);
+    let wrong = gateway.request("GET", "/v1/chat/completions", Some(KEY), None);
     assert_eq!(header(&wrong, "allow"), Some("POST, OPTIONS"));
-    // A path the bridge does not serve is a 404 in the form of the client that asked: an
+    // A path the gateway does not serve is a 404 in the form of the client that asked: an
     // Anthropic client (its SDK reads `error.type` and the request id) gets Anthropic's.
-    let theirs = request_with(bridge.addr, "POST", "/v1/messages/batches", &anthropic_headers(Some(KEY)), Some("{}"));
+    let theirs = request_with(gateway.addr, "POST", "/v1/messages/batches", &anthropic_headers(Some(KEY)), Some("{}"));
     assert_eq!(theirs.status, 404);
     assert_eq!((&theirs.json()["type"], &theirs.json()["error"]["type"]), (&json!("error"), &json!("not_found_error")));
     assert_eq!(header(&theirs, "request-id"), theirs.json()["request_id"].as_str());
-    let other = bridge.request("POST", "/v1/embeddings", Some(KEY), Some("{}"));
+    let other = gateway.request("POST", "/v1/embeddings", Some(KEY), Some("{}"));
     assert_eq!((other.status, &other.json()["error"]["type"]), (404, &json!("invalid_request_error")));
     assert!(header(&other, "x-request-id").is_some() && header(&other, "request-id").is_none());
     // A model id with brackets, as clients send it in a path.
-    let model = bridge.request("GET", "/v1/models/sonnet%5B1m%5D", Some(KEY), None);
+    let model = gateway.request("GET", "/v1/models/sonnet%5B1m%5D", Some(KEY), None);
     assert_eq!(model.status, 200, "{}", model.body);
     assert_eq!(model.json()["id"], "sonnet[1m]");
     // A browser may read the ids and retry headers.
     let headers = format!("Authorization: Bearer {KEY}\r\nOrigin: https://app.test\r\n");
-    let cors = request_with(bridge.addr, "GET", "/v1/models", &headers, None);
+    let cors = request_with(gateway.addr, "GET", "/v1/models", &headers, None);
     assert_eq!(
         header(&cors, "access-control-expose-headers"),
         Some("request-id, x-request-id, retry-after, x-should-retry")
     );
     // Requests of the wrong shape name their route; the legacy function fields are refused.
-    let shape = bridge.request("POST", "/v1/messages", Some(KEY), Some(r#"{"model": "haiku", "messages": 3}"#));
+    let shape = gateway.request("POST", "/v1/messages", Some(KEY), Some(r#"{"model": "haiku", "messages": 3}"#));
     assert_eq!(shape.json()["error"]["message"], "the request is not a messages request");
-    let legacy = bridge.chat(
+    let legacy = gateway.chat(
         Some(KEY),
         &json!({"model": "haiku", "messages": [user("x")], "functions": [{"name": "f", "parameters": {}}]}),
     );
     assert_eq!(legacy.status, 400);
     assert_eq!(legacy.json()["error"]["param"], "functions");
     let custom = responses(
-        &bridge,
+        &gateway,
         Some(KEY),
         &json!({"model": "haiku", "input": "x", "tools": [{"type": "custom", "name": "c"}]}),
     );
     assert_eq!(custom.json()["error"]["message"], "custom (free-form) tools are not supported; use function tools");
-    assert!(bridge.records().is_empty());
+    assert!(gateway.records().is_empty());
 }
 
 #[test]
 fn chat_chunks_and_anthropic_starts_look_like_the_services() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([{"when": "Say hello", "steps": [{"text": "Hello"}]},
             {"when": "fail", "steps": [{"text": "partial"}, {"error": "x"}]}])),
         &[],
@@ -2270,7 +2277,7 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
     );
     let body = json!({"model": "haiku", "stream": true, "stream_options": {"include_usage": true},
         "messages": [user("Say hello")]});
-    let resp = bridge.chat(None, &body);
+    let resp = gateway.chat(None, &body);
     let chunks: Vec<Value> = resp
         .body
         .lines()
@@ -2292,7 +2299,7 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
     assert!(chunks.last().unwrap()["usage"]["prompt_tokens"].as_u64().is_some());
     // Anthropic's message_start carries the CLI's own input and cache usage.
     let resp = messages(
-        bridge.addr,
+        gateway.addr,
         None,
         &json!({"model": "haiku", "max_tokens": 100, "stream": true, "messages": [user("Say hello")]}),
     );
@@ -2320,29 +2327,29 @@ fn chat_chunks_and_anthropic_starts_look_like_the_services() {
         json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3})
     );
     // A Responses stream that fails ends with response.failed after the error.
-    let failed = responses(&bridge, None, &json!({"model": "haiku", "input": "fail", "stream": true}));
+    let failed = responses(&gateway, None, &json!({"model": "haiku", "input": "fail", "stream": true}));
     let names: Vec<String> = read_events(&failed.body).into_iter().map(|(n, _)| n).collect();
     assert_eq!(&names[names.len() - 2..], ["error", "response.failed"]);
     let events = read_events(&failed.body);
     let last = &events.last().unwrap().1;
     assert_eq!(last["response"]["status"], "failed");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// Claude Code's tool search (seen with Claude Code 2.1.333): the model calls `ToolSearch`, the
 /// result is a `tool_reference` block naming the tool that was found, and the same request
-/// offers that tool for the first time. The bridge answered 400 to the block, three times,
+/// offers that tool for the first time. The gateway answered 400 to the block, three times,
 /// until Claude Code gave its tool search up. Now the result is read, and since the request
 /// offers other tools than the waiting run began with, it goes on in a fresh run that has them.
 #[test]
 fn a_follow_up_that_offers_other_tools_starts_a_fresh_run_with_them() {
     let steps = json!([{"tools": [{"name": "ToolSearch", "input": {"query": "select:WebFetch"}}]}, {"echo": true}]);
-    let bridge = Bridge::start(script(json!([{"when": "Load it", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Load it", "steps": steps}])), &[], None);
     let search = json!({"name": "ToolSearch", "description": "Finds tools.", "input_schema": {"type": "object"}});
     let fetch = json!({"name": "WebFetch", "description": "Fetches.", "input_schema": {"type": "object"},
         "defer_loading": true});
     let ask = |messages: &Value, tools: Value| {
-        messages_request(&bridge, &json!({"model": "haiku", "max_tokens": 100, "messages": messages, "tools": tools}))
+        messages_request(&gateway, &json!({"model": "haiku", "max_tokens": 100, "messages": messages, "tools": tools}))
     };
     let first = json!([{"role": "user", "content": "Load it"}]);
     let call_of =
@@ -2360,21 +2367,21 @@ fn a_follow_up_that_offers_other_tools_starts_a_fresh_run_with_them() {
     let same = ask(&with_result(&call), json!([search]));
     assert_eq!(same.status, 200, "{}", same.body);
     assert_eq!(same.json()["content"][0]["text"], "ToolSearch=;");
-    assert_eq!(bridge.records().len(), 1, "the same run was continued");
+    assert_eq!(gateway.records().len(), 1, "the same run was continued");
     // Another tool beside it: a fresh run, which is offered both and has the conversation.
     let call = call_of(&ask(&first, json!([search])).json());
     let more = ask(&with_result(&call), json!([search, fetch]));
     assert_eq!(more.status, 200, "{}", more.body);
-    let records = bridge.wait_records(3);
+    let records = gateway.wait_records(3);
     let fresh = records.iter().find(|r| r["tools"] == json!(["ToolSearch", "WebFetch"])).expect("a run with both");
     assert!(fresh["prompt"].as_str().unwrap().contains("<tool_result id=\""), "{fresh}");
     // That run waits in its turn; its results, with the tools it has, continue it.
     let last = ask(&with_result(&call_of(&more.json())), json!([search, fetch]));
     assert_eq!(last.json()["content"][0]["text"], "ToolSearch=;", "{}", last.body);
-    assert_eq!(bridge.records().len(), 3);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.records().len(), 3);
+    gateway.assert_no_cli_left();
     let ended = "run ended: it waited for tool results and a new request needed its slot";
-    assert_eq!(bridge.log().matches(ended).count(), 1);
+    assert_eq!(gateway.log().matches(ended).count(), 1);
 }
 
 #[test]
@@ -2382,17 +2389,17 @@ fn long_tool_names_and_tool_result_images_reach_the_cli() {
     let long = format!("tool_{}", "n".repeat(59));
     assert_eq!(long.len(), 64);
     let steps = json!([{"tools": [{"name": long, "input": {}}]}, {"echo": true}]);
-    let bridge = Bridge::start(script(json!([{"when": "Use it", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Use it", "steps": steps}])), &[], None);
     let tools = json!([{"name": long, "description": "A tool.", "input_schema": {"type": "object"}}]);
     let first = json!([{"role": "user", "content": "Use it"}]);
     let resp =
-        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": first, "tools": tools}));
+        messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": first, "tools": tools}));
     let v = resp.json();
     assert_eq!(v["stop_reason"], "tool_use", "{v}");
     let call = v["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap().clone();
     // The client gets its own name back; the CLI knew the tool by a shorter alias.
     assert_eq!(call["name"], long.as_str());
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     let listed = record["tools"][0].as_str().unwrap();
     assert!(listed.len() <= 63 && listed.starts_with(&long[..54]), "{listed}");
     let mut all = first.as_array().unwrap().clone();
@@ -2401,19 +2408,19 @@ fn long_tool_names_and_tool_result_images_reach_the_cli() {
         {"type": "text", "text": "a picture"},
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}));
     let resp =
-        messages(bridge.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": all, "tools": tools}));
+        messages(gateway.addr, None, &json!({"model": "haiku", "max_tokens": 100, "messages": all, "tools": tools}));
     assert_eq!(resp.status, 200, "{}", resp.body);
-    let record = &bridge.wait_records(1)[0];
+    let record = &gateway.wait_records(1)[0];
     assert_eq!(record["calls"][0]["content_types"], json!(["text", "image"]));
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 #[test]
 fn request_bodies_share_a_bounded_budget() {
     // One body of at most 1000 bytes per run and one more: room for two at once.
-    let bridge = Bridge::start(plain_script(), &["--max-body", "1000", "--max-runs", "1"], None);
+    let gateway = Gateway::start(plain_script(), &["--max-body", "1000", "--max-runs", "1"], None);
     let held = |n: usize| {
-        let mut s = std::net::TcpStream::connect(bridge.addr).unwrap();
+        let mut s = std::net::TcpStream::connect(gateway.addr).unwrap();
         let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{{");
         std::io::Write::write_all(&mut s, head.as_bytes()).unwrap();
         s
@@ -2421,13 +2428,13 @@ fn request_bodies_share_a_bounded_budget() {
     let a = held(1000);
     let b = held(1000);
     std::thread::sleep(Duration::from_millis(300));
-    let third = bridge.chat(None, &json!({"model": "haiku", "messages": [user("x")]}));
+    let third = gateway.chat(None, &json!({"model": "haiku", "messages": [user("x")]}));
     assert_eq!(third.status, 429);
     drop(a);
     drop(b);
     let start = Instant::now();
     loop {
-        if bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status == 200 {
+        if gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status == 200 {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(10), "the budget never came back");
@@ -2443,7 +2450,7 @@ fn request_bodies_share_a_bounded_budget() {
 fn a_tool_call_written_as_text_is_passed_on_unchanged() {
     let todos: Vec<Value> = (1..=40)
         .map(|i| {
-            json!({"content": format!("Step {i}: study how the app looks, \"quoted\" \\ and – ümlaut 日本語"),
+            json!({"content": format!("Step {i}: study how the client looks, \"quoted\" \\ and – ümlaut 日本語"),
                 "activeForm": format!("Doing step {i}"), "status": "in_progress"})
         })
         .collect();
@@ -2452,7 +2459,7 @@ fn a_tool_call_written_as_text_is_passed_on_unchanged() {
     let cut = (input.len() / 3..).find(|i| input.is_char_boundary(*i)).unwrap();
     let (first, second) = input.split_at(cut);
     let parts = [
-        "I'll study the app first.  \n\nThought: plan.\nAct",
+        "I'll study the client first.  \n\nThought: plan.\nAct",
         "ion: build_checklist\nAction",
         " Input: ",
         first,
@@ -2461,30 +2468,30 @@ fn a_tool_call_written_as_text_is_passed_on_unchanged() {
     ];
     let answer = parts.concat();
     let steps: Vec<Value> = parts.iter().map(|p| json!({ "text": p })).collect();
-    let bridge = Bridge::start(script(json!([{"when": "Clone the app", "steps": steps}])), &[], None);
+    let gateway = Gateway::start(script(json!([{"when": "Clone the client", "steps": steps}])), &[], None);
     let earlier = "Thought: start.\nAction: build_checklist\nAction Input: {\"todos\": []}";
     let messages = json!([
         {"role": "system", "content": "Use the format Thought / Action / Action Input."},
         user("Begin"),
         {"role": "assistant", "content": earlier},
-        user("Observation: saved. Clone the app"),
+        user("Observation: saved. Clone the client"),
     ]);
 
-    let whole = bridge.chat(None, &json!({"model": "haiku", "messages": messages}));
+    let whole = gateway.chat(None, &json!({"model": "haiku", "messages": messages}));
     assert_eq!(whole.status, 200, "{}", whole.body);
     let v = whole.json();
     assert_eq!(v["choices"][0]["message"]["content"].as_str(), Some(answer.as_str()));
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert!(v["choices"][0]["message"].get("tool_calls").is_none());
 
-    let streamed = bridge.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages}));
+    let streamed = gateway.chat(None, &json!({"model": "haiku", "stream": true, "messages": messages}));
     assert_eq!(streamed.status, 200);
     let s = read_sse(&streamed.body);
     assert_eq!(s.text, answer);
     assert_eq!(s.finish.as_deref(), Some("stop"));
     assert!(s.done && s.error.is_none() && s.calls.is_empty());
     // Every piece of the stream lies inside one piece the CLI wrote (the fake writes each
-    // text in two halves): the bridge joins and splits nothing.
+    // text in two halves): the gateway joins and splits nothing.
     let pieces: Vec<String> = streamed
         .body
         .lines()
@@ -2498,16 +2505,16 @@ fn a_tool_call_written_as_text_is_passed_on_unchanged() {
     assert!(pieces.iter().all(|piece| parts.iter().any(|part| part.contains(piece.as_str()))));
 
     // The earlier turn written in that form reached the CLI as it was, as fenced data.
-    let records = bridge.wait_records(2);
+    let records = gateway.wait_records(2);
     for r in &records {
         let prompt = r["prompt"].as_str().unwrap();
         assert!(prompt.contains(earlier), "{prompt}");
         assert!(prompt.contains("<assistant k=\""), "{prompt}");
-        assert!(prompt.ends_with("The user now says:\nObservation: saved. Clone the app"), "{prompt}");
+        assert!(prompt.ends_with("The user now says:\nObservation: saved. Clone the client"), "{prompt}");
         let args: Vec<&str> = r["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         assert!(!args.contains(&"--mcp-config"), "no tools were offered: {args:?}");
     }
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// The ReAct stop: a client that parses `Action:` / `Action Input:` itself sends
@@ -2520,7 +2527,7 @@ fn a_tool_call_written_as_text_is_passed_on_unchanged() {
 fn the_react_stop_cuts_before_the_invented_observation() {
     let action = "Thought: look.\nAction: core_evidence_browse\nAction Input: {\"source\": {\"kind\": \"saved\"}, \"show\": {\"offset\": 3, \"limit\": 4}}";
     let with_break = format!("{action}\n");
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             // The stop string is split between two texts (and the fake halves each text again).
             {"when": "Split it", "steps": [{"text": with_break}, {"text": "Obser"}, {"text": "vation: invented rows\nThought: more"},
@@ -2539,7 +2546,7 @@ fn the_react_stop_cuts_before_the_invented_observation() {
         if !stop.is_null() {
             body["stop"] = stop;
         }
-        let resp = bridge.chat(None, &body);
+        let resp = gateway.chat(None, &body);
         assert_eq!(resp.status, 200, "{}", resp.body);
         if stream {
             let s = read_sse(&resp.body);
@@ -2574,7 +2581,7 @@ fn the_react_stop_cuts_before_the_invented_observation() {
     // The completions route takes the same stop list.
     for stream in [false, true] {
         let body = json!({"model": "haiku", "prompt": "Split it", "stream": stream, "stop": ["Observation:"]});
-        let resp = bridge.request("POST", "/v1/completions", None, Some(&body.to_string()));
+        let resp = gateway.request("POST", "/v1/completions", None, Some(&body.to_string()));
         assert_eq!(resp.status, 200, "{}", resp.body);
         let chunks: Vec<Value> = if stream {
             let data = resp.body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]");
@@ -2587,25 +2594,25 @@ fn the_react_stop_cuts_before_the_invented_observation() {
         assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
     }
     // Every run that was cut was ended, though its CLI was still writing.
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// The note about the client's machine (`--client-note`, on by default): a request that offers
-/// tools gets the bridge's one fixed paragraph at the end of its system prompt, after the
+/// tools gets the gateway's one fixed paragraph at the end of its system prompt, after the
 /// client's own; a request without tools (or with `tool_choice: "none"`) gets nothing; with the
-/// flag off, or switched off while the bridge runs, nobody gets it. The paragraph is the
-/// bridge's own and is not counted against `--max-system`, which bounds what the client sent.
+/// flag off, or switched off while the gateway runs, nobody gets it. The paragraph is the
+/// gateway's own and is not counted against `--max-system`, which bounds what the client sent.
 #[test]
 fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
-    let note = kweb_bridge::openai::CLIENT_NOTE;
+    let note = model_gateway::openai::CLIENT_NOTE;
     assert!(note.contains("not the user's machine") && note.contains("find out first"));
     let scenarios = script(json!([{"when": "Note", "steps": [{"text": "ok"}]}]));
-    let system_of = |bridge: &Bridge, n: usize, marker: &str| {
-        let records = bridge.wait_records(n);
+    let system_of = |gateway: &Gateway, n: usize, marker: &str| {
+        let records = gateway.wait_records(n);
         let found = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(marker)));
         found.unwrap_or_else(|| panic!("no run for {marker}"))["system"].clone()
     };
-    let ask = |bridge: &Bridge, marker: &str, system: Option<&str>, with_tools: bool| {
+    let ask = |gateway: &Gateway, marker: &str, system: Option<&str>, with_tools: bool| {
         let mut messages = vec![user(&format!("Note {marker}"))];
         if let Some(system) = system {
             messages.insert(0, json!({"role": "system", "content": system}));
@@ -2614,59 +2621,60 @@ fn requests_with_tools_are_told_that_the_tools_run_on_the_clients_machine() {
         if with_tools {
             body["tools"] = tools();
         }
-        bridge.chat(None, &body)
+        gateway.chat(None, &body)
     };
 
     // On by default. The client's system prompt is exactly at the limit: the note is not counted.
     let state = unique_dir().join("state");
-    let bridge = Bridge::start(scenarios.clone(), &["--max-system", "9", "--state-dir", state.to_str().unwrap()], None);
-    assert_eq!(ask(&bridge, "one", Some("Be brief."), true).status, 200);
-    assert_eq!(system_of(&bridge, 1, "Note one"), json!(format!("Be brief.\n\n{note}")));
-    assert_eq!(ask(&bridge, "two", None, true).status, 200);
-    assert_eq!(system_of(&bridge, 2, "Note two"), json!(note));
+    let gateway =
+        Gateway::start(scenarios.clone(), &["--max-system", "9", "--state-dir", state.to_str().unwrap()], None);
+    assert_eq!(ask(&gateway, "one", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&gateway, 1, "Note one"), json!(format!("Be brief.\n\n{note}")));
+    assert_eq!(ask(&gateway, "two", None, true).status, 200);
+    assert_eq!(system_of(&gateway, 2, "Note two"), json!(note));
     // Without tools there is nothing to run on a client: no note, and no system prompt at all
     // when the client sent none.
-    assert_eq!(ask(&bridge, "three", Some("Be brief."), false).status, 200);
-    assert_eq!(system_of(&bridge, 3, "Note three"), json!("Be brief."));
-    assert_eq!(ask(&bridge, "four", None, false).status, 200);
-    assert_eq!(system_of(&bridge, 4, "Note four"), Value::Null);
+    assert_eq!(ask(&gateway, "three", Some("Be brief."), false).status, 200);
+    assert_eq!(system_of(&gateway, 3, "Note three"), json!("Be brief."));
+    assert_eq!(ask(&gateway, "four", None, false).status, 200);
+    assert_eq!(system_of(&gateway, 4, "Note four"), Value::Null);
     let none = json!({"model": "haiku", "tool_choice": "none", "tools": tools(),
         "messages": [{"role": "system", "content": "Be brief."}, user("Note five")]});
-    assert_eq!(bridge.chat(None, &none).status, 200);
-    assert_eq!(system_of(&bridge, 5, "Note five"), json!("Be brief."));
+    assert_eq!(gateway.chat(None, &none).status, 200);
+    assert_eq!(system_of(&gateway, 5, "Note five"), json!("Be brief."));
     // The Messages route is the same machinery.
     let anthropic = json!({"model": "haiku", "max_tokens": 100, "system": "Be brief.", "messages": [user("Note six")],
         "tools": [{"name": "search_mail", "description": "Search.", "input_schema": {"type": "object"}}]});
-    assert_eq!(messages(bridge.addr, None, &anthropic).status, 200);
-    assert_eq!(system_of(&bridge, 6, "Note six"), json!(format!("Be brief.\n\n{note}")));
+    assert_eq!(messages(gateway.addr, None, &anthropic).status, 200);
+    assert_eq!(system_of(&gateway, 6, "Note six"), json!(format!("Be brief.\n\n{note}")));
     // One byte more of the client's own is over the limit, and the numbers say what the client
-    // sent (9 and 10 bytes), not what the bridge added.
-    let over = ask(&bridge, "seven", Some("Be brief!!"), true);
+    // sent (9 and 10 bytes), not what the gateway added.
+    let over = ask(&gateway, "seven", Some("Be brief!!"), true);
     assert_eq!(over.status, 400, "{}", over.body);
     assert!(over.body.contains("the system prompt is 10 bytes, more than the 9 allowed"), "{}", over.body);
     let start = Instant::now();
-    while !bridge.log().contains("tools=2 images=0 stream=no msgs=2 sys=9 fmt=no") {
-        assert!(start.elapsed() < Duration::from_secs(10), "{}", bridge.log());
+    while !gateway.log().contains("tools=2 images=0 stream=no msgs=2 sys=9 fmt=no") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", gateway.log());
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!bridge.log().contains("Environment section"), "the note is not in the log");
+    assert!(!gateway.log().contains("Environment section"), "the note is not in the log");
 
-    // Switched off while the bridge runs: the next run has none; switched on again, it is back.
-    let admin = kweb_bridge::admin::Client::new(&state).unwrap();
+    // Switched off while the gateway runs: the next run has none; switched on again, it is back.
+    let admin = model_gateway::admin::Client::new(&state).unwrap();
     assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["limits"]["client-note"], true);
     admin.call(json!({"cmd": "set", "name": "client-note", "value": "off"})).unwrap();
     assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["limits"]["client-note"], false);
-    assert_eq!(ask(&bridge, "eight", Some("Be brief."), true).status, 200);
-    assert_eq!(system_of(&bridge, 7, "Note eight"), json!("Be brief."));
+    assert_eq!(ask(&gateway, "eight", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&gateway, 7, "Note eight"), json!("Be brief."));
     assert!(admin.call(json!({"cmd": "set", "name": "client-note", "value": "sometimes"})).is_err());
     admin.call(json!({"cmd": "set", "name": "client-note", "value": "on"})).unwrap();
-    assert_eq!(ask(&bridge, "nine", Some("Be brief."), true).status, 200);
-    assert_eq!(system_of(&bridge, 8, "Note nine"), json!(format!("Be brief.\n\n{note}")));
-    bridge.stop();
+    assert_eq!(ask(&gateway, "nine", Some("Be brief."), true).status, 200);
+    assert_eq!(system_of(&gateway, 8, "Note nine"), json!(format!("Be brief.\n\n{note}")));
+    gateway.stop();
 
     // Off from the start.
     let off_state = unique_dir().join("state");
-    let off = Bridge::start(scenarios, &["--client-note", "off", "--state-dir", off_state.to_str().unwrap()], None);
+    let off = Gateway::start(scenarios, &["--client-note", "off", "--state-dir", off_state.to_str().unwrap()], None);
     assert_eq!(ask(&off, "ten", Some("Be brief."), true).status, 200);
     assert_eq!(system_of(&off, 1, "Note ten"), json!("Be brief."));
     assert_eq!(ask(&off, "eleven", None, true).status, 200);
@@ -2691,15 +2699,15 @@ fn thinking_request(route: &str, marker: &str, extra: &Value) -> (&'static str, 
 
 /// Sends one request on `route` and gives what the CLI it started had in `MAX_THINKING_TOKENS`
 /// (null: the variable was not set).
-fn thinking_of_a_run(bridge: &Bridge, route: &str, extra: Value) -> Value {
+fn thinking_of_a_run(gateway: &Gateway, route: &str, extra: Value) -> Value {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let marker = format!("Think {:04}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
     let (path, body) = thinking_request(route, &marker, &extra);
-    let resp = bridge.request("POST", path, None, Some(&body.to_string()));
+    let resp = gateway.request("POST", path, None, Some(&body.to_string()));
     assert_eq!(resp.status, 200, "{route} {extra}: {}", resp.body);
     let start = Instant::now();
     loop {
-        let records = bridge.records();
+        let records = gateway.records();
         if let Some(r) = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(&marker))) {
             let named = r["env"].as_array().unwrap().iter().any(|e| e == "MAX_THINKING_TOKENS");
             assert_eq!(named, r["max_thinking_tokens"].is_string(), "{r}");
@@ -2712,14 +2720,14 @@ fn thinking_of_a_run(bridge: &Bridge, route: &str, extra: Value) -> Value {
 
 /// `--thinking request` (the default): the Claude CLI gets `MAX_THINKING_TOKENS=0` unless the
 /// request asks for thinking, on every route; `--thinking always` never sets it; the switch
-/// can be changed while the bridge runs.
+/// can be changed while the gateway runs.
 #[test]
 fn thinking_follows_the_request_on_every_route() {
     let scenarios = script(json!([{"when": "Think", "steps": [{"text": "ok"}]}]));
     let (off, unset) = (json!("0"), Value::Null);
     let state = unique_dir().join("state");
-    let bridge = Bridge::start(scenarios.clone(), &["--state-dir", state.to_str().unwrap()], None);
-    let run = |route: &str, extra: Value| thinking_of_a_run(&bridge, route, extra);
+    let gateway = Gateway::start(scenarios.clone(), &["--state-dir", state.to_str().unwrap()], None);
+    let run = |route: &str, extra: Value| thinking_of_a_run(&gateway, route, extra);
 
     // A request that says nothing about thinking or effort: off, on each route.
     for route in ["chat", "messages", "responses", "completions"] {
@@ -2754,8 +2762,8 @@ fn thinking_follows_the_request_on_every_route() {
     // The OpenAI routes have no such field: one sent there says nothing.
     assert_eq!(run("chat", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}})), off);
 
-    // Changed while the bridge runs: the next run follows it.
-    let admin = kweb_bridge::admin::Client::new(&state).unwrap();
+    // Changed while the gateway runs: the next run follows it.
+    let admin = model_gateway::admin::Client::new(&state).unwrap();
     let status = admin.call(json!({"cmd": "status"})).unwrap();
     assert_eq!(status["limits"]["thinking"], "request");
     assert!(status["live_limits"].as_array().unwrap().contains(&json!("thinking")));
@@ -2765,12 +2773,12 @@ fn thinking_follows_the_request_on_every_route() {
     assert!(admin.call(json!({"cmd": "set", "name": "thinking", "value": "never"})).is_err());
     admin.call(json!({"cmd": "set", "name": "thinking", "value": "request"})).unwrap();
     assert_eq!(run("chat", json!({})), off);
-    bridge.assert_no_cli_left();
-    bridge.stop();
+    gateway.assert_no_cli_left();
+    gateway.stop();
 
-    // The bridge's own --effort, whatever its level, asks for thinking where the request names no
+    // The gateway's own --effort, whatever its level, asks for thinking where the request names no
     // effort; a request's own low effort and a disabled `thinking` still switch it off.
-    let with_effort = Bridge::start(scenarios.clone(), &["--effort", "low"], None);
+    let with_effort = Gateway::start(scenarios.clone(), &["--effort", "low"], None);
     for route in ["chat", "messages", "responses", "completions"] {
         assert_eq!(thinking_of_a_run(&with_effort, route, json!({})), unset, "{route}");
     }
@@ -2779,7 +2787,7 @@ fn thinking_follows_the_request_on_every_route() {
     with_effort.stop();
 
     // --thinking always: the variable is never set, whatever the request says.
-    let always = Bridge::start(scenarios, &["--thinking", "always"], None);
+    let always = Gateway::start(scenarios, &["--thinking", "always"], None);
     for route in ["chat", "messages", "responses", "completions"] {
         assert_eq!(thinking_of_a_run(&always, route, json!({})), unset, "{route}");
     }
@@ -2792,43 +2800,46 @@ fn thinking_follows_the_request_on_every_route() {
     assert!(code != Some(0) && said.contains("--thinking is request or always"), "{said}");
 }
 
-/// Without a key the bridge is for this machine's own programs: a request a web page made (it
+/// Without a key the gateway is for this machine's own programs: a request a web page made (it
 /// carries the page's `Origin`) and one that names another host (a name pointed at this machine)
 /// start nothing. With a key, both are ordinary requests.
 #[test]
-fn a_keyless_bridge_refuses_web_pages_and_foreign_hosts() {
-    let bridge = Bridge::start(plain_script(), &["--cors-origin", "https://chat.example.org"], None);
+fn a_keyless_gateway_refuses_web_pages_and_foreign_hosts() {
+    let gateway = Gateway::start(plain_script(), &["--cors-origin", "https://chat.example.org"], None);
     let body = json!({"model": "haiku", "messages": [user("Say hello")]}).to_string();
-    let post = |headers: &str| request_with(bridge.addr, "POST", "/v1/chat/completions", headers, Some(&body));
+    let post = |headers: &str| request_with(gateway.addr, "POST", "/v1/chat/completions", headers, Some(&body));
     // A page's simple request: no preflight, a body of any type, the page's origin.
     let page = post("Origin: https://evil.example.com\r\n");
     assert_eq!(page.status, 403, "{}", page.body);
-    assert_eq!(page.json()["error"]["message"], "this web origin may not use the bridge (see --cors-origin)");
+    assert_eq!(page.json()["error"]["message"], "this web origin may not use the gateway (see --cors-origin)");
     assert_eq!(header(&page, "x-should-retry"), Some("false"));
     assert!(!page.head.to_ascii_lowercase().contains("access-control-allow-origin"));
     assert_eq!(post("Origin: null\r\n").status, 403);
-    assert_eq!(request_with(bridge.addr, "GET", "/v1/models", "Origin: http://evil.example.com\r\n", None).status, 403);
+    assert_eq!(
+        request_with(gateway.addr, "GET", "/v1/models", "Origin: http://evil.example.com\r\n", None).status,
+        403
+    );
     // A name that was pointed at this machine, with and without a port.
     for host in ["evil.example.com", "evil.example.com:18090", "192.0.2.7:18090", "localhost.evil.example.com"] {
         let rebound = post(&format!("Host: {host}\r\n"));
         assert_eq!(rebound.status, 403, "{host}");
         assert_eq!(rebound.json()["error"]["message"], "the request's Host header does not name this machine");
     }
-    assert!(bridge.records().is_empty(), "nothing ran");
+    assert!(gateway.records().is_empty(), "nothing ran");
     // This machine's own names, a listed origin, and the health routes for anyone.
-    let port = bridge.addr.port();
+    let port = gateway.addr.port();
     for host in [format!("localhost:{port}"), "LOCALHOST".into(), format!("127.0.0.1:{port}"), "[::1]".into()] {
-        assert_eq!(request_with(bridge.addr, "GET", "/v1/models", &format!("Host: {host}\r\n"), None).status, 200);
+        assert_eq!(request_with(gateway.addr, "GET", "/v1/models", &format!("Host: {host}\r\n"), None).status, 200);
     }
-    assert_eq!(request_with(bridge.addr, "GET", "/health", "Host: evil.example.com\r\n", None).status, 204);
+    assert_eq!(request_with(gateway.addr, "GET", "/health", "Host: evil.example.com\r\n", None).status, 204);
     let listed = post("Origin: https://chat.example.org\r\n");
     assert_eq!(listed.status, 200, "{}", listed.body);
-    assert_eq!(bridge.wait_records(1).len(), 1);
+    assert_eq!(gateway.wait_records(1).len(), 1);
 
     // With a key the key decides, as before.
-    let keyed = Bridge::start(plain_script(), &[], Some(KEY));
+    let keyed = Gateway::start(plain_script(), &[], Some(KEY));
     let headers =
-        format!("Host: bridge.example.org\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {KEY}\r\n");
+        format!("Host: gateway.example.org\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {KEY}\r\n");
     assert_eq!(request_with(keyed.addr, "GET", "/v1/models", &headers, None).status, 200);
 }
 
@@ -2837,29 +2848,29 @@ fn a_keyless_bridge_refuses_web_pages_and_foreign_hosts() {
 /// a new run's CLI from reaching it.
 #[test]
 fn held_connections_on_the_tool_endpoint_do_not_shut_out_a_run() {
-    let bridge = tool_bridge(&[]);
-    let log = bridge.log();
+    let gateway = tool_gateway(&[]);
+    let log = gateway.log();
     let port = log.split("tool endpoint on 127.0.0.1:").nth(1).and_then(|rest| rest.split(' ').next()).unwrap();
     let endpoint: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let held: Vec<std::net::TcpStream> = (0..100).map(|_| std::net::TcpStream::connect(endpoint).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(300));
     let first = vec![user("Find my invoices")];
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
     assert_eq!(resp.status, 200, "{}", resp.body);
     let calls = calls_of_whole(&resp.json());
     assert_eq!(calls.len(), 2, "{}", resp.body);
-    let resp = bridge.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
+    let resp = gateway.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
-    assert_eq!(bridge.records()[0]["handshake"], json!([200, 200, 202, 405]));
+    assert_eq!(gateway.records()[0]["handshake"], json!([200, 200, 202, 405]));
     drop(held);
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
 /// A body that is small in bytes and huge once parsed (nothing but short values) is refused
 /// with its numbers before anything is built from it.
 #[test]
 fn a_body_of_many_short_values_gets_413() {
-    let bridge = Bridge::start(plain_script(), &[], None);
+    let gateway = Gateway::start(plain_script(), &[], None);
     let body = format!(
         r#"{{"model":"haiku","messages":[{{"role":"user","content":"Say hello"}}],"x":[{}0]}}"#,
         "0,".repeat(250_000)
@@ -2867,14 +2878,14 @@ fn a_body_of_many_short_values_gets_413() {
     for path in
         ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/v1/messages/count_tokens"]
     {
-        let resp = bridge.request("POST", path, None, Some(&body));
+        let resp = gateway.request("POST", path, None, Some(&body));
         assert_eq!(resp.status, 413, "{path}: {}", resp.body);
         assert!(resp.body.contains("more than the 196608 a request may hold (--max-body)"), "{}", resp.body);
         assert_eq!(header(&resp, "x-should-retry"), Some("false"));
     }
-    assert!(bridge.log().contains("refused: the request's JSON holds about 250"), "{}", bridge.log());
-    assert!(bridge.records().is_empty());
-    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
+    assert!(gateway.log().contains("refused: the request's JSON holds about 250"), "{}", gateway.log());
+    assert!(gateway.records().is_empty());
+    assert_eq!(gateway.chat(None, &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
 }
 
 /// A run the operator cancels tells its client so, whole or streamed, in a sentence of its own
@@ -2882,8 +2893,8 @@ fn a_body_of_many_short_values_gets_413() {
 #[test]
 fn a_cancelled_run_says_so_and_is_not_to_be_retried() {
     let steps = json!([{"text": "busy"}, {"hang_ms": 30000}]);
-    let bridge = Bridge::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
-    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    let gateway = Gateway::start(script(json!([{"when": "hang", "steps": steps}])), &[], None);
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
     let cancel_the_run = || {
         let start = Instant::now();
         loop {
@@ -2900,63 +2911,63 @@ fn a_cancelled_run_says_so_and_is_not_to_be_retried() {
     };
     let sentence = "the run was cancelled by the operator";
     std::thread::scope(|scope| {
-        let whole = scope.spawn(|| bridge.chat(None, &json!({"model": "haiku", "messages": [user("hang")]})));
+        let whole = scope.spawn(|| gateway.chat(None, &json!({"model": "haiku", "messages": [user("hang")]})));
         cancel_the_run();
         let whole = whole.join().unwrap();
         assert_eq!(whole.status, 502, "{}", whole.body);
         assert_eq!(whole.json()["error"]["message"], sentence);
         assert_eq!(header(&whole, "x-should-retry"), Some("false"));
     });
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     let body = json!({"model": "haiku", "max_tokens": 100, "messages": [user("hang")]});
     std::thread::scope(|scope| {
-        let whole = scope.spawn(|| messages(bridge.addr, None, &body));
+        let whole = scope.spawn(|| messages(gateway.addr, None, &body));
         cancel_the_run();
         let whole = whole.join().unwrap();
         assert_eq!((whole.status, header(&whole, "x-should-retry")), (502, Some("false")), "{}", whole.body);
         assert_eq!(whole.json()["error"], json!({"type": "api_error", "message": sentence}));
     });
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     let body = json!({"model": "haiku", "stream": true, "messages": [user("hang")]});
     std::thread::scope(|scope| {
-        let streamed = scope.spawn(|| bridge.chat(None, &body));
+        let streamed = scope.spawn(|| gateway.chat(None, &body));
         cancel_the_run();
         let streamed = read_sse(&streamed.join().unwrap().body);
         assert_eq!(streamed.error.as_deref(), Some(sentence));
     });
     // Three runs in all, each ended by the cancel: nothing was started again.
     let start = Instant::now();
-    while bridge.log().matches("run ended: cancelled by the operator").count() < 3 {
-        assert!(start.elapsed() < Duration::from_secs(15), "{}", bridge.log());
+    while gateway.log().matches("run ended: cancelled by the operator").count() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(15), "{}", gateway.log());
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(bridge.log().matches("run ended:").count(), 3, "{}", bridge.log());
+    assert_eq!(gateway.log().matches("run ended:").count(), 3, "{}", gateway.log());
     assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["runs"], json!([]));
 }
 
-/// `followup-timeout` changed while the bridge runs reaches the CLI of the next run: its own
-/// limit for a tool call stays 15 s above the bridge's, so a longer wait is not cut by the CLI.
+/// `followup-timeout` changed while the gateway runs reaches the CLI of the next run: its own
+/// limit for a tool call stays 15 s above the gateway's, so a longer wait is not cut by the CLI.
 #[test]
 fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
-    let bridge = Bridge::start(plain_script(), &["--followup-timeout", "100"], None);
+    let gateway = Gateway::start(plain_script(), &["--followup-timeout", "100"], None);
     let hello = json!({"model": "haiku", "messages": [user("Say hello")]});
-    let timeouts = |bridge: &Bridge| {
+    let timeouts = |gateway: &Gateway| {
         let mut seen: Vec<String> =
-            bridge.records().iter().map(|r| r["mcp_tool_timeout"].as_str().unwrap().to_string()).collect();
+            gateway.records().iter().map(|r| r["mcp_tool_timeout"].as_str().unwrap().to_string()).collect();
         seen.sort();
         seen
     };
-    assert_eq!(bridge.chat(None, &hello).status, 200);
-    bridge.assert_no_cli_left();
-    assert_eq!(timeouts(&bridge), ["115000"]);
-    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    assert_eq!(gateway.chat(None, &hello).status, 200);
+    gateway.assert_no_cli_left();
+    assert_eq!(timeouts(&gateway), ["115000"]);
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
     admin.call(json!({"cmd": "set", "name": "followup-timeout", "value": "7200"})).unwrap();
-    assert_eq!(bridge.chat(None, &hello).status, 200);
-    bridge.assert_no_cli_left();
+    assert_eq!(gateway.chat(None, &hello).status, 200);
+    gateway.assert_no_cli_left();
     // (One record when the second CLI got the first one's process id.)
-    assert_eq!(timeouts(&bridge).last().map(String::as_str), Some("7215000"));
-    assert!(bridge.records().iter().all(|r| r["env"]
+    assert_eq!(timeouts(&gateway).last().map(String::as_str), Some("7215000"));
+    assert!(gateway.records().iter().all(|r| r["env"]
         .as_array()
         .unwrap()
         .iter()
@@ -2971,31 +2982,31 @@ fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
 #[test]
 fn wrong_keys_under_ever_new_client_addresses_reach_the_proxys_own_ceiling() {
     let args = ["--auth-failures", "1", "--lockout", "4", "--trusted-proxy", "127.0.0.1"];
-    let bridge = Bridge::start(plain_script(), &args, Some(KEY));
+    let gateway = Gateway::start(plain_script(), &args, Some(KEY));
     // Under the ceiling, a right key through the proxy is let in, and does not start the count anew.
     std::thread::scope(|scope| {
         for n in 0..19 {
-            let bridge = &bridge;
+            let gateway = &gateway;
             scope.spawn(move || {
-                assert_eq!(via_proxy(bridge, "/v1/models", Some("wrong"), &format!("203.0.113.{n}")).status, 401)
+                assert_eq!(via_proxy(gateway, "/v1/models", Some("wrong"), &format!("203.0.113.{n}")).status, 401)
             });
         }
     });
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
-    assert!(!bridge.log().contains("a trusted proxy was locked out"));
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+    assert!(!gateway.log().contains("a trusted proxy was locked out"));
     // The twentieth wrong key, again from an address never seen: the proxy is shut.
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some("wrong"), "203.0.113.200").status, 401);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some("wrong"), "203.0.113.200").status, 401);
     let locked_at = Instant::now();
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 401);
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.99").status, 401);
-    assert_eq!(bridge.request("GET", "/v1/models", Some(KEY), None).status, 401, "the proxy without a header too");
-    assert_eq!(bridge.log().matches("a trusted proxy was locked out").count(), 1, "{}", bridge.log());
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), "198.51.100.7").status, 401);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), "198.51.100.99").status, 401);
+    assert_eq!(gateway.request("GET", "/v1/models", Some(KEY), None).status, 401, "the proxy without a header too");
+    assert_eq!(gateway.log().matches("a trusted proxy was locked out").count(), 1, "{}", gateway.log());
     // The health routes are not behind the key. After the lockout the door is open again.
-    assert_eq!(bridge.request("GET", "/health", None, None).status, 204);
+    assert_eq!(gateway.request("GET", "/health", None, None).status, 204);
     while locked_at.elapsed() < Duration::from_millis(4300) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(via_proxy(&bridge, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
+    assert_eq!(via_proxy(&gateway, "/v1/models", Some(KEY), "198.51.100.7").status, 200);
 }
 
 /// A lone message that begins with `/` would be a command of the CLI's own (`/cost` answers with
@@ -3003,7 +3014,7 @@ fn wrong_keys_under_ever_new_client_addresses_reach_the_proxys_own_ceiling() {
 /// every route, and any other message exactly as it was sent.
 #[test]
 fn a_message_that_begins_with_a_slash_reaches_the_cli_as_a_message() {
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "/cost", "steps": [{"text": "one"}]},
             {"when": "/status", "steps": [{"text": "two"}]},
@@ -3014,60 +3025,60 @@ fn a_message_that_begins_with_a_slash_reaches_the_cli_as_a_message() {
         None,
     );
     let prompt_of = |answer: &str, n: usize| {
-        let records = bridge.wait_records(n);
+        let records = gateway.wait_records(n);
         let record = records.iter().find(|r| r["prompt"].as_str().is_some_and(|p| p.contains(answer)));
         record.unwrap_or_else(|| panic!("no run for {answer}"))["prompt"].as_str().unwrap().to_string()
     };
-    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("/cost")]})).status, 200);
+    assert_eq!(gateway.chat(None, &json!({"model": "haiku", "messages": [user("/cost")]})).status, 200);
     assert_eq!(prompt_of("/cost", 1), "\n/cost");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     let body = json!({"model": "haiku", "max_tokens": 50, "system": "S", "messages": [user("/status now")]});
-    assert_eq!(messages(bridge.addr, None, &body).status, 200);
+    assert_eq!(messages(gateway.addr, None, &body).status, 200);
     assert_eq!(prompt_of("/status", 2), "\n/status now");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     let body = json!({"model": "haiku", "input": "/help"}).to_string();
-    assert_eq!(bridge.request("POST", "/v1/responses", None, Some(&body)).status, 200);
+    assert_eq!(gateway.request("POST", "/v1/responses", None, Some(&body)).status, 200);
     assert_eq!(prompt_of("/help", 3), "\n/help");
-    bridge.assert_no_cli_left();
-    assert_eq!(bridge.chat(None, &json!({"model": "haiku", "messages": [user("plain words /cost")]})).status, 200);
-    assert!(bridge.records().iter().any(|r| r["prompt"] == "plain words /cost"));
+    gateway.assert_no_cli_left();
+    assert_eq!(gateway.chat(None, &json!({"model": "haiku", "messages": [user("plain words /cost")]})).status, 200);
+    assert!(gateway.records().iter().any(|r| r["prompt"] == "plain words /cost"));
 }
 
-/// While the bridge is draining, a request that would end a waiting run and go on in a fresh
+/// While the gateway is draining, a request that would end a waiting run and go on in a fresh
 /// one (the user's words after the tool results) is refused before the waiting run is touched:
 /// the run still waits, and its results continue it.
 #[test]
-fn a_draining_bridge_refuses_a_new_turn_without_ending_the_waiting_run() {
-    let bridge = tool_bridge(&[]);
-    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+fn a_draining_gateway_refuses_a_new_turn_without_ending_the_waiting_run() {
+    let gateway = tool_gateway(&[]);
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
     let first = vec![user("Find my invoices")];
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
     let calls = calls_of_whole(&resp.json());
     assert_eq!(calls.len(), 2, "{}", resp.body);
     admin.call(json!({"cmd": "drain", "on": true})).unwrap();
     let plain = follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false);
     let mut new_turn = plain.clone();
     new_turn["messages"].as_array_mut().unwrap().push(user("And now something else"));
-    let refused = bridge.chat(None, &new_turn);
+    let refused = gateway.chat(None, &new_turn);
     assert_eq!(refused.status, 503, "{}", refused.body);
     assert_eq!(refused.json()["error"]["code"], "draining");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["parked"], 1, "the run still waits");
-    assert!(!bridge.log().contains("run ended:"), "{}", bridge.log());
+    assert!(!gateway.log().contains("run ended:"), "{}", gateway.log());
     // Draining or not, the results themselves continue it.
-    let resp = bridge.chat(None, &plain);
+    let resp = gateway.chat(None, &plain);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
 }
 
-/// A tool call whose arguments the bridge cannot read (over 1 MiB, or not a JSON object) ends
+/// A tool call whose arguments the gateway cannot read (over 1 MiB, or not a JSON object) ends
 /// the answer with an error. It never reaches the client as a call with empty arguments, which
 /// would be a valid call the model did not make.
 #[test]
 fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
     let huge = "x".repeat(1_100_000);
-    let bridge = Bridge::start(
+    let gateway = Gateway::start(
         script(json!([
             {"when": "too large", "steps": [{"text": "Looking. "}, {"tools": [{"name": "search_mail", "input": {"query": huge}}]}]},
             {"when": "not an object", "steps": [{"tools": [{"name": "list_folders", "input": {}}, {"name": "search_mail", "input": [1, 2]}]}]},
@@ -3078,7 +3089,7 @@ fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
     );
     let sentence = "the model made a tool call whose arguments are too large or not a JSON object";
     let ask = |words: &str, stream: bool| {
-        bridge.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(words)], "tools": tools()}))
+        gateway.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(words)], "tools": tools()}))
     };
     for words in ["too large", "not an object"] {
         let whole = ask(words, false);
@@ -3089,8 +3100,8 @@ fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
         assert_eq!(streamed.error.as_deref(), Some(sentence), "{words}");
         assert!(streamed.calls.is_empty() && streamed.finish.is_none(), "{words}: no call went out");
     }
-    bridge.assert_no_cli_left();
-    assert!(bridge.log().contains("run ended: a tool limit was exceeded"));
+    gateway.assert_no_cli_left();
+    assert!(gateway.log().contains("run ended: a tool limit was exceeded"));
     // Just under the size the call goes out whole.
     let fine = ask("large but fine", false);
     let calls = calls_of_whole(&fine.json());
@@ -3098,15 +3109,15 @@ fn a_tool_call_with_unreadable_arguments_is_an_error_not_an_empty_call() {
     assert_eq!(calls[0].2.len(), r#"{"query":""}"#.len() + 900_000);
 }
 
-/// The panel's self-test never ends a client's waiting run to get a slot, also on a bridge
+/// The panel's self-test never ends a client's waiting run to get a slot, also on a gateway
 /// without a key (where it once counted as the same client): with every slot taken it fails,
 /// and the run that waits is continued by its results afterwards.
 #[test]
 fn the_self_test_does_not_end_a_clients_waiting_run() {
-    let bridge = tool_bridge(&["--max-runs", "1"]);
-    let admin = kweb_bridge::admin::Client::new(&bridge.dir.join("state")).unwrap();
+    let gateway = tool_gateway(&["--max-runs", "1"]);
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
     let first = vec![user("Find my invoices")];
-    let resp = bridge.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
+    let resp = gateway.chat(None, &json!({"model": "haiku", "messages": first, "tools": tools()}));
     let calls = calls_of_whole(&resp.json());
     assert_eq!(calls.len(), 2, "{}", resp.body);
     for kind in ["text", "tools"] {
@@ -3115,10 +3126,10 @@ fn the_self_test_does_not_end_a_clients_waiting_run() {
         assert_eq!(test["why"], "the run could not start (Busy)");
     }
     assert_eq!(admin.call(json!({"cmd": "status"})).unwrap()["parked"], 1);
-    assert!(!bridge.log().contains("run ended:"), "{}", bridge.log());
-    let resp = bridge.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
+    assert!(!gateway.log().contains("run ended:"), "{}", gateway.log());
+    let resp = gateway.chat(None, &follow_up(&first, &calls, &[(0, "2 invoices"), (1, "Inbox")], false));
     assert_eq!(resp.json()["choices"][0]["message"]["content"], "search_mail=2 invoices;list_folders=Inbox;");
-    bridge.assert_no_cli_left();
+    gateway.assert_no_cli_left();
     // With a slot free it runs as before (the fake CLI answers something else, so it fails on the answer).
     let test = admin.call(json!({"cmd": "selftest", "kind": "text"})).unwrap();
     assert_eq!(test["why"], "the answer was not the word asked for", "{test}");

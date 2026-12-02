@@ -1,9 +1,9 @@
-//! The operator's commands: `kweb-bridge status`, `usage`, `keys ...` and `tui`.
+//! The operator's commands: `model-gateway status`, `usage`, `keys ...` and `tui`.
 //!
-//! `status` asks the running bridge over the admin channel. `keys` works on the keys file
-//! directly (a running bridge reads it again within seconds, and is asked to at once when it
-//! answers), so keys can be made before the bridge first starts. `usage` asks the running
-//! bridge and reads the usage file when none runs.
+//! `status` asks the running gateway over the admin channel. `keys` works on the keys file
+//! directly (a running gateway reads it again within seconds, and is asked to at once when it
+//! answers), so keys can be made before the gateway first starts. `usage` asks the running
+//! gateway and reads the usage file when none runs.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -103,18 +103,18 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("kweb-bridge: {message}");
+            eprintln!("model-gateway: {message}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// `kweb-bridge check`: the config the options make, with no secret in it.
+/// `model-gateway check`: the config the options make, with no secret in it.
 pub fn check_text(c: &crate::config::Config) -> String {
     let l = &c.limits;
     let credential = match &c.credential {
-        Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the bridge",
-        Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the bridge",
+        Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the gateway",
+        Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the gateway",
         None => "the CLI's own login of this user",
     };
     let keys = match (&c.keys_path, c.keys.len()) {
@@ -206,7 +206,7 @@ pub fn status_text(v: &Value) -> String {
     let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
     let mut out = format!(
-        "kweb-bridge {} (pid {}), up {}, {}\n",
+        "model-gateway {} (pid {}), up {}, {}\n",
         s("/version"),
         n("/pid"),
         duration(n("/stats/uptime_secs")),
@@ -244,7 +244,7 @@ pub fn status_text(v: &Value) -> String {
     }
     for run in v["runs"].as_array().into_iter().flatten() {
         let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();
-        // The request that started it, in numbers (a bridge older than these fields sends none).
+        // The request that started it, in numbers (a gateway older than these fields sends none).
         let facts = match (run["tools"].as_u64(), run["msgs"].as_u64()) {
             (Some(tools), Some(msgs)) => {
                 let yes = |name: &str| if run[name] == true { "yes" } else { "no" };
@@ -296,9 +296,9 @@ pub fn public_text(p: &Value) -> String {
     }
 }
 
-/// `kweb-bridge public [status|on|off] [--cancel]`: the tunnel switch. A running bridge is asked
+/// `model-gateway public [status|on|off] [--cancel]`: the tunnel switch. A running gateway is asked
 /// over the admin channel and switches at once. When none runs, the file in the state directory
-/// is read or written (under the lock a running bridge would hold), for the next start.
+/// is read or written (under the lock a running gateway would hold), for the next start.
 fn public(o: &Opts) -> Result<String, String> {
     let dir = o.state_dir()?;
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
@@ -325,9 +325,9 @@ fn public(o: &Opts) -> Result<String, String> {
             Ok(text)
         }
         Err(_) => {
-            // No bridge answers. If one holds the directory all the same, the file is its own.
-            let _lock = keys::lock_file(&dir.join("bridge.lock"), None)?.ok_or(
-                "a bridge is running with this state directory but does not answer on its admin channel; \
+            // No gateway answers. If one holds the directory all the same, the file is its own.
+            let _lock = keys::lock_file(&dir.join("gateway.lock"), None)?.ok_or(
+                "a gateway is running with this state directory but does not answer on its admin channel; \
                  nothing was changed",
             )?;
             let path = dir.join(crate::public::FILE);
@@ -345,9 +345,9 @@ fn public(o: &Opts) -> Result<String, String> {
                 return Ok(format!("{:#}\n", json!({"on": on, "running": false})));
             }
             let word = if on { "ON" } else { "OFF" };
-            let cancel = if o.cancel { "No bridge runs, so there are no runs to cancel.\n" } else { "" };
+            let cancel = if o.cancel { "No gateway runs, so there are no runs to cancel.\n" } else { "" };
             Ok(format!(
-                "tunnel: {word}{broken}\nNo bridge answers; this is the state the next start takes from {}.\n{cancel}",
+                "tunnel: {word}{broken}\nNo gateway answers; this is the state the next start takes from {}.\n{cancel}",
                 path.display()
             ))
         }
@@ -359,7 +359,7 @@ fn status(o: &Opts) -> Result<String, String> {
     Ok(if o.json { format!("{v:#}\n") } else { status_text(&v) })
 }
 
-/// The usage of the running bridge, or of the file when none runs.
+/// The usage of the running gateway, or of the file when none runs.
 pub fn usage_value(state_dir: &std::path::Path, days: usize) -> (Value, bool) {
     if let Ok(v) = Client::new(state_dir).and_then(|c| c.call(json!({"cmd": "usage", "days": days}))) {
         return (v["usage"].clone(), true);
@@ -408,7 +408,7 @@ fn usage(o: &Opts) -> Result<String, String> {
     if o.json {
         return Ok(format!("{u:#}\n"));
     }
-    let from = if live { "from the running bridge" } else { "from the usage file (no bridge answers)" };
+    let from = if live { "from the running gateway" } else { "from the usage file (no gateway answers)" };
     Ok(format!("usage {from}\n{}", usage_text(&u)))
 }
 
@@ -439,18 +439,18 @@ pub fn key_line(k: &KeyRecord) -> String {
     )
 }
 
-/// Asks a running bridge to read the keys file now; quiet when none runs.
-fn tell_bridge(o: &Opts) -> &'static str {
+/// Asks a running gateway to read the keys file now; quiet when none runs.
+fn tell_gateway(o: &Opts) -> &'static str {
     let Ok(dir) = o.state_dir() else { return "" };
     match Client::new(&dir).and_then(|c| c.call(json!({"cmd": "reload"}))) {
-        Ok(_) => "The running bridge has read the keys file again.\n",
-        Err(_) => "No bridge answered; a running one reads the keys file again within seconds.\n",
+        Ok(_) => "The running gateway has read the keys file again.\n",
+        Err(_) => "No gateway answered; a running one reads the keys file again within seconds.\n",
     }
 }
 
 fn shown_once(key: &crate::secret::Secret, label: &str, path: &std::path::Path) -> String {
     format!(
-        "{}\n\nThis is the key for \"{label}\". It is shown only now and kept only as a hash in\n{}.\nStart the bridge with --keys {} to use it.\n",
+        "{}\n\nThis is the key for \"{label}\". It is shown only now and kept only as a hash in\n{}.\nStart the gateway with --keys {} to use it.\n",
         key.expose(),
         path.display(),
         path.display()
@@ -515,7 +515,7 @@ fn keys(o: &Opts) -> Result<String, String> {
         ["new", label] => {
             let options = key_options(o)?;
             let (key, _) = keys::update(&path, |file| file.generate(label, options))?;
-            Ok(shown_once(&key, label, &path) + tell_bridge(o))
+            Ok(shown_once(&key, label, &path) + tell_gateway(o))
         }
         ["revoke", name] => {
             no_key_options(o, false)?;
@@ -524,7 +524,7 @@ fn keys(o: &Opts) -> Result<String, String> {
                 "revoked {} ({}); its runs go on, its next request is refused\n{}",
                 record.label,
                 record.id,
-                tell_bridge(o)
+                tell_gateway(o)
             ))
         }
         ["rotate", name] => {
@@ -535,12 +535,12 @@ fn keys(o: &Opts) -> Result<String, String> {
                 Some(e) => format!("The new key expires {}.\n", date(e)),
                 None => String::new(),
             };
-            Ok(shown_once(&key, &record.label, &path) + "The old key is revoked.\n" + &until + tell_bridge(o))
+            Ok(shown_once(&key, &record.label, &path) + "The old key is revoked.\n" + &until + tell_gateway(o))
         }
         ["prune"] => {
             no_key_options(o, false)?;
             let removed = keys::update(&path, |file| Ok(file.prune()))?;
-            Ok(format!("removed {removed} revoked keys from {}\n{}", path.display(), tell_bridge(o)))
+            Ok(format!("removed {removed} revoked keys from {}\n{}", path.display(), tell_gateway(o)))
         }
         _ => {
             Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id> [--expires <days>], prune".into())
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn keys_commands_work_on_the_file() {
-        let dir = std::env::temp_dir().join(format!("kweb-ctl-{}", crate::secret::random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("gateway-ctl-{}", crate::secret::random_hex(6).unwrap()));
         let keys = dir.join("keys.json");
         let state = dir.join("state");
         let base = |words: &[&str]| {
@@ -593,7 +593,7 @@ mod tests {
         let made = super::keys(&base(&["new", "phone", "--max-runs", "1"])).unwrap();
         let key = made.lines().next().unwrap().to_string();
         assert!(key.starts_with("kweb_"));
-        assert!(made.contains("No bridge answered"));
+        assert!(made.contains("No gateway answered"));
         let file = KeyFile::load(&keys).unwrap();
         assert!(matches!(file.check(key.as_bytes(), crate::keys::now()), crate::keys::Check::Valid(_)));
         let list = super::keys(&base(&["list"])).unwrap();
@@ -614,10 +614,10 @@ mod tests {
         // Three keys of that label were revoked by now; pruning takes them out.
         assert!(super::keys(&base(&["prune"])).unwrap().starts_with("removed 3 revoked keys"));
         assert!(super::keys(&base(&["list"])).unwrap().starts_with("no keys in"));
-        assert!(super::keys(&base(&["new", "key-file"])).is_err(), "one of the bridge's own names");
+        assert!(super::keys(&base(&["new", "key-file"])).is_err(), "one of the gateway's own names");
         assert!(super::keys(&base(&["new", "x", "--routes", "admin"])).is_err());
         assert!(super::keys(&base(&["frobnicate"])).is_err());
-        // Usage with no bridge reads the (missing) file: zeros.
+        // Usage with no gateway reads the (missing) file: zeros.
         let (u, live) = usage_value(&state, 7);
         assert!(!live);
         assert_eq!(u["total"]["requests"], 0);
@@ -626,8 +626,8 @@ mod tests {
     }
 
     #[test]
-    fn the_tunnel_switch_works_on_the_file_when_no_bridge_runs() {
-        let dir = std::env::temp_dir().join(format!("kweb-ctl-public-{}", crate::secret::random_hex(6).unwrap()));
+    fn the_tunnel_switch_works_on_the_file_when_no_gateway_runs() {
+        let dir = std::env::temp_dir().join(format!("gateway-ctl-public-{}", crate::secret::random_hex(6).unwrap()));
         let base = |words: &[&str]| {
             let mut o = opts(words);
             o.state_dir = Some(dir.clone());
@@ -635,7 +635,7 @@ mod tests {
         };
         // Nothing yet: on.
         let status = super::public(&base(&[])).unwrap();
-        assert!(status.starts_with("tunnel: ON\n") && status.contains("No bridge answers"), "{status}");
+        assert!(status.starts_with("tunnel: ON\n") && status.contains("No gateway answers"), "{status}");
         assert!(!dir.join(crate::public::FILE).exists(), "asking writes nothing");
         // Off is written for the next start, and read back.
         let off = super::public(&base(&["off", "--cancel"])).unwrap();
@@ -661,8 +661,8 @@ mod tests {
         assert!(super::public(&base(&["on", "--cancel"])).unwrap_err().contains("public off"));
         assert!(super::public(&base(&["maybe"])).is_err());
         assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Err(crate::public::Unreadable));
-        // A bridge that holds the directory but does not answer: its file is left alone.
-        let held = keys::lock_file(&dir.join("bridge.lock"), None).unwrap().unwrap();
+        // A gateway that holds the directory but does not answer: its file is left alone.
+        let held = keys::lock_file(&dir.join("gateway.lock"), None).unwrap().unwrap();
         assert!(super::public(&base(&["on"])).unwrap_err().contains("nothing was changed"));
         assert_eq!(crate::public::read(&dir.join(crate::public::FILE)), Err(crate::public::Unreadable));
         drop(held);

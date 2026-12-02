@@ -1,10 +1,10 @@
 //! Starting the Claude CLI safely: its arguments, its scrubbed environment and its directory.
 //!
 //! The safety design of `dev/claude_bridge.py` is kept: every built-in tool off (`--tools ""`),
-//! MCP servers only from the bridge's own config (or none), no setting sources, no session
+//! MCP servers only from the gateway's own config (or none), no setting sources, no session
 //! persistence, an empty temporary working directory, the conversation on standard input and
 //! never on the command line. Added here: the environment starts empty, and the per-run MCP
-//! secret travels in a file that only the bridge's user can read, never on the command line.
+//! secret travels in a file that only the gateway's user can read, never on the command line.
 
 use std::ffi::OsString;
 use std::io;
@@ -24,7 +24,7 @@ pub enum SystemArg<'a> {
     File(&'a Path),
 }
 
-/// The CLI's arguments. `mcp_config` is the bridge's own MCP config file, when the run has tools.
+/// The CLI's arguments. `mcp_config` is the gateway's own MCP config file, when the run has tools.
 /// `effort` reaches the command line only when it is one of [`EFFORTS`]. `stream_json`: the
 /// prompt comes as one stream-json user message (it holds images), not as plain text.
 pub fn arguments(
@@ -78,7 +78,7 @@ pub fn arguments(
     args
 }
 
-/// Variables the CLI may see, when the bridge has them: the search path, the home and temporary
+/// Variables the CLI may see, when the gateway has them: the search path, the home and temporary
 /// directories, the locale, and what the CLI needs to find its login on each system.
 pub(crate) const PASSED_ON: &[&str] = &[
     "PATH",
@@ -113,13 +113,13 @@ pub(crate) const PASSED_ON: &[&str] = &[
     "USERNAME",
 ];
 
-/// The CLI's own limit for a tool call (`MCP_TOOL_TIMEOUT`): later than the bridge gives up on
-/// the app's results, so that a run always ends through the bridge's own limit.
+/// The CLI's own limit for a tool call (`MCP_TOOL_TIMEOUT`): later than the gateway gives up on
+/// the client's results, so that a run always ends through the gateway's own limit.
 pub fn mcp_tool_timeout(followup_timeout: Duration) -> Duration {
     followup_timeout + Duration::from_secs(15)
 }
 
-/// The child's whole environment. `source` reads the bridge's own environment.
+/// The child's whole environment. `source` reads the gateway's own environment.
 pub fn child_env(
     source: &dyn Fn(&str) -> Option<OsString>,
     credential: Option<&Credential>,
@@ -152,10 +152,10 @@ pub const THINKING_ENV: &str = "MAX_THINKING_TOKENS";
 ///    given; `adaptive`, or anything else that is not null: nothing;
 /// 3. the request names an effort: nothing for one above `low`, `0` for `low` (which is also
 ///    what OpenAI's `minimal` and `none` were read as);
-/// 4. the bridge has an `--effort` of its own, whatever its level: nothing;
+/// 4. the gateway has an `--effort` of its own, whatever its level: nothing;
 /// 5. otherwise `0`.
 ///
-/// "Nothing" leaves the CLI as it is by itself, thinking included, so every case the bridge
+/// "Nothing" leaves the CLI as it is by itself, thinking included, so every case the gateway
 /// cannot tell falls on the side of how it was before.
 pub fn thinking_tokens(
     mode: ThinkingMode,
@@ -176,7 +176,7 @@ pub fn thinking_tokens(
     }
 }
 
-/// The MCP config naming the bridge's endpoint for one run.
+/// The MCP config naming the gateway's endpoint for one run.
 pub fn mcp_config_json(port: u16, run_id: &str, secret: &Secret) -> String {
     json!({
         "mcpServers": {
@@ -191,9 +191,9 @@ pub fn mcp_config_json(port: u16, run_id: &str, secret: &Secret) -> String {
 }
 
 /// A run's temporary directory: `work/` (the CLI's empty working directory) and `cfg/` (the MCP
-/// config and a long system prompt), readable only by the bridge's user on Unix. Removed by
-/// [`RunDir::remove`], or on drop as a fallback. While it lives the bridge holds a lock on the
-/// file `lock` in it, which is how another bridge's sweep knows it from one left behind.
+/// config and a long system prompt), readable only by the gateway's user on Unix. Removed by
+/// [`RunDir::remove`], or on drop as a fallback. While it lives the gateway holds a lock on the
+/// file `lock` in it, which is how another gateway's sweep knows it from one left behind.
 #[derive(Debug)]
 pub struct RunDir {
     root: PathBuf,
@@ -202,6 +202,11 @@ pub struct RunDir {
     removed: bool,
     lock: Option<crate::keys::FileLock>,
 }
+
+/// What a run directory's name begins with; 32 hex digits follow.
+const RUN_DIR_PREFIX: &str = "model-gateway-";
+/// The same of the versions that were called kweb-bridge: the sweep clears what they left.
+const OLD_RUN_DIR_PREFIX: &str = "kweb-bridge-";
 
 /// The lock file in a run directory.
 const LOCK: &str = "lock";
@@ -212,7 +217,7 @@ impl RunDir {
     }
 
     fn create_in(temp: &Path, tag: &str) -> io::Result<Self> {
-        let root = temp.join(format!("kweb-bridge-{tag}"));
+        let root = temp.join(format!("{RUN_DIR_PREFIX}{tag}"));
         make_private_dir(&root)?;
         let mut dir = RunDir { work: root.join("work"), cfg: root.join("cfg"), root, removed: false, lock: None };
         // Held for as long as the directory is in use; it goes with the process, however it ends.
@@ -247,7 +252,7 @@ impl RunDir {
         }
     }
 
-    /// Writes a file into `cfg/` that only the bridge's user can read.
+    /// Writes a file into `cfg/` that only the gateway's user can read.
     pub fn write_private(&self, name: &str, contents: &[u8]) -> io::Result<PathBuf> {
         use std::io::Write;
         let path = self.cfg.join(name);
@@ -292,11 +297,12 @@ impl Drop for RunDir {
 /// lock a moment after it exists.
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// Removes run directories that a bridge killed without warning (SIGKILL, power loss) left
-/// behind. Only names a bridge makes are touched (`kweb-bridge-` and 32 hex digits). Several
-/// bridges of one user share the temporary directory, each with limits of its own, so a
+/// Removes run directories that a gateway killed without warning (SIGKILL, power loss) left
+/// behind. Only names a gateway makes are touched (`model-gateway-` and 32 hex digits, and
+/// `kweb-bridge-` and 32 hex digits, which is what it made under its earlier name). Several
+/// gateways of one user share the temporary directory, each with limits of its own, so a
 /// directory's age says nothing about whether its run still lives: a live run's directory is
-/// known by its lock, which the bridge that made it holds and which is free once that bridge
+/// known by its lock, which the gateway that made it holds and which is free once that gateway
 /// is gone. A directory without a lock file (made by an earlier version) is removed by age
 /// alone, when it is older than `older_than`. Returns how many were removed.
 pub fn sweep_stale(older_than: Duration) -> usize {
@@ -308,7 +314,9 @@ fn sweep_in(temp: &Path, older_than: Duration, settle: Duration) -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(tag) = name.to_str().and_then(|n| n.strip_prefix("kweb-bridge-")) else { continue };
+        let tag =
+            name.to_str().and_then(|n| n.strip_prefix(RUN_DIR_PREFIX).or_else(|| n.strip_prefix(OLD_RUN_DIR_PREFIX)));
+        let Some(tag) = tag else { continue };
         if tag.len() != 32 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -316,7 +324,7 @@ fn sweep_in(temp: &Path, older_than: Duration, settle: Duration) -> usize {
         let Some(age) = age.filter(|_| entry.file_type().is_ok_and(|t| t.is_dir())) else { continue };
         let lock = entry.path().join(LOCK);
         let left_behind = if lock.is_file() {
-            // Taken and let go again at once: it could be taken, so no bridge holds it.
+            // Taken and let go again at once: it could be taken, so no gateway holds it.
             age >= settle && matches!(crate::keys::lock_file(&lock, None), Ok(Some(_)))
         } else {
             age > older_than
@@ -379,7 +387,7 @@ mod tests {
     fn environment_is_scrubbed() {
         let source = |name: &str| -> Option<OsString> {
             match name {
-                "PATH" | "HOME" | "KWEB_BRIDGE_KEY" | "AWS_SECRET_ACCESS_KEY" | "ANTHROPIC_API_KEY" => {
+                "PATH" | "HOME" | "MODEL_GATEWAY_KEY" | "AWS_SECRET_ACCESS_KEY" | "ANTHROPIC_API_KEY" => {
                     Some(format!("value-of-{name}").into())
                 }
                 _ => None,
@@ -400,11 +408,11 @@ mod tests {
         use ThinkingMode::{Always, Request};
         let on = |budget| Some(Thinking::On(budget));
         let off = Some(Thinking::Off);
-        // Nothing asked: off, unless the bridge has an effort of its own.
+        // Nothing asked: off, unless the gateway has an effort of its own.
         assert_eq!(thinking_tokens(Request, None, None, None), Some(0));
         assert_eq!(thinking_tokens(Request, None, None, Some("low")), None);
         assert_eq!(thinking_tokens(Request, None, None, Some("high")), None);
-        // The request's effort: above low asks, low does not, and it counts before the bridge's.
+        // The request's effort: above low asks, low does not, and it counts before the gateway's.
         for level in ["medium", "high", "xhigh", "max"] {
             assert_eq!(thinking_tokens(Request, None, Some(level), None), None, "{level}");
         }
@@ -422,37 +430,52 @@ mod tests {
         }
     }
 
-    /// The sweep of one bridge and the run directories of another: a live run's directory
-    /// stays however old the sweeping bridge thinks a directory may get, and one whose bridge is
+    /// The sweep of one gateway and the run directories of another: a live run's directory
+    /// stays however old the sweeping gateway thinks a directory may get, and one whose gateway is
     /// gone goes however young.
     #[test]
     fn the_sweep_leaves_a_live_runs_directory_and_takes_one_left_behind() {
-        let temp = std::env::temp_dir().join(format!("kweb-sweep-{}", crate::secret::random_hex(6).unwrap()));
+        let temp = std::env::temp_dir().join(format!("gateway-sweep-{}", crate::secret::random_hex(6).unwrap()));
         std::fs::create_dir_all(&temp).unwrap();
         let tag = |n: u8| format!("{:032x}", u128::from(n) + 0xabc0);
         let (none, hour) = (Duration::ZERO, Duration::from_secs(3600));
-        // A run of a bridge that is alive (this one), far older than the sweeper's own limit allows.
+        // A run of a gateway that is alive (this one), far older than the sweeper's own limit allows.
         let live = RunDir::create_in(&temp, &tag(1)).unwrap();
         live.write_private("mcp.json", b"{}").unwrap();
-        // Left behind by a bridge that is gone: the lock file is there and nobody holds it.
-        let dead = temp.join(format!("kweb-bridge-{}", tag(2)));
+        // Left behind by a gateway that is gone: the lock file is there and nobody holds it.
+        let dead = temp.join(format!("model-gateway-{}", tag(2)));
         std::fs::create_dir_all(dead.join("cfg")).unwrap();
         std::fs::write(dead.join(LOCK), b"").unwrap();
         std::fs::write(dead.join("cfg").join("mcp.json"), b"{}").unwrap();
         // Made by a version that left no lock, and things that are not a run directory.
-        let old = temp.join(format!("kweb-bridge-{}", tag(3)));
+        let old = temp.join(format!("model-gateway-{}", tag(3)));
         std::fs::create_dir_all(&old).unwrap();
-        let other = temp.join("kweb-bridge-test-1-2-3");
+        let other = temp.join("model-gateway-test-1-2-3");
         std::fs::create_dir_all(&other).unwrap();
-        let file = temp.join(format!("kweb-bridge-{}", tag(4)));
+        let file = temp.join(format!("model-gateway-{}", tag(4)));
         std::fs::write(&file, b"").unwrap();
 
+        // Left by the versions that were called kweb-bridge, under the same rule: one with a lock
+        // nobody holds, one with a lock that is held (an old version still running), one without.
+        let old_name = |n: u8| temp.join(format!("kweb-bridge-{}", tag(n)));
+        let (old_dead, old_live, old_plain) = (old_name(5), old_name(6), old_name(7));
+        for dir in [&old_dead, &old_live, &old_plain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(old_dead.join(LOCK), b"").unwrap();
+        let held = crate::keys::lock_file(&old_live.join(LOCK), None).unwrap().unwrap();
+
         assert_eq!(sweep_in(&temp, hour, SETTLE), 0, "nothing is old enough to be looked at or removed");
-        assert!(dead.exists() && old.exists());
-        assert_eq!(sweep_in(&temp, hour, none), 1, "the one whose bridge is gone");
+        assert!(dead.exists() && old.exists() && old_dead.exists() && old_plain.exists());
+        assert_eq!(sweep_in(&temp, hour, none), 2, "the ones whose gateway is gone, of either name");
         assert!(!dead.exists() && live.cfg.join("mcp.json").exists() && old.exists());
-        assert_eq!(sweep_in(&temp, none, none), 1, "without a lock file: by age, as before");
+        assert!(!old_dead.exists() && old_live.exists() && old_plain.exists());
+        assert_eq!(sweep_in(&temp, none, none), 2, "without a lock file: by age, as before");
         assert!(!old.exists() && live.work.exists() && other.exists() && file.exists());
+        assert!(!old_plain.exists() && old_live.exists(), "a held lock keeps an old-named directory too");
+        drop(held);
+        assert_eq!(sweep_in(&temp, hour, none), 1);
+        assert!(!old_live.exists());
         // Still locked after being looked at three times; gone with its run.
         assert!(matches!(crate::keys::lock_file(&live.root.join(LOCK), None), Ok(None)));
         let root = live.root.clone();
@@ -467,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn a_runs_files_are_this_accounts_alone_on_windows() {
         use crate::keys::tests::acl_of;
-        let temp = std::env::temp_dir().join(format!("kweb-acl-{}", crate::secret::random_hex(6).unwrap()));
+        let temp = std::env::temp_dir().join(format!("gateway-acl-{}", crate::secret::random_hex(6).unwrap()));
         std::fs::create_dir_all(&temp).unwrap();
         let dir = RunDir::create_in(&temp, &"c".repeat(32)).unwrap();
         assert!(acl_of(&dir.cfg).len() > 1, "as made, it has what the temporary directory gives it");
@@ -481,7 +504,7 @@ mod tests {
             assert!(entries[0].contains("(I)") && entries[0].ends_with("(F)"), "{entries:?}");
             assert_eq!(entries[0].split(':').next(), top[0].split(':').next(), "the same account");
         }
-        // The bridge and what it starts still read and write there, and it can be removed.
+        // The gateway and what it starts still read and write there, and it can be removed.
         assert_eq!(std::fs::read(&secret).unwrap(), b"{}");
         let root = dir.root.clone();
         dir.remove().await;

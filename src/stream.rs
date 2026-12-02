@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-/// How the CLI names the tools of the bridge's MCP server (the server is called "app").
+/// How the CLI names the tools of the gateway's MCP server (the server is called "app").
 pub const TOOL_PREFIX: &str = "mcp__app__";
 
 /// Tokens of one or more model turns, as the Messages API counts them.
@@ -155,7 +155,7 @@ pub enum CliEvent {
     Other,
 }
 
-/// Why the service gave the CLI no answer, where the bridge can tell the client something more
+/// Why the service gave the CLI no answer, where the gateway can tell the client something more
 /// useful than that the CLI failed. Read from the CLI's own fixed words, never passed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
@@ -249,12 +249,12 @@ fn stream_event(e: &Value) -> CliEvent {
     }
 }
 
-/// A finished tool_use block of the bridge's own MCP server.
+/// A finished tool_use block of the gateway's own MCP server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolUse {
     /// The CLI's `toolu_...` id.
     pub id: String,
-    /// The app's tool name, without the `mcp__app__` prefix.
+    /// The client's tool name, without the `mcp__app__` prefix.
     pub name: String,
     /// The arguments as one compact JSON object text (`{}` when the model gave none). None:
     /// what the model wrote could not be read as that (more than [`MAX_ARGUMENTS`], or not one

@@ -1,4 +1,4 @@
-//! Flags, the config file, environment and the rules for where the bridge may listen.
+//! Flags, the config file, environment and the rules for where the gateway may listen.
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::auth::ClientIpHeader;
 use crate::secret::Secret;
 
-/// The models every bridge offers; `--model` adds more.
+/// The models every gateway offers; `--model` adds more.
 pub const BUILTIN_MODELS: [&str; 5] = ["default", "haiku", "sonnet", "opus", "fable"];
 
 /// The effort levels the CLI takes (`claude --effort`); nothing else reaches its command line.
@@ -21,42 +21,43 @@ pub const MAX_KEYS: usize = 16;
 const MAX_CONFIG: u64 = 64 * 1024;
 
 pub const HELP: &str = "\
-kweb-bridge: the Claude Code CLI, and beside it OpenAI's Codex CLI, behind the OpenAI (chat
-completions, Responses, legacy completions) and the Anthropic Messages protocols, for kweb mail.
+model-gateway: the Claude Code CLI, and beside it OpenAI's Codex CLI, behind the OpenAI (chat
+completions, Responses, legacy completions) and the Anthropic Messages protocols, for any client
+or harness that speaks one of them.
 
 USAGE
-    kweb-bridge [OPTIONS]                serve
-    kweb-bridge keygen                   print a fresh random key (put it in a file for --key-file)
-    kweb-bridge systemd-unit [OPTIONS]   print a systemd user unit that serves with these options
-    kweb-bridge check [OPTIONS]          check the options and print the config they make
-    kweb-bridge tui [--state-dir <dir>] [--keys <path>]
-                                         the terminal panel: status, usage, keys, control, health
-    kweb-bridge status [--state-dir <dir>] [--json]
-    kweb-bridge usage [--state-dir <dir>] [--days <n>] [--json]
-    kweb-bridge public [status | on | off [--cancel]] [--state-dir <dir>]
-                                         the tunnel switch: whether requests that come through a
-                                         --trusted-proxy (the tunnel) are let in. Off refuses
-                                         them all with 503; the LAN and this machine are not
-                                         touched, nor the tunnel itself. --cancel also ends the
-                                         runs that came in through it. Kept across restarts.
-    kweb-bridge keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
-                                         [--routes chat,responses,completions,messages]
-    kweb-bridge keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune
-                                         [--keys <path>]   (prune removes the revoked keys)
-                                         The keys and usage commands work on the files when the
-                                         bridge is not running; a running bridge picks up a
-                                         changed keys file within seconds. A key without
-                                         --max-runs may have half of the bridge's --max-runs at
-                                         once (at least 1).
+    model-gateway [OPTIONS]                serve
+    model-gateway keygen                   print a fresh random key (for a --key-file)
+    model-gateway systemd-unit [OPTIONS]   print a systemd user unit that serves with them
+    model-gateway check [OPTIONS]          check the options and print the config they make
+    model-gateway tui [--state-dir <dir>] [--keys <path>]
+                                           the terminal panel: status, usage, keys, control, health
+    model-gateway status [--state-dir <dir>] [--json]
+    model-gateway usage [--state-dir <dir>] [--days <n>] [--json]
+    model-gateway public [status | on | off [--cancel]] [--state-dir <dir>]
+                                           the tunnel switch: whether requests that come through
+                                           a --trusted-proxy (the tunnel) are let in. Off refuses
+                                           them all with 503; the LAN and this machine are not
+                                           touched, nor the tunnel itself. --cancel also ends the
+                                           runs that came in through it. Kept across restarts.
+    model-gateway keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
+                                           [--routes chat,responses,completions,messages]
+    model-gateway keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune
+                                           [--keys <path>]   (prune removes the revoked keys)
+                                           The keys and usage commands work on the files when the
+                                           gateway is not running; a running gateway picks up a
+                                           changed keys file within seconds. A key without
+                                           --max-runs may have half of the gateway's --max-runs
+                                           at once (at least 1). A key is kweb_<id>_<secret>.
 
-The app is set to \"OpenAI-compatible\" or \"Anthropic\" with the address
-http://<host>:<port>/v1 and the key.
+A client is set to an OpenAI-compatible or an Anthropic service with the address
+http://<host>:<port>/v1 (an Anthropic SDK takes it without the /v1) and the key.
 
 Every request runs `claude -p` with all built-in tools off, no settings, no session, in an empty
 temporary directory, with the conversation on standard input (as plain text, or as one
 stream-json user message when it holds images). When a request offers tools, the
-bridge itself is the run's only MCP server (on a separate loopback-only port): the model's tool
-calls go back to the app as tool calls and the run waits for the app's results.
+gateway itself is the run's only MCP server (on a separate loopback-only port): the model's tool
+calls go back to the client as tool calls and the run waits for the client's results.
 Nothing of a request or an answer is ever logged.
 
 With --codex and --codex-model, a request for one of those models runs `codex exec` instead:
@@ -73,7 +74,8 @@ ROUTES
                                 max_tokens, stop_sequences, tool_choice); request-id header
     POST /v1/messages/count_tokens
                                 an estimate of the input tokens (about 4 characters a token;
-                                marked by the header kweb-token-count: estimate); runs nothing
+                                marked by the header model-gateway-token-count: estimate);
+                                runs nothing
     POST /v1/responses          OpenAI Responses (stream or whole, function tools, images,
                                 instructions, max_output_tokens, text.format JSON); keeps no
                                 state: previous_response_id and background are refused
@@ -89,7 +91,7 @@ ROUTES
     Errors say x-should-retry: true or false; a 429 also retry-after: 1.
 
 Images are taken inline only (data:image/...;base64, URLs or base64 sources) as PNG, JPEG, GIF
-or WebP; the bridge never fetches an image URL. Audio and files are refused. Sampling settings
+or WebP; the gateway never fetches an image URL. Audio and files are refused. Sampling settings
 (temperature, top_p, seed, ...) are accepted and not used. See README.md for the whole list.
 
 OPTIONS
@@ -97,10 +99,11 @@ OPTIONS
                                 needs no key. A private address (10/8, 172.16/12, 192.168/16,
                                 fc00::/7, fe80::/10), e.g. a WireGuard one, needs a key. Any
                                 other address needs a key and --allow-public.
-    --port <n>                  port for the app [default: 18090]
-    --mcp-port <n>              loopback port of the bridge's own MCP endpoint [default: 0 = any]
+    --port <n>                  port for the client [default: 18090]
+    --mcp-port <n>              loopback port of the gateway's own MCP endpoint [default: 0,
+                                any]
     --allow-public              allow a non-private --host (a key is still required)
-    --trusted-proxy <ip>        a proxy in front of the bridge (repeatable, for example
+    --trusted-proxy <ip>        a proxy in front of the gateway (repeatable, for example
                                 127.0.0.1 for Caddy, tailscale serve or cloudflared on the same
                                 machine): for requests from it, the lockout counts the client it
                                 names in --client-ip-header instead of the proxy. Never read from
@@ -108,22 +111,22 @@ OPTIONS
     --client-ip-header <name>   x-forwarded-for (the rightmost address that is not a trusted
                                 proxy) or cf-connecting-ip (cloudflared) [default:
                                 x-forwarded-for]
-    --cors-origin <origin>      let a web page from this origin call the bridge (repeatable):
+    --cors-origin <origin>      let a web page from this origin call the gateway (repeatable):
                                 scheme://host[:port], or * for any page. Off by default: no
                                 CORS headers, and a preflight is an ordinary (refused) request.
                                 The key is still needed on every real request.
-    --keys <path>               named keys, made with `kweb-bridge keys new`, kept hashed in this
-                                file and read again when it changes (no restart; runs go on).
+    --keys <path>               named keys, made with `model-gateway keys new`, kept hashed in
+                                this file and read again when it changes (no restart; runs go on).
                                 Works beside --key-file. With it a key is always required.
     --state-dir <dir>           the usage history and the admin channel [default:
-                                ~/.local/state/kweb-bridge, %LOCALAPPDATA%\\kweb-bridge]. One
-                                bridge per directory: a second one refuses to start. On Unix
-                                it must be yours and closed to others (mode 700).
-    --key-file <path>           file holding the key the app must send (as a bearer token or as
+                                ~/.local/state/model-gateway, %LOCALAPPDATA%\\model-gateway].
+                                One gateway per directory: a second one refuses to start. On
+                                Unix it must be yours and closed to others (mode 700).
+    --key-file <path>           file holding the key the client must send (as a bearer token or as
                                 x-api-key), or several keys, one per line (at most 16; empty
                                 lines and lines starting with # are skipped). On Unix it must
                                 not be readable by group or others (chmod 600). A single key can
-                                also come from the environment variable KWEB_BRIDGE_KEY. A key
+                                also come from the environment variable MODEL_GATEWAY_KEY. A key
                                 is never accepted on the command line or in the config file.
     --config <path>             read options from this file first: one `name = value` per line,
                                 the long option names without the dashes (for example
@@ -143,7 +146,7 @@ OPTIONS
     --max-runs <n>              CLI runs at the same time, waiting ones included [default: 8;
                                 each is a CLI process of some 200 to 250 MB]. When all are
                                 taken, a new request ends the run with the same key that has
-                                waited longest for tool results; if the app comes back for that
+                                waited longest for tool results; if the client comes back for that
                                 one, its conversation goes on in a fresh run. A named key (--keys)
                                 may have its own --max-runs at once, or half of this number (at
                                 least 1) when it has none, and at that number the same holds
@@ -168,8 +171,8 @@ OPTIONS
                                 text (about 4 characters a token; thinking does not count)
                                 [default: 32000]
     --client-note <on|off>      with on, a request that offers tools gets one fixed paragraph of
-                                the bridge's own at the end of its system prompt: the CLI tells
-                                the model the platform and working directory of the bridge's
+                                the gateway's own at the end of its system prompt: the CLI tells
+                                the model the platform and working directory of the gateway's
                                 machine, and the paragraph says that these are the server's and
                                 that the tools run on the client's machine, whose system is
                                 unknown. off adds nothing. A request without tools never gets
@@ -178,12 +181,12 @@ OPTIONS
                                 request it does when the request asks: an Anthropic `thinking`
                                 of type enabled or adaptive, or an effort above low
                                 (output_config.effort, reasoning_effort, reasoning.effort), or
-                                the bridge's own --effort when the request names none. Any
+                                the gateway's own --effort when the request names none. Any
                                 other run gets MAX_THINKING_TOKENS=0, which switches thinking
                                 off on the models where the CLI can. always sets nothing: the
                                 CLI thinks before every answer. Codex runs are not touched
                                 [default: request]
-    --followup-timeout <secs>   how long a run waits for the app's tool results, and how long
+    --followup-timeout <secs>   how long a run waits for the client's tool results, and how long
                                 it waits for a streaming client that has stopped reading
                                 [default: 1800]
     --run-timeout <secs>        longest a run may live in all [default: 10800]
@@ -197,14 +200,14 @@ OPTIONS
     -V, --version               the version
 
 ENVIRONMENT
-    KWEB_BRIDGE_KEY             the key (instead of --key-file)
+    MODEL_GATEWAY_KEY           the key (instead of --key-file)
     ANTHROPIC_API_KEY           passed on to the CLI if set (the safe choice for a server)
     CLAUDE_CODE_OAUTH_TOKEN     passed on to the CLI if set and ANTHROPIC_API_KEY is not
-    Otherwise the CLI uses the login of the user the bridge runs as. The CLI gets no other
+    Otherwise the CLI uses the login of the user the gateway runs as. The CLI gets no other
     variables than PATH, the home and temp directories and the few it needs to find its login.
     CODEX_HOME                  passed on to the Codex CLI if set: where it keeps its login
-                                (`codex login` as the bridge's user) [default: ~/.codex]. It
-                                gets no credential from the bridge and none of the Claude CLI's
+                                (`codex login` as the gateway's user) [default: ~/.codex]. It
+                                gets no credential from the gateway and none of the Claude CLI's
                                 variables.
 ";
 
@@ -216,14 +219,14 @@ pub enum Command {
     Unit(Box<Config>, Vec<OsString>),
     /// Check the options and print the config they make (no secret is printed).
     Check(Box<Config>),
-    /// `tui`, `status`, `usage` or `keys`, with the arguments after it (see `ctl`).
+    /// `tui`, `status`, `usage`, `keys` or `public`, with the arguments after it (see `ctl`).
     Ctl(String, Vec<OsString>),
     Keygen,
     Help,
     Version,
 }
 
-/// How the CLI is signed in, when the bridge passes a credential on.
+/// How the CLI is signed in, when the gateway passes a credential on.
 #[derive(Debug, Clone)]
 pub enum Credential {
     ApiKey(Secret),
@@ -231,7 +234,7 @@ pub enum Credential {
 }
 
 /// Limits that protect the host and the service. They are resource bounds, not rules for the
-/// model: the app decides what its assistant may do, and each default is looser than the app's
+/// model: the client decides what its assistant may do, and each default is looser than the client's
 /// own limit of the same kind.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -270,7 +273,7 @@ pub enum ThinkingMode {
     /// Only when the request asks for it.
     #[default]
     Request,
-    /// Before every answer, as the CLI does by itself: the bridge sets nothing.
+    /// Before every answer, as the CLI does by itself: the gateway sets nothing.
     Always,
 }
 
@@ -284,7 +287,7 @@ impl ThinkingMode {
 }
 
 /// The largest value each numeric option takes: far beyond any real use, and small enough that
-/// nothing the bridge computes from it can overflow.
+/// nothing the gateway computes from it can overflow.
 const MAX_SECS: u64 = 366 * 24 * 3600;
 const MAX_COUNT: usize = 1_000_000;
 
@@ -321,15 +324,15 @@ pub struct Config {
     pub port: u16,
     pub mcp_port: u16,
     pub allow_public: bool,
-    /// The keys the app may send; empty means none is asked for (loopback only).
+    /// The keys the client may send; empty means none is asked for (loopback only).
     pub keys: Vec<Secret>,
     /// Where the unnamed keys were read from (`--key-file`), when they came from a file.
     pub key_file: Option<PathBuf>,
-    /// The named keys' file (`--keys`), hashed keys reloaded while the bridge runs.
+    /// The named keys' file (`--keys`), hashed keys reloaded while the gateway runs.
     pub keys_path: Option<PathBuf>,
     /// Where the usage history and the admin channel live (`--state-dir`).
     pub state_dir: PathBuf,
-    /// The key came from `KWEB_BRIDGE_KEY` (a unit file would not carry it).
+    /// The key came from `MODEL_GATEWAY_KEY` (a unit file would not carry it).
     pub key_from_env: bool,
     pub claude: PathBuf,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
@@ -391,13 +394,13 @@ pub fn address_kind(ip: IpAddr) -> AddressKind {
     }
 }
 
-/// Whether the bridge may listen on `ip`.
+/// Whether the gateway may listen on `ip`.
 pub fn check_bind(ip: IpAddr, allow_public: bool, has_key: bool) -> Result<(), String> {
     match address_kind(ip) {
         AddressKind::Loopback => Ok(()),
         _ if !has_key => Err(format!(
-            "refusing to listen on {ip} without a key: set one with --key-file or KWEB_BRIDGE_KEY \
-             (kweb-bridge keygen makes one)"
+            "refusing to listen on {ip} without a key: set one with --key-file or MODEL_GATEWAY_KEY \
+             (model-gateway keygen makes one)"
         )),
         AddressKind::Private => Ok(()),
         AddressKind::Public if allow_public => Ok(()),
@@ -407,19 +410,21 @@ pub fn check_bind(ip: IpAddr, allow_public: bool, has_key: bool) -> Result<(), S
     }
 }
 
-/// The bridge's state directory when none is given: `$XDG_STATE_HOME/kweb-bridge` or
-/// `~/.local/state/kweb-bridge` on Unix, `%LOCALAPPDATA%\kweb-bridge` on Windows.
+/// The gateway's state directory when none is given: `$XDG_STATE_HOME/model-gateway` or
+/// `~/.local/state/model-gateway` on Unix, `%LOCALAPPDATA%\model-gateway` on Windows.
 pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
-        return set("LOCALAPPDATA").map(|d| d.join("kweb-bridge"));
+        return set("LOCALAPPDATA").map(|d| d.join("model-gateway"));
     }
-    set("XDG_STATE_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("state"))).map(|d| d.join("kweb-bridge"))
+    set("XDG_STATE_HOME")
+        .or_else(|| set("HOME").map(|h| h.join(".local").join("state")))
+        .map(|d| d.join("model-gateway"))
 }
 
-/// Where `kweb-bridge keys` keeps the keys file when `--keys` is not given:
-/// `$XDG_CONFIG_HOME/kweb-bridge/keys.json` or `~/.config/kweb-bridge/keys.json` on Unix,
-/// `%APPDATA%\kweb-bridge\keys.json` on Windows.
+/// Where `model-gateway keys` keeps the keys file when `--keys` is not given:
+/// `$XDG_CONFIG_HOME/model-gateway/keys.json` or `~/.config/model-gateway/keys.json` on Unix,
+/// `%APPDATA%\model-gateway\keys.json` on Windows.
 pub fn default_keys_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
@@ -427,7 +432,7 @@ pub fn default_keys_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
     } else {
         set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|h| h.join(".config")))
     };
-    dir.map(|d| d.join("kweb-bridge").join("keys.json"))
+    dir.map(|d| d.join("model-gateway").join("keys.json"))
 }
 
 /// A model name given with `--model`: it ends up on the CLI's command line, so it must look like
@@ -658,7 +663,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             other if LIMIT_FLAGS.contains(&other) => apply_limit(&mut limits, other, value(other)?)?,
             other if is_key_flag(other) => {
                 return Err("a key is never taken on the command line (it would show in the process list); \
-                     use --key-file or KWEB_BRIDGE_KEY"
+                     use --key-file or MODEL_GATEWAY_KEY"
                     .into())
             }
             _ => return Err("unknown argument (see --help)".into()),
@@ -679,11 +684,11 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut key_from_env = false;
     let keys = match &key_file {
         Some(path) => read_key_file(path)?,
-        None => match env("KWEB_BRIDGE_KEY") {
+        None => match env("MODEL_GATEWAY_KEY") {
             Some(k) if !k.trim().is_empty() => {
                 let k = k.trim().to_string();
                 if !valid_key(&k) {
-                    return Err("KWEB_BRIDGE_KEY must be 32 to 512 printable characters without spaces".into());
+                    return Err("MODEL_GATEWAY_KEY must be 32 to 512 printable characters without spaces".into());
                 }
                 key_from_env = true;
                 vec![Secret::new(k)]
@@ -696,7 +701,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     check_bind(host, allow_public, key_store.required())?;
     let state_dir = match state_dir {
         Some(dir) => dir,
-        None => default_state_dir(env).ok_or("cannot find a directory for the bridge's state; give --state-dir")?,
+        None => default_state_dir(env).ok_or("cannot find a directory for the gateway's state; give --state-dir")?,
     };
 
     let credential = match (env("ANTHROPIC_API_KEY"), env("CLAUDE_CODE_OAUTH_TOKEN")) {
@@ -965,7 +970,7 @@ mod tests {
 
     #[test]
     fn parses_flags_and_env_key() {
-        let env = |name: &str| (name == "KWEB_BRIDGE_KEY").then(|| KEY.to_string());
+        let env = |name: &str| (name == "MODEL_GATEWAY_KEY").then(|| KEY.to_string());
         let cfg = serve(&["--host", "10.8.0.1", "--model", "claude-haiku-5-5", "--effort", "high"], &env);
         assert_eq!(cfg.keys.len(), 1);
         assert!(cfg.key_from_env);
@@ -1036,7 +1041,7 @@ mod tests {
     }
 
     fn temp_file(tag: &str, contents: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("kweb-bridge-cfgtest-{}-{tag}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("model-gateway-cfgtest-{}-{tag}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         #[cfg(unix)]
         {
@@ -1067,7 +1072,7 @@ mod tests {
     fn reads_a_config_file_and_the_command_line_wins() {
         let file = temp_file(
             "cfg",
-            "# the bridge\nport = 18091\nmodel = claude-haiku-5-5\neffort = low\nallow-public = false\n\
+            "# the gateway\nport = 18091\nmodel = claude-haiku-5-5\neffort = low\nallow-public = false\n\
              max-runs = 3\nthinking = always\n",
         );
         let path = file.to_str().unwrap();

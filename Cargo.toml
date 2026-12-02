@@ -1,13 +1,13 @@
 [package]
-name = "kweb-bridge"
-description = "Companion server for kweb mail: the Claude Code CLI, and beside it the Codex CLI, behind the OpenAI and Anthropic protocols"
-version = "0.0.1"
+name = "model-gateway"
+description = "A gateway that serves the Claude Code CLI and the Codex CLI behind the OpenAI and Anthropic protocols"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "kweb-bridge"
+name = "model-gateway"
 path = "src/main.rs"
 
 # A stand-in for the Claude CLI that the integration tests start instead of the real one.
@@ -34,7 +34,7 @@ getrandom = "0.3"
 subtle = "2.6"
 # Hashes of the named keys (salted SHA-256, compared in constant time).
 sha2 = "=0.10.9"
-# The operator's terminal screen (`kweb-bridge tui`); crossterm works on Linux, Windows and over ssh.
+# The operator's terminal screen (`model-gateway tui`); crossterm works on Linux, Windows and over ssh.
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]

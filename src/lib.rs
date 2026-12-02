@@ -1,10 +1,10 @@
-//! kweb-bridge: the Claude Code CLI behind the OpenAI chat-completions and the Anthropic Messages
-//! protocols, for kweb mail.
+//! model-gateway: the Claude Code CLI behind the OpenAI (chat completions, Responses, legacy
+//! completions) and the Anthropic Messages protocols, for any client or harness.
 //!
-//! The phone sends a request of either protocol; each one becomes (or continues) a run of
-//! `claude -p` with every built-in tool switched off. When the request offers tools, the bridge is
-//! itself the only MCP server of that run: the CLI's tool calls are handed to the phone as the
-//! protocol's tool calls, the run is parked, and the phone's next request (carrying the tool
+//! A client sends a request of either protocol; each one becomes (or continues) a run of
+//! `claude -p` with every built-in tool switched off. When the request offers tools, the gateway
+//! is itself the only MCP server of that run: the CLI's tool calls are handed to the client as
+//! the protocol's tool calls, the run is parked, and the client's next request (carrying the tool
 //! results) resumes it. Models named with `--codex-model` run OpenAI's Codex CLI instead, locked
 //! down by the switches in `codex`, with the same parking of tool calls. See README.md.
 

@@ -1,4 +1,4 @@
-//! The phone's key: reading it from a request, checking it, and locking out addresses that guess.
+//! A client's key: reading it from a request, checking it, and locking out addresses that guess.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -50,7 +50,7 @@ fn header_ip(text: &str) -> Option<IpAddr> {
 }
 
 /// Whether an address is one of the `--trusted-proxy` addresses (in either one's plain form).
-/// A request whose peer is one came through the proxy or tunnel in front of the bridge: it is
+/// A request whose peer is one came through the proxy or tunnel in front of the gateway: it is
 /// what the lockout reads the client header from, and what the public-access switch calls a
 /// public request. Only the peer of the connection counts, never a header: a request that
 /// carries `CF-Connecting-IP` from any other address is a direct request.
@@ -61,7 +61,7 @@ pub fn is_trusted(ip: IpAddr, trusted: &[IpAddr]) -> bool {
 
 /// The address the lockout counts a request against: the peer, or, when the peer is a trusted
 /// proxy, the client the proxy names (never read from any other peer). None: the request is not
-/// counted at all (a loopback peer that is not a trusted proxy: the bridge's own machine).
+/// counted at all (a loopback peer that is not a trusted proxy: the gateway's own machine).
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: ClientIpHeader) -> Option<IpAddr> {
     let peer = canonical(peer);
     let is_trusted = |ip: &IpAddr| is_trusted(*ip, trusted);
@@ -104,7 +104,7 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr], header: 
 }
 
 /// True once: a loopback peer that is not a `--trusted-proxy` sent a proxy's client header, so a
-/// proxy is most likely in front of the bridge without being named. Every client is then
+/// proxy is most likely in front of the gateway without being named. Every client is then
 /// "loopback" and never locked out; the caller says so in the log, once.
 pub fn unnamed_proxy_seen(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);

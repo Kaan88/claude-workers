@@ -1,7 +1,7 @@
-//! What the bridge counts: live figures since the start, and a usage history by key label,
+//! What the gateway counts: live figures since the start, and a usage history by key label,
 //! model, route, day and hour that is kept in a file across restarts.
 //!
-//! Nothing here holds content: only labels the operator chose, model names from the bridge's
+//! Nothing here holds content: only labels the operator chose, model names from the gateway's
 //! own list, fixed route names, fixed reasons, counts, token numbers and durations. The history
 //! is bounded (400 days, 48 hours, 20000 rows) and written atomically with mode 600.
 
@@ -257,7 +257,7 @@ impl Stats {
     pub fn run_started(&self, model: &str) {
         self.runs_started.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner();
-        // Model names come from the bridge's own list; bounded anyway.
+        // Model names come from the gateway's own list; bounded anyway.
         if inner.models.len() < 256 || inner.models.contains_key(model) {
             *inner.models.entry(model.to_string()).or_default() += 1;
         }
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn saves_privately_and_loads() {
-        let dir = std::env::temp_dir().join(format!("kweb-usage-{}", crate::secret::random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("gateway-usage-{}", crate::secret::random_hex(6).unwrap()));
         let path = dir.join("usage.json");
         let mut h = History::default();
         h.record(1_795_000_000, "a", "haiku", "chat", &Counts { requests: 2, ..Counts::default() });

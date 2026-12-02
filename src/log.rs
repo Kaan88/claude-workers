@@ -1,7 +1,7 @@
-//! The bridge's log: lines on standard error, never anything of a request or an answer.
+//! The gateway's log: lines on standard error, never anything of a request or an answer.
 //!
 //! There are two kinds of line: one per HTTP request (time, method, route, status, duration,
-//! bytes, and for a request that was read its counts and flags) and a few about the bridge itself (start, stop, why a run ended). Callers pass only
+//! bytes, and for a request that was read its counts and flags) and a few about the gateway itself (start, stop, why a run ended). Callers pass only
 //! fixed words and numbers; nothing here takes text that came from a client or from the CLI.
 
 use std::collections::VecDeque;
@@ -55,7 +55,7 @@ pub struct Request<'a> {
     /// The key's label, when the request was let in with a key.
     pub who: Option<&'a str>,
     /// The request in numbers and flags (`tools=0 images=0 stream=yes msgs=3 sys=120 fmt=no`),
-    /// when it was read: made by the bridge from counts, never from the request's content.
+    /// when it was read: made by the gateway from counts, never from the request's content.
     pub facts: Option<&'a str>,
 }
 

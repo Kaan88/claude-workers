@@ -1,7 +1,7 @@
-//! The public-access switch ("Tunnel on/off") against the real bridge.
+//! The public-access switch ("Tunnel on/off") against the real gateway.
 //!
-//! The bridge listens on 127.0.0.1 and is told that 127.0.0.2 is its trusted proxy. A test
-//! client that binds its own end to 127.0.0.2 before it connects is, to the bridge, the tunnel;
+//! The gateway listens on 127.0.0.1 and is told that 127.0.0.2 is its trusted proxy. A test
+//! client that binds its own end to 127.0.0.2 before it connects is, to the gateway, the tunnel;
 //! one that connects from 127.0.0.1 is a direct client on the machine. (Every address in
 //! 127.0.0.0/8 is local on Linux and Windows.)
 
@@ -54,7 +54,7 @@ fn hello() -> String {
 
 fn ctl(args: &[&str], state: &Path) -> (bool, String, String) {
     let out =
-        Command::new(env!("CARGO_BIN_EXE_kweb-bridge")).args(args).arg("--state-dir").arg(state).output().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_model-gateway")).args(args).arg("--state-dir").arg(state).output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -75,17 +75,17 @@ fn scenarios() -> Value {
     ]})
 }
 
-fn start(state: &Path, extra: &[&str]) -> Bridge {
+fn start(state: &Path, extra: &[&str]) -> Gateway {
     let mut args = vec!["--state-dir", state.to_str().unwrap(), "--client-ip-header", "cf-connecting-ip"];
     args.extend(extra);
-    Bridge::start(scenarios(), &args, Some(KEY))
+    Gateway::start(scenarios(), &args, Some(KEY))
 }
 
 fn state_dir() -> PathBuf {
     unique_dir().join("state")
 }
 
-/// Every route, method and shape of request the bridge knows, and some it does not.
+/// Every route, method and shape of request the gateway knows, and some it does not.
 fn every_request() -> Vec<(&'static str, &'static str)> {
     vec![
         ("GET", "/"),
@@ -126,8 +126,8 @@ fn every_request() -> Vec<(&'static str, &'static str)> {
 #[test]
 fn off_refuses_every_public_request_and_no_direct_one() {
     let state = state_dir();
-    let bridge = start(&state, &["--trusted-proxy", PROXY, "--cors-origin", "https://app.example"]);
-    let addr = bridge.addr;
+    let gateway = start(&state, &["--trusted-proxy", PROXY, "--cors-origin", "https://app.example"]);
+    let addr = gateway.addr;
     let chat = "/v1/chat/completions";
 
     // On (no file yet): the tunnel and the machine itself are both served.
@@ -142,7 +142,7 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     assert!(!state.join("public.json").exists(), "nothing is written until the switch is used");
     let (ok, out, _) = ctl(&["public"], &state);
     assert!(ok && out.starts_with("tunnel: ON, public requests (through 127.0.0.2) are let in"), "{out}");
-    let runs_before = bridge.wait_records(2).len();
+    let runs_before = gateway.wait_records(2).len();
     let counted_before = before["stats"]["requests"].as_u64().unwrap();
 
     // Off, through the command: at once.
@@ -151,7 +151,7 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     assert_eq!(std::fs::read_to_string(state.join("public.json")).unwrap().trim(), r#"{"public":false,"version":1}"#);
 
     // Every public request is refused the same way, whatever it asks for, with a good key, a
-    // wrong one or none, with a body the bridge would take, one it would not, or none.
+    // wrong one or none, with a body the gateway would take, one it would not, or none.
     let preflight = "Origin: https://app.example\r\nAccess-Control-Request-Method: POST\r\n";
     let bodies = [Some(hello()), Some("not json at all".to_string()), None];
     let mut refused = 0;
@@ -168,7 +168,7 @@ fn off_refuses_every_public_request_and_no_direct_one() {
                 assert_eq!(resp.status, 503, "{what}");
                 let head = resp.head.to_ascii_lowercase();
                 assert!(head.contains("x-should-retry: false"), "{what}");
-                // Nothing to retry on, nothing about keys, CORS or the bridge's own ids.
+                // Nothing to retry on, nothing about keys, CORS or the gateway's own ids.
                 for absent in ["retry-after", "www-authenticate", "access-control", "request-id", "allow:", "vary"] {
                     assert!(!head.contains(absent), "{absent} in {what}");
                 }
@@ -216,12 +216,12 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     assert_eq!(from(DIRECT, addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status, 200);
     assert_eq!(from(DIRECT, addr, "GET", "/v1/models", "", None).status, 401, "the key is still asked for");
     assert_eq!(from(DIRECT, addr, "OPTIONS", chat, preflight, None).status, 204, "a listed origin's preflight");
-    assert_eq!(bridge.log().matches("carries a proxy's client header").count(), 1, "{}", bridge.log());
-    assert!(bridge.log().contains("this machine is not one of the --trusted-proxy addresses"), "{}", bridge.log());
+    assert_eq!(gateway.log().matches("carries a proxy's client header").count(), 1, "{}", gateway.log());
+    assert!(gateway.log().contains("this machine is not one of the --trusted-proxy addresses"), "{}", gateway.log());
 
     // The refused requests started no run, were counted against no key and no address, and are
     // not in the usage: only the counter of the switch knows them.
-    assert_eq!(bridge.wait_records(runs_before + 2).len(), runs_before + 2, "two direct answers, nothing else");
+    assert_eq!(gateway.wait_records(runs_before + 2).len(), runs_before + 2, "two direct answers, nothing else");
     let now = status(&state);
     assert_eq!(now["public"]["on"], false);
     assert_eq!(now["public"]["refused"], refused);
@@ -237,22 +237,22 @@ fn off_refuses_every_public_request_and_no_direct_one() {
         "{text}"
     );
     // Nothing in the log but the request lines: no key, no address.
-    assert!(bridge.log().contains("api POST /v1/chat/completions 503"));
+    assert!(gateway.log().contains("api POST /v1/chat/completions 503"));
     assert!(
-        !bridge.log().contains("203.0.113.9") && !bridge.log().contains("an address was locked out"),
+        !gateway.log().contains("203.0.113.9") && !gateway.log().contains("an address was locked out"),
         "{}",
-        bridge.log()
+        gateway.log()
     );
 
-    // A restart keeps the switch: the new bridge refuses public requests from its first moment.
-    bridge.stop();
-    let bridge = start(&state, &["--trusted-proxy", PROXY]);
-    let addr = bridge.addr;
-    assert!(bridge.log().contains("public access (requests through a trusted proxy) is OFF"), "{}", bridge.log());
+    // A restart keeps the switch: the new gateway refuses public requests from its first moment.
+    gateway.stop();
+    let gateway = start(&state, &["--trusted-proxy", PROXY]);
+    let addr = gateway.addr;
+    assert!(gateway.log().contains("public access (requests through a trusted proxy) is OFF"), "{}", gateway.log());
     assert_eq!(from(PROXY, addr, "GET", "/healthz", "", None).status, 503);
     assert_eq!(from(PROXY, addr, "POST", chat, &tunnelled(KEY), Some(&hello())).status, 503);
     assert_eq!(from(DIRECT, addr, "POST", chat, &bearer(KEY), Some(&hello())).status, 200);
-    assert_eq!(status(&state)["public"]["refused"], 2, "counted since this bridge started");
+    assert_eq!(status(&state)["public"]["refused"], 2, "counted since this gateway started");
 
     // On again, at once, and the address that was refused so often is not locked out.
     let (ok, out, _) = ctl(&["public", "on"], &state);
@@ -261,18 +261,18 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     assert_eq!(from(PROXY, addr, "POST", chat, &tunnelled(KEY), Some(&hello())).status, 200);
     assert_eq!(status(&state)["public"]["refused"], 0, "the count starts anew with the switch");
 
-    // Without a running bridge the command works on the file, for the next start.
-    bridge.stop();
+    // Without a running gateway the command works on the file, for the next start.
+    gateway.stop();
     let (ok, out, err) = ctl(&["public", "off"], &state);
-    assert!(ok && out.starts_with("tunnel: OFF\n") && out.contains("No bridge answers"), "{out}{err}");
-    let bridge = start(&state, &["--trusted-proxy", PROXY]);
-    assert_eq!(from(PROXY, bridge.addr, "GET", "/healthz", "", None).status, 503);
-    bridge.stop();
+    assert!(ok && out.starts_with("tunnel: OFF\n") && out.contains("No gateway answers"), "{out}{err}");
+    let gateway = start(&state, &["--trusted-proxy", PROXY]);
+    assert_eq!(from(PROXY, gateway.addr, "GET", "/healthz", "", None).status, 503);
+    gateway.stop();
     let (ok, out, _) = ctl(&["public", "on"], &state);
     assert!(ok && out.starts_with("tunnel: ON\n"), "{out}");
-    let bridge = start(&state, &["--trusted-proxy", PROXY]);
-    assert_eq!(from(PROXY, bridge.addr, "GET", "/healthz", "", None).status, 200);
-    bridge.stop();
+    let gateway = start(&state, &["--trusted-proxy", PROXY]);
+    assert_eq!(from(PROXY, gateway.addr, "GET", "/healthz", "", None).status, 200);
+    gateway.stop();
 
     // A file that cannot be read: the door stays shut for public requests, one line says so
     // (and nothing of the file), and switching it on mends it.
@@ -282,28 +282,28 @@ fn off_refuses_every_public_request_and_no_direct_one() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(state.join("public.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let bridge = start(&state, &["--trusted-proxy", PROXY]);
-    let log = bridge.log();
+    let gateway = start(&state, &["--trusted-proxy", PROXY]);
+    let log = gateway.log();
     assert_eq!(
         log.matches("the public-access file in the state directory cannot be read; public access is OFF").count(),
         1,
         "{log}"
     );
     assert!(!log.contains("tr\"") && !log.contains("{\"public"), "{log}");
-    assert_eq!(from(PROXY, bridge.addr, "GET", "/healthz", "", None).status, 503);
-    assert_eq!(from(DIRECT, bridge.addr, "GET", "/healthz", "", None).status, 200);
+    assert_eq!(from(PROXY, gateway.addr, "GET", "/healthz", "", None).status, 503);
+    assert_eq!(from(DIRECT, gateway.addr, "GET", "/healthz", "", None).status, 200);
     assert_eq!(status(&state)["public"]["on"], false);
     assert!(ctl(&["public", "on"], &state).0);
-    assert_eq!(from(PROXY, bridge.addr, "GET", "/healthz", "", None).status, 200);
+    assert_eq!(from(PROXY, gateway.addr, "GET", "/healthz", "", None).status, 200);
     assert_eq!(std::fs::read_to_string(state.join("public.json")).unwrap().trim(), r#"{"public":true,"version":1}"#);
-    bridge.stop();
+    gateway.stop();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }
 
 #[test]
 fn without_a_trusted_proxy_nothing_is_public_and_the_switch_says_so() {
     let state = state_dir();
-    let bridge = start(&state, &[]);
+    let gateway = start(&state, &[]);
     let (ok, out, _) = ctl(&["public", "off"], &state);
     assert!(ok, "{out}");
     assert_eq!(out, "tunnel: OFF, but no trusted proxy configured, nothing is public (the switch has no effect)\n");
@@ -315,24 +315,29 @@ fn without_a_trusted_proxy_nothing_is_public_and_the_switch_says_so() {
     );
     // Off, and still every request is served: none of them is public.
     for source in [DIRECT, PROXY] {
-        assert_eq!(from(source, bridge.addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status, 200);
-        let chat = from(source, bridge.addr, "POST", "/v1/chat/completions", &tunnelled(KEY), Some(&hello()));
+        assert_eq!(
+            from(source, gateway.addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status,
+            200
+        );
+        let chat = from(source, gateway.addr, "POST", "/v1/chat/completions", &tunnelled(KEY), Some(&hello()));
         assert_eq!(chat.status, 200, "{}", chat.body);
     }
     assert_eq!(status(&state)["public"]["refused"], 0);
-    // Said at the start too, when a bridge without a proxy finds the switch off.
-    bridge.stop();
-    let bridge = start(&state, &[]);
-    assert!(bridge.log().contains("public access is switched off, but no trusted proxy configured, nothing is public"));
-    bridge.stop();
+    // Said at the start too, when a gateway without a proxy finds the switch off.
+    gateway.stop();
+    let gateway = start(&state, &[]);
+    assert!(gateway
+        .log()
+        .contains("public access is switched off, but no trusted proxy configured, nothing is public"));
+    gateway.stop();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }
 
 #[test]
 fn switching_off_can_cancel_the_public_runs_and_only_those() {
     let state = state_dir();
-    let bridge = start(&state, &["--trusted-proxy", PROXY, "--trusted-proxy", "127.0.0.3"]);
-    let addr = bridge.addr;
+    let gateway = start(&state, &["--trusted-proxy", PROXY, "--trusted-proxy", "127.0.0.3"]);
+    let addr = gateway.addr;
     let chat = "/v1/chat/completions";
     let ask = json!({"model": "haiku", "messages": [user("Find my invoices")], "tools": tools()}).to_string();
     let runs = || status(&state)["runs"].as_array().unwrap().clone();
@@ -387,15 +392,15 @@ fn switching_off_can_cancel_the_public_runs_and_only_those() {
     assert_eq!(continued.status, 200, "{}", continued.body);
     let text = continued.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
     assert!(text.starts_with("search_mail=A;list_folders=B;"), "{text}");
-    assert_eq!(bridge.records().len(), 2, "the direct client's run was continued, not started anew");
-    let log = bridge.log();
+    assert_eq!(gateway.records().len(), 2, "the direct client's run was continued, not started anew");
+    let log = gateway.log();
     assert!(log.contains("admin: public access switched OFF, 1 public runs cancelled"), "{log}");
     assert_eq!(log.matches("run ended: cancelled by the operator (key key-file, chat)").count(), 1, "{log}");
     // `--cancel` only goes with off.
     let (ok, _, err) = ctl(&["public", "on", "--cancel"], &state);
     assert!(!ok && err.contains("public off"), "{err}");
     assert_eq!(status(&state)["public"]["on"], false);
-    bridge.stop();
+    gateway.stop();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }
 

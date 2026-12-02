@@ -3,7 +3,7 @@
 //! and writing answers in the Messages API's form (whole, or as its server-sent events).
 //!
 //! A follow-up is a request whose last user message holds `tool_result` blocks naming the
-//! `tool_use` ids the bridge handed out. Every error here is a fixed sentence of the bridge's.
+//! `tool_use` ids the gateway handed out. Every error here is a fixed sentence of the gateway's.
 
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -39,8 +39,8 @@ fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
     }
 }
 
-/// An image block: only a base64 source. A URL source would have the bridge fetch it; a file
-/// source names a file the bridge does not have.
+/// An image block: only a base64 source. A URL source would have the gateway fetch it; a file
+/// source names a file the gateway does not have.
 fn image_of(block: &Value, limits: &Limits) -> Result<Image, Refusal> {
     let source = block.get("source").ok_or(Refusal::BadImage)?;
     match source.get("type").and_then(Value::as_str) {
@@ -81,7 +81,7 @@ fn result_of(content: Option<&Value>, limits: &Limits, images: &mut usize) -> Re
     Ok((text, found))
 }
 
-/// One message of the request, as one or more of the bridge's messages.
+/// One message of the request, as one or more of the gateway's messages.
 fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut usize) -> Result<(), Refusal> {
     let role = m.get("role").and_then(Value::as_str).ok_or(Refusal::NotChat)?;
     let content = m.get("content");
@@ -167,7 +167,7 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
     }
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
-        // Server tools (web search and the like) have a type; only the app's own tools are run.
+        // Server tools (web search and the like) have a type; only the client's own tools are run.
         match tool.get("type").and_then(Value::as_str) {
             None | Some("custom") => {}
             Some(_) => return Err(Refusal::ToolType),
@@ -195,7 +195,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     if !models.iter().any(|m| m == model) {
         return Err(Refusal::UnknownModel);
     }
-    // The MCP connector would have the service reach remote servers; the bridge reaches nothing.
+    // The MCP connector would have the service reach remote servers; the gateway reaches nothing.
     if body.get("mcp_servers").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
         return Err(Refusal::ToolType);
     }
@@ -315,7 +315,7 @@ fn full_usage_json(u: &Usage) -> Value {
     usage
 }
 
-/// A call's arguments as the object they are (the bridge always holds an object's text).
+/// A call's arguments as the object they are (the gateway always holds an object's text).
 fn input_of(call: &OutCall) -> Value {
     serde_json::from_str::<Value>(&call.arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
@@ -712,8 +712,8 @@ mod tests {
     }
 
     /// Requests in the shapes other harnesses give the Messages API. Written from what is known
-    /// of their request code, not recorded from them: none of these was run against the bridge
-    /// (Claude Code was; see tests/bridge.rs). Each must be read without a refusal.
+    /// of their request code, not recorded from them: none of these was run against the gateway
+    /// (Claude Code was; see tests/gateway.rs). Each must be read without a refusal.
     #[test]
     fn takes_the_shapes_other_harnesses_send() {
         let models: Vec<String> = vec!["claude-sonnet-4-5-20250929".into()];

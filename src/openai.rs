@@ -2,7 +2,7 @@
 //! prompt the CLI takes, and writing answers (whole or as server-sent events). The request form
 //! ([`ChatRequest`]) is shared with the Anthropic side, which reads into the same shape.
 //!
-//! Every error here is a fixed sentence of the bridge's own; none quotes the request.
+//! Every error here is a fixed sentence of the gateway's own; none quotes the request.
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
@@ -11,7 +11,7 @@ use crate::config::{Limits, EFFORTS};
 use crate::image::Image;
 use crate::stream::Usage;
 
-/// What a request had of something, and the most the bridge takes: numbers only.
+/// What a request had of something, and the most the gateway takes: numbers only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Over {
     pub got: usize,
@@ -76,7 +76,7 @@ pub enum Refusal {
     NotCompletions,
     /// A custom (free-form) tool of the Responses API.
     CustomTool,
-    /// The bridge takes no new runs for now (drain).
+    /// The gateway takes no new runs for now (drain).
     Draining,
     /// The key may not use this model, or this route.
     KeyModel,
@@ -109,7 +109,7 @@ impl Refusal {
         }
     }
 
-    /// The message as the client gets it. A request over one of the bridge's limits is told what
+    /// The message as the client gets it. A request over one of the gateway's limits is told what
     /// it had, what is allowed and which option sets the limit, so that whoever runs the client
     /// can see which limit was hit: numbers and the option's name, never anything of the content.
     pub fn text(self) -> String {
@@ -150,7 +150,7 @@ impl Refusal {
         match self {
             Refusal::BadJson => "the request is not valid JSON",
             Refusal::NotChat => "the request is not a chat completion",
-            Refusal::UnknownModel => "this model is not offered by the bridge",
+            Refusal::UnknownModel => "this model is not offered by the gateway",
             Refusal::TooManyMessages(_) => "the request has too many messages",
             Refusal::TooManyTools(_) => "the request has too many tools",
             Refusal::BadToolName => "a tool name may hold only letters, digits, _ and - (at most 64)",
@@ -163,35 +163,35 @@ impl Refusal {
             Refusal::TooManyValues(_) => "the request's JSON holds too many values",
             Refusal::Unreadable => "the request could not be read",
             Refusal::Unauthorized => "unauthorized",
-            Refusal::Busy => "the bridge is busy; try again shortly",
+            Refusal::Busy => "the gateway is busy; try again shortly",
             Refusal::Mismatch => "the tool results do not match the run that is waiting for them",
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
             Refusal::CodexStart => "the Codex CLI could not be started",
-            Refusal::Internal => "the bridge failed",
+            Refusal::Internal => "the gateway failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
             Refusal::BadEffort => "this effort level is not offered (low, medium, high, xhigh or max)",
-            Refusal::OneAnswer => "the bridge gives one answer per request (n must be 1)",
+            Refusal::OneAnswer => "the gateway gives one answer per request (n must be 1)",
             Refusal::RemoteImage => {
-                "the bridge does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
+                "the gateway does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
             }
             Refusal::BadImage => "an image is not valid base64 data (standard alphabet, padded, no line breaks)",
             Refusal::ImageType => "an image must be PNG, JPEG, GIF or WebP, and its data must match its declared type",
             Refusal::ImageTooLarge => "an image is too large",
             Refusal::TooManyImages => "the request has too many images",
             Refusal::ImageNotHere => "images are taken only in user messages",
-            Refusal::Audio => "audio input is not supported by the bridge",
-            Refusal::AudioOut => "audio output is not supported by the bridge",
-            Refusal::File => "file and document input is not supported by the bridge (images are)",
+            Refusal::Audio => "audio input is not supported by the gateway",
+            Refusal::AudioOut => "audio output is not supported by the gateway",
+            Refusal::File => "file and document input is not supported by the gateway (images are)",
             Refusal::BadMaxTokens => "max_tokens and max_completion_tokens must be a whole number of at least 1",
             Refusal::BadStop => "stop must be a string or a list of at most 16 strings of 1 to 256 bytes",
             Refusal::BadFormat => "response_format must be text, json_object or json_schema",
             Refusal::BadOutputFormat => "output_config.format must be a json_schema format with a schema",
             Refusal::BadToolChoice => "tool_choice is not understood or names a tool the request does not offer",
-            Refusal::Logprobs => "the bridge cannot return logprobs",
+            Refusal::Logprobs => "the gateway cannot return logprobs",
             Refusal::NoState => {
-                "the bridge keeps no stored responses, conversations or prompts; send the whole conversation in input"
+                "the gateway keeps no stored responses, conversations or prompts; send the whole conversation in input"
             }
             Refusal::Background => "background responses are not supported",
             Refusal::ToolType => "only the client's own tools are supported (no hosted or server tools)",
@@ -203,11 +203,11 @@ impl Refusal {
             Refusal::NotResponses => "the request is not a responses request",
             Refusal::NotCompletions => "the request is not a completions request",
             Refusal::CustomTool => "custom (free-form) tools are not supported; use function tools",
-            Refusal::Draining => "the bridge is draining and takes no new runs for now; try again later",
+            Refusal::Draining => "the gateway is draining and takes no new runs for now; try again later",
             Refusal::KeyModel => "this key may not use this model",
             Refusal::KeyRoute => "this key may not use this route",
             Refusal::KeyBusy => "this key has as many runs as it may have; try again shortly",
-            Refusal::WebOrigin => "this web origin may not use the bridge (see --cors-origin)",
+            Refusal::WebOrigin => "this web origin may not use the gateway (see --cors-origin)",
             Refusal::ForeignHost => "the request's Host header does not name this machine",
         }
     }
@@ -294,7 +294,7 @@ impl Refusal {
     }
 
     /// Whether a client may send the same request again and hope for another outcome: only
-    /// when the bridge was busy or failed for a moment. Sent as `x-should-retry`, which the
+    /// when the gateway was busy or failed for a moment. Sent as `x-should-retry`, which the
     /// OpenAI and Anthropic SDKs follow.
     pub fn retryable(self) -> bool {
         matches!(
@@ -332,7 +332,7 @@ impl Refusal {
     }
 }
 
-/// A tool the app offers.
+/// A tool the client offers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
     pub name: String,
@@ -340,7 +340,7 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
-/// A tool call the app sends back inside an assistant message.
+/// A tool call the client sends back inside an assistant message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallIn {
     pub id: String,
@@ -460,7 +460,7 @@ pub enum Message {
         text: String,
         calls: Vec<CallIn>,
     },
-    /// `is_error`: the app says the tool failed (Anthropic's `is_error`; OpenAI has no such field).
+    /// `is_error`: the client says the tool failed (Anthropic's `is_error`; OpenAI has no such field).
     Tool {
         call_id: String,
         text: String,
@@ -469,7 +469,7 @@ pub enum Message {
     },
 }
 
-/// A tool result the app sends back.
+/// A tool result the client sends back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOut {
     pub id: String,
@@ -485,7 +485,7 @@ pub enum Thinking {
     /// `{"type": "disabled"}`.
     Off,
     /// `enabled` (with its `budget_tokens`, when that is a number the CLI can be given) or
-    /// `adaptive`; also a `thinking` the bridge cannot read, which is taken as asking.
+    /// `adaptive`; also a `thinking` the gateway cannot read, which is taken as asking.
     On(Option<u32>),
 }
 
@@ -520,13 +520,13 @@ pub struct ChatRequest {
     /// The most output tokens of each model turn (the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`); a
     /// turn that reaches it ends the answer (`length` / `max_tokens`).
     pub max_tokens: Option<u32>,
-    /// Stop sequences, applied by the bridge to the answer's text.
+    /// Stop sequences, applied by the gateway to the answer's text.
     pub stop: Vec<String>,
     pub format: Option<Format>,
     pub choice: Choice,
     /// False: one tool call per turn is handed to the client; the model is told the others wait.
     pub parallel_calls: bool,
-    /// Further sentences of the bridge's own for the system prompt (the legacy completions route).
+    /// Further sentences of the gateway's own for the system prompt (the legacy completions route).
     pub extra_notes: Vec<String>,
 }
 
@@ -540,9 +540,9 @@ pub struct Shape {
     /// Images in the user messages.
     pub images: usize,
     pub stream: bool,
-    /// Messages as the bridge read them, system messages included.
+    /// Messages as the gateway read them, system messages included.
     pub msgs: usize,
-    /// Bytes of system prompt as the CLI gets it ([`system_len`]), without the bridge's own notes.
+    /// Bytes of system prompt as the CLI gets it ([`system_len`]), without the gateway's own notes.
     pub sys: usize,
     /// A structured answer was asked for (`response_format` / `text.format` JSON).
     pub fmt: bool,
@@ -606,7 +606,7 @@ impl ChatRequest {
         }
     }
 
-    /// What the bridge adds to the system prompt for what the client asked: a structured answer
+    /// What the gateway adds to the system prompt for what the client asked: a structured answer
     /// or a tool call. The CLI has no setting for either, so the model is asked in words.
     pub fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
@@ -750,15 +750,15 @@ pub fn effort_of(word: &str) -> Result<String, Refusal> {
 /// What a request that offers tools is told about where it runs, at the end of its system
 /// prompt (`--client-note`, on by default). The CLI adds an "Environment" section to every
 /// system prompt, a client's own included, naming the platform, shell, OS version and working
-/// directory of the machine the bridge runs on (checked with CLI 2.1.330); the client's tools
+/// directory of the machine the gateway runs on (checked with CLI 2.1.330); the client's tools
 /// run somewhere else. Without this the model takes the server's system for the user's.
 pub const CLIENT_NOTE: &str = "You are reached through an API. The Environment section of this prompt (working directory, platform, shell, OS version) describes the server that hosts you, not the user's machine: never use it for paths or shell syntax, and never mention that directory. Tools you are offered run on the client's machine, whose operating system is unknown unless the conversation says it: find out first (for example with a harmless command) before assuming paths or shell syntax.";
 
-/// What the bridge asks of the model for `response_format` JSON.
+/// What the gateway asks of the model for `response_format` JSON.
 const JSON_NOTE: &str =
     "Answer with a single JSON object and nothing else: no text before or after it and no code fence.";
 
-/// The refusal for a content part of a kind the bridge does not carry in this place: audio and
+/// The refusal for a content part of a kind the gateway does not carry in this place: audio and
 /// files nowhere, images only in user messages.
 pub fn attachment_refusal(kind: &str) -> Option<Refusal> {
     match kind {
@@ -779,7 +779,7 @@ pub fn count_image(seen: &mut usize, limits: &Limits) -> Result<(), Refusal> {
 }
 
 /// The image of an OpenAI `image_url` or `input_image` part: the URL as a string or as
-/// `{"url": ...}`. A `file_id` is a file the bridge does not have.
+/// `{"url": ...}`. A `file_id` is a file the gateway does not have.
 fn image_of(part: &Value, limits: &Limits) -> Result<Image, Refusal> {
     let url = match part.get("image_url") {
         Some(Value::String(url)) => url.as_str(),
@@ -809,7 +809,7 @@ pub fn user_content(content: Option<&Value>, limits: &Limits, seen: &mut usize) 
     Ok(out)
 }
 
-/// A tool name the bridge accepts: `[A-Za-z0-9_-]{1,64}`.
+/// A tool name the gateway accepts: `[A-Za-z0-9_-]{1,64}`.
 pub fn valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
@@ -820,7 +820,7 @@ pub const CLI_TOOL_NAME_MAX: usize = 63;
 
 /// The name a tool has toward the CLI: its own name, or, when that is too long for the CLI, its
 /// first 54 characters, `_` and 8 hex digits of a hash of the whole name. The client always sees
-/// its own name; the bridge maps back.
+/// its own name; the gateway maps back.
 pub fn cli_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
     if name.len() <= CLI_TOOL_NAME_MAX {
         return std::borrow::Cow::Borrowed(name);
@@ -1156,7 +1156,7 @@ pub fn apply_choice(tools: Vec<ToolDef>, choice: Choice) -> Result<(Vec<ToolDef>
 }
 
 /// The answer's text when the client asked for JSON: what is inside a code fence around it when
-/// that is one JSON value, otherwise the text unchanged (as OpenAI's JSON mode does, the bridge
+/// that is one JSON value, otherwise the text unchanged (as OpenAI's JSON mode does, the gateway
 /// asks for JSON and does not fail the answer when the model gives something else).
 pub fn json_answer(text: &str) -> String {
     let trimmed = text.trim();
@@ -1312,7 +1312,7 @@ fn user_block(out: &mut Content, nonce: &str, body: &Content) {
 /// is fenced by tags that carry `nonce`, a random value of the run, so text inside a mail or a
 /// tool result cannot close its fence and pose as another turn. A single user message is passed
 /// as it is, as `dev/claude_bridge.py` does (but for a line break before a `/` it begins with,
-/// see `Content::not_a_command`; a flattened conversation begins with the bridge's own words).
+/// see `Content::not_a_command`; a flattened conversation begins with the gateway's own words).
 /// Without images the prompt is one piece of text.
 pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
     let system = messages.iter().filter_map(|m| if let Message::System(s) = m { Some(s.as_str()) } else { None });
@@ -1367,7 +1367,7 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
 
 // ---- answers --------------------------------------------------------------------------------
 
-/// One tool call handed to the app.
+/// One tool call handed to the client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutCall {
     pub id: String,
@@ -1456,13 +1456,13 @@ pub fn usage_json(u: &Usage) -> Value {
 }
 
 /// `system_fingerprint`, OpenAI's mark of the backend configuration an answer came from. Here
-/// that is the bridge's own build: `fp_` and ten hex digits of a hash of its version, the same
+/// that is the gateway's own build: `fp_` and ten hex digits of a hash of its version, the same
 /// for every answer of one build.
 pub fn system_fingerprint() -> &'static str {
     static MARK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MARK.get_or_init(|| {
         // FNV-1a, 64 bits: stable across runs and builds.
-        let build = concat!("kweb-bridge ", env!("CARGO_PKG_VERSION"));
+        let build = concat!("model-gateway ", env!("CARGO_PKG_VERSION"));
         let hash =
             build.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         format!("fp_{:010x}", hash & 0xff_ffff_ffff)
@@ -1522,7 +1522,7 @@ fn model_json(id: &str) -> Value {
         "id": id,
         "object": "model",
         "created": 0,
-        "owned_by": "kweb-bridge",
+        "owned_by": "model-gateway",
         "type": "model",
         "display_name": id,
         "created_at": "1970-01-01T00:00:00Z",
@@ -1799,7 +1799,7 @@ mod tests {
         let prompt = flatten(&[Message::System("S".into()), Message::User(content)], "n0nce").1;
         assert_eq!((prompt.images(), prompt.text().as_str()), (1, "\n/cost"));
         assert!(prompt.stream_json_line().contains(r#"{"text":"\n/cost","type":"text"}"#));
-        // A conversation begins with the bridge's own words and needs nothing.
+        // A conversation begins with the gateway's own words and needs nothing.
         let turns = [Message::User("/cost".into()), Message::Assistant { text: "A".into(), calls: vec![] }];
         let turns = [&turns[..], &[Message::User("/clear".into())]].concat();
         let text = flatten(&turns, "n0nce").1.text();
@@ -2085,7 +2085,7 @@ x = 1
 
     /// Requests in the shapes other harnesses give the chat completions API. Written from what
     /// is known of their request code, not recorded from them: none of these was run against
-    /// the bridge (OpenCode was; see the README). Each must be read without a refusal.
+    /// the gateway (OpenCode was; see the README). Each must be read without a refusal.
     #[test]
     fn takes_the_shapes_other_harnesses_send() {
         let models: Vec<String> = vec!["claude-haiku-4-5".into()];
