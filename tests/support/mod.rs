@@ -373,7 +373,12 @@ pub fn read_sse(body: &str) -> Streamed {
 
 pub fn pid_alive(pid: u32) -> bool {
     if cfg!(windows) {
-        let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output();
+        // Every process these tests ask about is a fake CLI. Windows gives the number of a
+        // process that has ended to the next one at once, so on a busy machine a number alone
+        // may name some other program by the time it is looked at.
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FI", "IMAGENAME eq fake-claude.exe", "/NH", "/FO", "CSV"])
+            .output();
         match out {
             Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
             Err(_) => true,
