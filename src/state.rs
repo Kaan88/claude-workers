@@ -1,5 +1,6 @@
 //! What every request handler shares.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,8 @@ pub struct State {
     pub slots: Arc<Semaphore>,
     /// The request body bytes held at once, in KiB.
     pub body_budget: Arc<Semaphore>,
+    /// What each named key holds of that budget now, in KiB, by the key's id.
+    pub body_shares: Arc<Mutex<HashMap<String, usize>>>,
     pub lockout: Lockout,
     /// The CLI's whole environment, worked out once.
     pub child_env: Vec<(OsString, OsString)>,
@@ -64,6 +67,7 @@ impl State {
             registry: Registry::default(),
             slots: Arc::new(Semaphore::new(limits.max_runs)),
             body_budget: Arc::new(Semaphore::new(body)),
+            body_shares: Arc::default(),
             lockout: parts.lockout,
             child_env: parts.child_env,
             shutdown: parts.shutdown,

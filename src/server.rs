@@ -472,28 +472,94 @@ async fn authorized(
 /// How long a request body may send nothing before it is given up.
 const BODY_IDLE: Duration = Duration::from_secs(30);
 
+/// The slowest a whole body may arrive, in bytes a second (256 kbit/s).
+const BODY_RATE: usize = 32 * 1024;
+
+/// How long a body that reserved `bytes` may take in all: `BODY_IDLE`, and the time those bytes
+/// take at `BODY_RATE`. A sender that keeps a connection alive with a byte now and then holds
+/// its part of the budget this long and no longer.
+fn body_time(bytes: usize) -> Duration {
+    BODY_IDLE + Duration::from_secs((bytes / BODY_RATE) as u64)
+}
+
 /// A request body, with its share of the bytes all bodies may hold at once.
 struct Read {
     bytes: Bytes,
     _budget: OwnedSemaphorePermit,
+    _share: Option<KeyShare>,
 }
 
-/// Reads a request body of at most `max` bytes. Its declared length (or `max`, when it declares
-/// none) is reserved from the bridge's budget first, so that many large bodies at once cannot
-/// exhaust memory (429 when the budget is spent). A slow sender is given up after `BODY_IDLE`
-/// without a byte, not after a fixed total, so a large body on a slow line still arrives.
-async fn read_body(state: &State, req: Request<Incoming>, max: usize) -> Result<Read, Refusal> {
+/// What one body of a named key holds of the body budget; given back when dropped.
+struct KeyShare {
+    shares: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    key_id: String,
+    kib: usize,
+}
+
+impl KeyShare {
+    /// Takes `kib` for the key if it then holds at most `most`.
+    fn take(state: &State, key_id: &str, kib: usize, most: usize) -> Option<KeyShare> {
+        let mut shares = state.body_shares.lock().unwrap_or_else(|e| e.into_inner());
+        let held = shares.get(key_id).copied().unwrap_or(0);
+        if held.saturating_add(kib) > most {
+            return None;
+        }
+        shares.insert(key_id.to_string(), held + kib);
+        Some(KeyShare { shares: state.body_shares.clone(), key_id: key_id.to_string(), kib })
+    }
+}
+
+impl Drop for KeyShare {
+    fn drop(&mut self) {
+        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        match shares.get_mut(&self.key_id) {
+            Some(held) if *held > self.kib => *held -= self.kib,
+            _ => {
+                shares.remove(&self.key_id);
+            }
+        }
+    }
+}
+
+/// The most a named key's bodies may hold of the body budget at once, in KiB: one largest body
+/// for each run the key may have and one more, as the bridge's own budget is made, but never
+/// the whole of it: one largest body always stays for the other keys.
+fn key_share_kib(identity: &Identity, limits: &crate::config::Limits) -> usize {
+    let runs = identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(limits.max_runs));
+    let bodies = runs.saturating_add(1).min(limits.max_runs.max(1));
+    limits.max_body.div_ceil(1024).saturating_mul(bodies)
+}
+
+/// Reads a request body of at most `--max-body` bytes. Its declared length (or the most, when
+/// it declares none) is reserved from the bridge's budget first, so that many large bodies at
+/// once cannot exhaust memory (429 when the budget is spent, or when a named key holds as much
+/// of it as one key may). A slow sender is given up after `BODY_IDLE` without a byte, and after
+/// `body_time` in all, which grows with the size, so a large body on a slow line still arrives.
+async fn read_body(
+    state: &State,
+    req: Request<Incoming>,
+    limits: &crate::config::Limits,
+    identity: &Identity,
+) -> Result<Read, Refusal> {
+    let max = limits.max_body;
     let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > max as u64) {
         return Err(Refusal::TooLarge);
     }
     let reserve = declared.map_or(max, |n| n as usize);
-    let kib = u32::try_from(reserve.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
-    let budget = state.body_budget.clone().try_acquire_many_owned(kib).map_err(|_| Refusal::Busy)?;
+    let kib = reserve.div_ceil(1024).max(1);
+    let share = match &identity.id {
+        Some(id) => Some(KeyShare::take(state, id, kib, key_share_kib(identity, limits)).ok_or(Refusal::Busy)?),
+        None => None,
+    };
+    let permits = u32::try_from(kib).unwrap_or(u32::MAX);
+    let budget = state.body_budget.clone().try_acquire_many_owned(permits).map_err(|_| Refusal::Busy)?;
     let mut body = req.into_body();
     let mut out = Vec::with_capacity(reserve.min(1 << 20));
+    let give_up = tokio::time::Instant::now() + body_time(reserve);
     loop {
-        match tokio::time::timeout(BODY_IDLE, body.frame()).await {
+        let wait = BODY_IDLE.min(give_up.saturating_duration_since(tokio::time::Instant::now()));
+        match tokio::time::timeout(wait, body.frame()).await {
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     if out.len() + data.len() > max {
@@ -509,7 +575,7 @@ async fn read_body(state: &State, req: Request<Incoming>, max: usize) -> Result<
     if declared.is_some_and(|n| n != out.len() as u64) {
         return Err(Refusal::Unreadable);
     }
-    Ok(Read { bytes: Bytes::from(out), _budget: budget })
+    Ok(Read { bytes: Bytes::from(out), _budget: budget, _share: share })
 }
 
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
@@ -525,7 +591,7 @@ async fn count_tokens(
         return refuse(protocol, Refusal::KeyRoute);
     }
     let limits = state.limits();
-    let body = match read_body(state, req, limits.max_body).await {
+    let body = match read_body(state, req, &limits, identity).await {
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
@@ -611,7 +677,7 @@ async fn answer(
         return Err(Refusal::KeyRoute);
     }
     let limits = state.limits();
-    let body = read_body(state, req, limits.max_body).await?;
+    let body = read_body(state, req, &limits, identity).await?;
     let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
     let bytes = &body.bytes;
@@ -1206,6 +1272,33 @@ async fn wait_for_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_has_a_time_that_grows_with_its_size_and_a_key_a_share_of_the_budget() {
+        assert_eq!(body_time(0), Duration::from_secs(30));
+        assert_eq!(body_time(1 << 20), Duration::from_secs(30 + 32));
+        assert_eq!(body_time(24 << 20), Duration::from_secs(30 + 768));
+        // A named key: a body for each run it may have and one more, and never every body.
+        let limits = crate::config::Limits::default();
+        let per_body = (24 << 20) / 1024;
+        let mut key = Identity { id: Some("abc".into()), ..Identity::anonymous("phone") };
+        assert_eq!(key_share_kib(&key, &limits), 5 * per_body, "half of 8 runs, and one more");
+        key.max_runs = Some(1);
+        assert_eq!(key_share_kib(&key, &limits), 2 * per_body);
+        key.max_runs = Some(100);
+        assert_eq!(key_share_kib(&key, &limits), 8 * per_body, "of the 9 there are");
+        // What a key holds is counted and given back.
+        let state = crate::state::tests::state();
+        let first = KeyShare::take(&state, "abc", 600, 1000).expect("room");
+        assert!(KeyShare::take(&state, "abc", 401, 1000).is_none());
+        let second = KeyShare::take(&state, "abc", 400, 1000).expect("room");
+        assert!(KeyShare::take(&state, "abc", 1, 1000).is_none());
+        assert!(KeyShare::take(&state, "other", 1000, 1000).is_some(), "another key has its own (dropped at once)");
+        drop(first);
+        assert!(KeyShare::take(&state, "abc", 600, 1000).is_some());
+        drop(second);
+        assert!(state.body_shares.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn the_tool_endpoint_has_room_for_every_run() {

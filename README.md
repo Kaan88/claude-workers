@@ -792,9 +792,12 @@ per model turn, 1000 tool rounds per run, 30 minutes for the app's tool results 
 client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
 run, 64 connections at once on the app-facing listener (on the tool endpoint as many as every
 run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,
-times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives (a slow line
-may take longer in all), the bodies being read at once at most one largest body per run and one
-more (429 beyond that), and one line of the CLI's output at most twice the body limit (16 MiB at
+times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives, and
+in all 30 s and a second for every 32 KiB of the size it declares (of `--max-body` when it
+declares none; 13 minutes for 24 MiB), the bodies being read at once at most one largest body
+per run and one more (429 beyond that; a named key's bodies may hold one largest body for each
+run the key may have and one more of these, and never all of them, so one key cannot keep the
+others from sending), and one line of the CLI's output at most twice the body limit (16 MiB at
 least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
 refused at start, in plain words. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client

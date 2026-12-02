@@ -438,3 +438,52 @@ fn a_loose_state_directory_is_closed_or_refused() {
     assert!(log.contains("it is now mode 700"), "{log}");
     let _ = std::fs::remove_dir_all(files);
 }
+
+/// A named key cannot hold the whole body budget with bodies that never finish: it has a share
+/// (a body per run it may have, and one more), beyond which its own requests get 429 while
+/// another key's request is read and answered.
+#[test]
+fn one_key_cannot_hold_every_place_for_a_request_body() {
+    let files = unique_dir();
+    let (keys, state) = (files.join("keys.json"), files.join("state"));
+    let key = |label: &str| {
+        let (ok, out, err) = ctl(&["keys", "new", label], &keys, &files.join("unused-state"));
+        assert!(ok, "{err}");
+        out.lines().next().unwrap().to_string()
+    };
+    let (slow, other) = (key("slow"), key("other"));
+    // Room for three bodies of at most 1000 bytes; a key without a limit of its own may have one
+    // run of the two, so two bodies.
+    let args = ["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap()];
+    let bridge = Bridge::start(
+        json!({"scenarios": [{"when": "Say hello", "steps": [{"text": "Hello."}]}]}),
+        &[&args[..], &["--max-body", "1000", "--max-runs", "2"]].concat(),
+        None,
+    );
+    let held = || {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(bridge.addr).unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow}\r\n\
+             Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{"
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s
+    };
+    let (a, b) = (held(), held());
+    std::thread::sleep(Duration::from_millis(300));
+    let third = bridge.chat(Some(&slow), &hello());
+    assert_eq!(third.status, 429, "{}", third.body);
+    assert_eq!(third.json()["error"]["message"], "the bridge is busy; try again shortly");
+    let answered = bridge.chat(Some(&other), &hello());
+    assert_eq!(answered.status, 200, "{}", answered.body);
+    // Its share comes back with its connections.
+    drop((a, b));
+    let start = Instant::now();
+    while bridge.chat(Some(&slow), &hello()).status != 200 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the key's share never came back");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    bridge.stop();
+    let _ = std::fs::remove_dir_all(files);
+}
