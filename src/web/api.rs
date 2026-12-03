@@ -3,8 +3,9 @@
 //!
 //! Reads are `GET /api/...`; changes are `POST /api/...` with a JSON body. An error is
 //! `{"error": {"kind": ..., "message": ...}}`; a change that needs to be confirmed answers 409
-//! with kind `confirm` and the question as its message, and is done when it is sent again with
-//! `"confirm": true`.
+//! with kind `confirm`, the question as its message, its `warnings` and the `plan`'s token, and
+//! is done when it is sent again with `"plan": <token>`, if what it would do is still what was
+//! asked (otherwise it answers 409 again, with the new question and token).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -385,7 +386,11 @@ async fn change_password(web: &Arc<Web>, peer: SocketAddr, session: &str, body: 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Change {
+    /// Taken for what older pages send, and never enough: a change is done only with the plan's
+    /// token from the question (`plan`).
+    #[allow(dead_code)]
     confirm: bool,
+    plan: Option<String>,
     name: String,
     id: Option<String>,
     on: Option<bool>,
@@ -433,22 +438,30 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
         _ => return refuse(404, "invalid", "no such call"),
     };
     let resp = match path {
-        "/api/keys/revoke" => core(web, move |g| g.revoke_key(&c.name, c.confirm)).await,
-        "/api/keys/rotate" => core(web, move |g| g.rotate_key(&c.name, c.expires_days, c.confirm)).await,
-        "/api/keys/prune" => core(web, move |g| g.prune_keys(c.confirm)).await,
+        "/api/keys/revoke" => core(web, move |g| g.revoke_key_planned(&c.name, c.plan.as_deref())).await,
+        "/api/keys/rotate" => {
+            core(web, move |g| g.rotate_key_planned(&c.name, c.expires_days, c.plan.as_deref())).await
+        }
+        "/api/keys/prune" => core(web, move |g| g.prune_keys_planned(c.plan.as_deref())).await,
         "/api/public" => match c.on {
-            Some(on) => core(web, move |g| g.set_public(on, c.cancel_public, c.confirm)).await,
+            Some(on) => core(web, move |g| g.set_public_planned(on, c.cancel_public, c.plan.as_deref())).await,
             None => refuse(400, "invalid", "say on: true or false"),
         },
         "/api/runs/cancel" => match c.id {
-            Some(id) => core(web, move |g| g.cancel_run(&id, c.confirm).map(|()| json!({"cancelled": id}))).await,
+            Some(id) => {
+                core(web, move |g| g.cancel_run_planned(&id, c.plan.as_deref()).map(|()| json!({"cancelled": id})))
+                    .await
+            }
             None => refuse(400, "invalid", "name the run: id"),
         },
         "/api/runs/end" => {
-            core(web, move |g| g.end_waiting(c.id.as_deref(), c.confirm).map(|n| json!({"ended": n}))).await
+            core(web, move |g| g.end_waiting_planned(c.id.as_deref(), c.plan.as_deref()).map(|n| json!({"ended": n})))
+                .await
         }
         "/api/drain" => match c.on {
-            Some(on) => core(web, move |g| g.drain(on, c.confirm).map(|d| json!({"draining": d}))).await,
+            Some(on) => {
+                core(web, move |g| g.drain_planned(on, c.plan.as_deref()).map(|d| json!({"draining": d}))).await
+            }
             None => refuse(400, "invalid", "say on: true or false"),
         },
         "/api/firewall" => {
@@ -457,9 +470,9 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
                 "allow" => List::Allow,
                 _ => return refuse(400, "invalid", "list is block or allow"),
             };
-            core(web, move |g| g.change_list(list, &c.address, c.add, c.overwrite, c.confirm)).await
+            core(web, move |g| g.change_list_planned(list, &c.address, c.add, c.overwrite, c.plan.as_deref())).await
         }
-        _ => core(web, move |g| g.set_access_policies(c.app.as_deref(), &c.policies, c.confirm)).await,
+        _ => core(web, move |g| g.set_access_policies_planned(c.app.as_deref(), &c.policies, c.plan.as_deref())).await,
     };
     if resp.status() == 200 {
         crate::log::line(format_args!("web: {what}, from {ip}"));

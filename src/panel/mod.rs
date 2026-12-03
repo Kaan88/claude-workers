@@ -38,6 +38,15 @@ pub use types::*;
 pub struct Error {
     pub kind: ErrorKind,
     pub message: String,
+    /// With [`ErrorKind::Confirm`] from a `..._planned` call: the token of the plan the question
+    /// describes. Sent back with the same call, it does exactly that plan, or is refused when the
+    /// plan has changed meanwhile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// With [`ErrorKind::Confirm`]: what to look out for, one sentence each, apart from the
+    /// question (a panel shows them as warnings).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -59,7 +68,7 @@ pub enum ErrorKind {
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Error {
-        Error { kind, message: message.into() }
+        Error { kind, message: message.into(), plan: None, warnings: Vec::new() }
     }
 
     fn confirm(question: impl Into<String>) -> Error {
@@ -83,7 +92,7 @@ impl Error {
         } else {
             ErrorKind::Failed
         };
-        Error { kind, message }
+        Error::new(kind, message)
     }
 }
 
@@ -100,6 +109,84 @@ fn not_running(message: &str) -> bool {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How a call that changes something goes ahead.
+#[derive(Debug, Clone, Copy)]
+enum Go<'a> {
+    /// Ask: nothing is done; the error is the question (with the plan's token).
+    Ask,
+    /// Do it as it is now (`confirm: true` of the plain calls).
+    Do,
+    /// Do it only if the plan is still the one with this token.
+    Planned(&'a str),
+}
+
+impl<'a> Go<'a> {
+    fn of(confirm: bool) -> Go<'a> {
+        if confirm {
+            Go::Do
+        } else {
+            Go::Ask
+        }
+    }
+
+    fn plan(token: Option<&'a str>) -> Go<'a> {
+        match token {
+            Some(token) => Go::Planned(token),
+            None => Go::Ask,
+        }
+    }
+}
+
+/// What a change would do: the question, what it depends on, and the warnings.
+struct Asked {
+    question: String,
+    state: String,
+    warnings: Vec<String>,
+}
+
+impl Asked {
+    fn new(question: String, state: String) -> Asked {
+        Asked { question, state, warnings: Vec::new() }
+    }
+
+    /// The plan's token: the first 16 hex digits of SHA-256 over the question, the state it
+    /// depends on and the warnings.
+    fn token(&self) -> String {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for part in [&self.question, &self.state, &self.warnings.join("\n")] {
+            h.update(part.as_bytes());
+            h.update([0u8]);
+        }
+        h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Whether to go ahead: for `Go::Do` at once; otherwise the plan is made and asked about, or
+/// compared with the token the operator was asked with.
+fn decide(go: Go, plan: impl FnOnce() -> Result<Asked>) -> Result<()> {
+    if let Go::Do = go {
+        return Ok(());
+    }
+    let asked = plan()?;
+    let token = asked.token();
+    match go {
+        Go::Planned(sent) if subtle::ConstantTimeEq::ct_eq(sent.as_bytes(), token.as_bytes()).into() => Ok(()),
+        Go::Planned(_) => Err(Error {
+            kind: ErrorKind::Confirm,
+            message: format!("It changed since you were asked; look again. {}", asked.question),
+            plan: Some(token),
+            warnings: asked.warnings,
+        }),
+        _ => Err(Error {
+            kind: ErrorKind::Confirm,
+            message: asked.question,
+            plan: Some(token),
+            warnings: asked.warnings,
+        }),
+    }
+}
 
 /// The last thing read from Cloudflare, so that the recent addresses can be marked with what
 /// blocks them without a call to Cloudflare each time.
@@ -267,6 +354,28 @@ impl Gateway {
                  of the answer."
             )));
         }
+        self.cancel_run_go(id, Go::Do)
+    }
+
+    /// [`Gateway::cancel_run`] tied to the plan the operator was asked about: `None` asks (the
+    /// error carries the plan's token); the token does it if the run is still there.
+    pub fn cancel_run_planned(&self, id: &str, plan: Option<&str>) -> Result<()> {
+        self.cancel_run_go(id, Go::plan(plan))
+    }
+
+    fn cancel_run_go(&self, id: &str, go: Go) -> Result<()> {
+        decide(go, || {
+            let run =
+                self.runs()?.into_iter().find(|r| r.id == id).ok_or_else(|| Error::invalid("no run has this id"))?;
+            Ok(Asked::new(
+                format!(
+                    "Cancel run {id} ({}, key {}, {})? Its CLI process is ended now and its client gets an error \
+                     instead of the rest of the answer.",
+                    run.model, run.key, run.route
+                ),
+                format!("{}|{}|{}", run.id, run.key, run.model),
+            ))
+        })?;
         self.call(json!({"cmd": "cancel", "run": id})).map(|_| ())
     }
 
@@ -286,13 +395,58 @@ impl Gateway {
         Ok(self.call(json!({"cmd": "evict", "run": id}))?["evicted"].as_u64().unwrap_or(0))
     }
 
+    /// [`Gateway::end_waiting`] tied to the plan: the token holds the runs that were waiting.
+    pub fn end_waiting_planned(&self, id: Option<&str>, plan: Option<&str>) -> Result<u64> {
+        decide(Go::plan(plan), || {
+            let mut waiting: Vec<String> = self
+                .runs()?
+                .into_iter()
+                .filter(|r| r.waiting_secs.is_some() && id.is_none_or(|id| r.id == id))
+                .map(|r| r.id)
+                .collect();
+            waiting.sort();
+            if waiting.is_empty() {
+                return Err(Error::invalid(match id {
+                    Some(_) => "no run with this id waits for tool results",
+                    None => "no run waits for tool results",
+                }));
+            }
+            let question = match id {
+                Some(id) => format!(
+                    "End run {id}, which waits for its client's tool results? If the client sends them after all, \
+                     its conversation goes on in a fresh run."
+                ),
+                None => format!(
+                    "End the {} runs that wait for tool results? A client that sends its results after all goes on \
+                     in a fresh run.",
+                    waiting.len()
+                ),
+            };
+            Ok(Asked::new(question, waiting.join(" ")))
+        })?;
+        Ok(self.call(json!({"cmd": "evict", "run": id}))?["evicted"].as_u64().unwrap_or(0))
+    }
+
     /// Drains (new runs are refused with 503, follow-ups of running ones go on) or stops draining.
     pub fn drain(&self, on: bool, confirm: bool) -> Result<bool> {
-        if on && !confirm {
-            return Err(Error::confirm(
-                "Drain the gateway? New runs are refused with 503 until draining is switched off again; the tool \
-                 results of runs in progress are still taken.",
-            ));
+        self.drain_go(on, Go::of(confirm))
+    }
+
+    /// [`Gateway::drain`] tied to the plan (stopping a drain is not asked).
+    pub fn drain_planned(&self, on: bool, plan: Option<&str>) -> Result<bool> {
+        self.drain_go(on, Go::plan(plan))
+    }
+
+    fn drain_go(&self, on: bool, go: Go) -> Result<bool> {
+        if on {
+            decide(go, || {
+                Ok(Asked::new(
+                    "Drain the gateway? New runs are refused with 503 until draining is switched off again; the tool \
+                     results of runs in progress are still taken."
+                        .to_string(),
+                    "drain".to_string(),
+                ))
+            })?;
         }
         Ok(self.call(json!({"cmd": "drain", "on": on}))?["draining"] == true)
     }
@@ -404,6 +558,17 @@ impl Gateway {
         })
     }
 
+    /// The live key a name (id or label; an id wins) stands for, as `keys::KeyFile` finds it.
+    fn live_key(&self, name: &str) -> Result<Key> {
+        let list = self.keys()?.keys;
+        let live = || list.iter().filter(|k| k.live);
+        live()
+            .find(|k| k.id == name)
+            .or_else(|| live().find(|k| k.label == name))
+            .cloned()
+            .ok_or_else(|| Error::invalid("no live key has this label or id"))
+    }
+
     /// Revokes a key, by label or id (an id wins). Its runs go on; its next request is refused.
     pub fn revoke_key(&self, name: &str, confirm: bool) -> Result<KeyChange> {
         if !confirm {
@@ -412,6 +577,27 @@ impl Gateway {
                  started go on. This cannot be undone: the client needs a new key."
             )));
         }
+        self.revoke_key_now(name)
+    }
+
+    /// [`Gateway::revoke_key`] tied to the plan: the token holds the key the name stood for when
+    /// the operator was asked.
+    pub fn revoke_key_planned(&self, name: &str, plan: Option<&str>) -> Result<KeyChange> {
+        decide(Go::plan(plan), || {
+            let k = self.live_key(name)?;
+            Ok(Asked::new(
+                format!(
+                    "Revoke the key {} ({})? Every client that uses it is refused from its next request on. Runs it \
+                     started go on. This cannot be undone: the client needs a new key.",
+                    k.label, k.id
+                ),
+                format!("{}|{}|{}", k.id, k.label, k.created),
+            ))
+        })?;
+        self.revoke_key_now(name)
+    }
+
+    fn revoke_key_now(&self, name: &str) -> Result<KeyChange> {
         if self.is_remote() {
             let v = self.call(json!({"cmd": "key_revoke", "name": name}))?;
             return Ok(KeyChange {
@@ -446,6 +632,32 @@ impl Gateway {
                  key is revoked at once, so every client that uses it is refused until it is given the new one."
             )));
         }
+        self.rotate_key_now(name, expires_days)
+    }
+
+    /// [`Gateway::rotate_key`] tied to the plan: the token holds the key the name stood for.
+    pub fn rotate_key_planned(&self, name: &str, expires_days: Option<u64>, plan: Option<&str>) -> Result<MadeKey> {
+        if expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+            return Err(Error::invalid("the expiry is 1 to 3650 days"));
+        }
+        decide(Go::plan(plan), || {
+            let k = self.live_key(name)?;
+            Ok(Asked::new(
+                format!(
+                    "Rotate the key {} ({})? A new key is made with the same label and limits and shown once; the \
+                     old key is revoked at once, so every client that uses it is refused until it is given the new \
+                     one.{}",
+                    k.label,
+                    k.id,
+                    expires_days.map(|d| format!(" The new key expires in {d} days.")).unwrap_or_default()
+                ),
+                format!("{}|{}|{}|{expires_days:?}", k.id, k.label, k.created),
+            ))
+        })?;
+        self.rotate_key_now(name, expires_days)
+    }
+
+    fn rotate_key_now(&self, name: &str, expires_days: Option<u64>) -> Result<MadeKey> {
         if self.is_remote() {
             let v = self.call(json!({"cmd": "key_rotate", "name": name, "expires_days": expires_days}))?;
             let key = v["key"]
@@ -486,6 +698,29 @@ impl Gateway {
                  shows them.",
             ));
         }
+        self.prune_keys_now()
+    }
+
+    /// [`Gateway::prune_keys`] tied to the plan: the token holds the revoked keys there were.
+    pub fn prune_keys_planned(&self, plan: Option<&str>) -> Result<KeyChange> {
+        decide(Go::plan(plan), || {
+            let revoked: Vec<String> = self.keys()?.keys.into_iter().filter(|k| !k.live).map(|k| k.id).collect();
+            if revoked.is_empty() {
+                return Err(Error::invalid("no key is revoked: there is nothing to remove"));
+            }
+            Ok(Asked::new(
+                format!(
+                    "Remove the {} revoked keys from the keys file? They are refused already; afterwards the list no \
+                     longer shows them.",
+                    revoked.len()
+                ),
+                revoked.join(" "),
+            ))
+        })?;
+        self.prune_keys_now()
+    }
+
+    fn prune_keys_now(&self) -> Result<KeyChange> {
         if self.is_remote() {
             let v = self.call(json!({"cmd": "key_prune"}))?;
             return Ok(KeyChange { note: format!("removed {} revoked keys", v["removed"].as_u64().unwrap_or(0)) });
@@ -516,13 +751,22 @@ impl Gateway {
         Ok(Public::of(&self.call(json!({"cmd": "public"}))?["public"]))
     }
 
-    /// Switches public access. Off asks first; `cancel_public` also ends the runs that came in
-    /// through the tunnel.
+    /// Switches public access. Both ways ask first (on exposes the gateway through the tunnel
+    /// again); `cancel_public` also ends the runs that came in through the tunnel.
     pub fn set_public(&self, on: bool, cancel_public: bool, confirm: bool) -> Result<PublicChange> {
+        self.set_public_go(on, cancel_public, Go::of(confirm))
+    }
+
+    /// [`Gateway::set_public`] tied to the plan the operator was asked about.
+    pub fn set_public_planned(&self, on: bool, cancel_public: bool, plan: Option<&str>) -> Result<PublicChange> {
+        self.set_public_go(on, cancel_public, Go::plan(plan))
+    }
+
+    fn set_public_go(&self, on: bool, cancel_public: bool, go: Go) -> Result<PublicChange> {
         if on && cancel_public {
             return Err(Error::invalid("cancelling the public runs goes with switching public access off"));
         }
-        if !on && !confirm {
+        decide(go, || {
             let p = self.public()?;
             if !p.configured {
                 return Err(Error::invalid(format!(
@@ -530,21 +774,30 @@ impl Gateway {
                     crate::public::NOT_CONFIGURED
                 )));
             }
-            let runs = match (p.runs, cancel_public) {
-                (0, _) => String::new(),
-                (n, true) => format!(" The {n} runs that came in through the tunnel are cancelled now."),
-                (n, false) => format!(
-                    " The {n} runs that came in through the tunnel are not ended: they finish, or wait for tool \
-                     results that can no longer come."
-                ),
+            let proxies = p.trusted_proxies.join(", ");
+            let question = if on {
+                format!(
+                    "Switch public access on? Requests that come through the tunnel (through {proxies}) are let in \
+                     again: the gateway can be reached from the internet, as far as Cloudflare Access, the lists at \
+                     Cloudflare and its keys let anyone through."
+                )
+            } else {
+                let runs = match (p.runs, cancel_public) {
+                    (0, _) => String::new(),
+                    (n, true) => format!(" The {n} runs that came in through the tunnel are cancelled now."),
+                    (n, false) => format!(
+                        " The {n} runs that came in through the tunnel are not ended: they finish, or wait for tool \
+                         results that can no longer come."
+                    ),
+                };
+                format!(
+                    "Switch public access off? Every request that comes through the tunnel (through {proxies}) is \
+                     refused with 503 until it is switched on again; the LAN and this machine are not touched, and \
+                     the tunnel itself keeps running.{runs}"
+                )
             };
-            return Err(Error::confirm(format!(
-                "Switch public access off? Every request that comes through the tunnel (through {}) is refused with \
-                 503 until it is switched on again; the LAN and this machine are not touched, and the tunnel itself \
-                 keeps running.{runs}",
-                p.trusted_proxies.join(", ")
-            )));
-        }
+            Ok(Asked::new(question, format!("{on}|{cancel_public}|{}|{proxies}", p.on)))
+        })?;
         let v = self.call(json!({"cmd": "set_public", "on": on, "cancel_public": cancel_public}))?;
         let public = Public::of(&v["public"]);
         let cancelled = v["cancelled"].as_u64().unwrap_or(0);
@@ -672,6 +925,24 @@ impl Gateway {
         overwrite: bool,
         confirm: bool,
     ) -> Result<Firewall> {
+        self.change_list_go(list, address, add, overwrite, Go::of(confirm))
+    }
+
+    /// [`Gateway::change_list`] tied to the plan: the token holds what Cloudflare held when the
+    /// operator was asked, so a change made meanwhile is said instead of overridden. The
+    /// warnings are apart from the question.
+    pub fn change_list_planned(
+        &self,
+        list: List,
+        address: &str,
+        add: bool,
+        overwrite: bool,
+        plan: Option<&str>,
+    ) -> Result<Firewall> {
+        self.change_list_go(list, address, add, overwrite, Go::plan(plan))
+    }
+
+    fn change_list_go(&self, list: List, address: &str, add: bool, overwrite: bool, go: Go) -> Result<Firewall> {
         if overwrite && !add {
             return Err(Error::invalid("taking an address out never replaces a rule that was changed by hand"));
         }
@@ -680,9 +951,24 @@ impl Gateway {
         let before = cloudflare::read(self.transport.as_ref(), settings).map_err(Error::failed)?;
         self.remember(&before);
         let after = cloudflare::plan(&before, list, net, add, overwrite, &settings.host).map_err(Error::invalid)?;
-        if !confirm {
-            return Err(Error::confirm(cloudflare::sentence(&before, list, net, add, &after, settings)));
-        }
+        decide(go, || {
+            let question = cloudflare::sentence(&before, list, net, add, &after, settings);
+            let mut warnings = Vec::new();
+            let host = &settings.host;
+            match (list, add, before.nets(list).is_empty(), after.is_empty()) {
+                (List::Allow, true, true, _) => warnings.push(format!(
+                    "Every address that is not on the allow list will be refused at Cloudflare for {host}, \
+                     whatever Cloudflare Access says."
+                )),
+                (List::Allow, false, _, true) => warnings.push(format!(
+                    "{host} will be open to every address again, as far as Cloudflare Access, the block list and \
+                     the keys let it."
+                )),
+                _ => {}
+            }
+            let state = format!("{:?}|{:?}|{}", before.block, before.allow, before.others);
+            Ok(Asked { question, state, warnings })
+        })?;
         let now = cloudflare::change(self.transport.as_ref(), settings, list, net, add, overwrite).map_err(|e| {
             if let Ok(fresh) = cloudflare::read(self.transport.as_ref(), settings) {
                 self.remember(&fresh);
@@ -748,6 +1034,36 @@ impl Gateway {
             return Err(Error::confirm(question));
         }
         crate::access::apply(self.transport.as_ref(), settings, &plan, &backups).map_err(Error::failed)
+    }
+
+    /// [`Gateway::set_access_policies`] tied to the plan: the token holds the application as it
+    /// was when the operator was asked (its policies and when it last changed) and the choice;
+    /// the warnings are apart from the question.
+    pub fn set_access_policies_planned(
+        &self,
+        app: Option<&str>,
+        policies: &[String],
+        plan: Option<&str>,
+    ) -> Result<AccessChanged> {
+        let settings = self.access_settings()?;
+        let backups = self
+            .backup_dir
+            .clone()
+            .ok_or_else(|| Error::failed("there is no folder of the operator's config file to keep the backup in"))?;
+        let planned =
+            crate::access::plan(self.transport.as_ref(), settings, app, policies, &backups).map_err(|e| match e {
+                crate::access::NotPlanned::Choice(m) => Error::invalid(m),
+                crate::access::NotPlanned::Failed(m) => Error::failed(m),
+            })?;
+        decide(Go::plan(plan), || {
+            let ids: Vec<&str> = planned.chosen.iter().map(|p| p.id.as_str()).collect();
+            Ok(Asked {
+                question: planned.question.clone(),
+                state: format!("{}|{}|{}", planned.raw, planned.app.id, ids.join(" ")),
+                warnings: planned.warnings.clone(),
+            })
+        })?;
+        crate::access::apply(self.transport.as_ref(), settings, &planned, &backups).map_err(Error::failed)
     }
 }
 

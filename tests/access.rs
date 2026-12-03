@@ -317,3 +317,38 @@ fn only_a_self_hosted_application_of_this_host_alone_is_written_and_a_backup_is_
     assert_eq!(std::fs::read(&first.backup).unwrap(), before, "a backup is never overwritten");
     let _ = std::fs::remove_dir_all(backups);
 }
+
+#[test]
+fn a_change_is_done_only_as_it_was_asked() {
+    let zone = FakeZone::with(vec![]);
+    let backups = unique_dir();
+    let g = Gateway::local(backups.join("state"), None)
+        .with_cloudflare(Some(settings("unused")), Arc::new(Direct(zone.clone())))
+        .with_backup_dir(backups.clone());
+    let chosen = vec!["everyone".to_string(), "ips".to_string()];
+    let ask = g.set_access_policies_planned(None, &chosen, None).unwrap_err();
+    assert_eq!(ask.kind, ErrorKind::Confirm);
+    let token = ask.plan.clone().expect("a plan's token");
+    assert!(!ask.message.contains("WARNING") && ask.warnings.iter().any(|w| w.contains("includes everyone")));
+    let json = serde_json::to_value(&ask).unwrap();
+    assert!(json["plan"] == token.as_str() && json["warnings"].is_array(), "{json}");
+    // Someone changes the application meanwhile: the old answer is refused, and asked anew.
+    {
+        let mut apps = zone.apps.lock().unwrap();
+        let app = apps.iter_mut().find(|a| a["id"] == APP).unwrap();
+        app["policies"] = json!([]);
+        app["updated_at"] = json!("2026-12-03T12:30:00Z");
+    }
+    let again = g.set_access_policies_planned(None, &chosen, Some(&token)).unwrap_err();
+    assert_eq!(again.kind, ErrorKind::Confirm);
+    assert!(again.message.starts_with("It changed since you were asked; look again."), "{}", again.message);
+    assert_ne!(again.plan.as_deref(), Some(token.as_str()));
+    assert!(writes(&zone).is_empty());
+    assert_eq!(
+        g.set_access_policies_planned(None, &chosen, Some("0000000000000000")).unwrap_err().kind,
+        ErrorKind::Confirm
+    );
+    let done = g.set_access_policies_planned(None, &chosen, again.plan.as_deref()).unwrap();
+    assert_eq!(names(&done.app.policies), ["everyone", "ips"]);
+    let _ = std::fs::remove_dir_all(backups);
+}

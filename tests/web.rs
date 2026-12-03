@@ -56,6 +56,17 @@ impl Panel {
         self.request("GET", path, &headers, None)
     }
 
+    /// A change that is asked first: sent, answered 409 with the question and the plan's token,
+    /// then sent again with the token, as the page does after a yes.
+    fn confirmed(&self, path: &str, cookie: &str, body: &Value) -> Resp {
+        let ask = self.post(path, Some(cookie), body);
+        assert_eq!(ask.status, 409, "{path}: {}", ask.body);
+        let plan = ask.json()["error"]["plan"].as_str().expect("a plan's token").to_string();
+        let mut body = body.clone();
+        body["plan"] = json!(plan);
+        self.post(path, Some(cookie), &body)
+    }
+
     /// Logs in; the session id.
     fn login(&self) -> String {
         let resp = self.post("/api/login", None, &json!({"password": PASSWORD}));
@@ -293,9 +304,14 @@ fn the_panel_logs_in_keeps_strangers_out_and_drives_the_gateway() {
     let ask = panel.post("/api/keys/revoke", Some(&id), &json!({"name": "tablet"}));
     assert_eq!(ask.status, 409);
     assert_eq!(ask.json()["error"]["kind"], "confirm");
-    assert!(ask.json()["error"]["message"].as_str().unwrap().starts_with("Revoke the key tablet?"));
+    assert!(ask.json()["error"]["message"].as_str().unwrap().starts_with("Revoke the key tablet ("));
     assert_eq!(gateway.chat(Some(&key), &hello()).status, 200, "asking changed nothing");
-    let done = panel.post("/api/keys/revoke", Some(&id), &json!({"name": "tablet", "confirm": true}));
+    // `confirm` alone is never enough: only the plan's token does it.
+    let not_yet = panel.post("/api/keys/revoke", Some(&id), &json!({"name": "tablet", "confirm": true}));
+    assert_eq!(not_yet.status, 409);
+    assert_eq!(gateway.chat(Some(&key), &hello()).status, 200);
+    let plan = ask.json()["error"]["plan"].as_str().unwrap().to_string();
+    let done = panel.post("/api/keys/revoke", Some(&id), &json!({"name": "tablet", "plan": plan}));
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(gateway.chat(Some(&key), &hello()).status, 401);
     assert!(
@@ -303,13 +319,16 @@ fn the_panel_logs_in_keeps_strangers_out_and_drives_the_gateway() {
     );
 
     // The public switch, the runs, usage, the log.
-    let ask = panel.post("/api/public", Some(&id), &json!({"on": false}));
-    assert_eq!(ask.status, 409);
-    let off = panel.post("/api/public", Some(&id), &json!({"on": false, "cancel_public": true, "confirm": true}));
+    let off = panel.confirmed("/api/public", &id, &json!({"on": false, "cancel_public": true}));
     assert_eq!((off.status, off.json()["public"]["on"].as_bool()), (200, Some(false)));
-    assert_eq!(panel.post("/api/public", Some(&id), &json!({"on": true})).json()["public"]["on"], true);
-    assert_eq!(panel.post("/api/runs/end", Some(&id), &json!({"confirm": true})).json()["ended"], 0);
-    assert_eq!(panel.post("/api/runs/cancel", Some(&id), &json!({"id": "00000000", "confirm": true})).status, 502);
+    // On is asked as well: it exposes the gateway through the tunnel again.
+    let ask = panel.post("/api/public", Some(&id), &json!({"on": true}));
+    assert_eq!(ask.status, 409);
+    assert!(ask.json()["error"]["message"].as_str().unwrap().starts_with("Switch public access on?"));
+    assert_eq!(panel.confirmed("/api/public", &id, &json!({"on": true})).json()["public"]["on"], true);
+    // Nothing waits and no such run: nothing to ask about.
+    assert_eq!(panel.post("/api/runs/end", Some(&id), &json!({})).status, 400);
+    assert_eq!(panel.post("/api/runs/cancel", Some(&id), &json!({"id": "00000000"})).status, 400);
     let usage = panel.get("/api/usage?days=1", Some(&id)).json();
     assert!(usage["live"] == true && usage["total"]["requests"].as_u64().unwrap() >= 2, "{usage}");
     assert!(panel.get("/api/log?after=0", Some(&id)).json()["lines"].as_array().unwrap().len() > 2);
@@ -394,18 +413,12 @@ fn the_panel_changes_the_lists_and_access_at_cloudflare() {
     assert_eq!(ask.status, 409);
     assert!(ask.json()["error"]["message"].as_str().unwrap().contains("refuse every other address"));
     assert!(zone.allow_rule().is_none());
-    let done = panel.post(
-        "/api/firewall",
-        Some(&id),
-        &json!({"list": "allow", "address": "203.0.113.9", "add": true, "confirm": true}),
-    );
+    let warnings = ask.json()["error"]["warnings"].clone();
+    assert!(warnings[0].as_str().unwrap().contains("will be refused at Cloudflare"), "{warnings}");
+    let done = panel.confirmed("/api/firewall", &id, &json!({"list": "allow", "address": "203.0.113.9", "add": true}));
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(done.json()["allow"]["addresses"], json!(["203.0.113.9"]));
-    let done = panel.post(
-        "/api/firewall",
-        Some(&id),
-        &json!({"list": "block", "address": "198.51.100.4", "add": true, "confirm": true}),
-    );
+    let done = panel.confirmed("/api/firewall", &id, &json!({"list": "block", "address": "198.51.100.4", "add": true}));
     assert_eq!(done.json()["block"]["addresses"], json!(["198.51.100.4"]));
     assert_eq!(panel.post("/api/firewall", Some(&id), &json!({"list": "nope", "address": "1.2.3.4"})).status, 400);
     assert_eq!(
@@ -413,11 +426,7 @@ fn the_panel_changes_the_lists_and_access_at_cloudflare() {
         400
     );
     for (list, address) in [("allow", "203.0.113.9"), ("block", "198.51.100.4")] {
-        let done = panel.post(
-            "/api/firewall",
-            Some(&id),
-            &json!({"list": list, "address": address, "add": false, "confirm": true}),
-        );
+        let done = panel.confirmed("/api/firewall", &id, &json!({"list": list, "address": address, "add": false}));
         assert_eq!(done.status, 200);
     }
     assert_eq!(zone.rules(), [cf::other_rule()]);
@@ -427,12 +436,10 @@ fn the_panel_changes_the_lists_and_access_at_cloudflare() {
     assert_eq!(access["policies"].as_array().unwrap().len(), 3);
     let ask = panel.post("/api/access", Some(&id), &json!({"policies": ["ips", "everyone"]}));
     assert_eq!(ask.status, 409);
-    assert!(ask.json()["error"]["message"].as_str().unwrap().contains("includes everyone"));
-    let done = panel.post(
-        "/api/access",
-        Some(&id),
-        &json!({"app": cf::APP, "policies": [cf::IPS, cf::EVERYONE], "confirm": true}),
-    );
+    let warnings = ask.json()["error"]["warnings"].to_string();
+    assert!(warnings.contains("includes everyone"), "{warnings}");
+    assert!(!ask.json()["error"]["message"].as_str().unwrap().contains("WARNING"));
+    let done = panel.confirmed("/api/access", &id, &json!({"app": cf::APP, "policies": [cf::IPS, cf::EVERYONE]}));
     assert_eq!(done.status, 200, "{}", done.body);
     let backup = done.json()["backup"].as_str().unwrap().to_string();
     assert!(Path::new(&backup).starts_with(conf.parent().unwrap()), "beside operator.conf: {backup}");

@@ -78,14 +78,14 @@
     return data;
   }
 
-  // The question, in the panel's own words, in a dialog; resolves to true for yes.
-  function ask(question, options) {
+  // The question, in the panel's own words, with its warnings apart, in a dialog; resolves to
+  // true for yes.
+  function ask(question, options, warnings) {
     options = options || {};
     const dialog = $("confirm");
     $("confirm-title").textContent = options.title || "Are you sure?";
-    const parts = String(question).split(" WARNING: ");
-    fill($("confirm-text"), parts[0]);
-    fill($("confirm-extra"), parts.slice(1).map((w) => h("p", { class: "warning" }, "Warning: " + w)));
+    fill($("confirm-text"), String(question));
+    fill($("confirm-extra"), (Array.isArray(warnings) ? warnings : []).map((w) => h("p", { class: "warning" }, "Warning: " + w)));
     $("confirm-yes").textContent = options.yes || "Yes, do it";
     return new Promise((resolve) => {
       dialog.returnValue = "";
@@ -96,15 +96,20 @@
   }
 
   // A change: sent once; when the panel answers with a question, it is asked, and on yes the
-  // same change is sent again with confirm.
+  // same change is sent again with the token of the plan that was asked about. If the plan has
+  // changed meanwhile the panel asks again, with the new question.
   async function act(path, body, options) {
-    try {
-      return await api("POST", path, body);
-    } catch (e) {
-      if (e.kind !== "confirm") throw e;
-      if (!(await ask(e.message, options))) return null;
-      return await api("POST", path, Object.assign({}, body, { confirm: true }));
+    let plan = null;
+    for (let round = 0; round < 3; round++) {
+      try {
+        return await api("POST", path, plan ? Object.assign({}, body, { plan }) : body);
+      } catch (e) {
+        if (e.kind !== "confirm" || !e.plan) throw e;
+        if (!(await ask(e.message, options, e.warnings))) return null;
+        plan = e.plan;
+      }
     }
+    throw { kind: "failed", message: "It kept changing while you were asked; look again later." };
   }
 
   let noticeTimer = null;
@@ -175,7 +180,7 @@
     view: "overview",
     status: null,
     location: null,
-    built: {},
+    built: new Set(),
     logAfter: 0,
     logLines: [],
     recent: null,
@@ -184,7 +189,7 @@
     firewallAt: 0,
     access: null,
     accessError: null,
-    chosen: {},
+    chosen: new Map(),
     keys: null,
   };
 
@@ -556,12 +561,12 @@
       const parts = [h("p", { class: "muted" }, "Who may come through the tunnel at all is decided by Cloudflare Access, before the gateway asks for a key. Only an application's list of policies is ever changed here; the application is saved to " + ((state.location && state.location.backup_dir) || "the operator's config folder") + " first.")];
       if (a.note) parts.push(h("div", { class: "notice warn" }, a.note));
       for (const app of a.apps) {
-        if (!state.chosen[app.id]) state.chosen[app.id] = app.policies.map((p) => p.id);
-        const chosen = state.chosen[app.id];
-        const byId = Object.fromEntries(a.policies.map((p) => [p.id, p]));
-        const order = chosen.filter((id) => byId[id]).concat(a.policies.map((p) => p.id).filter((id) => !chosen.includes(id)));
+        if (!state.chosen.has(app.id)) state.chosen.set(app.id, app.policies.map((p) => p.id));
+        const chosen = state.chosen.get(app.id);
+        const byId = new Map(a.policies.map((p) => [p.id, p]));
+        const order = chosen.filter((id) => byId.has(id)).concat(a.policies.map((p) => p.id).filter((id) => !chosen.includes(id)));
         const items = order.map((id) => {
-          const p = byId[id];
+          const p = byId.get(id);
           const on = chosen.includes(id);
           const box = h("input", { type: "checkbox", id: "policy-" + id, checked: on, onchange: (e) => this.pick(app, id, e.currentTarget.checked) });
           const at = chosen.indexOf(id);
@@ -585,32 +590,32 @@
           h("ul", { class: "policy-list" }, items),
           h("div", { class: "form-actions" },
             h("button", { type: "button", class: "primary", onclick: (e) => this.save(e.currentTarget, app) }, "Save the policies of this application"),
-            h("button", { type: "button", onclick: () => { delete state.chosen[app.id]; this.renderAccess(); } }, "Undo my changes"))));
+            h("button", { type: "button", onclick: () => { state.chosen.delete(app.id); this.renderAccess(); } }, "Undo my changes"))));
       }
       fill(this.accessBox, parts);
     },
     pick(app, id, on) {
-      const ids = state.chosen[app.id].filter((x) => x !== id);
+      const ids = state.chosen.get(app.id).filter((x) => x !== id);
       if (on) ids.push(id);
-      state.chosen[app.id] = ids;
+      state.chosen.set(app.id, ids);
       this.renderAccess();
     },
     move(app, id, by) {
-      const ids = state.chosen[app.id].slice();
+      const ids = state.chosen.get(app.id).slice();
       const at = ids.indexOf(id);
       const to = at + by;
       if (at < 0 || to < 0 || to >= ids.length) return;
       [ids[at], ids[to]] = [ids[to], ids[at]];
-      state.chosen[app.id] = ids;
+      state.chosen.set(app.id, ids);
       this.renderAccess();
     },
     async save(button, app) {
-      const ids = state.chosen[app.id] || [];
+      const ids = state.chosen.get(app.id) || [];
       if (!ids.length) return notify("Choose at least one policy: an application without one lets nobody in.", "bad");
       const done = await doing(button, () => act("/api/access", { app: app.id, policies: ids }, { title: "Change Cloudflare Access?", yes: "Save" }));
       if (done) {
         notify(done.note, "good");
-        delete state.chosen[app.id];
+        state.chosen.delete(app.id);
       }
       this.loadAccess();
     },
@@ -778,7 +783,7 @@
   // ---- navigation and polling ----
 
   function show(name) {
-    if (!views[name]) name = "overview";
+    if (!Object.hasOwn(views, name)) name = "overview";
     state.view = name;
     for (const button of document.querySelectorAll("#nav button")) {
       if (button.dataset.view === name) button.setAttribute("aria-current", "page");
@@ -787,9 +792,9 @@
     for (const [key, view] of Object.entries(views)) {
       const el = $("view-" + key);
       el.hidden = key !== name;
-      if (key === name && !state.built[key]) {
+      if (key === name && !state.built.has(key)) {
         view.build(el);
-        state.built[key] = true;
+        state.built.add(key);
       }
     }
     document.title = $("view-" + name).dataset.title + " - model-gateway";
@@ -814,7 +819,7 @@
     renderTop();
     const view = views[state.view];
     if (["overview", "runs", "settings"].includes(state.view) || (state.view === "access" && view.render)) {
-      if (state.built[state.view]) view.render();
+      if (state.built.has(state.view)) view.render();
     }
   }
 
@@ -823,11 +828,11 @@
     clearInterval(timer);
     timer = setInterval(() => {
       if ($("app").hidden || document.hidden) return;
-      refreshStatus();
-      if (state.view === "log") views.log.load();
+      refreshStatus(true);
+      if (state.view === "log") views.log.load(true);
       if (state.view === "access") {
-        views.access.loadRecent();
-        if (Date.now() - state.firewallAt > 60000) views.access.loadFirewall();
+        views.access.loadRecent(true);
+        if (Date.now() - state.firewallAt > 60000) views.access.loadFirewall(true);
       }
     }, 3000);
   }

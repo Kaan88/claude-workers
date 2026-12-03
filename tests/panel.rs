@@ -90,7 +90,19 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     assert_eq!(gateway.chat(Some(&made.key), &hello()).status, 401, "the old key at once");
     assert_eq!(gateway.chat(Some(&rotated.key), &hello()).status, 200);
     let live = g.keys().unwrap().keys.into_iter().find(|k| k.live).unwrap();
-    assert!(g.revoke_key(&live.id, true).unwrap().note.starts_with("revoked tablet"));
+    // Revoke by label, tied to the plan: asked about the live key the label stands for. When the
+    // label comes to stand for another key meanwhile (rotated), the old answer is refused.
+    let ask = g.revoke_key_planned("tablet", None).unwrap_err();
+    assert!(ask.message.starts_with(&format!("Revoke the key tablet ({})?", live.id)), "{}", ask.message);
+    let other = g.rotate_key_planned("tablet", None, None).unwrap_err();
+    let newer = g.rotate_key_planned("tablet", None, other.plan.as_deref()).unwrap();
+    assert_eq!(gateway.chat(Some(&newer.key), &hello()).status, 200);
+    let refused = g.revoke_key_planned("tablet", ask.plan.as_deref()).unwrap_err();
+    assert!(refused.message.starts_with("It changed since you were asked"), "{}", refused.message);
+    assert_eq!(gateway.chat(Some(&newer.key), &hello()).status, 200, "nothing was revoked");
+    assert!(g.revoke_key_planned("tablet", refused.plan.as_deref()).unwrap().note.starts_with("revoked tablet"));
+    assert_eq!(gateway.chat(Some(&newer.key), &hello()).status, 401);
+    assert!(g.revoke_key("nothing-like-it", true).is_err());
     assert_eq!(gateway.chat(Some(&rotated.key), &hello()).status, 401);
     assert!(g.keys().unwrap().keys.iter().all(|k| !k.live));
 
@@ -119,8 +131,16 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     let off = g.set_public(false, true, true).unwrap();
     assert!(!off.public.on && off.note.starts_with("public access OFF"));
     assert_eq!(from(PROXY, gateway.addr, "GET", "/healthz", "", None).status, 503);
-    let on = g.set_public(true, false, false).unwrap();
-    assert!(on.public.on, "on is not asked");
+    // On asks too: it exposes the gateway through the tunnel again.
+    let ask = g.set_public(true, false, false).unwrap_err();
+    assert!(ask.kind == ErrorKind::Confirm && ask.message.starts_with("Switch public access on?"), "{ask:?}");
+    assert!(!g.public().unwrap().on, "asking changed nothing");
+    let token = ask.plan.clone().unwrap();
+    let on = g.set_public_planned(true, false, Some(&token)).unwrap();
+    assert!(on.public.on);
+    // The same answer once more: the plan has changed (it is on now), so it is asked anew.
+    let again = g.set_public_planned(true, false, Some(&token)).unwrap_err();
+    assert!(again.kind == ErrorKind::Confirm && again.message.starts_with("It changed since you were asked"));
     assert_eq!(g.set_public(true, true, true).unwrap_err().kind, ErrorKind::Invalid);
 
     // Drain, asked; and back.
@@ -130,6 +150,9 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     assert!(!g.drain(false, false).unwrap());
     // Nothing waits, so nothing is ended; an unknown run is said.
     assert_eq!(g.end_waiting(None, true).unwrap(), 0);
+    assert_eq!(g.end_waiting_planned(None, None).unwrap_err().kind, ErrorKind::Invalid, "nothing to ask about");
+    assert_eq!(g.cancel_run_planned("00000000", None).unwrap_err().kind, ErrorKind::Invalid);
+    assert!(g.prune_keys_planned(None).unwrap_err().message.starts_with("Remove the 3 revoked keys"));
     assert_eq!(g.cancel_run("00000000", true).unwrap_err().kind, ErrorKind::Failed);
 }
 
@@ -161,6 +184,15 @@ fn the_panel_works_on_this_machines_gateway() {
     let fw = g.change_list(List::Block, "203.0.113.0/24", false, false, true).unwrap();
     assert_eq!(fw.block.state, "none");
     assert_eq!(visitor(&g).blocked_by, None);
+    // Tied to the plan: what Cloudflare held when the operator was asked. A change made at
+    // Cloudflare meanwhile (here: a block of another address) makes the old answer refused.
+    let ask = g.change_list_planned(List::Allow, "198.51.100.4", true, false, None).unwrap_err();
+    assert!(ask.plan.is_some() && ask.warnings.iter().any(|w| w.contains("will be refused at Cloudflare")), "{ask:?}");
+    g.change_list(List::Block, "192.0.2.1", true, false, true).unwrap();
+    let refused = g.change_list_planned(List::Allow, "198.51.100.4", true, false, ask.plan.as_deref()).unwrap_err();
+    assert!(refused.message.starts_with("It changed since you were asked"), "{}", refused.message);
+    assert!(zone.allow_rule().is_none());
+    g.change_list(List::Block, "192.0.2.1", false, false, true).unwrap();
     // The allow list: the first address is asked with what it means for every other one.
     let ask = g.change_list(List::Allow, "198.51.100.4", true, false, false).unwrap_err();
     assert!(ask.kind == ErrorKind::Confirm && ask.message.contains("refuse every other address"), "{ask:?}");
@@ -189,7 +221,7 @@ fn the_panel_works_on_this_machines_gateway() {
     assert_eq!(g.recent().unwrap_err().kind, ErrorKind::NotRunning);
     assert!(!g.usage(7).unwrap().live);
     let g = Gateway::local(state, Some(keys));
-    assert_eq!(g.keys().unwrap().keys.len(), 2);
+    assert_eq!(g.keys().unwrap().keys.len(), 3);
     let _ = std::fs::remove_dir_all(files);
 }
 
