@@ -39,6 +39,7 @@
     <button type="button" data-view="keys">Keys</button>
     <button type="button" data-view="usage">Usage</button>
     <button type="button" data-view="access">Access</button>
+    <button type="button" data-view="limits">Limits</button>
     <button type="button" data-view="log">Log</button>
     <button type="button" data-view="settings">Settings</button>
   </nav>
@@ -49,6 +50,7 @@
     <section id="view-keys" class="view" data-title="Keys" hidden></section>
     <section id="view-usage" class="view" data-title="Usage" hidden></section>
     <section id="view-access" class="view" data-title="Access" hidden></section>
+    <section id="view-limits" class="view" data-title="Limits" hidden></section>
     <section id="view-log" class="view" data-title="Log" hidden></section>
     <section id="view-settings" class="view" data-title="Settings" hidden></section>
   </main>
@@ -79,6 +81,25 @@
     <p id="secret-note" class="muted"></p>
     <div class="actions">
       <button value="done" type="submit">I have copied it, close</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="key-edit" class="dialog" aria-labelledby="key-edit-title">
+  <form id="key-edit-form" method="dialog">
+    <h2 id="key-edit-title">Edit the key</h2>
+    <p class="muted">Its limits apply from its next request; runs it started keep theirs. Its key, label and id stay.</p>
+    <div class="form-grid">
+      <div><label for="edit-runs">Runs at once</label><input id="edit-runs" type="number" min="1" max="1024" placeholder="the gateway's default"></div>
+      <div><label for="edit-models">Models</label><input id="edit-models" type="text" placeholder="all, or e.g. haiku,sonnet"></div>
+      <div><label for="edit-expiry">Expiry</label>
+        <select id="edit-expiry"><option value="keep">keep as it is</option><option value="never">never expires</option><option value="days">expires in ... days</option></select></div>
+      <div><label for="edit-days">Days from now</label><input id="edit-days" type="number" min="1" max="3650" disabled></div>
+    </div>
+    <fieldset class="plain"><legend>Routes (none ticked: all)</legend><div id="edit-routes"></div></fieldset>
+    <p id="edit-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button value="cancel" type="submit" class="ghost">Cancel</button>
+      <button id="edit-save" value="save" type="submit" class="primary">Save the limits</button>
     </div>
   </form>
 </dialog>

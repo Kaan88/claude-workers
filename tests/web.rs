@@ -576,3 +576,73 @@ fn one_host_one_target_and_a_few_connections_per_address() {
     drop(gateway);
     let _ = std::fs::remove_dir_all(files);
 }
+
+#[test]
+fn the_panel_changes_and_saves_the_limits_and_edits_a_keys_limits() {
+    let files = unique_dir();
+    let (keys, state, gwconf) = (files.join("keys.json"), files.join("state"), files.join("gateway.conf"));
+    std::fs::write(&gwconf, "# the gateway's own options\nmax-runs = 4\n").unwrap();
+    let gateway = support::Gateway::start(
+        json!({"scenarios": [{"when": "Say hello", "steps": [{"text": "Hello."}]}]}),
+        &[
+            "--keys",
+            keys.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--config",
+            gwconf.to_str().unwrap(),
+        ],
+        Some(KEY),
+    );
+    let conf = files.join("conf").join("operator.conf");
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    std::fs::write(&conf, format!("state-dir = {}\n", state.display())).unwrap();
+    assert!(set_password(&conf, PASSWORD).0);
+    let panel = start_panel(&conf, &[]);
+    let id = panel.login();
+
+    // The page has the Limits view and the key's Edit dialog.
+    let page = panel.get("/", None);
+    assert!(page.body.contains("data-view=\"limits\"") && page.body.contains("id=\"key-edit\""));
+    assert!(panel.get("/app.js", None).body.contains("/api/limits/save"));
+
+    let view = panel.get("/api/limits", Some(&id));
+    assert_eq!(view.status, 200, "{}", view.body);
+    let v = view.json();
+    assert!(v["config_file"].as_str().unwrap().ends_with("gateway.conf"));
+    let runs = v["limits"].as_array().unwrap().iter().find(|l| l["name"] == "max-runs").unwrap().clone();
+    assert_eq!(
+        (runs["value"].as_str(), runs["live"].as_bool(), runs["kind"].as_str()),
+        (Some("4"), Some(true), Some("number"))
+    );
+
+    // Asked first, then done and saved.
+    let ask = panel.post("/api/limits", Some(&id), &json!({"name": "max-runs", "value": "5", "save": true}));
+    assert_eq!(ask.status, 409, "{}", ask.body);
+    assert!(ask.json()["error"]["message"].as_str().unwrap().contains("from 4 runs to 5 runs"));
+    let done = panel.confirmed("/api/limits", &id, &json!({"name": "max-runs", "value": "5", "save": true}));
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert!(done.json()["saved_to"].as_str().unwrap().ends_with("gateway.conf"));
+    assert!(std::fs::read_to_string(&gwconf).unwrap().starts_with("# the gateway's own options\nmax-runs = 5\n"));
+    let saved = panel.confirmed("/api/limits/save", &id, &json!({}));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let bad = panel.post("/api/limits", Some(&id), &json!({"name": "max-runs", "value": "lots"}));
+    assert_eq!(bad.status, 400);
+    assert!(panel.log().contains("web: max-runs was set to 5 and saved"));
+
+    // A key's limits.
+    let made = panel.post("/api/keys", Some(&id), &json!({"label": "phone"}));
+    assert_eq!(made.status, 200);
+    let key = made.json()["key"].as_str().unwrap().to_string();
+    let body = json!({"name": "phone", "max_runs": 2, "models": ["haiku"], "routes": null, "never_expires": true});
+    let edited = panel.confirmed("/api/keys/update", &id, &body);
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    let list = panel.get("/api/keys", Some(&id)).json();
+    let k = list["keys"].as_array().unwrap().iter().find(|k| k["label"] == "phone").unwrap().clone();
+    assert_eq!(k["limits"], "max 2 runs; models haiku");
+    assert_eq!(gateway.chat(Some(&key), &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
+    let unknown = panel.post("/api/keys/update", Some(&id), &json!({"name": "phone", "hash": "x"}));
+    assert_eq!(unknown.status, 400);
+    drop(panel);
+    let _ = std::fs::remove_dir_all(files);
+}

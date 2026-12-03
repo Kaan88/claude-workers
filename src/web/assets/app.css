@@ -238,3 +238,7 @@ td.actions button + button { margin-left: 6px; }
   .brand span { display: none; }
   .main { padding: 14px; }
 }
+
+.small-text { font-size: 12px; margin-top: 2px; }
+input.narrow { width: 9em; display: inline-block; margin-right: 6px; }
+td.actions select { width: auto; display: inline-block; margin-right: 6px; }
