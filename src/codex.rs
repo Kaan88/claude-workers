@@ -107,6 +107,11 @@ pub fn arguments(
     set(&mut args, "sandbox_mode", "\"read-only\"");
     set(&mut args, "approval_policy", "\"never\"");
     set(&mut args, "web_search", "\"disabled\"");
+    // The sandbox and approval settings above stay in force, but the model is not told of them, nor of the
+    // run's empty working directory: it would take them for the client's, and refuse to write a file or run a
+    // command that the client's own tools would do on the client's machine (seen with 0.173.0).
+    set(&mut args, "include_permissions_instructions", "false");
+    set(&mut args, "include_environment_context", "false");
     for feature in DISABLED {
         args.push("--disable".into());
         args.push(feature.into());
@@ -331,7 +336,13 @@ mod tests {
             |flag: &str| -> Vec<&str> { args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect() };
         assert_eq!(after("-C"), ["/tmp/x/work"]);
         let set = after("-c");
-        for value in ["sandbox_mode=\"read-only\"", "approval_policy=\"never\"", "web_search=\"disabled\""] {
+        for value in [
+            "sandbox_mode=\"read-only\"",
+            "approval_policy=\"never\"",
+            "web_search=\"disabled\"",
+            "include_permissions_instructions=false",
+            "include_environment_context=false",
+        ] {
             assert!(set.contains(&value), "{value}");
         }
         // Each feature by name, so that a changed list is a changed test.
