@@ -27,6 +27,8 @@ pub const MAX_BODY: usize = 16 * 1024;
 /// The header every change must carry (a page of another site cannot add it without the panel's
 /// leave, which it never gives).
 pub const REQUEST_HEADER: &str = "x-panel-request";
+/// The header of the page's own polls: they do not keep a session alive.
+pub const POLL_HEADER: &str = "x-panel-poll";
 /// Headers that Cloudflare adds to what comes through it. A request with any of them came through
 /// the tunnel, or pretends to, and is refused.
 const CLOUDFLARE_HEADERS: [&str; 7] = [
@@ -134,7 +136,15 @@ async fn route(web: &Arc<Web>, peer: SocketAddr, req: Request<Incoming>) -> Resp
     {
         return reply(403, "text/plain; charset=utf-8", "the panel is never to be reached through Cloudflare\n");
     }
-    let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    // One Host, and a request target that names no other.
+    let mut hosts = headers.get_all(HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return reply(400, "text/plain; charset=utf-8", "a request names exactly one Host\n");
+    };
+    let host = host.to_str().unwrap_or("").to_string();
+    if req.uri().authority().is_some_and(|a| !a.as_str().eq_ignore_ascii_case(&host)) {
+        return reply(400, "text/plain; charset=utf-8", "the request's target names another host than its Host\n");
+    }
     if !host_is_ours(web, &host) {
         return reply(
             421,
@@ -160,7 +170,9 @@ async fn route(web: &Arc<Web>, peer: SocketAddr, req: Request<Incoming>) -> Resp
     if !get && !post {
         return refuse(405, "invalid", "the API takes GET and POST");
     }
-    let session = auth::session_cookie(req.headers()).filter(|id| web.sessions.check(id));
+    // The page's own polls do not keep the session alive; what the operator does does.
+    let touch = post || req.headers().get(POLL_HEADER).and_then(|v| v.to_str().ok()) != Some("1");
+    let session = auth::session_cookie(req.headers()).filter(|id| web.sessions.check(id, peer.ip(), touch));
     if post {
         // A change: the panel's own page, and nothing else, can send it.
         if req.headers().get(REQUEST_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
@@ -278,29 +290,29 @@ struct Login {
 
 async fn login(web: &Arc<Web>, peer: SocketAddr, body: &Value) -> Response<Body> {
     let ip = peer.ip();
-    if let Some(wait) = web.guesses.locked(ip) {
-        return refuse(
-            429,
-            "locked",
-            &format!("too many wrong passwords from this address; try again in {} s", wait.as_secs() + 1),
-        );
-    }
     let Ok(Login { password }) = serde_json::from_value::<Login>(body.clone()) else {
         return refuse(400, "invalid", "send {\"password\": \"...\"}");
     };
+    // Counted before the password is hashed, so attempts at the same moment cannot pass the limit.
+    if let Err(refused) = web.guesses.reserve(ip) {
+        return refuse(429, "locked", &refused.message());
+    }
     let right = match verify(web, password).await {
         Ok(right) => right,
-        Err(e) => return refuse(500, "failed", &e),
+        Err(e) => {
+            web.guesses.finish(ip, false);
+            return refuse(500, "failed", &e);
+        }
     };
     if !right {
-        let locked = web.guesses.failed(ip);
+        let locked = web.guesses.finish(ip, false);
         crate::log::line(format_args!(
             "web: wrong password from {ip}{}",
             if locked { format!("; locked out for {} s", auth::LOCKOUT.as_secs()) } else { String::new() }
         ));
         return refuse(401, "login", "wrong password");
     }
-    web.guesses.succeeded(ip);
+    web.guesses.finish(ip, true);
     let id = match web.sessions.start(ip) {
         Ok(id) => id,
         Err(e) => return refuse(500, "failed", &e),
@@ -334,22 +346,27 @@ struct NewPassword {
 
 async fn change_password(web: &Arc<Web>, peer: SocketAddr, session: &str, body: &Value) -> Response<Body> {
     let ip = peer.ip();
-    if let Some(wait) = web.guesses.locked(ip) {
-        return refuse(429, "locked", &format!("too many wrong passwords; try again in {} s", wait.as_secs() + 1));
-    }
     let Ok(NewPassword { current, new }) = serde_json::from_value::<NewPassword>(body.clone()) else {
         return refuse(400, "invalid", "send {\"current\": \"...\", \"new\": \"...\"}");
     };
     if let Err(e) = auth::check_new(&new) {
         return refuse(400, "invalid", &e);
     }
+    if let Err(refused) = web.guesses.reserve(ip) {
+        return refuse(429, "locked", &refused.message());
+    }
     match verify(web, current).await {
-        Ok(true) => {}
+        Ok(true) => {
+            web.guesses.finish(ip, true);
+        }
         Ok(false) => {
-            web.guesses.failed(ip);
+            web.guesses.finish(ip, false);
             return refuse(400, "invalid", "the current password is wrong");
         }
-        Err(e) => return refuse(500, "failed", &e),
+        Err(e) => {
+            web.guesses.finish(ip, false);
+            return refuse(500, "failed", &e);
+        }
     }
     let path = web.password.clone();
     let saved = tokio::task::spawn_blocking(move || auth::Password::new(&new).and_then(|p| p.save(&path))).await;

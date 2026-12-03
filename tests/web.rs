@@ -448,3 +448,124 @@ fn the_panel_changes_the_lists_and_access_at_cloudflare() {
     let _ = std::fs::remove_dir_all(files);
     let _ = std::fs::remove_dir_all(files0);
 }
+
+/// A change as the page sends it, on a connection of its own; none when the panel did not take
+/// the connection.
+fn try_post(addr: SocketAddr, path: &str, body: &Value) -> Option<u16> {
+    use std::io::Read;
+    let mut stream = std::net::TcpStream::connect(addr).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+    let body = body.to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nx-panel-request: 1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let status = parse_response(&raw).status;
+    (status != 0).then_some(status)
+}
+
+#[test]
+fn guessing_at_the_same_moment_locks_out_after_five_and_then_everyone_waits() {
+    let (gateway, conf, files) = setup("");
+    assert!(set_password(&conf, PASSWORD).0);
+    let panel = start_panel(&conf, &[]);
+    // Sixteen wrong passwords at once from one address: five are checked, the rest refused unchecked.
+    // (One address may hold six connections at once, as a browser does; a request that finds no
+    // place is sent again.)
+    let attempt = || -> u16 {
+        loop {
+            if let Some(status) = try_post(panel.addr, "/api/login", &json!({"password": "guess guess guess"})) {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..16).map(|_| scope.spawn(attempt)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), 5, "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 11, "{statuses:?}");
+    let locked = panel.post("/api/login", None, &json!({"password": PASSWORD}));
+    assert_eq!((locked.status, locked.json()["error"]["kind"].as_str()), (429, Some("locked")));
+    // Five more from another address make ten wrong passwords in the last minute: every login
+    // waits, from any address, the right password included.
+    let login = |source: &str, password: &str| {
+        let headers = format!("x-panel-request: 1\r\nOrigin: http://{}\r\n", panel.addr);
+        from(source, panel.addr, "POST", "/api/login", &headers, Some(&json!({"password": password}).to_string()))
+    };
+    for _ in 0..5 {
+        assert_eq!(login("127.0.0.2", "guess guess guess").status, 401);
+    }
+    let busy = login("127.0.0.3", PASSWORD);
+    assert_eq!(busy.status, 429, "{}", busy.body);
+    assert!(busy.body.contains("from any address"), "{}", busy.body);
+    drop(panel);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(files);
+}
+
+#[test]
+fn a_session_is_its_address_s_alone_polls_do_not_keep_it_and_two_cookies_are_none() {
+    let (gateway, conf, files) = setup("");
+    assert!(set_password(&conf, PASSWORD).0);
+    let panel = start_panel(&conf, &["--session-idle", "2"]);
+    let id = panel.login();
+    let cookie = format!("Cookie: mg_panel={id}\r\n");
+    // The cookie from another address of this machine: no session; from its own: still one.
+    let other = from("127.0.0.2", panel.addr, "GET", "/api/status", &cookie, None);
+    assert_eq!(other.status, 401, "{}", other.body);
+    assert_eq!(panel.get("/api/status", Some(&id)).status, 200);
+    // Two cookies of the panel's name: no session.
+    let two = format!("Cookie: mg_panel={id}; mg_panel={id}\r\n");
+    assert_eq!(panel.request("GET", "/api/status", &two, None).status, 401);
+    assert_eq!(panel.request("GET", "/api/status", &format!("{cookie}{cookie}"), None).status, 401);
+    // The page's polls do not keep it alive: after two seconds of polls alone it has ended.
+    let poll = format!("{cookie}x-panel-poll: 1\r\n");
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        assert_eq!(panel.request("GET", "/api/status", &poll, None).status, 200);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(panel.request("GET", "/api/status", &poll, None).status, 401);
+    drop(panel);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(files);
+}
+
+#[test]
+fn one_host_one_target_and_a_few_connections_per_address() {
+    use std::io::Read;
+    let (gateway, conf, files) = setup("");
+    assert!(set_password(&conf, PASSWORD).0);
+    let panel = start_panel(&conf, &[]);
+    // Two Host headers, or a request target that names another host: refused.
+    let two = format!("Host: {0}\r\nHost: {0}\r\n", panel.addr);
+    assert_eq!(panel.request("GET", "/api/session", &two, None).status, 400);
+    assert_eq!(panel.request("GET", "http://evil.example/api/session", "", None).status, 400);
+    assert_eq!(panel.request("GET", &format!("http://{}/api/session", panel.addr), "", None).status, 200);
+    // Six connections from one address that never send a request: a seventh is closed at once,
+    // and another address is still served.
+    let idle: Vec<std::net::TcpStream> = (0..6).map(|_| std::net::TcpStream::connect(panel.addr).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut seventh = std::net::TcpStream::connect(panel.addr).unwrap();
+    seventh.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 16];
+    let closed = matches!(seventh.read(&mut buf), Ok(0) | Err(_));
+    assert!(closed, "the seventh connection from one address is not taken");
+    assert_eq!(from("127.0.0.2", panel.addr, "GET", "/api/session", "", None).status, 200);
+    // A connection that sends no headers is closed after some 5 s.
+    let mut slow = idle.into_iter().next().unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+    let started = std::time::Instant::now();
+    let _ = slow.read(&mut buf);
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    drop(panel);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(files);
+}

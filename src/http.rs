@@ -44,9 +44,9 @@ struct Place {
 
 impl Place {
     /// A place for a connection from `peer`, if fewer than `all` are open and fewer than
-    /// `each` from its address.
-    fn take(open: &Arc<Mutex<Open>>, peer: IpAddr, (all, each): (usize, usize)) -> Option<Place> {
-        let address = crate::auth::bucket(peer);
+    /// `each` from its address (an IPv6 /64, or with `exact` the whole address).
+    fn take(open: &Arc<Mutex<Open>>, peer: IpAddr, (all, each): (usize, usize), exact: bool) -> Option<Place> {
+        let address = if exact { crate::auth::canonical(peer) } else { crate::auth::bucket(peer) };
         let mut counts = open.lock().unwrap_or_else(|e| e.into_inner());
         let mine = counts.by_address.get(&address).copied().unwrap_or(0);
         if counts.all >= all || mine >= each {
@@ -204,14 +204,44 @@ pub fn logged(
     resp
 }
 
+/// How a listener treats its connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Serving {
+    /// How long a connection has for a request's headers.
+    pub header_timeout: Duration,
+    /// Connections are counted per whole address, not per IPv6 /64 (for a listener on the LAN,
+    /// where a /64 is shared by everyone).
+    pub exact_address: bool,
+}
+
+impl Default for Serving {
+    fn default() -> Self {
+        Serving { header_timeout: Duration::from_secs(10), exact_address: false }
+    }
+}
+
 /// Serves HTTP/1.1 on `listener` until `shutdown` turns true. `places`: how many connections
 /// may be open at once, in all and from the address of the one that just came, asked at each
 /// new connection (the tool endpoint's number follows the limits as they are changed); one over
 /// either is closed at once.
 pub async fn serve<F, Fut>(
     listener: TcpListener,
+    shutdown: watch::Receiver<bool>,
+    places: impl Fn(IpAddr) -> (usize, usize),
+    handler: F,
+) where
+    F: Fn(SocketAddr, Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    serve_with(listener, shutdown, places, Serving::default(), handler).await
+}
+
+/// [`serve`] with the listener's own [`Serving`].
+pub async fn serve_with<F, Fut>(
+    listener: TcpListener,
     mut shutdown: watch::Receiver<bool>,
     places: impl Fn(IpAddr) -> (usize, usize),
+    serving: Serving,
     handler: F,
 ) where
     F: Fn(SocketAddr, Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
@@ -228,7 +258,7 @@ pub async fn serve<F, Fut>(
                         continue;
                     }
                 };
-                let Some(place) = Place::take(&open, peer.ip(), places(peer.ip())) else {
+                let Some(place) = Place::take(&open, peer.ip(), places(peer.ip()), serving.exact_address) else {
                     drop(stream);
                     continue;
                 };
@@ -240,7 +270,7 @@ pub async fn serve<F, Fut>(
                 let mut stop = shutdown.clone();
                 tokio::spawn(async move {
                     let mut builder = http1::Builder::new();
-                    builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
+                    builder.timer(TokioTimer::new()).header_read_timeout(serving.header_timeout);
                     let conn = builder.serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(conn);
                     tokio::select! {
@@ -269,20 +299,27 @@ mod tests {
         let limits = (6, 3);
         // One address gets its share and no more, however many places are free.
         let mut held: Vec<Place> =
-            (0..3).map(|_| Place::take(&open, ip("192.168.1.20"), limits).expect("room")).collect();
-        assert!(Place::take(&open, ip("192.168.1.20"), limits).is_none());
-        assert!(Place::take(&open, ip("::ffff:192.168.1.20"), limits).is_none(), "the same address inside IPv6");
+            (0..3).map(|_| Place::take(&open, ip("192.168.1.20"), limits, false).expect("room")).collect();
+        assert!(Place::take(&open, ip("192.168.1.20"), limits, false).is_none());
+        assert!(Place::take(&open, ip("::ffff:192.168.1.20"), limits, false).is_none(), "the same address inside IPv6");
         // Others still get in, an IPv6 /64 counting as one address, until all places are taken.
-        held.extend((0..2).map(|_| Place::take(&open, ip("2001:db8:1:2::1"), limits).expect("room")));
-        held.push(Place::take(&open, ip("2001:db8:1:2:ffff::9"), limits).expect("room"));
-        assert!(Place::take(&open, ip("2001:db8:1:2::7"), limits).is_none(), "its /64 has its share");
-        assert!(Place::take(&open, ip("10.0.0.1"), limits).is_none(), "and all six are taken");
+        held.extend((0..2).map(|_| Place::take(&open, ip("2001:db8:1:2::1"), limits, false).expect("room")));
+        held.push(Place::take(&open, ip("2001:db8:1:2:ffff::9"), limits, false).expect("room"));
+        assert!(Place::take(&open, ip("2001:db8:1:2::7"), limits, false).is_none(), "its /64 has its share");
+        assert!(Place::take(&open, ip("10.0.0.1"), limits, false).is_none(), "and all six are taken");
         // An address that may have every place (this machine, a proxy) is held only by the total.
-        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6)).is_none());
+        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6), false).is_none());
         held.truncate(3);
-        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6)).is_some());
+        assert!(Place::take(&open, ip("127.0.0.1"), (6, 6), false).is_some());
         // Places come back with their connections, and nothing is remembered of an address.
         held.clear();
+        // Counted per whole address, the addresses of one /64 are apart.
+        let exact: Vec<Place> = (0..3)
+            .map(|n| Place::take(&open, ip(&format!("2001:db8:1:2::{n}")), (6, 1), true).expect("room"))
+            .collect();
+        assert!(Place::take(&open, ip("2001:db8:1:2::1"), (6, 1), true).is_none());
+        assert!(Place::take(&open, ip("2001:db8:1:2::1"), (6, 1), false).is_none(), "its /64 holds three");
+        drop(exact);
         let counts = open.lock().unwrap();
         assert!(counts.all == 0 && counts.by_address.is_empty(), "{counts:?}");
     }

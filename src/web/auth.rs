@@ -9,9 +9,14 @@
 //!   each id. A session ends after a time without use and after a time in all, at logout, and
 //!   for every other session when the password is changed. The panel's sessions are in memory:
 //!   a restart logs everyone out.
-//! - **Guessing.** Wrong passwords from one address (an IPv6 /64 counts as one) lock it out for a
-//!   while; a locked-out address is refused without its password being looked at. At most two
-//!   passwords are hashed at once, so a flood of logins cannot take the machine's memory.
+//! - **Guessing.** Every attempt is counted before its password is hashed, so attempts at the
+//!   same moment cannot pass the limit together. Wrong passwords from one address (the whole
+//!   address: the panel is on the LAN, where a /64 is shared) lock it out for a while, and too
+//!   many wrong passwords from anywhere in the last minute make every login wait; a refused
+//!   attempt's password is not looked at. At most two passwords are hashed at once, so a flood of
+//!   logins cannot take the machine's memory.
+//! - **A session is bound to the address it logged in from**, and the page's own polls do not
+//!   keep it alive: only what the operator does does.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -155,7 +160,7 @@ pub fn password_path(operator_dir: Option<&Path>) -> Result<PathBuf, String> {
 struct Session {
     started: Instant,
     used: Instant,
-    /// The address it logged in from, for the log.
+    /// The address it logged in from: the cookie is taken from there alone.
     address: IpAddr,
 }
 
@@ -170,12 +175,18 @@ fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
 
+/// An address as the panel tells clients apart: the whole address (an IPv4 address written
+/// inside IPv6 is that IPv4 address), never a network of them.
+pub fn exact(ip: IpAddr) -> IpAddr {
+    crate::auth::canonical(ip)
+}
+
 impl Sessions {
     pub fn new(idle: Duration, most: Duration) -> Sessions {
         Sessions { idle, most, by_hash: Mutex::default() }
     }
 
-    /// A new session; its id, for the cookie.
+    /// A new session for a login from `address`; its id, for the cookie.
     pub fn start(&self, address: IpAddr) -> Result<String, String> {
         let id = crate::secret::random_hex(32).map_err(|e| e.to_string())?;
         let now = Instant::now();
@@ -186,12 +197,14 @@ impl Sessions {
                 all.remove(&oldest);
             }
         }
-        all.insert(digest(&id), Session { started: now, used: now, address });
+        all.insert(digest(&id), Session { started: now, used: now, address: exact(address) });
         Ok(id)
     }
 
-    /// Whether `id` is a live session; using it keeps it alive (up to its time in all).
-    pub fn check(&self, id: &str) -> bool {
+    /// Whether `id` is a live session of a login from `address`. `touch`: this is the
+    /// operator's doing (a change, a page opened), which keeps the session alive (up to its time
+    /// in all); the page's own polls do not, so a tab left open still runs out of idle time.
+    pub fn check(&self, id: &str, address: IpAddr, touch: bool) -> bool {
         if id.len() != 64 {
             return false;
         }
@@ -200,7 +213,12 @@ impl Sessions {
         let key = digest(id);
         match all.get_mut(&key) {
             Some(s) if now.duration_since(s.used) < self.idle && now.duration_since(s.started) < self.most => {
-                s.used = now;
+                if s.address != exact(address) {
+                    return false;
+                }
+                if touch {
+                    s.used = now;
+                }
                 true
             }
             Some(_) => {
@@ -231,67 +249,135 @@ impl Sessions {
     }
 }
 
-/// Wrong passwords by address, and the lockouts they bring.
+/// Wrong passwords, in all over the last minute, before every login is refused for a while.
+pub const GLOBAL_FAILURES: usize = 10;
+const GLOBAL_WINDOW: Duration = Duration::from_secs(60);
+
+/// Why a password is not even looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// This address is locked out, for so long still.
+    Locked(Duration),
+    /// Too many wrong passwords from anywhere lately: every login waits, for so long.
+    Busy(Duration),
+    /// The table of addresses is full of locked-out ones; a new address cannot be counted.
+    Full,
+}
+
+impl Refused {
+    pub fn message(self) -> String {
+        match self {
+            Refused::Locked(wait) => {
+                format!("too many wrong passwords from this address; try again in {} s", wait.as_secs() + 1)
+            }
+            Refused::Busy(wait) => format!(
+                "too many wrong passwords lately (from any address); every login waits {} s",
+                wait.as_secs() + 1
+            ),
+            Refused::Full => "too many addresses are locked out; try again in a few minutes".to_string(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    /// Per address: the attempts counted (each before its password is hashed) and the end of a
+    /// lockout.
+    by_address: HashMap<IpAddr, (u32, Option<Instant>)>,
+    /// When the wrong passwords of the last minute came, from any address.
+    failures: std::collections::VecDeque<Instant>,
+    /// Passwords being hashed now.
+    pending: usize,
+}
+
+/// Wrong passwords, and the lockouts they bring. An attempt is counted before its password is
+/// hashed, so attempts at the same moment cannot pass the limit together; a right password takes
+/// the count of its address back.
 #[derive(Default)]
 pub struct Guesses {
-    by_address: Mutex<HashMap<IpAddr, (u32, Option<Instant>)>>,
+    tally: Mutex<Tally>,
 }
 
 impl Guesses {
     /// How long an address is still locked out, if it is.
     pub fn locked(&self, ip: IpAddr) -> Option<Duration> {
-        let ip = crate::auth::bucket(ip);
-        let mut all = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
-        match all.get(&ip) {
+        let t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+        match t.by_address.get(&exact(ip)) {
             Some((_, Some(until))) if Instant::now() < *until => Some(until.saturating_duration_since(Instant::now())),
-            Some((_, Some(_))) => {
-                all.remove(&ip);
-                None
-            }
             _ => None,
         }
     }
 
-    /// A wrong password: whether the address is now locked out.
-    pub fn failed(&self, ip: IpAddr) -> bool {
-        let ip = crate::auth::bucket(ip);
-        let mut all = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
-        if all.len() >= MAX_ADDRESSES && !all.contains_key(&ip) {
-            // The table is full: those not locked out are forgotten first.
-            all.retain(|_, (_, until)| until.is_some());
-            if all.len() >= MAX_ADDRESSES {
-                all.clear();
+    /// Counts an attempt from `ip` before its password is hashed, or says why it is refused.
+    /// Every `reserve` that succeeds is followed by one [`Guesses::finish`].
+    pub fn reserve(&self, ip: IpAddr) -> Result<(), Refused> {
+        let ip = exact(ip);
+        let now = Instant::now();
+        let mut t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, Some(until))) = t.by_address.get(&ip) {
+            if now < *until {
+                return Err(Refused::Locked(until.saturating_duration_since(now)));
+            }
+            // The lockout is over: the address starts anew.
+            t.by_address.remove(&ip);
+        }
+        while t.failures.front().is_some_and(|at| now.duration_since(*at) >= GLOBAL_WINDOW) {
+            t.failures.pop_front();
+        }
+        if t.failures.len() + t.pending >= GLOBAL_FAILURES {
+            let wait = t.failures.front().map(|at| GLOBAL_WINDOW.saturating_sub(now.duration_since(*at)));
+            return Err(Refused::Busy(wait.unwrap_or(Duration::from_secs(1))));
+        }
+        if t.by_address.len() >= MAX_ADDRESSES && !t.by_address.contains_key(&ip) {
+            // Those that are not locked out are forgotten first; a locked one never is.
+            t.by_address.retain(|_, (_, until)| until.is_some_and(|u| now < u));
+            if t.by_address.len() >= MAX_ADDRESSES {
+                return Err(Refused::Full);
             }
         }
-        let entry = all.entry(ip).or_insert((0, None));
+        let entry = t.by_address.entry(ip).or_insert((0, None));
         entry.0 += 1;
         if entry.0 >= FAILURES {
-            entry.1 = Some(Instant::now() + LOCKOUT);
-            true
-        } else {
-            false
+            // This attempt is the last one allowed; any further one waits for the lockout.
+            entry.1 = Some(now + LOCKOUT);
         }
+        t.pending += 1;
+        Ok(())
     }
 
-    /// A right password: the address's count starts anew.
-    pub fn succeeded(&self, ip: IpAddr) {
-        self.by_address.lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::auth::bucket(ip));
+    /// The outcome of a reserved attempt. A right password clears the address; a wrong one is
+    /// counted among the last minute's. Whether the address is locked out now.
+    pub fn finish(&self, ip: IpAddr, right: bool) -> bool {
+        let ip = exact(ip);
+        let mut t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+        t.pending = t.pending.saturating_sub(1);
+        if right {
+            t.by_address.remove(&ip);
+            return false;
+        }
+        t.failures.push_back(Instant::now());
+        matches!(t.by_address.get(&ip), Some((_, Some(_))))
     }
 }
 
-/// The session id in a request's cookies, if there is one.
+/// The session id in a request's cookies, if there is exactly one. Two cookies of that name (one
+/// may have been planted for another path or by a neighbouring host) are no session at all.
 pub fn session_cookie(headers: &hyper::HeaderMap) -> Option<String> {
+    let mut found: Vec<&str> = Vec::new();
     for value in headers.get_all(hyper::header::COOKIE) {
-        let Ok(text) = value.to_str() else { continue };
+        let Ok(text) = value.to_str() else { return None };
         for pair in text.split(';') {
             if let Some((name, value)) = pair.trim().split_once('=') {
-                if name == COOKIE && value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Some(value.to_string());
+                if name.trim() == COOKIE {
+                    found.push(value.trim());
                 }
             }
         }
     }
-    None
+    match found.as_slice() {
+        [one] if one.len() == 64 && one.bytes().all(|b| b.is_ascii_hexdigit()) => Some(one.to_string()),
+        _ => None,
+    }
 }
 
 /// The cookie that carries a session: HttpOnly, SameSite=Strict, Path=/, for as long as a
@@ -340,41 +426,104 @@ mod tests {
         let s = Sessions::new(Duration::from_millis(150), Duration::from_millis(400));
         let a = s.start(ip).unwrap();
         assert_eq!(a.len(), 64);
-        assert!(s.check(&a) && !s.check(&"0".repeat(64)) && !s.check("short"));
+        assert!(s.check(&a, ip, true) && !s.check(&"0".repeat(64), ip, true) && !s.check("short", ip, true));
         assert_eq!(s.address(&a), Some(ip));
         // Used now and then, it lives until its time in all.
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(100));
-            assert!(s.check(&a));
+            assert!(s.check(&a, ip, true));
         }
         std::thread::sleep(Duration::from_millis(150));
-        assert!(!s.check(&a), "older than its time in all");
+        assert!(!s.check(&a, ip, true), "older than its time in all");
         let b = s.start(ip).unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!s.check(&b), "idle too long");
+        assert!(!s.check(&b, ip, true), "idle too long");
         let c = s.start(ip).unwrap();
         let d = s.start(ip).unwrap();
         s.end(&c);
-        assert!(!s.check(&c) && s.check(&d));
+        assert!(!s.check(&c, ip, true) && s.check(&d, ip, true));
         let e = s.start(ip).unwrap();
         s.end_others(&e);
-        assert!(!s.check(&d) && s.check(&e));
+        assert!(!s.check(&d, ip, true) && s.check(&e, ip, true));
     }
 
     #[test]
-    fn wrong_passwords_lock_an_address_out() {
+    fn polls_do_not_keep_a_session_alive_and_a_cookie_works_from_its_own_address_only() {
+        let ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let s = Sessions::new(Duration::from_millis(200), Duration::from_secs(60));
+        let a = s.start(ip).unwrap();
+        // Polled every 50 ms, never touched: it runs out of idle time all the same.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(150) {
+            assert!(s.check(&a, ip, false));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!s.check(&a, ip, false), "idle in spite of the polls");
+        // Another address with the same cookie: refused, and the session itself goes on.
+        let b = s.start(ip).unwrap();
+        assert!(!s.check(&b, "192.168.1.21".parse().unwrap(), true));
+        assert!(!s.check(&b, "2001:db8::1".parse().unwrap(), true));
+        assert!(s.check(&b, "::ffff:192.168.1.20".parse().unwrap(), true), "the same address written in IPv6");
+        let v6: IpAddr = "2001:db8:1:2::5".parse().unwrap();
+        let c = s.start(v6).unwrap();
+        assert!(!s.check(&c, "2001:db8:1:2::6".parse().unwrap(), true), "not even the same /64");
+        assert!(s.check(&c, v6, true));
+    }
+
+    #[test]
+    fn attempts_are_counted_before_they_are_checked_and_lock_an_address_out() {
         let g = Guesses::default();
         let ip: IpAddr = "2001:db8:1:2::5".parse().unwrap();
-        let same: IpAddr = "2001:db8:1:2::77".parse().unwrap();
-        for _ in 1..FAILURES {
-            assert!(!g.failed(ip));
+        let neighbour: IpAddr = "2001:db8:1:2::77".parse().unwrap();
+        // Five reserved at the same moment, the sixth refused before any is checked.
+        for _ in 0..FAILURES {
+            assert_eq!(g.reserve(ip), Ok(()));
         }
-        assert!(g.locked(same).is_none());
-        assert!(g.failed(same), "the same /64");
-        assert!(g.locked(ip).is_some_and(|d| d <= LOCKOUT));
-        assert!(g.locked("192.0.2.1".parse().unwrap()).is_none());
-        g.succeeded(ip);
-        assert!(g.locked(ip).is_none());
+        assert!(matches!(g.reserve(ip), Err(Refused::Locked(d)) if d <= LOCKOUT));
+        for _ in 0..FAILURES {
+            assert!(g.finish(ip, false), "locked since the last allowed attempt was counted");
+        }
+        assert!(g.locked(ip).is_some());
+        assert!(g.locked(neighbour).is_none(), "an address of the same /64 is another address");
+        assert_eq!(g.reserve(neighbour), Ok(()));
+        assert!(!g.finish(neighbour, true));
+        // A right password takes its address's count back.
+        let other: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..3 {
+            g.reserve(other).unwrap();
+            g.finish(other, false);
+        }
+        g.reserve(other).unwrap();
+        g.finish(other, true);
+        assert!(g.locked(other).is_none());
+        // 5 + 3 wrong passwords so far; two more from anywhere and every login waits.
+        let far: IpAddr = "192.0.2.9".parse().unwrap();
+        for _ in 0..2 {
+            g.reserve(far).unwrap();
+            g.finish(far, false);
+        }
+        assert!(matches!(g.reserve("192.0.2.10".parse().unwrap()), Err(Refused::Busy(d)) if d <= GLOBAL_WINDOW));
+        assert!(Refused::Busy(Duration::from_secs(3)).message().contains("every login waits 4 s"));
+    }
+
+    #[test]
+    fn a_full_table_never_forgets_a_locked_out_address() {
+        let g = Guesses::default();
+        {
+            let mut t = g.tally.lock().unwrap();
+            let until = Some(Instant::now() + LOCKOUT);
+            for n in 0..MAX_ADDRESSES as u32 {
+                t.by_address.insert(IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n)), (FAILURES, until));
+            }
+        }
+        assert_eq!(g.reserve("192.0.2.1".parse().unwrap()), Err(Refused::Full));
+        assert!(g.locked("10.0.0.7".parse().unwrap()).is_some(), "still locked out");
+        // Addresses that are not locked out make room.
+        g.tally.lock().unwrap().by_address.insert("10.255.0.1".parse().unwrap(), (1, None));
+        g.tally.lock().unwrap().by_address.remove(&"10.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(g.reserve("192.0.2.1".parse().unwrap()), Ok(()));
+        assert!(g.locked("10.0.0.7".parse().unwrap()).is_some());
     }
 
     #[test]
@@ -384,8 +533,15 @@ mod tests {
         assert_eq!(set, format!("{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=60"));
         let mut h = hyper::HeaderMap::new();
         h.insert(hyper::header::COOKIE, format!("other=1; {COOKIE}={id}").parse().unwrap());
-        assert_eq!(session_cookie(&h), Some(id));
+        assert_eq!(session_cookie(&h), Some(id.clone()));
         h.insert(hyper::header::COOKIE, format!("{COOKIE}=nothex").parse().unwrap());
+        assert_eq!(session_cookie(&h), None);
+        // Two of them, in one header or in two: no session.
+        let other = "b".repeat(64);
+        h.insert(hyper::header::COOKIE, format!("{COOKIE}={id}; {COOKIE}={other}").parse().unwrap());
+        assert_eq!(session_cookie(&h), None);
+        h.insert(hyper::header::COOKIE, format!("{COOKIE}={id}").parse().unwrap());
+        h.append(hyper::header::COOKIE, format!("{COOKIE}={id}").parse().unwrap());
         assert_eq!(session_cookie(&h), None);
     }
 }

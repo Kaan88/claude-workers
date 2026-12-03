@@ -171,7 +171,10 @@ fn serve(o: &Opts) -> Result<String, String> {
                 async move { api::handle(web, peer, req).await }
             }
         };
-        let serving = tokio::spawn(crate::http::serve(listener, stopped, |_| (64, 16), handler));
+        // At most 64 connections, 6 from one address (what a browser opens to one host), each
+        // with 5 s for its headers.
+        let serving = crate::http::Serving { header_timeout: Duration::from_secs(5), exact_address: true };
+        let serving = tokio::spawn(crate::http::serve_with(listener, stopped, |_| (64, 6), serving, handler));
         crate::server::wait_for_signal().await;
         crate::log::line(format_args!("web: stopping"));
         let _ = stop.send(true);

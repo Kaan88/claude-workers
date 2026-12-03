@@ -50,8 +50,10 @@
 
   // ---- talking to the panel ----
 
-  async function api(method, path, body) {
+  // `poll`: the page's own polling, which does not keep the session alive.
+  async function api(method, path, body, poll) {
     const options = { method, credentials: "same-origin", headers: {} };
+    if (poll) options.headers["x-panel-poll"] = "1";
     if (method === "POST") {
       options.headers["content-type"] = "application/json";
       options.headers["x-panel-request"] = "1";
@@ -640,17 +642,17 @@
         this.renderFirewall();
       }
     },
-    async loadRecent() {
+    async loadRecent(poll) {
       try {
-        state.recent = await api("GET", "/api/recent");
+        state.recent = await api("GET", "/api/recent", null, poll);
       } catch (e) {
         state.recent = { error: e.message };
       }
       if (state.view === "access") this.renderRecent();
     },
-    async loadFirewall() {
+    async loadFirewall(poll) {
       try {
-        state.firewall = await api("GET", "/api/firewall");
+        state.firewall = await api("GET", "/api/firewall", null, poll);
         state.firewallError = null;
       } catch (e) {
         state.firewall = null;
@@ -658,7 +660,7 @@
       }
       state.firewallAt = Date.now();
       if (state.view === "access") this.renderFirewall();
-      this.loadRecent();
+      this.loadRecent(poll);
     },
     async loadAccess() {
       try {
@@ -688,9 +690,9 @@
           h("label", { class: "check", for: "log-follow" }, this.follow, "Follow new lines")),
         this.pre);
     },
-    async load() {
+    async load(poll) {
       try {
-        const got = await api("GET", "/api/log?after=" + state.logAfter);
+        const got = await api("GET", "/api/log?after=" + state.logAfter, null, poll);
         if (got.lines.length && got.lines[0].n <= state.logAfter) state.logLines = [];
         for (const line of got.lines) {
           if (line.n > state.logAfter) {
@@ -802,9 +804,9 @@
     if (name === "access") view.load();
   }
 
-  async function refreshStatus() {
+  async function refreshStatus(poll) {
     try {
-      state.status = await api("GET", "/api/status");
+      state.status = await api("GET", "/api/status", null, poll);
     } catch (e) {
       if (e.kind === "login") return;
       state.status = { conn: "unreachable", problem: e.message, gateway: null };
