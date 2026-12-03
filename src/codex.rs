@@ -55,6 +55,41 @@ pub const DISABLED: [&str; 16] = [
     "workspace_dependencies",
 ];
 
+/// The arguments that make Codex print its model catalog, as JSON on standard output.
+pub const CATALOG_ARGS: [&str; 2] = ["debug", "models"];
+
+/// The longest wait for the catalog. It takes about 50 ms with codex-cli 0.173.0.
+pub const CATALOG_WAIT: Duration = Duration::from_secs(20);
+
+/// The most bytes of catalog taken (0.173.0's is about 840 KB).
+pub const CATALOG_MAX: usize = 16 * 1024 * 1024;
+
+/// Codex's model catalog as a run gets it: the catalog Codex itself printed (`codex debug
+/// models`), with what the switches no longer take away taken out of every model.
+///
+/// - `multi_agent_version`: from codex-cli 0.173.0 a model whose catalog entry has `v2` gets the
+///   `collaboration` tools (`spawn_agent`, `followup_task`, `wait_agent`, ...) and a developer
+///   message that makes it "the primary agent in a team of agents", whatever `--disable
+///   multi_agent` says. A model then started sub-agents inside Codex, on the gateway's machine,
+///   instead of calling the client's own sub-agent tool; their tool calls reached the client as
+///   the model's own. Without the field a model gets none of it (a `v1` model's tools are those
+///   `multi_agent` switches off).
+/// - `apply_patch_tool_type`: null takes Codex's own `apply_patch` away. The read-only sandbox
+///   refused every call of it, but a model that had it tried to edit files on the gateway's
+///   machine instead of with the client's tools.
+///
+/// None: what Codex printed is not a catalog (no object with a non-empty list of model objects).
+pub fn locked_catalog(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut catalog: Value = serde_json::from_slice(raw).ok()?;
+    let models = catalog.get_mut("models")?.as_array_mut().filter(|m| !m.is_empty())?;
+    for model in models {
+        let model = model.as_object_mut()?;
+        model.remove("multi_agent_version");
+        model.insert("apply_patch_tool_type".into(), Value::Null);
+    }
+    serde_json::to_vec(&catalog).ok()
+}
+
 /// The gateway's MCP endpoint for one run, as Codex is told of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint<'a> {
@@ -82,14 +117,16 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-/// Codex's arguments. `work` is the run's empty working directory, `system` the file that holds
-/// the system prompt, `images` the files of the prompt's images. The model reaches the command
-/// line only when it looks like a model name and the effort only when it is one of
-/// [`EFFORTS`]. None: a path cannot be written as text (it could not be named in a `-c` value).
+/// Codex's arguments. `work` is the run's empty working directory, `catalog` the file that holds
+/// the [`locked_catalog`], `system` the file that holds the system prompt, `images` the files
+/// of the prompt's images. The model reaches the command line only when it looks like a model
+/// name and the effort only when it is one of [`EFFORTS`]. None: a path cannot be written as
+/// text (it could not be named in a `-c` value).
 pub fn arguments(
     work: &Path,
     model: &str,
     effort: Option<&str>,
+    catalog: &Path,
     system: Option<&Path>,
     endpoint: Option<Endpoint<'_>>,
     images: &[PathBuf],
@@ -116,6 +153,8 @@ pub fn arguments(
         args.push("--disable".into());
         args.push(feature.into());
     }
+    // In the place of Codex's own catalog: what no switch takes away is not in it.
+    set(&mut args, "model_catalog_json", &toml_string(catalog.to_str()?));
     if valid_model_name(model) {
         args.push("-m".into());
         args.push(model.into());
@@ -321,6 +360,7 @@ mod tests {
                 Path::new("/tmp/x/work"),
                 "gpt-6.2-sol",
                 Some("high"),
+                Path::new("/tmp/x/cfg/models.json"),
                 Some(Path::new("/tmp/x/cfg/system-prompt.txt")),
                 Some(endpoint),
                 &images,
@@ -389,6 +429,9 @@ mod tests {
         assert_eq!(after("-m"), ["gpt-6.2-sol"]);
         assert!(set.contains(&"model_reasoning_effort=\"high\""));
         assert!(set.contains(&"model_instructions_file=\"/tmp/x/cfg/system-prompt.txt\""));
+        // Codex's own catalog is never used: the run's locked one is.
+        assert_eq!(set.iter().filter(|v| v.starts_with("model_catalog_json=")).count(), 1);
+        assert!(set.contains(&"model_catalog_json=\"/tmp/x/cfg/models.json\""));
         // The endpoint: the address with the run's id, the secret by the name of its variable.
         assert!(set.contains(&"mcp_servers.app.url=\"http://127.0.0.1:4242/mcp/abc\""));
         assert!(set.contains(&"mcp_servers.app.bearer_token_env_var=\"MODEL_GATEWAY_MCP_SECRET\""));
@@ -400,12 +443,13 @@ mod tests {
 
         // Without tools, system prompt or images there is no MCP server, no file and no `-i`;
         // an effort or a model that is not what it should be never reaches the command line.
-        let plain = strings(arguments(Path::new("w"), "--oss", Some("--bogus"), None, None, &[]).unwrap());
+        let plain =
+            strings(arguments(Path::new("w"), "--oss", Some("--bogus"), Path::new("c.json"), None, None, &[]).unwrap());
         assert!(!plain.iter().any(|a| a.contains("mcp_servers") || a.contains("model_instructions_file")));
         assert!(!plain.iter().any(|a| a == "-i" || a == "-m" || a == "--oss" || a.contains("bogus")));
         assert!(!plain.iter().any(|a| a.contains("model_reasoning_effort")));
         assert_eq!(plain.iter().filter(|a| *a == "--disable").count(), DISABLED.len());
-        assert_eq!(plain.last().map(String::as_str), Some("workspace_dependencies"));
+        assert_eq!(plain.last().map(String::as_str), Some("model_catalog_json=\"c.json\""));
     }
 
     #[test]
@@ -413,10 +457,46 @@ mod tests {
         assert_eq!(toml_string("C:\\Users\\O\"Brien\\cfg\\s.txt"), "\"C:\\\\Users\\\\O\\\"Brien\\\\cfg\\\\s.txt\"");
         assert_eq!(toml_string("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
         let windows = Path::new("C:\\Temp\\model-gateway-0f\\cfg\\system-prompt.txt");
-        let args = strings(arguments(Path::new("w"), "m", None, Some(windows), None, &[]).unwrap());
+        let args =
+            strings(arguments(Path::new("w"), "m", None, Path::new("c.json"), Some(windows), None, &[]).unwrap());
         assert!(args.contains(
             &"model_instructions_file=\"C:\\\\Temp\\\\model-gateway-0f\\\\cfg\\\\system-prompt.txt\"".into()
         ));
+    }
+
+    /// The catalog as codex-cli 0.173.0 printed it (shortened): every model loses its
+    /// `multi_agent_version` and its `apply_patch`, and keeps everything else.
+    #[test]
+    fn the_catalog_is_locked() {
+        let raw = br#"{"models": [
+            {"slug": "gpt-6.2-sol", "multi_agent_version": "v2", "apply_patch_tool_type": "freeform",
+             "context_window": 500000, "multi_agent_reasoning_effort": "low"},
+            {"slug": "gpt-reserve", "multi_agent_version": "v1", "apply_patch_tool_type": "freeform"},
+            {"slug": "gpt-6-luna", "context_window": 272000}
+        ], "etag": "x"}"#;
+        let locked: Value = serde_json::from_slice(&locked_catalog(raw).unwrap()).unwrap();
+        let models = locked["models"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        for model in models {
+            assert!(model.get("multi_agent_version").is_none(), "{model}");
+            assert_eq!(model.get("apply_patch_tool_type"), Some(&Value::Null), "{model}");
+        }
+        assert_eq!(models[0]["slug"], "gpt-6.2-sol");
+        assert_eq!(models[0]["context_window"], 500000);
+        assert_eq!(models[0]["multi_agent_reasoning_effort"], "low");
+        assert_eq!(locked["etag"], "x");
+        // Anything that is not a catalog gives none, so that no run starts without one.
+        for bad in [
+            &b"not json"[..],
+            b"[]",
+            b"{}",
+            br#"{"models": []}"#,
+            br#"{"models": {}}"#,
+            br#"{"models": [1]}"#,
+            br#"{"models": [{"slug": "a"}, "b"]}"#,
+        ] {
+            assert_eq!(locked_catalog(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

@@ -749,6 +749,40 @@ pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink:
     handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
 }
 
+/// Codex's model catalog as a run gets it (see [`codex::locked_catalog`]): what `codex debug
+/// models` prints, asked with the run's own environment in its empty directory, then locked.
+/// Asked anew for each run, so a catalog Codex updated is never missed. Err: why there is none,
+/// with [`StartError::Cli`] when Codex could not be started at all (as its run would not be).
+async fn codex_catalog(
+    codex_path: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    work: &std::path::Path,
+) -> Result<Vec<u8>, (StartError, String)> {
+    let failed = |why: String| (StartError::Internal, why);
+    let mut command = tokio::process::Command::new(codex_path);
+    command
+        .args(codex::CATALOG_ARGS)
+        .env_clear()
+        .envs(env.iter().cloned())
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = match timeout(codex::CATALOG_WAIT, command.output()).await {
+        Err(_) => return Err(failed(format!("`codex debug models` took over {} s", codex::CATALOG_WAIT.as_secs()))),
+        Ok(Err(e)) => return Err((StartError::Cli, format!("`codex debug models` could not be started: {e}"))),
+        Ok(Ok(output)) => output,
+    };
+    if !output.status.success() {
+        return Err(failed(format!("`codex debug models` failed: {}", output.status)));
+    }
+    if output.stdout.len() > codex::CATALOG_MAX {
+        return Err(failed("`codex debug models` printed too much".into()));
+    }
+    codex::locked_catalog(&output.stdout).ok_or_else(|| failed("`codex debug models` printed no model catalog".into()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     Busy,
@@ -872,8 +906,15 @@ pub async fn start(
                 run_id: &run_id,
                 tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
             });
-            let args = codex::arguments(&dir.work, &req.model, effort, system_file.as_deref(), endpoint, &files)
-                .ok_or(StartError::Internal)?;
+            // No run without the locked catalog: Codex's own gives a model tools no switch takes away.
+            let catalog = codex_catalog(codex_path, &state.codex_env, &dir.work).await.map_err(|(error, why)| {
+                log::line(format_args!("codex: no model catalog ({why}); the run was refused"));
+                error
+            })?;
+            let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
+            let args =
+                codex::arguments(&dir.work, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
+                    .ok_or(StartError::Internal)?;
             let mut command = tokio::process::Command::new(codex_path);
             command.args(args).env_clear().envs(state.codex_env.iter().cloned());
             if endpoint.is_some() {
