@@ -101,11 +101,16 @@ fn only_the_policies_of_the_gateways_application_are_written_after_a_backup() {
     assert!(p.question.starts_with("Set the policies of the Access application \"kweb-bridge api\""), "{}", p.question);
     assert!(p.question.contains("1. ips (bypass: 2 IP addresses or ranges); 2. everyone (bypass: everyone)"));
     assert!(p.question.contains("It has now: 1. ips") && p.question.contains("the other applications"));
-    assert!(p.question.contains("WARNING: everyone includes everyone") && p.question.contains("only guard"));
+    assert!(
+        p.warnings.iter().any(|w| w.starts_with("everyone includes everyone") && w.contains("only guard")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(!p.question.contains("WARNING"), "the warnings are apart from the question");
     assert!(p.question.contains(&backups.display().to_string()));
     let p = plan(&["nobody"]).unwrap();
-    assert!(p.question.contains("WARNING: none of these policies lets anyone in"), "{}", p.question);
-    assert!(!p.question.contains("includes everyone"), "a deny of everyone opens nothing");
+    assert!(p.warnings.iter().any(|w| w.starts_with("none of these policies lets anyone in")), "{:?}", p.warnings);
+    assert!(!p.warnings.iter().any(|w| w.contains("includes everyone")), "a deny of everyone opens nothing");
     assert!(writes(&zone).is_empty(), "planning writes nothing");
 
     // Carried out: a backup, one PUT of the application, a read back.
@@ -274,4 +279,41 @@ fn the_access_command_shows_and_sets_the_policies_with_the_systems_curl() {
     }
     assert!(!zone.seen().iter().any(|r| r.starts_with("POST ") || r.starts_with("DELETE ")));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_a_self_hosted_application_of_this_host_alone_is_written_and_a_backup_is_never_overwritten() {
+    let zone = FakeZone::with(vec![]);
+    let (direct, s) = (Direct(zone.clone()), settings("unused"));
+    let backups = unique_dir();
+    let chosen = vec!["ips".to_string()];
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut apps = zone.apps.lock().unwrap();
+        f(apps.iter_mut().find(|a| a["id"] == APP).unwrap());
+    };
+    // An application that also guards another host: refused unless it is named, then warned of.
+    edit(&|a| a["self_hosted_domains"].as_array_mut().unwrap().push(json!("shop.example.org/admin")));
+    let e = access::plan(&direct, &s, None, &chosen, &backups).err().unwrap();
+    assert!(matches!(&e, access::NotPlanned::Choice(m) if m.contains("also covers shop.example.org/admin")), "{e:?}");
+    let p = access::plan(&direct, &s, Some(APP), &chosen, &backups).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("also covers shop.example.org/admin")), "{:?}", p.warnings);
+    // An application that is not self-hosted is never written, named or not.
+    edit(&|a| {
+        a["self_hosted_domains"].as_array_mut().unwrap().pop();
+        a["type"] = json!("saas");
+    });
+    let e = access::plan(&direct, &s, Some(APP), &chosen, &backups).err().unwrap();
+    assert!(matches!(&e, access::NotPlanned::Choice(m) if m.contains("not self_hosted")), "{e:?}");
+    edit(&|a| a["type"] = json!("self_hosted"));
+    assert!(writes(&zone).is_empty());
+    // Two changes in the same second: two backups, neither in the other's place.
+    let p = access::plan(&direct, &s, None, &chosen, &backups).unwrap();
+    let first = access::apply(&direct, &s, &p, &backups).unwrap();
+    let second = access::apply(&direct, &s, &p, &backups).unwrap();
+    assert_ne!(first.backup, second.backup);
+    let before = std::fs::read(&first.backup).unwrap();
+    let e = model_gateway::keys::write_mine_new(Path::new(&first.backup), b"{}").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&first.backup).unwrap(), before, "a backup is never overwritten");
+    let _ = std::fs::remove_dir_all(backups);
 }

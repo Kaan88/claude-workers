@@ -317,6 +317,28 @@ pub fn write_mine(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_private_with(path, bytes, &made)
 }
 
+/// Writes a new file that only this user may read, and never one that is there already: it is
+/// made with `create_new` (mode 600 on Unix; on Windows given to this user's account alone before
+/// anything is written into it). For backups, which must never take another's place.
+pub fn write_mine_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        make_private_dir(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    restrict_to_me(path, false);
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// Gives a file or a directory to this user's account alone on Windows: its inherited
 /// permissions are removed and the user's own SID gets full control, with the system's `icacls`
 /// (the SID is read once, from `whoami`, so no name has to be quoted or guessed). `inherit`:

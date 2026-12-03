@@ -741,7 +741,11 @@ impl Gateway {
                 crate::access::NotPlanned::Failed(m) => Error::failed(m),
             })?;
         if !confirm {
-            return Err(Error::confirm(plan.question));
+            let mut question = plan.question.clone();
+            for w in &plan.warnings {
+                question += &format!(" WARNING: {w}");
+            }
+            return Err(Error::confirm(question));
         }
         crate::access::apply(self.transport.as_ref(), settings, &plan, &backups).map_err(Error::failed)
     }

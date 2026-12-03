@@ -342,7 +342,10 @@ pub struct Plan {
     pub raw: Value,
     pub app: App,
     pub chosen: Vec<Policy>,
+    /// What will change, in a sentence (without the warnings).
     pub question: String,
+    /// What to look out for, one sentence each.
+    pub warnings: Vec<String>,
 }
 
 /// Why a change of an application's policies is not planned.
@@ -408,6 +411,25 @@ pub fn plan(
     }
     let view = read(transport, settings).map_err(Failed)?;
     let target = pick(&view.apps, app, &settings.host).map_err(Choice)?;
+    // Only an application of the kind that guards the hostname's paths is written.
+    if target.kind != "self_hosted" {
+        return Err(Choice(format!(
+            "the application {} is of the type {}, not self_hosted; only a self-hosted application is changed here",
+            target.name,
+            if target.kind.is_empty() { "(none)" } else { target.kind.as_str() }
+        )));
+    }
+    // An application that also guards other hosts is changed only when it is named.
+    let foreign: Vec<&String> = target.domains.iter().filter(|d| !covers(d, &settings.host)).collect();
+    if !foreign.is_empty() && app.is_none() {
+        return Err(Choice(format!(
+            "the application {} also covers {}, which is not {}: its policies would change there too. Name it \
+             (--app, or by its id) to change it all the same",
+            target.name,
+            foreign.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", "),
+            settings.host
+        )));
+    }
     let mut picked: Vec<Policy> = Vec::new();
     for name in chosen {
         let by_id: Vec<&Policy> = view.policies.iter().filter(|p| p.id.eq_ignore_ascii_case(name)).collect();
@@ -450,12 +472,21 @@ pub fn plan(
         )));
     }
     let now = app_of(&raw, &view.policies);
-    let question = question(&now, &picked, settings, backups);
-    Ok(Plan { raw, app: now, chosen: picked, question })
+    if now.kind != "self_hosted" {
+        return Err(Choice(format!("the application {} is no longer self_hosted; nothing is changed", now.name)));
+    }
+    if app.is_none() && now.domains.iter().any(|d| !covers(d, &settings.host)) {
+        return Err(Choice(format!(
+            "the application {} now also covers other hosts; name it to change it all the same",
+            now.name
+        )));
+    }
+    let (question, warnings) = question(&now, &picked, settings, backups);
+    Ok(Plan { raw, app: now, chosen: picked, question, warnings })
 }
 
 /// The confirmation's sentence: exactly what will change, and what to look out for.
-fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -> String {
+fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -> (String, Vec<String>) {
     let list = |policies: &[Policy]| -> String {
         if policies.is_empty() {
             return "none".into();
@@ -467,7 +498,7 @@ fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let mut text = format!(
+    let text = format!(
         "Set the policies of the Access application \"{}\" ({}) to: {}? It has now: {}. Only the application's list \
          of policies changes; the policies themselves, the other applications and everything else in Access stay \
          as they are. The application as it is now is saved first to a file in {}.",
@@ -477,28 +508,37 @@ fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -
         list(&app.policies),
         backups.display()
     );
+    let mut warnings = Vec::new();
     if !chosen.iter().any(|p| p.lets_in) {
-        text += &format!(
-            " WARNING: none of these policies lets anyone in (none is a bypass or allow policy that includes \
-             someone), so nobody will get through Access to {}.",
+        warnings.push(format!(
+            "none of these policies lets anyone in (none is a bypass or allow policy that includes someone), so \
+             nobody will get through Access to {}.",
             settings.host
-        );
+        ));
     }
     for p in chosen.iter().filter(|p| p.everyone && p.decision != "deny") {
-        text += &format!(
-            " WARNING: {} includes everyone: that opens {} to every address, and the gateway's keys are then the \
-             only guard.",
+        warnings.push(format!(
+            "{} includes everyone: that opens {} to every address, and the gateway's keys are then the only guard.",
             p.name, settings.host
-        );
+        ));
     }
-    text
+    let foreign: Vec<&str> = app.domains.iter().filter(|d| !covers(d, &settings.host)).map(String::as_str).collect();
+    if !foreign.is_empty() {
+        warnings.push(format!(
+            "the application also covers {}, which is not {}: the change applies there too.",
+            foreign.join(", "),
+            settings.host
+        ));
+    }
+    (text, warnings)
 }
 
 /// Where the backup of an application goes: `access-app-<id>-<UTC time>.json` in `dir`.
 fn backup_path(dir: &Path, app: &App) -> PathBuf {
     let stamp: String = crate::log::utc_now().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let id: String = app.id.chars().take(8).collect();
-    dir.join(format!("access-app-{id}-{stamp}.json"))
+    let random = crate::secret::random_hex(4).unwrap_or_default();
+    dir.join(format!("access-app-{id}-{stamp}-{random}.json"))
 }
 
 /// Carries out a plan: saves the application to a backup file of the operator's own in
@@ -507,7 +547,7 @@ fn backup_path(dir: &Path, app: &App) -> PathBuf {
 pub fn apply(transport: &dyn Transport, settings: &Settings, plan: &Plan, backups: &Path) -> Result<Changed, String> {
     let account = account(settings)?.to_string();
     let backup = backup_path(backups, &plan.app);
-    crate::keys::write_mine(&backup, format!("{:#}\n", plan.raw).as_bytes()).map_err(|e| {
+    crate::keys::write_mine_new(&backup, format!("{:#}\n", plan.raw).as_bytes()).map_err(|e| {
         format!("the application could not be saved to {} ({e}); nothing was changed", backup.display())
     })?;
     let mut body = plan.raw.clone();

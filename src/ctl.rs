@@ -739,6 +739,9 @@ fn access(o: &Opts, transport: &dyn crate::cloudflare::Transport) -> Result<Stri
                 .map_err(crate::access::NotPlanned::message)?;
             if !o.yes {
                 eprintln!("{}", plan.question);
+                for warning in &plan.warnings {
+                    eprintln!("WARNING: {warning}");
+                }
                 eprint!("Type y and Enter to do it; anything else leaves it: ");
                 let mut answer = String::new();
                 let _ = std::io::stdin().read_line(&mut answer);
