@@ -1,0 +1,399 @@
+//! Screenshots of every page and dialog, painted without a window, against a live test setup:
+//! the real gateway (`model-gateway.exe` with `fake-claude.exe` as its CLI, as the server's
+//! integration tests run it) and Cloudflare played by the tests' own zone
+//! (`tests/support/cf.rs`, served on 127.0.0.1). Nothing here talks to Cloudflare or ssh, and
+//! nothing reads or writes the user's own settings: APPDATA and LOCALAPPDATA point into the
+//! work folder before anything else runs.
+//!
+//! ```text
+//! cargo run --example shots -- <shots dir> <work dir> <folder of model-gateway.exe and fake-claude.exe> [--live <app exe> <seconds>]
+//! ```
+//!
+//! `--live` also starts the real app on the same setup for that many seconds (in the
+//! background: `MDSHARED_BACKGROUND=1`) and checks that it is still running when it is closed.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use mdshared_text::Bitmap;
+use mdshared_ui::gfx::{Gfx, Painter};
+use mdshared_ui::settings::Value;
+use mdshared_ui::theme::{DARK, LIGHT};
+use model_gateway_desktop::app::{Act, App, FieldId, Page};
+use model_gateway_desktop::settings;
+use model_gateway_desktop::work::{self, Done};
+
+#[allow(dead_code)]
+#[path = "../../tests/support/cf.rs"]
+mod cf;
+
+const W: f32 = 1240.0;
+const H: f32 = 820.0;
+const UNNAMED: &str = "mg-test-unnamed-key-0123456789abcdef";
+
+struct Gateway {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_gateway(bins: &Path, work: &Path) -> Gateway {
+    let dir = work.join("gateway");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = serde_json::json!({"scenarios": [
+        {"when": "Say hello", "steps": [{"text": "Hello."}]},
+        {"when": "Think long", "steps": [{"hang_ms": 600000}]},
+        {"when": "Find my invoices", "steps": [{"tools": [{"name": "search_mail", "input": {"query": "invoices"}}]}, {"echo": true}]},
+    ]});
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    let mut child = Command::new(bins.join("model-gateway.exe"))
+        .args(["--port", "0", "--claude"])
+        .arg(bins.join("fake-claude.exe"))
+        .arg("--keys")
+        .arg(work.join("appdata").join("model-gateway").join("keys.json"))
+        .arg("--state-dir")
+        .arg(work.join("state"))
+        .args(["--trusted-proxy", "127.0.0.1", "--client-ip-header", "cf-connecting-ip", "--max-runs", "4"])
+        .env("CLAUDE_CONFIG_DIR", &dir)
+        .env("CODEX_HOME", &dir)
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-not-real")
+        .env("MODEL_GATEWAY_KEY", UNNAMED)
+        .env_remove(model_gateway::cloudflare::TOKEN_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("model-gateway.exe starts");
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(rest) = line.split("listening on http://").nth(1) {
+                let _ = tx.send(rest.split('/').next().unwrap_or("").to_string());
+            }
+        }
+    });
+    let addr = rx.recv_timeout(Duration::from_secs(30)).expect("the gateway started");
+    Gateway { child, addr: addr.parse().unwrap() }
+}
+
+/// One request; the status and the body. `wait`: read the answer (else the connection is left
+/// open on a thread, for a run that goes on).
+fn request(addr: SocketAddr, headers: &str, body: &str, wait: bool) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    if !wait {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        });
+        return None;
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((status, text))
+}
+
+fn chat(prompt: &str, tools: bool) -> String {
+    let mut body = serde_json::json!({"model": "haiku", "messages": [{"role": "user", "content": prompt}]});
+    if tools {
+        body["tools"] = serde_json::json!([{"type": "function", "function": {"name": "search_mail",
+            "description": "Search the mail", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}]);
+    }
+    body.to_string()
+}
+
+/// Runs every job the app asked for, as the window would on its threads, until none is left.
+fn settle(app: &mut App) {
+    for _ in 0..20 {
+        let jobs = app.take_jobs();
+        if jobs.is_empty() {
+            return;
+        }
+        for o in jobs {
+            let result = work::run(&o.gateway, &o.job);
+            app.now = Instant::now();
+            app.done(Done { gen: o.gen, origin: o.origin, job: o.job, result });
+        }
+    }
+}
+
+fn shot(app: &mut App, dir: &Path, name: &str) {
+    shot_at(app, dir, name, 1.0);
+}
+
+fn shot_at(app: &mut App, dir: &Path, name: &str, scale: f32) {
+    let mut gfx = Gfx::new();
+    // Two paints: the first measures the page, so the second has its scroll right.
+    for _ in 0..2 {
+        let mut bmp = Bitmap::new((W * scale).round() as u32, (H * scale).round() as u32);
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            app.paint(&mut p, W, H, true, false);
+        }
+        bmp.write_png(&dir.join(format!("{name}.png"))).unwrap();
+    }
+    println!("wrote {name}.png");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (shots, work_dir, bins) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
+    let live = args
+        .iter()
+        .position(|a| a == "--live")
+        .map(|i| (PathBuf::from(&args[i + 1]), args[i + 2].parse::<u64>().unwrap()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&shots).unwrap();
+    let appdata = work_dir.join("appdata");
+    let local = work_dir.join("localappdata");
+    std::fs::create_dir_all(appdata.join("model-gateway")).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    // Nothing of the user's own: every default place is in the work folder from here on.
+    std::env::set_var("APPDATA", &appdata);
+    std::env::set_var("LOCALAPPDATA", &local);
+    std::env::remove_var(model_gateway::cloudflare::TOKEN_ENV);
+
+    let zone = cf::FakeZone::with(vec![cf::other_rule()]);
+    let served = cf::serve(zone.clone());
+    let gateway = start_gateway(&bins, &work_dir);
+    println!("gateway on {}, zone on {}", gateway.addr, served.addr);
+
+    // The operator's file before the app: lines the app does not manage, which it must keep.
+    let conf_path = appdata.join("model-gateway").join("operator.conf");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "# test setup of the screenshots\nstate-dir = {}\ncloudflare-api = {}\n",
+            work_dir.join("state").display(),
+            served.base()
+        ),
+    )
+    .unwrap();
+
+    let mut app = App::new(conf_path.clone(), LIGHT, Instant::now());
+    settle(&mut app);
+
+    // Settings: Cloudflare filled in and saved through the page, the token written by the app.
+    app.show(Page::Settings);
+    let form = &mut app.settings.form;
+    form.set_value(settings::ACCOUNT, Value::Text(cf::ACCOUNT.into()));
+    form.set_value(settings::ZONE, Value::Text(cf::ZONE.into()));
+    form.set_value(settings::HOST, Value::Text(cf::HOST.into()));
+    form.set_value(settings::TOKEN, Value::Text(cf::TOKEN.into()));
+    app.settings.edited(&app.conf.clone());
+    shot(&mut app, &shots, "07-settings-unsaved");
+    app.settings_action(settings::SAVE);
+    settle(&mut app);
+    for id in [settings::TEST_SSH, settings::TEST_CF, settings::TEST_ACCESS] {
+        app.settings_action(id);
+    }
+    settle(&mut app);
+    shot(&mut app, &shots, "07-settings-saved");
+    let r = app.settings_rect;
+    app.settings.form.wheel(r.cx(), r.cy(), 5000.0);
+    shot(&mut app, &shots, "07-settings-tested");
+    app.toasts.clear();
+    let saved = std::fs::read_to_string(&conf_path).unwrap();
+    println!("--- operator.conf as saved ---\n{saved}------------------------------");
+
+    // Keys: made through the dialog.
+    app.show(Page::Keys);
+    settle(&mut app);
+    app.activate(Act::NewKey);
+    app.set_field_text(FieldId::KeyLabel, "phone");
+    app.set_field_text(FieldId::KeyExpires, "90");
+    app.set_field_text(FieldId::KeyModels, "haiku,sonnet");
+    app.activate(Act::Route(0));
+    app.activate(Act::Route(3));
+    shot(&mut app, &shots, "03-keys-new-key-dialog");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    shot(&mut app, &shots, "03-keys-new-key-secret");
+    let phone = match &app.dialog {
+        Some(model_gateway_desktop::app::Dialog::Secret { made, .. }) => made.key.clone(),
+        _ => panic!("the secret is shown"),
+    };
+    app.activate(Act::DialogNo);
+    for (label, runs) in [("laptop", "2"), ("old-tablet", "")] {
+        app.activate(Act::NewKey);
+        app.set_field_text(FieldId::KeyLabel, label);
+        app.set_field_text(FieldId::KeyMaxRuns, runs);
+        app.activate(Act::DialogYes);
+        settle(&mut app);
+        app.activate(Act::DialogNo);
+    }
+    // Revoke one: the question first, as a dialog.
+    let tablet = app.keys.data.as_ref().unwrap().keys.iter().find(|k| k.label == "old-tablet").unwrap().id.clone();
+    app.activate(Act::RevokeKey(tablet));
+    settle(&mut app);
+    shot(&mut app, &shots, "03-keys-confirm-revoke");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    app.toasts.clear();
+    shot(&mut app, &shots, "03-keys");
+
+    // Traffic: finished runs, a run that goes on, one that waits for tool results, and visitors
+    // through the tunnel (cf-connecting-ip from the trusted proxy).
+    let key = |k: &str, ip: &str| format!("Authorization: Bearer {k}\r\ncf-connecting-ip: {ip}\r\n");
+    for _ in 0..3 {
+        let r = request(gateway.addr, &key(&phone, "203.0.113.9"), &chat("Say hello", false), true);
+        assert_eq!(r.map(|r| r.0), Some(200));
+    }
+    for _ in 0..2 {
+        request(gateway.addr, &key("wrong-key-0000000000", "198.51.100.23"), &chat("Say hello", false), true);
+    }
+    request(gateway.addr, &key(UNNAMED, "2001:db8:4:2::5"), &chat("Say hello", false), true);
+    request(gateway.addr, &key(&phone, "203.0.113.9"), &chat("Think long", false), false);
+    request(gateway.addr, &key(UNNAMED, "192.0.2.77"), &chat("Find my invoices", true), true);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    app.show(Page::Overview);
+    app.activate(Act::Refresh);
+    settle(&mut app);
+    shot(&mut app, &shots, "01-overview");
+    app.pal = DARK;
+    shot(&mut app, &shots, "01-overview-dark");
+    app.pal = LIGHT;
+
+    app.show(Page::Runs);
+    settle(&mut app);
+    shot(&mut app, &shots, "02-runs");
+    let working = app.running().unwrap().runs.iter().find(|r| r.waiting_secs.is_none()).map(|r| r.id.clone());
+    if let Some(id) = working {
+        app.activate(Act::CancelRun(id));
+        settle(&mut app);
+        shot(&mut app, &shots, "02-runs-confirm-cancel");
+        app.activate(Act::DialogNo);
+    }
+
+    app.show(Page::Usage);
+    settle(&mut app);
+    shot(&mut app, &shots, "04-usage");
+
+    // Access: block one visitor at Cloudflare (the question, then the change), allow another.
+    app.show(Page::Access);
+    settle(&mut app);
+    app.activate(Act::Block("198.51.100.23".into()));
+    settle(&mut app);
+    shot(&mut app, &shots, "05-access-confirm-block");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    app.set_field_text(FieldId::AllowAddress, "203.0.113.0/24");
+    app.activate(Act::AllowTyped);
+    settle(&mut app);
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    app.toasts.clear();
+    shot(&mut app, &shots, "05-access");
+    // Further down: the lists and Cloudflare Access, with a policy ticked and not saved.
+    app.activate(Act::Policy { app: cf::APP.into(), id: cf::EVERYONE.into() });
+    app.scroll[Page::Access.index()] = 640.0;
+    shot(&mut app, &shots, "05-access-cloudflare");
+    app.scroll[Page::Access.index()] = 100_000.0;
+    shot(&mut app, &shots, "05-access-policies");
+    app.activate(Act::SaveAccess(cf::APP.into()));
+    settle(&mut app);
+    shot(&mut app, &shots, "05-access-confirm-policies");
+    app.activate(Act::DialogNo);
+    app.pal = DARK;
+    app.scroll[Page::Access.index()] = 0.0;
+    shot(&mut app, &shots, "05-access-dark");
+    app.pal = LIGHT;
+
+    app.show(Page::Log);
+    settle(&mut app);
+    shot(&mut app, &shots, "06-log");
+
+    // The settings of the owner's kind: a server through ssh with a key file, a token saved.
+    // Nothing is asked of that server: the app is painted, its jobs are never run.
+    let remote_dir = work_dir.join("remote-appdata").join("model-gateway");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::write(remote_dir.join("cf-token"), format!("{}\n", cf::TOKEN)).unwrap();
+    let remote_conf = remote_dir.join("operator.conf");
+    std::fs::write(
+        &remote_conf,
+        format!(
+            "remote = kaan@gateway.lan\nremote-command = /home/kaan/.cargo/bin/model-gateway\nssh-option = IdentityFile=C:\\Users\\kaan\\.ssh\\id_ed25519\ncloudflare-zone = {}\ncloudflare-host = {}\ncloudflare-token-file = {}\n",
+            cf::ZONE,
+            cf::HOST,
+            remote_dir.join("cf-token").display()
+        ),
+    )
+    .unwrap();
+    let mut remote = App::new(remote_conf, LIGHT, Instant::now());
+    let _never_run = remote.take_jobs();
+    remote.show(Page::Settings);
+    shot(&mut remote, &shots, "07-settings-remote");
+    remote.settings_action(settings::TOKEN_REPLACE);
+    shot(&mut remote, &shots, "07-settings-remote-replace-token");
+    remote.pal = DARK;
+    shot(&mut remote, &shots, "07-settings-remote-dark");
+
+    // No gateway running: what the app says then.
+    let empty_dir = work_dir.join("empty-appdata").join("model-gateway");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::write(empty_dir.join("operator.conf"), format!("state-dir = {}\n", work_dir.join("nothing").display()))
+        .unwrap();
+    let mut idle = App::new(empty_dir.join("operator.conf"), LIGHT, Instant::now());
+    shot(&mut idle, &shots, "00-connecting");
+    settle(&mut idle);
+    shot(&mut idle, &shots, "00-not-running");
+
+    if let Some((exe, secs)) = live {
+        let mut child = Command::new(&exe)
+            .env("APPDATA", &appdata)
+            .env("LOCALAPPDATA", &local)
+            .env("MDSHARED_BACKGROUND", "1")
+            .spawn()
+            .expect("the app starts");
+        std::thread::sleep(Duration::from_secs(secs));
+        // A picture of the real window, when a capture script is named (PrintWindow, so a
+        // window kept in the background is captured as it draws itself).
+        if let Ok(script) = std::env::var("SHOTS_CAPTURE") {
+            let out = shots.join("08-live-window.png");
+            let said = Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script, "-ProcessId"])
+                .arg(child.id().to_string())
+                .arg("-Out")
+                .arg(&out)
+                .output();
+            if let Ok(o) = said {
+                println!(
+                    "capture: {}{}",
+                    String::from_utf8_lossy(&o.stdout).trim(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+        }
+        let running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("live app: {}", if running { "still running after the wait" } else { "ENDED EARLY" });
+    }
+    // The runs that go on are ended through the panel, so no fake CLI is left behind.
+    if let Some(gw) = app.gateway.clone() {
+        for run in gw.runs().unwrap_or_default() {
+            let _ = gw.cancel_run(&run.id, true);
+        }
+    }
+    drop(gateway);
+    println!("done; zone saw {} requests", zone.seen.lock().unwrap().len());
+}
