@@ -24,6 +24,7 @@ pub mod ctl;
 pub mod http;
 pub mod image;
 pub mod keys;
+pub mod limits;
 pub mod log;
 pub mod mcp;
 pub mod migrate;

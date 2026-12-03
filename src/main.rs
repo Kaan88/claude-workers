@@ -24,7 +24,7 @@ fn main() -> ExitCode {
                 eprintln!("model-gateway: cannot find the path of this program");
                 return ExitCode::FAILURE;
             };
-            match unit::unit_text(&exe, &given, &config) {
+            match unit::unit_command(&exe, &given, &config) {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS
@@ -40,6 +40,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Ctl(sub, args)) => model_gateway::ctl::run(&sub, args),
+        Ok(Command::GatewayConf(args)) => match unit::gateway_conf(&args) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("model-gateway: {message}");
+                ExitCode::from(2)
+            }
+        },
         Ok(Command::Keygen) => match secret::random_hex(32) {
             Ok(key) => {
                 println!("{key}");

@@ -332,14 +332,35 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
         }
         Some("set") => match (arg("name"), arg("value")) {
             (Some(name), Some(value)) if value.len() > 32 => err(&format!("the value for {name} is too long")),
-            (Some(name), Some(value)) => match set_limit(state, name, value) {
-                Ok(()) => {
-                    log::line(format_args!("admin: {name} set to {value}"));
-                    ok(json!({}))
+            (Some(name), Some(value)) => {
+                let save = match request.get("save") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(save)) => *save,
+                    Some(_) => return err("save is true or false"),
+                };
+                match set_limit(state, name, value) {
+                    Ok(()) => {
+                        log::line(format_args!("admin: {name} set to {value}"));
+                        // Saved only when asked and when there is a file; the change is made either way.
+                        let saved = if save && state.config.config_file.is_some() {
+                            match save_live_blocking(state).await {
+                                Ok(file) => json!(file),
+                                Err(e) => return ok(json!({"saved": null, "save_error": e})),
+                            }
+                        } else {
+                            Value::Null
+                        };
+                        ok(json!({"saved": saved}))
+                    }
+                    Err(e) => err(&e),
                 }
-                Err(e) => err(&e),
-            },
+            }
             _ => err("set needs name and value"),
+        },
+        Some("limits") => ok(limits_view(state)),
+        Some("save_limits") => match save_live_blocking(state).await {
+            Ok(file) => ok(json!({"saved": file})),
+            Err(e) => err(&e),
         },
         Some("drain") => {
             let on = request.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -385,7 +406,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             ));
             ok(json!({"public": public_json(state), "cancelled": cancelled}))
         }
-        Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune")) => {
+        Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune" | "key_set")) => {
             keys_command(state, cmd, request).await
         }
         Some("reload") => match state.keys.reload(true) {
@@ -411,6 +432,7 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
         |name: &str| request.get(name).and_then(Value::as_str).filter(|t| t.len() <= 512).unwrap_or("").to_string();
     let (cmd, line, name) = (cmd.to_string(), text("line"), text("name"));
     let expires_days = request.get("expires_days").and_then(Value::as_u64);
+    let request = request.clone();
     let file = path.to_string_lossy().into_owned();
     // The file's lock may be waited for, and the file is read and written: not on the runtime's threads.
     let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<String>), String> {
@@ -428,6 +450,12 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
                 let record = update(&path, |f| f.revoke(&name))?;
                 let said = format!("a key was revoked ({})", record.label);
                 Ok((json!({"label": record.label, "id": record.id}), Some(said)))
+            }
+            "key_set" => {
+                let limits = crate::keys::KeyLimits::from_json(&request)?;
+                let record = update(&path, |f| f.set_limits(&name, &limits))?;
+                let said = format!("a key's limits were changed ({})", record.label);
+                Ok((crate::ctl::key_json(&record), Some(said)))
             }
             "key_rotate" => {
                 if expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
@@ -498,6 +526,44 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     let budget = |runs| crate::server::body_budget_kib(max_body, runs);
     resize(&state.body_budget, budget(old_runs), budget(new_runs));
     Ok(())
+}
+
+/// What a gateway started without `--config` says when asked to save its limits.
+pub const NO_CONFIG_FILE: &str = "the gateway was started without --config, so there is no file to save the limits      in: a change lasts until it stops (see README, \"Limits that outlast a restart\")";
+
+/// Writes the live limits as they are now into the gateway's config file (`--config`), every
+/// other line of it kept (see `limits::save`). The file's name.
+pub fn save_live(state: &State) -> Result<String, String> {
+    let path = state.config.config_file.clone().ok_or(NO_CONFIG_FILE)?;
+    // Under the same lock as a change, so the file never holds half of two changes.
+    let _one = state.changing_limits();
+    crate::limits::save(&path, &crate::limits::live_pairs(&state.limits()))?;
+    let file = path.to_string_lossy().into_owned();
+    log::line(format_args!("admin: the live limits were saved to {file}"));
+    Ok(file)
+}
+
+async fn save_live_blocking(state: &Arc<State>) -> Result<String, String> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || save_live(&state))
+        .await
+        .unwrap_or_else(|_| Err("the limits could not be saved".into()))
+}
+
+/// Every limit: its value now, whether it changes while the gateway runs, what it is, and
+/// whether the command line names it (then it wins over the config file at a restart).
+pub fn limits_view(state: &State) -> Value {
+    let limits = state.limits();
+    let given = &state.config.limits_on_command_line;
+    let list: Vec<Value> = crate::limits::SPECS
+        .iter()
+        .map(|s| {
+            json!({"name": s.name, "value": crate::limits::value_of(&limits, s.name),
+                "live": LIVE_LIMITS.contains(&s.name), "kind": s.kind, "unit": s.unit, "min": s.min, "max": s.max,
+                "options": s.options, "help": s.help, "on_command_line": given.iter().any(|g| g == s.name)})
+        })
+        .collect();
+    json!({"limits": list, "config_file": state.config.config_file.as_ref().map(|f| f.to_string_lossy())})
 }
 
 /// Brings the body budget from `old` permits in all to `new`: more are added at once; fewer are

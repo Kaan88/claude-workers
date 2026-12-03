@@ -541,3 +541,63 @@ pub struct CloudflareInfo {
     /// The API's base URL (Cloudflare's own unless a test names another).
     pub api: String,
 }
+
+/// One limit of the gateway as the panels show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LimitInfo {
+    /// The option's name without the dashes (`max-runs`).
+    pub name: String,
+    /// Its value now, as the command line writes it (`8`, `on`, `request`).
+    pub value: String,
+    /// It can be changed while the gateway runs; the others change only at a restart.
+    pub live: bool,
+    pub kind: crate::limits::Kind,
+    /// What a number counts (`runs`, `bytes`, `seconds`); empty for a switch or a choice.
+    pub unit: String,
+    pub min: u64,
+    pub max: u64,
+    /// The words of a switch or a choice.
+    pub options: Vec<String>,
+    /// What it does, in a line.
+    pub help: String,
+    /// The gateway's command line names it: that wins over the config file at a restart.
+    pub on_command_line: bool,
+}
+
+/// The gateway's limits.
+#[derive(Debug, Clone, Serialize)]
+pub struct LimitsView {
+    pub limits: Vec<LimitInfo>,
+    /// The gateway's config file (`--config`), where a change can be saved to last; none when it
+    /// was started without one.
+    pub config_file: Option<String>,
+    /// What to make of it, in words, when there is something to say.
+    pub note: Option<String>,
+}
+
+/// What a change of a limit did.
+#[derive(Debug, Clone, Serialize)]
+pub struct LimitChange {
+    pub name: String,
+    pub value: String,
+    /// The config file it was saved to; none when it was not saved.
+    pub saved_to: Option<String>,
+    pub note: String,
+}
+
+/// A key's own limits as they are to be after a change (what the Edit dialog sends): each one
+/// as given, `None` for none of its own. The expiry is kept unless `expires_days` or
+/// `never_expires` says otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyEdit {
+    /// The key, by id or label.
+    pub name: String,
+    pub max_runs: Option<u64>,
+    pub models: Option<Vec<String>>,
+    pub routes: Option<Vec<String>>,
+    /// A new expiry, days from now (1 to 3650).
+    pub expires_days: Option<u64>,
+    /// It never expires.
+    pub never_expires: bool,
+}

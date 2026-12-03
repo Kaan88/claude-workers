@@ -29,6 +29,15 @@ USAGE
     model-gateway [OPTIONS]                serve
     model-gateway keygen                   print a fresh random key (for a --key-file)
     model-gateway systemd-unit [OPTIONS]   print a systemd user unit that serves with them
+    model-gateway systemd-unit --limits-in <file> [OPTIONS]
+                                           the same, with the limits written into <file> and
+                                           read from it (--config) instead of flags: a limit a
+                                           panel changes and saves then lasts after a restart
+    model-gateway gateway-conf [--write <file>] [OPTIONS]
+                                           the limits among OPTIONS as config file lines; with
+                                           --write merged into <file>, and the options to serve
+                                           with instead (see README, Limits that outlast a
+                                           restart)
     model-gateway check [OPTIONS]          check the options and print the config they make
     model-gateway web --listen <address:port> [--listen-any] [--allow-host <name>]
                       [--session-idle <secs>] [--session-max <secs>]
@@ -60,6 +69,10 @@ USAGE
                                            runs that came in through it. Kept across restarts.
     model-gateway keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
                                            [--routes chat,responses,completions,messages]
+    model-gateway keys set <label|id> [--max-runs <n|default>] [--models <a,b|all>]
+                                           [--routes <r,s|all>] [--expires <days|never>]
+                                           changes a key's own limits; what is not given stays.
+                                           From its next request on (runs keep theirs)
     model-gateway keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune
                                            [--keys <path>]   (prune removes the revoked keys)
                                            The keys and usage commands work on the files when the
@@ -67,6 +80,10 @@ USAGE
                                            changed keys file within seconds. A key without
                                            --max-runs may have half of the gateway's --max-runs
                                            at once (at least 1). A key is kweb_<id>_<secret>.
+    model-gateway limits [--json] | set <name> <value> [--save] [--yes] | save [--yes]
+                                           the running gateway's limits; set changes a live one
+                                           (runs in progress keep theirs); --save and save write
+                                           the live limits into its --config file, to last
     model-gateway recent [--json]          the client addresses of the last public requests
                                            (kept in memory only; gone at a restart)
     model-gateway blocked [--json]         the addresses blocked at Cloudflare for the gateway's
@@ -292,6 +309,9 @@ pub enum Command {
     Serve(Box<Config>),
     /// Print a systemd user unit for this config; the arguments as given (after `systemd-unit`).
     Unit(Box<Config>, Vec<OsString>),
+    /// `gateway-conf`: the limits among these serving options as config file lines (see
+    /// `unit::gateway_conf`).
+    GatewayConf(Vec<OsString>),
     /// Check the options and print the config they make (no secret is printed).
     Check(Box<Config>),
     /// An operator command (`status`, `usage`, `keys`, `public`, `recent`, `blocked`, `block`,
@@ -426,6 +446,12 @@ pub struct Config {
     pub effort: Option<String>,
     pub limits: Limits,
     pub credential: Option<Credential>,
+    /// The file given with `--config`, made absolute: where the panels save the limits so that
+    /// they outlast a restart (see `limits`).
+    pub config_file: Option<PathBuf>,
+    /// The limits named on the command line (not only in the config file). They win over the
+    /// file, so saving them to it would change nothing at the next start.
+    pub limits_on_command_line: Vec<String>,
 }
 
 impl Config {
@@ -550,8 +576,8 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
             return if args.len() > 1 { Err("keygen takes no arguments".into()) } else { Ok(Command::Keygen) };
         }
         Some(
-            sub @ ("status" | "usage" | "keys" | "public" | "recent" | "blocked" | "block" | "unblock" | "allowed"
-            | "allow" | "disallow" | "access" | "web" | "admin-stdio" | "migrate"),
+            sub @ ("status" | "usage" | "keys" | "limits" | "public" | "recent" | "blocked" | "block" | "unblock"
+            | "allowed" | "allow" | "disallow" | "access" | "web" | "admin-stdio" | "migrate"),
         ) => {
             let sub = sub.to_string();
             args.remove(0);
@@ -566,20 +592,51 @@ pub fn parse(mut args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> R
             args.remove(0);
             true
         }
+        Some("gateway-conf") => {
+            args.remove(0);
+            // Checked as serving options (without the file to write), then made into the file.
+            let (_, rest) = crate::unit::take_file(args.clone(), "--write")?;
+            let (_, rest) = take_config(rest)?;
+            parse_serve(rest, env)?;
+            return Ok(Command::GatewayConf(args));
+        }
         _ => false,
     };
     let given = args.clone();
+    // `--limits-in` is the unit's, not the gateway's (see `unit`).
+    let args = if unit { crate::unit::take_file(args, "--limits-in")?.1 } else { args };
     let (config_file, rest) = take_config(args)?;
     let mut all = match &config_file {
         Some(path) => read_config(path)?,
         None => Vec::new(),
     };
+    let on_command_line = limits_named(&rest);
     all.extend(rest);
+    let with_file = |mut config: Box<Config>| {
+        config.config_file = config_file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone()));
+        config.limits_on_command_line = on_command_line.clone();
+        config
+    };
     match parse_serve(all, env)? {
-        Command::Serve(config) if unit => Ok(Command::Unit(config, given)),
-        Command::Serve(config) if check => Ok(Command::Check(config)),
+        Command::Serve(config) if unit => Ok(Command::Unit(with_file(config), given)),
+        Command::Serve(config) if check => Ok(Command::Check(with_file(config))),
+        Command::Serve(config) => Ok(Command::Serve(with_file(config))),
         other => Ok(other),
     }
+}
+
+/// The limits these arguments name (`max-runs` for `--max-runs 4`), in their order, once each.
+pub fn limits_named(args: &[OsString]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for arg in args {
+        if let Some(flag) = arg.to_str().filter(|f| LIMIT_FLAGS.contains(f)) {
+            let name = flag.trim_start_matches('-').to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// Takes `--config <path>` out of the arguments.
@@ -608,6 +665,11 @@ fn read_config(path: &Path) -> Result<Vec<OsString>, String> {
     }
     let text =
         std::fs::read_to_string(path).map_err(|_| "the config file cannot be read (is it UTF-8?)".to_string())?;
+    read_config_text(&text)
+}
+
+/// A config file's text as arguments, in its order. Errors name the line, never its text.
+pub fn read_config_text(text: &str) -> Result<Vec<OsString>, String> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let n = n + 1;
@@ -809,6 +871,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         effort,
         limits,
         credential,
+        config_file: None,
+        limits_on_command_line: Vec::new(),
     })))
 }
 
@@ -1145,6 +1209,24 @@ mod tests {
         for p in [good, two, short, empty] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn the_config_file_and_the_limits_on_the_command_line_are_remembered() {
+        let dir = std::env::temp_dir().join(format!("mg-config-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.conf");
+        std::fs::write(&path, "max-runs = 3\nheartbeat = 20\n").unwrap();
+        let cfg = serve(
+            &["--config", path.to_str().unwrap(), "--run-timeout", "60", "--port", "1", "--max-runs", "4"],
+            &no_env,
+        );
+        assert_eq!(cfg.config_file.as_deref(), Some(std::path::absolute(&path).unwrap().as_path()));
+        assert_eq!(cfg.limits_on_command_line, ["run-timeout", "max-runs"]);
+        assert_eq!((cfg.limits.max_runs, cfg.limits.heartbeat.as_secs()), (4, 20));
+        let plain = serve(&["--port", "1"], &no_env);
+        assert!(plain.config_file.is_none() && plain.limits_on_command_line.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

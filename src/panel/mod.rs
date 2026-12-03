@@ -877,6 +877,214 @@ impl Gateway {
         Ok(LogLines { lines })
     }
 
+    // ---- limits ----
+
+    /// The gateway's limits: each one's value now, whether it changes while the gateway runs,
+    /// what it is, and the config file a change can be saved to.
+    pub fn limits(&self) -> Result<LimitsView> {
+        match self.link.call(json!({"cmd": "limits"})) {
+            Ok(v) => Ok(limits_of(&v)),
+            Err(e) if e == "unknown command" => {
+                // A gateway older than the panel: the limits from its status, nothing to save to.
+                let v = self.call(json!({"cmd": "status"}))?;
+                let live: Vec<&str> =
+                    v["live_limits"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let limits = crate::limits::SPECS
+                    .iter()
+                    .filter(|s| !v["limits"][s.name].is_null())
+                    .map(|s| info_of(s, crate::limits::text_of(&v["limits"][s.name]), live.contains(&s.name), false))
+                    .collect();
+                Ok(LimitsView {
+                    limits,
+                    config_file: None,
+                    note: Some(
+                        "this gateway is older than the panel: its live limits can be changed, but not saved to last \
+                         a restart"
+                            .into(),
+                    ),
+                })
+            }
+            Err(e) => Err(Error::link(e)),
+        }
+    }
+
+    /// Changes one live limit of the running gateway, tied to the plan the operator was asked
+    /// about (the question says the old value and the new, and that runs in progress keep theirs).
+    /// `save`: also write the live limits into the gateway's config file, so the change outlasts a
+    /// restart (the question says where, and warns when the command line would win over the file
+    /// or there is no file).
+    pub fn set_limit_planned(&self, name: &str, value: &str, save: bool, plan: Option<&str>) -> Result<LimitChange> {
+        let value = value.trim();
+        crate::limits::check(name, value).map_err(Error::invalid)?;
+        decide(Go::plan(plan), || {
+            let view = self.limits()?;
+            let info = view
+                .limits
+                .iter()
+                .find(|l| l.name == name)
+                .ok_or_else(|| Error::invalid(format!("{name} is not a limit")))?;
+            if !info.live {
+                return Err(Error::invalid(format!(
+                    "{name} cannot be changed while the gateway runs: it takes effect when it starts again"
+                )));
+            }
+            if info.value == value && !save {
+                return Err(Error::invalid(format!("{name} is {} already", shown(info, value))));
+            }
+            let mut question = if info.value == value {
+                format!("Keep {name} at {}?", shown(info, value))
+            } else {
+                format!(
+                    "Change {name} from {} to {}? Runs in progress keep the limits they started with; new runs get the \
+                     new one.",
+                    shown(info, &info.value),
+                    shown(info, value)
+                )
+            };
+            let mut warnings = Vec::new();
+            match (&view.config_file, save) {
+                (Some(file), true) => {
+                    question +=
+                        &format!(" The live limits are saved to {file} too, so the change lasts after a restart.");
+                    if info.on_command_line {
+                        warnings.push(format!(
+                            "--{name} is also on the gateway's command line, which wins over {file} when it starts: \
+                             take it out of the service (see README, \"Limits that outlast a restart\"), or the change \
+                             is lost at a restart."
+                        ));
+                    }
+                }
+                (None, true) => warnings.push(format!(
+                    "The gateway was started without --config: there is no file to save {name} in, so the change \
+                     lasts until the gateway stops (see README, \"Limits that outlast a restart\")."
+                )),
+                (_, false) => question += " It lasts until the gateway stops.",
+            }
+            let state = format!("{name}|{}|{value}|{save}|{:?}|{}", info.value, view.config_file, info.on_command_line);
+            Ok(Asked { question, state, warnings })
+        })?;
+        let v = self.call(json!({"cmd": "set", "name": name, "value": value, "save": save}))?;
+        let saved_to = v["saved"].as_str().map(str::to_string);
+        let mut note = format!("{name} is {value} now");
+        match (&saved_to, v["save_error"].as_str()) {
+            (Some(file), _) => note += &format!(" and saved to {file}"),
+            (None, Some(e)) => note += &format!(", but it was not saved: {e}"),
+            (None, None) if save => note += ", until the gateway stops (it has no config file to save it in)",
+            _ => {}
+        }
+        Ok(LimitChange { name: name.to_string(), value: value.to_string(), saved_to, note })
+    }
+
+    /// Writes the gateway's live limits as they are now into its config file, tied to the plan.
+    pub fn save_limits_planned(&self, plan: Option<&str>) -> Result<LimitChange> {
+        decide(Go::plan(plan), || {
+            let view = self.limits()?;
+            let Some(file) = &view.config_file else {
+                return Err(Error::invalid(crate::admin::NO_CONFIG_FILE));
+            };
+            let live: Vec<&LimitInfo> = view.limits.iter().filter(|l| l.live).collect();
+            let question = format!(
+                "Save the gateway's {} live limits as they are now to {file}? Every other line of the file is kept; \
+                 when the gateway starts again it reads them from there.",
+                live.len()
+            );
+            let given: Vec<String> =
+                live.iter().filter(|l| l.on_command_line).map(|l| format!("--{}", l.name)).collect();
+            let warnings = if given.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "{} also on the gateway's command line, which wins over {file} when it starts: take {} out of \
+                     the service (see README, \"Limits that outlast a restart\").",
+                    given.join(", ") + if given.len() == 1 { " is" } else { " are" },
+                    if given.len() == 1 { "it" } else { "them" }
+                )]
+            };
+            let state = live.iter().map(|l| format!("{}={}", l.name, l.value)).collect::<Vec<_>>().join(" ");
+            Ok(Asked { question, state: format!("{file}|{state}"), warnings })
+        })?;
+        let v = self.call(json!({"cmd": "save_limits"}))?;
+        let file = v["saved"].as_str().unwrap_or("").to_string();
+        Ok(LimitChange {
+            name: String::new(),
+            value: String::new(),
+            note: format!("the live limits were saved to {file}"),
+            saved_to: Some(file),
+        })
+    }
+
+    /// Gives a key other limits of its own (runs at once, models, routes, expiry), tied to the
+    /// plan: the question says what changes, from the key's next request on.
+    pub fn update_key_planned(&self, edit: &KeyEdit, plan: Option<&str>) -> Result<KeyChange> {
+        let limits = key_limits_of(edit)?;
+        let mut target: Option<Key> = None;
+        decide(Go::plan(plan), || {
+            let k = self.live_key(&edit.name)?;
+            let words = |max_runs: Option<u64>, models: Option<&[String]>, routes: Option<&[String]>| {
+                let w = crate::ctl::key_limits(max_runs, models, routes);
+                if w.is_empty() {
+                    "none of its own".to_string()
+                } else {
+                    w
+                }
+            };
+            let before = words(k.max_runs, k.models.as_deref(), k.routes.as_deref());
+            let after = words(edit.max_runs, limits.models.as_deref(), limits.routes.as_deref());
+            let mut changes = Vec::new();
+            if before != after {
+                changes.push(format!("limits {before} -> {after}"));
+            }
+            match (edit.never_expires, edit.expires_days) {
+                (true, _) if k.expires.is_some() => changes.push("it never expires".to_string()),
+                (false, Some(d)) => changes.push(format!("it expires in {d} days")),
+                _ => {}
+            }
+            if changes.is_empty() {
+                return Err(Error::invalid("nothing would change"));
+            }
+            let question = format!(
+                "Change the key {} ({}): {}? It applies from the key's next request; runs it started keep their \
+                 limits.",
+                k.label,
+                k.id,
+                changes.join("; ")
+            );
+            let state = format!("{}|{}|{}|{before}|{after}|{:?}|{:?}", k.id, k.label, k.created, k.expires, edit);
+            target = Some(k);
+            Ok(Asked::new(question, state))
+        })?;
+        let id = match target {
+            Some(k) => k.id,
+            None => self.live_key(&edit.name)?.id,
+        };
+        if self.is_remote() {
+            let expires = match (edit.never_expires, edit.expires_days) {
+                (true, _) => json!("never"),
+                (false, Some(d)) => json!(d),
+                (false, None) => json!("keep"),
+            };
+            let v = self.call(json!({"cmd": "key_set", "name": id, "max_runs": limits.max_runs,
+                "models": limits.models, "routes": limits.routes, "expires": expires}))?;
+            return Ok(KeyChange {
+                note: format!(
+                    "changed the limits of {} ({}); its next request is held to them",
+                    v["label"].as_str().unwrap_or(""),
+                    v["id"].as_str().unwrap_or("")
+                ),
+            });
+        }
+        let path = self.keys_path()?;
+        let record = keys::update(&path, |f| f.set_limits(&id, &limits)).map_err(Error::invalid)?;
+        Ok(KeyChange {
+            note: format!(
+                "changed the limits of {} ({}); its next request is held to them.{}",
+                record.label,
+                record.id,
+                self.reload()
+            ),
+        })
+    }
+
     fn settings(&self) -> Result<&Settings> {
         self.cloudflare.as_ref().ok_or_else(|| {
             Error::new(
@@ -1065,6 +1273,82 @@ impl Gateway {
         })?;
         crate::access::apply(self.transport.as_ref(), settings, &planned, &backups).map_err(Error::failed)
     }
+}
+
+/// A limit's value with its unit, for a question.
+fn shown(info: &LimitInfo, value: &str) -> String {
+    match info.kind {
+        crate::limits::Kind::Seconds => match value.parse::<u64>() {
+            Ok(n) => format!("{value} s ({})", crate::ctl::duration(n)),
+            Err(_) => value.to_string(),
+        },
+        crate::limits::Kind::Number if !info.unit.is_empty() => format!("{value} {}", info.unit),
+        _ => value.to_string(),
+    }
+}
+
+fn info_of(spec: &crate::limits::Spec, value: String, live: bool, on_command_line: bool) -> LimitInfo {
+    LimitInfo {
+        name: spec.name.to_string(),
+        value,
+        live,
+        kind: spec.kind,
+        unit: spec.unit.to_string(),
+        min: spec.min,
+        max: spec.max,
+        options: spec.options.iter().map(|o| o.to_string()).collect(),
+        help: spec.help.to_string(),
+        on_command_line,
+    }
+}
+
+/// The limits the gateway's `limits` answer holds: the gateway's values and which are live, with
+/// this panel's account of what each one is.
+fn limits_of(v: &Value) -> LimitsView {
+    let limits = v["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let spec = crate::limits::spec(l["name"].as_str()?)?;
+            Some(info_of(
+                spec,
+                l["value"].as_str().unwrap_or("").to_string(),
+                l["live"] == true,
+                l["on_command_line"] == true,
+            ))
+        })
+        .collect();
+    LimitsView { limits, config_file: v["config_file"].as_str().map(str::to_string), note: None }
+}
+
+/// A key edit checked and made into the keys file's terms.
+fn key_limits_of(edit: &KeyEdit) -> Result<keys::KeyLimits> {
+    if edit.max_runs.is_some_and(|n| !(1..=1024).contains(&n)) {
+        return Err(Error::invalid("runs at once is 1 to 1024, or none of its own"));
+    }
+    if edit.expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        return Err(Error::invalid("the expiry is 1 to 3650 days"));
+    }
+    if edit.never_expires && edit.expires_days.is_some() {
+        return Err(Error::invalid("a key either never expires or expires in a number of days"));
+    }
+    let clean = |list: &Option<Vec<String>>| -> Option<Vec<String>> {
+        list.as_ref().map(|l| l.iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+    };
+    let (models, routes) = (clean(&edit.models), clean(&edit.routes));
+    if models.as_ref().is_some_and(|m| m.is_empty() || !m.iter().all(|m| crate::config::valid_model_name(m))) {
+        return Err(Error::invalid("models are model names, like haiku or sonnet"));
+    }
+    if routes.as_ref().is_some_and(|r| r.is_empty() || r.iter().any(|r| !keys::ROUTES.contains(&r.as_str()))) {
+        return Err(Error::invalid("routes are chat, responses, completions and messages"));
+    }
+    let expires = match (edit.never_expires, edit.expires_days) {
+        (true, _) => keys::Expiry::Never,
+        (false, Some(d)) => keys::Expiry::At(keys::now() + d * 86_400),
+        (false, None) => keys::Expiry::Keep,
+    };
+    Ok(keys::KeyLimits { max_runs: edit.max_runs.map(|n| n as usize), models, routes, expires })
 }
 
 #[cfg(test)]

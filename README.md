@@ -188,7 +188,13 @@ model-gateway keys rotate laptop                # a new key, the old one revoked
 model-gateway keys rotate laptop --expires 30   # ... with a new expiry, in days from now
 model-gateway keys revoke phone                 # by label or by id
 model-gateway keys prune                        # take the revoked keys out of the file
+model-gateway keys set phone --max-runs 4 --models haiku    # change a key's own limits in place
+model-gateway keys set phone --max-runs default --routes all --expires never   # ... take them away
 ```
+
+`keys set` changes only what it is given; the key itself, its label and id stay, so the client
+keeps using it. The new limits hold from the key's next request (runs it started keep theirs).
+The panels have the same as an Edit button on the Keys page.
 
 `keys new` and `keys rotate` print the key once, first on its own line:
 
@@ -317,12 +323,13 @@ model-gateway web systemd-unit --listen 192.168.1.3:18091 \
 systemctl --user daemon-reload && systemctl --user enable --now model-gateway-web
 ```
 
-Then open `http://192.168.1.3:18091/` in a browser on the LAN and log in. Seven sections, each a
-button in the sidebar: Overview, Runs, Keys, Usage, Access (the public switch, recent visitors
-with Block and Allow, the block and allow lists at Cloudflare, Cloudflare Access), Log and
-Settings. Everything is a visible button, form or toggle; nothing needs a key to be pressed.
+Then open `http://192.168.1.3:18091/` in a browser on the LAN and log in. Eight sections, each a
+button in the sidebar: Overview, Runs, Keys (with Edit for a key's own limits), Usage, Access
+(the public switch, recent visitors with Block and Allow, the block and allow lists at
+Cloudflare, Cloudflare Access), Limits (see [Limits that outlast a
+restart](#limits-that-outlast-a-restart)), Log and Settings. Everything is a visible button, form or toggle; nothing needs a key to be pressed.
 Whatever cannot simply be undone (revoke, rotate, cancel, public access on or off, a change at
-Cloudflare) is asked first, in a sentence that says what will happen. A new key is shown once,
+Cloudflare, a limit, a key's limits) is asked first, in a sentence that says what will happen. A new key is shown once,
 with a copy button.
 
 It is plain http for the LAN: it listens on the one address named with `--listen` (never every
@@ -1919,9 +1926,11 @@ What the channel can do:
   small self-test. A self-test is a run of its own and needs a free slot: it never ends a
   client's waiting run to get one (with every slot taken it says `the run could not start
   (Busy)`).
+- It lists every limit with what it is (`limits`) and writes the live ones into the gateway's
+  `--config` file (`save_limits`, or `set` with `save`), under the same lock as a change.
 - For a gateway started with `--keys` it does on that keys file what `model-gateway keys` does
-  on the file directly: list (never a hash or a salt), new, revoke, rotate, prune, each under
-  the file's lock. This is what `--remote` uses; on the gateway's own machine the commands and
+  on the file directly: list (never a hash or a salt), new, set (a key's own limits), revoke,
+  rotate, prune, each under the file's lock. This is what `--remote` uses; on the gateway's own machine the commands and
   the panel work on the file as before. A gateway without `--keys` refuses these.
 - It shows no content and no existing key: the keys file holds only hashes. The one key it
   ever sends is a new one, once, in the answer to the request that made it. Runs are named by
@@ -1942,6 +1951,46 @@ Limits that can change while the gateway runs apply to new runs:
 - `thinking` (`request` or `always`).
 
 The rest (sizes, addresses, keys, lockout) need a restart.
+
+```
+model-gateway limits                             # every limit, its value, live or at restart
+model-gateway limits set max-runs 12             # asks first, then changes it while running
+model-gateway limits set max-runs 12 --save      # ... and saves the live limits to --config's file
+model-gateway limits save --yes                  # save the live limits as they are now
+```
+
+The panels (web and desktop) have the same as their Limits page: every limit with its value, a
+field, switch or list to change a live one with Apply, a line saying what it does, and the others
+shown as changing at restart. Each change is asked first, with the old value and the new.
+
+#### Limits that outlast a restart
+
+A limit changed while the gateway runs lasts until it stops. To keep it, the gateway must read
+its limits from a config file (`--config`), and the change is saved there: `limits set ...
+--save`, or the panels' "Save each change to the config file too" (on by default when the
+gateway has a file), or `limits save`. Saving writes the live limits into the file: each in the
+place of its line, new ones at the end, every other line and comment kept, atomically and
+readable by your account alone.
+
+The command line wins over the file, so a limit that is also a flag of the service's
+`ExecStart` would be put back at the next start; the panels and `limits` warn about such a
+limit (`on the command line`). A service that passes its limits as flags today is moved over
+like this:
+
+1. Print the unit again with the same options as now, plus `--limits-in` and the file. The
+   limits among the options are written into the file (merged into it when it exists) and the
+   unit reads it with `--config` instead of carrying them as flags:
+   ```
+   model-gateway systemd-unit --limits-in ~/.config/model-gateway/gateway.conf        <the options of today's ExecStart, --max-runs 8 --run-timeout 10800 ... included>        > ~/.config/systemd/user/model-gateway.service
+   ```
+   (`model-gateway gateway-conf [--write <file>] <options>` does the file's part alone: it prints
+   the limits among the options as file lines, or merges them into the file and prints the
+   options to serve with instead.)
+2. Check the file and the unit: `cat ~/.config/model-gateway/gateway.conf`, and `ExecStart`
+   holds `--config ...gateway.conf` and no limit flags.
+3. `systemctl --user daemon-reload && systemctl --user restart model-gateway`
+4. `model-gateway limits` shows the values and the config file, and no limit `on the command
+   line`. From now on a saved change lasts.
 
 Draining refuses new runs with 503 while follow-ups of running ones go on.
 

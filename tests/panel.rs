@@ -154,6 +154,31 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     assert_eq!(g.cancel_run_planned("00000000", None).unwrap_err().kind, ErrorKind::Invalid);
     assert!(g.prune_keys_planned(None).unwrap_err().message.starts_with("Remove the 3 revoked keys"));
     assert_eq!(g.cancel_run("00000000", true).unwrap_err().kind, ErrorKind::Failed);
+
+    // The limits: read, one changed (asked first), not saved (the gateway has no --config).
+    let view = g.limits().unwrap();
+    assert!(view.config_file.is_none());
+    assert!(view.limits.iter().any(|l| l.name == "max-tools" && l.live && l.value == "128"));
+    let ask = g.set_limit_planned("max-tools", "64", false, None).unwrap_err();
+    assert!(ask.message.contains("from 128 tools to 64 tools"), "{}", ask.message);
+    let done = g.set_limit_planned("max-tools", "64", false, ask.plan.as_deref()).unwrap();
+    assert!(done.saved_to.is_none());
+    assert_eq!(g.status().gateway.unwrap().limits["max-tools"], 64);
+
+    // A key's own limits, changed in place: the same key works, held to them.
+    let made = g.create_key(&NewKey { label: "editme".into(), ..Default::default() }).unwrap();
+    let edit = model_gateway::panel::KeyEdit {
+        name: "editme".into(),
+        max_runs: Some(3),
+        routes: Some(vec!["messages".into()]),
+        ..Default::default()
+    };
+    let ask = g.update_key_planned(&edit, None).unwrap_err();
+    assert_eq!(ask.kind, ErrorKind::Confirm);
+    assert!(g.update_key_planned(&edit, ask.plan.as_deref()).unwrap().note.starts_with("changed the limits of editme"));
+    let k = g.keys().unwrap().keys.into_iter().find(|k| k.label == "editme").unwrap();
+    assert_eq!(k.limits, "max 3 runs; routes messages");
+    assert_ne!(gateway.chat(Some(&made.key), &hello()).status, 200, "chat is not one of its routes now");
 }
 
 #[test]
@@ -221,7 +246,7 @@ fn the_panel_works_on_this_machines_gateway() {
     assert_eq!(g.recent().unwrap_err().kind, ErrorKind::NotRunning);
     assert!(!g.usage(7).unwrap().live);
     let g = Gateway::local(state, Some(keys));
-    assert_eq!(g.keys().unwrap().keys.len(), 3);
+    assert_eq!(g.keys().unwrap().keys.len(), 4, "three revoked and the edited one");
     let _ = std::fs::remove_dir_all(files);
 }
 

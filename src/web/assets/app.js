@@ -375,6 +375,7 @@
           h("td", {}, date(k.created)),
           h("td", { class: "muted" }, k.limits || "none of its own"),
           h("td", { class: "actions" },
+            k.live ? h("button", { type: "button", class: "small", onclick: () => this.edit(k) }, "Edit") : null,
             k.live ? h("button", { type: "button", class: "small", onclick: (e) => this.rotate(e.currentTarget, k) }, "Rotate") : null,
             k.live ? h("button", { type: "button", class: "small", onclick: (e) => this.revoke(e.currentTarget, k) }, "Revoke") : null)));
       fill(this.box,
@@ -407,6 +408,41 @@
       const done = await doing(button, () => act("/api/keys/revoke", { name: k.id }, { yes: "Revoke the key" }));
       if (done) notify(done.note, "good");
       this.load();
+    },
+    // The key's own limits in a dialog, filled with what it has now.
+    edit(k) {
+      const dialog = $("key-edit");
+      $("key-edit-title").textContent = "Edit the key " + k.label;
+      $("edit-runs").value = k.max_runs || "";
+      $("edit-models").value = k.models ? k.models.join(",") : "";
+      $("edit-expiry").value = "keep";
+      $("edit-days").value = "";
+      $("edit-days").disabled = true;
+      $("edit-error").textContent = "";
+      const boxes = ["chat", "responses", "completions", "messages"].map((r) => ({ name: r, box: h("input", { type: "checkbox", id: "edit-route-" + r, checked: !!(k.routes && k.routes.includes(r)) }) }));
+      fill($("edit-routes"), boxes.map((r) => h("label", { class: "check", for: "edit-route-" + r.name }, r.box, r.name)));
+      $("edit-expiry").onchange = () => ($("edit-days").disabled = $("edit-expiry").value !== "days");
+      $("edit-save").onclick = async (e) => {
+        e.preventDefault();
+        const list = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
+        const routes = boxes.filter((r) => r.box.checked).map((r) => r.name);
+        const body = { name: k.id, max_runs: $("edit-runs").value ? Number($("edit-runs").value) : null };
+        body.models = $("edit-models").value.trim() ? list($("edit-models").value) : null;
+        body.routes = routes.length ? routes : null;
+        if ($("edit-expiry").value === "never") body.never_expires = true;
+        if ($("edit-expiry").value === "days") body.expires_days = Number($("edit-days").value);
+        try {
+          const done = await act("/api/keys/update", body, { title: "Change the key?", yes: "Change it" });
+          if (!done) return;
+          dialog.close();
+          notify(done.note, "good");
+          this.load();
+        } catch (err) {
+          $("edit-error").textContent = err.message || String(err);
+        }
+      };
+      dialog.showModal();
+      $("edit-runs").focus();
     },
     async prune(button) {
       const done = await doing(button, () => act("/api/keys/prune", {}, { yes: "Remove them" }));
@@ -683,6 +719,78 @@
     },
   };
 
+  // ---- Limits: the gateway's own, changed while it runs, saved to its config file to last ----
+
+  views.limits = {
+    build(el) {
+      this.save = h("input", { type: "checkbox", id: "limits-save", checked: true });
+      this.box = h("div");
+      this.head = h("div");
+      el.append(
+        h("h2", {}, "Limits"),
+        h("p", { class: "muted" }, "The gateway's limits. A live one changes at once: runs in progress keep the limits they started with, new runs get the new one. The others change only when the gateway starts again."),
+        this.head,
+        this.box);
+    },
+    async load() {
+      try {
+        this.data = await api("GET", "/api/limits");
+        this.render();
+      } catch (e) {
+        fill(this.box, h("div", { class: "notice bad" }, e.message));
+      }
+    },
+    render() {
+      const v = this.data;
+      if (!v) return fill(this.box, h("p", { class: "muted" }, "Asking the gateway ..."));
+      const file = v.config_file;
+      this.save.disabled = !file;
+      if (!file) this.save.checked = false;
+      fill(this.head,
+        h("div", { class: "card" },
+          h("h3", {}, "Lasting after a restart"),
+          file
+            ? h("p", {}, "The gateway reads its options from ", h("code", {}, file), " when it starts. A change saved there lasts; one that is not lasts until the gateway stops.")
+            : h("p", {}, "The gateway was started without --config, so there is no file to save a change in: a change lasts until it stops. README, \"Limits that outlast a restart\", says how to move the limits into a file."),
+          v.note ? h("div", { class: "notice warn" }, v.note) : null,
+          h("label", { class: "check", for: "limits-save" }, this.save, "Save each change to the config file too"),
+          h("div", { class: "toolbar" },
+            h("button", { type: "button", disabled: !file, onclick: (e) => this.saveAll(e.currentTarget) }, "Save all live limits to the file now"),
+            h("button", { type: "button", onclick: () => this.load() }, "Refresh"))));
+      const rows = v.limits.map((l) => {
+        let input = null;
+        if (l.live) {
+          if (l.kind === "switch" || l.kind === "choice") {
+            input = h("select", { "aria-label": l.name }, l.options.map((o) => h("option", { value: o, selected: o === l.value }, o)));
+          } else {
+            input = h("input", { type: "number", min: l.min, max: l.max, value: l.value, "aria-label": l.name, class: "narrow" });
+          }
+        }
+        const unit = l.kind === "seconds" ? "seconds (" + duration(Number(l.value)) + ")" : l.unit;
+        return h("tr", {},
+          h("td", {}, h("div", { class: "mono" }, l.name), h("div", { class: "muted small-text" }, l.help)),
+          h("td", { class: "num" }, l.value, unit ? h("span", { class: "muted" }, " " + unit) : null),
+          h("td", {},
+            l.live ? chip("live", "good") : chip("at restart", ""),
+            l.on_command_line ? chip("on the command line", "warn") : null),
+          h("td", { class: "actions" },
+            l.live ? [input, h("button", { type: "button", class: "small", onclick: (e) => this.apply(e.currentTarget, l.name, input.value) }, "Apply")] : h("span", { class: "muted" }, "changes at restart")));
+      });
+      fill(this.box, table([{ label: "Limit" }, { label: "Now", num: true }, { label: "" }, { label: "New value" }], rows, "No limits reported."));
+    },
+    async apply(button, name, value) {
+      const done = await doing(button, () => act("/api/limits", { name, value: String(value).trim(), save: this.save.checked }, { title: "Change the limit?", yes: "Change it" }));
+      if (done) notify(done.note, "good");
+      this.load();
+      refreshStatus();
+    },
+    async saveAll(button) {
+      const done = await doing(button, () => act("/api/limits/save", {}, { title: "Save the limits?", yes: "Save" }));
+      if (done) notify(done.note, "good");
+      this.load();
+    },
+  };
+
   views.log = {
     build(el) {
       this.filter = h("input", { type: "text", id: "log-filter", placeholder: "show only lines with ..." });
@@ -804,6 +912,7 @@
     const view = views[name];
     if (view.render) view.render();
     if (name === "keys") view.load();
+    if (name === "limits") view.load();
     if (name === "usage") view.load();
     if (name === "log") view.load();
     if (name === "access") view.load();

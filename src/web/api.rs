@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use super::{auth, Web};
 use crate::http::Body;
-use crate::panel::{Error, ErrorKind, Gateway, List, NewKey};
+use crate::panel::{Error, ErrorKind, Gateway, KeyEdit, List, NewKey};
 
 /// The largest request body taken.
 pub const MAX_BODY: usize = 16 * 1024;
@@ -279,6 +279,7 @@ async fn read(web: &Arc<Web>, path: &str, query: &str) -> Response<Body> {
         }
         "/api/firewall" => core(web, |g| g.firewall()).await,
         "/api/access" => core(web, |g| g.access()).await,
+        "/api/limits" => core(web, |g| g.limits()).await,
         _ => refuse(404, "invalid", "no such call"),
     }
 }
@@ -402,6 +403,8 @@ struct Change {
     overwrite: bool,
     app: Option<String>,
     policies: Vec<String>,
+    value: String,
+    save: bool,
 }
 
 async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Response<Body> {
@@ -414,6 +417,24 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
         let resp = core(web, move |g| g.create_key(&new)).await;
         if resp.status() == 200 {
             crate::log::line(format_args!("web: a key was made ({}) from {ip}", crate::cloudflare::clean(&label, 64)));
+        }
+        return resp;
+    }
+    if path == "/api/keys/update" {
+        // The edit and the plan's token; nothing else.
+        let mut body = body;
+        let plan = body.as_object_mut().and_then(|m| m.remove("plan")).and_then(|p| p.as_str().map(str::to_string));
+        let Ok(edit) = serde_json::from_value::<KeyEdit>(body) else {
+            return refuse(
+                400,
+                "invalid",
+                "a key's limits take name, max_runs, models, routes, expires_days and never_expires",
+            );
+        };
+        let name = crate::cloudflare::clean(&edit.name, 64);
+        let resp = core(web, move |g| g.update_key_planned(&edit, plan.as_deref())).await;
+        if resp.status() == 200 {
+            crate::log::line(format_args!("web: the key {name}'s limits were changed, from {ip}"));
         }
         return resp;
     }
@@ -435,6 +456,13 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
             crate::cloudflare::clean(&c.list, 10)
         ),
         "/api/access" => "the Access application's policies were changed".to_string(),
+        "/api/limits" => format!(
+            "{} was set to {}{}",
+            crate::cloudflare::clean(&c.name, 32),
+            crate::cloudflare::clean(&c.value, 32),
+            if c.save { " and saved" } else { "" }
+        ),
+        "/api/limits/save" => "the live limits were saved to the gateway's config file".to_string(),
         _ => return refuse(404, "invalid", "no such call"),
     };
     let resp = match path {
@@ -472,6 +500,8 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
             };
             core(web, move |g| g.change_list_planned(list, &c.address, c.add, c.overwrite, c.plan.as_deref())).await
         }
+        "/api/limits" => core(web, move |g| g.set_limit_planned(&c.name, &c.value, c.save, c.plan.as_deref())).await,
+        "/api/limits/save" => core(web, move |g| g.save_limits_planned(c.plan.as_deref())).await,
         _ => core(web, move |g| g.set_access_policies_planned(c.app.as_deref(), &c.policies, c.plan.as_deref())).await,
     };
     if resp.status() == 200 {
