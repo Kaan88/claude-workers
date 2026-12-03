@@ -50,6 +50,15 @@ impl Drop for Gateway {
 fn start_gateway(bins: &Path, work: &Path) -> Gateway {
     let dir = work.join("gateway");
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        work.join("gateway.conf"),
+        "# the gateway's own options
+run-timeout = 10800
+followup-timeout = 1800
+max-system = 2097152
+",
+    )
+    .unwrap();
     let script = serde_json::json!({"scenarios": [
         {"when": "Say hello", "steps": [{"text": "Hello."}]},
         {"when": "Think long", "steps": [{"hang_ms": 600000}]},
@@ -64,6 +73,9 @@ fn start_gateway(bins: &Path, work: &Path) -> Gateway {
         .arg("--state-dir")
         .arg(work.join("state"))
         .args(["--trusted-proxy", "127.0.0.1", "--client-ip-header", "cf-connecting-ip", "--max-runs", "4"])
+        // Its own config file, which the Limits page saves to; --max-runs above is a flag that wins.
+        .arg("--config")
+        .arg(work.join("gateway.conf"))
         .env("CLAUDE_CONFIG_DIR", &dir)
         .env("CODEX_HOME", &dir)
         .env("ANTHROPIC_API_KEY", "sk-ant-test-not-real")
@@ -249,6 +261,21 @@ fn main() {
     settle(&mut app);
     app.toasts.clear();
     shot(&mut app, &shots, "03-keys");
+    // A key's own limits: the Edit dialog, then the question.
+    let laptop = app.keys.data.as_ref().unwrap().keys.iter().find(|k| k.label == "laptop").unwrap().id.clone();
+    app.activate(Act::EditKey(laptop));
+    app.set_field_text(FieldId::KeyMaxRuns, "3");
+    app.set_field_text(FieldId::KeyModels, "haiku,sonnet");
+    app.activate(Act::Expiry(2));
+    app.set_field_text(FieldId::KeyExpires, "30");
+    shot(&mut app, &shots, "03-keys-edit-dialog");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    shot(&mut app, &shots, "03-keys-confirm-edit");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    app.toasts.clear();
+    shot(&mut app, &shots, "03-keys-edited");
 
     // Traffic: finished runs, a run that goes on, one that waits for tool results, and visitors
     // through the tunnel (cf-connecting-ip from the trusted proxy).
@@ -318,6 +345,38 @@ fn main() {
     shot(&mut app, &shots, "05-access-dark");
     app.pal = LIGHT;
 
+    // Limits: every one, changed with Apply after a question, saved to the gateway's config file.
+    app.show(Page::Limits);
+    settle(&mut app);
+    shot(&mut app, &shots, "08-limits");
+    let tools = model_gateway::limits::SPECS.iter().position(|s| s.name == "max-tools").unwrap();
+    app.set_field_text(FieldId::Limit(tools as u8), "64");
+    app.activate(Act::LimitPick("thinking".into(), "always".into()));
+    app.scroll[Page::Limits.index()] = 380.0;
+    shot(&mut app, &shots, "08-limits-edited");
+    app.activate(Act::LimitApply("max-tools".into()));
+    settle(&mut app);
+    shot(&mut app, &shots, "08-limits-confirm");
+    app.activate(Act::DialogYes);
+    settle(&mut app);
+    // max-runs is a flag of the gateway's command line too: the question warns.
+    let runs = model_gateway::limits::SPECS.iter().position(|s| s.name == "max-runs").unwrap();
+    app.set_field_text(FieldId::Limit(runs as u8), "6");
+    app.activate(Act::LimitApply("max-runs".into()));
+    settle(&mut app);
+    app.scroll[Page::Limits.index()] = 0.0;
+    shot(&mut app, &shots, "08-limits-confirm-warning");
+    app.activate(Act::DialogNo);
+    app.toasts.clear();
+    app.pal = DARK;
+    shot(&mut app, &shots, "08-limits-dark");
+    app.pal = LIGHT;
+    println!(
+        "--- gateway.conf as the Limits page saved it ---
+{}------------------------------",
+        std::fs::read_to_string(work_dir.join("gateway.conf")).unwrap()
+    );
+
     app.show(Page::Log);
     settle(&mut app);
     shot(&mut app, &shots, "06-log");
@@ -368,7 +427,7 @@ fn main() {
         // A picture of the real window, when a capture script is named (PrintWindow, so a
         // window kept in the background is captured as it draws itself).
         if let Ok(script) = std::env::var("SHOTS_CAPTURE") {
-            let out = shots.join("08-live-window.png");
+            let out = shots.join("09-live-window.png");
             let said = Command::new("powershell")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script, "-ProcessId"])
                 .arg(child.id().to_string())
