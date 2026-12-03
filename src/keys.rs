@@ -58,6 +58,64 @@ pub struct KeyOptions {
     pub routes: Option<Vec<String>>,
 }
 
+/// A key's own limits as they are to be after a change: each one is set as given (`None`:
+/// none of its own: the gateway's default runs, every model, every route). The expiry is the one
+/// part that may be left as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyLimits {
+    pub max_runs: Option<usize>,
+    pub models: Option<Vec<String>>,
+    pub routes: Option<Vec<String>>,
+    pub expires: Expiry,
+}
+
+/// What a change does to a key's expiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expiry {
+    /// As it is.
+    #[default]
+    Keep,
+    /// It never expires.
+    Never,
+    /// At this moment, Unix seconds (it must lie ahead).
+    At(u64),
+}
+
+impl KeyLimits {
+    /// From the admin channel's request: `max_runs` (a number or null), `models` and `routes`
+    /// (lists or null), `expires` (`"keep"`, `"never"` or a number of days from now).
+    pub fn from_json(v: &Value) -> Result<KeyLimits, String> {
+        let list = |name: &str| -> Result<Option<Vec<String>>, String> {
+            match &v[name] {
+                Value::Null => Ok(None),
+                Value::Array(items) if items.len() <= 64 => items
+                    .iter()
+                    .map(|x| x.as_str().filter(|s| s.len() <= 64).map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .map(Some)
+                    .ok_or_else(|| format!("{name} is a list of names")),
+                _ => Err(format!("{name} is a list of names or null")),
+            }
+        };
+        let max_runs = match &v["max_runs"] {
+            Value::Null => None,
+            n => Some(n.as_u64().filter(|n| *n <= 1024).ok_or("max_runs is a number from 1 to 1024 or null")? as usize),
+        };
+        let expires = match &v["expires"] {
+            Value::Null => Expiry::Keep,
+            Value::String(s) if s == "keep" => Expiry::Keep,
+            Value::String(s) if s == "never" => Expiry::Never,
+            n => match n.as_u64() {
+                Some(d) if (1..=3650).contains(&d) => Expiry::At(now() + d * 86_400),
+                _ => return Err("expires is keep, never or a number of days from 1 to 3650".into()),
+            },
+        };
+        Ok(KeyLimits { max_runs, models: list("models")?, routes: list("routes")?, expires })
+    }
+}
+
 /// Who a request is: the key it was let in with, and what that key may do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
@@ -233,6 +291,33 @@ impl KeyFile {
         check_options(&options)?;
         self.revoke(&old.id)?;
         self.add(&old.label, options)
+    }
+
+    /// Gives the live key named (by id, else by label) these limits; its next request is held
+    /// to them (runs it started keep theirs). Nothing else of it changes: not its key, label or
+    /// id. A key that has expired can be given a new expiry here. On an error nothing has
+    /// changed.
+    pub fn set_limits(&mut self, name: &str, limits: &KeyLimits) -> Result<KeyRecord, String> {
+        let at = now();
+        let record = self.find_live(name).ok_or("no live key has this label or id")?;
+        let expires = match limits.expires {
+            Expiry::Keep => record.expires,
+            Expiry::Never => None,
+            Expiry::At(e) if e <= at => return Err("the new expiry must lie ahead".into()),
+            Expiry::At(e) => Some(e),
+        };
+        let options = KeyOptions {
+            expires,
+            max_runs: limits.max_runs,
+            models: limits.models.clone(),
+            routes: limits.routes.clone(),
+        };
+        check_options(&options)?;
+        record.expires = options.expires;
+        record.max_runs = options.max_runs;
+        record.models = options.models;
+        record.routes = options.routes;
+        Ok(record.clone())
     }
 
     /// Removes the revoked keys from the file; returns how many. (A removed key's requests are
@@ -887,6 +972,93 @@ pub mod tests {
         assert_eq!(file.prune(), revoked);
         assert_eq!(file.keys.len(), live);
         assert_eq!(file.prune(), 0);
+    }
+
+    #[test]
+    fn a_keys_limits_are_changed_in_place_and_checked() {
+        let mut f = KeyFile::default();
+        let (secret, made) = f.generate("phone", KeyOptions { max_runs: Some(1), ..KeyOptions::default() }).unwrap();
+        let later = now() + 86_400;
+        let limits = KeyLimits {
+            max_runs: Some(3),
+            models: Some(vec!["haiku".into()]),
+            routes: Some(vec!["chat".into()]),
+            expires: Expiry::At(later),
+        };
+        let changed = f.set_limits("phone", &limits).unwrap();
+        assert_eq!((changed.max_runs, changed.expires), (Some(3), Some(later)));
+        assert_eq!(changed.models.as_deref(), Some(&["haiku".to_string()][..]));
+        // Same key, id and label: the client's key still works, now with these limits.
+        assert_eq!((changed.id.as_str(), changed.label.as_str()), (made.id.as_str(), "phone"));
+        let Check::Valid(who) = f.check(secret.expose().as_bytes(), now()) else { panic!("the key still works") };
+        assert_eq!(who.max_runs, Some(3));
+        // Taken away again, the expiry kept; then never.
+        let back = f.set_limits(&made.id, &KeyLimits::default()).unwrap();
+        assert_eq!(
+            (back.max_runs, back.models.clone(), back.routes.clone(), back.expires),
+            (None, None, None, Some(later))
+        );
+        let never = f.set_limits("phone", &KeyLimits { expires: Expiry::Never, ..KeyLimits::default() }).unwrap();
+        assert_eq!(never.expires, None);
+        // Refused, and nothing changed: bad limits, an expiry in the past, a revoked or unknown key.
+        let before = f.clone();
+        for bad in [
+            KeyLimits { max_runs: Some(0), ..KeyLimits::default() },
+            KeyLimits { routes: Some(vec!["shell".into()]), ..KeyLimits::default() },
+            KeyLimits { models: Some(Vec::new()), ..KeyLimits::default() },
+            KeyLimits { expires: Expiry::At(1), ..KeyLimits::default() },
+        ] {
+            assert!(f.set_limits("phone", &bad).is_err(), "{bad:?}");
+        }
+        assert!(f.set_limits("nobody", &KeyLimits::default()).is_err());
+        assert_eq!(f, before);
+        f.revoke("phone").unwrap();
+        assert!(f.set_limits("phone", &KeyLimits::default()).is_err());
+    }
+
+    #[test]
+    fn a_keys_limits_read_from_the_admin_channel() {
+        let v = json!({"max_runs": 2, "models": ["haiku"], "routes": null, "expires": "never"});
+        let l = KeyLimits::from_json(&v).unwrap();
+        assert_eq!((l.max_runs, l.routes, l.expires), (Some(2), None, Expiry::Never));
+        assert_eq!(KeyLimits::from_json(&json!({})).unwrap(), KeyLimits::default());
+        let at = KeyLimits::from_json(&json!({"expires": 10})).unwrap();
+        assert!(matches!(at.expires, Expiry::At(e) if e > now() + 9 * 86_400));
+        for bad in
+            [json!({"max_runs": "2"}), json!({"models": "haiku"}), json!({"expires": 0}), json!({"expires": "soon"})]
+        {
+            assert!(KeyLimits::from_json(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn concurrent_limit_changes_and_new_keys_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("gateway-keys-set-{}", random_hex(6).unwrap()));
+        let path = dir.join("keys.json");
+        update(&path, |f| f.generate("shared", KeyOptions::default()).map(|_| ())).unwrap();
+        // Writers that change the same key's limits and others that add keys, all at once.
+        let threads: Vec<_> = (0..12)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    if i % 2 == 0 {
+                        let limits = KeyLimits { max_runs: Some(i + 1), ..KeyLimits::default() };
+                        update(&path, |f| f.set_limits("shared", &limits).map(|_| ())).unwrap();
+                    } else {
+                        update(&path, |f| f.generate(&format!("writer-{i}"), KeyOptions::default()).map(|_| ()))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let file = KeyFile::load(&path).unwrap();
+        assert_eq!(file.keys.len(), 7, "every new key is there");
+        let shared = file.keys.iter().find(|k| k.label == "shared").unwrap();
+        assert!(matches!(shared.max_runs, Some(n) if n % 2 == 1), "one writer's change, whole: {:?}", shared.max_runs);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

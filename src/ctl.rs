@@ -33,6 +33,9 @@ pub struct Opts {
     pub max_runs: Option<usize>,
     pub models: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
+    /// `keys set`: the key limits taken away (`--max-runs default`, `--models all`,
+    /// `--routes all`, `--expires never`), by option name without the dashes.
+    pub unset: Vec<String>,
     /// The words that are not options (a keys subcommand and its label).
     pub words: Vec<String>,
     /// `--remote [user@]host`: the gateway is on another machine, reached through ssh (see `remote`).
@@ -45,6 +48,8 @@ pub struct Opts {
     pub local: bool,
     /// `block` and `unblock`: do not ask.
     pub yes: bool,
+    /// `limits set`: also save the live limits to the gateway's config file.
+    pub save: bool,
     /// `block`: replace the gateway's rule at Cloudflare when someone changed it by hand.
     pub overwrite: bool,
     /// Where the Cloudflare API token is read from, the zone, the gateway's public hostname,
@@ -93,21 +98,37 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--cancel" => o.cancel = true,
             "--days" => o.days = Some(number(value("--days")?, "--days")?.clamp(1, 400) as usize),
             "--expires" => {
-                let days = number(value("--expires")?, "--expires")?;
+                let v = value("--expires")?;
+                if v == "never" {
+                    o.unset.push("expires".into());
+                    continue;
+                }
+                let days = number(v, "--expires")?;
                 if !(1..=3650).contains(&days) {
                     return Err("--expires is 1 to 3650 days".into());
                 }
                 o.expires_days = Some(days);
             }
             "--max-runs" => {
-                let runs = number(value("--max-runs")?, "--max-runs")?;
+                let v = value("--max-runs")?;
+                if v == "default" {
+                    o.unset.push("max-runs".into());
+                    continue;
+                }
+                let runs = number(v, "--max-runs")?;
                 if !(1..=1024).contains(&runs) {
                     return Err("--max-runs is 1 to 1024".into());
                 }
                 o.max_runs = Some(runs as usize);
             }
-            "--models" => o.models = Some(list_of(value("--models")?)),
-            "--routes" => o.routes = Some(list_of(value("--routes")?)),
+            "--models" => match value("--models")?.as_str() {
+                "all" => o.unset.push("models".into()),
+                v => o.models = Some(list_of(v.to_string())),
+            },
+            "--routes" => match value("--routes")?.as_str() {
+                "all" => o.unset.push("routes".into()),
+                v => o.routes = Some(list_of(v.to_string())),
+            },
             "--remote" => o.remote = Some(value("--remote")?),
             "--remote-command" => o.remote_command = Some(value("--remote-command")?),
             "--remote-state-dir" => o.remote_state_dir = Some(value("--remote-state-dir")?),
@@ -115,6 +136,7 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             "--ssh-program" => o.ssh_program = Some(PathBuf::from(value("--ssh-program")?)),
             "--local" => o.local = true,
             "--yes" => o.yes = true,
+            "--save" => o.save = true,
             "--overwrite" => o.overwrite = true,
             "--cloudflare-token-file" => o.cf_token_file = Some(PathBuf::from(value("--cloudflare-token-file")?)),
             "--cloudflare-zone" => o.cf_zone = Some(value("--cloudflare-zone")?),
@@ -297,6 +319,7 @@ pub fn run(sub: &str, args: Vec<OsString>) -> ExitCode {
             "status" => status(&o),
             "usage" => usage(&o),
             "keys" => keys(&o),
+            "limits" => limits(&o),
             "public" => public(&o),
             "recent" => recent(&o),
             "blocked" => listed(&o, List::Block, &Curl::default()),
@@ -576,6 +599,98 @@ fn public(o: &Opts) -> Result<String, String> {
 fn status(o: &Opts) -> Result<String, String> {
     let v = o.link()?.call(json!({"cmd": "status"}))?;
     Ok(if o.json { format!("{v:#}\n") } else { status_text(&v) })
+}
+
+/// A planned change of the panel's core from the command line: the question (and its warnings)
+/// on standard error, then the change when it is answered y, or at once with `--yes`. None when
+/// it was answered otherwise.
+fn planned<T>(o: &Opts, call: impl Fn(Option<&str>) -> crate::panel::Result<T>) -> Result<Option<T>, String> {
+    let e = match call(None) {
+        Ok(v) => return Ok(Some(v)),
+        Err(e) if e.kind == crate::panel::ErrorKind::Confirm => e,
+        Err(e) => return Err(e.message),
+    };
+    eprintln!("{}", e.message);
+    for w in &e.warnings {
+        eprintln!("WARNING: {w}");
+    }
+    if !o.yes {
+        eprint!("Type y and Enter to do it; anything else leaves it: ");
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+    }
+    call(e.plan.as_deref()).map(Some).map_err(|e| e.message)
+}
+
+/// `model-gateway limits [list | set <name> <value> [--save] | save]`: the running gateway's
+/// limits, one changed while it runs, or all saved to its config file (`--config`) so that they
+/// outlast a restart.
+fn limits(o: &Opts) -> Result<String, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let gw = crate::panel::Gateway::from_opts(o, &env)?;
+    let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
+    let left = "left as it was: nothing was changed
+"
+    .to_string();
+    match words.as_slice() {
+        [] | ["list"] => {
+            let view = gw.limits().map_err(|e| e.message)?;
+            if o.json {
+                return Ok(format!(
+                    "{:#}
+",
+                    json!(view)
+                ));
+            }
+            let mut out = String::new();
+            for l in &view.limits {
+                let unit = if l.unit.is_empty() || l.kind != crate::limits::Kind::Number { "" } else { &l.unit };
+                let when = if l.live { "live" } else { "at restart" };
+                let flag = if l.on_command_line { ", on the command line" } else { "" };
+                out += &format!(
+                    "{:<24} {:>12} {:<8} {when}{flag}
+",
+                    l.name, l.value, unit
+                );
+            }
+            out += &match &view.config_file {
+                Some(f) => format!(
+                    "config file: {f} (`limits save` or `limits set ... --save` writes there)
+"
+                ),
+                None => "no config file: the gateway was started without --config, so a change lasts until it stops
+"
+                .to_string(),
+            };
+            if let Some(note) = &view.note {
+                out += &format!(
+                    "{note}
+"
+                );
+            }
+            Ok(out)
+        }
+        ["set", name, value] => Ok(match planned(o, |plan| gw.set_limit_planned(name, value, o.save, plan))? {
+            Some(c) => {
+                c.note
+                    + "
+"
+            }
+            None => left,
+        }),
+        ["save"] => Ok(match planned(o, |plan| gw.save_limits_planned(plan))? {
+            Some(c) => {
+                c.note
+                    + "
+"
+            }
+            None => left,
+        }),
+        _ => Err("limits takes: list, set <name> <value> [--save] [--yes], save [--yes]".into()),
+    }
 }
 
 /// `model-gateway admin-stdio`: the far end of `--remote` (see `remote`).
@@ -900,6 +1015,9 @@ fn shown_once(key: &crate::secret::Secret, label: &str, path: &std::path::Path) 
 
 /// The options of a new key, checked as far as they can be before the file is touched.
 pub fn key_options(o: &Opts) -> Result<KeyOptions, String> {
+    if let Some(name) = o.unset.first() {
+        return Err(format!("--{name} {} is for `keys set`", unset_word(name)));
+    }
     if let Some(routes) = &o.routes {
         if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
             return Err("routes are chat, responses, completions and messages".into());
@@ -916,6 +1034,9 @@ pub fn key_options(o: &Opts) -> Result<KeyOptions, String> {
 /// Options that mean something only when a key is made; given with another command they are a
 /// mistake that must not pass in silence (`revoke phone --expires 1` revokes, it does not delay).
 fn no_key_options(o: &Opts, allow_expires: bool) -> Result<(), String> {
+    if let Some(name) = o.unset.first() {
+        return Err(format!("--{name} {} is for `keys set`", unset_word(name)));
+    }
     let given = [
         ("--expires", o.expires_days.is_some() && !allow_expires),
         ("--max-runs", o.max_runs.is_some()),
@@ -949,6 +1070,52 @@ pub fn key_line_of(k: &Value) -> String {
         list("models"),
         list("routes"),
     )
+}
+
+/// The word that takes a key limit away (`--max-runs default`).
+fn unset_word(name: &str) -> &'static str {
+    match name {
+        "max-runs" => "default",
+        "expires" => "never",
+        _ => "all",
+    }
+}
+
+/// `keys set`: the key's limits after the change, from its limits now (`max_runs`, `models`,
+/// `routes`) and the options given; what is not given stays as it is.
+fn key_set_limits(
+    o: &Opts,
+    now: (Option<usize>, Option<Vec<String>>, Option<Vec<String>>),
+) -> Result<keys::KeyLimits, String> {
+    let unset = |name: &str| o.unset.iter().any(|u| u == name);
+    let given = o.max_runs.is_some() || o.models.is_some() || o.routes.is_some() || o.expires_days.is_some();
+    if !given && o.unset.is_empty() {
+        return Err("keys set takes --max-runs <n|default>, --models <a,b|all>, --routes <r,s|all> or \
+                    --expires <days|never>"
+            .into());
+    }
+    if let Some(routes) = &o.routes {
+        if routes.iter().any(|r| !ROUTES.contains(&r.as_str())) {
+            return Err("routes are chat, responses, completions and messages".into());
+        }
+    }
+    let pick = |name: &str, given: Option<Vec<String>>, now: Option<Vec<String>>| {
+        if unset(name) {
+            None
+        } else {
+            given.or(now)
+        }
+    };
+    Ok(keys::KeyLimits {
+        max_runs: if unset("max-runs") { None } else { o.max_runs.or(now.0) },
+        models: pick("models", o.models.clone(), now.1),
+        routes: pick("routes", o.routes.clone(), now.2),
+        expires: match (unset("expires"), o.expires_days) {
+            (true, _) => keys::Expiry::Never,
+            (false, Some(d)) => keys::Expiry::At(keys::now() + d * 86_400),
+            (false, None) => keys::Expiry::Keep,
+        },
+    })
 }
 
 /// Makes a key from "label [--expires D] [--max-runs N] [--models a,b] [--routes r,s]", the
@@ -1033,6 +1200,30 @@ fn keys_remote(o: &Opts, remote: crate::remote::Remote) -> Result<String, String
                 + "The old key is revoked.\n"
                 + &until)
         }
+        ["set", name] => {
+            let v = link.call(json!({"cmd": "keys"}))?;
+            let list = v["keys"].as_array().cloned().unwrap_or_default();
+            let live = |k: &&Value| k["revoked"].is_null();
+            let k = list
+                .iter()
+                .filter(live)
+                .find(|k| k["id"] == *name)
+                .or_else(|| list.iter().filter(live).find(|k| k["label"] == *name))
+                .ok_or("no live key has this label or id")?;
+            let names = |field: &str| -> Option<Vec<String>> {
+                k[field].as_array().map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            };
+            let now = (k["max_runs"].as_u64().map(|n| n as usize), names("models"), names("routes"));
+            let limits = key_set_limits(o, now)?;
+            let expires = match limits.expires {
+                keys::Expiry::Never => json!("never"),
+                keys::Expiry::At(_) => json!(o.expires_days),
+                keys::Expiry::Keep => json!("keep"),
+            };
+            let v = link.call(json!({"cmd": "key_set", "name": k["id"], "max_runs": limits.max_runs,
+                "models": limits.models, "routes": limits.routes, "expires": expires}))?;
+            Ok(format!("{}\nits next request is held to these limits; runs it started keep theirs\n", key_line_of(&v)))
+        }
         ["prune"] => {
             no_key_options(o, false)?;
             let v = link.call(json!({"cmd": "key_prune"}))?;
@@ -1042,9 +1233,9 @@ fn keys_remote(o: &Opts, remote: crate::remote::Remote) -> Result<String, String
                 v["file"].as_str().unwrap_or("the keys file")
             ))
         }
-        _ => {
-            Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id> [--expires <days>], prune".into())
-        }
+        _ => Err("keys takes: list, new <label>, set <label|id> [limits], revoke <label|id>, rotate <label|id> \
+                 [--expires <days>], prune"
+            .into()),
     }
 }
 
@@ -1093,14 +1284,33 @@ fn keys(o: &Opts) -> Result<String, String> {
             };
             Ok(shown_once(&key, &record.label, &path) + "The old key is revoked.\n" + &until + tell_gateway(o))
         }
+        ["set", name] => {
+            // On the file as it is under the lock: the limits not given stay as they are there.
+            let record = keys::update(&path, |file| {
+                let now = file
+                    .keys
+                    .iter()
+                    .find(|k| k.revoked.is_none() && k.id == *name)
+                    .or_else(|| file.keys.iter().find(|k| k.revoked.is_none() && k.label == *name))
+                    .map(|k| (k.max_runs, k.models.clone(), k.routes.clone()))
+                    .ok_or("no live key has this label or id")?;
+                let limits = key_set_limits(o, now)?;
+                file.set_limits(name, &limits)
+            })?;
+            Ok(format!(
+                "{}\nits next request is held to these limits; runs it started keep theirs\n{}",
+                key_line(&record),
+                tell_gateway(o)
+            ))
+        }
         ["prune"] => {
             no_key_options(o, false)?;
             let removed = keys::update(&path, |file| Ok(file.prune()))?;
             Ok(format!("removed {removed} revoked keys from {}\n{}", path.display(), tell_gateway(o)))
         }
-        _ => {
-            Err("keys takes: list, new <label>, revoke <label|id>, rotate <label|id> [--expires <days>], prune".into())
-        }
+        _ => Err("keys takes: list, new <label>, set <label|id> [limits], revoke <label|id>, rotate <label|id> \
+                 [--expires <days>], prune"
+            .into()),
     }
 }
 
