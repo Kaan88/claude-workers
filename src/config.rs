@@ -39,8 +39,12 @@ USAGE
                                            own, beside the gateway. --listen is one loopback or
                                            private address; every address or a public one only
                                            with --listen-any. It refuses whatever comes through
-                                           Cloudflare. Takes the options of status and the
-                                           Cloudflare ones.
+                                           Cloudflare. --allow-host names a name that your own,
+                                           trusted DNS resolves, never a .local (mDNS) or LLMNR
+                                           name. Plain http: the password, the session cookie and
+                                           new keys cross the LAN in clear; stricter is --listen
+                                           127.0.0.1:<port> and ssh -L. Takes the options of
+                                           status and the Cloudflare ones.
     model-gateway web password             set the panel's password (asked on the terminal, or one
                                            line on standard input; kept as an Argon2id hash in
                                            web-password beside operator.conf)

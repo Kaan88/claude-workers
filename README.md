@@ -321,7 +321,7 @@ Then open `http://192.168.1.3:18091/` in a browser on the LAN and log in. Seven 
 button in the sidebar: Overview, Runs, Keys, Usage, Access (the public switch, recent visitors
 with Block and Allow, the block and allow lists at Cloudflare, Cloudflare Access), Log and
 Settings. Everything is a visible button, form or toggle; nothing needs a key to be pressed.
-Whatever cannot simply be undone (revoke, rotate, cancel, public access off, a change at
+Whatever cannot simply be undone (revoke, rotate, cancel, public access on or off, a change at
 Cloudflare) is asked first, in a sentence that says what will happen. A new key is shown once,
 with a copy button.
 
@@ -1855,15 +1855,18 @@ let you choose which of the account's reusable policies the application has
 - **What is changed, and nothing else.** `access policies <name|id>... [--app <name|id>]` (in the
   panel: the boxes, Up and Down, and Save) gives the application exactly those reusable policies,
   in that order. The application is read (`GET accounts/<account>/access/apps/<id>`), saved whole
-  to `access-app-<id>-<time>.json` beside operator.conf (a file only you can read; its place is
-  said), sent back with `PUT` without the fields Cloudflare sets itself (`id`, `uid`, `aud`,
+  to `access-app-<id>-<time>-<random>.json` beside operator.conf (a new file only you can read,
+  made so that it can never take the place of another backup; its place is said), sent back with `PUT` without the fields Cloudflare sets itself (`id`, `uid`, `aud`,
   `created_at`, `updated_at`) and with `policies` replaced by the chosen ids and their
   precedence, and read again to check. No application or policy is ever made or deleted, no
   policy's rules are edited, and no other application is touched. With several applications for
   the hostname, `--app` names one.
 - **What is refused or warned of.** An empty list is refused (an application without a policy
-  lets nobody in). The question warns when none of the chosen policies lets anyone in (no bypass
-  or allow policy that includes someone), and when one of them includes everyone: that opens the
+  lets nobody in). Only a `self_hosted` application is written. An application whose domains
+  also cover other hosts (a wildcard, or several hostnames) is refused unless it is named with
+  `--app` (in the panel it always is), and then the question warns that the change applies
+  there too. The question warns when none of the chosen policies lets anyone in (no bypass or
+  allow policy that includes someone), and when one of them includes everyone: that opens the
   API to every address, and the keys are then the only guard.
 
 **Not yet done against Cloudflare itself.** The Access calls are tested against an account of the
@@ -2025,7 +2028,10 @@ journalctl --user -u model-gateway-web -f          # its log: logins, wrong pass
   are refused unless `--listen-any` says that this is meant.
 - It answers only requests whose `Host` is that address; a name you want to use for it
   (`gateway.lan`) is given with `--allow-host <name>` (repeatable). This keeps a DNS name of
-  someone else's, made to point at the panel, from reaching it from your browser.
+  someone else's, made to point at the panel, from reaching it from your browser. Name only names
+  that your own, trusted DNS resolves (a record on your router or DNS server), never a `.local`
+  name or any name your machines resolve by mDNS or LLMNR: on the LAN anyone can answer for
+  those, and the browser would then send your session to them.
 - The gateway it points at, the keys file and Cloudflare come from the usual options and
   operator.conf: `--state-dir`, `--keys`, `--remote` and its options, the Cloudflare options.
 - `--session-idle <secs>` (default 1800) and `--session-max <secs>` (default 43200): how long a
@@ -2033,11 +2039,15 @@ journalctl --user -u model-gateway-web -f          # its log: logins, wrong pass
 - `web systemd-unit <options>` checks the options as the panel does and prints a unit with them
   in `ExecStart` (paths made absolute), `After=model-gateway.service`.
 
-**Plain http, on the LAN only.** The panel has no TLS. Its session cookie is therefore not
-`Secure` (a browser would not send a `Secure` cookie over http), and anyone who can read the
-traffic on the LAN could take a session while it lasts. Use it on a network you trust, or reach
-it through WireGuard or an ssh tunnel (`ssh -L 18091:127.0.0.1:18091 me@server` with `--listen
-127.0.0.1:18091`). Never route it through the Cloudflare tunnel: it refuses every request that
+**Plain http, on the LAN only.** The panel has no TLS. **The password at login, the session
+cookie with every request, and every new key's secret when it is shown cross the LAN in clear**:
+anyone who can read the traffic on the LAN can read them. The session cookie is not `Secure` (a
+browser would not send a `Secure` cookie over http); a session is bound to the address it logged
+in from, which stops a stolen cookie from another machine but not from one that takes over that
+address. Use it on a network you trust. The stricter way is to let it listen on the machine
+alone and reach it through ssh: `--listen 127.0.0.1:18091` on the server, `ssh -L
+18091:127.0.0.1:18091 me@server` on your machine, then `http://127.0.0.1:18091/` (or the same
+through WireGuard). Never route it through the Cloudflare tunnel: it refuses every request that
 carries a header Cloudflare adds (`cf-connecting-ip`, `cf-ray`, `cf-visitor`, `CDN-Loop:
 cloudflare`, ...).
 
@@ -2045,10 +2055,16 @@ cloudflare`, ...).
 - A login gives a session: a random 256-bit id in a cookie that is `HttpOnly`,
   `SameSite=Strict`, `Path=/`, with a `Max-Age` of the session's time in all. The panel keeps
   only the SHA-256 of each id, in memory: a restart of the panel logs everyone out. Logout ends
-  the session at once.
-- Five wrong passwords from one address (an IPv6 /64 counts as one) lock it out for five minutes,
-  during which even the right password is refused without being looked at. At most two
-  passwords are hashed at once. Wrong passwords and lockouts are in its log.
+  the session at once. The cookie is taken only from the address that logged in, and a request
+  with two cookies of the panel's name has no session. The page's own polls (sent with
+  `x-panel-poll: 1`) do not keep a session alive, so a tab left open still runs out of idle time;
+  what you do (a change, a section opened) does.
+- Every login is counted before its password is hashed, so attempts at the same moment cannot
+  pass the limit together. Five wrong passwords from one address (the whole address, IPv6
+  included: on a LAN a /64 is shared) lock it out for five minutes, during which even the right
+  password is refused without being looked at. Ten wrong passwords in a minute from anywhere make
+  every login wait until the minute is over. At most two passwords are hashed at once. Wrong
+  passwords and lockouts are in its log.
 - A change is a `POST` of JSON that must carry the header `x-panel-request: 1` and an `Origin`
   that is the panel's own address (and, where the browser sends it, `Sec-Fetch-Site:
   same-origin`). With the `SameSite=Strict` cookie, a page of another site can neither send a
@@ -2056,8 +2072,9 @@ cloudflare`, ...).
 - Every answer has `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
   'self'; ...; frame-ancestors 'none'` (the panel's own files only, no inline script),
   `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
-  `Cache-Control: no-store`. Request bodies are capped at 16 KiB; at most 64 connections, 16 from
-  one address.
+  `Cache-Control: no-store`. Request bodies are capped at 16 KiB. At most 64 connections, 6 from
+  one address (what a browser opens to one host), each with 5 s for its headers. A request with
+  more than one `Host`, or whose target names another host than its `Host`, is refused.
 - The page puts nothing the server sends into the page as HTML: every value is set as text.
 
 **The page.** Plain HTML, CSS and JavaScript, built into the program, with no build step and
@@ -2089,8 +2106,11 @@ Cloudflare again" and once a minute.
 
 **Every change that cannot simply be undone asks first**, in a dialog with the core's own
 sentence: revoke, rotate, prune, cancel, end, drain, public access off, block, unblock, allow,
-remove from the allow list, and a change of Access policies (with its warnings). No and Escape
-leave it. Public access on, a new key and stopping a drain do not ask.
+remove from the allow list, a change of Access policies (with its warnings), and public access
+on (it exposes the gateway through the tunnel again). No and Escape leave it. A new key and
+stopping a drain do not ask. What is done is what was asked: if it has changed meanwhile (the
+key a label stands for, what Cloudflare holds, the Access application), the panel says so and
+asks again.
 
 **The JSON API** is the panel's core (`src/panel/`) over HTTP, for whoever wants to script it
 from the same browser session: `GET /api/session`, `/api/location`, `/api/status`, `/api/keys`,
@@ -2098,8 +2118,10 @@ from the same browser session: `GET /api/session`, `/api/location`, `/api/status
 /api/login`, `/api/logout`, `/api/password`, `/api/keys`, `/api/keys/revoke`, `/api/keys/rotate`,
 `/api/keys/prune`, `/api/public`, `/api/runs/cancel`, `/api/runs/end`, `/api/drain`,
 `/api/firewall`, `/api/access`. An error is `{"error": {"kind": ..., "message": ...}}`; a change
-that needs confirming answers 409 with kind `confirm` and the question, and is done when sent
-again with `"confirm": true`.
+that needs confirming answers 409 with kind `confirm`, the question, its `warnings` (a list) and
+the `plan`'s token, and is done when sent again with `"plan": "<token>"`, if what it would do is
+still exactly what was asked; otherwise it answers 409 again, with "It changed since you were
+asked; look again." and the new question and token. (`"confirm": true` alone is not enough.)
 
 ## Coming from kweb-bridge
 
