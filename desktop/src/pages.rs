@@ -25,6 +25,7 @@ impl App {
             Page::Keys => self.keys_page(ui, p, x, top, w),
             Page::Usage => self.usage_page(ui, p, x, top, w),
             Page::Access => self.access_page(ui, p, x, top, w, focused),
+            Page::Limits => self.limits_page(ui, p, x, top, w, focused),
             Page::Log => self.log_page(ui, p, x, top, w, focused),
             Page::Settings => top,
         }
@@ -200,7 +201,10 @@ impl App {
         ];
         y += ui::pairs(p, &pal, x, y, w, &rows) + GAP;
 
-        y += ui::heading(p, &pal, x, y, "Limits");
+        let lh = ui::heading(p, &pal, x, y, "Limits");
+        let lw = Ui::small_button_w(p, "Change the limits");
+        ui.small_button(p, x + w - lw, y + 11.0, "Change the limits", Kind::Subtle, Some(Act::GoLimits));
+        y += lh;
         let rows: Vec<Vec<Cell>> = g
             .limits
             .iter()
@@ -363,7 +367,7 @@ impl App {
             Col::new("State", 1.5),
             Col::fixed("Made", 104.0),
             Col::new("Limits", 2.0),
-            Col::fixed("", 160.0),
+            Col::fixed("", 212.0),
         ];
         let rows = list
             .keys
@@ -378,6 +382,8 @@ impl App {
                 };
                 let mut buttons = Vec::new();
                 if k.live {
+                    let eb = self.busy_any(|j| matches!(j, Job::UpdateKey { edit, .. } if edit.name == k.id));
+                    buttons.push(("Edit".to_string(), Kind::Secondary, (!eb).then(|| Act::EditKey(k.id.clone()))));
                     let rb = self.busy_any(|j| matches!(j, Job::RotateKey { name, .. } if *name == k.id));
                     buttons.push(("Rotate".to_string(), Kind::Secondary, (!rb).then(|| Act::RotateKey(k.id.clone()))));
                     let vb = self.busy_any(|j| matches!(j, Job::RevokeKey { name, .. } if *name == k.id));
@@ -890,6 +896,147 @@ impl App {
             y += button::HEIGHT + GAP;
         }
         y - y0
+    }
+
+    // ---- Limits ----
+
+    fn limits_page(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32, focused: bool) -> f32 {
+        use model_gateway::limits::Kind as LimitKind;
+        let pal = self.pal;
+        let mut y = self.head(
+            p,
+            x,
+            top,
+            w,
+            "Limits",
+            "The gateway's own limits. A live one changes at once; runs in progress keep the limits they started with.",
+        );
+        if self.running().is_none() {
+            y += self.state_banner(ui, p, x, y, w);
+        }
+        if let Some(e) = &self.limits.error {
+            return y + ui::notice(ui, p, x, y, w, Level::Bad, &sentence(&e.message), None);
+        }
+        let Some(view) = self.limits.data.clone() else {
+            p.text(Face::Ui, 13.0, x, y + 10.0, "Asking the gateway ...", pal.muted, w);
+            return y + 24.0;
+        };
+
+        // Where a change is kept.
+        let text = match &view.config_file {
+            Some(file) => format!(
+                "The gateway reads its options from {file} when it starts. A change saved there lasts after a restart; one that is not lasts until the gateway stops."
+            ),
+            None => "The gateway was started without --config, so there is no file to save a change in: a change lasts until it stops. The README's \"Limits that outlast a restart\" says how to move the limits into a file.".to_string(),
+        };
+        let tw = w - 32.0;
+        let th = p.paragraph_height(Face::Ui, 13.0, tw, &text);
+        let note_h =
+            view.note.as_ref().map(|n| p.paragraph_height(Face::Ui, 12.5, tw, &sentence(n)) + 8.0).unwrap_or(0.0);
+        let card_h = 44.0 + th + note_h + 44.0;
+        ui::card(p, &pal, Rect::new(x, y, w, card_h));
+        p.text(Face::Semibold, 14.0, x + 16.0, y + 22.0, "Lasting after a restart", pal.text, tw);
+        let mut cy = y + 40.0;
+        cy += ui::para(p, x + 16.0, cy, tw, &text, 13.0, pal.muted);
+        if let Some(note) = &view.note {
+            cy += 6.0;
+            cy += ui::para(p, x + 16.0, cy, tw, &sentence(note), 12.5, ink(&pal, Level::Warn)) + 2.0;
+        }
+        cy += 8.0;
+        let has_file = view.config_file.is_some();
+        let saving = self.saving_limits();
+        let cb = ui.checkbox(
+            p,
+            x + 10.0,
+            cy,
+            "Save each change to the config file too",
+            saving,
+            has_file.then_some(Act::LimitsSaveEach),
+        );
+        let busy_all = self.busy_any(|j| matches!(j, Job::SaveLimits { .. }));
+        let sw = Ui::small_button_w(p, "Save all live limits now");
+        ui.small_button(
+            p,
+            cb.right() + 16.0,
+            cy + 14.0,
+            "Save all live limits now",
+            Kind::Secondary,
+            (has_file && !busy_all).then_some(Act::LimitsSaveAll),
+        );
+        ui.small_button(p, cb.right() + 24.0 + sw, cy + 14.0, "Refresh", Kind::Subtle, Some(Act::Refresh));
+        y += card_h + GAP;
+
+        // Every limit: what it is, its value, and a control to change a live one.
+        let row_h = 64.0;
+        let control_x = x + w - 330.0;
+        for (i, l) in view.limits.iter().enumerate() {
+            let r = Rect::new(x, y, w, row_h);
+            ui::card(p, &pal, r);
+            let left_w = control_x - x - 150.0;
+            p.text(Face::Mono, 13.0, x + 16.0, y + 20.0, &l.name, pal.text, left_w);
+            let mut chip_x = x + 16.0 + p.measure(Face::Mono, 13.0, &l.name) + 10.0;
+            if l.live {
+                chip_x += ui.chip(p, chip_x, y + 20.0, "live", Level::Good) + 6.0;
+            } else {
+                chip_x += ui.chip(p, chip_x, y + 20.0, "at restart", Level::Plain) + 6.0;
+            }
+            if l.on_command_line {
+                ui.chip(p, chip_x, y + 20.0, "on the command line", Level::Warn);
+            }
+            p.text(Face::Ui, 12.0, x + 16.0, y + 44.0, &l.help, pal.muted, left_w);
+            // The value now.
+            let now = match l.kind {
+                LimitKind::Seconds => {
+                    format!("{} s ({})", l.value, duration(l.value.parse().unwrap_or(0)))
+                }
+                LimitKind::Number if !l.unit.is_empty() => format!("{} {}", l.value, l.unit),
+                _ => l.value.clone(),
+            };
+            p.text_right(Face::Semibold, 13.0, control_x - 20.0, y + row_h / 2.0, &now, pal.text);
+            if !l.live {
+                p.text(Face::Ui, 12.5, control_x, y + row_h / 2.0, "changes at restart", pal.muted, 300.0);
+                y += row_h + 8.0;
+                continue;
+            }
+            let picked = self.limit_value(&l.name).unwrap_or_default();
+            let cy = y + row_h / 2.0;
+            match l.kind {
+                LimitKind::Number | LimitKind::Seconds => {
+                    let id = FieldId::Limit(i as u8);
+                    self.paint_field(ui, p, id, Rect::new(control_x, cy - 16.0, 150.0, 32.0), focused);
+                    let unit = if l.kind == LimitKind::Seconds { "seconds" } else { l.unit.as_str() };
+                    p.text(Face::Ui, 12.5, control_x + 158.0, cy, unit, pal.muted, 80.0);
+                }
+                LimitKind::Switch => {
+                    let on = picked == "on";
+                    let next = if on { "off" } else { "on" };
+                    let t = ui.switch(p, control_x, cy, on, Some(Act::LimitPick(l.name.clone(), next.to_string())));
+                    p.text(Face::Ui, 13.0, t.right() + 10.0, cy, &picked, pal.text, 60.0);
+                }
+                LimitKind::Choice => {
+                    let labels: Vec<&str> = l.options.iter().map(String::as_str).collect();
+                    let chosen = labels.iter().position(|o| *o == picked).unwrap_or(0);
+                    let options = l.options.clone();
+                    let name = l.name.clone();
+                    ui.selector(p, control_x, cy - 14.0, &labels, chosen, move |k| {
+                        Act::LimitPick(name.clone(), options.get(k).cloned().unwrap_or_default())
+                    });
+                }
+            }
+            let changed = picked.trim() != l.value;
+            let busy = self.busy_any(|j| matches!(j, Job::SetLimit { name, .. } if *name == l.name));
+            let aw = Ui::small_button_w(p, "Apply");
+            ui.small_button(
+                p,
+                x + w - 16.0 - aw,
+                cy,
+                "Apply",
+                Kind::Primary,
+                (changed && !busy).then(|| Act::LimitApply(l.name.clone())),
+            );
+            y += row_h + 8.0;
+        }
+        y
     }
 
     // ---- Log ----

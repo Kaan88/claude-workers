@@ -10,8 +10,8 @@
 //! look again.") with a fresh token, and the dialog shows that.
 
 use model_gateway::panel::{
-    AccessChanged, AccessView, Error, Firewall, Gateway, KeyChange, KeyList, List, LogLines, MadeKey, NewKey,
-    PublicChange, Recent, Status, Usage,
+    AccessChanged, AccessView, Error, Firewall, Gateway, KeyChange, KeyEdit, KeyList, LimitChange, LimitsView, List,
+    LogLines, MadeKey, NewKey, PublicChange, Recent, Status, Usage,
 };
 
 /// One call to the core.
@@ -25,6 +25,22 @@ pub enum Job {
     Access,
     /// The log after this line number (0: its last lines).
     Log(u64),
+    Limits,
+    /// One live limit; `save`: the live limits also written to the gateway's config file.
+    SetLimit {
+        name: String,
+        value: String,
+        save: bool,
+        plan: Option<String>,
+    },
+    SaveLimits {
+        plan: Option<String>,
+    },
+    /// A key's own limits.
+    UpdateKey {
+        edit: KeyEdit,
+        plan: Option<String>,
+    },
     CancelRun {
         id: String,
         plan: Option<String>,
@@ -80,6 +96,8 @@ pub enum Reply {
     Firewall(Box<Firewall>),
     Access(AccessView),
     Log(LogLines),
+    Limits(Box<LimitsView>),
+    LimitChange(LimitChange),
     Done,
     /// Runs ended.
     Ended(u64),
@@ -116,7 +134,10 @@ impl Job {
             | Job::PruneKeys { plan }
             | Job::SetPublic { plan, .. }
             | Job::ChangeList { plan, .. }
-            | Job::SetAccess { plan, .. } => Some(plan),
+            | Job::SetAccess { plan, .. }
+            | Job::SetLimit { plan, .. }
+            | Job::SaveLimits { plan }
+            | Job::UpdateKey { plan, .. } => Some(plan),
             _ => None,
         }
     }
@@ -126,7 +147,14 @@ impl Job {
     pub fn is_read(&self) -> bool {
         matches!(
             self,
-            Job::Status | Job::Keys | Job::Usage(_) | Job::Recent | Job::Firewall | Job::Access | Job::Log(_)
+            Job::Status
+                | Job::Keys
+                | Job::Usage(_)
+                | Job::Recent
+                | Job::Firewall
+                | Job::Access
+                | Job::Log(_)
+                | Job::Limits
         )
     }
 
@@ -145,6 +173,9 @@ impl Job {
             Job::ChangeList { overwrite: true, .. } => ("Replace the rule?", "Replace it"),
             Job::ChangeList { .. } => ("Change Cloudflare?", "Yes, change it"),
             Job::SetAccess { .. } => ("Change Cloudflare Access?", "Save"),
+            Job::SetLimit { .. } => ("Change the limit?", "Change it"),
+            Job::SaveLimits { .. } => ("Save the limits?", "Save"),
+            Job::UpdateKey { .. } => ("Change the key's limits?", "Change them"),
             _ => ("Are you sure?", "Yes, do it"),
         }
     }
@@ -160,6 +191,12 @@ pub fn run(gw: &Gateway, job: &Job) -> Result<Reply, Error> {
         Job::Firewall => Reply::Firewall(Box::new(gw.firewall()?)),
         Job::Access => Reply::Access(gw.access()?),
         Job::Log(after) => Reply::Log(gw.log(*after)?),
+        Job::Limits => Reply::Limits(Box::new(gw.limits()?)),
+        Job::SetLimit { name, value, save, plan } => {
+            Reply::LimitChange(gw.set_limit_planned(name, value, *save, plan.as_deref())?)
+        }
+        Job::SaveLimits { plan } => Reply::LimitChange(gw.save_limits_planned(plan.as_deref())?),
+        Job::UpdateKey { edit, plan } => Reply::KeyChange(gw.update_key_planned(edit, plan.as_deref())?),
         Job::CancelRun { id, plan } => {
             gw.cancel_run_planned(id, plan.as_deref())?;
             Reply::Done

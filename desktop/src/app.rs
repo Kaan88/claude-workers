@@ -17,8 +17,8 @@ use mdshared_ui::gfx::Rect;
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use model_gateway::panel::{
-    AccessView, Conn, Error, ErrorKind, Firewall, Gateway, KeyList, List, Location, MadeKey, NewKey, Recent, Running,
-    Status, Usage,
+    AccessView, Conn, Error, ErrorKind, Firewall, Gateway, KeyEdit, KeyList, LimitsView, List, Location, MadeKey,
+    NewKey, Recent, Running, Status, Usage,
 };
 
 use crate::conf::{self, Conf};
@@ -42,13 +42,14 @@ pub enum Page {
     Keys,
     Usage,
     Access,
+    Limits,
     Log,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] =
-        [Page::Overview, Page::Runs, Page::Keys, Page::Usage, Page::Access, Page::Log, Page::Settings];
+    pub const ALL: [Page; 8] =
+        [Page::Overview, Page::Runs, Page::Keys, Page::Usage, Page::Access, Page::Limits, Page::Log, Page::Settings];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -57,6 +58,7 @@ impl Page {
             Page::Keys => "Keys",
             Page::Usage => "Usage",
             Page::Access => "Access",
+            Page::Limits => "Limits",
             Page::Log => "Log",
             Page::Settings => "Settings",
         }
@@ -79,6 +81,8 @@ pub enum FieldId {
     KeyMaxRuns,
     KeyModels,
     RotateDays,
+    /// The field of a number limit, by its place in `model_gateway::limits::SPECS`.
+    Limit(u8),
 }
 
 /// Everything on the screen that does something when pressed.
@@ -129,6 +133,19 @@ pub enum Act {
     UndoAccess(String),
     LogFollow,
     Route(usize),
+    /// Edit a key's own limits (its id).
+    EditKey(String),
+    /// The edit dialog's expiry: keep, never, in days.
+    Expiry(usize),
+    GoLimits,
+    /// Apply the value on the Limits page to this limit.
+    LimitApply(String),
+    /// A switch or a choice of the Limits page set to this value (not applied yet).
+    LimitPick(String, String),
+    /// Save each change to the gateway's config file too, or not.
+    LimitsSaveEach,
+    /// Save the live limits to the config file now.
+    LimitsSaveAll,
     DialogYes,
     DialogNo,
     CopySecret,
@@ -141,8 +158,8 @@ pub enum Dialog {
     /// The core's question for a change, its warnings and the token of its plan; Yes sends the
     /// job again with the token.
     Confirm { job: Job, plan: Option<String>, title: String, text: String, warnings: Vec<String>, yes: String },
-    /// A new key's label and limits.
-    NewKey { routes: [bool; 4], error: Option<String>, busy: bool },
+    /// A new key's label and limits; with `edit`, the limits of the key with that id and label.
+    NewKey { edit: Option<(String, String)>, routes: [bool; 4], expiry: usize, error: Option<String>, busy: bool },
     /// A key just made: shown once.
     Secret { made: MadeKey, copied: Option<bool> },
 }
@@ -227,6 +244,13 @@ pub struct App {
     pub recent: Loaded<Recent>,
     pub firewall: Loaded<Firewall>,
     pub access: Loaded<AccessView>,
+    pub limits: Loaded<LimitsView>,
+    /// Save each change of a limit to the config file too; none: yes when the gateway has one.
+    pub limits_save: Option<bool>,
+    /// The values picked on the Limits page and not applied (switches and choices), by name.
+    pub limit_picks: BTreeMap<String, String>,
+    /// The values the number fields were last filled with, by name.
+    limit_shown: BTreeMap<String, String>,
     pub log: Vec<String>,
     pub log_after: u64,
     pub log_error: Option<String>,
@@ -248,7 +272,7 @@ pub struct App {
     pub hover: Option<Act>,
     pub pressed: Option<Act>,
     /// Each page's scroll, and the height of its content and of its view at the last frame.
-    pub scroll: [f32; 7],
+    pub scroll: [f32; 8],
     pub content_h: f32,
     pub view: Rect,
     /// Where the Settings form was drawn.
@@ -317,6 +341,10 @@ impl App {
             recent: Loaded::default(),
             firewall: Loaded::default(),
             access: Loaded::default(),
+            limits: Loaded::default(),
+            limits_save: None,
+            limit_picks: BTreeMap::new(),
+            limit_shown: BTreeMap::new(),
             log: Vec::new(),
             log_after: 0,
             log_error: None,
@@ -334,7 +362,7 @@ impl App {
             hits: Vec::new(),
             hover: None,
             pressed: None,
-            scroll: [0.0; 7],
+            scroll: [0.0; 8],
             content_h: 0.0,
             view: Rect::default(),
             settings_rect: Rect::default(),
@@ -362,6 +390,8 @@ impl App {
         self.recent = Loaded::default();
         self.firewall = Loaded::default();
         self.access = Loaded::default();
+        self.limits = Loaded::default();
+        self.limit_picks.clear();
         self.log.clear();
         self.log_after = 0;
         self.log_error = None;
@@ -487,6 +517,10 @@ impl App {
                 self.send(Job::Usage(DAYS[self.usage_days].0));
             }
             Page::Log => self.send(Job::Log(self.log_after)),
+            Page::Limits => {
+                self.limits.loading = true;
+                self.send(Job::Limits);
+            }
             Page::Access => {
                 self.send(Job::Recent);
                 self.firewall.loading = true;
@@ -547,9 +581,39 @@ impl App {
                 for id in [FieldId::KeyLabel, FieldId::KeyExpires, FieldId::KeyMaxRuns, FieldId::KeyModels] {
                     self.set_field_text(id, "");
                 }
-                self.dialog = Some(Dialog::NewKey { routes: [false; 4], error: None, busy: false });
+                self.dialog =
+                    Some(Dialog::NewKey { edit: None, routes: [false; 4], expiry: 0, error: None, busy: false });
                 self.focus = Some(FieldId::KeyLabel);
             }
+            Act::EditKey(id) => {
+                let Some(k) = self.keys.data.as_ref().and_then(|l| l.keys.iter().find(|k| k.id == id)).cloned() else {
+                    return;
+                };
+                self.set_field_text(FieldId::KeyMaxRuns, &k.max_runs.map(|n| n.to_string()).unwrap_or_default());
+                self.set_field_text(FieldId::KeyModels, &k.models.as_ref().map(|m| m.join(",")).unwrap_or_default());
+                self.set_field_text(FieldId::KeyExpires, "");
+                let routes = ROUTES.map(|r| k.routes.as_ref().is_some_and(|rs| rs.iter().any(|x| x == r)));
+                self.dialog = Some(Dialog::NewKey {
+                    edit: Some((k.id.clone(), k.label.clone())),
+                    routes,
+                    expiry: 0,
+                    error: None,
+                    busy: false,
+                });
+                self.focus = Some(FieldId::KeyMaxRuns);
+            }
+            Act::Expiry(i) => {
+                if let Some(Dialog::NewKey { expiry, .. }) = &mut self.dialog {
+                    *expiry = i.min(2);
+                }
+            }
+            Act::GoLimits => self.show(Page::Limits),
+            Act::LimitApply(name) => self.apply_limit(name),
+            Act::LimitPick(name, value) => {
+                self.limit_picks.insert(name, value);
+            }
+            Act::LimitsSaveEach => self.limits_save = Some(!self.saving_limits()),
+            Act::LimitsSaveAll => self.send(Job::SaveLimits { plan: None }),
             Act::RotateKey(name) => self.send(Job::RotateKey { name, days: None, plan: None }),
             Act::RevokeKey(name) => self.send(Job::RevokeKey { name, plan: None }),
             Act::PruneKeys => self.send(Job::PruneKeys { plan: None }),
@@ -707,6 +771,21 @@ impl App {
                 self.close_dialog();
                 self.send(job);
             }
+            Some(Dialog::NewKey { edit: Some((id, _)), routes, expiry, .. }) => match self.key_edit(id, routes, expiry)
+            {
+                Ok(edit) => {
+                    if let Some(Dialog::NewKey { busy, error, .. }) = &mut self.dialog {
+                        *busy = true;
+                        *error = None;
+                    }
+                    self.send(Job::UpdateKey { edit, plan: None });
+                }
+                Err(e) => {
+                    if let Some(Dialog::NewKey { error, .. }) = &mut self.dialog {
+                        *error = Some(e);
+                    }
+                }
+            },
             Some(Dialog::NewKey { routes, .. }) => match self.new_key(routes) {
                 Ok(new) => {
                     if let Some(Dialog::NewKey { busy, error, .. }) = &mut self.dialog {
@@ -751,6 +830,85 @@ impl App {
                 .then(|| models.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect()),
             routes: (!chosen.is_empty()).then_some(chosen),
         })
+    }
+
+    /// The limits a key's edit dialog describes, or what is wrong with them.
+    fn key_edit(&self, id: String, routes: [bool; 4], expiry: usize) -> Result<KeyEdit, String> {
+        let number = |fid: FieldId, what: &str, max: u64| -> Result<Option<u64>, String> {
+            let t = self.field_text(fid);
+            if t.is_empty() {
+                return Ok(None);
+            }
+            match t.parse::<u64>() {
+                Ok(n) if (1..=max).contains(&n) => Ok(Some(n)),
+                _ => Err(format!("{what} is a number from 1 to {max}, or empty.")),
+            }
+        };
+        let models = self.field_text(FieldId::KeyModels);
+        let chosen: Vec<String> = ROUTES.iter().zip(routes).filter(|(_, on)| *on).map(|(r, _)| r.to_string()).collect();
+        let expires_days = if expiry == 2 {
+            match number(FieldId::KeyExpires, "Expires in", 3650)? {
+                Some(d) => Some(d),
+                None => return Err("Give the number of days from now it expires in.".into()),
+            }
+        } else {
+            None
+        };
+        Ok(KeyEdit {
+            name: id,
+            max_runs: number(FieldId::KeyMaxRuns, "Runs at once", 1024)?,
+            models: (!models.is_empty())
+                .then(|| models.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect()),
+            routes: (!chosen.is_empty()).then_some(chosen),
+            expires_days,
+            never_expires: expiry == 1,
+        })
+    }
+
+    /// Whether a change of a limit is saved to the config file too.
+    pub fn saving_limits(&self) -> bool {
+        let has_file = self.limits.data.as_ref().is_some_and(|v| v.config_file.is_some());
+        has_file && self.limits_save.unwrap_or(true)
+    }
+
+    /// The value on the Limits page for a limit: the picked one, the field's, or the one it has.
+    pub fn limit_value(&self, name: &str) -> Option<String> {
+        let view = self.limits.data.as_ref()?;
+        let (i, info) = view.limits.iter().enumerate().find(|(_, l)| l.name == name)?;
+        Some(match info.kind {
+            model_gateway::limits::Kind::Number | model_gateway::limits::Kind::Seconds => {
+                self.field_text(FieldId::Limit(i as u8))
+            }
+            _ => self.limit_picks.get(name).cloned().unwrap_or_else(|| info.value.clone()),
+        })
+    }
+
+    fn apply_limit(&mut self, name: String) {
+        let Some(value) = self.limit_value(&name) else { return };
+        if value.is_empty() {
+            self.toast(format!("Type a value for {name} first."), Level::Bad);
+            return;
+        }
+        let save = self.saving_limits();
+        self.send(Job::SetLimit { name, value, save, plan: None });
+    }
+
+    /// The limits came: the number fields show the values, unless one was being changed.
+    fn limits_loaded(&mut self) {
+        let Some(view) = self.limits.data.clone() else { return };
+        for (i, l) in view.limits.iter().enumerate() {
+            let id = FieldId::Limit(i as u8);
+            let f = self.fields.entry(id).or_insert_with(|| field(""));
+            let shown = self.limit_shown.get(&l.name).cloned();
+            let text = f.field.text().trim().to_string();
+            if self.focus != Some(id) && (text.is_empty() || shown.as_deref() == Some(text.as_str())) {
+                f.field.field_mut().set_text(&l.value);
+            }
+            self.limit_shown.insert(l.name.clone(), l.value.clone());
+            if self.limit_picks.get(&l.name) == Some(&l.value) {
+                self.limit_picks.remove(&l.name);
+            }
+        }
     }
 
     /// The core asked a question: put it in the dialog, its warnings apart.
@@ -828,6 +986,16 @@ impl App {
                 }),
                 now,
             ),
+            (Job::Limits, r) => {
+                self.limits.set(
+                    r.and_then(|r| match r {
+                        Reply::Limits(v) => Ok(*v),
+                        _ => Err(odd()),
+                    }),
+                    now,
+                );
+                self.limits_loaded();
+            }
             (Job::Access, r) => self.access.set(
                 r.and_then(|r| match r {
                     Reply::Access(a) => Ok(a),
@@ -862,7 +1030,7 @@ impl App {
                 Err(e) => self.log_error = Some(e.message),
             },
             (job, Err(e)) => {
-                if matches!(job, Job::CreateKey(_)) {
+                if matches!(job, Job::CreateKey(_) | Job::UpdateKey { plan: None, .. }) {
                     if let Some(Dialog::NewKey { busy, error, .. }) = &mut self.dialog {
                         *busy = false;
                         *error = Some(sentence(&e.message));
@@ -901,7 +1069,14 @@ impl App {
                 self.keys.loading = true;
                 self.send(Job::Keys);
             }
-            (Job::RevokeKey { .. } | Job::PruneKeys { .. }, Reply::KeyChange(c)) => {
+            (Job::SetLimit { name, .. }, Reply::LimitChange(c)) => {
+                self.toast(sentence(&c.note), Level::Good);
+                self.limit_picks.remove(&name);
+                self.limits.loading = true;
+                self.send(Job::Limits);
+            }
+            (Job::SaveLimits { .. }, Reply::LimitChange(c)) => self.toast(sentence(&c.note), Level::Good),
+            (Job::RevokeKey { .. } | Job::PruneKeys { .. } | Job::UpdateKey { .. }, Reply::KeyChange(c)) => {
                 self.toast(sentence(&c.note), Level::Good);
                 self.keys.loading = true;
                 self.send(Job::Keys);
@@ -966,8 +1141,12 @@ fn odd() -> Error {
 /// A message of the core as a sentence: a capital first, a full stop last.
 pub fn sentence(text: &str) -> String {
     let text = text.trim();
+    // A name that starts it (max-tools, cf-token) keeps its case.
+    let first = text.split_whitespace().next().unwrap_or("");
+    let plain = first.chars().all(char::is_alphabetic);
     let mut out: String = match text.chars().next() {
-        Some(c) => c.to_uppercase().chain(text.chars().skip(1)).collect(),
+        Some(c) if plain => c.to_uppercase().chain(text.chars().skip(1)).collect(),
+        Some(_) => text.to_string(),
         None => return String::new(),
     };
     if !out.ends_with(['.', '!', '?']) {
@@ -985,5 +1164,92 @@ mod tests {
         assert_eq!(sentence("revoked phone (1a2b3c4d)"), "Revoked phone (1a2b3c4d).");
         assert_eq!(sentence("Done."), "Done.");
         assert_eq!(sentence("  "), "");
+        assert_eq!(sentence("max-tools is 64 now"), "max-tools is 64 now.");
+    }
+
+    fn app() -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mg-desktop-app-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("operator.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "state-dir = {}
+keys = {}
+",
+                dir.join("state").display(),
+                dir.join("k.json").display()
+            ),
+        )
+        .unwrap();
+        (App::new(conf, mdshared_ui::theme::LIGHT, Instant::now()), dir)
+    }
+
+    #[test]
+    fn the_edit_dialog_makes_a_key_edit_and_says_what_is_wrong() {
+        let (mut app, dir) = app();
+        assert!(Page::ALL.contains(&Page::Limits));
+        app.set_field_text(FieldId::KeyMaxRuns, "3");
+        app.set_field_text(FieldId::KeyModels, "haiku, sonnet");
+        app.set_field_text(FieldId::KeyExpires, "30");
+        let edit = app.key_edit("abcd1234".into(), [true, false, false, true], 2).unwrap();
+        assert_eq!(edit.max_runs, Some(3));
+        assert_eq!(edit.models, Some(vec!["haiku".to_string(), "sonnet".to_string()]));
+        assert_eq!(edit.routes, Some(vec!["chat".to_string(), "messages".to_string()]));
+        assert_eq!((edit.expires_days, edit.never_expires), (Some(30), false));
+        let never = app.key_edit("abcd1234".into(), [false; 4], 1).unwrap();
+        assert_eq!((never.expires_days, never.never_expires, never.routes), (None, true, None));
+        app.set_field_text(FieldId::KeyExpires, "");
+        assert!(app.key_edit("abcd1234".into(), [false; 4], 2).is_err(), "in days, with no days");
+        app.set_field_text(FieldId::KeyMaxRuns, "0");
+        assert!(app.key_edit("abcd1234".into(), [false; 4], 0).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_limit_is_applied_with_the_value_on_the_page_and_saved_when_there_is_a_file() {
+        let (mut app, dir) = app();
+        let _ = app.take_jobs();
+        let spec = |name: &str| {
+            let s = model_gateway::limits::spec(name).unwrap();
+            model_gateway::panel::LimitInfo {
+                name: s.name.into(),
+                value: model_gateway::limits::value_of(&Default::default(), name).unwrap(),
+                live: true,
+                kind: s.kind,
+                unit: s.unit.into(),
+                min: s.min,
+                max: s.max,
+                options: s.options.iter().map(|o| o.to_string()).collect(),
+                help: s.help.into(),
+                on_command_line: false,
+            }
+        };
+        let view = LimitsView {
+            limits: vec![spec("max-runs"), spec("thinking")],
+            config_file: Some("/srv/gateway.conf".into()),
+            note: None,
+        };
+        app.limits = Loaded { data: Some(view), ..Loaded::default() };
+        app.limits_loaded();
+        assert_eq!(app.field_text(FieldId::Limit(0)), "8", "the field shows the value");
+        assert!(app.saving_limits(), "saved by default when there is a file");
+        app.set_field_text(FieldId::Limit(0), "12");
+        app.activate(Act::LimitApply("max-runs".into()));
+        app.activate(Act::LimitPick("thinking".into(), "always".into()));
+        app.activate(Act::LimitsSaveEach);
+        app.activate(Act::LimitApply("thinking".into()));
+        let jobs: Vec<Job> = app.take_jobs().into_iter().map(|o| o.job).collect();
+        assert!(jobs.contains(&Job::SetLimit { name: "max-runs".into(), value: "12".into(), save: true, plan: None }));
+        assert!(jobs.contains(&Job::SetLimit {
+            name: "thinking".into(),
+            value: "always".into(),
+            save: false,
+            plan: None
+        }));
+        // A new reading keeps what is being typed, and takes what was only shown.
+        app.limits_loaded();
+        assert_eq!(app.field_text(FieldId::Limit(0)), "12");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
