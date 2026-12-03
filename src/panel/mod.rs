@@ -1032,7 +1032,7 @@ impl Gateway {
             let after = words(edit.max_runs, limits.models.as_deref(), limits.routes.as_deref());
             let mut changes = Vec::new();
             if before != after {
-                changes.push(format!("limits {before} -> {after}"));
+                changes.push(format!("its own limits from \"{before}\" to \"{after}\""));
             }
             match (edit.never_expires, edit.expires_days) {
                 (true, _) if k.expires.is_some() => changes.push("it never expires".to_string()),
