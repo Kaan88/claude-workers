@@ -1,0 +1,462 @@
+//! The window: the toolkit's host (`mdshared_ui::host`, one window, its own loop) around the
+//! app. It passes the pointer and the keys to the text fields, the Settings form and the hits of
+//! the last frame; it runs every job of the app on a thread of its own and hands the answer back
+//! as a message, so the window never waits; and every few seconds it asks the app to read the
+//! status again.
+
+use std::path::PathBuf;
+
+use mdshared_ui::chrome::{self, WinButton};
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::host::{App as HostApp, Button, Cx, Event};
+use mdshared_ui::keys::KeyName;
+use mdshared_ui::settings::Outcome;
+use mdshared_ui::submenu::{self, Cascade};
+use mdshared_ui::textfield::{ContextAction, FieldOutcome};
+use mdshared_ui::theme::{DARK, LIGHT};
+use mdshared_ui::{platform, window};
+
+use crate::app::{Act, App, Dialog, FieldId, Page, TICK};
+use crate::settings::BROWSE;
+use crate::work::{self, Done};
+
+const TICK_TIMER: &str = "tick";
+const FORM_SCROLL: &str = "form-scroll";
+
+pub enum Msg {
+    Done(Box<Done>),
+    KeyFile(PathBuf),
+}
+
+pub struct Window {
+    pub app: App,
+    /// The Settings form's edit menu (right click in a text row).
+    menu: Option<Cascade<ContextAction>>,
+    pointer: Option<(f32, f32)>,
+}
+
+impl Window {
+    pub fn new(app: App) -> Window {
+        Window { app, menu: None, pointer: None }
+    }
+
+    /// Starts the jobs the app asked for, each on a thread of its own.
+    fn flush(&mut self, cx: &mut Cx<'_, Msg>) {
+        for o in self.app.take_jobs() {
+            let proxy = cx.proxy();
+            std::thread::spawn(move || {
+                let result = work::run(&o.gateway, &o.job);
+                proxy.send(Msg::Done(Box::new(Done { gen: o.gen, origin: o.origin, job: o.job, result })));
+            });
+        }
+        if let Some(at) = self.app.next_deadline() {
+            cx.wake_at(at);
+        }
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Act> {
+        self.app.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a.clone())
+    }
+
+    fn form_input(&self, cx: &mut Cx<'_, Msg>) {
+        let cursor = self
+            .pointer
+            .filter(|_| self.menu.is_none() && self.app.page == Page::Settings && self.app.dialog.is_none())
+            .and_then(|(x, y)| self.app.settings.form.pointer_cursor_at(x, y));
+        if let Some(c) = cursor {
+            cx.set_cursor(c);
+        }
+        if let Some(at) = self.app.settings.form.text_scroll_deadline() {
+            cx.timer_at(FORM_SCROLL, at);
+        } else {
+            cx.cancel_timer(FORM_SCROLL);
+        }
+    }
+
+    fn form_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
+        match out {
+            Outcome::Changed { .. } => self.app.settings.edited(&self.app.conf),
+            Outcome::Action(BROWSE) => {
+                let proxy = cx.proxy();
+                let start = PathBuf::from(self.app.settings.values().key_file);
+                let start = start.parent().filter(|d| d.is_dir()).map(PathBuf::from).or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".ssh")).filter(|d| d.is_dir())
+                });
+                platform::pick_files_async(start.as_deref(), "Private keys", &["*"], move |files| {
+                    if let Some(f) = files.into_iter().next() {
+                        proxy.send(Msg::KeyFile(f));
+                    }
+                });
+            }
+            Outcome::Action(id) => self.app.settings_action(id),
+            _ => {}
+        }
+    }
+
+    fn menu_result(&mut self, outcome: submenu::Outcome<ContextAction>) -> Outcome {
+        match outcome {
+            submenu::Outcome::Chosen(action) => {
+                self.menu = None;
+                let out = self.app.settings.form.apply_context_action(action);
+                if matches!(out, Outcome::None) {
+                    Outcome::Redraw
+                } else {
+                    out
+                }
+            }
+            submenu::Outcome::Close | submenu::Outcome::Outside => {
+                self.menu = None;
+                Outcome::Redraw
+            }
+            submenu::Outcome::Changed => Outcome::Redraw,
+            _ => Outcome::None,
+        }
+    }
+
+    /// The Settings page's form takes the event when it is its own; true when it did.
+    fn form_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.app.page != Page::Settings || self.app.dialog.is_some() {
+            return false;
+        }
+        let r = self.app.settings_rect;
+        let now = cx.now();
+        let mods = cx.mods();
+        let scale = cx.scale();
+        let inside = |x: f32, y: f32| r.contains(x, y);
+        let out = match event {
+            Event::PointerMove { x, y } => {
+                if let Some(menu) = &mut self.menu {
+                    if menu.pointer(*x, *y, now) {
+                        Outcome::Redraw
+                    } else {
+                        Outcome::None
+                    }
+                } else if inside(*x, *y) {
+                    let Some(gfx) = cx.gfx() else { return false };
+                    let out = self.app.settings.form.pointer_motion((*x, *y), mods, now, gfx);
+                    // The sidebar's hover still has to go.
+                    if self.app.hover.take().is_some() {
+                        cx.request_redraw_all();
+                    }
+                    cx.set_cursor(Cursor::Default);
+                    out
+                } else {
+                    return false;
+                }
+            }
+            Event::Press { x, y, button, clicks } => {
+                if let Some(menu) = &mut self.menu {
+                    if *button == Button::Left {
+                        let out = menu.click(*x, *y);
+                        self.menu_result(out)
+                    } else {
+                        self.menu = None;
+                        Outcome::Redraw
+                    }
+                } else if !inside(*x, *y) {
+                    return false;
+                } else if *button == Button::Right {
+                    self.menu = self
+                        .app
+                        .settings
+                        .form
+                        .context_menu(Some((*x, *y)))
+                        .map(|items| Cascade::at(items.into_iter().map(Into::into).collect(), *x, *y));
+                    Outcome::Redraw
+                } else if *button == Button::Left {
+                    let Some(gfx) = cx.gfx() else { return false };
+                    self.app.settings.form.pointer_press((*x, *y), mods, (*clicks).min(3) as u8, now, gfx, scale)
+                } else {
+                    return false;
+                }
+            }
+            Event::Release { x, y, button: Button::Left } if self.menu.is_none() => {
+                let Some(gfx) = cx.gfx() else { return false };
+                let out = self.app.settings.form.pointer_release((*x, *y), now, gfx);
+                if matches!(out, Outcome::None | Outcome::Unused) && !inside(*x, *y) {
+                    return false;
+                }
+                out
+            }
+            Event::Wheel { dy, .. } if self.menu.is_none() => match self.pointer {
+                // The host says up is positive; the form takes positive towards the end.
+                Some((x, y)) if inside(x, y) && self.app.settings.form.wheel(x, y, -*dy) => Outcome::Redraw,
+                Some((x, y)) if inside(x, y) => Outcome::None,
+                _ => return false,
+            },
+            Event::Key(key) => {
+                let name = key.name.clone().unwrap_or(KeyName::Char('\0'));
+                if let Some(menu) = &mut self.menu {
+                    let out = menu.key(&name);
+                    self.menu_result(out)
+                } else {
+                    let out = self.app.settings.form.key(&name, key.mods, key.text.as_deref());
+                    if matches!(out, Outcome::Unused) {
+                        return false;
+                    }
+                    out
+                }
+            }
+            Event::Text(text) if self.menu.is_none() => {
+                self.app.settings.form.key(&KeyName::Char('\0'), Default::default(), Some(text))
+            }
+            Event::Preedit(preedit) if self.menu.is_none() => {
+                self.app.settings.form.set_preedit(preedit.clone());
+                Outcome::Redraw
+            }
+            _ => return false,
+        };
+        let taken = !matches!(out, Outcome::Unused);
+        self.form_outcome(cx, out);
+        self.form_input(cx);
+        cx.request_redraw_all();
+        taken
+    }
+
+    /// The text field with the keyboard, or the one under a press, takes the event when it is
+    /// its own; true when it did.
+    fn field_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if let Some(id) = self.app.focus {
+            let r = self.app.field_rects.get(&id).copied().unwrap_or_default();
+            if let Some(f) = self.app.fields.get_mut(&id) {
+                let out = f.field.on_event(cx, &mut f.input, r, true, event);
+                if out.taken() {
+                    if out == FieldOutcome::Edited {
+                        cx.request_redraw_all();
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Event::Press { x, y, button, .. } = event {
+            if let Some(Act::Field(id)) = self.hit_at(*x, *y) {
+                let r = self.app.field_rects.get(&id).copied().unwrap_or_default();
+                if let Some(f) = self.app.fields.get_mut(&id) {
+                    let out = f.field.on_event(cx, &mut f.input, r, false, event);
+                    if out.taken() || *button == Button::Left {
+                        self.app.focus = Some(id);
+                        cx.request_redraw_all();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Enter and Escape: a dialog's answers, and Enter in an address field presses its button.
+    fn answer_key(&mut self, key: &KeyName) -> bool {
+        match key {
+            KeyName::Escape if self.app.dialog.is_some() => {
+                if !matches!(self.app.dialog, Some(Dialog::NewKey { busy: true, .. })) {
+                    self.app.close_dialog();
+                }
+                true
+            }
+            KeyName::Escape if self.app.focus.is_some() => {
+                self.app.focus = None;
+                true
+            }
+            KeyName::Enter if self.app.dialog.is_some() => {
+                self.app.activate(Act::DialogYes);
+                true
+            }
+            KeyName::Enter => match self.app.focus {
+                Some(FieldId::BlockAddress) => {
+                    self.app.activate(Act::BlockTyped);
+                    true
+                }
+                Some(FieldId::AllowAddress) => {
+                    self.app.activate(Act::AllowTyped);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
+        self.app.scroll_drag = None;
+        let Some(act) = self.app.pressed.take() else { return };
+        if self.hit_at(x, y) != Some(act.clone()) {
+            return;
+        }
+        match act {
+            Act::Caption(WinButton::Close) => cx.exit(),
+            Act::Caption(WinButton::Max) => cx.toggle_maximize(),
+            Act::Caption(WinButton::Min) => cx.minimize(),
+            Act::Title | Act::Scrollbar | Act::Field(_) => {}
+            act => self.app.activate(act),
+        }
+    }
+}
+
+impl HostApp for Window {
+    type Message = Msg;
+
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.app.now = cx.now();
+        cx.timer_at(TICK_TIMER, cx.now() + TICK);
+        self.flush(cx);
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        self.app.now = cx.now();
+        match &event {
+            Event::Theme { dark } => {
+                self.app.pal = if *dark { DARK } else { LIGHT };
+                cx.set_dark(*dark);
+                cx.request_redraw_all();
+                return;
+            }
+            Event::CloseRequested => {
+                cx.exit();
+                return;
+            }
+            Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => {
+                self.app.pressed = None;
+                self.app.scroll_drag = None;
+                self.app.settings.form.cancel();
+                self.app.settings.form.cancel_text_pointer();
+                self.menu = None;
+                for f in self.app.fields.values_mut() {
+                    f.input.cancel();
+                }
+                cx.request_redraw_all();
+            }
+            Event::PointerMove { x, y } => self.pointer = Some((*x, *y)),
+            Event::PointerLeave => {
+                self.pointer = None;
+                if self.app.hover.take().is_some() {
+                    cx.request_redraw_all();
+                }
+            }
+            _ => {}
+        }
+        if self.form_event(cx, &event) || self.field_event(cx, &event) {
+            self.flush(cx);
+            return;
+        }
+        match event {
+            Event::PointerMove { x, y } => {
+                if let Some((start_y, start)) = self.app.scroll_drag {
+                    self.app.drag_scroll(start_y, start, y);
+                    cx.request_redraw_all();
+                }
+                let hover = self.hit_at(x, y);
+                cx.set_cursor(match &hover {
+                    Some(Act::Field(_)) => Cursor::Text,
+                    _ => Cursor::Default,
+                });
+                if hover != self.app.hover {
+                    self.app.hover = hover;
+                    cx.request_redraw_all();
+                }
+            }
+            Event::Press { x, y, button: Button::Left, clicks } => {
+                let act = self.hit_at(x, y);
+                if self.app.focus.is_some() {
+                    self.app.focus = None;
+                }
+                match &act {
+                    Some(Act::Title) if clicks == 2 => cx.title_double_click(),
+                    Some(Act::Title) => cx.drag_window(),
+                    Some(Act::Scrollbar) => {
+                        self.app.scroll_drag = Some((y, self.app.scroll[self.app.page.index()]));
+                    }
+                    _ => {}
+                }
+                self.app.pressed = act;
+                cx.request_redraw_all();
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                self.release(cx, x, y);
+                cx.request_redraw_all();
+            }
+            Event::Wheel { dy, .. } => {
+                if self.app.dialog.is_none()
+                    && self.app.page != Page::Settings
+                    && self.pointer.is_some_and(|(x, y)| self.app.view.contains(x, y))
+                {
+                    self.app.wheel(dy);
+                    cx.request_redraw_all();
+                }
+            }
+            Event::Key(key) => {
+                if let Some(name) = &key.name {
+                    if self.answer_key(name) {
+                        cx.request_redraw_all();
+                    }
+                }
+            }
+            Event::Wake(_) => {
+                self.app.tick_toasts();
+                cx.request_redraw_all();
+            }
+            Event::Resize { .. } => cx.request_redraw_all(),
+            _ => {}
+        }
+        self.flush(cx);
+    }
+
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        self.app.now = cx.now();
+        if name == TICK_TIMER {
+            self.app.tick();
+            cx.timer_at(TICK_TIMER, cx.now() + TICK);
+            cx.request_redraw_all();
+        } else if name == FORM_SCROLL {
+            let now = cx.now();
+            if let Some(gfx) = cx.gfx() {
+                if self.app.settings.form.tick_text_scroll(now, gfx) {
+                    cx.request_redraw_all();
+                }
+            }
+            self.form_input(cx);
+        } else if let Some(id) = self.app.focus {
+            let r = self.app.field_rects.get(&id).copied().unwrap_or_default();
+            if let Some(f) = self.app.fields.get_mut(&id) {
+                f.field.on_timer(cx, &mut f.input, r, name);
+            }
+        }
+        self.flush(cx);
+    }
+
+    fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        self.app.now = cx.now();
+        match message {
+            Msg::Done(done) => self.app.done(*done),
+            Msg::KeyFile(path) => self.app.key_file_chosen(path),
+        }
+        self.flush(cx);
+        cx.request_redraw_all();
+    }
+
+    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
+        let (w, h) = cx.size();
+        self.app.now = cx.now();
+        self.app.paint(p, w, h, cx.focused(), cx.maximized());
+        let whole = Rect::new(0.0, 0.0, w, h);
+        let pal = self.app.pal;
+        if let Some(id) = self.app.focus {
+            if let Some(f) = self.app.fields.get_mut(&id) {
+                f.input.draw_menu(p, &pal, whole);
+            }
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.draw_in(p, &pal, whole);
+        }
+        // Snap layouts over the maximize button, less the resize band at the top.
+        let mut max = chrome::win_button_rect(w, 1);
+        if !cx.maximized() {
+            max.y += window::EDGE;
+            max.h -= window::EDGE;
+        }
+        cx.set_maximize_button(Some(max));
+        if self.app.page == Page::Settings {
+            self.form_input(cx);
+        }
+    }
+}
