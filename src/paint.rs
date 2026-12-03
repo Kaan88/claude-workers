@@ -26,6 +26,7 @@ pub const MARK: &str = "M4 13.5V8.5a4 4 0 0 1 8 0v5M2 13.5h12M8 13.5v-2.5";
 /// The pages' icons where the toolkit has none: a grid of four tiles, and a key.
 const TILES: &str = "M2.5 2.5h4.5v4.5h-4.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5h-4.5zM9 9h4.5v4.5H9z";
 const KEY: &str = "M1.5 8a3 3 0 1 0 6 0a3 3 0 1 0-6 0zM7.5 8h7M12.5 8v2.5M10.5 8v2";
+const GAUGE: &str = "M2 11.5a6 6 0 0 1 12 0M8 11.5l2.8-3.6M4.2 8.2l.9.6M11.8 8.2l-.9.6M8 5.5v1";
 const RUNS: &str = "M2 4h8M2 8h12M2 12h6M12 2.5l2 1.5-2 1.5";
 
 pub fn page_icon(page: Page) -> &'static str {
@@ -35,6 +36,7 @@ pub fn page_icon(page: Page) -> &'static str {
         Page::Keys => KEY,
         Page::Usage => glyph::TABLE,
         Page::Access => glyph::GLOBE,
+        Page::Limits => GAUGE,
         Page::Log => glyph::DOC,
         Page::Settings => glyph::SLIDERS,
     }
@@ -278,18 +280,22 @@ impl App {
                 }
                 (title.clone(), bh, yes.clone(), Kind::Destructive, true)
             }
-            Dialog::NewKey { error, busy, .. } => {
+            Dialog::NewKey { edit, error, busy, .. } => {
                 let mut bh = 4.0 * 62.0 + 26.0 + 30.0 + 8.0;
+                if edit.is_some() {
+                    // The line under the title, two fields and the expiry instead of four fields.
+                    bh = p.paragraph_height(Face::Ui, 12.5, inner, EDIT_TEXT) + 10.0 + 3.0 * 62.0 + 26.0 + 30.0 + 8.0;
+                }
                 if let Some(e) = error {
                     bh += 10.0 + p.paragraph_height(Face::Ui, 13.0, inner, e);
                 }
-                (
-                    "New key".into(),
-                    bh,
-                    if *busy { "Making it ...".into() } else { "Make the key".into() },
-                    Kind::Primary,
-                    !busy,
-                )
+                let (title, yes) = match (edit, busy) {
+                    (None, false) => ("New key".to_string(), "Make the key"),
+                    (None, true) => ("New key".to_string(), "Making it ..."),
+                    (Some((_, label)), false) => (format!("Edit the key {label}"), "Save the limits"),
+                    (Some((_, label)), true) => (format!("Edit the key {label}"), "Asking ..."),
+                };
+                (title, bh, yes.into(), Kind::Primary, !busy)
             }
             Dialog::Secret { made, .. } => {
                 let bh = p.paragraph_height(Face::Ui, 13.5, inner, SECRET_TEXT)
@@ -331,6 +337,37 @@ impl App {
                     );
                     y += 20.0;
                     self.paint_field(ui, p, FieldId::RotateDays, Rect::new(x, y, 220.0, 32.0), focused);
+                }
+            }
+            Dialog::NewKey { edit: Some(_), routes, expiry, error, .. } => {
+                y += ui::para(p, x, y, inner, EDIT_TEXT, 12.5, pal.muted) + 10.0;
+                for (id, label, help) in [
+                    (FieldId::KeyMaxRuns, "Runs at once", "Empty: the gateway's default. 1 to 1024."),
+                    (FieldId::KeyModels, "Models", "Empty: every model. Or names with commas: haiku,sonnet"),
+                ] {
+                    p.text(Face::Semibold, 12.5, x, y + 8.0, label, pal.text, 180.0);
+                    p.text(Face::Ui, 12.0, x + 150.0, y + 8.0, help, pal.muted, inner - 150.0);
+                    self.paint_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
+                    y += 62.0;
+                }
+                p.text(Face::Semibold, 12.5, x, y + 8.0, "Expiry", pal.text, 180.0);
+                let sel = ui.selector(p, x, y + 22.0, &["Keep it", "Never", "In days"], *expiry, Act::Expiry);
+                if *expiry == 2 {
+                    let fx = sel.right() + 12.0;
+                    self.paint_field(ui, p, FieldId::KeyExpires, Rect::new(fx, y + 20.0, 120.0, 32.0), focused);
+                    p.text(Face::Ui, 12.0, fx + 128.0, y + 36.0, "days from now", pal.muted, 120.0);
+                }
+                y += 62.0;
+                p.text(Face::Semibold, 12.5, x, y + 8.0, "Routes (none ticked: all)", pal.text, inner);
+                y += 26.0;
+                let mut rx = x - 6.0;
+                for (i, route) in ROUTES.iter().enumerate() {
+                    rx += ui.checkbox(p, rx, y, route, routes[i], Some(Act::Route(i))).w + 10.0;
+                }
+                y += 38.0;
+                if let Some(e) = error {
+                    y += 10.0;
+                    ui::para(p, x, y, inner, e, 13.0, ink(&pal, Level::Bad));
                 }
             }
             Dialog::NewKey { routes, error, .. } => {
@@ -395,6 +432,8 @@ impl App {
         }
     }
 }
+
+const EDIT_TEXT: &str = "From the key's next request on; runs it started keep theirs. The key, its label and id stay.";
 
 const SECRET_TEXT: &str =
     "Give this key to the client now. It is shown only this once and cannot be shown again: the gateway keeps only a hash of it.";
