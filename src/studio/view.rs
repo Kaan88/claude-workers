@@ -81,7 +81,9 @@ impl View<'_, '_> {
 impl App {
     pub fn paint_studio_page(&mut self, ui: &mut Ui, p: &mut Painter, r: Rect, focused: bool) -> f32 {
         let mut view = View { ui, p, x: r.x, y: r.y, w: r.w, focused };
-        if self.studio.draft.is_none() {
+        if self.page == Page::Bridge {
+            self.paint_bridge(&mut view);
+        } else if self.studio.draft.is_none() {
             view.head(self.page.label(), "", &[]);
             if let Some(error) = &self.studio.error {
                 view.notice(error, Level::Bad, Some(("Try again", Action::Load)));
