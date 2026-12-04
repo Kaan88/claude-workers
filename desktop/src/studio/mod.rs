@@ -1,4 +1,5 @@
 //! Native pages for OpenCode and Claude Workers. Document and runtime operations live in local.
+mod agents;
 mod models;
 mod view;
 
@@ -6,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mdshared_ui::controls::field::FramedField;
+use mdshared_ui::textarea::{Area, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use serde_json::{json, Value};
 
@@ -25,6 +27,15 @@ pub enum Reply {
 pub enum Action {
     Load,
     DefaultModel,
+    DefaultAgent,
+    Agent(Option<String>, Option<String>),
+    SelectAgent(String),
+    ToggleAgent(String),
+    DeleteAgent(String),
+    AgentMenu(String),
+    OfferAgent(String),
+    OpenAgentWorker(String),
+    ImportAgents,
     FilterClear,
     Collapse(String),
     Provider(Option<String>),
@@ -39,6 +50,7 @@ pub enum Action {
     Pick(usize),
     Toggle(u16),
     Mark(usize),
+    MarkAll(bool),
     Submit,
     Back,
 }
@@ -70,6 +82,8 @@ struct Picker {
 
 enum PickTarget {
     DefaultModel,
+    DefaultAgent,
+    OpenWorker,
     Field(u16),
 }
 
@@ -78,6 +92,7 @@ enum Row {
     Text(String),
     Heading(String),
     Input(&'static str, u16),
+    Area(&'static str, u16, f32),
     Choice(&'static str, u16, Vec<Choice>),
     Toggle(&'static str, u16),
     Check(String, usize),
@@ -92,6 +107,9 @@ enum Edit {
     Delete(String, Option<String>),
     Sync(String),
     Twin(String, String),
+    Agent(Option<String>, bool),
+    DeleteAgent(String),
+    ImportAgents,
 }
 
 struct Form {
@@ -135,6 +153,9 @@ pub struct Studio {
     pub draft: Option<LocalDraft>,
     pub schema: Option<Arc<ConfigSchema>>,
     pub catalog: Vec<CatalogModel>,
+    pub agent: Option<String>,
+    pub worker: Option<String>,
+    import_agents: Vec<local::ImportCandidate>,
     catalog_error: Option<String>,
     catalog_started: bool,
     opening: bool,
@@ -148,6 +169,9 @@ pub struct Studio {
     picker: Option<Picker>,
     pub modal_view: mdshared_ui::gfx::Rect,
     pub modal_max_scroll: f32,
+    pub areas: BTreeMap<u16, TextArea>,
+    pub area_rects: BTreeMap<u16, Area>,
+    pub area_focus: Option<u16>,
 }
 
 pub fn is_local_page(page: Page) -> bool {
@@ -211,6 +235,7 @@ impl App {
 
     pub fn local_nav(&mut self) {
         self.fields.remove(&FieldId::Studio(FILTER));
+        self.studio.area_focus = None;
     }
 
     fn config(&self) -> &Value {
@@ -228,6 +253,14 @@ impl App {
         self.field_text(FieldId::Studio(n))
     }
 
+    fn form_area(&mut self, n: u16, text: &str) {
+        self.studio.areas.insert(n, TextArea::with_text(text));
+    }
+
+    fn area_text(&self, n: u16) -> &str {
+        self.studio.areas.get(&n).map_or("", TextArea::text)
+    }
+
     fn open_form(&mut self, form: Form) {
         self.studio.form = Some(form);
         self.studio.picker = None;
@@ -236,6 +269,8 @@ impl App {
     }
 
     fn begin_form(&mut self) {
+        self.studio.areas.retain(|n, _| *n < FIRST_FORM_FIELD);
+        self.studio.area_focus = None;
         self.fields.retain(|id, _| !matches!(id, FieldId::Studio(n) if *n >= FIRST_FORM_FIELD));
     }
 
@@ -262,6 +297,7 @@ impl App {
     }
 
     fn open_picker(&mut self, title: impl Into<String>, choices: Vec<Choice>, destination: PickTarget) {
+        self.studio.area_focus = None;
         self.form_input(PICK_FILTER, "", false);
         self.studio.picker = Some(Picker { title: title.into(), choices, destination, scroll: 0.0 });
         self.dialog = Some(Dialog::Local);
@@ -344,6 +380,7 @@ impl App {
                     }
                 }
                 self.refresh_model_form();
+                self.refresh_agent_form();
                 Ok(())
             }
             Action::Mark(i) => {
@@ -355,6 +392,28 @@ impl App {
                 self.refresh_model_form();
                 Ok(())
             }
+            Action::MarkAll(on) => {
+                if let Some(form) = &mut self.studio.form {
+                    form.marked = form
+                        .rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            Row::Check(_, index) if on => Some(*index),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                Ok(())
+            }
+            action @ (Action::DefaultAgent
+            | Action::Agent(..)
+            | Action::SelectAgent(_)
+            | Action::ToggleAgent(_)
+            | Action::DeleteAgent(_)
+            | Action::AgentMenu(_)
+            | Action::OfferAgent(_)
+            | Action::OpenAgentWorker(_)
+            | Action::ImportAgents) => self.agent_action(action),
             action => self.models_action(action),
         };
         if let Err(err) = result {
@@ -374,6 +433,16 @@ impl App {
         };
         self.focus = None;
         match picker.destination {
+            PickTarget::DefaultAgent => {
+                let d = self.draft_mut()?;
+                local::set_default_agent(d.opencode_mut(), (!choice.value.is_empty()).then_some(&choice.value));
+                self.close_studio_dialog();
+            }
+            PickTarget::OpenWorker => {
+                self.studio.worker = Some(choice.value.clone());
+                self.close_studio_dialog();
+                self.show(Page::Workers);
+            }
             PickTarget::DefaultModel => {
                 let draft = self.studio.draft.as_mut().ok_or("Load OpenCode configuration first.")?;
                 local::set_default_model(draft.opencode_mut(), &local::ModelRef::parse(&json!(choice.value)));
@@ -396,7 +465,11 @@ impl App {
             self.studio.form = Some(form);
             return Ok(());
         }
-        match self.submit_model_form(&form) {
+        let result = match form.edit {
+            Edit::Agent(..) | Edit::DeleteAgent(_) | Edit::ImportAgents => self.submit_agent_form(&form),
+            _ => self.submit_model_form(&form),
+        };
+        match result {
             Ok(()) => self.close_studio_dialog(),
             Err(err) => {
                 self.studio.form = Some(form);

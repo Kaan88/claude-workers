@@ -125,6 +125,7 @@ pub enum FieldId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Studio(crate::studio::Action),
+    StudioArea(u16),
     Nav(Page),
     Find,
     ActivitySource(usize),
@@ -825,6 +826,7 @@ impl App {
                 }
             }
             Act::Caption(_)
+            | Act::StudioArea(_)
             | Act::Title
             | Act::Field(_)
             | Act::Scrollbar

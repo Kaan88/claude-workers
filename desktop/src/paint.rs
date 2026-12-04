@@ -145,6 +145,7 @@ impl App {
         p.fill(whole, pal.title);
         let mut ui = Ui::new(pal, self.hover.clone(), self.pressed.clone(), whole);
         self.field_rects.clear();
+        self.studio.area_rects.clear();
         ui.hit(Rect::new(0.0, 0.0, w, TITLE_H), Act::Title);
         title_bar(&mut ui, p, w, maximized, &self.title_chips());
         self.paint_sidebar(&mut ui, p, h);
@@ -171,6 +172,7 @@ impl App {
             overlay::draw_backdrop(p, &pal, w, h);
             ui.clip = whole;
             self.field_rects.clear();
+            self.studio.area_rects.clear();
             if matches!(self.dialog, Some(Dialog::Local)) {
                 self.paint_studio_dialog(&mut ui, p, w, h, focused);
             } else {

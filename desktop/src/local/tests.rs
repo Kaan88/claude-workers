@@ -10,6 +10,21 @@ fn check(value: &Value) {
 }
 
 #[test]
+fn agent_offer_is_atomic_and_keeps_other_workers() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(home, home)).unwrap();
+    let mut agent = json!({"model":"local/sol","mode":"subagent"});
+    assert!(put_agent(&mut draft, None, "review", agent.clone(), Some(("reviewer", true))).is_err());
+    assert!(draft.opencode()["agents"].get("review").is_none());
+    set_edit_policy(&mut agent, EditPolicy::Deny);
+    put_agent(&mut draft, None, "review", agent.clone(), Some(("reviewer", true))).unwrap();
+    put_agent(&mut draft, Some("review"), "renamed", agent, None).unwrap();
+    assert_eq!(draft.workers()["workers"]["reviewer"]["agent"], "renamed");
+    assert_eq!(effective_default_worker(draft.workers()), Some("deepseek-flash"));
+}
+
+#[test]
 fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
     let write = |config: &mut Value| {
         write_gateway_provider(

@@ -21,6 +21,7 @@
 //! URLs with queries and carry no configured headers. Gateway differences redact keys and URL credentials.
 //! The bundled schemas are verbatim Studio snapshots, embedded with `include_str!`.
 
+mod agent_edits;
 mod catalog;
 mod config;
 mod discovery;
@@ -33,6 +34,7 @@ mod runtime;
 mod schema;
 mod workers;
 
+pub use agent_edits::*;
 pub use catalog::*;
 pub use config::*;
 pub use discovery::*;

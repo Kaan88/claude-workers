@@ -254,6 +254,7 @@ impl Window {
                     let out = f.field.on_event(cx, &mut f.input, r, false, event);
                     if out.taken() || *button == Button::Left {
                         self.app.focus = Some(id);
+                        self.app.studio.area_focus = None;
                         cx.request_redraw_all();
                         return true;
                     }
@@ -261,6 +262,27 @@ impl Window {
             }
         }
         false
+    }
+
+    fn area_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let area = self.pointer.and_then(|(x, y)| match self.hit_at(x, y) {
+            Some(Act::StudioArea(n)) => Some(n),
+            _ => None,
+        });
+        if matches!(event, Event::Press { .. }) {
+            self.app.studio.area_focus = area;
+            if area.is_some() {
+                self.app.focus = None;
+            }
+        }
+        let Some(n) = self.app.studio.area_focus.or(area) else { return false };
+        let Some(&rect) = self.app.studio.area_rects.get(&n) else { return false };
+        let Some(text) = self.app.studio.areas.get_mut(&n) else { return false };
+        let outcome = text.on_event(cx, rect, self.app.studio.area_focus == Some(n), event);
+        if outcome.redraw() {
+            cx.request_redraw_all();
+        }
+        outcome.taken()
     }
 
     /// Enter and Escape: a dialog's answers, and Enter in an address field presses its button.
@@ -446,6 +468,7 @@ impl Window {
             Act::Title
             | Act::Scrollbar
             | Act::RailScrollbar
+            | Act::StudioArea(_)
             | Act::Field(_)
             | Act::SetupText(_)
             | Act::SetupOutputScroll(_)
@@ -525,6 +548,7 @@ impl HostApp for Window {
         if self.find_event(cx, &event)
             || self.form_event(cx, &event)
             || self.setup_text_event(cx, &event)
+            || self.area_event(cx, &event)
             || self.field_event(cx, &event)
         {
             self.flush(cx);
@@ -542,7 +566,7 @@ impl HostApp for Window {
                 }
                 let hover = self.hit_at(x, y);
                 cx.set_cursor(match &hover {
-                    Some(Act::Field(_) | Act::SetupText(_)) => Cursor::Text,
+                    Some(Act::Field(_) | Act::SetupText(_) | Act::StudioArea(_)) => Cursor::Text,
                     _ => Cursor::Default,
                 });
                 if hover != self.app.hover {
@@ -644,6 +668,10 @@ impl HostApp for Window {
                 }
             }
             self.form_input(cx);
+        } else if let Some(n) = self.app.studio.area_focus {
+            if let (Some(area), Some(text)) = (self.app.studio.area_rects.get(&n), self.app.studio.areas.get_mut(&n)) {
+                text.on_timer(cx, *area, name);
+            }
         } else if let Some(id) = self.app.focus {
             let r = self.app.field_rects.get(&id).copied().unwrap_or_default();
             if let Some(f) = self.app.fields.get_mut(&id) {
