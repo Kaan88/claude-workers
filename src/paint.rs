@@ -150,13 +150,18 @@ impl App {
         title_bar(&mut ui, p, w, maximized, &self.title_chips());
         self.paint_sidebar(&mut ui, p, h);
 
-        let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H).max(0.0));
+        let bar_h = if self.show_local_bar() { 58.0 } else { 0.0 };
+        let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H - bar_h).max(0.0));
         self.view = view;
         page_surface(&ui, p, view);
         if self.page == Page::Settings {
             self.paint_settings(&mut ui, p, view, focused);
         } else {
             self.paint_scrolled(&mut ui, p, view, focused);
+        }
+        if bar_h > 0.0 {
+            ui.clip = whole;
+            self.paint_local_bar(&mut ui, p, Rect::new(view.x, view.bottom(), view.w, bar_h));
         }
 
         if self.dialog.is_none() && self.find.is_none() {

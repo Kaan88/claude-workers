@@ -611,6 +611,7 @@ fn is_magic(value: &Value) -> bool {
     name.strip_prefix(MAGIC_PACKAGE).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('@'))
 }
 
+#[derive(Clone)]
 pub(super) struct MagicPlugin {
     key: &'static str,
     index: usize,

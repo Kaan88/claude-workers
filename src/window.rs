@@ -462,7 +462,11 @@ impl Window {
             return;
         }
         match act {
-            Act::Caption(WinButton::Close) => cx.exit(),
+            Act::Caption(WinButton::Close) => {
+                if self.app.request_local_exit() {
+                    cx.exit();
+                }
+            }
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
             Act::Title
@@ -497,7 +501,11 @@ impl HostApp for Window {
                 return;
             }
             Event::CloseRequested => {
-                cx.exit();
+                if self.app.request_local_exit() {
+                    cx.exit();
+                } else {
+                    cx.request_redraw_all();
+                }
                 return;
             }
             Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => {
@@ -528,6 +536,15 @@ impl HostApp for Window {
             _ => {}
         }
         if let Event::Key(key) = &event {
+            if key.name == Some(KeyName::Char('s'))
+                && key.mods.ctrl
+                && !key.mods.alt
+                && self.app.review_local_shortcut()
+            {
+                self.flush(cx);
+                cx.request_redraw_all();
+                return;
+            }
             if key.name == Some(KeyName::Char('k'))
                 && key.mods.ctrl
                 && !key.mods.alt
@@ -688,6 +705,9 @@ impl HostApp for Window {
             Msg::Local(reply) => self.app.local_done(*reply),
             Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
+        }
+        if self.app.take_local_exit() {
+            cx.exit();
         }
         self.flush(cx);
         cx.request_redraw_all();

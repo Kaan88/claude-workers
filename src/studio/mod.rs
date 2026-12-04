@@ -3,6 +3,7 @@ mod agents;
 mod bridge;
 mod configuration;
 mod models;
+mod save;
 mod view;
 mod workers;
 
@@ -31,11 +32,20 @@ pub enum Reply {
     AuthChanged(Result<(), String>, bool),
     Bridge(local::BridgeStatus),
     SetupBridge(Result<String, String>),
+    Disk(u64, Result<Option<LocalDraft>, String>),
+    Preflight(u64, Result<(), local::SaveError>),
+    Saved(LocalDraft, Result<local::SaveReport, local::SaveError>),
+    Discarded(Result<LocalDraft, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Load,
+    ReviewSave,
+    DiscardDraft,
+    CompareDisk,
+    ExitSave,
+    ExitDiscard,
     DefaultModel,
     DefaultAgent,
     Agent(Option<String>, Option<String>),
@@ -141,10 +151,14 @@ enum Row {
     Toggle(&'static str, u16),
     Check(String, usize),
     Buttons(Vec<(&'static str, Action)>),
+    Changes(Vec<local::FieldDifference>),
 }
 
 #[derive(Clone)]
 enum Edit {
+    ReviewSave,
+    DiscardDraft,
+    Rebase,
     Provider(Option<String>),
     ProviderMenu,
     Model(String, Option<String>),
@@ -172,6 +186,7 @@ struct Form {
     edit: Edit,
     rows: Vec<Row>,
     yes: &'static str,
+    allowed: bool,
     required: Vec<u16>,
     marked: BTreeSet<usize>,
     flags: BTreeSet<u16>,
@@ -186,6 +201,7 @@ impl Form {
             edit,
             rows,
             yes,
+            allowed: true,
             required: vec![],
             marked: BTreeSet::new(),
             flags: BTreeSet::new(),
@@ -243,6 +259,15 @@ pub struct Studio {
     pub areas: BTreeMap<u16, TextArea>,
     pub area_rects: BTreeMap<u16, Area>,
     pub area_focus: Option<u16>,
+    save_busy: bool,
+    preview_gen: u64,
+    disk_gen: u64,
+    watching: bool,
+    external: Option<LocalDraft>,
+    rebase_snapshot: Option<LocalDraft>,
+    external_error: Option<String>,
+    exit_after_save: bool,
+    exit_ready: bool,
 }
 
 pub fn is_local_page(page: Page) -> bool {
@@ -345,6 +370,10 @@ impl App {
                 }
             }
             Reply::Bridge(status) => self.bridge_done(status),
+            Reply::Disk(generation, result) => self.disk_done(generation, result),
+            Reply::Preflight(generation, result) => self.preflight_done(generation, result),
+            Reply::Saved(draft, result) => self.save_done(draft, result),
+            Reply::Discarded(result) => self.discard_done(result),
             Reply::SetupBridge(result) => match result {
                 Ok(message) => {
                     self.studio.bridge_started = true;
@@ -397,6 +426,9 @@ impl App {
     }
 
     pub fn close_studio_dialog(&mut self) {
+        if self.studio.save_busy {
+            return;
+        }
         if self.studio.picker.take().is_some() && self.studio.form.is_some() {
             self.focus = None;
             return;
@@ -460,11 +492,17 @@ impl App {
 
     pub fn studio_action(&mut self, action: Action) {
         let result = match action {
+            action @ (Action::ReviewSave | Action::DiscardDraft | Action::CompareDisk) => self.save_action(action),
+            Action::ExitSave => self.review_for_exit(true),
+            Action::ExitDiscard => self.review_for_exit(false),
             Action::Load => {
                 self.open_local();
                 Ok(())
             }
             Action::Back => {
+                if self.studio.picker.is_none() && !self.studio.save_busy {
+                    self.studio.exit_after_save = false;
+                }
                 self.close_studio_dialog();
                 Ok(())
             }
@@ -623,11 +661,12 @@ impl App {
             return Ok(());
         }
         let Some(form) = self.studio.form.take() else { return Ok(()) };
-        if form.yes.is_empty() || form.required.iter().any(|n| self.input(*n).is_empty()) {
+        if form.yes.is_empty() || !form.allowed || form.required.iter().any(|n| self.input(*n).is_empty()) {
             self.studio.form = Some(form);
             return Ok(());
         }
         let result = match form.edit {
+            Edit::ReviewSave | Edit::DiscardDraft | Edit::Rebase => self.submit_save_form(&form),
             Edit::Agent(..) | Edit::DeleteAgent(_) | Edit::ImportAgents => self.submit_agent_form(&form),
             Edit::SchemaValue(_)
             | Edit::SchemaAdd(_)
@@ -645,6 +684,10 @@ impl App {
             _ => self.submit_model_form(&form),
         };
         match result {
+            Ok(()) if self.studio.save_busy => {
+                self.studio.form =
+                    Some(Form::new("Saving local changes", Edit::ProviderMenu, "", vec![Row::Text("Working…".into())]));
+            }
             Ok(()) => self.close_studio_dialog(),
             Err(err) => {
                 self.studio.form = Some(form);

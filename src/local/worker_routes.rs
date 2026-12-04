@@ -27,8 +27,7 @@ pub fn resolve_worker_route(config: &Value, worker: &Value, gateway: Option<&str
     }
     let name = text(&worker["agent"]);
     let agent = &config["agents"][name];
-    let mut route = WorkerRoute::default();
-    route.problem = if worker["disabled"] == true {
+    let problem = if worker["disabled"] == true {
         Some("The worker is disabled.".into())
     } else if !agent.is_object() && !BUILTIN_AGENTS.contains(&name) {
         Some(format!("OpenCode agent {name} is missing."))
@@ -44,7 +43,7 @@ pub fn resolve_worker_route(config: &Value, worker: &Value, gateway: Option<&str
     let p = &config["providers"][&target.provider];
     let endpoint = p["settings"]["baseURL"].as_str();
     let gateway = endpoint.zip(gateway).is_some_and(|(url, gw)| super::same_endpoint(url, gw));
-    route.account = if gateway {
+    let account = if gateway {
         if target.model.starts_with("gpt-") {
             "Server Codex".into()
         } else {
@@ -58,15 +57,15 @@ pub fn resolve_worker_route(config: &Value, worker: &Value, gateway: Option<&str
         target.provider.clone()
     };
     let model_label = target.base();
-    route.model = if model_label.is_empty() { "OpenCode default".into() } else { model_label };
-    route.effort = if !effort.is_empty() {
+    let model = if model_label.is_empty() { "OpenCode default".into() } else { model_label };
+    let effort = if !effort.is_empty() {
         effort.into()
     } else if !target.variant.is_empty() {
         target.variant
     } else {
         "Agent default".into()
     };
-    route
+    WorkerRoute { model, effort, account, problem }
 }
 
 pub fn put_worker(file: &mut Value, previous: Option<&str>, name: &str, worker: Value) -> Result<(), String> {

@@ -101,6 +101,7 @@ impl App {
         } else {
             view.head(self.page.label(), "", &[]);
         }
+        self.show_external_notice(&mut view);
         view.y
     }
 
@@ -185,7 +186,7 @@ impl App {
                 v.text(error, Level::Bad);
             }
             yes = form.yes;
-            enabled = form.required.iter().all(|n| !self.input(*n).is_empty());
+            enabled = form.allowed && form.required.iter().all(|n| !self.input(*n).is_empty());
         }
         v.p.restore(clip);
         v.ui.clip = Rect::new(0.0, 0.0, w, h);
@@ -195,7 +196,7 @@ impl App {
         let fy = footer.cy() - button::HEIGHT / 2.0;
         let cancel = if yes.is_empty() { "Close" } else { "Cancel" };
         if yes.is_empty() {
-            v.right_buttons(fy, &[(cancel, Kind::Secondary, Some(Action::Back))]);
+            v.right_buttons(fy, &[(cancel, Kind::Secondary, (!self.studio.save_busy).then_some(Action::Back))]);
         } else {
             v.right_buttons(
                 fy,
@@ -301,6 +302,28 @@ impl App {
                     buttons.iter().map(|(label, act)| (*label, Kind::Secondary, Some(act.clone()))).collect();
                 view.draw_buttons(view.x, y, &buttons);
             }
+            Row::Changes(changes) => {
+                let cols = [ui::Col::new("Field", 1.45), ui::Col::new("On disk", 1.0), ui::Col::new("Proposed", 1.0)];
+                ui::table(
+                    view.ui,
+                    view.p,
+                    view.x,
+                    y,
+                    view.w,
+                    &cols,
+                    changes
+                        .iter()
+                        .map(|c| {
+                            vec![
+                                ui::Cell::Mono(c.path.clone()),
+                                ui::Cell::Text(c.disk.clone()),
+                                ui::Cell::Text(c.proposed.clone()),
+                            ]
+                        })
+                        .collect(),
+                    "",
+                );
+            }
         }
         view.y = y + row_height(view.p, view.w, row);
     }
@@ -326,6 +349,7 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         Row::Heading(_) => 30.0,
         Row::Check(..) => 32.0,
         Row::Area(_, _, h) => h + 10.0,
+        Row::Changes(changes) => 44.0 + changes.len() as f32 * ui::ROW_H,
         _ => 42.0,
     }
 }
