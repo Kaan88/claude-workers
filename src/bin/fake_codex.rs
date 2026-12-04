@@ -9,8 +9,8 @@
 //! `bearer_token_env_var`. A tool call is in its output only as an item that shares no id with
 //! the MCP request.
 //!
-//! What it does is scripted, as fake-claude is. The script is `$CODEX_HOME/script.json` (the
-//! gateway passes `CODEX_HOME` on, as the real CLI needs it to find its login):
+//! What it does is scripted, as fake-claude is. The test harness points `XDG_DATA_HOME` at
+//! `script.json` and the test records so a private `CODEX_HOME` can be used for Images runs:
 //!
 //! ```json
 //! {"scenarios": [{"when": "text in the prompt", "steps": [
@@ -25,11 +25,12 @@
 //!     {"image": "png"},          // a generated image: a file in the thread's folder under
 //!                                // $CODEX_HOME/generated_images ("png", "jpeg", or "text" for
 //!                                // a file that is no image, or "fixture" to copy generated-fixture.png
-//!                                // from CODEX_HOME); {"image": "png", "bytes": n} pads it
+//!                                // from XDG_DATA_HOME); {"image": "png", "bytes": n} pads it
 //!     {"notice": "words"},       // an item of type error, which is no failure
 //!     {"dropped": "words"},      // a top-level error line, which is none either
 //!     {"sleep_ms": 100}, {"hang_ms": 30000},
 //!     {"item": {...}},           // an item.completed with the supplied item
+//!     {"rollout": [rows]},       // rollout JSONL records (after_turn writes them after stdout turn.completed)
 //!     {"error": "message"},      // turn.failed (also accepts an error object), then exit code 1
 //!     {"exit": 3}
 //! ]}]}
@@ -37,7 +38,7 @@
 //!
 //! Each run writes what it saw (arguments, environment names, prompt, system prompt file, the
 //! model catalog file, the image files it was given, the MCP secret, the results) to
-//! `$CODEX_HOME/run-<pid>.json` for the tests to check.
+//! `$XDG_DATA_HOME/run-<pid>.json` for the tests to check.
 //!
 //! `debug models` prints a model catalog as codex-cli 0.173.0 does: `$CODEX_HOME/catalog.json`
 //! as it is when there is one, else a catalog whose models have a `multi_agent_version` and an
@@ -70,6 +71,10 @@ fn main() -> ExitCode {
     if args == ["debug", "models"] {
         return catalog(&home);
     }
+    let fixtures = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.join("script.json").is_file())
+        .unwrap_or_else(|| home.clone());
     // `exec -`: the prompt is standard input.
     if args.first().map(String::as_str) != Some("exec") || args.get(1).map(String::as_str) != Some("-") {
         return ExitCode::from(7);
@@ -78,7 +83,7 @@ fn main() -> ExitCode {
     if std::io::stdin().read_to_string(&mut prompt).is_err() {
         return ExitCode::from(4);
     }
-    let script: Value = std::fs::read_to_string(home.join("script.json"))
+    let script: Value = std::fs::read_to_string(fixtures.join("script.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
@@ -119,6 +124,7 @@ fn main() -> ExitCode {
         "cwd_is_work": cwd.is_some() && cwd == work,
         "work_entries": work_entries,
         "thread": thread,
+        "codex_home": home,
         "calls": [],
     });
 
@@ -141,7 +147,7 @@ fn main() -> ExitCode {
             .unwrap_or_default();
         record["tools"] = json!(names);
     }
-    save(&home, &record);
+    save(&fixtures, &record);
 
     let out = Mutex::new(std::io::stdout());
     let line = |v: Value| {
@@ -152,6 +158,7 @@ fn main() -> ExitCode {
     };
     line(json!({"type": "thread.started", "thread_id": thread}));
     line(json!({"type": "turn.started"}));
+    let mut late_rollout = None;
     let mut item = 0u64;
     let mut message = |text: &str| {
         line(json!({"type": "item.completed", "item": {"id": format!("item_{item}"), "type": "agent_message",
@@ -229,7 +236,7 @@ fn main() -> ExitCode {
                     list.push(answer);
                 }
             }
-            save(&home, &record);
+            save(&fixtures, &record);
         } else if let Some(kind) = step["image"].as_str() {
             // Where Codex puts what its model generates: a folder of the thread, nothing in
             // the output.
@@ -238,7 +245,7 @@ fn main() -> ExitCode {
             let mut bytes = match kind {
                 "jpeg" => JPEG.to_vec(),
                 "text" => b"this is no image".to_vec(),
-                "fixture" => std::fs::read(home.join("generated-fixture.png")).unwrap_or_default(),
+                "fixture" => std::fs::read(fixtures.join("generated-fixture.png")).unwrap_or_default(),
                 _ => PNG.to_vec(),
             };
             if let Some(n) = step["bytes"].as_u64() {
@@ -247,7 +254,16 @@ fn main() -> ExitCode {
             generated += 1;
             let _ = std::fs::write(dir.join(format!("exec-{generated:02}.{kind}")), bytes);
             record["generated_dir"] = json!(dir.to_string_lossy());
-            save(&home, &record);
+            save(&fixtures, &record);
+        } else if let Some(rows) = step["rollout"].as_array() {
+            if !args.iter().any(|arg| arg == "--ephemeral") {
+                if step["after_turn"].as_bool() == Some(true) {
+                    late_rollout = Some(rows.clone());
+                } else {
+                    record["rollout"] = json!(write_rollout(&home, &thread, rows));
+                    save(&fixtures, &record);
+                }
+            }
         } else if let Some(words) = step["notice"].as_str() {
             line(json!({"type": "item.completed", "item": {"id": "item_n", "type": "error", "message": words}}));
         } else if step["item"].is_object() {
@@ -270,7 +286,23 @@ fn main() -> ExitCode {
     // The whole turn's usage, the cached tokens counted inside the input as Codex does.
     line(json!({"type": "turn.completed", "usage": {"input_tokens": 3420, "cached_input_tokens": 3400,
         "cache_write_input_tokens": 0, "output_tokens": 9, "reasoning_output_tokens": 4}}));
+    if let Some(rows) = late_rollout {
+        std::thread::sleep(Duration::from_millis(100));
+        record["rollout"] = json!(write_rollout(&home, &thread, &rows));
+        save(&fixtures, &record);
+    }
     ExitCode::SUCCESS
+}
+
+fn write_rollout(home: &Path, thread: &str, records: &[Value]) -> PathBuf {
+    let directory = home.join("sessions/2026/12/05");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("rollout-2026-12-05T13-37-00-{thread}.jsonl"));
+    let mut file = std::fs::File::create(&path).unwrap();
+    for record in records {
+        writeln!(file, "{record}").unwrap();
+    }
+    path
 }
 
 /// `codex debug models`.

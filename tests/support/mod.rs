@@ -52,7 +52,8 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
     cmd.args(["--port", "0", "--claude", env!("CARGO_BIN_EXE_fake-claude")])
         .args(args)
         .env("CLAUDE_CONFIG_DIR", dir)
-        // Where fake-codex finds the same script and writes its records and generated images.
+        // Where fake-codex finds the script even when an Images run has a private CODEX_HOME.
+        .env("XDG_DATA_HOME", dir)
         .env("CODEX_HOME", dir)
         .env("OPENAI_API_KEY", "sk-test-openai-key-not-real")
         .env(CANARY, "canary-value-7781")

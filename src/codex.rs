@@ -6,7 +6,8 @@
 //! `--tools ""`), so the lock-down is a list of switches, each of which was seen to do its part
 //! with codex-cli 0.170.0 (see the README's safety model): a read-only sandbox that never asks,
 //! no web search, and every feature off that reaches the host or the network. The user's
-//! `config.toml` and rules are not read, and no session is kept.
+//! `config.toml` and rules are not read. Only Images runs keep a rollout, in their private
+//! temporary home for the lifetime of the run.
 //!
 //! Nothing of a request reaches the command line: the conversation goes to standard input, the
 //! system prompt and the images into files of the run's private directory (only their paths
@@ -100,6 +101,11 @@ pub struct Endpoint<'a> {
     pub tool_timeout: Duration,
 }
 
+pub struct Session<'a> {
+    pub work: &'a Path,
+    pub private_home: Option<&'a Path>,
+}
+
 /// A string as a TOML basic string: the value of a `-c key=value` is read as TOML, and a
 /// Windows path's backslashes would otherwise be read as escapes.
 fn toml_string(text: &str) -> String {
@@ -117,13 +123,13 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-/// Codex's arguments. `work` is the run's empty working directory, `catalog` the file that holds
+/// Codex's arguments. `session.work` is the run's empty working directory, `catalog` the file that holds
 /// the [`locked_catalog`], `system` the file that holds the system prompt, `images` the files
 /// of the prompt's images. The model reaches the command line only when it looks like a model
 /// name and the effort only when it is one of [`EFFORTS`]. None: a path cannot be written as
 /// text (it could not be named in a `-c` value).
 pub fn arguments(
-    work: &Path,
+    session: Session<'_>,
     model: &str,
     effort: Option<&str>,
     catalog: &Path,
@@ -132,11 +138,14 @@ pub fn arguments(
     images: &[PathBuf],
 ) -> Option<Vec<OsString>> {
     let mut args: Vec<OsString> =
-        ["exec", "-", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-C"]
-            .iter()
+        ["exec", "-", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
+            .into_iter()
             .map(OsString::from)
             .collect();
-    args.push(work.as_os_str().to_owned());
+    if session.private_home.is_none() {
+        args.push("--ephemeral".into());
+    }
+    args.extend(["-C".into(), session.work.as_os_str().to_owned()]);
     let set = |args: &mut Vec<OsString>, key: &str, value: &str| {
         args.push("-c".into());
         args.push(format!("{key}={value}").into());
@@ -193,6 +202,27 @@ pub fn child_env(source: &dyn Fn(&str) -> Option<OsString>) -> Vec<(OsString, Os
         .map(|name| if *name == "CLAUDE_CONFIG_DIR" { "CODEX_HOME" } else { name })
         .filter_map(|name| source(name).map(|v| (OsString::from(name), v)))
         .collect()
+}
+
+/// Set up a Codex home inside the run directory. Codex 0.173 resolves auth symlinks before
+/// atomically refreshing the login. Its lock must also be shared with runs using the real home.
+/// A platform that cannot share these files can keep using the original home in ephemeral mode.
+pub(crate) fn prepare_private_home(path: &Path, env: &[(OsString, OsString)]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as link_file;
+
+    let login = home(&|name| env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()))
+        .ok_or_else(|| std::io::Error::other("Codex home is unavailable"))?;
+    let login = std::path::absolute(login)?;
+    std::fs::create_dir(path)?;
+    let auth = login.join("auth.json");
+    if auth.try_exists()? {
+        link_file(login.join("auth.lock"), path.join("auth.lock"))?;
+        link_file(auth, path.join("auth.json"))?;
+    }
+    Ok(())
 }
 
 /// The text of the prompt and its images, in order. Codex takes images as files beside the
@@ -473,9 +503,13 @@ pub const MAX_GENERATED: usize = 4;
 /// `$CODEX_HOME/generated_images`, or `.codex/generated_images` in the home directory.
 /// `source` reads the environment Codex is started with.
 pub fn generated_root(source: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    home(source).map(|dir| dir.join("generated_images"))
+}
+
+fn home(source: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let set = |name: &str| source(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = || set(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| h.join(".codex"));
-    set("CODEX_HOME").or_else(home).map(|dir| dir.join("generated_images"))
+    set("CODEX_HOME").or_else(home)
 }
 
 /// The directory of one thread's generated images.
@@ -556,7 +590,7 @@ mod tests {
         let images = [PathBuf::from("/tmp/x/cfg/image-1.png"), PathBuf::from("/tmp/x/cfg/image-2.jpeg")];
         let args = strings(
             arguments(
-                Path::new("/tmp/x/work"),
+                Session { work: Path::new("/tmp/x/work"), private_home: None },
                 "gpt-6.2-sol",
                 Some("high"),
                 Path::new("/tmp/x/cfg/models.json"),
@@ -642,8 +676,18 @@ mod tests {
 
         // Without tools, system prompt or images there is no MCP server, no file and no `-i`;
         // an effort or a model that is not what it should be never reaches the command line.
-        let plain =
-            strings(arguments(Path::new("w"), "--oss", Some("--bogus"), Path::new("c.json"), None, None, &[]).unwrap());
+        let plain = strings(
+            arguments(
+                Session { work: Path::new("w"), private_home: None },
+                "--oss",
+                Some("--bogus"),
+                Path::new("c.json"),
+                None,
+                None,
+                &[],
+            )
+            .unwrap(),
+        );
         assert!(!plain.iter().any(|a| a.contains("mcp_servers") || a.contains("model_instructions_file")));
         assert!(!plain.iter().any(|a| a == "-i" || a == "-m" || a == "--oss" || a.contains("bogus")));
         assert!(!plain.iter().any(|a| a.contains("model_reasoning_effort")));
@@ -656,8 +700,18 @@ mod tests {
         assert_eq!(toml_string("C:\\Users\\O\"Brien\\cfg\\s.txt"), "\"C:\\\\Users\\\\O\\\"Brien\\\\cfg\\\\s.txt\"");
         assert_eq!(toml_string("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
         let windows = Path::new("C:\\Temp\\model-gateway-0f\\cfg\\system-prompt.txt");
-        let args =
-            strings(arguments(Path::new("w"), "m", None, Path::new("c.json"), Some(windows), None, &[]).unwrap());
+        let args = strings(
+            arguments(
+                Session { work: Path::new("w"), private_home: None },
+                "m",
+                None,
+                Path::new("c.json"),
+                Some(windows),
+                None,
+                &[],
+            )
+            .unwrap(),
+        );
         assert!(args.contains(
             &"model_instructions_file=\"C:\\\\Temp\\\\model-gateway-0f\\\\cfg\\\\system-prompt.txt\"".into()
         ));

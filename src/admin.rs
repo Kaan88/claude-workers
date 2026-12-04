@@ -778,7 +778,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                         Err("the answer was not the word asked for")
                     };
                 }
-                Some(Event::Started(_) | Event::Images(_) | Event::ImageTool(_)) => {}
+                Some(Event::Started(_) | Event::Images(_) | Event::ImageReport(_)) => {}
                 Some(Event::Error(message)) => return Err(message),
                 None => return Err("the run ended without an answer"),
             }

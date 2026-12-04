@@ -1111,6 +1111,125 @@ fn images_use_the_image_tool_result_as_moderation_evidence() {
     assert_eq!(other.json()["error"]["code"], "no_image_generated");
 }
 
+fn image_rollout(tool_message: &str) -> Value {
+    json!([
+        {"timestamp":"2026-12-05T13:37:00Z", "type":"event_msg", "payload":{
+            "type":"item_completed", "item":{"type":"Extension", "kind":"image_gen.generation",
+            "status":"failed", "revisedPrompt":"private revised prompt", "result":"", "failure":null}}},
+        {"timestamp":"2026-12-05T13:37:00Z", "type":"response_item", "payload":{
+            "type":"custom_tool_call", "call_id":"call_image", "name":"exec",
+            "input":"await tools.image_gen__imagegen({prompt: 'private tool input'});"}},
+        {"timestamp":"2026-12-05T13:37:00Z", "type":"response_item", "payload":{
+            "type":"custom_tool_call_output", "call_id":"call_image", "output":format!("Script error:\n{tool_message}")}}
+    ])
+}
+
+fn image_upstream_message(heading: &str, error: &Value) -> String {
+    let body = serde_json::to_string_pretty(&json!({"error": error})).unwrap();
+    format!("image generation failed: http {heading}: Some({})", json!(body))
+}
+
+#[test]
+fn images_pass_through_the_recorded_moderation_error_for_both_stages() {
+    let upstream = |stage, categories: Value| {
+        json!({
+            "message": "Your request was rejected by the safety system. If you believe this is an error, contact us at help.openai.com and include the request ID 1ef75cad-….",
+            "type":"image_generation_user_error", "param":null, "code":"moderation_blocked",
+            "moderation_details":{"moderation_stage":stage, "categories":categories}
+        })
+    };
+    let output = upstream("output", json!(["other"]));
+    let input = upstream("input", json!(["violence", "other"]));
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Output stage", "steps":[
+                {"text":"I’m using the imagegen skill…"},
+                {"text":"The image tool rejected the request. No illustration was generated."},
+                {"rollout":image_rollout(&image_upstream_message("400 Bad Request", &output)), "after_turn":true}
+            ]},
+            {"when":"Input stage", "steps":[
+                {"text":"The tool blocked the result."},
+                {"rollout":image_rollout(&image_upstream_message("400 Bad Request", &input))}
+            ]}
+        ]),
+        &[],
+    );
+    for (prompt, error) in [("Output stage", output), ("Input stage", input)] {
+        let response = gateway.request("POST", IMAGES, None, Some(&json!({"prompt":prompt}).to_string()));
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.json(), json!({"error":error}));
+    }
+    let records = gateway.wait_records(2);
+    for record in records {
+        assert!(!record["args"].as_array().unwrap().iter().any(|arg| arg == "--ephemeral"));
+        let home = Path::new(record["codex_home"].as_str().unwrap());
+        assert_ne!(home, gateway.dir);
+        let rollout = Path::new(record["rollout"].as_str().unwrap());
+        assert!(rollout.starts_with(home));
+        wait_for("the private rollout and run directory to be removed", || {
+            !rollout.exists() && !home.parent().unwrap().parent().unwrap().exists()
+        });
+    }
+    assert!(!gateway.dir.join("sessions").exists());
+}
+
+#[test]
+fn images_use_rollout_failures_and_only_guess_with_a_missing_rollout() {
+    let fallback = "tools safety filter blocked output";
+    let non_json = "image generation failed: the image tool was unavailable";
+    let unavailable = "The image service is unavailable";
+    let server_error = image_upstream_message("503 Service Unavailable", &json!({"message":unavailable}));
+    let unrelated = json!([{"type":"response_item", "payload":{
+        "type":"custom_tool_call_output", "call_id":"unrelated", "output":format!("Script error:\n{server_error}")}}]);
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Plain failure", "steps":[{"rollout":image_rollout(non_json)}, {"text":fallback}]},
+            {"when":"Server failure", "steps":[{"rollout":image_rollout(&server_error)}, {"error":"turn failed"}]},
+            {"when":"Unrelated record", "steps":[{"rollout":unrelated}, {"text":fallback}]},
+            {"when":"Missing recording", "steps":[{"text":fallback}]}
+        ]),
+        &[],
+    );
+    let request = |prompt| gateway.request("POST", IMAGES, None, Some(&json!({"prompt":prompt}).to_string()));
+    for (prompt, message) in [("Plain failure", non_json), ("Server failure", unavailable)] {
+        let response = request(prompt);
+        assert_eq!(response.status, 502, "{}", response.body);
+        assert_eq!(
+            response.json()["error"],
+            json!({"type":"server_error", "code":"image_tool_failed", "param":null, "message":message})
+        );
+    }
+    let response = request("Unrelated record");
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "no_image_generated");
+    let response = request("Missing recording");
+    assert_image_moderation(response,
+        "The image was refused by OpenAI's content filter. Try rewording the prompt. tools safety filter blocked output",
+        Some("output"));
+}
+
+#[test]
+fn a_disconnected_image_run_removes_its_private_rollout() {
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Hang with rollout", "steps":[{"rollout":image_rollout("image generation failed: waiting")}, {"hang_ms":30000}]}
+        ]),
+        &[],
+    );
+    let client = send(gateway.addr, "POST", IMAGES, None, Some(r#"{"prompt":"Hang with rollout"}"#), false);
+    let mut saved = None;
+    wait_for("the fake CLI to write its rollout", || {
+        saved =
+            gateway.records().into_iter().find_map(|record| record["rollout"].as_str().map(std::path::PathBuf::from));
+        saved.as_ref().is_some_and(|path| path.is_file())
+    });
+    let rollout = saved.unwrap();
+    let root = rollout.ancestors().nth(7).unwrap();
+    assert_ne!(root, gateway.dir);
+    drop(client);
+    wait_for("the disconnected run directory to be removed", || !root.exists());
+}
+
 #[test]
 fn images_keep_other_empty_runs_at_502_and_return_successful_images() {
     let reason = "tools safety filter blocked output";

@@ -17,7 +17,8 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use crate::anthropic;
 use crate::auth::{self, Lockout};
 use crate::cli;
-use crate::codex::{ImageTool, ModerationStage};
+use crate::codex::ModerationStage;
+use crate::codex_rollout::{Failure as ImageToolFailure, Report as Rollout};
 use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
@@ -28,7 +29,7 @@ use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
-use crate::run::{self, Continuation, Event, Finish, RunMeta, StartError};
+use crate::run::{self, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
 use crate::stream::Usage;
@@ -1027,12 +1028,12 @@ async fn image_answer(
                 },
                 None => {
                     meter.failed();
-                    return Ok(no_image(protocol, &answer.text, answer.image_tool));
+                    return Ok(no_image(protocol, &answer.text, answer.image_report));
                 }
             },
-            Err((message, text, tool)) => {
+            Err((message, text, report)) => {
                 meter.failed();
-                return Ok(image_run_error(protocol, message, &text, tool));
+                return Ok(image_run_error(protocol, message, &text, report));
             }
         }
         if index + 1 < reply.count {
@@ -1227,10 +1228,16 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
     resp
 }
 
-fn no_image(protocol: Protocol, text: &str, tool: ImageTool) -> Response<Body> {
+fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Body> {
     let text = text.trim();
-    if let Some(stage) = tool.moderation(text) {
-        return image_policy_error(text, stage);
+    match report.rollout {
+        Rollout::Failed(failure) => return image_tool_error(failure),
+        Rollout::Unavailable => {
+            if let Some(stage) = report.stdout.moderation(text) {
+                return image_policy_error(text, stage);
+            }
+        }
+        Rollout::Available => {}
     }
     let message = if text.is_empty() { "the Codex model ended its turn without generating an image" } else { text };
     let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
@@ -1238,12 +1245,30 @@ fn no_image(protocol: Protocol, text: &str, tool: ImageTool) -> Response<Body> {
     response
 }
 
-fn image_run_error(protocol: Protocol, message: &str, text: &str, tool: ImageTool) -> Response<Body> {
-    if message == run::IMAGE_CONTENT_POLICY {
-        image_policy_error(text, tool.moderation(text).unwrap_or(ModerationStage::Unknown))
-    } else {
-        whole_error(protocol, message)
+fn image_run_error(protocol: Protocol, message: &str, text: &str, report: ImageReport) -> Response<Body> {
+    match report.rollout {
+        Rollout::Failed(failure) => image_tool_error(failure),
+        Rollout::Unavailable if message == run::IMAGE_CONTENT_POLICY => {
+            image_policy_error(text, report.stdout.moderation(text).unwrap_or(ModerationStage::Unknown))
+        }
+        _ => whole_error(protocol, if message == run::IMAGE_CONTENT_POLICY { run::CODEX_ERROR } else { message }),
     }
+}
+
+fn image_tool_error(failure: ImageToolFailure) -> Response<Body> {
+    let (mut response, kind) = match failure {
+        ImageToolFailure::Upstream { status, error } => {
+            let kind = if error["code"] == "moderation_blocked" { "moderation_blocked" } else { "image_tool_failed" };
+            (json_error(status, serde_json::json!({"error": error}).to_string(), status == 429), kind)
+        }
+        ImageToolFailure::Tool(message) => {
+            let kind = "image_tool_failed";
+            let body = openai::error_body(&message, "server_error", kind, None);
+            (json_error(502, body, true), kind)
+        }
+    };
+    response.extensions_mut().insert(ErrorKind(kind));
+    response
 }
 
 fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
@@ -1273,7 +1298,7 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
 struct WholeAnswer {
     text: String,
     images: Vec<Image>,
-    image_tool: ImageTool,
+    image_report: ImageReport,
     calls: Vec<OutCall>,
     usage: Usage,
     finish: Option<Finish>,
@@ -1285,10 +1310,10 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (&'static str, String, ImageTool)> {
+) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
     let mut text = String::new();
     let mut images = Vec::new();
-    let mut image_tool = ImageTool::default();
+    let mut image_report = ImageReport::default();
     let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
@@ -1297,15 +1322,15 @@ async fn collect_whole(
                 text.push_str(&t[..end]);
             }
             Some(Event::Images(list)) => images = list,
-            Some(Event::ImageTool(tool)) => image_tool = tool,
+            Some(Event::ImageReport(report)) => image_report = report,
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
-            Some(Event::Error(message)) => return Err((message, text, image_tool)),
-            None => return Err((ended, text, image_tool)),
+            Some(Event::Error(message)) => return Err((message, text, image_report)),
+            None => return Err((ended, text, image_report)),
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, images, image_tool, calls, usage, finish })
+    Ok(WholeAnswer { text, images, image_report, calls, usage, finish })
 }
 
 async fn whole(
@@ -1381,7 +1406,7 @@ fn stream(
                 out.push(writer.start(None));
             }
             let last = match event {
-                Some(Event::Started(_) | Event::ImageTool(_)) => false,
+                Some(Event::Started(_) | Event::ImageReport(_)) => false,
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
                         Some(f) => f.push(&t),

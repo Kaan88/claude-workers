@@ -1282,14 +1282,16 @@ up to four Images requests and reserves their working and response data against 
 bytes. Requests that cannot reserve capacity get 429 with `Retry-After: 1`. Blocking workers
 handle parsing, image file writes and response encoding. The renderer handles one image at a
 time and applies separate bounds to its source dimensions, pixels and decoder allocations.
-An output that cannot be opened or rendered within those limits returns 502. If a run produces
-no image and Codex reports a content filter refusal, the route returns 400 with
-`error.type: "invalid_request_error"`, `error.code: "moderation_blocked"`, `error.param: null`,
-and the model's reason when brief. `error.moderation_details.moderation_stage` is `input` for a
-refused prompt or `output` for a blocked result. The response omits `moderation_details` when
-Codex's report leaves the stage unclear. A completed turn that otherwise produces no image
-returns 502 `no_image_generated`. CLI and gateway failures use the shared run error mapping.
-A request that fails returns no partial results.
+An output that cannot be opened or rendered within those limits returns 502. Codex 0.173 writes
+the image tool's result to its session rollout. If no image comes back, the gateway reads the
+tool result for that run. An upstream OpenAI 4xx returns its original HTTP status and `error`
+object, including the upstream `type`, `message`, and any moderation stage and categories.
+Non-JSON tool failures and upstream 5xx responses return 502 with the tool's message. If the
+rollout is unavailable, the gateway can still recognize explicit moderation wording and return
+400 `moderation_blocked`, with an `input` or `output` stage when clear. The fallback supplies no
+categories. A completed turn that otherwise produces no image returns 502 `no_image_generated`.
+CLI and gateway failures use the shared run error mapping. A failed request returns no partial
+results.
 
 ## Safety model
 
@@ -1353,7 +1355,7 @@ than what holds the Claude CLI**: it is what these switches were seen to do with
 a feature that none of them covers. Check again after updating Codex (the last paragraph says
 how), and do not offer a Codex model to anyone you would not let try.
 
-- it is started as `codex exec - --json --skip-git-repo-check --ephemeral --ignore-user-config
+- it is started as `codex exec - --json --skip-git-repo-check --ignore-user-config
   --ignore-rules -C <the run's empty directory>` with `-c sandbox_mode="read-only"`,
   `-c approval_policy="never"`, `-c web_search="disabled"` and `--disable` for each of
   `shell_tool`, `unified_exec`, `plugins`, `apps`, `goals`, `multi_agent`, `sleep_tool`,
@@ -1375,9 +1377,13 @@ how), and do not offer a Codex model to anyone you would not let try.
   model the catalog does not name gets Codex's fallback, which has neither either. When Codex
   cannot give its catalog the run is refused (500, or 502 when Codex cannot be started at all)
   and `codex: no model catalog (...)` is logged;
-- your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are not read
-  (`--ignore-user-config`, `--ignore-rules`), and no session file is kept (`--ephemeral`). The
-  login is still read from `CODEX_HOME` (default `~/.codex`);
+- your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are ignored
+  (`--ignore-user-config`, `--ignore-rules`). Text routes use `--ephemeral` and the usual
+  `CODEX_HOME` (default `~/.codex`). The Images routes use a private `CODEX_HOME` in the run
+  directory to capture the tool result, with links to the usual `auth.json` and `auth.lock`
+  for file-based login and token refresh. The rollout and generated files go into that private
+  home and are removed with the run directory. Images runs use `--ephemeral` when the private
+  home cannot be set up, such as when Windows denies creation of the credential links;
 - with tools, the gateway's endpoint is the only MCP server
   (`-c mcp_servers.app.url="http://127.0.0.1:<port>/mcp/<run id>"`); the run's secret is in the
   environment of that one process as `MODEL_GATEWAY_MCP_SECRET` and Codex is told only the
@@ -2601,9 +2607,10 @@ both CLIs behind one gateway). It writes the JSON lines of `codex exec --json` a
 0.170.0 does (whole messages, a notice, a dropped stream, the turn's usage at its end, a failed
 turn), makes Codex's MCP calls (`initialize`, `notifications/initialized`, `tools/list`,
 `tools/call` with `_meta.callId`, the bearer token from the variable its arguments name) one
-after the other or all at once, saves "generated" images in `$CODEX_HOME/generated_images/<thread>/`,
-and records its arguments, its environment's names, the system prompt file and the image files
-it was given. The script is `$CODEX_HOME/script.json`, in the form of `fake-claude`'s.
+after the other or all at once, and saves "generated" images in `$CODEX_HOME/generated_images/<thread>/`.
+It can also write Codex 0.173-style rollouts under `$CODEX_HOME/sessions/` when persistence is
+enabled. The test harness puts `script.json` and the recorded arguments and files in
+`$XDG_DATA_HOME`, outside the private Codex home used by the Images routes.
 
 What of the Codex path was run against the real CLI (codex-cli 0.170.0, `gpt-6.2-sol`, Windows
 11, through a gateway on loopback): a whole answer on the chat route with a system prompt, a

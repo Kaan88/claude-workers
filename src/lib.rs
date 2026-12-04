@@ -18,6 +18,7 @@ pub mod auth;
 pub mod cli;
 pub mod cloudflare;
 pub mod codex;
+mod codex_rollout;
 pub mod completions;
 pub mod config;
 pub mod ctl;

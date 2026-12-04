@@ -29,6 +29,7 @@ use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
+use crate::codex_rollout;
 use crate::config::{Config, Limits};
 use crate::image::Image;
 use crate::image_work;
@@ -51,11 +52,16 @@ pub enum Event {
     /// Images the model generated (a Codex run), at the end of the answer's text and before
     /// `Done`. They are not text: no stop sequence and no token limit looks at them.
     Images(Vec<Image>),
-    /// Moderation and completion signals from the image tool, used by whole Images responses.
-    ImageTool(codex::ImageTool),
+    ImageReport(ImageReport),
     Done(Usage, Finish),
     /// A fixed sentence of the gateway's; never the CLI's own text.
     Error(&'static str),
+}
+
+#[derive(Debug, Default)]
+pub struct ImageReport {
+    pub(crate) rollout: codex_rollout::Report,
+    pub(crate) stdout: codex::ImageTool,
 }
 
 /// How an answer without tool calls ended.
@@ -899,7 +905,7 @@ pub(crate) async fn start(
     } else {
         Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
-    let (mut command, input, dir) = match (backend, &state.config.codex) {
+    let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex) {
         (Backend::Codex, Some(codex_path)) => {
             // Codex takes images as files: each goes into the run's private directory, and only
             // its path, which says nothing of the request, is an argument.
@@ -939,16 +945,24 @@ pub(crate) async fn start(
                 error
             })?;
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
+            let private_home = image.as_ref().and_then(|_| {
+                let path = dir.cfg.join("codex");
+                codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+            });
+            let session = codex::Session { work: &dir.work, private_home: private_home.as_deref() };
             let args =
-                codex::arguments(&dir.work, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
+                codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
             let mut command = tokio::process::Command::new(codex_path);
             command.args(args).env_clear().envs(state.codex_env.iter().cloned());
+            if let Some(home) = &private_home {
+                command.env("CODEX_HOME", home);
+            }
             if endpoint.is_some() {
                 // In the environment of this one process, never on its command line.
                 command.env(codex::SECRET_ENV, secret.expose());
             }
-            (command, text, dir)
+            (command, text, dir, private_home)
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
@@ -980,7 +994,7 @@ pub(crate) async fn start(
             // the `--followup-timeout` in force, and its CLI must not give up on the call before
             // that.
             command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
-            (command, input, dir)
+            (command, input, dir, None)
         }
     };
     command
@@ -1077,6 +1091,7 @@ pub(crate) async fn start(
         refused: false,
         no_answer: None,
         codex: (backend == Backend::Codex).then(codex::Translator::default),
+        private_codex_home,
         image_work: image,
         gathered: Vec::new(),
         gather_until: None,
@@ -1261,6 +1276,7 @@ struct Actor {
     no_answer: Option<stream::Refused>,
     /// A run of the Codex CLI: the reader of its output.
     codex: Option<codex::Translator>,
+    private_codex_home: Option<std::path::PathBuf>,
     /// Covers generated data and any blocking work even if the response goes away.
     image_work: Option<Arc<image_work::Lease>>,
     /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
@@ -1309,7 +1325,12 @@ impl Actor {
                         self.emit(Event::Error(INTERNAL)).await;
                         return End::LineTooLong;
                     }
-                    Line::End => return End::CliGone,
+                    Line::End => {
+                        if self.image_work.is_some() {
+                            self.emit_image_report().await;
+                        }
+                        return End::CliGone;
+                    }
                 },
                 Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
                 Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => {
@@ -1444,15 +1465,15 @@ impl Actor {
             CliEvent::Refused(why) => self.no_answer = Some(why),
             CliEvent::Result { is_error, text } => {
                 if is_error {
+                    if self.image_work.is_some() {
+                        self.emit_image_report().await;
+                    }
                     // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
                     let too_long = text.as_deref().is_some_and(stream::too_long);
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
                         Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
-                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {
-                            self.emit_image_tool().await;
-                            IMAGE_CONTENT_POLICY
-                        }
+                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => IMAGE_CONTENT_POLICY,
                         None if too_long => PROMPT_TOO_LONG,
                         _ => self.backend().error(),
                     };
@@ -1469,7 +1490,7 @@ impl Actor {
                 if self.codex.is_some() {
                     self.images = self.generated_images().await;
                     if self.image_work.is_some() && self.images.is_empty() {
-                        self.emit_image_tool().await;
+                        self.emit_image_report().await;
                     }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
@@ -1483,10 +1504,29 @@ impl Actor {
         None
     }
 
-    async fn emit_image_tool(&mut self) {
-        let tool = self.codex.as_ref().map_or_else(codex::ImageTool::default, codex::Translator::image_tool);
-        if tool != codex::ImageTool::default() {
-            self.emit(Event::ImageTool(tool)).await;
+    async fn emit_image_report(&mut self) {
+        let Some(codex) = &self.codex else { return };
+        let stdout = codex.image_tool();
+        let mut rollout = codex_rollout::Report::Unavailable;
+        if let Some((home, thread)) = self.private_codex_home.clone().zip(codex.thread().map(str::to_owned)) {
+            // Codex may have queued the rollout writes when it printed turn.completed. Let
+            // it close stdout on shutdown without reaping the Unix process-group leader.
+            let until = self.deadline.min(Instant::now() + Duration::from_secs(2));
+            let drain = async { tokio::io::copy(&mut self.lines.inner, &mut tokio::io::sink()).await };
+            tokio::select! {
+                _ = tokio::time::timeout_at(until, drain) => {},
+                _ = closed(&self.sink) => return,
+            }
+            let lease = self.image_work.clone();
+            rollout = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                codex_rollout::read(&home, &thread)
+            })
+            .await
+            .unwrap_or_default();
+        }
+        if !matches!(rollout, codex_rollout::Report::Unavailable) || stdout != codex::ImageTool::default() {
+            self.emit(Event::ImageReport(ImageReport { rollout, stdout })).await;
         }
     }
 
@@ -1581,7 +1621,10 @@ impl Actor {
     fn generated_dir(&self) -> Option<std::path::PathBuf> {
         let thread = self.codex.as_ref()?.thread()?;
         let env = &self.state.codex_env;
-        let root = codex::generated_root(&|name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))?;
+        let root =
+            self.private_codex_home.as_ref().map(|home| home.join("generated_images")).or_else(|| {
+                codex::generated_root(&|name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+            })?;
         codex::generated_dir(&root, thread)
     }
 
@@ -1825,7 +1868,7 @@ impl Actor {
             dir.remove().await;
         }
         // Images of a Codex run that no answer carried (the run failed or was ended).
-        if let Some(dir) = self.generated_dir() {
+        if let Some(dir) = self.generated_dir().filter(|_| self.private_codex_home.is_none()) {
             codex::remove_generated(&dir);
         }
         self.state.stats.run_ended(end.describe());
