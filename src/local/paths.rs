@@ -17,37 +17,28 @@ pub struct LocalPaths {
     appdata: PathBuf,
     local_appdata: PathBuf,
     workers_overridden: bool,
+    pub(super) default_worker_agent: String,
 }
 
 impl LocalPaths {
     /// Resolves Studio's paths and registrations using the launching environment.
     pub fn resolve() -> Self {
-        let home = env::var_os("USERPROFILE")
-            .or_else(|| env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self::from_env(home, env::var_os)
+        Self::from_env(home_path(), env::var_os)
     }
 
-    fn from_env(home: PathBuf, lookup: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Self {
+    pub(super) fn from_env(home: PathBuf, lookup: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Self {
         let path = |key| lookup(key).map(PathBuf::from);
         let appdata = path("APPDATA").unwrap_or_default();
         let local_appdata = path("LOCALAPPDATA").unwrap_or_default();
         let config = home.join(".config");
-        let opencode = path("OPENCODE_GUI_CONFIG").unwrap_or_else(|| {
-            let dir = config.join("opencode");
-            let json = dir.join("opencode.json");
-            let jsonc = dir.join("opencode.jsonc");
-            if !json.exists() && jsonc.exists() {
-                jsonc
-            } else {
-                json
-            }
-        });
+        let opencode = opencode_config_path(&home, path("OPENCODE_GUI_CONFIG"));
         let workers_overridden = path("WORKERS_HOME").is_some() || path("WORKERS_FILE").is_some();
         let settings_dir = path("WORKERS_HOME").unwrap_or_else(|| config.join("claude-workers"));
         let workers = path("WORKERS_FILE").unwrap_or_else(|| settings_dir.join("workers.json"));
         let legacy_workers = path("WORKERS_CLAUDE_FILE").unwrap_or_else(|| home.join(".claude/claude-workers.json"));
+        let default_worker_agent = lookup("WORKERS_OPENCODE_AGENT")
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| super::workers::DEFAULT_WORKER_AGENT.into(), |name| name.to_string_lossy().into_owned());
         let claude_code_config = home.join(".claude.json");
         let desktop_root = if cfg!(windows) {
             appdata.clone()
@@ -72,6 +63,7 @@ impl LocalPaths {
             claude_code_config,
             claude_desktop_config,
             workers_overridden,
+            default_worker_agent,
         }
     }
 
@@ -117,6 +109,23 @@ impl LocalPaths {
             .or_else(|| registered_server(&self.claude_desktop_config))
             .unwrap_or_else(|| self.home.join(".claude/mcp-servers/workers/server.mjs"))
     }
+}
+
+pub(super) fn home_path() -> PathBuf {
+    env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(super) fn opencode_config_path(home: &Path, path: Option<PathBuf>) -> PathBuf {
+    path.unwrap_or_else(|| {
+        let dir = home.join(".config/opencode");
+        let json = dir.join("opencode.json");
+        let jsonc = dir.join("opencode.jsonc");
+        if !json.exists() && jsonc.exists() {
+            jsonc
+        } else {
+            json
+        }
+    })
 }
 
 pub(super) fn registered_server(file: &Path) -> Option<PathBuf> {

@@ -2,7 +2,7 @@ use jsonc_parser::{
     cst::{CstInputValue, CstNode, CstRootNode, ObjectPropName},
     ParseOptions,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 fn options(jsonc: bool) -> ParseOptions {
@@ -67,27 +67,67 @@ fn input(value: &Value) -> CstInputValue {
     }
 }
 
+fn renamed_keys<'a>(before: &'a Map<String, Value>, after: &'a Map<String, Value>) -> HashMap<&'a str, &'a String> {
+    let old = before.iter().collect::<Vec<_>>();
+    let new = after.iter().collect::<Vec<_>>();
+    let anchors = |keys: &[(&'a String, &'a Value)], other: &Map<String, Value>| {
+        keys.iter()
+            .enumerate()
+            .filter_map(|(index, (key, _))| other.contains_key(*key).then_some((index, *key)))
+            .collect::<Vec<_>>()
+    };
+    let old_anchors = anchors(&old, after);
+    let new_anchors = anchors(&new, before);
+    let mut renamed = HashMap::new();
+    // Surviving keys align the slots even when an unrelated earlier key was removed.
+    if !old_anchors.iter().map(|(_, key)| key).eq(new_anchors.iter().map(|(_, key)| key)) {
+        return renamed;
+    }
+    let mut start = (0, 0);
+    let ends = old_anchors.into_iter().zip(new_anchors).map(|((old, _), (new, _))| (old, new));
+    for (a, b) in ends.chain([(old.len(), new.len())]) {
+        let gone = &old[start.0..a];
+        let added = &new[start.1..b];
+        if gone.len() == added.len() {
+            renamed.extend(gone.iter().zip(added).filter_map(|((old, was), (new, now))| {
+                // Form renames preserve the slot and keep the value or edit its nested fields.
+                (was == now || was.is_object() && now.is_object()).then_some((old.as_str(), *new))
+            }));
+        }
+        start = (a + 1, b + 1);
+    }
+    renamed
+}
+
 fn patch_value(node: CstNode, before: &Value, after: &Value) {
     if before == after {
         return;
     }
     if let (Some(object), Some(next)) = (node.as_object(), after.as_object()) {
+        let previous = before.as_object().expect("object syntax matches decoded value");
+        let renamed = renamed_keys(previous, next);
         let mut effective = HashMap::new();
         let mut order = Vec::new();
         for prop in object.properties() {
             let Some(ObjectPropName::String(name)) = prop.name() else { continue };
             let Ok(key) = name.decoded_value() else { continue };
-            if next.contains_key(&key) {
+            if let Some(next_key) =
+                next.get_key_value(&key).map(|(key, _)| key).or_else(|| renamed.get(key.as_str()).copied())
+            {
+                if next_key != &key {
+                    name.set_raw_value(serde_json::to_string(next_key).expect("JSON string key"));
+                }
                 // JSON readers use the last occurrence of a duplicate key.
-                order.push(key.clone());
-                effective.insert(key, prop);
+                order.push(next_key.clone());
+                effective.insert(next_key, (key, prop));
             } else {
                 prop.remove();
             }
         }
         for (index, (key, value)) in next.iter().enumerate() {
-            if let Some(child) = effective.remove(key).and_then(|property| property.value()) {
-                patch_value(child, &before[key], value);
+            if let Some((old, child)) = effective.remove(key).and_then(|(old, property)| Some((old, property.value()?)))
+            {
+                patch_value(child, &before[&old], value);
             } else {
                 // Insert before the next surviving key, keeping surviving keys in source order.
                 let position = next

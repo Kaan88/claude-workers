@@ -1,9 +1,13 @@
 use super::catalog::{normalise_listing, ServedModel};
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{self, Read},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 use url::Url;
+use zeroize::Zeroizing;
 
 const MAX_BODY: u64 = 20 * 1024 * 1024;
 
@@ -39,6 +43,18 @@ pub(super) fn http_url(url: &str) -> Result<Url, String> {
         return Err("Put credentials in the API key field, not in the URL.".into());
     }
     Ok(parsed)
+}
+
+pub(super) fn redact_url(value: &str) -> Option<String> {
+    let mut url = Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 enum GetError {
@@ -80,7 +96,7 @@ fn get(url: &str, headers: &BTreeMap<String, String>, timeout: Duration) -> Resu
         .into();
     let mut request = agent.get(url.as_str());
     for (key, value) in headers {
-        request = request.header(key.as_str(), expand_env(value).as_str());
+        request = request.header(key.as_str(), value.as_str());
     }
     let mut response = request.call().map_err(GetError::Request)?;
     Ok(HttpReply {
@@ -91,7 +107,8 @@ fn get(url: &str, headers: &BTreeMap<String, String>, timeout: Duration) -> Resu
 
 /// Bounded HTTP(S) GET with Studio's timeout defaults and no redirects.
 pub fn http_get(url: &str, headers: &BTreeMap<String, String>, timeout_ms: Option<u64>) -> Result<HttpReply, String> {
-    get(url, headers, Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 30_000))).map_err(|e| e.message())
+    let headers = headers.iter().map(|(k, v)| (k.clone(), expand_env(v))).collect();
+    get(url, &headers, Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 30_000))).map_err(|e| e.message())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,18 +177,53 @@ impl BackendProbes {
     }
 }
 
-fn headers(provider: &serde_json::Value) -> BTreeMap<String, String> {
+fn file_api_key(reference: &str) -> Result<Zeroizing<String>, String> {
+    use super::paths::{home_path, opencode_config_path};
+    const MAX_KEY: u64 = 65536;
+    let path = PathBuf::from(reference);
+    let path = if let Some(suffix) = reference.strip_prefix("~/").or_else(|| reference.strip_prefix("~\\")) {
+        home_path().join(suffix)
+    } else if path.is_absolute() {
+        path
+    } else {
+        let config = opencode_config_path(&home_path(), std::env::var_os("OPENCODE_GUI_CONFIG").map(PathBuf::from));
+        config.with_file_name(path)
+    };
+    let unavailable = |_| "Could not read the provider's API key file.".to_owned();
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Zeroizing::new(String::new())),
+        Err(e) => return Err(unavailable(e)),
+    };
+    if !file.metadata().map_err(unavailable)?.is_file() {
+        return Err("The provider's API key file is not a regular file.".into());
+    }
+    let mut contents = Zeroizing::new(String::new());
+    file.take(MAX_KEY + 1).read_to_string(&mut contents).map_err(unavailable)?;
+    if contents.len() as u64 > MAX_KEY {
+        return Err("The provider's API key file is too large.".into());
+    }
+    Ok(contents)
+}
+
+fn headers(provider: &serde_json::Value) -> Result<BTreeMap<String, String>, String> {
     let mut headers: BTreeMap<_, _> = provider["headers"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter_map(|(name, value)| value.as_str().map(|v| (name.clone(), v.to_owned())))
+        .filter_map(|(name, value)| value.as_str().map(|v| (name.clone(), expand_env(v))))
         .collect();
     if let Some(key) = provider["settings"]["apiKey"].as_str().filter(|key| !key.is_empty()) {
-        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
-        headers.insert("Authorization".into(), format!("Bearer {key}"));
+        let token = match key.strip_prefix("{file:").and_then(|path| path.strip_suffix('}')) {
+            Some(path) if !path.is_empty() => file_api_key(path)?,
+            _ => Zeroizing::new(expand_env(key)),
+        };
+        if !token.trim().is_empty() {
+            headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+            headers.insert("Authorization".into(), format!("Bearer {}", token.trim()));
+        }
     }
-    headers
+    Ok(headers)
 }
 
 fn friendly(host: &str, error: GetError) -> DiscoveryError {
@@ -192,16 +244,16 @@ fn friendly(host: &str, error: GetError) -> DiscoveryError {
 /// Lists models through LM Studio's native API, then the compatible /models endpoint.
 pub fn list_backend(provider: &serde_json::Value, timeout_ms: Option<u64>) -> Result<BackendListing, DiscoveryError> {
     let base = provider["settings"]["baseURL"].as_str().unwrap_or_default();
-    list_at(base, &headers(provider), timeout_ms.unwrap_or(6000))
-}
-
-fn list_at(base: &str, headers: &BTreeMap<String, String>, ms: u64) -> Result<BackendListing, DiscoveryError> {
     let invalid = |message| DiscoveryError { message, unreachable: false };
-    let base = base.trim_end_matches('/');
     if base.is_empty() {
         return Err(invalid("Set the server URL first.".into()));
     }
-    let mut url = http_url(base).map_err(invalid)?;
+    let url = http_url(base).map_err(invalid)?;
+    list_at(url, &headers(provider).map_err(invalid)?, timeout_ms.unwrap_or(6000))
+}
+
+fn list_at(mut url: Url, headers: &BTreeMap<String, String>, ms: u64) -> Result<BackendListing, DiscoveryError> {
+    let invalid = |message| DiscoveryError { message, unreachable: false };
     let origin = url.origin().ascii_serialization();
     let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h);
     let timeout = Duration::from_millis(ms.clamp(500, 30_000));
@@ -232,6 +284,9 @@ fn list_at(base: &str, headers: &BTreeMap<String, String>, ms: u64) -> Result<Ba
 /// Computes Studio's localhost alternative for a non-loopback HTTP(S) URL.
 pub fn local_twin(url: &str) -> Option<String> {
     let mut url = http_url(url).ok()?;
+    if url.query().is_some() {
+        return None;
+    }
     let host = url.host_str()?;
     if host == "localhost" || host.starts_with("127.") || host == "[::1]" {
         return None;
@@ -243,7 +298,7 @@ pub fn local_twin(url: &str) -> Option<String> {
 /// Probes the localhost alternative without the original provider's headers or key.
 pub fn find_local_twin(provider: &serde_json::Value) -> Option<String> {
     let twin = local_twin(provider["settings"]["baseURL"].as_str()?)?;
-    list_at(&twin, &BTreeMap::new(), 1500).ok()?;
+    list_at(http_url(&twin).ok()?, &BTreeMap::new(), 1500).ok()?;
     Some(twin)
 }
 
@@ -259,6 +314,26 @@ mod tests {
 
     #[test]
     fn discovery_falls_back_without_redirecting_and_local_twin_drops_credentials() {
+        exercise_backend_probe("fixture-key", || {});
+    }
+
+    #[test]
+    fn file_api_keys_are_trimmed_and_used_only_for_the_configured_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("private-path.txt");
+        std::fs::write(&key_file, "  fixture-key\r\n").unwrap();
+        let reference = format!("{{file:{}}}", key_file.display());
+        exercise_backend_probe(&reference, || {
+            // The alternate probe still succeeds with an unreadable key file.
+            std::fs::write(&key_file, [0xff]).unwrap();
+        });
+        let provider = json!({"settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":reference}});
+        let error = list_backend(&provider, Some(500)).err().unwrap();
+        assert_eq!(error.message, "Could not read the provider's API key file.");
+        assert!(!error.unreachable);
+    }
+
+    fn exercise_backend_probe(api_key: &str, after_primary: impl FnOnce()) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -308,11 +383,11 @@ mod tests {
             }
         });
         let local = format!("http://127.0.0.1:{port}/v1");
-        let mut provider =
-            json!({"settings":{"baseURL":local,"apiKey":"fixture-key"},"headers":{"X-Fixture":"original"}});
+        let mut provider = json!({"settings":{"baseURL":local,"apiKey":api_key},"headers":{"X-Fixture":"original"}});
         let result = list_backend(&provider, Some(1500)).unwrap();
         assert_eq!(result.kind, BackendKind::OpenAiCompatible);
         assert_eq!(result.models[0].id, "fixture");
+        after_primary();
         provider["settings"]["baseURL"] = format!("http://192.0.2.1:{port}/v1").into();
         assert_eq!(find_local_twin(&provider).as_deref(), Some(local.as_str()));
         server.join().unwrap();

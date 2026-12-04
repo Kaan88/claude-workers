@@ -401,29 +401,29 @@ pub fn edit_policy(agent: &Value) -> EditPolicy {
     }
 }
 
-pub fn set_edit_policy(agent: &mut Value, policy: EditPolicy) {
-    let was = edit_policy(agent);
-    let managed: &[&str] = match policy {
-        EditPolicy::Allow => &[],
+fn preset_rules(policy: EditPolicy) -> Vec<Value> {
+    let actions: &[&str] = match policy {
+        EditPolicy::Allow => return vec![],
         EditPolicy::Ask => &["edit", "shell"],
         EditPolicy::Deny => &["edit", "shell", "subagent"],
     };
     let effect = if policy == EditPolicy::Deny { "deny" } else { "ask" };
     let mut rules: Vec<_> =
-        managed.iter().map(|action| json!({"action":action,"resource":"*","effect":effect})).collect();
-    rules.extend(
-        agent["permissions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| {
-                !(r["resource"] == "*"
-                    && (r["action"] == "edit"
-                        || r["action"] == "shell"
-                        || was == EditPolicy::Deny && r["action"] == "subagent" && r["effect"] == "deny"))
-            })
-            .cloned(),
-    );
+        actions.iter().map(|action| json!({"action":action,"resource":"*","effect":effect})).collect();
+    // The equivalent '**' rule marks the full prefix as preset-owned across JSON round trips.
+    // Keep the '*' rules for bridge versions whose global check looks for that exact resource.
+    rules.push(json!({"action":"edit","resource":"**","effect":effect}));
+    rules
+}
+
+pub fn set_edit_policy(agent: &mut Value, policy: EditPolicy) {
+    let old: &[Value] = agent["permissions"].as_array().map_or(&[], Vec::as_slice);
+    let owner_rules = [EditPolicy::Ask, EditPolicy::Deny]
+        .into_iter()
+        .find_map(|preset| old.strip_prefix(preset_rules(preset).as_slice()))
+        .unwrap_or(old);
+    let mut rules = preset_rules(policy);
+    rules.extend_from_slice(owner_rules);
     set_path(agent, &["permissions"], (!rules.is_empty()).then(|| json!(rules)));
 }
 
@@ -434,15 +434,20 @@ pub fn set_read_only(agent: &mut Value, on: bool) {
     set_edit_policy(agent, if on { EditPolicy::Deny } else { EditPolicy::Allow });
 }
 
-/// Matches the bridge's global permission check. The bridge reevaluates project overrides at run time.
+/// Checks the global rules and later exceptions. The bridge reevaluates project overrides at run time.
 pub fn bridge_guarded_agent(agent: &Value) -> bool {
-    let rules = agent["permissions"].as_array().or_else(|| agent["permission"].as_array());
-    ["edit", "shell"].into_iter().all(|action| {
-        rules
-            .into_iter()
-            .flatten()
-            .rfind(|r| (r["action"] == action || r["action"] == "*") && r["resource"] == "*")
-            .is_some_and(|r| r["effect"] == "ask" || r["effect"] == "deny")
+    let Some(rules) = agent["permissions"].as_array().or_else(|| agent["permission"].as_array()) else {
+        return false;
+    };
+    [("edit", "write"), ("shell", "bash")].into_iter().all(|(action, alias)| {
+        let global = |action: &str| {
+            rules.iter().rposition(|r| (r["action"] == action || r["action"] == "*") && r["resource"] == "*")
+        };
+        let Some(index) = global(action).or_else(|| global(alias)) else { return false };
+        matches!(text(&rules[index]["effect"]), "ask" | "deny")
+            && !rules[index + 1..]
+                .iter()
+                .any(|r| r["effect"] == "allow" && [action, alias, "*"].contains(&text(&r["action"])))
     })
 }
 
@@ -568,8 +573,9 @@ pub(super) fn rename_entry(table: &mut Map<String, Value>, old: &str, new: &str)
     if table.contains_key(new) {
         return Err(format!("{new} is already in use."));
     }
-    let value = table.shift_remove(old).ok_or_else(|| format!("{old} was not found."))?;
-    table.insert(new.into(), value);
+    let index = table.keys().position(|key| key == old).ok_or_else(|| format!("{old} was not found."))?;
+    let value = table.shift_remove(old).expect("located entry");
+    table.shift_insert(index, new.into(), value);
     Ok(())
 }
 
@@ -607,6 +613,27 @@ fn is_magic(value: &Value) -> bool {
     name.strip_prefix(MAGIC_PACKAGE).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('@'))
 }
 
+pub(super) struct MagicPlugin {
+    key: &'static str,
+    index: usize,
+    entry: Value,
+}
+
+pub(super) fn magic_plugins(config: &Value) -> Vec<MagicPlugin> {
+    ["plugins", "plugin"]
+        .into_iter()
+        .flat_map(|key| {
+            config[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, entry)| is_magic(entry))
+                .map(move |(index, entry)| MagicPlugin { key, index, entry: entry.clone() })
+        })
+        .collect()
+}
+
 pub fn context_state(config: &Value) -> ContextState {
     let spec = ["plugins", "plugin"]
         .iter()
@@ -625,8 +652,17 @@ pub fn context_state(config: &Value) -> ContextState {
 }
 
 pub fn set_context_mode(config: &mut Value, mode: ContextSelection, spec: Option<&str>) {
+    let existing = magic_plugins(config);
+    apply_context_mode(config, mode, &existing, spec);
+}
+
+pub(super) fn apply_context_mode(
+    config: &mut Value,
+    mode: ContextSelection,
+    plugins: &[MagicPlugin],
+    spec: Option<&str>,
+) {
     let key = if config["plugin"].is_array() && !config["plugins"].is_array() { "plugin" } else { "plugins" };
-    let kept = context_state(config).spec;
     for k in ["plugins", "plugin"] {
         if let Some(entries) = config.get_mut(k).and_then(Value::as_array_mut) {
             entries.retain(|p| !is_magic(p));
@@ -637,9 +673,14 @@ pub fn set_context_mode(config: &mut Value, mode: ContextSelection, spec: Option
     }
     let magic = mode == ContextSelection::Magic;
     if magic {
-        let mut plugins = config[key].as_array().cloned().unwrap_or_default();
-        plugins.insert(0, if kept.is_empty() { spec.unwrap_or(MAGIC_PACKAGE).into() } else { kept.into() });
-        config[key] = json!(plugins);
+        let fallback = [MagicPlugin { key, index: 0, entry: spec.unwrap_or(MAGIC_PACKAGE).into() }];
+        for MagicPlugin { key, index, entry } in if plugins.is_empty() { &fallback[..] } else { plugins } {
+            if !config[*key].is_array() {
+                config[*key] = json!([]);
+            }
+            let list = config[*key].as_array_mut().expect("plugin list");
+            list.insert((*index).min(list.len()), entry.clone());
+        }
     }
     set_path(config, &["compaction", "auto"], Some(json!(!magic)));
     set_path(config, &["compaction", "prune"], magic.then(|| json!(false)));

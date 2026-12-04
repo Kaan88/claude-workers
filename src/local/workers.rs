@@ -1,7 +1,8 @@
-use super::config::{entries, object_mut, required_object, set_path, text};
+use super::config::{entries, required_object, set_path, text};
 use serde_json::{json, Value};
 
 pub const WORKER_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+pub(super) const DEFAULT_WORKER_AGENT: &str = "deepseek-flash";
 pub const WORKER_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 pub const CODEX_MODELS: [&str; 7] =
@@ -138,20 +139,31 @@ pub fn offer_agent(file: &mut Value, agent_name: &str, agent: &Value) -> Result<
     if !valid_worker_name(agent_name) {
         return Err("Use letters, numbers, dots, dashes or underscores for the worker name.".into());
     }
-    let list = required_object(file, "workers")?;
-    let name = super::free_id(agent_name, list);
-    list.insert(name.clone(), agent_worker(agent_name, agent));
+    let name = super::free_id(agent_name, required_object(file, "workers")?);
+    insert_worker(file, &name, agent_worker(agent_name, agent))?;
     Ok(name)
 }
 
 pub fn add_worker(file: &mut Value, name: &str, worker: Value) -> Result<(), String> {
     let name = name.trim();
     check_workers(&json!({"workers":{ (name): &worker }}))?;
+    insert_worker(file, name, worker)
+}
+
+pub(super) fn insert_worker(file: &mut Value, name: &str, worker: Value) -> Result<(), String> {
+    let previous_default = (WorkerRuns::of(&worker) == Some(WorkerRuns::OpenCode))
+        .then(|| effective_default_worker(file).map(str::to_owned))
+        .flatten();
     let list = required_object(file, "workers")?;
     if list.contains_key(name) {
         return Err(format!("Worker \"{name}\" already exists."));
     }
     list.insert(name.into(), worker);
+    if let Some(previous) = previous_default {
+        if effective_default_worker(file) != Some(previous.as_str()) {
+            set_default_worker(file, Some(&previous));
+        }
+    }
     Ok(())
 }
 
@@ -168,25 +180,26 @@ pub fn workers_of_agent<'a>(file: &'a Value, agent_name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Stages the same one-list migration as Studio. A present workers.json takes precedence.
+/// Materializes the bridge's fallback worker and legacy Claude entries for the first save.
 pub fn migrate_workers(legacy: &Value, agents: &Value, default_agent: &str) -> Value {
     let mut list = serde_json::Map::new();
-    if let Some(agent) = agents.get(default_agent).filter(|a| a.is_object()) {
-        list.insert(default_agent.into(), agent_worker(default_agent, agent));
+    let default_agent = if default_agent.is_empty() { DEFAULT_WORKER_AGENT } else { default_agent };
+    list.insert(default_agent.into(), agent_worker(default_agent, &agents[default_agent]));
+    for (name, worker) in entries(&legacy["workers"]).filter(|(name, w)| valid_worker_name(name) && w.is_object()) {
+        if name == default_agent {
+            continue;
+        }
+        let mut entry = worker.clone();
+        entry["runs"] = "claude".into();
+        if !WORKER_MODELS.contains(&text(&entry["model"])) {
+            entry["model"] = "sonnet".into();
+        }
+        if !WORKER_EFFORTS.contains(&text(&entry["effort"])) {
+            set_path(&mut entry, &["effort"], None);
+        }
+        list.insert(name.clone(), entry);
     }
-    for (name, worker) in entries(&legacy["workers"]).filter(|(_, w)| w.is_object()) {
-        list.entry(name).or_insert_with(|| {
-            let mut entry = json!({"runs":"claude"});
-            object_mut(&mut entry).extend(entries(worker).map(|(k, v)| (k.clone(), v.clone())));
-            entry
-        });
-    }
-    let default = list.keys().next().cloned();
-    let mut file = json!({"workers":list});
-    if let Some(default) = default {
-        file["default"] = default.into();
-    }
-    file
+    json!({"default":default_agent,"workers":list})
 }
 
 pub fn worker_bill(worker: &Value) -> &'static str {

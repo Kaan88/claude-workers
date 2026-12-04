@@ -5,7 +5,7 @@
 //! Saves check content revisions, serialize in-process writers, and replace flushed
 //! files atomically. Backups and staged content are private before any bytes are written.
 //!
-//! OpenCode uses Studio's executable lookup and fixed CLI argument lists. Restart and
+//! OpenCode uses Studio's lookup order with absolute executable paths and fixed CLI argument lists. Restart and
 //! reload deadlines leave an in-progress CLI alone. Bridge setup launches only its fixed
 //! upstream command. The system opener accepts only plain HTTPS links.
 //!
@@ -16,9 +16,9 @@
 //! Interactive arguments travel as data through environment variables. No auth database
 //! is opened by this library, and sign-in status needs an explicit call.
 //!
-//! Discovery uses bounded HTTP(S) GETs, blocks redirects and credentials in URLs, and
-//! expands Studio's environment references only in headers. Alternate-host probes carry
-//! no configured headers or credentials. Gateway provider differences redact API keys.
+//! Discovery uses bounded HTTP(S) GETs and blocks redirects and URL userinfo. A file-backed
+//! key is resolved only for its provider's configured endpoint. Alternate-host probes skip
+//! URLs with queries and carry no configured headers. Gateway differences redact keys and URL credentials.
 //! The bundled schemas are verbatim Studio snapshots, embedded with `include_str!`.
 
 mod catalog;
