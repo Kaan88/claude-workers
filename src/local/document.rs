@@ -347,6 +347,14 @@ impl LocalDraft {
         Ok(self.prepare(schema)?.into_iter().map(|(file, _)| file).collect())
     }
 
+    pub(super) fn planned_opencode_revision(&self, schema: &ConfigSchema) -> Result<String, SaveError> {
+        let changes = self.prepare(schema)?;
+        Ok(changes
+            .into_iter()
+            .find_map(|(file, raw)| (file == LocalFile::OpenCode).then(|| revision(Some(raw.as_bytes()))))
+            .unwrap_or_else(|| self.config.snapshot.revision.clone()))
+    }
+
     fn prepare(&self, schema: &ConfigSchema) -> Result<Vec<(LocalFile, String)>, SaveError> {
         let config_changed = self.is_changed(LocalFile::OpenCode);
         let workers_changed = self.is_changed(LocalFile::Workers);
