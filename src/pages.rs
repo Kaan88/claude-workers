@@ -104,6 +104,9 @@ impl App {
         }
         y += self.state_banner(ui, p, x, y, w);
         let Some(g) = self.running().cloned() else { return y };
+        let label = "Test route";
+        let bw = button::width(p, label, Kind::Secondary);
+        ui.button(p, x + w - bw, top + 2.0, label, Kind::Secondary, Some(self.overview_test_action()));
         if let Some(note) = &g.version_note {
             y += ui::notice(ui, p, x, y, w, Level::Warn, &sentence(note), None) + GAP;
         }

@@ -128,7 +128,13 @@ impl App {
                 v.y,
                 &[
                     ("Edit", Kind::Secondary, Some(Action::Agent(Some(a.name.into()), None))),
-                    (offer.0, Kind::Secondary, a.enabled.then_some(offer.1)),
+                    (
+                        "Test subagent",
+                        Kind::Secondary,
+                        (a.enabled && a.mode != AgentMode::Primary && !self.local_dirty())
+                            .then(|| Action::TestRoute(Some(local::RouteTarget::Agent(a.name.into())))),
+                    ),
+                    (offer.0, Kind::Subtle, a.enabled.then_some(offer.1)),
                 ],
             );
             v.y += 40.0;

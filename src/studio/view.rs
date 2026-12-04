@@ -132,6 +132,11 @@ impl App {
     }
 
     pub fn paint_studio_dialog(&mut self, ui: &mut Ui, p: &mut Painter, w: f32, h: f32, focused: bool) {
+        if self.studio.route.progress.is_some()
+            && matches!(self.studio.form.as_ref().map(|f| &f.edit), Some(super::Edit::TestRoute))
+        {
+            self.refresh_route_form();
+        }
         let cw = 752.0_f32.min(w - 36.0);
         let pad = overlay::DIALOG_PAD;
         let inner = cw - 2.0 * pad;
@@ -197,7 +202,14 @@ impl App {
         }
         let fy = footer.cy() - button::HEIGHT / 2.0;
         let cancel = if yes.is_empty() { "Close" } else { "Cancel" };
-        if yes.is_empty() {
+        let route_actions = if matches!(form.as_ref().map(|f| &f.edit), Some(super::Edit::TestRoute)) {
+            self.route_footer()
+        } else {
+            vec![]
+        };
+        if !route_actions.is_empty() {
+            v.right_buttons(fy, &route_actions);
+        } else if yes.is_empty() {
             v.right_buttons(fy, &[(cancel, Kind::Secondary, (!self.studio.save_busy).then_some(Action::Back))]);
         } else {
             let mut buttons = vec![];
@@ -409,6 +421,57 @@ impl App {
                     facts.iter().map(|(label, value)| (*label, value.as_str(), Face::Mono)),
                 );
             }
+            Row::RoutePaths(path, report) => {
+                label(view.p, "Path");
+                view.ui.selector(view.p, view.x + 75.0, y, &super::routes::PATHS, *path, |n| act(Action::TestPath(n)));
+                if let Some(report) = report {
+                    let (text, level) = match &report.result {
+                        Some(Ok(())) => {
+                            let elapsed = report.stages.last().map_or(0, |s| s.elapsed_ms);
+                            (format!("Passed · {:.1}s", elapsed as f64 / 1000.0), Level::Good)
+                        }
+                        Some(Err(_)) => ("Test failed".into(), Level::Bad),
+                        None => ("Running…".into(), Level::Plain),
+                    };
+                    let x = view.x + view.w - ui::chip_width(view.p, &text);
+                    view.ui.chip(view.p, x, y + 14.0, &text, level);
+                }
+            }
+            Row::RouteStages(stages) => {
+                let cols = [
+                    Col::new("Stage", 2.1),
+                    Col::new("Observed (UTC)", 1.0),
+                    Col::num("Elapsed", 0.75),
+                    Col::fixed("Result", 105.0),
+                ];
+                ui::table(
+                    view.ui,
+                    view.p,
+                    view.x,
+                    y,
+                    view.w,
+                    &cols,
+                    stages
+                        .iter()
+                        .map(|stage| {
+                            vec![
+                                Cell::Text(stage.name.clone()),
+                                Cell::Mono(stage.observed.clone()),
+                                Cell::Text(if stage.elapsed_ms < 1000 {
+                                    format!("{} ms", stage.elapsed_ms)
+                                } else {
+                                    format!("{:.1} s", stage.elapsed_ms as f64 / 1000.0)
+                                }),
+                                Cell::Chips(vec![(
+                                    if stage.passed { "✓ Passed" } else { "Failed" }.into(),
+                                    if stage.passed { Level::Good } else { Level::Bad },
+                                )]),
+                            ]
+                        })
+                        .collect(),
+                    "Waiting for the first observation.",
+                );
+            }
         }
         view.y = y + row_height(view.p, view.w, row);
     }
@@ -445,6 +508,14 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         }
         Row::SelectionCount(_) => 25.0,
         Row::Facts(facts) => 22.0 + facts.iter().filter(|(_, value)| !value.is_empty()).count() as f32 * 30.0,
+        Row::RoutePaths(..) => 42.0,
+        Row::RouteStages(stages) => {
+            if stages.is_empty() {
+                62.0
+            } else {
+                42.0 + stages.len() as f32 * ui::ROW_H
+            }
+        }
         _ => 42.0,
     }
 }
