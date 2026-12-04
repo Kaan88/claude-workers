@@ -23,9 +23,9 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter};
 use mdshared_ui::settings::Value;
 use mdshared_ui::theme::{DARK, LIGHT};
-use model_gateway_desktop::app::{Act, App, FieldId, Page};
+use model_gateway_desktop::app::{Act, App, Dialog, FieldId, Page};
 use model_gateway_desktop::settings;
-use model_gateway_desktop::setup::Check;
+use model_gateway_desktop::setup::{Check, CommandId, Outcome as RunOutcome, RunEvent};
 use model_gateway_desktop::work::{self, Done};
 
 #[allow(dead_code)]
@@ -189,6 +189,7 @@ fn setup_ssh(args: &[String]) -> i32 {
         ]
     );
     match &args[11..] {
+        [command] if command.contains(" setup-run ") => setup_run_fixture(command),
         [binary, admin] if binary == SETUP_BINARY && admin == "admin-stdio" => {
             let status = Command::new(std::env::var_os("SHOTS_SETUP_GATEWAY").unwrap())
                 .arg("admin-stdio")
@@ -224,6 +225,150 @@ fn setup_ssh(args: &[String]) -> i32 {
         }
         command => panic!("Unexpected setup command: {command:?}"),
     }
+}
+
+fn setup_run_fixture(command: &str) -> i32 {
+    let mut input = BufReader::new(std::io::stdin().lock());
+    let mut start = String::new();
+    input.read_line(&mut start).unwrap();
+    assert_eq!(start.trim(), "start");
+    assert!(command.contains("setsid sh -c"));
+    if command.contains("uname -sm") {
+        println!("Linux x86_64");
+        std::io::stdout().flush().unwrap();
+        if std::env::var_os("SHOTS_RUN_STOP").is_some() {
+            let mut unused = Vec::new();
+            input.read_to_end(&mut unused).unwrap();
+            return 130;
+        }
+        if std::env::var_os("SHOTS_RUN_FAILURE").is_some() {
+            eprintln!("Claude CLI was not found on the server.");
+            return 17;
+        }
+        if let Some(gate) = std::env::var_os("SHOTS_RUN_GATE").map(PathBuf::from) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !gate.is_file() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(gate.is_file(), "the running frame was captured before completion");
+        }
+        println!("/home/operator/.local/bin/claude");
+    } else if command.contains("cargo build --release --locked") {
+        assert!(command.contains("git -C ~/src/model-gateway pull --ff-only"));
+        assert!(command.contains("model-gateway.bak"));
+        println!("Already up to date.");
+        println!("   Compiling model-gateway");
+        println!("    Finished release profile");
+        println!("Installed ~/.local/bin/model-gateway");
+    } else if command.contains("keys new opencode") {
+        let key = fixture_key();
+        eprintln!("This diagnostic must stay private: {key}");
+        println!("{key}\nThis is the key for opencode.");
+    } else {
+        panic!("Unexpected setup run");
+    }
+    0
+}
+
+fn fixture_key() -> String {
+    format!("kweb_1234abcd_{}", "a".repeat(64))
+}
+
+fn spawn_setup_run(app: &mut App) -> (u64, mpsc::Receiver<RunEvent>) {
+    let [task] = app.take_setup_runs().try_into().ok().expect("one setup run");
+    let serial = task.serial;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        task.run(|event| tx.send(event).unwrap());
+    });
+    (serial, rx)
+}
+
+fn finish_setup_run(app: &mut App, serial: u64, rx: mpsc::Receiver<RunEvent>, expected: RunOutcome) {
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(20)).expect("setup run sent an update");
+        if let RunEvent::Finished(result) = &event {
+            assert_eq!(result.outcome, expected);
+            app.setup_run_event(serial, event);
+            return;
+        }
+        app.setup_run_event(serial, event);
+    }
+}
+
+fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
+    app.wheel(5000.0);
+    app.wheel_rail(5000.0);
+    let gate = work_dir.join("showed-streaming");
+    std::env::set_var("SHOTS_RUN_GATE", &gate);
+    app.activate(Act::SetupRun(CommandId::Requirements));
+    let (serial, rx) = spawn_setup_run(app);
+    let event = rx.recv_timeout(Duration::from_secs(10)).expect("streaming before exit");
+    assert!(matches!(&event, RunEvent::Lines(lines) if lines == &["Linux x86_64"]));
+    app.setup_run_event(serial, event);
+    shot(app, dir, "17-setup-run-streaming");
+    std::fs::write(gate, "").unwrap();
+    std::env::remove_var("SHOTS_RUN_GATE");
+    finish_setup_run(app, serial, rx, RunOutcome::Exit(0));
+    shot(app, dir, "17-setup-run-success");
+    shot_sized(app, dir, "17-setup-run-minimum-success", 880.0, 560.0);
+    app.activate(Act::SetupToggleOutput(CommandId::Requirements));
+    shot(app, dir, "17-setup-run-collapsed");
+
+    std::env::set_var("SHOTS_RUN_FAILURE", "1");
+    app.activate(Act::SetupRun(CommandId::Requirements));
+    let (serial, rx) = spawn_setup_run(app);
+    finish_setup_run(app, serial, rx, RunOutcome::Exit(17));
+    std::env::remove_var("SHOTS_RUN_FAILURE");
+    shot(app, dir, "17-setup-run-failed");
+
+    std::env::set_var("SHOTS_RUN_STOP", "1");
+    app.activate(Act::SetupRun(CommandId::Requirements));
+    let (serial, rx) = spawn_setup_run(app);
+    let event = rx.recv_timeout(Duration::from_secs(10)).expect("streaming before Stop");
+    assert!(matches!(event, RunEvent::Lines(_)));
+    app.setup_run_event(serial, event);
+    app.activate(Act::SetupStop(CommandId::Requirements));
+    finish_setup_run(app, serial, rx, RunOutcome::Stopped);
+    std::env::remove_var("SHOTS_RUN_STOP");
+    shot(app, dir, "17-setup-run-stopped");
+
+    app.wheel(-350.0);
+    app.activate(Act::SetupRun(CommandId::Install));
+    assert!(matches!(&app.dialog, Some(Dialog::SetupConfirm(request)) if request.remote.host == SETUP_SERVER));
+    assert!(app.take_setup_runs().is_empty(), "a changing command waits for confirmation");
+    shot(app, dir, "17-setup-run-confirm");
+    shot_sized(app, dir, "17-setup-run-minimum-confirm", 880.0, 560.0);
+    app.activate(Act::DialogNo);
+    assert!(app.take_setup_runs().is_empty(), "Cancel leaves the server alone");
+    app.activate(Act::SetupRun(CommandId::Install));
+    app.activate(Act::DialogYes);
+    let (serial, rx) = spawn_setup_run(app);
+    finish_setup_run(app, serial, rx, RunOutcome::Exit(0));
+    let [check] = app.take_jobs().try_into().ok().expect("successful install queued the binary check");
+    assert!(matches!(check.origin, work::Origin::Setup { check: Check::Binary, .. }));
+    let result = work::run(&check.gateway, &check.job);
+    app.done(Done { gen: check.gen, origin: check.origin, job: check.job, result });
+
+    app.activate(Act::SetupRun(CommandId::Key));
+    app.activate(Act::DialogYes);
+    let (serial, rx) = spawn_setup_run(app);
+    let event = rx.recv_timeout(Duration::from_secs(10)).expect("private key result");
+    assert!(matches!(&event, RunEvent::Finished(result) if result.outcome == RunOutcome::Exit(0)));
+    app.setup_run_event(serial, event);
+    let Some(Dialog::Secret { made, .. }) = &app.dialog else { panic!("expected the one-time key dialog") };
+    assert!(made.key == fixture_key(), "the one-time key dialog received the generated key");
+    app.activate(Act::DialogNo);
+    assert!(app.dialog.is_none());
+    let [check] = app.take_jobs().try_into().ok().expect("successful key creation queued the keys check");
+    assert!(matches!(check.origin, work::Origin::Setup { check: Check::Keys, .. }));
+    std::env::set_var("SHOTS_SETUP_READY", "1");
+    let result = work::run(&check.gateway, &check.job);
+    std::env::remove_var("SHOTS_SETUP_READY");
+    assert!(matches!(&result, Ok(work::Reply::Setup(text)) if text.contains("2 named keys")));
+    app.done(Done { gen: check.gen, origin: check.origin, job: check.job, result });
+    app.wheel(-600.0);
+    shot(app, dir, "17-setup-run-key-created");
 }
 
 fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
@@ -324,6 +469,7 @@ fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
         app.done(Done { gen: outgoing.gen, origin: outgoing.origin, job: outgoing.job, result });
     }
     std::env::remove_var("SHOTS_SETUP_READY");
+    setup_run_shots(&mut app, dir, work_dir);
 }
 
 fn main() {
@@ -605,6 +751,12 @@ fn main() {
     shot(&mut idle, &shots, "00-connecting");
     settle(&mut idle);
     shot(&mut idle, &shots, "00-not-running");
+    idle.show(Page::Setup);
+    idle.activate(Act::SetupRun(CommandId::Requirements));
+    assert!(idle.take_setup_runs().is_empty());
+    shot(&mut idle, &shots, "17-setup-run-disabled");
+    assert!(idle.hits.iter().any(|(_, act)| *act == Act::SetupUnavailable(CommandId::Requirements)));
+    assert!(idle.hits.iter().any(|(_, act)| *act == Act::CopySetup(0)));
 
     if let Some((exe, secs)) = live {
         let mut child = Command::new(&exe)

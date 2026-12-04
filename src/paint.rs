@@ -158,6 +158,13 @@ impl App {
             self.paint_scrolled(&mut ui, p, view, focused);
         }
 
+        if self.dialog.is_none() && self.find.is_none() {
+            if let Some(act @ Act::SetupUnavailable(_)) = self.hover.as_ref() {
+                if let Some((rect, _)) = ui.hits.iter().find(|(_, hit)| hit == act) {
+                    overlay::Bubble::tip(p, crate::setup::SSH_RUN_HINT, *rect, w, h).draw(p, &pal);
+                }
+            }
+        }
         if self.dialog.is_some() {
             // Only the dialog (and the caption buttons) answer while it is open.
             ui.hits.retain(|(_, a)| matches!(a, Act::Caption(_)));
@@ -338,7 +345,8 @@ impl App {
     fn paint_dialog(&mut self, ui: &mut Ui, p: &mut Painter, w: f32, h: f32, focused: bool) {
         let pal = self.pal;
         let Some(dialog) = self.dialog.clone() else { return };
-        let cw = 520.0_f32.min(w - 48.0);
+        let width: f32 = if matches!(dialog, Dialog::SetupConfirm(_)) { 720.0 } else { 520.0 };
+        let cw = width.min(w - 48.0);
         let inner = cw - 2.0 * overlay::DIALOG_PAD;
         // The body's height first, so the card is as tall as what it holds.
         let (title, body_h, yes, yes_kind, yes_on): (String, f32, String, Kind, bool) = match &dialog {
@@ -351,6 +359,18 @@ impl App {
                     bh += 16.0 + 20.0 + 34.0 + 22.0;
                 }
                 (title.clone(), bh, yes.clone(), Kind::Destructive, true)
+            }
+            Dialog::SetupConfirm(request) => {
+                let code_h = p.paragraph_height_wrapped(
+                    Face::Mono,
+                    12.5,
+                    inner - 24.0,
+                    &request.command,
+                    mdshared_ui::gfx::Wrap::Anywhere,
+                );
+                let height = (code_h + 20.0).min((h - 190.0).max(40.0));
+                let yes = if request.id.interactive() { "Open in terminal" } else { "Run command" };
+                (format!("Run on {}?", request.remote.host), height, yes.into(), Kind::Destructive, true)
             }
             Dialog::NewKey { edit, error, busy, .. } => {
                 let mut bh = 4.0 * 62.0 + 26.0 + 30.0 + 8.0;
@@ -409,6 +429,37 @@ impl App {
                     );
                     y += 20.0;
                     self.paint_field(ui, p, FieldId::RotateDays, Rect::new(x, y, 220.0, 32.0), focused);
+                }
+            }
+            Dialog::SetupConfirm(request) => {
+                let viewport = Rect::new(x, y, inner, body_h);
+                p.frame(viewport, 6.0, pal.field, pal.line);
+                let text_w = inner - 24.0;
+                let full = p.paragraph_height_wrapped(
+                    Face::Mono,
+                    12.5,
+                    text_w,
+                    &request.command,
+                    mdshared_ui::gfx::Wrap::Anywhere,
+                );
+                let view = Rect::new(x + 10.0, y + 10.0, inner - 14.0, body_h - 20.0);
+                self.setup.confirm_view = view;
+                self.setup.confirm_max_scroll = (full - view.h).max(0.0);
+                self.setup.confirm_scroll = self.setup.confirm_scroll.clamp(0.0, self.setup.confirm_max_scroll);
+                let clip = p.clip(view);
+                p.paragraph_wrapped(
+                    Face::Mono,
+                    12.5,
+                    view.x,
+                    view.y - self.setup.confirm_scroll,
+                    text_w,
+                    &request.command,
+                    pal.text,
+                    mdshared_ui::gfx::Wrap::Anywhere,
+                );
+                p.restore(clip);
+                if let Some((track, thumb)) = scroll::scrollbar(view, full, view.h, self.setup.confirm_scroll) {
+                    scroll::draw_scrollbar(p, &pal, track, thumb, false);
                 }
             }
             Dialog::NewKey { edit: Some(_), routes, expiry, error, .. } => {
@@ -494,7 +545,7 @@ impl App {
         ui.button_in(p, Rect::new(bx, by, yw, button::HEIGHT), &yes, yes_kind, yes_on.then_some(Act::DialogYes));
         let no = match &dialog {
             Dialog::Confirm { .. } => Some("No, leave it"),
-            Dialog::NewKey { .. } => Some("Cancel"),
+            Dialog::NewKey { .. } | Dialog::SetupConfirm(_) => Some("Cancel"),
             Dialog::Secret { .. } => None,
         };
         if let Some(no) = no {
