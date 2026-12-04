@@ -1,6 +1,6 @@
 //! The client-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
-//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`, `/healthz`), CORS,
-//! starting both listeners, and shutting down.
+//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/images/generations`, `/v1/models`,
+//! `/health`, `/healthz`), CORS, starting both listeners, and shutting down.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
 use crate::image::Image;
+use crate::images;
 use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
@@ -45,6 +46,7 @@ enum Route {
     Completions,
     Messages,
     CountTokens,
+    Images,
     Other,
 }
 
@@ -68,6 +70,7 @@ impl Route {
             "/completions" => Route::Completions,
             "/messages" => Route::Messages,
             "/messages/count_tokens" => Route::CountTokens,
+            "/images/generations" => Route::Images,
             p if p.strip_prefix("/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
             _ => Route::Other,
         }
@@ -85,6 +88,7 @@ impl Route {
             Route::Completions => "/v1/completions",
             Route::Messages => "/v1/messages",
             Route::CountTokens => "/v1/messages/count_tokens",
+            Route::Images => "/v1/images/generations",
             Route::Other => "(other)",
         }
     }
@@ -107,13 +111,23 @@ impl Route {
         }
     }
 
-    /// The route's name in a refusal of the wrong shape.
-    fn shape_name(self) -> &'static str {
+    /// The route's short name for usage and activity, and for a refusal of the wrong shape.
+    fn name(self) -> &'static str {
         match self {
             Route::Messages | Route::CountTokens => "messages",
             Route::Responses => "responses",
             Route::Completions => "completions",
+            Route::Images => "images",
             _ => "chat",
+        }
+    }
+
+    fn key_scope(self) -> &'static str {
+        // Chat can already generate images using the same Codex models and tool.
+        if self == Route::Images {
+            "chat"
+        } else {
+            self.name()
         }
     }
 
@@ -124,9 +138,12 @@ impl Route {
 
     fn methods(self) -> &'static str {
         match self {
-            Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::CountTokens => {
-                "POST, OPTIONS"
-            }
+            Route::Chat
+            | Route::Responses
+            | Route::Completions
+            | Route::Messages
+            | Route::CountTokens
+            | Route::Images => "POST, OPTIONS",
             _ => "GET, HEAD, OPTIONS",
         }
     }
@@ -547,8 +564,8 @@ async fn authorized(
             }
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
-        (Route::Chat | Route::Responses | Route::Completions | Route::Messages, &Method::POST) => {
-            chat(state, req, key, identity, public, route, protocol).await
+        (Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::Images, &Method::POST) => {
+            run_request(state, req, key, identity, public, route, protocol).await
         }
         (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
         _ => not_allowed(protocol, route),
@@ -673,7 +690,7 @@ async fn count_tokens(
     protocol: Protocol,
 ) -> Response<Body> {
     // A part of the Messages route: a key that may not use that route may not use this either.
-    if !identity.allows_route(Route::CountTokens.shape_name()) {
+    if !identity.allows_route(Route::CountTokens.key_scope()) {
         return refuse(protocol, Refusal::KeyRoute);
     }
     let limits = state.limits();
@@ -698,7 +715,7 @@ const NO_MODEL: &str = "-";
 /// A request to one of the run routes. Every such request that came with a good key is counted
 /// in the usage history, whatever becomes of it: an answer, a refusal (counted as an error, with
 /// the model `-` when it was refused before its model was read), or a client that went away.
-async fn chat(
+async fn run_request(
     state: &Arc<State>,
     req: Request<Incoming>,
     key: Option<Secret>,
@@ -707,7 +724,7 @@ async fn chat(
     route: Route,
     protocol: Protocol,
 ) -> Response<Body> {
-    let mut meter = Some(Meter::new(state, &identity.label, NO_MODEL, route.shape_name()));
+    let mut meter = Some(Meter::new(state, &identity.label, NO_MODEL, route.name()));
     match answer(state, req, key, (&identity, public), route, protocol, &mut meter).await {
         Ok(response) => response,
         Err(refusal) => {
@@ -775,20 +792,25 @@ async fn answer(
     protocol: Protocol,
     meter: &mut Option<Meter>,
 ) -> Result<Response<Body>, Refusal> {
-    let route_name = route.shape_name();
-    if !identity.allows_route(route_name) {
+    let route_name = route.name();
+    if !identity.allows_route(route.key_scope()) {
         return Err(Refusal::KeyRoute);
     }
     let limits = state.limits();
     let body = read_body(state, req, &limits, identity).await?;
     let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
+    let mut image_format = None;
     let bytes = &body.bytes;
     let parsed = match route {
         Route::Messages => anthropic::parse_request(bytes, limits, models),
         Route::Completions => completions::parse_request(bytes, limits, models),
         Route::Responses => responses::parse_request(bytes, limits, models).map(|(chat, e)| {
             echo = Some(e);
+            chat
+        }),
+        Route::Images => images::parse_request(bytes, limits, &state.config).map(|(chat, format)| {
+            image_format = Some(format);
             chat
         }),
         _ => openai::parse_request(bytes, limits, models),
@@ -852,12 +874,19 @@ async fn answer(
     if started {
         meter.counts.runs = 1;
     }
+    let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // What a run that went away without a last word is called: by the CLI that ran it.
+    let ended = run::Backend::of(&state.config, &chat.model).ended();
+    if let Some(format) = image_format {
+        let mut response = whole(WholeWriter::Images(format, created), events, (protocol, ended), meter).await;
+        response.extensions_mut().insert(shape);
+        return Ok(response);
+    }
     let json = chat.format.is_some();
     // The answer's id, as the route's own service writes one.
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
-    let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let model = chat.model.clone();
-    let writer = match route {
+    let mut writer = match route {
         Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
         Route::Responses => Writer::Responses(responses::Writer::new(
             format!("resp_{}", random_hex(24).unwrap_or_default()),
@@ -874,14 +903,12 @@ async fn answer(
             usage: chat.include_usage,
         },
     };
-    // What a run that went away without a last word is called: by the CLI that ran it.
-    let ended = run::Backend::of(&state.config, &chat.model).ended();
     let mut response = if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
         stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
     } else {
-        whole(writer, events, json, (protocol, ended), meter).await
+        whole(WholeWriter::Completion(&mut writer, json), events, (protocol, ended), meter).await
     };
     response.extensions_mut().insert(shape);
     Ok(response)
@@ -998,8 +1025,7 @@ impl Writer {
         }
     }
 
-    /// Images the model generated. Every route carries them as markdown in the answer's text
-    /// (see [`images_markdown`]); the Responses route also has an output item for each.
+    /// The text routes carry generated images as markdown. Responses also has an output item for each.
     fn images(&mut self, images: &[Image]) {
         if let Writer::Responses(w) = self {
             w.images(images);
@@ -1060,44 +1086,63 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
     resp
 }
 
+enum WholeWriter<'a> {
+    /// A code fence is taken off a whole JSON answer when what is inside is valid JSON.
+    Completion(&'a mut Writer, bool),
+    Images(images::ResponseFormat, u64),
+}
+
+fn no_image(protocol: Protocol, text: &str, fallback: &str) -> Response<Body> {
+    let text = text.trim();
+    let message = if text.is_empty() { fallback } else { text };
+    let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
+    response.extensions_mut().insert(ErrorKind("no_image_generated"));
+    response
+}
+
 /// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
-/// future with `events`, and the run sees its response gone and ends. `json`: the client asked
-/// for a JSON answer; a code fence around a whole answer is taken off when what is inside is
-/// JSON, and the text is given as it is otherwise.
+/// future with `events`, and the run sees its response gone and ends.
 async fn whole(
-    mut writer: Writer,
+    writer: WholeWriter<'_>,
     mut events: mpsc::Receiver<Event>,
-    json: bool,
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
     let mut text = String::new();
     let mut images = Vec::new();
-    loop {
+    let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
             Some(Event::Text(t)) => text.push_str(&t),
             Some(Event::Images(list)) => images = list,
-            Some(Event::ToolCalls(calls, usage)) => {
-                meter.usage(&usage);
-                return writer.whole(&text, &calls, &usage, &Finish::Stop);
-            }
-            Some(Event::Done(usage, finish)) => {
-                meter.usage(&usage);
-                let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
-                answer.push_str(&images_markdown(!answer.is_empty(), &images));
-                writer.images(&images);
-                return writer.whole(&answer, &[], &usage, &finish);
-            }
-            Some(Event::Error(message)) => {
+            Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
+            Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
+            error => {
                 meter.failed();
-                return whole_error(protocol, message);
-            }
-            None => {
-                meter.failed();
-                return whole_error(protocol, ended);
+                let message = if let Some(Event::Error(message)) = error { message } else { ended };
+                return match writer {
+                    WholeWriter::Completion(..) => whole_error(protocol, message),
+                    WholeWriter::Images(..) => no_image(protocol, &text, message),
+                };
             }
         }
+    };
+    meter.usage(&usage);
+    match writer {
+        WholeWriter::Completion(writer, json) => {
+            let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
+            let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+            answer.push_str(&images_markdown(!answer.is_empty(), &images));
+            writer.images(&images);
+            writer.whole(&answer, &calls, &usage, &finish)
+        }
+        WholeWriter::Images(format, created) => match images.into_iter().next() {
+            Some(image) => http::json(200, format.body(created, image)),
+            None => {
+                meter.failed();
+                no_image(protocol, &text, "the Codex model ended its turn without generating an image")
+            }
+        },
     }
 }
 

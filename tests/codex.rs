@@ -7,12 +7,14 @@ mod support;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use model_gateway::panel::{Gateway as AdminGateway, NewKey};
 use serde_json::{json, Value};
 use support::*;
 
 /// The image fake-codex "generates" and the one the tests send, as base64.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const JPEG: &str = "/9j/4AAQSkZJRgA=";
+const IMAGES: &str = "/v1/images/generations";
 
 fn script(scenarios: Value) -> Value {
     json!({ "scenarios": scenarios })
@@ -473,6 +475,148 @@ fn calls_that_cannot_be_handed_on_and_a_client_that_never_answers() {
 
 fn image_steps() -> Value {
     json!([{"text": "Here it is."}, {"image": "png"}, {"image": "text"}, {"image": "jpeg"}])
+}
+
+#[test]
+fn images_generation_returns_one_base64_image_with_the_first_codex_model() {
+    let prompt = "Draw a square bridge";
+    let gateway = codex_gateway(json!([{"when": prompt, "steps": image_steps()}]), &["--codex-model", "gpt-second"]);
+    let request = json!({"prompt": prompt, "n": 1, "size": "1024x1024"});
+    let response = gateway.request("POST", IMAGES, None, Some(&request.to_string()));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let result = response.json();
+    assert!(result["created"].as_u64().is_some_and(|t| t.abs_diff(model_gateway::keys::now()) < 60));
+    assert_eq!(result, json!({"created": result["created"], "data": [{"b64_json": PNG}]}));
+    let records = gateway.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert!(args_of(record).windows(2).any(|pair| pair == ["-m", CODEX_MODEL]));
+    assert_eq!(record["prompt"], prompt);
+    let system = record["system"].as_str().unwrap();
+    assert!(system.contains("(image_gen) exactly once") && system.contains("1024x1024"), "{system}");
+    assert!(record["mcp_url"].is_null() && !args_of(record).iter().any(|arg| arg.contains(prompt)));
+    gateway.assert_no_cli_left();
+    assert!(!Path::new(record["generated_dir"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn images_generation_accepts_aliases_and_returns_an_inline_url() {
+    let gateway = codex_gateway(
+        json!([{"when": "Draw", "steps": [{"image": "png"}]}]),
+        &["--codex-model", "gpt-second", "--image-model", "gpt-second"],
+    );
+    let image_url = json!([{"url": format!("data:image/png;base64,{PNG}")}]);
+    for (model, expected) in [("gpt-image-1", "gpt-second"), ("dall-e-3", "gpt-second"), (CODEX_MODEL, CODEX_MODEL)] {
+        let prompt = format!("Draw {model}");
+        let request = json!({"prompt": prompt, "model": model, "size": "768x1024", "quality": "high",
+            "background": "transparent", "response_format": "url", "output_format": "jpeg", "user": "end-user",
+            "ignored_field": true});
+        let response = gateway.request("POST", "/images/generations", None, Some(&request.to_string()));
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["data"], image_url);
+        let record = gateway.records().into_iter().find(|r| r["prompt"] == prompt).unwrap();
+        assert!(args_of(&record).windows(2).any(|pair| pair == ["-m", expected]));
+        let system = record["system"].as_str().unwrap();
+        for instruction in ["768x1024", "high", "transparent"] {
+            assert!(system.contains(instruction), "{system}");
+        }
+        assert!(!system.contains("end-user"));
+    }
+    let listed = gateway.request("GET", "/v1/models", None, None).json();
+    assert!(!listed["data"].as_array().unwrap().iter().any(|m| m["id"] == "gpt-image-1" || m["id"] == "dall-e-3"));
+}
+
+#[test]
+fn images_generation_rejects_other_models_and_multiple_images() {
+    let gateway = codex_gateway(plain(), &[]);
+    for (body, param) in [
+        (json!({"prompt": "Draw", "model": "haiku"}), "model"),
+        (json!({"prompt": "Draw", "model": "not-served"}), "model"),
+        (json!({"prompt": "Draw", "n": 2}), "n"),
+        (json!({"prompt": "Draw", "n": 5}), "n"),
+        (json!({"prompt": "Draw", "size": "0x1024"}), "size"),
+        (json!({"prompt": "Draw", "response_format": "jpeg"}), "response_format"),
+        (json!({}), "prompt"),
+    ] {
+        let r = gateway.request("POST", IMAGES, None, Some(&body.to_string()));
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        assert_eq!(r.json()["error"]["param"], param);
+    }
+    assert!(gateway.records().is_empty());
+
+    let claude_only = Gateway::start(script(plain()), &[], None);
+    let r = claude_only.request("POST", IMAGES, None, Some(r#"{"prompt":"Draw"}"#));
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("needs the Codex CLI"));
+    assert!(claude_only.records().is_empty());
+}
+
+#[test]
+fn images_generation_reports_a_missing_image_and_accounts_for_the_turn() {
+    let gateway = codex_gateway(plain(), &[]);
+    let request = json!({"prompt": "Say hello", "size": "auto", "response_format": "b64_json"});
+    let r = gateway.request("POST", IMAGES, None, Some(&request.to_string()));
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(
+        r.json()["error"],
+        json!({"type": "server_error", "code": "no_image_generated", "param": null,
+        "message": "Hello from the fake Codex."})
+    );
+    let usage = AdminGateway::local(gateway.dir.join("state"), None).usage(1).unwrap();
+    let row = usage.by_route.iter().find(|r| r.name == "images").unwrap();
+    assert_eq!((row.counts.requests, row.counts.runs, row.counts.errors), (1, 1, 1));
+    assert_eq!((row.counts.input, row.counts.cache_read, row.counts.output), (20, 3400, 9));
+    let log = gateway.stop();
+    assert!(log.contains("POST /v1/images/generations 502"));
+    assert!(!log.contains("Say hello") && !log.contains("Hello from the fake Codex."));
+}
+
+#[test]
+fn images_generation_requires_auth_and_uses_the_chat_scope() {
+    let files = unique_dir();
+    let keys = files.join("keys.json");
+    let mut args = codex_args().to_vec();
+    args.extend(["--keys", keys.to_str().unwrap()]);
+    let gateway = Gateway::start(script(json!([{"when": "Draw", "steps": [{"image": "png"}]}])), &args, None);
+    let admin = AdminGateway::local(gateway.dir.join("state"), None);
+    let make_key = |label: &str, routes, models| {
+        admin.create_key(&NewKey { label: label.into(), routes, models, ..Default::default() }).unwrap()
+    };
+    let chat = make_key("chat only", Some(vec!["chat".into()]), Some(vec![CODEX_MODEL.into()]));
+    let responses = make_key("responses only", Some(vec!["responses".into()]), None);
+    let claude = make_key("claude only", Some(vec!["chat".into()]), Some(vec!["haiku".into()]));
+    let all = make_key("all routes", None, None);
+    let post = |key| gateway.request("POST", IMAGES, key, Some(r#"{"prompt":"Draw","model":"gpt-image-1"}"#));
+    let denied = post(None);
+    assert_eq!(denied.status, 401);
+    assert!(denied.head.to_ascii_lowercase().contains("www-authenticate: bearer"));
+    let denied = post(Some(&responses.key));
+    assert_eq!(denied.status, 403);
+    assert_eq!(denied.json()["error"]["message"], "this key may not use this route");
+    let denied = post(Some(&claude.key));
+    assert_eq!(denied.status, 403);
+    assert_eq!(denied.json()["error"]["message"], "this key may not use this model");
+    assert_eq!(post(Some(&chat.key)).status, 200);
+    assert_eq!(post(Some(&all.key)).status, 200);
+    assert_eq!(gateway.records().len(), 2);
+    let _ = std::fs::remove_dir_all(files);
+}
+
+#[test]
+fn a_disconnected_images_request_releases_its_codex_run_slot() {
+    let gateway = codex_gateway(
+        json!([{"when": "Hang", "steps": [{"hang_ms": 30000}]}, {"when": "Draw", "steps": [{"image": "png"}]}]),
+        &["--max-runs", "1"],
+    );
+    let stream = send(gateway.addr, "POST", IMAGES, None, Some(r#"{"prompt":"Hang"}"#), false);
+    let records = gateway.wait_records(1);
+    let pid = records[0]["pid"].as_u64().unwrap() as u32;
+    let draw = || gateway.request("POST", IMAGES, None, Some(r#"{"prompt":"Draw"}"#));
+    assert_eq!(draw().status, 429);
+    drop(stream);
+    assert!(wait_gone(pid, Duration::from_secs(10)), "the Codex CLI outlived its client");
+    wait_for("the end of the image run is logged", || gateway.log().contains("run ended: the client went away"));
+    assert_eq!(draw().status, 200);
 }
 
 #[test]

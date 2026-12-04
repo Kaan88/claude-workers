@@ -24,6 +24,9 @@ pub enum Refusal {
     BadJson,
     NotChat,
     UnknownModel,
+    ImagesNeedCodex,
+    ImageModel,
+    InvalidImageRequest(&'static str, &'static str),
     TooManyMessages(Over),
     TooManyTools(Over),
     BadToolName,
@@ -95,7 +98,7 @@ impl Refusal {
     pub fn status(self) -> u16 {
         match self {
             Refusal::Unauthorized => 401,
-            Refusal::NotFound | Refusal::UnknownModel => 404,
+            Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
             Refusal::Mismatch => 409,
             Refusal::RunEnded => 410,
@@ -151,6 +154,9 @@ impl Refusal {
             Refusal::BadJson => "the request is not valid JSON",
             Refusal::NotChat => "the request is not a chat completion",
             Refusal::UnknownModel => "this model is not offered by the gateway",
+            Refusal::ImagesNeedCodex => "image generation needs the Codex CLI (--codex and --codex-model)",
+            Refusal::ImageModel => "image generation requires a served Codex model or an OpenAI image model id",
+            Refusal::InvalidImageRequest(_, message) => message,
             Refusal::TooManyMessages(_) => "the request has too many messages",
             Refusal::TooManyTools(_) => "the request has too many tools",
             Refusal::BadToolName => "a tool name may hold only letters, digits, _ and - (at most 64)",
@@ -216,7 +222,8 @@ impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
             Refusal::BadJson => "invalid_json",
-            Refusal::UnknownModel => "model_not_found",
+            Refusal::UnknownModel | Refusal::ImageModel => "model_not_found",
+            Refusal::ImagesNeedCodex => "images_require_codex",
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
@@ -247,7 +254,8 @@ impl Refusal {
     /// OpenAI's `param`: the request field at fault, when there is one.
     pub fn param(self) -> Option<&'static str> {
         match self {
-            Refusal::UnknownModel => Some("model"),
+            Refusal::UnknownModel | Refusal::ImageModel => Some("model"),
+            Refusal::InvalidImageRequest(field, _) => Some(field),
             Refusal::TooManyTools(_) | Refusal::BadToolName | Refusal::DuplicateTool | Refusal::SchemaTooLarge(_) => {
                 Some("tools")
             }
@@ -526,7 +534,7 @@ pub struct ChatRequest {
     pub choice: Choice,
     /// False: one tool call per turn is handed to the client; the model is told the others wait.
     pub parallel_calls: bool,
-    /// Further sentences of the gateway's own for the system prompt (the legacy completions route).
+    /// Further sentences of the gateway's own for the system prompt (completions and images).
     pub extra_notes: Vec<String>,
 }
 

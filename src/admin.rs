@@ -643,7 +643,7 @@ pub fn status(state: &State) -> Value {
         "pid": std::process::id(),
         "listen": format!("http://{}/v1", state.public_addr),
         "routes": ["/v1/chat/completions", "/v1/responses", "/v1/completions", "/v1/messages",
-            "/v1/messages/count_tokens", "/v1/models", "/health", "/healthz"],
+            "/v1/messages/count_tokens", "/v1/images/generations", "/v1/models", "/health", "/healthz"],
         "models": config.models,
         "keys": {
             "required": state.keys.required(),

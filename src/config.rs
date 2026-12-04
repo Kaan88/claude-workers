@@ -173,6 +173,8 @@ ROUTES
                                 state: previous_response_id and background are refused
     POST /v1/completions        legacy completions (one prompt, n = 1, stream or whole,
                                 max_tokens, stop, suffix); no tools
+    POST /v1/images/generations  generate one image with Codex (n = 1), in b64_json or as a
+                                data URL; named keys use the chat scope
     GET  /v1/models[/<id>]      the models offered (read by both kinds of client); pages
                                 with limit, after_id, before_id (20 a page for a request with
                                 anthropic-version or x-api-key, otherwise all)
@@ -231,6 +233,8 @@ OPTIONS
     --codex-model <id>          a model the Codex CLI serves (repeatable), for example
                                 gpt-6.2-sol: offered beside the others under exactly this id,
                                 and given to Codex as its model. Needs --codex
+    --image-model <id>          default model for image generations [default: the first
+                                --codex-model]; must be one of the --codex-model ids
     --model <name>              also offer this model name (repeatable); the built-in names are
                                 default, haiku, sonnet, opus and fable
     --effort <level>            effort for requests that name none: low, medium, high, xhigh or
@@ -437,6 +441,8 @@ pub struct Config {
     pub models: Vec<String>,
     /// Of `models`: the ones the Codex CLI serves (`--codex-model`).
     pub codex_models: Vec<String>,
+    /// An override for the default Images API model (`--image-model`).
+    pub image_model: Option<String>,
     /// Browser origins allowed by CORS (`*` for any); empty: no CORS headers at all.
     pub cors_origins: Vec<String>,
     /// Proxies whose client header the lockout believes.
@@ -458,6 +464,10 @@ impl Config {
     /// Whether a request for this model runs the Codex CLI (any other runs the Claude CLI).
     pub fn is_codex(&self, model: &str) -> bool {
         self.codex.is_some() && self.codex_models.iter().any(|m| m == model)
+    }
+
+    pub fn default_image_model(&self) -> Option<&str> {
+        self.image_model.as_deref().or_else(|| self.codex_models.first().map(String::as_str))
     }
 }
 
@@ -719,6 +729,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut codex: Option<PathBuf> = None;
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
     let mut codex_models: Vec<String> = Vec::new();
+    let mut image_model: Option<String> = None;
     let mut cors_origins: Vec<String> = Vec::new();
     let mut trusted_proxies: Vec<IpAddr> = Vec::new();
     let mut client_ip_header = ClientIpHeader::default();
@@ -794,6 +805,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                     codex_models.push(name);
                 }
             }
+            "--image-model" => image_model = Some(text(value("--image-model")?, "--image-model")?),
             "--effort" => {
                 let level = text(value("--effort")?, "--effort")?;
                 if !EFFORTS.contains(&level.as_str()) {
@@ -819,6 +831,9 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     }
     if codex_models.iter().any(|m| models.contains(m)) {
         return Err("a --codex-model has the name of a model the Claude CLI serves".into());
+    }
+    if image_model.as_ref().is_some_and(|m| !codex_models.contains(m)) {
+        return Err("--image-model must name a model served by --codex-model".into());
     }
     models.extend(codex_models.iter().cloned());
 
@@ -868,6 +883,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         codex,
         models,
         codex_models,
+        image_model,
         effort,
         limits,
         credential,
@@ -1253,6 +1269,23 @@ mod tests {
         assert!(parse(args(&["--config", bad.to_str().unwrap()]), &no_env).unwrap_err().contains("line 1"));
         let _ = std::fs::remove_file(bad);
         assert!(parse(args(&["--config", "/no/such/file"]), &no_env).is_err());
+    }
+
+    #[test]
+    fn the_default_image_model_comes_from_config_or_the_command_line() {
+        let file = temp_file(
+            "image-model",
+            "codex = codex\ncodex-model = gpt-first\ncodex-model = gpt-second\nimage-model = gpt-second\n",
+        );
+        let path = file.to_str().unwrap();
+        assert_eq!(serve(&["--config", path], &no_env).default_image_model(), Some("gpt-second"));
+        let cfg = serve(&["--config", path, "--image-model", "gpt-first"], &no_env);
+        assert_eq!(cfg.default_image_model(), Some("gpt-first"));
+        for options in [&["--image-model", "gpt-first"][..], &["--config", path, "--image-model", "haiku"]] {
+            let error = parse(args(options), &no_env).unwrap_err();
+            assert!(error.contains("--image-model must name a model served by --codex-model"), "{error}");
+        }
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

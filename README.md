@@ -219,9 +219,9 @@ c03bb9a5  laptop                   made 2026-11-25  expires 2027-02-23  (models 
 `prune` answers `removed 2 revoked keys from <file>`. The file is
 `~/.config/model-gateway/keys.json` (`%APPDATA%\model-gateway\keys.json`) unless `--keys` names
 another; the serving gateway uses it only when started with `--keys <that file>`, and then picks
-up every change within 2 s. `--routes` takes `chat`, `responses`, `completions`, `messages`;
-`--models` takes names the gateway offers; a key without `--max-runs` may have half of the
-gateway's. More in [Named keys](#named-keys).
+up every change within 2 s. `--routes` takes `chat` (including image generations), `responses`,
+`completions` and `messages`. `--models` takes names the gateway offers. A key without
+`--max-runs` may have half of the gateway's. More in [Named keys](#named-keys).
 
 ### Tunnel on/off
 
@@ -625,6 +625,7 @@ clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
 | `POST /v1/messages/count_tokens` | an **estimate** of the input tokens, `{"input_tokens": n}`, marked by the header `model-gateway-token-count: estimate`; runs nothing (below) |
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
+| `POST /v1/images/generations` | OpenAI Images: one image per request through the Codex CLI, with `b64_json` or an inline data URL (below) |
 | `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `type`, `display_name`, `created_at`, effort capabilities, `has_more`, `first_id`, `last_id`); pages with `limit`, `after_id`, `before_id`; the id in the path is percent-decoded (`sonnet%5B1m%5D` is `sonnet[1m]`) |
 | `GET /health` | `204`, no body, no key needed |
 | `GET /healthz` | `200` with the text `ok`, no key needed (for checkers that want a body) |
@@ -639,7 +640,7 @@ route is a 405 with an `Allow` header; an unknown path is a 404 before the key i
 otherwise).
 
 A model served by the Codex CLI (`--codex-model`) is asked for on the same routes, by its id. An
-image its model generates is part of the answer: on every route as markdown at the end of the
+image its model generates is part of the answer: on the text routes as markdown at the end of the
 answer's text, `![image](data:image/png;base64,...)`, and on `/v1/responses` also as an
 `image_generation_call` output item (see "Models served by the Codex CLI").
 
@@ -1174,13 +1175,13 @@ the client note. What differs:
   Codex with `-i <file>` (the paths are the only thing of them on the command line). Codex takes
   them beside the text, not inside it, so the text marks each one's place with `[image 1]`,
   `[image 2]`, in the order of the files.
-- **Images in the answer.** Codex saves what its model generates in
+- **Images in text answers.** Codex saves what its model generates in
   `$CODEX_HOME/generated_images/<thread id>/` (`~/.codex/...` without `CODEX_HOME`) and says
   nothing of it in its output. When the turn completes, the gateway reads that folder (PNG, JPEG,
   GIF or WebP by their first bytes, at most 4 images, each at most `--max-image-bytes`; anything
   else there is left out), sends the images and removes the folder; the folder of a run that
   failed or was ended is removed too. Neither chat protocol has an image in an answer, so on
-  every route the images are put at the end of the answer's text as markdown, one a paragraph:
+  the text routes the images are put at the end of the answer's text as markdown, one a paragraph:
   `![image](data:image/png;base64,...)`, which is what chat clients show as an image. This text
   is not looked at by stop sequences or by the `max_tokens` limit and is not counted. On
   `/v1/responses` each image is also an output item after the message,
@@ -1199,6 +1200,28 @@ the client note. What differs:
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
 - **The admin channel's self-tests and its look at the CLI's version** run the Claude CLI only.
+
+#### OpenAI Images API
+
+`POST /v1/images/generations` (also `/images/generations`) requires a non-empty `prompt`.
+Omit `model` or send a `gpt-image-*` or `dall-e-*` image model id to use the default Codex
+model. Set it with `--image-model <id>` or `image-model = <id>` in `gateway.conf`. The id must
+be a served `--codex-model`, and without an override the first `--codex-model` is the default.
+A request can also name a served Codex model directly. A Claude or unknown model is refused
+with 400. With no Codex CLI configured the route returns 404. Named key model restrictions
+check the selected Codex model. The usual `chat` route scope covers image generations, and
+usage reports them under `images`.
+
+Each request starts one normal Codex run and asks for exactly one image generation tool call.
+`n` defaults to `1`, and every other value is refused with 400. `size` accepts positive `WxH`
+dimensions or `auto`. Size, quality and background are instructions for the model. The response
+uses the first image produced, usually a PNG, and accepts `output_format` and `user` without
+using them.
+
+The response is `{"created": <unix seconds>, "data": [{"b64_json": "<base64>"}]}`. Set
+`response_format` to `url` for an inline `data:` URL in `data[0].url`. A run that ends without
+an image returns 502 with the model's reply when available. Generation uses the same limits,
+lockdown and disconnect handling as other Codex runs.
 
 ## Safety model
 
@@ -1444,9 +1467,10 @@ once come to about 1.3 GiB at the defaults. Ordinary requests take a few MiB.
 
 <a id="logs"></a>
 Logs: one line per request (time, method, route, status, duration, bytes) and one per run end
-(the reason), on standard error. Nothing of a request or an answer is logged, and errors sent to
-the client are the gateway's own fixed sentences, never the CLI's text. The key and the secrets
-never appear in logs, errors, `Debug` output or the process list.
+(the reason), on standard error. Nothing of a request or an answer is logged. Errors sent to the
+client use the gateway's own fixed sentences, with the model's reply used when image generation
+ends without an image. The key and the secrets never appear in logs, errors, `Debug` output or
+the process list.
 
 A request to a run route that the gateway could read also says what it was **in numbers and
 flags**, at the end of its line:
@@ -1544,7 +1568,7 @@ machine, raise it for many clients.
 Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--trusted-proxy <ip>` (repeatable), `--client-ip-header`, `--cors-origin <origin>` (repeatable),
 `--key-file`, `--keys`, `--state-dir`, `--config`, `--claude <path>`, `--model <name>`
-(repeatable), `--codex <path>`, `--codex-model <id>` (repeatable), `--effort`,
+(repeatable), `--codex <path>`, `--codex-model <id>` (repeatable), `--image-model <id>`, `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
@@ -1566,6 +1590,7 @@ claude = /home/me/.local/bin/claude
 model = claude-haiku-5-5
 codex = /home/me/.local/bin/codex
 codex-model = gpt-6.2-sol
+image-model = gpt-6.2-sol
 effort = medium
 ```
 
@@ -1627,7 +1652,8 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   up to 10 s for another one and then says so.
 - Per key you can set an expiry in days, at most N runs at once (`--max-runs`), the models it
   may name (`--models`), and the routes it may use (`--routes`: chat, responses, completions,
-  messages; `count_tokens` belongs to messages).
+  messages). `count_tokens` belongs to `messages`. A `chat`-only key can call chat completions
+  and image generations. Keys with unrestricted routes can call image generations too.
   - A request outside them is refused with 403 (wrong model or route) or 429 (too many runs).
   - These limits only narrow what the gateway allows; they never widen it.
 - **Runs per key.** A key with `--max-runs N` may have N runs at once, waiting ones included. A
@@ -1665,7 +1691,7 @@ The gateway counts, per key label, model, route, day (400 days) and hour (48 hou
 - time.
 
 What is counted:
-- every request to a run route (chat, responses, completions, messages) that came with a good
+- every request to a run route (chat, responses, completions, messages, images) that came with a good
   key, whatever became of it. A refused one (403, 409, 429, 503, a body the gateway could not
   read or did not accept) counts as an error; one refused before its model was read is under
   the model `-`. Requests without a good key, the models routes and `count_tokens` are not in
@@ -2400,9 +2426,8 @@ Note: the old program, %h/.local/bin/kweb-bridge, is left where it is; remove it
 - **Fetching images by URL**: a server-side request risk (see Images above).
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
-- **Embeddings, audio, the image generation routes, files, fine-tuning, assistants, batches,
+- **Embeddings, audio, image edits and variations, files, fine-tuning, assistants, batches,
   skills, the Admin API**: the CLI cannot do them, or they need state the gateway does not keep.
-  (A Codex model generates images inside an answer; there is no `/v1/images` route.)
 - **A real token count**: only a model call can count (above).
 - **Stored state in the Responses API** (`previous_response_id`, conversations, `GET` or
   `DELETE /v1/responses/<id>`, background responses): the gateway keeps nothing of a request or an
