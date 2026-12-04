@@ -312,7 +312,8 @@ impl Window {
                 cx.gfx().map_or(FindOutcome::None, |gfx| find.pointer_release((*x, *y), now, gfx))
             }
             Event::Wheel { dy, .. } if self.pointer.is_some_and(|(x, y)| find.contains(x, y)) => {
-                if find.wheel(*dy) {
+                // The host reports positive wheel deltas upward.
+                if find.wheel(-*dy) {
                     FindOutcome::Redraw
                 } else {
                     FindOutcome::None
