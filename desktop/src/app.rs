@@ -23,6 +23,7 @@ use model_gateway::panel::{
 
 use crate::conf::{self, Conf};
 use crate::settings::SettingsPage;
+use crate::setup::{Check, SetupPage};
 use crate::ui::Level;
 use crate::work::{Done, Job, Origin, Reply, Test};
 
@@ -125,6 +126,9 @@ pub enum Act {
     Nav(Page),
     Find,
     ActivitySource(usize),
+    SetupCheck(Check),
+    SetupCommand(usize),
+    CopySetup(usize),
     Caption(WinButton),
     /// The title row: drags the window, double-click maximizes.
     Title,
@@ -306,6 +310,7 @@ pub struct App {
     in_flight: Vec<(Origin, Job)>,
     outbox: Vec<Outgoing>,
     pub settings: SettingsPage,
+    pub setup: SetupPage,
     // ---- the screen ----
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
@@ -403,6 +408,7 @@ impl App {
             in_flight: Vec::new(),
             outbox: Vec::new(),
             settings,
+            setup: SetupPage::default(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -494,6 +500,11 @@ impl App {
     pub fn send_test(&mut self, test: Test, gateway: Arc<Gateway>) {
         self.in_flight.push((Origin::Test(test), test.job()));
         self.outbox.push(Outgoing { gen: self.gen, origin: Origin::Test(test), job: test.job(), gateway });
+    }
+
+    pub(crate) fn send_setup(&mut self, check: Check, job: Job, gateway: Arc<Gateway>) {
+        let origin = Origin::Setup { check, revision: self.setup.revision };
+        self.outbox.push(Outgoing { gen: self.gen, origin, job, gateway });
     }
 
     pub fn is_busy(&self, job: &Job) -> bool {
@@ -640,6 +651,8 @@ impl App {
         match act {
             Act::Nav(page) => self.show(page),
             Act::Find => self.open_find(),
+            Act::SetupCheck(check) => self.check_setup(check),
+            Act::CopySetup(index) => self.copy_setup_text(index),
             Act::ActivitySource(source) => {
                 if self.activity_source != source {
                     self.activity_source = source;
@@ -778,7 +791,12 @@ impl App {
                     self.toasts.remove(i);
                 }
             }
-            Act::Caption(_) | Act::Title | Act::Field(_) | Act::Scrollbar | Act::RailScrollbar => {}
+            Act::Caption(_)
+            | Act::Title
+            | Act::Field(_)
+            | Act::Scrollbar
+            | Act::RailScrollbar
+            | Act::SetupCommand(_) => {}
         }
     }
 
@@ -1020,6 +1038,10 @@ impl App {
         if let Origin::Test(test) = done.origin {
             self.settings.tested(test, done.result);
             self.settings.decorate(&self.conf);
+            return;
+        }
+        if let Origin::Setup { check, revision } = done.origin {
+            self.setup.complete(revision, check, done.result);
             return;
         }
         if done.gen != self.gen {

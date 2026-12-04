@@ -16,7 +16,7 @@ use mdshared_ui::settings::Outcome;
 use mdshared_ui::submenu::{self, Cascade};
 use mdshared_ui::textfield::{ContextAction, FieldOutcome};
 use mdshared_ui::theme::{DARK, LIGHT};
-use mdshared_ui::{platform, window};
+use mdshared_ui::{platform, seltext, window};
 
 use crate::app::{Act, App, Dialog, FieldId, Page, TICK};
 use crate::settings::BROWSE;
@@ -343,6 +343,70 @@ impl Window {
         true
     }
 
+    fn setup_text_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.app.page != Page::Setup || self.app.dialog.is_some() {
+            return false;
+        }
+        let hit = match event {
+            Event::Press { x, y, button: Button::Left, .. } => self.hit_at(*x, *y),
+            _ => None,
+        };
+        let setup = &mut self.app.setup;
+        let taken = match event {
+            Event::Press { x, y, button: Button::Left, clicks } => {
+                let Some(Act::SetupCommand(index)) = hit else {
+                    setup.selected = None;
+                    return false;
+                };
+                let mods = cx.mods();
+                if setup.selected != Some(index) && !mods.shift {
+                    setup.commands[index].text.clear_selection();
+                }
+                setup.selected = Some(index);
+                setup.selecting = true;
+                let block = &mut setup.commands[index];
+                block.text.press(
+                    &block.lines,
+                    x - block.rect.x,
+                    y - block.rect.y,
+                    mods,
+                    u8::try_from(*clicks).unwrap_or(u8::MAX),
+                );
+                true
+            }
+            Event::PointerMove { x, y } if setup.selecting => {
+                if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                    block.text.drag(&block.lines, x - block.rect.x, y - block.rect.y);
+                }
+                true
+            }
+            Event::Release { button: Button::Left, .. } if setup.selecting => {
+                if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                    block.text.release();
+                }
+                setup.selecting = false;
+                true
+            }
+            Event::Key(key) if setup.selected.is_some() => {
+                if let Some(name) = &key.name {
+                    if *name == KeyName::Escape {
+                        setup.selected = None;
+                    } else if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                        if let Some(seltext::Action::Copy(text)) = block.text.key(name, key.mods) {
+                            self.app.setup_copy_notice(platform::set_clipboard_text(&text));
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        if taken {
+            cx.request_redraw_all();
+        }
+        taken
+    }
+
     fn release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
         self.app.scroll_drag = None;
         let Some(act) = self.app.pressed.take() else { return };
@@ -353,7 +417,7 @@ impl Window {
             Act::Caption(WinButton::Close) => cx.exit(),
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
-            Act::Title | Act::Scrollbar | Act::RailScrollbar | Act::Field(_) => {}
+            Act::Title | Act::Scrollbar | Act::RailScrollbar | Act::Field(_) | Act::SetupCommand(_) => {}
             act => self.app.activate(act),
         }
     }
@@ -384,6 +448,10 @@ impl HostApp for Window {
             Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => {
                 self.app.pressed = None;
                 self.app.scroll_drag = None;
+                self.app.setup.selecting = false;
+                if let Some(block) = self.app.setup.selected.and_then(|i| self.app.setup.commands.get_mut(i)) {
+                    block.text.release();
+                }
                 self.app.settings.form.cancel();
                 self.app.settings.form.cancel_text_pointer();
                 self.menu = None;
@@ -422,7 +490,11 @@ impl HostApp for Window {
                 return;
             }
         }
-        if self.find_event(cx, &event) || self.form_event(cx, &event) || self.field_event(cx, &event) {
+        if self.find_event(cx, &event)
+            || self.form_event(cx, &event)
+            || self.setup_text_event(cx, &event)
+            || self.field_event(cx, &event)
+        {
             self.flush(cx);
             return;
         }
@@ -438,7 +510,7 @@ impl HostApp for Window {
                 }
                 let hover = self.hit_at(x, y);
                 cx.set_cursor(match &hover {
-                    Some(Act::Field(_)) => Cursor::Text,
+                    Some(Act::Field(_) | Act::SetupCommand(_)) => Cursor::Text,
                     _ => Cursor::Default,
                 });
                 if hover != self.app.hover {

@@ -14,10 +14,13 @@ use model_gateway::panel::{
     LogLines, MadeKey, NewKey, PublicChange, Recent, Status, Usage,
 };
 
+use crate::setup::{Check, Probe};
+
 /// One call to the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     Status,
+    Setup(Probe),
     Keys,
     Usage(u64),
     Recent,
@@ -90,6 +93,7 @@ pub enum Job {
 #[derive(Debug, Clone)]
 pub enum Reply {
     Status(Box<Status>),
+    Setup(String),
     Keys(KeyList),
     Usage(Box<Usage>),
     Recent(Recent),
@@ -148,6 +152,7 @@ impl Job {
         matches!(
             self,
             Job::Status
+                | Job::Setup(_)
                 | Job::Keys
                 | Job::Usage(_)
                 | Job::Recent
@@ -185,6 +190,7 @@ impl Job {
 pub fn run(gw: &Gateway, job: &Job) -> Result<Reply, Error> {
     Ok(match job {
         Job::Status => Reply::Status(Box::new(gw.status())),
+        Job::Setup(probe) => return probe.run(gw),
         Job::Keys => Reply::Keys(gw.keys()?),
         Job::Usage(days) => Reply::Usage(Box::new(gw.usage(*days)?)),
         Job::Recent => Reply::Recent(gw.recent()?),
@@ -225,6 +231,10 @@ pub enum Origin {
     Main,
     /// "Test connection": which test.
     Test(Test),
+    Setup {
+        check: Check,
+        revision: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -364,13 +364,16 @@ fn args_of(text: &str, skip_token_file: bool) -> Vec<OsString> {
     args
 }
 
+pub(crate) fn operator_options(text: &str, skip_token_file: bool) -> Result<model_gateway::ctl::Opts, String> {
+    model_gateway::ctl::parse_opts(args_of(text, skip_token_file))
+}
+
 /// The `Gateway` a config text names, as the command line would make it from that file in
 /// `dir`: through ssh to the server, or this computer's. `typed_token`: a token typed but not
 /// saved, used instead of the token file. The error says what is wrong with the settings.
 pub fn gateway_from_text(text: &str, dir: &Path, typed_token: Option<&str>) -> Result<Gateway, String> {
     let token = typed_token.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    let args = args_of(text, token.is_some());
-    let opts = model_gateway::ctl::parse_opts(args)?;
+    let opts = operator_options(text, token.is_some())?;
     let opts = model_gateway::ctl::Opts { operator_dir: Some(dir.to_path_buf()), ..opts };
     let env = move |name: &str| {
         if name == TOKEN_ENV {
