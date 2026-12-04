@@ -23,7 +23,7 @@ use model_gateway::panel::{
 
 use crate::conf::{self, Conf};
 use crate::settings::SettingsPage;
-use crate::setup::{Check, SetupPage};
+use crate::setup::{Check, CommandId, Request, SetupPage, TextId};
 use crate::ui::Level;
 use crate::work::{Done, Job, Origin, Reply, Test};
 
@@ -127,7 +127,12 @@ pub enum Act {
     Find,
     ActivitySource(usize),
     SetupCheck(Check),
-    SetupCommand(usize),
+    SetupText(TextId),
+    SetupRun(CommandId),
+    SetupStop(CommandId),
+    SetupToggleOutput(CommandId),
+    SetupOutputScroll(CommandId),
+    SetupUnavailable(CommandId),
     CopySetup(usize),
     Caption(WinButton),
     /// The title row: drags the window, double-click maximizes.
@@ -198,11 +203,28 @@ pub enum Act {
 pub enum Dialog {
     /// The core's question for a change, its warnings and the token of its plan; Yes sends the
     /// job again with the token.
-    Confirm { job: Job, plan: Option<String>, title: String, text: String, warnings: Vec<String>, yes: String },
+    Confirm {
+        job: Job,
+        plan: Option<String>,
+        title: String,
+        text: String,
+        warnings: Vec<String>,
+        yes: String,
+    },
+    SetupConfirm(Box<Request>),
     /// A new key's label and limits; with `edit`, the limits of the key with that id and label.
-    NewKey { edit: Option<(String, String)>, routes: [bool; 4], expiry: usize, error: Option<String>, busy: bool },
+    NewKey {
+        edit: Option<(String, String)>,
+        routes: [bool; 4],
+        expiry: usize,
+        error: Option<String>,
+        busy: bool,
+    },
     /// A key just made: shown once.
-    Secret { made: MadeKey, copied: Option<bool> },
+    Secret {
+        made: MadeKey,
+        copied: Option<bool>,
+    },
 }
 
 pub const ROUTES: [&str; 4] = ["chat", "responses", "completions", "messages"];
@@ -652,6 +674,9 @@ impl App {
             Act::Nav(page) => self.show(page),
             Act::Find => self.open_find(),
             Act::SetupCheck(check) => self.check_setup(check),
+            Act::SetupRun(id) => self.choose_setup_run(id),
+            Act::SetupStop(id) => self.stop_setup_run(id),
+            Act::SetupToggleOutput(id) => self.toggle_setup_output(id),
             Act::CopySetup(index) => self.copy_setup_text(index),
             Act::ActivitySource(source) => {
                 if self.activity_source != source {
@@ -796,7 +821,9 @@ impl App {
             | Act::Field(_)
             | Act::Scrollbar
             | Act::RailScrollbar
-            | Act::SetupCommand(_) => {}
+            | Act::SetupText(_)
+            | Act::SetupOutputScroll(_)
+            | Act::SetupUnavailable(_) => {}
         }
     }
 
@@ -839,10 +866,15 @@ impl App {
         ) {
             self.focus = None;
         }
+        self.offer_setup_key();
     }
 
     fn dialog_yes(&mut self) {
         match self.dialog.clone() {
+            Some(Dialog::SetupConfirm(request)) => {
+                self.close_dialog();
+                self.start_setup_run(*request);
+            }
             Some(Dialog::Confirm { job, plan, .. }) => {
                 let job = match job {
                     // A new expiry typed in the dialog is a different plan: it is asked again,
@@ -1041,7 +1073,9 @@ impl App {
             return;
         }
         if let Origin::Setup { check, revision } = done.origin {
-            self.setup.complete(revision, check, done.result);
+            if self.setup.complete(revision, check, done.result) {
+                self.check_setup(check);
+            }
             return;
         }
         if done.gen != self.gen {

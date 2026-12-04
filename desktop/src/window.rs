@@ -20,6 +20,7 @@ use mdshared_ui::{platform, seltext, window};
 
 use crate::app::{Act, App, Dialog, FieldId, Page, TICK};
 use crate::settings::BROWSE;
+use crate::setup::{RunEvent, TextId};
 use crate::work::{self, Done};
 
 const TICK_TIMER: &str = "tick";
@@ -28,6 +29,7 @@ const FIND_TEXT: &str = "find-text";
 
 pub enum Msg {
     Done(Box<Done>),
+    SetupRun { serial: u64, event: RunEvent },
     KeyFile(PathBuf),
 }
 
@@ -50,6 +52,15 @@ impl Window {
             std::thread::spawn(move || {
                 let result = work::run(&o.gateway, &o.job);
                 proxy.send(Msg::Done(Box::new(Done { gen: o.gen, origin: o.origin, job: o.job, result })));
+            });
+        }
+        for task in self.app.take_setup_runs() {
+            let proxy = cx.proxy();
+            let serial = task.serial;
+            std::thread::spawn(move || {
+                task.run(|event| {
+                    proxy.send(Msg::SetupRun { serial, event });
+                })
             });
         }
         if let Some(at) = self.app.next_deadline() {
@@ -355,17 +366,18 @@ impl Window {
         let setup = &mut self.app.setup;
         let taken = match event {
             Event::Press { x, y, button: Button::Left, clicks } => {
-                let Some(Act::SetupCommand(index)) = hit else {
+                let Some(Act::SetupText(id)) = hit else {
                     setup.selected = None;
                     return false;
                 };
                 let mods = cx.mods();
-                if setup.selected != Some(index) && !mods.shift {
-                    setup.commands[index].text.clear_selection();
-                }
-                setup.selected = Some(index);
+                let was_selected = setup.selected == Some(id);
+                setup.selected = Some(id);
                 setup.selecting = true;
-                let block = &mut setup.commands[index];
+                let Some(block) = setup.text_block(id) else { return false };
+                if !was_selected && !mods.shift {
+                    block.text.clear_selection();
+                }
                 block.text.press(
                     &block.lines,
                     x - block.rect.x,
@@ -376,13 +388,13 @@ impl Window {
                 true
             }
             Event::PointerMove { x, y } if setup.selecting => {
-                if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                if let Some(block) = setup.selected.and_then(|id| setup.text_block(id)) {
                     block.text.drag(&block.lines, x - block.rect.x, y - block.rect.y);
                 }
                 true
             }
             Event::Release { button: Button::Left, .. } if setup.selecting => {
-                if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                if let Some(block) = setup.selected.and_then(|id| setup.text_block(id)) {
                     block.text.release();
                 }
                 setup.selecting = false;
@@ -392,9 +404,17 @@ impl Window {
                 if let Some(name) = &key.name {
                     if *name == KeyName::Escape {
                         setup.selected = None;
-                    } else if let Some(block) = setup.selected.and_then(|i| setup.commands.get_mut(i)) {
+                    } else if let Some(block) = setup.selected.and_then(|id| setup.text_block(id)) {
                         if let Some(seltext::Action::Copy(text)) = block.text.key(name, key.mods) {
-                            self.app.setup_copy_notice(platform::set_clipboard_text(&text));
+                            let copied = platform::set_clipboard_text(&text);
+                            if matches!(setup.selected, Some(TextId::Output(_))) {
+                                self.app.toast(
+                                    if copied { "Output copied." } else { "Could not copy the output." },
+                                    if copied { crate::ui::Level::Good } else { crate::ui::Level::Bad },
+                                );
+                            } else {
+                                self.app.setup_copy_notice(copied);
+                            }
                         }
                     }
                 }
@@ -418,7 +438,13 @@ impl Window {
             Act::Caption(WinButton::Close) => cx.exit(),
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
-            Act::Title | Act::Scrollbar | Act::RailScrollbar | Act::Field(_) | Act::SetupCommand(_) => {}
+            Act::Title
+            | Act::Scrollbar
+            | Act::RailScrollbar
+            | Act::Field(_)
+            | Act::SetupText(_)
+            | Act::SetupOutputScroll(_)
+            | Act::SetupUnavailable(_) => {}
             act => self.app.activate(act),
         }
     }
@@ -450,7 +476,7 @@ impl HostApp for Window {
                 self.app.pressed = None;
                 self.app.scroll_drag = None;
                 self.app.setup.selecting = false;
-                if let Some(block) = self.app.setup.selected.and_then(|i| self.app.setup.commands.get_mut(i)) {
+                if let Some(block) = self.app.setup.selected.and_then(|id| self.app.setup.text_block(id)) {
                     block.text.release();
                 }
                 self.app.settings.form.cancel();
@@ -502,16 +528,16 @@ impl HostApp for Window {
         match event {
             Event::PointerMove { x, y } => {
                 if let Some((start_y, start)) = self.app.scroll_drag {
-                    if self.app.pressed == Some(Act::RailScrollbar) {
-                        self.app.drag_rail(start_y, start, y);
-                    } else {
-                        self.app.drag_scroll(start_y, start, y);
+                    match self.app.pressed {
+                        Some(Act::RailScrollbar) => self.app.drag_rail(start_y, start, y),
+                        Some(Act::SetupOutputScroll(id)) => self.app.drag_setup_output(id, start_y, start, y),
+                        _ => self.app.drag_scroll(start_y, start, y),
                     }
                     cx.request_redraw_all();
                 }
                 let hover = self.hit_at(x, y);
                 cx.set_cursor(match &hover {
-                    Some(Act::Field(_) | Act::SetupCommand(_)) => Cursor::Text,
+                    Some(Act::Field(_) | Act::SetupText(_)) => Cursor::Text,
                     _ => Cursor::Default,
                 });
                 if hover != self.app.hover {
@@ -528,6 +554,9 @@ impl HostApp for Window {
                     Some(Act::Title) if clicks == 2 => cx.title_double_click(),
                     Some(Act::Title) => cx.drag_window(),
                     Some(Act::RailScrollbar) => self.app.scroll_drag = Some((y, self.app.rail_scroll)),
+                    Some(Act::SetupOutputScroll(id)) => {
+                        self.app.scroll_drag = Some((y, self.app.setup_output_offset(*id)))
+                    }
                     Some(Act::Scrollbar) => {
                         self.app.scroll_drag = Some((y, self.app.scroll[self.app.page.index()]));
                     }
@@ -541,7 +570,20 @@ impl HostApp for Window {
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if self.app.dialog.is_none() && self.pointer.is_some_and(|(x, y)| self.app.rail_view.contains(x, y)) {
+                if matches!(self.app.dialog, Some(Dialog::SetupConfirm(_)))
+                    && self.pointer.is_some_and(|(x, y)| self.app.setup.confirm_view.contains(x, y))
+                {
+                    let setup = &mut self.app.setup;
+                    setup.confirm_scroll = (setup.confirm_scroll - dy).clamp(0.0, setup.confirm_max_scroll);
+                    cx.request_redraw_all();
+                } else if self.app.dialog.is_none()
+                    && self.app.page == Page::Setup
+                    && self.pointer.is_some_and(|(x, y)| self.app.wheel_setup_output(x, y, dy))
+                {
+                    cx.request_redraw_all();
+                } else if self.app.dialog.is_none()
+                    && self.pointer.is_some_and(|(x, y)| self.app.rail_view.contains(x, y))
+                {
                     self.app.wheel_rail(dy);
                     cx.request_redraw_all();
                 } else if self.app.dialog.is_none()
@@ -605,6 +647,7 @@ impl HostApp for Window {
         self.app.now = cx.now();
         match message {
             Msg::Done(done) => self.app.done(*done),
+            Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
         }
         self.flush(cx);

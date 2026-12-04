@@ -11,7 +11,7 @@ use model_gateway::remote::Remote;
 use crate::settings::{ssh_test_result, TestState};
 use crate::work::Reply;
 
-use super::{shell_path, shell_word, Endpoint};
+use super::{run::ssh_invocation, shell_path, shell_word, Endpoint};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
@@ -105,10 +105,8 @@ impl Probe {
 /// Preserve the relay's SSH program and its exact SSH arguments up to and including the host.
 /// The remaining arguments belong to the remote command and are replaced by the fixed probe.
 fn ssh(remote: &Remote, command: &str) -> Result<(i32, String), String> {
-    let mut args = remote.ssh_args()?;
-    let end = args.iter().position(|arg| arg == "--").ok_or("SSH arguments have no target.")? + 2;
-    args.truncate(end);
-    let mut process = Command::new(remote.program.as_deref().unwrap_or_else(|| std::path::Path::new("ssh")));
+    let (program, args) = ssh_invocation(remote, false)?;
+    let mut process = Command::new(program);
     process.args(args).arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
