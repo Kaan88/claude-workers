@@ -1,8 +1,8 @@
 use super::{
-    config::{required_object, validate_id},
-    discovery::http_url,
+    config::{entries, required_object, text, validate_id},
+    discovery::{http_url, redact_url},
     new_backend, set_path,
-    workers::valid_worker_name,
+    workers::{insert_worker, valid_worker_name},
     AgentMode, LocalDraft, ModelRef,
 };
 use serde_json::{json, Value};
@@ -56,10 +56,13 @@ pub fn write_gateway_provider(
     config: &mut Value,
     provider: GatewayProvider<'_>,
 ) -> Result<GatewayProviderReport, String> {
-    let id = provider.id.unwrap_or(DEFAULT_GATEWAY_PROVIDER);
-    validate_id(id, true)?;
-    let url = provider.url.trim().trim_end_matches('/');
-    http_url(url)?;
+    let url = normalized_endpoint(provider.url)?;
+    let id = match provider.id {
+        Some(id) => id,
+        None => infer_provider_id(config, &url)?,
+    }
+    .to_owned();
+    validate_id(&id, true)?;
     let key = provider.key_reference;
     if !["{env:", "{file:"].iter().any(|prefix| {
         key.strip_prefix(prefix)
@@ -68,7 +71,8 @@ pub fn write_gateway_provider(
     }) {
         return Err("Use an OpenCode {env:NAME} or {file:PATH} key reference.".into());
     }
-    let mut proposed = new_backend(provider.display_name, url, Some(key));
+    let stored_url = if url.query().is_some() { url.as_str() } else { url.as_str().trim_end_matches('/') };
+    let mut proposed = new_backend(provider.display_name, stored_url, Some(key));
     let mut context_unknown = Vec::new();
     for model in provider.model_ids {
         validate_id(model, false)?;
@@ -87,8 +91,9 @@ pub fn write_gateway_provider(
             "gpt-6-luna" => "GPT-6 Luna",
             _ => model,
         };
-        let mut entry = json!({"name":name,"capabilities":{"tools":true,"input":["text","image"],"output":["text"]}});
+        let mut entry = json!({"name":name,"capabilities":{"input":["text"],"output":["text"]}});
         if let Some(limits) = gateway_limits(model) {
+            entry["capabilities"] = json!({"tools":true,"input":["text","image"],"output":["text"]});
             entry["limit"] = json!({"context":limits.context,"output":limits.output});
         } else {
             context_unknown.push((*model).into());
@@ -97,19 +102,44 @@ pub fn write_gateway_provider(
     }
     let providers = required_object(config, "providers")?;
     let mut report = GatewayProviderReport {
-        id: id.into(),
-        adopted: providers.contains_key(id),
+        id: id.clone(),
+        adopted: providers.contains_key(&id),
         differences: vec![],
         context_unknown,
     };
-    match providers.get_mut(id) {
+    match providers.get_mut(&id) {
         Some(existing) if !existing.is_object() => return Err("The existing provider is not an object.".into()),
-        Some(existing) => fill(existing, proposed, &super::schema::pointer("/providers", id), &mut report.differences),
+        Some(existing) => fill(existing, proposed, &super::schema::pointer("/providers", &id), &mut report.differences),
         None => {
-            providers.insert(id.into(), proposed);
+            providers.insert(id, proposed);
         }
     }
     Ok(report)
+}
+
+fn normalized_endpoint(value: &str) -> Result<url::Url, String> {
+    let mut url = http_url(value.trim())?;
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn infer_provider_id<'a>(config: &'a Value, endpoint: &url::Url) -> Result<&'a str, String> {
+    let providers = &config["providers"];
+    let mut matches = entries(providers).filter(|(_, provider)| {
+        normalized_endpoint(text(&provider["settings"]["baseURL"])).is_ok_and(|url| &url == endpoint)
+    });
+    if let Some((id, _)) = matches.next() {
+        if matches.next().is_some() {
+            return Err("Several providers match this gateway endpoint. Select a provider ID explicitly.".into());
+        }
+        return Ok(id);
+    }
+    if providers.get(DEFAULT_GATEWAY_PROVIDER).is_some() {
+        return Err(format!("The {DEFAULT_GATEWAY_PROVIDER} provider already points to a different endpoint. Select a different provider ID."));
+    }
+    Ok(DEFAULT_GATEWAY_PROVIDER)
 }
 
 fn fill(existing: &mut Value, proposed: Value, path: &str, differences: &mut Vec<ProviderDifference>) {
@@ -123,12 +153,42 @@ fn fill(existing: &mut Value, proposed: Value, path: &str, differences: &mut Vec
         }
     } else if *existing != proposed {
         let secret = path.ends_with("/apiKey") || path.ends_with("/settings");
-        let preview = |value: &Value| if secret { json!("[redacted]") } else { value.clone() };
+        let preview = |value: &Value| {
+            if secret {
+                json!("[redacted]")
+            } else {
+                difference_value(value, path.ends_with("/baseURL"))
+            }
+        };
         differences.push(ProviderDifference {
             path: path.into(),
             kept: preview(existing),
             proposed: preview(&proposed),
         });
+    }
+}
+
+fn difference_value(value: &Value, endpoint: bool) -> Value {
+    match value {
+        Value::String(value) => {
+            redact_url(value).map_or_else(|| if endpoint { json!("[redacted]") } else { json!(value) }, Value::from)
+        }
+        _ if endpoint => json!("[redacted]"),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    let safe = if super::schema::sensitive_key(key) {
+                        json!("[redacted]")
+                    } else {
+                        difference_value(value, key == "baseURL")
+                    };
+                    (key.clone(), safe)
+                })
+                .collect(),
+        ),
+        Value::Array(values) => Value::Array(values.iter().map(|value| difference_value(value, false)).collect()),
+        _ => value.clone(),
     }
 }
 
@@ -169,16 +229,11 @@ pub fn write_agent_worker(file: &mut Value, name: &str, agent: &str, read_only: 
     if !valid_worker_name(name) || !valid_worker_name(agent) {
         return Err("Use letters, numbers, dots, dashes or underscores for the worker and agent names.".into());
     }
-    let list = required_object(file, "workers")?;
-    if list.contains_key(name) {
-        return Err(format!("Worker \"{name}\" already exists."));
-    }
     let mut entry = json!({"runs":"opencode","agent":agent});
     if read_only {
         entry["readOnly"] = true.into();
     }
-    list.insert(name.into(), entry);
-    Ok(())
+    insert_worker(file, name, entry)
 }
 
 /// Checks that the draft provider/model is present and enabled before staging a gateway agent.
@@ -188,10 +243,49 @@ pub fn check_gateway_agent_target(config: &Value, model: &ModelRef) -> Result<()
     if !provider.is_object() || !entry.is_object() {
         return Err("The gateway provider/model is missing.".into());
     }
-    if provider["disabled"] == true || entry["disabled"] == true {
+    let listed = |key: &str| config[key].as_array().into_iter().flatten().any(|id| id == &model.provider);
+    let allowlist = config["enabled_providers"].as_array().is_some_and(|list| !list.is_empty());
+    if provider["disabled"] == true
+        || entry["disabled"] == true
+        || listed("disabled_providers")
+        || allowlist && !listed("enabled_providers")
+        || provider_policy_denies(config, &model.provider)
+    {
         return Err("The gateway provider/model is disabled.".into());
     }
     Ok(())
+}
+
+fn provider_policy_denies(config: &Value, id: &str) -> bool {
+    [&config["experimental"]["policies"], &config["policies"]]
+        .into_iter()
+        .flat_map(|policies| policies.as_array().into_iter().flatten())
+        .rfind(|policy| {
+            policy["action"] == "provider.use"
+                && matches!(text(&policy["effect"]), "allow" | "deny")
+                && policy["resource"].as_str().is_some_and(|pattern| provider_pattern_matches(pattern, id))
+        })
+        .is_some_and(|policy| policy["effect"] == "deny")
+}
+
+fn provider_pattern_matches(pattern: &str, id: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == id;
+    }
+    let mut regex = String::from("\\A");
+    for literal in pattern.split_inclusive(['*', '?']) {
+        if let Some(prefix) = literal.strip_suffix('*') {
+            regex.push_str(&regex::escape(prefix));
+            regex.push_str(".*");
+        } else if let Some(prefix) = literal.strip_suffix('?') {
+            regex.push_str(&regex::escape(prefix));
+            regex.push('.');
+        } else {
+            regex.push_str(&regex::escape(literal));
+        }
+    }
+    regex.push_str("\\z");
+    regex::Regex::new(&regex).is_ok_and(|regex| regex.is_match(id))
 }
 
 /// A named OpenCode agent and its worker allowlist entry, staged together.

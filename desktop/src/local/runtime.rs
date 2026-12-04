@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -16,60 +18,44 @@ use std::{
 use zeroize::Zeroizing;
 
 pub fn opencode_program(paths: &LocalPaths) -> Option<PathBuf> {
-    // Keep explicit overrides even if invalid: Studio reports their launch error, not "not found".
-    if let Some(p) = std::env::var_os("OPENCODE_EXE") {
-        return Some(PathBuf::from(p));
-    }
-    let path = std::env::var_os("PATH");
-    let dirs: Vec<_> = path.iter().flat_map(std::env::split_paths).collect();
-    let appdata = paths.appdata();
-    let local = paths.local_appdata();
-    let h = paths.home();
-    let shared_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    if legacy_search_needed(&dirs, h, shared_home.as_deref(), appdata, local) {
-        legacy_opencode_search(&dirs, h, appdata, local, Path::is_file)
-    } else {
-        opencode_cli::find_program()
-    }
+    opencode_executable(paths).ok()
 }
 
-fn legacy_search_needed(
-    dirs: &[PathBuf],
-    home: &Path,
-    shared_home: Option<&Path>,
-    appdata: &Path,
-    local: &Path,
-) -> bool {
-    shared_home != Some(home)
-        || [home, appdata, local].into_iter().chain(dirs.iter().map(PathBuf::as_path)).any(|p| !p.is_absolute())
+fn opencode_executable(paths: &LocalPaths) -> Result<PathBuf, String> {
+    select_opencode_program(paths, env::var_os("OPENCODE_EXE").as_deref(), env::var_os("PATH").as_deref())
 }
 
-// The shared finder excludes relative paths and uses a platform-specific home variable.
-// Keep Studio's original search order when relative candidates or a different home are possible.
-fn legacy_opencode_search(
-    dirs: &[PathBuf],
-    home: &Path,
-    appdata: &Path,
-    local: &Path,
-    is_file: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+fn select_opencode_program(
+    paths: &LocalPaths,
+    explicit: Option<&OsStr>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = explicit {
+        let path = Path::new(explicit);
+        return (path.is_absolute() && path.is_file())
+            .then(|| path.to_owned())
+            .ok_or_else(|| "OPENCODE_EXE must be the absolute path to an existing executable.".into());
+    }
     let exe = if cfg!(windows) { "opencode.exe" } else { "opencode" };
     let real = |dir: &Path| dir.join("node_modules").join("@opencode").join("cli").join("bin").join(exe);
-    dirs.iter()
-        .flat_map(|dir| [real(dir), dir.join(exe)])
+    let home = paths.home();
+    path.into_iter()
+        .flat_map(env::split_paths)
+        .flat_map(|dir| [real(&dir), dir.join(exe)])
         .chain([
             real(&home.join("scoop/apps/nodejs/current/bin")),
             real(&home.join("scoop/persist/nodejs/bin")),
-            real(&appdata.join("npm")),
-            local.join("Programs/opencode").join(exe),
+            real(&paths.appdata().join("npm")),
+            paths.local_appdata().join("Programs/opencode").join(exe),
             home.join(".opencode/bin").join(exe),
             home.join(".local/bin").join(exe),
         ])
-        .find(|p| is_file(p))
+        .find(|p| p.is_absolute() && p.is_file())
+        .ok_or_else(|| "OpenCode executable not found. Set OPENCODE_EXE to its full path.".into())
 }
 
 fn studio_opencode(paths: &LocalPaths, args: &'static [&'static str], secs: u64) -> Result<String, String> {
-    let exe = opencode_program(paths).ok_or("OpenCode executable not found. Set OPENCODE_EXE to its full path.")?;
+    let exe = opencode_executable(paths)?;
     // Studio's deadline stops waiting but does not terminate the CLI (which may be reloading or restarting).
     wait_for_opencode(args, secs, move || opencode_cli::run(Command::new(exe), args, Duration::MAX))
 }
@@ -312,9 +298,7 @@ fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
     }
     let mut cmd = Command::new("node");
     cmd.arg(script);
-    if let Some(exe) = opencode_program(paths) {
-        cmd.env("OPENCODE_EXE", exe);
-    }
+    cmd.env("OPENCODE_EXE", opencode_executable(paths)?);
     match fs::read(paths.settings_dir.join("job-service.json")) {
         Ok(bytes) => {
             for (key, path) in profile_paths(&bytes)? {
@@ -544,19 +528,24 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_relative_path_keeps_precedence_over_an_absolute_executable() {
-        let absolute = Path::new(if cfg!(windows) { r"C:\studio-fixture" } else { "/studio-fixture" });
-        let dirs = [PathBuf::from("relative"), absolute.to_path_buf()];
+    fn opencode_discovery_skips_relative_paths_and_validates_explicit_overrides() {
+        let cwd = env::current_dir().unwrap();
+        let fixture = tempfile::tempdir_in(&cwd).unwrap();
+        let absolute = fixture.path().join("absolute");
+        let relative = fixture.path().strip_prefix(&cwd).unwrap();
+        fs::create_dir(&absolute).unwrap();
+        let dirs = env::join_paths([relative, &absolute]).unwrap();
         let exe = if cfg!(windows) { "opencode.exe" } else { "opencode" };
-        let relative_exe = dirs[0].join(exe);
-        let absolute_exe = dirs[1].join(exe);
-        assert!(legacy_search_needed(&dirs, absolute, Some(absolute), absolute, absolute));
-        assert!(!legacy_search_needed(&dirs[1..], absolute, Some(absolute), absolute, absolute));
-        assert!(legacy_search_needed(&dirs[1..], absolute, None, absolute, absolute));
-        assert!(legacy_search_needed(&dirs[1..], absolute, Some(absolute), absolute, Path::new("")));
-        assert_eq!(
-            legacy_opencode_search(&dirs, absolute, absolute, absolute, |p| p == relative_exe || p == absolute_exe),
-            Some(relative_exe),
-        );
+        let relative_exe = relative.join(exe);
+        let absolute_exe = absolute.join(exe);
+        fs::write(&relative_exe, b"relative fixture").unwrap();
+        fs::write(&absolute_exe, b"absolute fixture").unwrap();
+        let paths = LocalPaths::for_home(fixture.path(), fixture.path());
+        let find = |explicit: Option<&OsStr>| select_opencode_program(&paths, explicit, Some(&dirs));
+        assert_eq!(find(None).unwrap(), absolute_exe);
+        assert_eq!(find(Some(absolute_exe.as_os_str())).unwrap(), absolute_exe);
+        for invalid in [relative_exe, absolute.clone(), absolute.join("missing.exe")] {
+            assert!(find(Some(invalid.as_os_str())).unwrap_err().contains("OPENCODE_EXE must be the absolute path"));
+        }
     }
 }

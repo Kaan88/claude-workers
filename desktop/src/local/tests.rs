@@ -9,6 +9,294 @@ fn check(value: &Value) {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
+    let write = |config: &mut Value| {
+        write_gateway_provider(
+            config,
+            GatewayProvider {
+                url: "HTTP://Gateway.Example:80/v1/",
+                id: None,
+                display_name: "Gateway",
+                key_reference: "{env:FIXTURE_KEY}",
+                model_ids: &["sonnet"],
+            },
+        )
+    };
+    let mut config = json!({"providers": {
+        "configured": {"settings":{"baseURL":"http://gateway.example/v1"}},
+        "home-gateway": {"settings":{"baseURL":"http://another.example/v1"}}
+    }});
+    let home = config["providers"]["home-gateway"].clone();
+    assert_eq!(write(&mut config).unwrap().id, "configured");
+    assert_eq!(config["providers"]["home-gateway"], home);
+    assert_eq!(config["providers"]["configured"]["settings"]["apiKey"], "{env:FIXTURE_KEY}");
+
+    let mut ambiguous = json!({"providers":{
+        "a":{"settings":{"baseURL":"http://gateway.example/v1"}},
+        "b":{"settings":{"baseURL":"http://GATEWAY.EXAMPLE:80/v1//"}}
+    }});
+    let before = ambiguous.clone();
+    assert!(write(&mut ambiguous).unwrap_err().contains("Several providers match"));
+    assert_eq!(ambiguous, before);
+
+    let mut collision = json!({"providers":{"home-gateway":home}});
+    let before = collision.clone();
+    assert!(write(&mut collision)
+        .unwrap_err()
+        .contains("home-gateway provider already points to a different endpoint"));
+    assert_eq!(collision, before);
+}
+
+#[test]
+fn raw_editor_rejects_stale_draft_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(dir.path(), dir.path())).unwrap();
+    *draft.opencode_mut() = json!({"snapshots":false});
+    let raw = draft.raw_editor();
+    draft.opencode_mut()["model"] = json!("p/m");
+    let error = raw.apply(&mut draft, r#"{"snapshots":true}"#).unwrap_err();
+    assert_eq!(error, "The configuration changed since you opened Raw JSON; reopen it.");
+    assert_eq!(draft.opencode(), &json!({"snapshots":false,"model":"p/m"}));
+    draft.raw_editor().apply(&mut draft, r#"{"snapshots":true,"model":"p/m"}"#).unwrap();
+    assert_eq!(draft.opencode()["snapshots"], true);
+}
+
+#[test]
+fn read_only_guard_rejects_later_scoped_write_and_shell_allows() {
+    let denied = json!({"permissions":[
+        {"action":"edit","resource":"*","effect":"deny"},
+        {"action":"bash","resource":"*","effect":"deny"}
+    ]});
+    assert!(bridge_guarded_agent(&denied));
+    for (action, resource) in
+        [("edit", "docs/**"), ("write", "readme.md"), ("bash", "git status *"), ("shell", "git status *")]
+    {
+        let mut agent = denied.clone();
+        let rule = json!({"action":action,"resource":resource,"effect":"allow"});
+        agent["permissions"].as_array_mut().unwrap().push(rule.clone());
+        assert!(!bridge_guarded_agent(&agent), "later rule for {action}");
+        let mut agent = denied.clone();
+        agent["permissions"].as_array_mut().unwrap().insert(0, rule);
+        assert!(bridge_guarded_agent(&agent), "earlier rule for {action}");
+    }
+}
+
+#[test]
+fn first_workers_save_keeps_the_bridge_fallback_with_or_without_override() {
+    let _guard = super::document::SAVE_TEST.lock().unwrap();
+    for (overridden, expected) in [(None, "deepseek-flash"), (Some("owner-review"), "owner-review")] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::from_env(dir.path().into(), |key| {
+            (key == "WORKERS_OPENCODE_AGENT").then(|| overridden.map(Into::into)).flatten()
+        });
+        fs::create_dir_all(paths.legacy_workers.parent().unwrap()).unwrap();
+        fs::write(&paths.legacy_workers, r#"{"workers":{"writer":{"model":"opus"}}}"#).unwrap();
+        let mut draft = LocalDraft::open(paths.clone()).unwrap();
+        assert!(draft.opencode().get("agents").is_none());
+        assert_eq!(effective_default_worker(draft.workers()), Some(expected));
+        draft.save_imported_workers();
+        draft.save(&SCHEMA).unwrap();
+        assert!(paths.workers.is_file());
+        draft.reload().unwrap();
+        assert_eq!(effective_default_worker(draft.workers()), Some(expected));
+        assert_eq!(draft.workers()["workers"][expected]["agent"], expected);
+        assert_eq!(draft.workers()["workers"]["writer"]["model"], "opus");
+    }
+}
+
+#[test]
+fn provider_and_model_renames_keep_jsonc_keys_in_place() {
+    let input = r#"{
+  "providers": {
+    "before": {},
+    // Annotate the provider
+    "old": {
+      "models": {
+        "first": {},
+        // Annotate the model
+        "original": {
+          // Preserve settings for this model
+          "name": "Handwritten"
+        },
+        "last": {}
+      }
+    },
+    "after": {}
+  }
+}"#;
+    let mut config = decode_jsonc(input).unwrap();
+    rename_provider(&mut config, "old", "new").unwrap();
+    rename_model(&mut config, "new", "original", "renamed").unwrap();
+    let output = patch_jsonc(input, &config).unwrap();
+    assert_eq!(decode_jsonc(&output).unwrap(), config);
+    for (left, right) in
+        [("\"before\"", "\"new\""), ("\"new\"", "\"after\""), ("\"first\"", "\"renamed\""), ("\"renamed\"", "\"last\"")]
+    {
+        assert!(output.find(left).unwrap() < output.find(right).unwrap());
+    }
+    assert!(output.contains("// Annotate the provider\n    \"new\""));
+    assert!(output.contains("// Annotate the model\n        \"renamed\""));
+    assert!(output.contains("// Preserve settings for this model"));
+    assert_eq!(config["providers"]["new"]["models"]["renamed"]["modelID"], "original");
+}
+
+#[test]
+fn raw_editor_masks_tls_and_sensitive_headers_and_restores_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(dir.path(), dir.path())).unwrap();
+    let config = json!({"providers":{"p":{
+        "settings":{"tls":{"key":"{file:private.pem}","passphrase":"private-phrase","cert":"public-pem"}},
+        "headers":{"X-Key":"private-key","X-Custom-AUTH":"private-auth","X-Token":"private-token",
+            "X-Secret":"private-secret","X-Password":"private-password","Ocp-Apim-Subscription":"private-subscription",
+            "X-Trace":"public-trace"}
+    }}});
+    *draft.opencode_mut() = config.clone();
+    let raw = draft.raw_editor();
+    assert!(!raw.text.contains("private-") && !raw.text.contains("private.pem"));
+    assert!(raw.text.contains("public-trace") && raw.text.contains("public-pem"));
+    assert!(raw.apply(&mut draft, &raw.text.replace("X-Key", "X-Renamed")).unwrap_err().contains("protected value"));
+    raw.apply(&mut draft, &raw.text).unwrap();
+    assert_eq!(draft.opencode(), &config);
+
+    let field = SCHEMA.fields("", &config, "Configuration").unwrap();
+    let find = |path: &str| {
+        fn get<'a>(node: &'a SchemaField, path: &str) -> Option<&'a SchemaField> {
+            if node.path == path {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| get(child, path))
+        }
+        get(&field, path).unwrap().sensitive
+    };
+    assert!(find("/providers/p/settings/tls/key"));
+    assert!(find("/providers/p/headers/Ocp-Apim-Subscription"));
+    assert!(!find("/providers/p/headers/X-Trace"));
+}
+
+#[test]
+fn alternate_probe_blocks_url_credentials_and_diffs_redact_them() {
+    for url in [
+        "http://192.0.2.1:1234/v1?secret=query",
+        "http://192.0.2.1:1234/v1?",
+        "http://owner:private@192.0.2.1:1234/v1",
+        "http://@192.0.2.1:1234/v1",
+    ] {
+        assert!(local_twin(url).is_none());
+        assert!(find_local_twin(&json!({"settings":{"baseURL":url}})).is_none());
+    }
+    let mut config = json!({"providers":{"manual":{"settings":{
+        "baseURL":"http://owner:private@old.example/v1?token=old-secret"
+    }}}});
+    let report = write_gateway_provider(
+        &mut config,
+        GatewayProvider {
+            url: "http://new.example/v1?token=new-secret",
+            id: Some("manual"),
+            display_name: "Gateway",
+            key_reference: "{env:FIXTURE_KEY}",
+            model_ids: &["sonnet"],
+        },
+    )
+    .unwrap();
+    let diff = report.differences.iter().find(|diff| diff.path.ends_with("/baseURL")).unwrap();
+    assert_eq!(diff.kept, "http://old.example/v1");
+    assert_eq!(diff.proposed, "http://new.example/v1");
+    assert_eq!(
+        config["providers"]["manual"]["settings"]["baseURL"],
+        "http://owner:private@old.example/v1?token=old-secret"
+    );
+}
+
+#[test]
+fn inserting_first_opencode_worker_pins_the_existing_effective_default() {
+    let original = json!({"workers":{"disabled":{"runs":"claude","model":"sonnet","disabled":true},
+        "writer":{"runs":"claude","model":"sonnet"}}});
+    for path in ["gateway", "add", "offer"] {
+        let mut workers = original.clone();
+        assert_eq!(effective_default_worker(&workers), Some("writer"));
+        match path {
+            "gateway" => write_agent_worker(&mut workers, "review", "review", true).unwrap(),
+            "add" => add_worker(&mut workers, "review", json!({"runs":"opencode","agent":"review"})).unwrap(),
+            _ => assert_eq!(offer_agent(&mut workers, "review", &json!({})).unwrap(), "review"),
+        };
+        assert_eq!(default_worker(&workers), Some("writer"));
+        assert_eq!(effective_default_worker(&workers), Some("writer"));
+    }
+
+    let mut unchanged = json!({"workers":{"review":{"runs":"opencode","agent":"review"}}});
+    write_agent_worker(&mut unchanged, "other", "other", true).unwrap();
+    assert_eq!(default_worker(&unchanged), None);
+    assert_eq!(effective_default_worker(&unchanged), Some("review"));
+    let mut empty = json!({"workers":{}});
+    write_agent_worker(&mut empty, "review", "review", true).unwrap();
+    assert_eq!(default_worker(&empty), None);
+    assert_eq!(effective_default_worker(&empty), Some("review"));
+}
+
+#[test]
+fn context_toggle_restores_plugin_options_and_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(dir.path(), dir.path())).unwrap();
+    let config = json!({
+        "plugins":["before",{"package":"@cortexkit/opencode-magic-context@1.0.0",
+            "options":{"history":45}},"after","@cortexkit/opencode-magic-context@2.0.0"],
+        "plugin":[["@cortexkit/opencode-magic-context@3.0.0",{"enabled":true}]],
+        "compaction":{"auto":false,"prune":false,"buffer":"30%"}
+    });
+    *draft.opencode_mut() = config.clone();
+    draft.select_context(ContextSelection::Native);
+    assert_eq!(draft.opencode(), &json!({"plugins":["before","after"],"compaction":{"auto":true,"buffer":"30%"}}));
+    draft.select_context(ContextSelection::Magic);
+    assert_eq!(draft.opencode(), &config);
+    draft.select_context(ContextSelection::Magic);
+    assert_eq!(draft.opencode(), &config);
+}
+
+#[test]
+fn gateway_agent_respects_legacy_lists_and_ordered_provider_policies() {
+    let config = json!({"providers":{"home-gateway":{"models":{"sonnet":{}}}}});
+    let model = ModelRef::parse(&json!("home-gateway/sonnet"));
+    let check = |settings: Value| {
+        let mut cfg = config.clone();
+        cfg.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        check_gateway_agent_target(&cfg, &model)
+    };
+    assert!(check(json!({"enabled_providers":[]})).is_ok());
+    assert!(check(json!({"enabled_providers":["other"]})).is_err());
+    assert!(check(json!({"enabled_providers":["home-gateway"],"disabled_providers":["home-gateway"]})).is_err());
+    let deny = json!({"action":"provider.use","effect":"deny","resource":"home-gatewa?"});
+    let allow = json!({"action":"provider.use","effect":"allow","resource":"home-gateway"});
+    assert!(check(json!({"experimental":{"policies":[deny]} })).is_err());
+    assert!(check(json!({"experimental":{"policies":[deny]},"policies":[allow]})).is_ok());
+    assert!(check(json!({"policies":[allow,deny]})).is_err());
+    assert!(check(json!({"policies":[deny,allow]})).is_ok());
+    assert!(check(json!({"policies":[{"action":"tool.use","effect":"deny","resource":"*"}]})).is_ok());
+}
+
+#[test]
+fn unknown_gateway_models_get_text_only_without_tool_or_limit_claims() {
+    let mut config = json!({});
+    let report = write_gateway_provider(
+        &mut config,
+        GatewayProvider {
+            url: "http://gateway.example/v1",
+            id: None,
+            display_name: "Gateway",
+            key_reference: "{env:FIXTURE_KEY}",
+            model_ids: &["unknown", "sonnet", "gpt-6.2-sol"],
+        },
+    )
+    .unwrap();
+    let models = &config["providers"]["home-gateway"]["models"];
+    assert_eq!(report.context_unknown, ["unknown"]);
+    assert_eq!(models["unknown"], json!({"name":"unknown","capabilities":{"input":["text"],"output":["text"]}}));
+    for model in ["sonnet", "gpt-6.2-sol"] {
+        assert_eq!(models[model]["capabilities"], json!({"tools":true,"input":["text","image"],"output":["text"]}));
+        assert!(models[model].get("limit").is_some());
+    }
+}
+
 // core.test.mjs
 
 #[test]
@@ -220,7 +508,7 @@ fn model_refs_ids_local_twin_and_read_only_agents() {
     let mut a = json!({"model":"a/b","permissions":[{"action":"skill","resource":"x","effect":"allow"}]});
     set_read_only(&mut a, true);
     assert!(is_read_only(&a));
-    assert_eq!(a["permissions"].as_array().unwrap().len(), 4);
+    assert_eq!(a["permissions"].as_array().unwrap().len(), 5);
     set_read_only(&mut a, false);
     assert_eq!(a["permissions"], json!([{"action":"skill","resource":"x","effect":"allow"}]));
     let mut ro = json!({"model":"a/b","mode":"subagent"});
@@ -229,7 +517,7 @@ fn model_refs_ids_local_twin_and_read_only_agents() {
 }
 
 #[test]
-fn edit_policies_keep_agent_rules_after_managed_ones() {
+fn edit_policy_round_trip_preserves_owner_rules() {
     let mut a = json!({"model":"a/b","permissions":[{"action":"shell","resource":"git status*","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"}]});
     assert_eq!(edit_policy(&a), EditPolicy::Allow);
     set_edit_policy(&mut a, EditPolicy::Ask);
@@ -246,10 +534,25 @@ fn edit_policies_keep_agent_rules_after_managed_ones() {
     assert!(rules.iter().any(|r| r["action"] == "subagent"));
     set_edit_policy(&mut a, EditPolicy::Deny);
     assert!(is_read_only(&a));
+    a = serde_json::from_str(&a.to_string()).unwrap();
     set_edit_policy(&mut a, EditPolicy::Ask);
-    assert!(!a["permissions"].as_array().unwrap().iter().any(|r| r["action"] == "subagent"));
+    assert_eq!(a["permissions"].as_array().unwrap().iter().filter(|r| r["action"] == "subagent").count(), 1);
     set_edit_policy(&mut a, EditPolicy::Allow);
     assert_eq!(edit_policy(&a), EditPolicy::Allow);
+    assert_eq!(
+        a["permissions"],
+        json!([
+            {"action":"shell","resource":"git status*","effect":"allow"},
+            {"action":"subagent","resource":"*","effect":"deny"}
+        ])
+    );
+    let mut owner = json!({"permissions":[{"action":"edit","resource":"*","effect":"deny"},
+        {"action":"shell","resource":"*","effect":"deny"},{"action":"subagent","resource":"*","effect":"deny"}]});
+    let original = owner.clone();
+    set_edit_policy(&mut owner, EditPolicy::Deny);
+    set_edit_policy(&mut owner, EditPolicy::Ask);
+    set_edit_policy(&mut owner, EditPolicy::Allow);
+    assert_eq!(owner, original);
     let mut x = json!({"model":"a/b"});
     set_edit_policy(&mut x, EditPolicy::Ask);
     check(&json!({"agents":{"x":x}}));
@@ -327,8 +630,11 @@ fn legacy_workers_migrate_the_default_agent_and_claude_workers() {
         }})
     );
     assert!(check_workers(&made).is_ok());
-    assert_eq!(migrate_workers(&json!({}), &json!({}), "deepseek-flash"), json!({"workers":{}}));
-    assert_eq!(migrate_workers(&legacy, &json!({}), "deepseek-flash")["default"], "cc-sonnet");
+    assert_eq!(
+        migrate_workers(&json!({}), &json!({}), "deepseek-flash"),
+        json!({"default":"deepseek-flash","workers":{"deepseek-flash":{"runs":"opencode","agent":"deepseek-flash"}}})
+    );
+    assert_eq!(migrate_workers(&legacy, &json!({}), "deepseek-flash")["default"], "deepseek-flash");
     assert_eq!(workers_of_agent(&made, "deepseek-flash"), ["deepseek-flash"]);
     assert!(workers_of_agent(&made, "other").is_empty());
 }
@@ -402,7 +708,7 @@ fn reading_workers_twice_does_not_start_sign_in_status() {
     let paths = LocalPaths::for_home(dir.path(), dir.path());
     let draft = LocalDraft::open(paths).unwrap();
     for _ in 0..2 {
-        assert!(workers(draft.workers()).is_empty());
+        assert_eq!(workers(draft.workers())[0].agent, Some("deepseek-flash"));
     }
     assert!(!draft.paths().settings_dir.exists());
 }
@@ -428,6 +734,7 @@ fn key_field_clears_before_submission_finishes_including_on_rejection() {
 
 #[test]
 fn draft_saves_only_after_preflight_and_leaves_private_backups_and_conflicts() {
+    let _guard = super::document::SAVE_TEST.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let paths = LocalPaths::for_home(dir.path(), dir.path());
     let config = "{\r\n  // keep\r\n  \"snapshots\": false,\r\n  \"future\": true,\r\n  \"agents\": {\"deepseek-flash\": {\"mode\":\"all\",\"future\":42}}\r\n}\r\n";
@@ -571,7 +878,7 @@ fn gateway_writer_applies_known_limits_preserves_adopted_fields_and_offers_agent
     assert_eq!(models["sonnet"]["capabilities"]["tools"], false);
     assert!(models.get("old").is_some());
     assert!(models["unknown"].get("limit").is_none());
-    assert_eq!(models["unknown"]["capabilities"], json!({"tools":true,"input":["text","image"],"output":["text"]}));
+    assert_eq!(models["unknown"]["capabilities"], json!({"input":["text"],"output":["text"]}));
     for (id, context) in ids.iter().zip([1000000, 1000000, 100, 1000000, 1000000, 500000, 500000, 272000, 272000]) {
         assert_eq!(models[*id]["limit"]["context"], context);
         assert_eq!(models[*id]["limit"]["output"], if *id == "sonnet" { 20 } else { 128000 });
@@ -663,8 +970,11 @@ fn raw_editor_round_trips_protected_values_without_displaying_them() {
     assert!(!raw.text.contains("text-key"));
     assert!(!raw.text.contains("Bearer fake"));
     assert!(raw.text.contains("{env:KEY}"));
+    assert!(raw
+        .apply(&mut draft, &raw.text.replace("Authorization", "Moved"))
+        .unwrap_err()
+        .contains("protected value"));
     raw.apply(&mut draft, &raw.text.replace("false", "true")).unwrap();
     assert_eq!(draft.opencode()["providers"]["x"]["settings"]["apiKey"], "text-key");
     assert_eq!(draft.opencode()["snapshots"], true);
-    assert!(raw.apply(&mut draft, &raw.text.replace("Authorization", "Moved")).is_err());
 }

@@ -233,6 +233,16 @@ pub(super) fn sensitive_key(key: &str) -> bool {
         .any(|part| lower.contains(part))
 }
 
+pub(super) fn sensitive_container_field(key: &str, path: &str) -> bool {
+    let Some((parent, _)) = path.rsplit_once('/') else { return false };
+    let key = key.to_ascii_lowercase();
+    if parent.ends_with("/settings/tls") && matches!(key.as_str(), "key" | "passphrase") {
+        return true;
+    }
+    parent.ends_with("/headers")
+        && ["key", "token", "auth", "secret", "password", "subscription"].iter().any(|part| key.contains(part))
+}
+
 pub(super) fn pointer(path: &str, key: &str) -> String {
     format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
@@ -318,6 +328,7 @@ fn initial(root: &Value, schema: &Value, depth: usize) -> Value {
 }
 
 fn field(root: &Value, schema: &Value, value: &Value, label: &str, path: String, depth: usize) -> SchemaField {
+    let sensitive = sensitive_key(label) || sensitive_container_field(label, &path);
     let original = resolve(root, schema);
     let options = alternatives(original);
     let selected = (!options.is_empty())
@@ -349,7 +360,7 @@ fn field(root: &Value, schema: &Value, value: &Value, label: &str, path: String,
         value: value.clone(),
         allowed_values: if kind == FieldKind::Boolean { vec![true.into(), false.into()] } else { allowed_values },
         description: original["description"].as_str().or(schema["description"].as_str()).map(str::to_owned),
-        sensitive: sensitive_key(label),
+        sensitive,
         children: vec![],
         available_fields: vec![],
         allow_custom_fields: false,
