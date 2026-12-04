@@ -177,6 +177,7 @@ enum Row {
     SelectionCount(&'static str),
     Facts(Vec<(&'static str, String)>),
     RoutePaths(usize, Option<local::RouteReport>),
+    RouteIdentity(String, String),
     RouteStages(Vec<local::RouteStage>),
 }
 

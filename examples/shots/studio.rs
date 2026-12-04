@@ -251,8 +251,9 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.show(Page::Workers);
     app.studio.auth = Some(sign_ins());
     pair(&mut app, dir, "workers");
+    super::shot_sized(&mut app, dir, "worker-sign-ins", 1240.0, 820.0);
     app.scroll[Page::Workers.index()] = 385.0;
-    pair(&mut app, dir, "worker-sign-ins");
+    super::shot_sized(&mut app, dir, "worker-sign-ins-min", 880.0, 560.0);
     app.scroll[Page::Workers.index()] = 0.0;
     for (name, action) in [
         ("default-worker-picker", Action::DefaultWorker),

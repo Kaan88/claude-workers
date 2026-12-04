@@ -227,6 +227,7 @@ impl App {
                         } else {
                             format!("Add provider {}.", report.id)
                         }));
+                        rows.push(Row::Text(format!("Inference endpoint · {}", request.endpoint)));
                         rows.push(Row::Heading("Files to write".into()));
                         let config = draft.paths().display_path(&draft.paths().opencode);
                         let key_log = self
@@ -270,7 +271,6 @@ impl App {
                             ("OpenCode provider", report.id),
                             ("Worker service", "Uses this provider when a worker selects it".into()),
                         ]));
-                        rows.push(Row::Facts(vec![("Inference endpoint", request.endpoint.clone())]));
                         rows.push(Row::Buttons(vec![(
                             if self.studio.wizard.show_diff { "Hide field changes" } else { "Show field changes" },
                             Action::ConnectDiff,

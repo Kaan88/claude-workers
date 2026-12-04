@@ -119,7 +119,8 @@ impl App {
         v.heading("Worker service");
         let personal = local::worker_service(d.workers()) == WorkerService::Personal;
         let path_line = if v.w < 740.0 { 26.0 } else { 0.0 };
-        ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, 112.0 + path_line));
+        let extra = if path_line > 0.0 { 12.0 } else { 0.0 };
+        ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, 112.0 + extra));
         v.ui.selector(
             v.p,
             v.x + 16.0,
@@ -142,7 +143,7 @@ impl App {
             Face::Ui,
             13.0,
             v.x + 16.0,
-            v.y + 66.0 + path_line,
+            v.y + 66.0 + extra,
             if personal {
                 "New worker jobs use personal OpenCode and its sign-ins."
             } else {
@@ -155,12 +156,12 @@ impl App {
             Face::Ui,
             13.0,
             v.x + 16.0,
-            v.y + 89.0 + path_line,
+            v.y + 89.0 + extra,
             "Existing sessions keep their original profile.",
             pal.muted,
             v.w - 32.0,
         );
-        v.y += 134.0 + path_line;
+        v.y += 130.0 + extra;
         self.runtime_buttons(v);
         if self.studio.restart_required {
             v.text("Restart required to load the saved plugin configuration.", Level::Warn);
