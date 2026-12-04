@@ -265,11 +265,16 @@ impl Window {
     }
 
     fn area_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let area = self.pointer.and_then(|(x, y)| match self.hit_at(x, y) {
+        let point = match event {
+            Event::Press { x, y, .. } => Some((*x, *y)),
+            _ => self.pointer,
+        };
+        let area = point.and_then(|(x, y)| match self.hit_at(x, y) {
             Some(Act::StudioArea(n)) => Some(n),
             _ => None,
         });
         if matches!(event, Event::Press { .. }) {
+            self.app.studio.keyboard = None;
             self.app.studio.area_focus = area;
             if area.is_some() {
                 self.app.focus = None;
@@ -364,9 +369,7 @@ impl Window {
         match outcome {
             FindOutcome::Chosen(id) => {
                 self.app.find = None;
-                if let Some(&page) = Page::ALL.get(id as usize) {
-                    self.app.show(page);
-                }
+                self.app.choose_find_result(id);
             }
             FindOutcome::Closed => self.app.find = None,
             _ => {}
@@ -473,6 +476,7 @@ impl Window {
             | Act::Scrollbar
             | Act::RailScrollbar
             | Act::StudioArea(_)
+            | Act::StudioScrollbar
             | Act::Field(_)
             | Act::SetupText(_)
             | Act::SetupOutputScroll(_)
@@ -536,6 +540,11 @@ impl HostApp for Window {
             _ => {}
         }
         if let Event::Key(key) = &event {
+            if key.name.as_ref().is_some_and(|name| self.app.local_key(name, key.mods)) {
+                self.flush(cx);
+                cx.request_redraw_all();
+                return;
+            }
             if key.name == Some(KeyName::Char('s'))
                 && key.mods.ctrl
                 && !key.mods.alt
@@ -577,6 +586,7 @@ impl HostApp for Window {
                     match self.app.pressed {
                         Some(Act::RailScrollbar) => self.app.drag_rail(start_y, start, y),
                         Some(Act::SetupOutputScroll(id)) => self.app.drag_setup_output(id, start_y, start, y),
+                        Some(Act::StudioScrollbar) => self.app.drag_studio_scroll(start_y, start, y),
                         _ => self.app.drag_scroll(start_y, start, y),
                     }
                     cx.request_redraw_all();
@@ -600,6 +610,7 @@ impl HostApp for Window {
                     Some(Act::Title) if clicks == 2 => cx.title_double_click(),
                     Some(Act::Title) => cx.drag_window(),
                     Some(Act::RailScrollbar) => self.app.scroll_drag = Some((y, self.app.rail_scroll)),
+                    Some(Act::StudioScrollbar) => self.app.scroll_drag = Some((y, self.app.studio_scroll_offset())),
                     Some(Act::SetupOutputScroll(id)) => {
                         self.app.scroll_drag = Some((y, self.app.setup_output_offset(*id)))
                     }

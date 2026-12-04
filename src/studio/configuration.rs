@@ -45,7 +45,19 @@ impl SchemaScope {
 
 impl App {
     pub(super) fn paint_configuration(&mut self, v: &mut View) {
-        v.head("Configuration", "OpenCode settings for this PC", &[]);
+        if self.studio.config_tab == 1 {
+            v.head(
+                "Configuration",
+                "OpenCode settings for this PC",
+                &[(
+                    if self.studio.schema_busy { "Checking…" } else { "Refresh schema" },
+                    Kind::Secondary,
+                    (!self.studio.schema_busy).then_some(Action::RefreshSchema),
+                )],
+            );
+        } else {
+            v.head("Configuration", "OpenCode settings for this PC", &[]);
+        }
         v.ui.selector(v.p, v.x, v.y, &["Context", "All settings", "Raw JSON"], self.studio.config_tab, |n| {
             act(Action::ConfigTab(n))
         });
@@ -72,7 +84,7 @@ impl App {
         v.ui.selector(v.p, v.x + 16.0, v.y + 14.0, &["Native compaction", "Magic Context"], selected, |n| {
             act(Action::Context(n == 1))
         });
-        let path = d.paths().opencode.display().to_string();
+        let path = d.paths().display_path(&d.paths().opencode);
         v.p.text(Face::Mono, 12.5, v.x + v.w * 0.52, v.y + 28.0, &path, pal.text, v.w * 0.48 - 16.0);
         v.p.text(Face::Ui, 13.0, v.x + 16.0, v.y + 67.0, "Native compaction", pal.text, 160.0);
         v.ui.chip(
@@ -106,7 +118,8 @@ impl App {
         v.y += height + 22.0;
         v.heading("Worker service");
         let personal = local::worker_service(d.workers()) == WorkerService::Personal;
-        ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, 112.0));
+        let path_line = if v.w < 740.0 { 26.0 } else { 0.0 };
+        ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, 112.0 + path_line));
         v.ui.selector(
             v.p,
             v.x + 16.0,
@@ -115,13 +128,13 @@ impl App {
             usize::from(personal),
             |n| act(Action::WorkerService(n == 1)),
         );
-        let path_x = v.x + (v.w * 0.52).max(340.0);
+        let path_x = v.x + if path_line > 0.0 { 16.0 } else { (v.w * 0.52).max(340.0) };
         v.p.text(
             Face::Mono,
             12.5,
             path_x,
-            v.y + 28.0,
-            &d.paths().workers.display().to_string(),
+            v.y + 28.0 + path_line,
+            &d.paths().display_path(&d.paths().workers),
             pal.text,
             v.x + v.w - path_x - 16.0,
         );
@@ -129,7 +142,7 @@ impl App {
             Face::Ui,
             13.0,
             v.x + 16.0,
-            v.y + 66.0,
+            v.y + 66.0 + path_line,
             if personal {
                 "New worker jobs use personal OpenCode and its sign-ins."
             } else {
@@ -142,12 +155,12 @@ impl App {
             Face::Ui,
             13.0,
             v.x + 16.0,
-            v.y + 89.0,
+            v.y + 89.0 + path_line,
             "Existing sessions keep their original profile.",
             pal.muted,
             v.w - 32.0,
         );
-        v.y += 134.0;
+        v.y += 134.0 + path_line;
         self.runtime_buttons(v);
         if self.studio.restart_required {
             v.text("Restart required to load the saved plugin configuration.", Level::Warn);
@@ -161,7 +174,7 @@ impl App {
     }
 
     pub(super) fn runtime_buttons(&self, v: &mut View) {
-        let ready = !self.local_dirty() && !self.studio.runtime_busy;
+        let ready = self.studio.draft.is_some() && !self.local_dirty() && !self.studio.runtime_busy;
         v.draw_buttons(
             v.x,
             v.y,
@@ -192,8 +205,9 @@ impl App {
         if let Some(msg) = &self.studio.raw_message {
             v.text(msg, if self.studio.raw_error { Level::Bad } else { Level::Good });
         }
-        self.paint_studio_area(v, RAW, Rect::new(v.x, v.y, v.w, 400.0));
-        v.y += 412.0;
+        let height = if v.w < 740.0 { 252.0 } else { 400.0 };
+        self.paint_studio_area(v, RAW, Rect::new(v.x, v.y, v.w, height));
+        v.y += height + 12.0;
         if let Some(area) = self.studio.areas.get(&RAW) {
             let (line, col) = area.caret();
             v.text(&format!("Line {} · Column {}", line + 1, col + 1), Level::Plain);
@@ -439,6 +453,20 @@ impl App {
                 self.draft_mut()?.move_schema_item(&full, by)?;
             }
             Action::ReloadRuntime => self.queue_runtime(false)?,
+            Action::RefreshSchema => {
+                if !self.studio.schema_busy {
+                    let directory = self.draft_mut()?.paths().settings_dir.clone();
+                    self.studio.schema_busy = true;
+                    self.studio.tasks.push(Box::new(move || {
+                        Reply::Schema(local::ConfigSchema::load(Some(&directory), true).and_then(|schema| {
+                            if schema.source == local::SchemaSource::Live {
+                                schema.save_cache(&directory)?;
+                            }
+                            Ok(std::sync::Arc::new(schema))
+                        }))
+                    }));
+                }
+            }
             Action::InspectRestart => {
                 if self.local_dirty() || self.studio.runtime_busy {
                     return Err("Save local changes before restarting OpenCode.".into());

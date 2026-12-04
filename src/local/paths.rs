@@ -78,6 +78,17 @@ impl LocalPaths {
         self.bridge_server.parent().unwrap_or_else(|| Path::new(""))
     }
 
+    pub fn display_path(&self, path: &Path) -> String {
+        for (root, label) in [(&self.home, "~"), (&self.local_appdata, "%LOCALAPPDATA%")] {
+            if !root.as_os_str().is_empty() {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    return format!("{label}/{}", relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        path.display().to_string()
+    }
+
     /// Earlier settings that bridge setup must migrate before workers can be saved.
     pub fn unmigrated(&self) -> Option<PathBuf> {
         let old = self.home.join(".config/opencode-bridge");

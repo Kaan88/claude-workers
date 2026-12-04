@@ -47,7 +47,8 @@ impl App {
             (_, Some(latest)) => format!("{latest} · available"),
             _ => "Latest version unknown".into(),
         };
-        let path = b.dir.display().to_string();
+        let path =
+            self.studio.draft.as_ref().map_or_else(|| b.dir.display().to_string(), |d| d.paths().display_path(&b.dir));
         v.y += ui::pairs_with_faces(
             v.p,
             &pal,

@@ -126,6 +126,7 @@ pub enum FieldId {
 pub enum Act {
     Studio(crate::studio::Action),
     StudioArea(u16),
+    StudioScrollbar,
     Nav(Page),
     Find,
     ActivitySource(usize),
@@ -638,18 +639,18 @@ impl App {
             return;
         }
         let mut find = CommandPalette::new();
-        find.set_placeholder("Find a page");
+        find.set_placeholder("Find a page, model, worker, key or action");
         find.set_footer(Some("↑ ↓  Navigate".into()));
-        find.set_entries(
-            Page::GROUPS
-                .iter()
-                .flat_map(|(group, pages)| {
-                    pages.iter().map(|&page| {
-                        Entry::new(page.index() as u32, page.label()).hint(*group).icon(crate::paint::page_icon(page))
-                    })
+        let mut entries: Vec<_> = Page::GROUPS
+            .iter()
+            .flat_map(|(group, pages)| {
+                pages.iter().map(|&page| {
+                    Entry::new(page.index() as u32, page.label()).hint(*group).icon(crate::paint::page_icon(page))
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        entries.extend(self.local_find_entries());
+        find.set_entries(entries);
         find.open("");
         self.hover = None;
         self.pressed = None;
@@ -828,6 +829,7 @@ impl App {
             }
             Act::Caption(_)
             | Act::StudioArea(_)
+            | Act::StudioScrollbar
             | Act::Title
             | Act::Field(_)
             | Act::Scrollbar

@@ -282,10 +282,15 @@ fn gateway_test(
     }
     let status = response.status().as_u16();
     let observed_id = response.headers().get("x-request-id").and_then(|h| h.to_str().ok()).filter(|id| safe_id(id));
+    if let Some(run) = response
+        .headers()
+        .get("x-model-gateway-run-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        progress.update(|report| report.run = Some(run.into()));
+    }
     if let Some(id) = observed_id {
-        if id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            progress.update(|r| r.run = Some(id.into()));
-        }
         progress.stage(start, format!("Inference response · {id}"), (200..300).contains(&status));
     } else {
         progress.stage(start, "Inference response", (200..300).contains(&status));
@@ -330,5 +335,79 @@ fn http_problem(status: u16, body: &str) -> String {
         "The credential does not permit this model or route.".into()
     } else {
         format!("The inference endpoint returned HTTP {status}.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn gateway_route_checks_membership_and_sends_one_bounded_prompt() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+        let handler = std::thread::spawn(move || {
+            for (method, expected, body) in [
+                ("GET", "/v1/models?", "{\"data\":[{\"id\":\"sonnet\"}],\"has_more\":false}"),
+                (
+                    "POST",
+                    "/v1/chat/completions",
+                    "{\"model\":\"sonnet\",\"choices\":[{\"message\":{\"content\":\"OK\"}}]}",
+                ),
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("{method} {expected}")));
+                let mut size = 0;
+                let mut authenticated = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let header = line.trim_end().to_ascii_lowercase();
+                    if let Some(len) = header.strip_prefix("content-length: ") {
+                        size = len.parse().unwrap();
+                    }
+                    if header == "authorization: bearer fixture-route-key" {
+                        authenticated = true;
+                    }
+                }
+                assert!(authenticated);
+                if method == "POST" {
+                    let mut request = vec![0; size];
+                    reader.read_exact(&mut request).unwrap();
+                    let value: Value = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(value["messages"][0]["content"], ROUTE_PROMPT);
+                    assert_eq!(value["max_tokens"], 128);
+                }
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nX-Request-Id: 01234567\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(folder.path(), folder.path());
+        std::fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        let mut provider = super::super::new_backend("Fixture", &endpoint, Some("fixture-route-key"));
+        provider["models"]["sonnet"] = json!({"name":"Sonnet"});
+        std::fs::write(&paths.opencode, json!({"providers":{"fixture":provider}}).to_string()).unwrap();
+        let draft = LocalDraft::open(paths).unwrap();
+        let report = run_test_route(
+            draft,
+            RouteTarget::Gateway("fixture".into(), "sonnet".into()),
+            10,
+            &RouteProgress::default(),
+        );
+        assert_eq!(report.result, Some(Ok(())));
+        assert_eq!(report.stages.len(), 3);
+        assert!(report.run.is_none());
+        handler.join().unwrap();
     }
 }

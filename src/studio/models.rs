@@ -40,6 +40,13 @@ impl App {
             if value.is_empty() { "Let OpenCode choose" } else { &value },
             Action::DefaultModel,
         );
+        if self.studio.wizard.receipt.as_ref().is_some_and(|r| r.revocation_pending) {
+            v.notice(
+                "Revocation pending for the previously connected key.",
+                Level::Warn,
+                Some(("Retry revocation", Action::UndoConnect)),
+            );
+        }
         let providers = local::providers(self.config());
         let mut found = self.paint_gateway_catalog(v, &filter, &providers);
         for p in &providers {
@@ -484,6 +491,9 @@ impl App {
                 local::edit_provider(d.opencode_mut(), previous.as_deref(), &id, &name, &url, credential)?;
                 if let Some(old) = previous.as_deref().filter(|old| *old != id) {
                     local::rewrite_model_refs(d, old, None, Some((&id, None)));
+                }
+                if previous.is_none() {
+                    self.discover(id)?;
                 }
             }
             Edit::Model(pid, previous) => {

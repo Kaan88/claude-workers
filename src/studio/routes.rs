@@ -77,6 +77,9 @@ impl App {
             .clone()
             .or_else(|| self.studio.route.progress.as_ref().map(RouteProgress::snapshot));
         let mut rows = vec![Row::RoutePaths(path, report.clone())];
+        if let Some(Err(error)) = report.as_ref().and_then(|r| r.result.as_ref()) {
+            rows.push(Row::Text(error.clone()));
+        }
         let target = self.studio.route.target.as_ref();
         let route = target
             .zip(saved)
@@ -108,12 +111,13 @@ impl App {
             ]));
         }
         let path =
-            saved.map_or_else(|| "Unresolved".into(), |d| local::test_directory(d.paths()).display().to_string());
-        rows.push(Row::Facts(vec![
-            ("Expected model", expected),
-            ("Prompt", local::ROUTE_PROMPT.into()),
-            ("Test directory", path),
-        ]));
+            saved.map_or_else(|| "Unresolved".into(), |d| d.paths().display_path(&local::test_directory(d.paths())));
+        let mut facts =
+            vec![("Expected model", expected), ("Prompt", local::ROUTE_PROMPT.into()), ("Test directory", path)];
+        if running || self.studio.route.report.is_some() {
+            facts.push(("Timeout", format!("{} s", self.input(TIMEOUT))));
+        }
+        rows.push(Row::Facts(facts));
         if self.studio.route.report.is_none() && !running {
             rows.push(Row::Input("Timeout (seconds)", TIMEOUT));
             rows.push(Row::Text(format!("Account · {account} · This test can use quota.")));
@@ -127,9 +131,6 @@ impl App {
         rows.push(Row::Heading("Observed stages".into()));
         if let Some(report) = report {
             rows.push(Row::RouteStages(report.stages));
-            if let Some(Err(error)) = report.result {
-                rows.push(Row::Text(error));
-            }
         } else {
             rows.push(Row::Text("Run the test to observe this route.".into()));
         }

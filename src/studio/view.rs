@@ -1,5 +1,5 @@
 use mdshared_ui::controls::button::{self, Kind};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::{overlay, scroll};
 
 use crate::app::{Act, App, FieldId, Page};
@@ -174,6 +174,7 @@ impl App {
         self.studio.modal_view = body;
         self.studio.modal_max_scroll = (measured + 10.0 - body.h).max(0.0);
         let offset = offset.clamp(0.0, self.studio.modal_max_scroll);
+        self.studio.modal_scrollbar = scroll::scrollbar(body, measured + 10.0, body.h, offset);
         let clip = p.clip(body);
         ui.clip = body;
         let mut v = View { ui, p, x: card.x + pad, y: card.y + header_h - offset, w: inner, focused };
@@ -197,8 +198,15 @@ impl App {
         }
         v.p.restore(clip);
         v.ui.clip = Rect::new(0.0, 0.0, w, h);
-        if let Some((track, thumb)) = scroll::scrollbar(body, measured + 10.0, body.h, offset) {
-            scroll::draw_scrollbar(v.p, &pal, track, thumb, false);
+        if let Some((track, thumb)) = self.studio.modal_scrollbar {
+            scroll::draw_scrollbar(
+                v.p,
+                &pal,
+                track,
+                thumb,
+                self.hover == Some(Act::StudioScrollbar) || self.pressed == Some(Act::StudioScrollbar),
+            );
+            v.ui.hit(track, Act::StudioScrollbar);
         }
         let fy = footer.cy() - button::HEIGHT / 2.0;
         let cancel = if yes.is_empty() { "Close" } else { "Cancel" };
@@ -414,12 +422,27 @@ impl App {
                 );
             }
             Row::Facts(facts) => {
-                ui::pairs_with_faces(
-                    view.p,
-                    &pal,
-                    Rect::new(view.x, y, view.w, 0.0),
-                    facts.iter().map(|(label, value)| (*label, value.as_str(), Face::Mono)),
-                );
+                let h = facts_height(view.p, view.w, facts);
+                ui::card(view.p, &pal, Rect::new(view.x, y, view.w, h));
+                let label_w = 170.0_f32.min(view.w * 0.35);
+                let available = view.w - label_w - 32.0;
+                let mut top = y + 6.0;
+                for (title, value) in facts.iter().filter(|(_, text)| !text.is_empty()) {
+                    let h = measured_fact(view.p, available, value);
+                    view.p.text(Face::Ui, 13.0, view.x + 16.0, top + 15.0, title, pal.muted, label_w - 8.0);
+                    let text_h = view.p.paragraph_height_wrapped(Face::Mono, 12.5, available, value, Wrap::Anywhere);
+                    view.p.paragraph_wrapped(
+                        Face::Mono,
+                        12.5,
+                        view.x + 16.0 + label_w,
+                        top + (h - text_h) / 2.0,
+                        available,
+                        value,
+                        pal.text,
+                        Wrap::Anywhere,
+                    );
+                    top += h;
+                }
             }
             Row::RoutePaths(path, report) => {
                 label(view.p, "Path");
@@ -507,7 +530,7 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
             }
         }
         Row::SelectionCount(_) => 25.0,
-        Row::Facts(facts) => 22.0 + facts.iter().filter(|(_, value)| !value.is_empty()).count() as f32 * 30.0,
+        Row::Facts(facts) => facts_height(p, w, facts) + 10.0,
         Row::RoutePaths(..) => 42.0,
         Row::RouteStages(stages) => {
             if stages.is_empty() {
@@ -518,4 +541,13 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         }
         _ => 42.0,
     }
+}
+
+fn measured_fact(p: &mut Painter, width: f32, value: &str) -> f32 {
+    (p.paragraph_height_wrapped(Face::Mono, 12.5, width, value, Wrap::Anywhere) + 12.0).max(30.0)
+}
+
+fn facts_height(p: &mut Painter, width: f32, facts: &[(&str, String)]) -> f32 {
+    let available = width - 170.0_f32.min(width * 0.35) - 32.0;
+    12.0 + facts.iter().filter(|(_, text)| !text.is_empty()).map(|(_, v)| measured_fact(p, available, v)).sum::<f32>()
 }
