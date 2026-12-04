@@ -22,7 +22,17 @@ path = "src/main.rs"
 [dependencies]
 # The panel's core (src/panel of the server's crate): every screen's data and every change.
 model-gateway = { path = ".." }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+regex = "1"
+ureq = "3"
+url = "2"
+zeroize = "1"
+jsonschema = { version = "0.46", default-features = false }
+jsonc-parser = { version = "0.32", features = ["cst", "serde"] }
+opencode-cli = { git = "https://github.com/Kaan88/claude-switch.git", rev = "9a08478effc9ecfb38abd1b4b1ef6a6d5a1f49df" }
+
 # The window, its widgets and painter: the owner's toolkit, pinned by commit, with the window host
 # (the same pin and features as mdmail's). mdshared-app for the backdrop type the host takes and
 # mdshared-text for the bitmap the screenshots are painted into, at the same commit.
@@ -30,7 +40,11 @@ mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "0ac
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "0ac71897ed1158e97754e056751fb8fb99146150" }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "0ac71897ed1158e97754e056751fb8fb99146150" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
+tempfile = "3"
 # examples/make_icon.rs writes the icon's PNGs with alpha (the toolkit's bitmap writes RGB only);
 # the version the toolkit already brings in.
 png = "=0.18.1"

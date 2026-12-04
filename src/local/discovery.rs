@@ -1,0 +1,320 @@
+use super::catalog::{normalise_listing, ServedModel};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, Instant},
+};
+use url::Url;
+
+const MAX_BODY: u64 = 20 * 1024 * 1024;
+
+pub struct HttpReply {
+    pub status: u16,
+    pub body: String,
+}
+
+fn expand_env(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("{env:") {
+        let Some(end) = rest[start..].find('}').map(|end| start + end) else { break };
+        out.push_str(&rest[..start]);
+        out.push_str(&std::env::var(&rest[start + 5..end]).unwrap_or_default());
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) fn http_url(url: &str) -> Result<Url, String> {
+    if !url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        && !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return Err("Use an HTTP(S) URL.".into());
+    }
+    let parsed = Url::parse(url).map_err(|_| "The server URL is not a valid URL.")?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url.split('/').nth(2).is_some_and(|s| s.contains('@'))
+    {
+        return Err("Put credentials in the API key field, not in the URL.".into());
+    }
+    Ok(parsed)
+}
+
+enum GetError {
+    Invalid(String),
+    Request(ureq::Error),
+    Body(ureq::Error),
+}
+
+impl GetError {
+    fn message(&self) -> String {
+        match self {
+            Self::Invalid(message) => message.clone(),
+            // Request/build errors can carry header data. Keep diagnostics to safe categories.
+            Self::Request(ureq::Error::Timeout(_)) | Self::Body(ureq::Error::Timeout(_)) => {
+                "The request timed out.".into()
+            }
+            Self::Request(ureq::Error::HostNotFound) => "Could not resolve the server.".into(),
+            Self::Request(ureq::Error::Io(e)) => format!("Could not connect: {e}"),
+            Self::Request(_) => "The HTTP request failed. Check the URL, TLS and headers.".into(),
+            Self::Body(_) => "Could not read the HTTP response within the size limit.".into(),
+        }
+    }
+    fn unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::Request(ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::Io(_))
+                | Self::Body(ureq::Error::Timeout(_))
+        )
+    }
+}
+
+fn get(url: &str, headers: &BTreeMap<String, String>, timeout: Duration) -> Result<HttpReply, GetError> {
+    let url = http_url(url).map_err(GetError::Invalid)?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = agent.get(url.as_str());
+    for (key, value) in headers {
+        request = request.header(key.as_str(), expand_env(value).as_str());
+    }
+    let mut response = request.call().map_err(GetError::Request)?;
+    Ok(HttpReply {
+        status: response.status().as_u16(),
+        body: response.body_mut().with_config().limit(MAX_BODY).read_to_string().map_err(GetError::Body)?,
+    })
+}
+
+/// Bounded HTTP(S) GET with Studio's timeout defaults and no redirects.
+pub fn http_get(url: &str, headers: &BTreeMap<String, String>, timeout_ms: Option<u64>) -> Result<HttpReply, String> {
+    get(url, headers, Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 30_000))).map_err(|e| e.message())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    LmStudio,
+    OpenAiCompatible,
+}
+
+pub struct BackendListing {
+    pub kind: BackendKind,
+    pub models: Vec<ServedModel>,
+}
+
+#[derive(Debug)]
+pub struct DiscoveryError {
+    pub message: String,
+    pub unreachable: bool,
+}
+
+impl std::fmt::Display for DiscoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for DiscoveryError {}
+
+#[derive(Default)]
+pub enum BackendProbe {
+    #[default]
+    NoUrl,
+    Online {
+        kind: BackendKind,
+        served: usize,
+        loaded: usize,
+    },
+    Offline,
+}
+
+/// Studio's per-URL 30-second probe cache. Status is fetched only when requested.
+#[derive(Default)]
+pub struct BackendProbes(HashMap<String, (Instant, BackendProbe)>);
+
+impl BackendProbes {
+    pub fn get(&mut self, provider: &serde_json::Value) -> &BackendProbe {
+        let url = provider["settings"]["baseURL"].as_str().unwrap_or_default();
+        if url.is_empty() {
+            return &BackendProbe::NoUrl;
+        }
+        let entry = self.0.entry(url.into()).or_insert((Instant::now(), BackendProbe::NoUrl));
+        if matches!(entry.1, BackendProbe::NoUrl) || entry.0.elapsed() >= Duration::from_secs(30) {
+            let result = match list_backend(provider, Some(2500)) {
+                Ok(list) => BackendProbe::Online {
+                    kind: list.kind,
+                    served: list.models.len(),
+                    loaded: list.models.iter().filter(|m| m.loaded == Some(true)).count(),
+                },
+                Err(_) => BackendProbe::Offline,
+            };
+            *entry = (Instant::now(), result);
+        }
+        &entry.1
+    }
+
+    pub fn forget(&mut self, url: &str) {
+        self.0.remove(url);
+    }
+}
+
+fn headers(provider: &serde_json::Value) -> BTreeMap<String, String> {
+    let mut headers: BTreeMap<_, _> = provider["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| value.as_str().map(|v| (name.clone(), v.to_owned())))
+        .collect();
+    if let Some(key) = provider["settings"]["apiKey"].as_str().filter(|key| !key.is_empty()) {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+        headers.insert("Authorization".into(), format!("Bearer {key}"));
+    }
+    headers
+}
+
+fn friendly(host: &str, error: GetError) -> DiscoveryError {
+    let unreachable = error.unreachable();
+    let message = match &error {
+        GetError::Request(ureq::Error::Timeout(_)) | GetError::Body(ureq::Error::Timeout(_)) => {
+            format!("No answer from {host}. Is the server running, and does it accept connections from this PC?")
+        }
+        GetError::Request(ureq::Error::Io(io)) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            format!("{host} refused the connection: nothing is listening on that port.")
+        }
+        _ if unreachable => format!("Can't reach {host} ({})", error.message()),
+        _ => error.message(),
+    };
+    DiscoveryError { message, unreachable }
+}
+
+/// Lists models through LM Studio's native API, then the compatible /models endpoint.
+pub fn list_backend(provider: &serde_json::Value, timeout_ms: Option<u64>) -> Result<BackendListing, DiscoveryError> {
+    let base = provider["settings"]["baseURL"].as_str().unwrap_or_default();
+    list_at(base, &headers(provider), timeout_ms.unwrap_or(6000))
+}
+
+fn list_at(base: &str, headers: &BTreeMap<String, String>, ms: u64) -> Result<BackendListing, DiscoveryError> {
+    let invalid = |message| DiscoveryError { message, unreachable: false };
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return Err(invalid("Set the server URL first.".into()));
+    }
+    let mut url = http_url(base).map_err(invalid)?;
+    let origin = url.origin().ascii_serialization();
+    let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h);
+    let timeout = Duration::from_millis(ms.clamp(500, 30_000));
+    let json = |address: &str| {
+        let response = get(address, headers, timeout).map_err(|e| friendly(host, e))?;
+        if response.status != 200 {
+            return Err(invalid(format!("{host} returned HTTP {}", response.status)));
+        }
+        serde_json::from_str::<serde_json::Value>(&response.body)
+            .map_err(|_| invalid(format!("{host} did not return JSON")))
+    };
+    match json(&format!("{origin}/api/v0/models")) {
+        Ok(body)
+            if body["data"].as_array().is_some_and(|rows| {
+                rows.iter().any(|m| m.get("state").is_some() || m.get("max_context_length").is_some())
+            }) =>
+        {
+            return Ok(BackendListing { kind: BackendKind::LmStudio, models: normalise_listing(&body, true) });
+        }
+        Err(e) if e.unreachable => return Err(e),
+        _ => {}
+    }
+    url.set_path(&format!("{}/models", url.path().trim_end_matches('/')));
+    url.set_fragment(None);
+    Ok(BackendListing { kind: BackendKind::OpenAiCompatible, models: normalise_listing(&json(url.as_str())?, false) })
+}
+
+/// Computes Studio's localhost alternative for a non-loopback HTTP(S) URL.
+pub fn local_twin(url: &str) -> Option<String> {
+    let mut url = http_url(url).ok()?;
+    let host = url.host_str()?;
+    if host == "localhost" || host.starts_with("127.") || host == "[::1]" {
+        return None;
+    }
+    url.set_host(Some("127.0.0.1")).ok()?;
+    Some(url.as_str().trim_end_matches('/').into())
+}
+
+/// Probes the localhost alternative without the original provider's headers or key.
+pub fn find_local_twin(provider: &serde_json::Value) -> Option<String> {
+    let twin = local_twin(provider["settings"]["baseURL"].as_str()?)?;
+    list_at(&twin, &BTreeMap::new(), 1500).ok()?;
+    Some(twin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn discovery_falls_back_without_redirecting_and_local_twin_drops_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(6);
+            for (path, authenticated) in
+                [("/api/v0/models", true), ("/v1/models", true), ("/api/v0/models", false), ("/v1/models", false)]
+            {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("discovery fixture did not receive {path}: {e}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+                let mut authorization = false;
+                let mut custom_header = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    authorization |= line.trim_end() == "authorization: bearer fixture-key";
+                    custom_header |= line.trim_end() == "x-fixture: original";
+                }
+                assert_eq!(authorization, authenticated);
+                assert_eq!(custom_header, authenticated);
+                let (status, headers, body) = if path == "/api/v0/models" {
+                    ("302 Found", "Location: /must-not-follow\r\n", "")
+                } else {
+                    ("200 OK", "Content-Type: application/json\r\n", r#"{"data":[{"id":"fixture"}]}"#)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let local = format!("http://127.0.0.1:{port}/v1");
+        let mut provider =
+            json!({"settings":{"baseURL":local,"apiKey":"fixture-key"},"headers":{"X-Fixture":"original"}});
+        let result = list_backend(&provider, Some(1500)).unwrap();
+        assert_eq!(result.kind, BackendKind::OpenAiCompatible);
+        assert_eq!(result.models[0].id, "fixture");
+        provider["settings"]["baseURL"] = format!("http://192.0.2.1:{port}/v1").into();
+        assert_eq!(find_local_twin(&provider).as_deref(), Some(local.as_str()));
+        server.join().unwrap();
+    }
+}
