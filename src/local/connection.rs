@@ -307,7 +307,7 @@ pub fn provision_connection(
     }
     journal.key_id = Some(id.clone());
     journal.creating = false;
-    save_journal(&journal)?;
+    save_journal(&journal).map_err(|message| ConnectFailure { message, key_id: Some(id.clone()), recovery: None })?;
     let listing = gateway_listing(&request.endpoint, secret.trim()).map_err(|message| ConnectFailure {
         message,
         key_id: Some(id.clone()),
@@ -345,42 +345,118 @@ fn verify_runtime_file_reference(paths: &LocalPaths, destination: &Path) -> Resu
     const MARKER: &str = "model-gateway-reference-probe";
     super::document::write_private_atomic(&key, MARKER.as_bytes()).map_err(|e| e.to_string())?;
     let config = probe.path().join("opencode.json");
-    let value =
-        json!({"providers":{"probe":super::new_backend("Probe","http://127.0.0.1:9/v1",Some(&credential_ref(&key)?))}});
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let endpoint = format!("http://{}/v1", listener.local_addr().map_err(|e| e.to_string())?);
+    let mut provider = super::new_backend("Probe", &endpoint, Some(&credential_ref(&key)?));
+    provider["models"]["probe"] = json!({"name":"Probe","limit":{"context":16384,"output":1024}});
+    let value = json!({"providers":{"probe":provider}});
     fs::write(&config, value.to_string()).map_err(|e| e.to_string())?;
-    let mut command = Command::new(exe);
-    command.current_dir(probe.path());
-    for var in [
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "OPENCODE_CONFIG_DIR",
-    ] {
-        command.env(var, probe.path());
-    }
-    command
-        .env("OPENCODE_CONFIG", &config)
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-        .env("OPENCODE_DISABLE_LSP_DOWNLOAD", "true")
-        .env_remove("OPENCODE_CONFIG_CONTENT")
-        .env_remove("OPENCODE_SERVER_PASSWORD")
-        .env_remove("OPENCODE_SERVER_URL");
+    let command = || {
+        let mut command = Command::new(&exe);
+        command.current_dir(probe.path());
+        for var in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "OPENCODE_CONFIG_DIR",
+        ] {
+            command.env(var, probe.path());
+        }
+        command
+            .env("OPENCODE_CONFIG", &config)
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+            .env("OPENCODE_DISABLE_LSP_DOWNLOAD", "true")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+            .env("OPENCODE_SERVICE_FILE", probe.path().join("service.json"))
+            .env("OPENCODE_DB", probe.path().join("probe.db"))
+            .env("PWD", probe.path())
+            .env_remove("OPENCODE_CONFIG_CONTENT")
+            .env_remove("OPENCODE_PASSWORD")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env_remove("OPENCODE_SERVER_PASSWORD")
+            .env_remove("OPENCODE_SERVER_URL");
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if ["_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN"].iter().any(|suffix| name.ends_with(suffix)) {
+                command.env_remove(key);
+            }
+        }
+        command
+    };
     let verified =
-        opencode_cli::run(command, &["debug", "config"], Duration::from_secs(12)).ok().is_some_and(|output| {
+        opencode_cli::run(command(), &["debug", "config"], Duration::from_secs(5)).ok().is_some_and(|output| {
             serde_json::from_str::<serde_json::Value>(&output).ok().is_some_and(|config| {
                 config["providers"]["probe"]["settings"]["apiKey"] == MARKER
                     || config["provider"]["probe"]["options"]["apiKey"] == MARKER
             })
         });
-    if !verified {
+    if !verified && !probe_bearer(listener, command(), MARKER) {
         return Err("Secure key references could not be verified for this OpenCode version.".into());
     }
     Ok(())
+}
+
+/// Native builds without `debug config` can demonstrate substitution against a loopback-only
+/// fixture. The request starts a standalone session with a synthetic key and no user config.
+fn probe_bearer(listener: std::net::TcpListener, command: std::process::Command, marker: &str) -> bool {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
+    let confirmed = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let timeout = Duration::from_secs(12);
+    let expected = format!("Bearer {marker}");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + timeout;
+            while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if stream.set_nonblocking(false).is_err()
+                            || stream.set_read_timeout(Some(Duration::from_secs(1))).is_err()
+                        {
+                            continue;
+                        }
+                        let mut reader = BufReader::new(&stream).take(16 * 1024);
+                        let mut line = String::new();
+                        let mut found = false;
+                        while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                            found |= line.split_once(':').is_some_and(|(name, value)| {
+                                name.eq_ignore_ascii_case("authorization") && value.trim() == expected
+                            });
+                            line.clear();
+                        }
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        if found {
+                            confirmed.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => return,
+                }
+            }
+        });
+        let _ = opencode_cli::run_prompt(
+            command,
+            "probe/probe",
+            &["--standalone", "--format", "json"],
+            "Reply with exactly OK.",
+            timeout,
+            || confirmed.load(Ordering::Acquire),
+        );
+        finished.store(true, Ordering::Release);
+    });
+    confirmed.load(Ordering::Acquire)
 }
 
 pub fn reusable_provider_secret(draft: &LocalDraft, request: &ConnectRequest) -> Option<Zeroizing<String>> {
@@ -393,6 +469,30 @@ pub fn reusable_provider_secret(draft: &LocalDraft, request: &ConnectRequest) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adopting_a_provider_stages_the_shared_reference_and_known_limits() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::from_env(folder.path().join("home"), |name| {
+            (name == "LOCALAPPDATA").then(|| folder.path().join("local").into_os_string())
+        });
+        let mut draft = LocalDraft::open(paths).unwrap();
+        draft.opencode_mut()["providers"] = json!({"local":super::super::new_backend("Existing","http://127.0.0.1:18090/v1/",Some("{env:EXISTING_KEY}"))});
+        let requested = ConnectRequest {
+            endpoint: "http://127.0.0.1:18090/v1".into(),
+            provider_id: None,
+            provider_name: "Home gateway".into(),
+            models: vec!["gpt-6.2-sol".into()],
+            runs: 2,
+            days: 90,
+        };
+        let report = stage_connection(&mut draft, &requested).unwrap();
+        assert!(report.adopted);
+        assert_eq!(report.id, "local");
+        let provider = &draft.opencode()["providers"]["local"];
+        assert_eq!(provider["models"]["gpt-6.2-sol"]["limit"], json!({"context":500000,"output":128000}));
+        assert!(provider["settings"]["apiKey"].as_str().unwrap().contains("/ModelGateway/credentials/opencode-"));
+        assert!(draft.opencode()["providers"].get("home-gateway").is_none());
+    }
     #[test]
     fn discovery_paginates_at_the_reviewed_origin() {
         let mut n = 0;
