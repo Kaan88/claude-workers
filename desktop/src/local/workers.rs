@@ -1,0 +1,337 @@
+use super::config::{entries, object_mut, required_object, set_path, text};
+use serde_json::{json, Value};
+
+pub const WORKER_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+pub const WORKER_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const CODEX_MODELS: [&str; 7] =
+    ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRuns {
+    Claude,
+    Codex,
+    OpenCode,
+}
+
+impl WorkerRuns {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn of(worker: &Value) -> Option<Self> {
+        match text(&worker["runs"]) {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    pub fn efforts(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &CODEX_EFFORTS,
+            _ => &WORKER_EFFORTS,
+        }
+    }
+}
+
+pub fn valid_worker_name(name: &str) -> bool {
+    valid_name(name, b"_.-")
+}
+
+fn valid_name(name: &str, extra: &[u8]) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
+/// Checks the on-disk shape and supplies an empty list if the workers field is absent.
+pub fn workers_file(mut value: Value, path: &str) -> Result<Value, String> {
+    let root = value.as_object_mut().ok_or_else(|| {
+        format!("{path} does not hold a worker list (an object with \"workers\"). Fix or delete it, then reload.")
+    })?;
+    let list = root.entry("workers").or_insert_with(|| json!({})).as_object().ok_or_else(|| {
+        format!("{path}: \"workers\" must be an object of named workers. Fix or delete the file, then reload.")
+    })?;
+    for (name, worker) in list {
+        if !worker.is_object() {
+            return Err(format!("{path}: worker \"{name}\" is not an object. Fix or delete the file, then reload."));
+        }
+    }
+    Ok(value)
+}
+
+/// Applies Studio's worker save validation.
+pub fn check_workers(file: &Value) -> Result<(), String> {
+    if !file.is_object() || file.get("workers").is_some_and(|list| !list.is_object()) {
+        return Err("The workers file must contain an object of named workers.".into());
+    }
+    for (name, worker) in entries(&file["workers"]) {
+        let error = |message: &str| format!("Worker \"{name}\": {message}");
+        if !valid_worker_name(name) {
+            return Err(error("use letters, numbers, dots, dashes or underscores for the name."));
+        }
+        let runs = WorkerRuns::of(worker)
+            .ok_or_else(|| error("choose what runs it: Claude Code, the Codex CLI or an OpenCode agent."))?;
+        let model = text(&worker["model"]);
+        let effort = text(&worker["effort"]);
+        match runs {
+            WorkerRuns::Claude if !WORKER_MODELS.contains(&model) => return Err(error("pick a Claude model.")),
+            WorkerRuns::Codex if !model.is_empty() && !valid_name(model, b"_.:-") => {
+                return Err(error("the Codex model is an id such as gpt-6.2-sol, or empty for Codex's own."))
+            }
+            WorkerRuns::OpenCode if text(&worker["agent"]).is_empty() => {
+                return Err(error("pick the OpenCode agent it runs."))
+            }
+            WorkerRuns::OpenCode
+                if !model.is_empty()
+                    && (!model.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+                        || model.contains('#')
+                        || model.chars().any(char::is_whitespace)) =>
+            {
+                return Err(error("the model must look like provider/id."))
+            }
+            _ => {}
+        }
+        if runs != WorkerRuns::OpenCode && !effort.is_empty() && !runs.efforts().contains(&effort) {
+            return Err(error(&format!("unknown effort \"{effort}\".")));
+        }
+    }
+    if let Some(name) = default_worker(file) {
+        if file["workers"].get(name).is_none() {
+            return Err(format!("The default worker \"{name}\" is not in the list."));
+        }
+    }
+    Ok(())
+}
+
+pub fn starter_workers() -> Value {
+    json!({
+      "cc-haiku": {"runs":"claude","model":"haiku","effort":"low","readOnly":true,"description":"Cheap and fast: bulk reading, searching and summaries."},
+      "cc-sonnet": {"runs":"claude","model":"sonnet","description":"General worker: well-specified changes, tests, fixes with a known cause."},
+      "cc-reviewer": {"runs":"claude","model":"opus","effort":"high","readOnly":true,"description":"Reviews code for correctness bugs.",
+        "instructions":"You are a code reviewer. Report correctness bugs only, most severe first, each with file:line, what goes wrong and a concrete failing input. No style comments."}
+    })
+}
+
+pub fn add_starter_workers(file: &mut Value) -> Result<usize, String> {
+    let list = required_object(file, "workers")?;
+    let size = list.len();
+    for (name, worker) in entries(&starter_workers()) {
+        list.entry(name).or_insert_with(|| worker.clone());
+    }
+    Ok(list.len() - size)
+}
+
+pub fn agent_worker(agent_name: &str, agent: &Value) -> Value {
+    let mut entry = json!({ "runs":"opencode", "agent":agent_name });
+    set_path(&mut entry, &["description"], agent.get("description").cloned());
+    entry
+}
+
+/// Adds an agent to the allowlist using Studio's free-name rule and its description.
+pub fn offer_agent(file: &mut Value, agent_name: &str, agent: &Value) -> Result<String, String> {
+    if !valid_worker_name(agent_name) {
+        return Err("Use letters, numbers, dots, dashes or underscores for the worker name.".into());
+    }
+    let list = required_object(file, "workers")?;
+    let name = super::free_id(agent_name, list);
+    list.insert(name.clone(), agent_worker(agent_name, agent));
+    Ok(name)
+}
+
+pub fn add_worker(file: &mut Value, name: &str, worker: Value) -> Result<(), String> {
+    let name = name.trim();
+    check_workers(&json!({"workers":{ (name): &worker }}))?;
+    let list = required_object(file, "workers")?;
+    if list.contains_key(name) {
+        return Err(format!("Worker \"{name}\" already exists."));
+    }
+    list.insert(name.into(), worker);
+    Ok(())
+}
+
+/// Stores an OpenCode worker's model override and effort in separate fields.
+pub fn set_worker_model(worker: &mut Value, model: &super::ModelRef) {
+    set_path(worker, &["model"], Some(json!(model.base())));
+    set_path(worker, &["effort"], Some(json!(model.variant)));
+}
+
+pub fn workers_of_agent<'a>(file: &'a Value, agent_name: &str) -> Vec<&'a str> {
+    entries(&file["workers"])
+        .filter(|(_, w)| w["runs"] == "opencode" && w["agent"] == agent_name)
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// Stages the same one-list migration as Studio. A present workers.json takes precedence.
+pub fn migrate_workers(legacy: &Value, agents: &Value, default_agent: &str) -> Value {
+    let mut list = serde_json::Map::new();
+    if let Some(agent) = agents.get(default_agent).filter(|a| a.is_object()) {
+        list.insert(default_agent.into(), agent_worker(default_agent, agent));
+    }
+    for (name, worker) in entries(&legacy["workers"]).filter(|(_, w)| w.is_object()) {
+        list.entry(name).or_insert_with(|| {
+            let mut entry = json!({"runs":"claude"});
+            object_mut(&mut entry).extend(entries(worker).map(|(k, v)| (k.clone(), v.clone())));
+            entry
+        });
+    }
+    let default = list.keys().next().cloned();
+    let mut file = json!({"workers":list});
+    if let Some(default) = default {
+        file["default"] = default.into();
+    }
+    file
+}
+
+pub fn worker_bill(worker: &Value) -> &'static str {
+    match WorkerRuns::of(worker) {
+        Some(WorkerRuns::Claude) => "Uses your Claude plan",
+        Some(WorkerRuns::Codex) => "Uses Codex's sign-in, not your Claude plan",
+        _ => "Does not use your Claude plan",
+    }
+}
+
+pub fn worker_kind(worker: &Value) -> String {
+    match WorkerRuns::of(worker) {
+        Some(WorkerRuns::Claude) => format!("Claude Code {}", text(&worker["model"])),
+        Some(WorkerRuns::Codex) => {
+            format!("Codex CLI {}", worker["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(its own model)"))
+        }
+        _ => format!("OpenCode agent {}", text(&worker["agent"])),
+    }
+}
+
+pub fn switch_worker_runs(worker: &mut Value, runs: WorkerRuns, first_agent: &str) {
+    let mut next = json!({"runs": runs.as_str()});
+    for k in ["description", "readOnly", "disabled"] {
+        if let Some(value) = worker.get(k) {
+            next[k] = value.clone();
+        }
+    }
+    if runs != WorkerRuns::OpenCode && WorkerRuns::of(worker) != Some(WorkerRuns::OpenCode) {
+        if let Some(value) = worker.get("instructions") {
+            next["instructions"] = value.clone();
+        }
+    }
+    match runs {
+        WorkerRuns::Claude => next["model"] = "sonnet".into(),
+        WorkerRuns::OpenCode => next["agent"] = first_agent.into(),
+        WorkerRuns::Codex => {}
+    }
+    *worker = next;
+}
+
+#[derive(Debug)]
+pub struct WorkerView<'a> {
+    pub name: &'a str,
+    pub runs: Option<WorkerRuns>,
+    pub agent: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub instructions: Option<&'a str>,
+    pub read_only: bool,
+    pub enabled: bool,
+}
+
+pub fn workers(file: &Value) -> Vec<WorkerView<'_>> {
+    entries(&file["workers"])
+        .map(|(name, w)| WorkerView {
+            name,
+            runs: WorkerRuns::of(w),
+            agent: w["agent"].as_str(),
+            model: w["model"].as_str(),
+            effort: w["effort"].as_str(),
+            description: w["description"].as_str(),
+            instructions: w["instructions"].as_str(),
+            read_only: w["readOnly"] == true,
+            enabled: w["disabled"] != true,
+        })
+        .collect()
+}
+
+pub fn default_worker(file: &Value) -> Option<&str> {
+    file["default"].as_str().filter(|s| !s.is_empty())
+}
+
+/// The bridge's runtime fallback uses the first enabled OpenCode worker, then the first valid enabled worker.
+pub fn effective_default_worker(file: &Value) -> Option<&str> {
+    let valid = |name: &str, worker: &Value| {
+        valid_worker_name(name)
+            && worker["disabled"] != true
+            && match WorkerRuns::of(worker) {
+                Some(WorkerRuns::OpenCode) => !text(&worker["agent"]).is_empty(),
+                Some(_) => true,
+                None => false,
+            }
+    };
+    if let Some(name) = default_worker(file).filter(|name| valid(name, &file["workers"][*name])) {
+        return Some(name);
+    }
+    let mut first = None;
+    for (name, w) in entries(&file["workers"]).filter(|(name, w)| valid(name, w)) {
+        if w["runs"] == "opencode" {
+            return Some(name);
+        }
+        first.get_or_insert(name.as_str());
+    }
+    first
+}
+
+pub fn set_default_worker(file: &mut Value, name: Option<&str>) {
+    set_path(file, &["default"], name.map(Value::from));
+}
+
+pub fn rename_worker(file: &mut Value, old: &str, new: &str) -> Result<(), String> {
+    if !valid_worker_name(new) {
+        return Err("Use letters, numbers, dots, dashes or underscores for the worker name.".into());
+    }
+    if old == new {
+        return Ok(());
+    }
+    let is_default = default_worker(file) == Some(old);
+    let list = required_object(file, "workers")?;
+    if list.contains_key(new) {
+        return Err(format!("{new} is already in use."));
+    }
+    let index = list.keys().position(|key| key == old).ok_or_else(|| format!("{old} was not found."))?;
+    let value = list.shift_remove(old).expect("located worker");
+    list.shift_insert(index, new.into(), value);
+    if is_default {
+        set_default_worker(file, Some(new));
+    }
+    Ok(())
+}
+
+pub fn delete_worker(file: &mut Value, name: &str) {
+    if let Some(list) = file.get_mut("workers").and_then(Value::as_object_mut) {
+        list.shift_remove(name);
+    }
+    if default_worker(file) == Some(name) {
+        set_default_worker(file, None);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerService {
+    Separate,
+    Personal,
+}
+
+pub fn worker_service(file: &Value) -> WorkerService {
+    if file["magicContextInJobs"] == true {
+        WorkerService::Personal
+    } else {
+        WorkerService::Separate
+    }
+}
+
+pub fn set_worker_service(file: &mut Value, service: WorkerService) {
+    set_path(file, &["magicContextInJobs"], (service == WorkerService::Personal).then(|| json!(true)));
+}
