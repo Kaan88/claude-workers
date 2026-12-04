@@ -28,6 +28,7 @@ impl App {
             Page::Limits => self.limits_page(ui, p, x, top, w, focused),
             Page::Log => self.log_page(ui, p, x, top, w, focused),
             Page::Settings => top,
+            Page::Setup => self.paint_setup(ui, p, Rect::new(x, top, w, 0.0), focused),
             page => {
                 let subtitle = match page {
                     Page::Models => "Gateway catalog and configured OpenCode providers",
@@ -35,7 +36,6 @@ impl App {
                     Page::Configuration => "OpenCode settings for this PC",
                     Page::Workers => "The workers Claude can run from this PC",
                     Page::Bridge => "Installation, registration, and runtime checks",
-                    Page::Setup => "Install Model Gateway on a Linux server",
                     _ => unreachable!(),
                 };
                 let y = self.head(p, x, top, w, page.label(), subtitle);
@@ -97,6 +97,27 @@ impl App {
     fn overview(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32) -> f32 {
         let pal = self.pal;
         let mut y = self.head(p, x, top, w, "Overview", &format!("The gateway {}", self.target_words()));
+        if self.conf_error.is_some()
+            || self.status.as_ref().is_some_and(|s| s.conn != Conn::Up)
+            || (self.status.is_none() && !self.conf.exists)
+        {
+            let height = 72.0;
+            ui::card(p, &pal, Rect::new(x, y, w, height));
+            p.text(Face::Semibold, 14.5, x + 16.0, y + 23.0, "No gateway yet", pal.text, w - 200.0);
+            p.text(
+                Face::Ui,
+                13.0,
+                x + 16.0,
+                y + 47.0,
+                "Install a gateway or connect to one in Settings.",
+                pal.muted,
+                w - 200.0,
+            );
+            let label = Page::Setup.label();
+            let bw = button::width(p, label, Kind::Secondary);
+            ui.button(p, x + w - 16.0 - bw, y + 20.0, label, Kind::Secondary, Some(Act::Nav(Page::Setup)));
+            y += height + GAP;
+        }
         y += self.state_banner(ui, p, x, y, w);
         let Some(g) = self.running().cloned() else { return y };
         if let Some(note) = &g.version_note {
@@ -1107,7 +1128,7 @@ impl App {
 
     // ---- Settings ----
 
-    pub fn paint_settings(&mut self, _ui: &mut Ui, p: &mut Painter, view: Rect, focused: bool) {
+    pub fn paint_settings(&mut self, ui: &mut Ui, p: &mut Painter, view: Rect, focused: bool) {
         let pal = self.pal;
         let x = view.x + PAD;
         p.text(Face::Semibold, 24.0, x, view.y + 38.0, "Settings", pal.text, view.w - 2.0 * PAD);
@@ -1120,6 +1141,9 @@ impl App {
             pal.muted,
             view.w - 2.0 * PAD,
         );
+        let setup = Page::Setup.label();
+        let bw = button::width(p, setup, Kind::Secondary);
+        ui.button(p, view.right() - PAD - bw, view.y + 24.0, setup, Kind::Secondary, Some(Act::Nav(Page::Setup)));
         let r = Rect::new(x, view.y + 88.0, (view.w - PAD - 8.0).max(0.0), (view.h - 92.0).max(0.0));
         self.settings_rect = r;
         let clip = p.clip(Rect::new(view.x + 1.0, r.y, view.w - 1.0, r.h));

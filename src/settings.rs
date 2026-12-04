@@ -7,10 +7,11 @@
 //! ssh for a server), Cloudflare for the gateway's rules, and Cloudflare Access for the
 //! applications of the hostname, each with the values as they are on the page, saved or not.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mdshared_ui::settings::{Form, Row, Value};
-use model_gateway::panel::{Conn, Error, ErrorKind};
+use model_gateway::panel::{Conn, Error, ErrorKind, Status};
 
 use crate::app::{sentence, App};
 use crate::conf::{self, Conf, Values};
@@ -21,6 +22,7 @@ pub const SERVER: u32 = 1;
 pub const KEY_FILE: u32 = 2;
 pub const BROWSE: u32 = 3;
 pub const COMMAND: u32 = 4;
+pub const INFERENCE_URL: u32 = 5;
 pub const ACCOUNT: u32 = 10;
 pub const ZONE: u32 = 11;
 pub const HOST: u32 = 12;
@@ -58,6 +60,8 @@ pub struct SettingsPage {
     pub tests: [TestState; 3],
     /// The last Save's outcome.
     pub note: Option<(String, Level)>,
+    inference_urls: BTreeMap<String, String>,
+    inference_server: String,
 }
 
 /// The column of the inline form, at most.
@@ -70,6 +74,8 @@ impl SettingsPage {
             replacing: false,
             tests: [TestState::NotRun, TestState::NotRun, TestState::NotRun],
             note: None,
+            inference_urls: BTreeMap::new(),
+            inference_server: String::new(),
         };
         page.load(conf);
         page
@@ -78,7 +84,10 @@ impl SettingsPage {
     /// The form filled from the file as read.
     pub fn load(&mut self, conf: &Conf) {
         self.replacing = false;
+        self.inference_urls = read_inference_urls(conf).unwrap_or_default();
+        self.inference_server = conf.values.server.trim().to_string();
         self.form.set_rows(rows(&conf.values, conf, false));
+        self.show_saved_inference_url();
         self.decorate(conf);
     }
 
@@ -101,6 +110,28 @@ impl SettingsPage {
         }
     }
 
+    pub fn inference_url(&self) -> String {
+        self.text(INFERENCE_URL).trim().to_string()
+    }
+
+    fn show_saved_inference_url(&mut self) {
+        let url = self.inference_urls.get(&self.inference_server).cloned().unwrap_or_default();
+        self.form.set_value(INFERENCE_URL, Value::Text(url));
+    }
+
+    fn sync_inference_server(&mut self) {
+        let server = self.values().server.trim().to_string();
+        if self.inference_server != server {
+            self.inference_server = server;
+            self.show_saved_inference_url();
+        }
+    }
+
+    fn inference_dirty(&self) -> bool {
+        let saved = self.inference_urls.get(&self.inference_server).map(String::as_str).unwrap_or("");
+        self.inference_url() != saved
+    }
+
     /// The token typed and not saved, if any.
     pub fn typed_token(&self) -> Option<String> {
         let t = self.text(TOKEN);
@@ -110,14 +141,16 @@ impl SettingsPage {
 
     /// The page differs from the file.
     pub fn dirty(&self, conf: &Conf) -> bool {
-        self.values().trimmed() != conf.values.trimmed() || self.typed_token().is_some()
+        self.values().trimmed() != conf.values.trimmed() || self.typed_token().is_some() || self.inference_dirty()
     }
 
     /// The rows again (the token rows change with `replacing`), the typed values kept.
     fn rebuild(&mut self, conf: &Conf) {
         let values = self.values();
         let token = self.text(TOKEN);
+        let url = self.inference_url();
         self.form.set_rows(rows(&values, conf, self.replacing));
+        self.form.set_value(INFERENCE_URL, Value::Text(url));
         if !token.is_empty() {
             self.form.set_value(TOKEN, Value::Text(token));
         }
@@ -173,31 +206,7 @@ impl SettingsPage {
     pub fn tested(&mut self, test: Test, result: Result<Reply, Error>) {
         let i = test as usize;
         self.tests[i] = match (test, result) {
-            (Test::Ssh, Ok(Reply::Status(s))) => match (s.conn, &s.gateway) {
-                (Conn::Up, Some(g)) => {
-                    let mut t = format!(
-                        "the gateway answers: version {}, listening on {}, {} of {} runs in use.",
-                        g.version, g.listen, g.slots.in_use, g.slots.max
-                    );
-                    if let Some(note) = &g.version_note {
-                        t += &format!(" Note: {note}.");
-                    }
-                    TestState::Passed(t)
-                }
-                (Conn::Up, None) => TestState::Passed("the gateway answers.".into()),
-                (Conn::NotRunning, _) => TestState::Failed(format!(
-                    "no gateway is running there. {}",
-                    sentence(s.problem.as_deref().unwrap_or(""))
-                )),
-                (Conn::Unreachable, _) => TestState::Failed(format!(
-                    "ssh does not get there. {}",
-                    sentence(s.problem.as_deref().unwrap_or(""))
-                )),
-                (Conn::Refused, _) => TestState::Failed(format!(
-                    "something answered but refused the panel. {}",
-                    sentence(s.problem.as_deref().unwrap_or(""))
-                )),
-            },
+            (Test::Ssh, Ok(Reply::Status(s))) => ssh_test_result(&s),
             (Test::Cloudflare, Ok(Reply::Firewall(f))) => {
                 let list = |state: &str, n: usize, none: &str, some: &str| match state {
                     "edited" => "a rule changed by hand".to_string(),
@@ -233,8 +242,57 @@ impl SettingsPage {
 
     /// The form changed a value: only the Save line changes with it.
     pub fn edited(&mut self, conf: &Conf) {
+        self.sync_inference_server();
         self.decorate(conf);
     }
+}
+
+pub(crate) fn ssh_test_result(s: &Status) -> TestState {
+    match (s.conn, &s.gateway) {
+        (Conn::Up, Some(g)) => {
+            let mut t = format!(
+                "the gateway answers: version {}, listening on {}, {} of {} runs in use.",
+                g.version, g.listen, g.slots.in_use, g.slots.max
+            );
+            if let Some(note) = &g.version_note {
+                t += &format!(" Note: {note}.");
+            }
+            TestState::Passed(t)
+        }
+        (Conn::Up, None) => TestState::Passed("the gateway answers.".into()),
+        (Conn::NotRunning, _) => {
+            TestState::Failed(format!("no gateway is running there. {}", sentence(s.problem.as_deref().unwrap_or(""))))
+        }
+        (Conn::Unreachable, _) => {
+            TestState::Failed(format!("ssh does not get there. {}", sentence(s.problem.as_deref().unwrap_or(""))))
+        }
+        (Conn::Refused, _) => TestState::Failed(format!(
+            "something answered but refused the panel. {}",
+            sentence(s.problem.as_deref().unwrap_or(""))
+        )),
+    }
+}
+
+const INFERENCE_FILE: &str = "desktop-inference.json";
+
+fn read_inference_urls(conf: &Conf) -> Result<BTreeMap<String, String>, String> {
+    match std::fs::read(conf.dir().join(INFERENCE_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "The saved inference URLs are invalid.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("Could not read the saved inference URLs: {e}")),
+    }
+}
+
+fn save_inference_url(conf: &Conf, server: &str, url: &str) -> Result<(), String> {
+    let mut urls = read_inference_urls(conf)?;
+    if url.is_empty() {
+        urls.remove(server);
+    } else {
+        urls.insert(server.to_string(), url.to_string());
+    }
+    let bytes = serde_json::to_vec_pretty(&urls).map_err(|e| e.to_string())?;
+    model_gateway::keys::write_private(&conf.dir().join(INFERENCE_FILE), &bytes)
+        .map_err(|e| format!("Could not save the inference URL: {e}"))
 }
 
 /// The rows of the form for these values.
@@ -251,6 +309,9 @@ fn rows(v: &Values, conf: &Conf, replacing: bool) -> Vec<Row> {
         Row::text(COMMAND, "Remote command", v.remote_command.clone())
             .placeholder("model-gateway")
             .help("The program on the server, when it is not model-gateway on the PATH"),
+        Row::text(INFERENCE_URL, "LAN inference URL", "")
+            .placeholder("http://192.168.1.3:18090/v1")
+            .help("Optional. Defaults to the server and gateway port, or port 18090 before connection"),
         Row::header(CLOUDFLARE),
         Row::text(ACCOUNT, "Account id", v.account.clone())
             .placeholder("32 hex digits")
@@ -280,7 +341,7 @@ fn rows(v: &Values, conf: &Conf, replacing: bool) -> Vec<Row> {
         Row::action(SAVE, "Save the settings", "Save"),
         Row::action(REVERT, "Undo the changes", "Undo"),
         Row::header(TESTS),
-        Row::action(TEST_SSH, "Gateway status (through ssh for a server)", "Test"),
+        Row::action(TEST_SSH, "Gateway status (through ssh for a server)", "Test SSH"),
         Row::action(TEST_CF, "Cloudflare rules (block and allow lists)", "Test"),
         Row::action(TEST_ACCESS, "Cloudflare Access", "Test"),
         Row::header(ABOUT),
@@ -325,14 +386,36 @@ impl App {
     }
 
     fn save_settings(&mut self) {
+        self.settings.sync_inference_server();
+        let url = self.settings.inference_url();
+        if !url.is_empty() {
+            if let Err(message) = crate::setup::Endpoint::parse(&url) {
+                self.toast(message, Level::Bad);
+                self.settings.form.focus_row(INFERENCE_URL);
+                return;
+            }
+        }
+        let save_url = self.settings.inference_dirty();
         let values = self.settings.values();
         let token = self.settings.typed_token();
         match self.conf.save(&values, token.as_deref()) {
             Ok((conf, note)) => {
                 self.conf = conf;
-                self.settings.note = Some((note, Level::Good));
+                let inference =
+                    if save_url { save_inference_url(&self.conf, values.server.trim(), &url) } else { Ok(()) };
                 self.settings.load(&self.conf);
-                self.toast("Settings saved.", Level::Good);
+                match inference {
+                    Ok(()) => {
+                        self.settings.note = Some((note, Level::Good));
+                        self.toast("Settings saved.", Level::Good);
+                    }
+                    Err(error) => {
+                        self.settings.form.set_value(INFERENCE_URL, Value::Text(url));
+                        self.settings.note = Some((error.clone(), Level::Bad));
+                        self.toast(format!("Operator settings saved. {error}"), Level::Bad);
+                    }
+                }
+                self.settings.decorate(&self.conf);
                 self.connect();
             }
             Err(e) => {
@@ -344,18 +427,19 @@ impl App {
         }
     }
 
-    /// Starts a test with the page's values.
-    fn test(&mut self, test: Test) {
+    pub(crate) fn settings_gateway(&self) -> Result<model_gateway::panel::Gateway, String> {
         let values = self.settings.values();
         let typed = self.settings.typed_token();
+        conf::check(&values.trimmed())?;
+        let token_file = self.conf.token_file_for(&values, false);
+        let text = self.conf.render(&values, token_file.as_deref());
+        conf::gateway_from_text(&text, &self.conf.dir(), typed.as_deref())
+    }
+
+    /// Starts a test with the page's values.
+    fn test(&mut self, test: Test) {
         let i = test as usize;
-        let checked = conf::check(&values.trimmed());
-        let gateway = checked.and_then(|_| {
-            let token_file = self.conf.token_file_for(&values, false);
-            let text = self.conf.render(&values, token_file.as_deref());
-            conf::gateway_from_text(&text, &self.conf.dir(), typed.as_deref())
-        });
-        match gateway {
+        match self.settings_gateway() {
             Ok(gw) => {
                 self.settings.tests[i] = TestState::Running;
                 self.send_test(test, Arc::new(gw));
