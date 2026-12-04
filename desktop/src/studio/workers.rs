@@ -68,7 +68,7 @@ impl App {
         if wide {
             cols.push(Col::new("Account", 1.0));
         }
-        cols.extend([Col::fixed("Enabled", 81.0), Col::fixed("Actions", 102.0)]);
+        cols.extend([Col::fixed("Enabled", 81.0), Col::fixed("Actions", if wide { 187.0 } else { 102.0 })]);
         let rows = list
             .iter()
             .enumerate()
@@ -86,12 +86,20 @@ impl App {
                 if wide {
                     row.push(Cell::Text(r.account));
                 }
+                let mut buttons =
+                    vec![("Edit".into(), Kind::Secondary, Some(act(Action::Worker(Some(w.name.into())))))];
+                if wide {
+                    buttons.push((
+                        "Test worker".into(),
+                        Kind::Secondary,
+                        (w.enabled && !self.local_dirty() && r.problem.is_none())
+                            .then(|| act(Action::TestRoute(Some(local::RouteTarget::Worker(w.name.into()))))),
+                    ));
+                }
+                buttons.push(("…".into(), Kind::Secondary, Some(act(Action::WorkerMenu(w.name.into())))));
                 row.extend([
                     Cell::Switch(w.enabled, Some(act(Action::ToggleWorker(w.name.into())))),
-                    Cell::Buttons(vec![
-                        ("Edit".into(), Kind::Secondary, Some(act(Action::Worker(Some(w.name.into()))))),
-                        ("…".into(), Kind::Secondary, Some(act(Action::WorkerMenu(w.name.into())))),
-                    ]),
+                    Cell::Buttons(buttons),
                 ]);
                 row
             })
@@ -274,6 +282,7 @@ impl App {
                     "",
                     vec![Row::Buttons(vec![
                         ("Edit or rename", Action::Worker(Some(name.clone()))),
+                        ("Test worker", Action::TestRoute(Some(local::RouteTarget::Worker(name.clone())))),
                         ("Delete worker", Action::DeleteWorker(name)),
                     ])],
                 ));

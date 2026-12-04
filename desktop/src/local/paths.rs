@@ -138,6 +138,36 @@ pub(super) fn registered_server(file: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub(super) fn registered_mcp_command(paths: &LocalPaths) -> Result<std::process::Command, String> {
+    for path in [&paths.claude_code_config, &paths.claude_desktop_config] {
+        let Ok(bytes) = fs::read(path) else { continue };
+        let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        let server = &config["mcpServers"]["workers"];
+        let Some(program) = server["command"].as_str() else { continue };
+        let Some(args) = server["args"].as_array() else { continue };
+        let args = args
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("The bridge registration has invalid arguments.")?;
+        if !args
+            .iter()
+            .any(|name| Path::new(name).is_absolute() && Path::new(name).file_name().is_some_and(|f| f == "server.mjs"))
+        {
+            continue;
+        }
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        for (name, value) in server["env"].as_object().into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                command.env(name, value);
+            }
+        }
+        return Ok(command);
+    }
+    Err("The Claude Workers bridge is not registered on this PC.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@ mod bridge;
 mod configuration;
 mod connect;
 mod models;
+mod routes;
 mod save;
 mod view;
 mod workers;
@@ -39,10 +40,17 @@ pub enum Reply {
     Discarded(Result<LocalDraft, String>),
     ConnectKeys(u64, Result<model_gateway::panel::KeyList, String>),
     Connected(Result<(LocalDraft, local::ConnectOutcome), local::ConnectFailure>),
+    Route(local::RouteReport),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    TestRoute(Option<local::RouteTarget>),
+    TestPath(usize),
+    CancelRoute,
+    ViewTestJob,
+    ViewTestRun,
+    ViewTestKey,
     Connect,
     ConnectBack,
     ConnectAll(bool),
@@ -162,10 +170,13 @@ enum Row {
     ConnectModels(Vec<String>),
     SelectionCount(&'static str),
     Facts(Vec<(&'static str, String)>),
+    RoutePaths(usize, Option<local::RouteReport>),
+    RouteStages(Vec<local::RouteStage>),
 }
 
 #[derive(Clone)]
 enum Edit {
+    TestRoute,
     Connect,
     ReviewSave,
     DiscardDraft,
@@ -232,6 +243,8 @@ const FIRST_FORM_FIELD: u16 = 10;
 
 #[derive(Default)]
 pub struct Studio {
+    route: routes::TestDialog,
+    route_pending: bool,
     wizard: connect::Wizard,
     pub draft: Option<LocalDraft>,
     pub schema: Option<Arc<ConfigSchema>>,
@@ -334,6 +347,9 @@ impl App {
                         self.studio.draft = Some(draft);
                         self.studio.schema = Some(schema);
                         self.studio.unmigrated = unmigrated;
+                        if std::mem::take(&mut self.studio.route_pending) {
+                            self.open_route_test(None);
+                        }
                     }
                     Err(err) => self.studio.error = Some(err),
                 }
@@ -388,6 +404,7 @@ impl App {
             Reply::Discarded(result) => self.discard_done(result),
             Reply::ConnectKeys(generation, result) => self.connect_keys_done(generation, result),
             Reply::Connected(result) => self.connected(result),
+            Reply::Route(report) => self.route_done(report),
             Reply::SetupBridge(result) => match result {
                 Ok(message) => {
                     self.studio.bridge_started = true;
@@ -515,6 +532,11 @@ impl App {
                 Ok(())
             }
             Action::Back => {
+                if self.studio.route.progress.is_some()
+                    && matches!(self.studio.form.as_ref().map(|f| &f.edit), Some(Edit::TestRoute))
+                {
+                    return self.studio_action(Action::CancelRoute);
+                }
                 if self.studio.picker.is_none() && !self.studio.save_busy {
                     self.studio.exit_after_save = false;
                 }
@@ -621,6 +643,12 @@ impl App {
             | Action::AuthTerminal(..)
             | Action::AuthKey(_)) => self.workers_action(action),
             action @ (Action::CheckBridge | Action::BridgeSetup) => self.bridge_action(action),
+            action @ (Action::TestRoute(_)
+            | Action::TestPath(_)
+            | Action::CancelRoute
+            | Action::ViewTestJob
+            | Action::ViewTestRun
+            | Action::ViewTestKey) => self.routes_action(action),
             action => self.models_action(action),
         };
         if let Err(err) = result {
@@ -666,6 +694,7 @@ impl App {
                 self.set_field_text(FieldId::Studio(n), &choice.value);
                 self.model_form_choice(n, &choice.value);
                 self.worker_form_choice(n);
+                self.route_form_choice(n, &choice.value);
             }
         }
         Ok(())
@@ -683,6 +712,10 @@ impl App {
         if matches!(form.edit, Edit::Connect) {
             self.studio.form = Some(form);
             return self.advance_connect();
+        }
+        if matches!(form.edit, Edit::TestRoute) {
+            self.studio.form = Some(form);
+            return self.begin_route_test();
         }
         let result = match form.edit {
             Edit::ReviewSave | Edit::DiscardDraft | Edit::Rebase => self.submit_save_form(&form),

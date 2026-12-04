@@ -34,6 +34,8 @@ mod paths;
 mod runtime;
 mod schema;
 mod schema_edits;
+mod test_route;
+mod test_runtime;
 mod worker_routes;
 mod workers;
 
@@ -50,6 +52,7 @@ pub use paths::LocalPaths;
 pub use runtime::*;
 pub use schema::*;
 pub use schema_edits::field_pointer;
+pub use test_route::*;
 pub use worker_routes::*;
 pub use workers::*;
 
