@@ -4,6 +4,8 @@
 
 mod support;
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -477,6 +479,43 @@ fn image_steps() -> Value {
     json!([{"text": "Here it is."}, {"image": "png"}, {"image": "text"}, {"image": "jpeg"}])
 }
 
+const FORM_BOUNDARY: &str = "gateway:test-boundary";
+
+fn post_image_form(gateway: &Gateway, path: &str, parts: &[(&str, &[u8])]) -> Resp {
+    let mut body = Vec::new();
+    for (disposition, bytes) in parts {
+        write!(body, "--{FORM_BOUNDARY}\r\nContent-Disposition: form-data; {disposition}\r\n\r\n").unwrap();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    write!(body, "--{FORM_BOUNDARY}--\r\n").unwrap();
+    send_image_form(gateway, path, &body)
+}
+
+fn send_image_form(gateway: &Gateway, path: &str, body: &[u8]) -> Resp {
+    let mut client = TcpStream::connect(gateway.addr).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    write!(
+        client,
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+        Content-Type: multipart/form-data; boundary=\"{FORM_BOUNDARY}\"\r\nContent-Length: {}\r\n\r\n",
+        gateway.addr,
+        body.len()
+    )
+    .unwrap();
+    client.write_all(body).unwrap();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).unwrap();
+    parse_response(&answer)
+}
+
+fn png_bytes() -> Vec<u8> {
+    model_gateway::image::Image::from_base64("image/png", PNG, &model_gateway::config::Limits::default())
+        .unwrap()
+        .bytes()
+        .unwrap()
+}
+
 #[test]
 fn images_generation_returns_one_base64_image_with_the_first_codex_model() {
     let prompt = "Draw a square bridge";
@@ -527,12 +566,12 @@ fn images_generation_accepts_aliases_and_returns_an_inline_url() {
 }
 
 #[test]
-fn images_generation_rejects_other_models_and_multiple_images() {
+fn images_generation_rejects_unknown_models_and_out_of_range_counts() {
     let gateway = codex_gateway(plain(), &[]);
     for (body, param) in [
-        (json!({"prompt": "Draw", "model": "haiku"}), "model"),
         (json!({"prompt": "Draw", "model": "not-served"}), "model"),
-        (json!({"prompt": "Draw", "n": 2}), "n"),
+        (json!({"prompt": "Draw", "model": "claude-sonnet-unknown"}), "model"),
+        (json!({"prompt": "Draw", "n": 0}), "n"),
         (json!({"prompt": "Draw", "n": 5}), "n"),
         (json!({"prompt": "Draw", "size": "0x1024"}), "size"),
         (json!({"prompt": "Draw", "response_format": "jpeg"}), "response_format"),
@@ -549,6 +588,147 @@ fn images_generation_rejects_other_models_and_multiple_images() {
     assert_eq!(r.status, 404, "{}", r.body);
     assert!(r.json()["error"]["message"].as_str().unwrap().contains("needs the Codex CLI"));
     assert!(claude_only.records().is_empty());
+}
+
+#[test]
+fn images_generation_falls_back_for_claude_model_ids() {
+    let gateway = codex_gateway(
+        json!([{"when": "Draw", "steps": [{"image": "png"}]}]),
+        &["--model", "custom-claude", "--codex-model", "gpt-second", "--image-model", "gpt-second"],
+    );
+    for model in [
+        "default",
+        "haiku",
+        "sonnet[1m]",
+        "opus",
+        "fable",
+        "claude-haiku-4-5-20251001",
+        "claude-3-5-sonnet-20241022[1m]",
+        "claude-opus-4-6[1m]",
+        "custom-claude",
+    ] {
+        let body = json!({"prompt": "Draw", "model": model});
+        let r = gateway.request("POST", IMAGES, None, Some(&body.to_string()));
+        assert_eq!(r.status, 200, "{model}: {}", r.body);
+        assert_eq!(r.json()["data"], json!([{"b64_json": PNG}]));
+    }
+    for record in gateway.records() {
+        assert!(args_of(&record).windows(2).any(|pair| pair == ["-m", "gpt-second"]));
+    }
+}
+
+#[test]
+fn images_generation_runs_four_times_with_one_slot_and_counts_each_run() {
+    let keys = unique_dir().join("keys.json");
+    let mut args = codex_args().to_vec();
+    args.extend(["--max-runs", "1", "--keys", keys.to_str().unwrap()]);
+    let gateway = Gateway::start(script(json!([{"when": "Draw", "steps": [{"image": "png"}]}])), &args, None);
+    let admin = AdminGateway::local(gateway.dir.join("state"), None);
+    let key = admin.create_key(&NewKey { label: "phone".into(), max_runs: Some(1), ..Default::default() }).unwrap();
+    let r = gateway.request("POST", IMAGES, Some(&key.key), Some(r#"{"prompt":"Draw","n":4}"#));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["data"], Value::Array(vec![json!({"b64_json": PNG}); 4]));
+    assert_eq!(gateway.records().len(), 4);
+    let usage = admin.usage(1).unwrap();
+    let row = usage.by_route.iter().find(|r| r.name == "images").unwrap();
+    assert_eq!((row.counts.requests, row.counts.runs, row.counts.errors, row.counts.output), (1, 4, 0, 36));
+    let _ = std::fs::remove_dir_all(keys.parent().unwrap());
+}
+
+#[test]
+fn images_edits_accept_multipart_images_and_mask_in_order() {
+    let gateway = codex_gateway(json!([{"when": "Make it blue", "steps": [{"image": "png"}]}]), &[]);
+    let png = png_bytes();
+    let mut jpeg = b"\xff\xd8\xff\xe0".to_vec();
+    write!(jpeg, "\r\n--{FORM_BOUNDARY}--not-a-delimiter\r\n").unwrap();
+    let r = post_image_form(
+        &gateway,
+        "/v1/images/edits",
+        &[
+            (r#"name="prompt""#, b"Make it blue"),
+            (r#"filename="../one;\".png"; name="image""#, &png),
+            (r#"name="image[]"; filename="two.jpg""#, &jpeg),
+            (r#"name="mask"; filename="mask.png""#, &png),
+            (r#"name="model""#, b"sonnet[1m]"),
+            (r#"name="n""#, b"2"),
+            (r#"name="size""#, b"768x1024"),
+            (r#"name="quality""#, b"high"),
+            (r#"name="background""#, b"transparent"),
+        ],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["data"], json!([{"b64_json": PNG}, {"b64_json": PNG}]));
+    let records = gateway.records();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        let images = record["images"].as_array().unwrap();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0]["head"], "89504e470d0a1a0a");
+        assert_eq!(images[1]["head"].as_str().unwrap().get(..8), Some("ffd8ffe0"));
+        assert_eq!(images[1]["bytes"], jpeg.len());
+        assert_eq!(images[2]["head"], images[0]["head"]);
+        assert!(images.iter().all(|i| !i["path"].as_str().unwrap().contains("mask.png")));
+        let prompt = record["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Mask for the first input image: [image 3]"), "{prompt}");
+        let system = record["system"].as_str().unwrap();
+        for fragment in ["Edit the attached", "Transparent areas are where to edit", "768x1024", "high"] {
+            assert!(system.contains(fragment), "{system}");
+        }
+    }
+}
+
+#[test]
+fn images_edits_accept_inline_json_and_enforce_upload_limits() {
+    let gateway = codex_gateway(
+        json!([{"when": "Change", "steps": [{"image": "png"}]}]),
+        &["--max-images", "2", "--max-image-bytes", "80"],
+    );
+    let path = "/images/edits";
+    let image = json!({"image_url": format!("data:image/png;base64,{PNG}")});
+    let post = |body: Value| gateway.request("POST", path, None, Some(&body.to_string()));
+    let r = post(json!({"prompt": "Change", "images": [image], "mask": image}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["data"], json!([{"b64_json": PNG}]));
+    assert_eq!(gateway.records()[0]["images"].as_array().unwrap().len(), 2);
+
+    let r = post(json!({"prompt": "Change", "images": [image, image], "mask": image}));
+    assert_eq!(r.json()["error"]["code"], "too_many_images");
+    let r = post(json!({"prompt": "Change", "images": [{"image_url": "https://example.invalid/image.png"}]}));
+    assert_eq!(r.json()["error"]["code"], "image_url_not_supported");
+
+    let mut large = png_bytes();
+    large.resize(81, 0);
+    let large_url = format!("data:image/png;base64,{}", model_gateway::image::encode(&large));
+    let r = post(json!({"prompt": "Change", "images": [{"image_url": large_url}]}));
+    assert_eq!(r.json()["error"]["code"], "image_too_large");
+    let r = post_image_form(&gateway, path, &[(r#"name="prompt""#, b"Change"), (r#"name="image""#, &large)]);
+    assert_eq!(r.json()["error"]["code"], "image_too_large");
+    let bad = format!("--{FORM_BOUNDARY}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nChange");
+    assert_eq!(send_image_form(&gateway, path, bad.as_bytes()).status, 400);
+    assert_eq!(gateway.records().len(), 1);
+}
+
+#[test]
+fn images_variations_pass_the_source_to_codex_and_return_an_inline_url() {
+    let gateway = codex_gateway(json!([{"when": "Create a variation", "steps": [{"image": "png"}]}]), &[]);
+    let r = post_image_form(
+        &gateway,
+        "/v1/images/variations",
+        &[
+            (r#"name="image"; filename="one.png""#, &png_bytes()),
+            (r#"name="model""#, b"dall-e-2"),
+            (r#"name="response_format""#, b"url"),
+        ],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["data"], json!([{"url": format!("data:image/png;base64,{PNG}")}]));
+    let record = &gateway.records()[0];
+    assert_eq!(record["images"].as_array().unwrap().len(), 1);
+    assert!(record["prompt"].as_str().unwrap().contains("[image 1]"));
+    assert!(record["system"].as_str().unwrap().contains("source for a variation"));
+    let r = post_image_form(&gateway, "/images/variations", &[(r#"name="n""#, b"1")]);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"]["param"], "image");
 }
 
 #[test]
@@ -593,7 +773,7 @@ fn images_generation_requires_auth_and_uses_the_chat_scope() {
     let denied = post(Some(&responses.key));
     assert_eq!(denied.status, 403);
     assert_eq!(denied.json()["error"]["message"], "this key may not use this route");
-    let denied = post(Some(&claude.key));
+    let denied = gateway.request("POST", IMAGES, Some(&claude.key), Some(r#"{"prompt":"Draw","model":"haiku"}"#));
     assert_eq!(denied.status, 403);
     assert_eq!(denied.json()["error"]["message"], "this key may not use this model");
     assert_eq!(post(Some(&chat.key)).status, 200);
@@ -608,15 +788,18 @@ fn a_disconnected_images_request_releases_its_codex_run_slot() {
         json!([{"when": "Hang", "steps": [{"hang_ms": 30000}]}, {"when": "Draw", "steps": [{"image": "png"}]}]),
         &["--max-runs", "1"],
     );
-    let stream = send(gateway.addr, "POST", IMAGES, None, Some(r#"{"prompt":"Hang"}"#), false);
+    let stream = send(gateway.addr, "POST", IMAGES, None, Some(r#"{"prompt":"Hang","n":4}"#), false);
     let records = gateway.wait_records(1);
     let pid = records[0]["pid"].as_u64().unwrap() as u32;
+    let status = AdminGateway::local(gateway.dir.join("state"), None).status().gateway.unwrap();
+    assert_eq!(status.runs[0].route, "images");
     let draw = || gateway.request("POST", IMAGES, None, Some(r#"{"prompt":"Draw"}"#));
     assert_eq!(draw().status, 429);
     drop(stream);
     assert!(wait_gone(pid, Duration::from_secs(10)), "the Codex CLI outlived its client");
     wait_for("the end of the image run is logged", || gateway.log().contains("run ended: the client went away"));
     assert_eq!(draw().status, 200);
+    assert_eq!(gateway.records().len(), 2);
 }
 
 #[test]

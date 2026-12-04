@@ -315,7 +315,7 @@ pub struct RunHandle {
 /// What a run is, for the status and the per-key limits: never anything of its content.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunMeta {
-    /// The route it was started on (`chat`, `responses`, `completions`, `messages`, `selftest`).
+    /// The route it was started on, as displayed by the Activity and Usage pages.
     pub route: &'static str,
     /// The protocol of that route (`openai` or `anthropic`).
     pub protocol: &'static str,
@@ -818,7 +818,7 @@ pub async fn start(
     meta: RunMeta,
     key_cap: Option<usize>,
     room_coming: bool,
-) -> Result<(), StartError> {
+) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
     }
@@ -1057,8 +1057,7 @@ pub async fn start(
         turn_start: None,
         turn_chars: 0,
     };
-    tokio::spawn(actor.run());
-    Ok(())
+    Ok(tokio::spawn(actor.run()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

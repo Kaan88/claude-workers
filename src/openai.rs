@@ -27,6 +27,7 @@ pub enum Refusal {
     ImagesNeedCodex,
     ImageModel,
     InvalidImageRequest(&'static str, &'static str),
+    InvalidTextCompletion(&'static str, &'static str),
     TooManyMessages(Over),
     TooManyTools(Over),
     BadToolName,
@@ -154,9 +155,9 @@ impl Refusal {
             Refusal::BadJson => "the request is not valid JSON",
             Refusal::NotChat => "the request is not a chat completion",
             Refusal::UnknownModel => "this model is not offered by the gateway",
-            Refusal::ImagesNeedCodex => "image generation needs the Codex CLI (--codex and --codex-model)",
-            Refusal::ImageModel => "image generation requires a served Codex model or an OpenAI image model id",
-            Refusal::InvalidImageRequest(_, message) => message,
+            Refusal::ImagesNeedCodex => "the Images API needs the Codex CLI (--codex and --codex-model)",
+            Refusal::ImageModel => "this model is not recognized by the Images API",
+            Refusal::InvalidImageRequest(_, message) | Refusal::InvalidTextCompletion(_, message) => message,
             Refusal::TooManyMessages(_) => "the request has too many messages",
             Refusal::TooManyTools(_) => "the request has too many tools",
             Refusal::BadToolName => "a tool name may hold only letters, digits, _ and - (at most 64)",
@@ -255,7 +256,7 @@ impl Refusal {
     pub fn param(self) -> Option<&'static str> {
         match self {
             Refusal::UnknownModel | Refusal::ImageModel => Some("model"),
-            Refusal::InvalidImageRequest(field, _) => Some(field),
+            Refusal::InvalidImageRequest(field, _) | Refusal::InvalidTextCompletion(field, _) => Some(field),
             Refusal::TooManyTools(_) | Refusal::BadToolName | Refusal::DuplicateTool | Refusal::SchemaTooLarge(_) => {
                 Some("tools")
             }

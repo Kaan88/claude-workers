@@ -2231,11 +2231,11 @@ fn routes_methods_and_ids_as_clients_expect() {
     assert_eq!(header(&wrong, "allow"), Some("POST, OPTIONS"));
     // A path the gateway does not serve is a 404 in the form of the client that asked: an
     // Anthropic client (its SDK reads `error.type` and the request id) gets Anthropic's.
-    let theirs = request_with(gateway.addr, "POST", "/v1/messages/batches", &anthropic_headers(Some(KEY)), Some("{}"));
+    let theirs = request_with(gateway.addr, "POST", "/v1/messages/unknown", &anthropic_headers(Some(KEY)), Some("{}"));
     assert_eq!(theirs.status, 404);
     assert_eq!((&theirs.json()["type"], &theirs.json()["error"]["type"]), (&json!("error"), &json!("not_found_error")));
     assert_eq!(header(&theirs, "request-id"), theirs.json()["request_id"].as_str());
-    let other = gateway.request("POST", "/v1/embeddings", Some(KEY), Some("{}"));
+    let other = gateway.request("POST", "/v1/unknown", Some(KEY), Some("{}"));
     assert_eq!((other.status, &other.json()["error"]["type"]), (404, &json!("invalid_request_error")));
     assert!(header(&other, "x-request-id").is_some() && header(&other, "request-id").is_none());
     // A model id with brackets, as clients send it in a path.
@@ -2264,6 +2264,145 @@ fn routes_methods_and_ids_as_clients_expect() {
         &json!({"model": "haiku", "input": "x", "tools": [{"type": "custom", "name": "c"}]}),
     );
     assert_eq!(custom.json()["error"]["message"], "custom (free-form) tools are not supported; use function tools");
+    assert!(gateway.records().is_empty());
+}
+
+#[test]
+fn legacy_anthropic_completion_converts_turns_and_stops_at_human() {
+    let gateway = Gateway::start(
+        script(json!([{"when": "Say hello", "steps": [{"text": "Hello there\n\nHuman: extra text"}]}])),
+        &[],
+        None,
+    );
+    let body = json!({"model": "haiku", "max_tokens_to_sample": 32, "temperature": 0.3,
+        "prompt": "\n\nHuman: First question\n\nA paragraph.\n\nAssistant: First answer\n\nHuman: Say hello\n\nAssistant:"});
+    let r = gateway.request("POST", "/v1/complete", None, Some(&body.to_string()));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(header(&r, "request-id").is_some() && header(&r, "x-request-id").is_none());
+    let result = r.json();
+    assert!(result["id"].as_str().unwrap().starts_with("compl_"));
+    assert_eq!(
+        result,
+        json!({"type": "completion", "model": "haiku", "id": result["id"],
+        "completion": "Hello there", "stop_reason": "stop_sequence"})
+    );
+    let records = gateway.records();
+    let prompt = records[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("First question\n\nA paragraph.") && prompt.contains("Say hello"), "{prompt}");
+    assert!(
+        prompt.contains("<assistant ") && prompt.contains("First answer") && !prompt.contains("Human:"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn legacy_anthropic_completion_streams_ping_deltas_and_the_final_stop_reason() {
+    let gateway = Gateway::start(script(json!([{"when": "Count", "steps": [{"text": "abcdefghij"}]}])), &[], None);
+    for (extra, expected, reason) in [
+        (json!({"max_tokens_to_sample": 2}), "abcdefgh", "max_tokens"),
+        (json!({"max_tokens_to_sample": 32, "stop_sequences": ["def"]}), "abc", "stop_sequence"),
+    ] {
+        let mut body = json!({"model": "haiku", "prompt": "\n\nHuman: Count\n\nAssistant:", "stream": true});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = gateway.request("POST", "/complete", None, Some(&body.to_string()));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(header(&r, "content-type").unwrap().starts_with("text/event-stream"));
+        assert!(r.body.contains("event: ping\ndata: {\"type\":\"ping\"}"), "{}", r.body);
+        assert!(!r.body.contains("message_start") && !r.body.contains("[DONE]"));
+        let events: Vec<Value> = r
+            .body
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: completion\ndata: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let (last, deltas) = events.split_last().unwrap();
+        let text: String = deltas.iter().map(|delta| delta["completion"].as_str().unwrap()).collect();
+        assert_eq!(text, expected);
+        assert!(deltas.iter().all(|d| d["stop_reason"].is_null() && d["id"] == last["id"]));
+        assert_eq!((last["stop_reason"].as_str(), last["completion"].as_str()), (Some(reason), Some("")));
+    }
+}
+
+#[test]
+fn legacy_anthropic_completion_uses_messages_scope_and_anthropic_errors() {
+    use model_gateway::panel::{Gateway as AdminGateway, NewKey};
+
+    let files = unique_dir();
+    let gateway = Gateway::start(plain_script(), &["--keys", files.join("keys.json").to_str().unwrap()], None);
+    let admin = AdminGateway::local(gateway.dir.join("state"), None);
+    let make = |route: &str| {
+        admin
+            .create_key(&NewKey { label: route.into(), routes: Some(vec![route.into()]), ..Default::default() })
+            .unwrap()
+    };
+    let messages = make("messages");
+    let chat = make("chat");
+    let body = r#"{"model":"haiku","prompt":"\n\nHuman: Say hello\n\nAssistant:","max_tokens_to_sample":20}"#;
+    for (r, status, kind) in [
+        (gateway.request("POST", "/v1/complete", None, Some(body)), 401, "authentication_error"),
+        (gateway.request("POST", "/v1/complete", Some(&chat.key), Some(body)), 403, "permission_error"),
+        (
+            gateway.request(
+                "POST",
+                "/v1/complete",
+                Some(&messages.key),
+                Some(r#"{"model":"haiku","prompt":"bad","max_tokens_to_sample":20}"#),
+            ),
+            400,
+            "invalid_request_error",
+        ),
+        (
+            gateway.request(
+                "POST",
+                "/v1/complete",
+                Some(&messages.key),
+                Some(r#"{"model":"haiku","prompt":"\n\nHuman: Say hello\n\nAssistant:"}"#),
+            ),
+            400,
+            "invalid_request_error",
+        ),
+    ] {
+        assert_eq!(r.status, status, "{}", r.body);
+        assert_eq!(r.json()["error"]["type"], kind);
+        assert_eq!(header(&r, "request-id"), r.json()["request_id"].as_str());
+    }
+    assert!(gateway.records().is_empty());
+    assert_eq!(gateway.request("POST", "/v1/complete", Some(&messages.key), Some(body)).status, 200);
+    let _ = std::fs::remove_dir_all(files);
+}
+
+#[test]
+fn unavailable_routes_require_auth_and_return_openai_501_without_starting_a_run() {
+    let gateway = Gateway::start(plain_script(), &[], Some(KEY));
+    let auth = anthropic_headers(Some(KEY));
+    for (method, path, feature) in [
+        ("POST", "/v1/embeddings", Some("embeddings")),
+        ("POST", "/v1/audio/transcriptions", Some("audio transcriptions")),
+        ("POST", "/v1/audio/translations", Some("audio translations")),
+        ("POST", "/v1/audio/speech", Some("speech synthesis")),
+        ("POST", "/v1/moderations", Some("moderations")),
+        ("GET", "/v1/realtime", Some("realtime sessions")),
+        ("POST", "/realtime/nested/calls", Some("realtime sessions")),
+        ("GET", "/v1/files", None),
+        ("POST", "/v1/batches", None),
+        ("POST", "/v1/messages/batches", None),
+    ] {
+        assert_eq!(gateway.request(method, path, None, None).status, 401, "{path}");
+        let r = request_with(gateway.addr, method, path, &auth, Some("not JSON"));
+        assert_eq!(r.status, 501, "{path}: {}", r.body);
+        assert_eq!(header(&r, "x-should-retry"), Some("false"));
+        assert!(header(&r, "x-request-id").is_some() && header(&r, "request-id").is_none());
+        let error = &r.json()["error"];
+        assert_eq!(error["code"], "not_supported");
+        match feature {
+            Some(feature) => {
+                let message = error["message"].as_str().unwrap();
+                assert!(message.starts_with(feature) && message.contains("Claude and Codex CLIs"), "{message}");
+            }
+            None => assert_eq!(error["message"], "not available yet"),
+        }
+    }
+    assert_eq!(gateway.request("GET", "/v1/realtimes", None, None).status, 404);
     assert!(gateway.records().is_empty());
 }
 

@@ -173,8 +173,12 @@ ROUTES
                                 state: previous_response_id and background are refused
     POST /v1/completions        legacy completions (one prompt, n = 1, stream or whole,
                                 max_tokens, stop, suffix); no tools
-    POST /v1/images/generations  generate one image with Codex (n = 1), in b64_json or as a
-                                data URL; named keys use the chat scope
+    POST /v1/complete           legacy Anthropic Text Completions (Human/Assistant transcript,
+                                stream or whole); named keys use the messages scope
+    POST /v1/images/generations  generate images with Codex (n = 1 to 4), in b64_json or as
+                                data URLs; named keys use the chat scope
+    POST /v1/images/edits       edit multipart or inline JSON images with Codex
+    POST /v1/images/variations  make variations of one multipart image with Codex
     GET  /v1/models[/<id>]      the models offered (read by both kinds of client); pages
                                 with limit, after_id, before_id (20 a page for a request with
                                 anthropic-version or x-api-key, otherwise all)
@@ -182,10 +186,12 @@ ROUTES
     GET  /healthz               200 \"ok\", no key needed
     GET  /, /v1, /api/hello     200 \"ok\", no key needed (connectivity checks)
     The /v1 routes also answer without the /v1 prefix; HEAD works wherever GET does.
+    Embeddings, audio, moderations, realtime, files and batches return 501 after the key check.
     Errors say x-should-retry: true or false; a 429 also retry-after: 1.
 
-Images are taken inline only (data:image/...;base64, URLs or base64 sources) as PNG, JPEG, GIF
-or WebP; the gateway never fetches an image URL. Audio and files are refused. Sampling settings
+Images are taken inline (data:image/...;base64, URLs or base64 sources) or as multipart uploads on
+the Images API. PNG, JPEG, GIF and WebP are accepted. The gateway never fetches an image URL.
+Audio and documents are refused. Sampling settings
 (temperature, top_p, seed, ...) are accepted and not used. See README.md for the whole list.
 
 OPTIONS

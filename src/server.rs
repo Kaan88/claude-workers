@@ -1,15 +1,15 @@
-//! The client-facing listener (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
-//! `/v1/messages`, `/v1/messages/count_tokens`, `/v1/images/generations`, `/v1/models`,
-//! `/health`, `/healthz`), CORS, starting both listeners, and shutting down.
+//! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, HOST, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE};
+use hyper::header::{
+    HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
+};
 use hyper::{Method, Request, Response};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -46,7 +46,9 @@ enum Route {
     Completions,
     Messages,
     CountTokens,
-    Images,
+    Complete,
+    Images(images::Operation),
+    Unavailable(&'static str, Option<&'static str>),
     Other,
 }
 
@@ -70,7 +72,21 @@ impl Route {
             "/completions" => Route::Completions,
             "/messages" => Route::Messages,
             "/messages/count_tokens" => Route::CountTokens,
-            "/images/generations" => Route::Images,
+            "/complete" => Route::Complete,
+            "/images/generations" => Route::Images(images::Operation::Generate),
+            "/images/edits" => Route::Images(images::Operation::Edit),
+            "/images/variations" => Route::Images(images::Operation::Vary),
+            "/embeddings" => Route::Unavailable("/v1/embeddings", Some("embeddings are")),
+            "/audio/transcriptions" => Route::Unavailable("/v1/audio/transcriptions", Some("audio transcriptions are")),
+            "/audio/translations" => Route::Unavailable("/v1/audio/translations", Some("audio translations are")),
+            "/audio/speech" => Route::Unavailable("/v1/audio/speech", Some("speech synthesis is")),
+            "/moderations" => Route::Unavailable("/v1/moderations", Some("moderations are")),
+            p if p == "/realtime" || p.starts_with("/realtime/") => {
+                Route::Unavailable("/v1/realtime", Some("realtime sessions are"))
+            }
+            "/files" => Route::Unavailable("/v1/files", None),
+            "/batches" => Route::Unavailable("/v1/batches", None),
+            "/messages/batches" => Route::Unavailable("/v1/messages/batches", None),
             p if p.strip_prefix("/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
             _ => Route::Other,
         }
@@ -88,17 +104,21 @@ impl Route {
             Route::Completions => "/v1/completions",
             Route::Messages => "/v1/messages",
             Route::CountTokens => "/v1/messages/count_tokens",
-            Route::Images => "/v1/images/generations",
+            Route::Complete => "/v1/complete",
+            Route::Images(images::Operation::Generate) => "/v1/images/generations",
+            Route::Images(images::Operation::Edit) => "/v1/images/edits",
+            Route::Images(images::Operation::Vary) => "/v1/images/variations",
+            Route::Unavailable(path, _) => path,
             Route::Other => "(other)",
         }
     }
 
-    /// The Messages routes speak Anthropic's form; the models routes, and the answer to a path
+    /// The Messages and legacy Text Completions routes speak Anthropic's form; the models routes, and the answer to a path
     /// the gateway does not serve, do when the request comes from an Anthropic client (it sends
     /// `anthropic-version` or `x-api-key`); all others OpenAI's.
     fn protocol(self, headers: &HeaderMap) -> Protocol {
         let anthropic = match self {
-            Route::Messages | Route::CountTokens => true,
+            Route::Messages | Route::CountTokens | Route::Complete => true,
             Route::Models | Route::Model | Route::Other => {
                 headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")
             }
@@ -117,17 +137,18 @@ impl Route {
             Route::Messages | Route::CountTokens => "messages",
             Route::Responses => "responses",
             Route::Completions => "completions",
-            Route::Images => "images",
+            Route::Complete => "complete",
+            Route::Images(_) => "images",
             _ => "chat",
         }
     }
 
     fn key_scope(self) -> &'static str {
-        // Chat can already generate images using the same Codex models and tool.
-        if self == Route::Images {
-            "chat"
-        } else {
-            self.name()
+        match self {
+            // Chat can already generate images using the same Codex models and tool.
+            Route::Images(_) => "chat",
+            Route::Complete => "messages",
+            _ => self.name(),
         }
     }
 
@@ -143,7 +164,9 @@ impl Route {
             | Route::Completions
             | Route::Messages
             | Route::CountTokens
-            | Route::Images => "POST, OPTIONS",
+            | Route::Complete
+            | Route::Images(_) => "POST, OPTIONS",
+            Route::Unavailable(..) => "GET, POST, OPTIONS",
             _ => "GET, HEAD, OPTIONS",
         }
     }
@@ -412,14 +435,16 @@ fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
             resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
             resp
         }
-        _ => {
-            let kind = match protocol {
-                Protocol::OpenAi(_) => "server_error",
-                Protocol::Anthropic(_) => "api_error",
-            };
-            error_response(protocol, 503, message, kind, "public_access_off", None, false)
-        }
+        _ => public_off_error(protocol),
     }
+}
+
+fn public_off_error(protocol: Protocol) -> Response<Body> {
+    let kind = match protocol {
+        Protocol::OpenAi(_) => "server_error",
+        Protocol::Anthropic(_) => "api_error",
+    };
+    error_response(protocol, 503, crate::public::OFF_MESSAGE, kind, "public_access_off", None, false)
 }
 
 async fn dispatch(
@@ -546,6 +571,15 @@ async fn authorized(
     protocol: Protocol,
 ) -> Response<Body> {
     match (route, req.method()) {
+        (Route::Unavailable(_, feature), _) => {
+            let message = match feature {
+                Some(feature) => format!("{feature} not available: this gateway runs the Claude and Codex CLIs"),
+                None => "not available yet".to_owned(),
+            };
+            let mut response = error_response(protocol, 501, &message, "server_error", "not_supported", None, false);
+            response.extensions_mut().insert(ErrorKind("not_supported"));
+            response
+        }
         (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
@@ -564,9 +598,10 @@ async fn authorized(
             }
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
-        (Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::Images, &Method::POST) => {
-            run_request(state, req, key, identity, public, route, protocol).await
-        }
+        (
+            Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::Complete | Route::Images(_),
+            &Method::POST,
+        ) => run_request(state, req, key, identity, public, route, protocol).await,
         (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
         _ => not_allowed(protocol, route),
     }
@@ -797,22 +832,27 @@ async fn answer(
         return Err(Refusal::KeyRoute);
     }
     let limits = state.limits();
+    let content_type = req.headers().get(CONTENT_TYPE).cloned();
     let body = read_body(state, req, &limits, identity).await?;
     let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
-    let mut image_format = None;
+    let mut image_reply = None;
     let bytes = &body.bytes;
     let parsed = match route {
         Route::Messages => anthropic::parse_request(bytes, limits, models),
+        Route::Complete => anthropic::parse_completion(bytes, limits, models),
         Route::Completions => completions::parse_request(bytes, limits, models),
         Route::Responses => responses::parse_request(bytes, limits, models).map(|(chat, e)| {
             echo = Some(e);
             chat
         }),
-        Route::Images => images::parse_request(bytes, limits, &state.config).map(|(chat, format)| {
-            image_format = Some(format);
-            chat
-        }),
+        Route::Images(operation) => {
+            let content_type = content_type.as_ref().and_then(|value| value.to_str().ok());
+            images::parse_request(operation, content_type, bytes, limits, &state.config).map(|(chat, reply)| {
+                image_reply = Some(reply);
+                chat
+            })
+        }
         _ => openai::parse_request(bytes, limits, models),
     };
     let chat = parsed.map_err(|refusal| refusal.on_route(route_name))?;
@@ -825,42 +865,30 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
+    let meta = RunMeta {
+        route: route_name,
+        protocol: match protocol {
+            Protocol::OpenAi(_) => "openai",
+            Protocol::Anthropic(_) => "anthropic",
+        },
+        label: identity.label.clone(),
+        key_id: identity.id.clone(),
+        public,
+        shape,
+    };
+    if let Some(reply) = image_reply {
+        let meter = meter.as_mut().ok_or(Refusal::Internal)?;
+        let mut response = image_answer(state, &chat, key, &meta, (identity, protocol), meter, reply).await?;
+        response.extensions_mut().insert(shape);
+        return Ok(response);
+    }
     let (sink, events) = mpsc::channel(64);
     let mut started = false;
     let (results, room_coming) = results_of(state, &chat, key.as_ref());
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            if state.is_draining() {
-                return Err(Refusal::Draining);
-            }
-            // A named key's own limit, or half the gateway's when it has none (at least one).
-            let key_cap = identity
-                .id
-                .as_ref()
-                .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(limits.max_runs)));
-            let meta = RunMeta {
-                route: route_name,
-                protocol: match protocol {
-                    Protocol::OpenAi(_) => "openai",
-                    Protocol::Anthropic(_) => "anthropic",
-                },
-                label: identity.label.clone(),
-                key_id: identity.id.clone(),
-                public,
-                shape,
-            };
-            match run::start(state, &chat, key, sink, meta, key_cap, room_coming).await {
-                Ok(()) => started = true,
-                Err(StartError::Busy) => return Err(Refusal::Busy),
-                Err(StartError::KeyBusy) => return Err(Refusal::KeyBusy),
-                Err(StartError::Cli) => {
-                    return Err(match run::Backend::of(&state.config, &chat.model) {
-                        run::Backend::Claude => Refusal::CliStart,
-                        run::Backend::Codex => Refusal::CodexStart,
-                    })
-                }
-                Err(StartError::Internal) => return Err(Refusal::Internal),
-            }
+            drop(start_run(state, &chat, key, sink, meta, identity, room_coming).await?);
+            started = true;
         }
         Continuation::Continue(handle, results) => {
             if !run::resume(&handle, results, sink).await {
@@ -874,20 +902,18 @@ async fn answer(
     if started {
         meter.counts.runs = 1;
     }
-    let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let created = crate::keys::now();
     // What a run that went away without a last word is called: by the CLI that ran it.
     let ended = run::Backend::of(&state.config, &chat.model).ended();
-    if let Some(format) = image_format {
-        let mut response = whole(WholeWriter::Images(format, created), events, (protocol, ended), meter).await;
-        response.extensions_mut().insert(shape);
-        return Ok(response);
-    }
     let json = chat.format.is_some();
     // The answer's id, as the route's own service writes one.
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
     let model = chat.model.clone();
-    let mut writer = match route {
+    let writer = match route {
         Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
+        Route::Complete => {
+            Writer::AnthropicCompletion(anthropic::Completion { id: format!("compl_01{}", alnum(22)), model })
+        }
         Route::Responses => Writer::Responses(responses::Writer::new(
             format!("resp_{}", random_hex(24).unwrap_or_default()),
             model,
@@ -908,10 +934,82 @@ async fn answer(
         // this is only the backstop.
         stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
     } else {
-        whole(WholeWriter::Completion(&mut writer, json), events, (protocol, ended), meter).await
+        whole(writer, events, json, (protocol, ended), meter).await
     };
     response.extensions_mut().insert(shape);
     Ok(response)
+}
+
+async fn start_run(
+    state: &Arc<State>,
+    chat: &openai::ChatRequest,
+    key: Option<Secret>,
+    sink: mpsc::Sender<Event>,
+    meta: RunMeta,
+    identity: &Identity,
+    room_coming: bool,
+) -> Result<tokio::task::JoinHandle<()>, Refusal> {
+    if state.is_draining() {
+        return Err(Refusal::Draining);
+    }
+    // A named key's own limit, or half the gateway's when it has none (at least one).
+    let key_cap = identity
+        .id
+        .as_ref()
+        .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)));
+    run::start(state, chat, key, sink, meta, key_cap, room_coming).await.map_err(|error| match error {
+        StartError::Busy => Refusal::Busy,
+        StartError::KeyBusy => Refusal::KeyBusy,
+        StartError::Cli => match run::Backend::of(&state.config, &chat.model) {
+            run::Backend::Claude => Refusal::CliStart,
+            run::Backend::Codex => Refusal::CodexStart,
+        },
+        StartError::Internal => Refusal::Internal,
+    })
+}
+
+async fn image_answer(
+    state: &Arc<State>,
+    chat: &openai::ChatRequest,
+    key: Option<Secret>,
+    meta: &RunMeta,
+    (identity, protocol): (&Identity, Protocol),
+    meter: &mut Meter,
+    reply: images::Reply,
+) -> Result<Response<Body>, Refusal> {
+    let created = crate::keys::now();
+    let mut images = Vec::with_capacity(reply.count);
+    for index in 0..reply.count {
+        if meta.public && !state.public.is_on() {
+            meter.failed();
+            return Ok(public_off_error(protocol));
+        }
+        let (sink, events) = mpsc::channel(64);
+        let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, false).await?;
+        meter.counts.runs += 1;
+        match collect_whole(events, run::Backend::Codex.ended(), meter).await {
+            Ok(answer) => match answer.images.into_iter().next() {
+                Some(image) => images.push(image),
+                None => {
+                    meter.failed();
+                    return Ok(no_image(
+                        protocol,
+                        &answer.text,
+                        "the Codex model ended its turn without generating an image",
+                    ));
+                }
+            },
+            Err((message, text)) => {
+                meter.failed();
+                return Ok(no_image(protocol, &text, message));
+            }
+        }
+        if index + 1 < reply.count {
+            // A completed answer arrives before cleanup releases the process slot.
+            run.await.map_err(|_| Refusal::Internal)?;
+        }
+    }
+    Ok(http::json(200, reply.body(created, images)))
 }
 
 /// Counts one answer into the usage history when it is done (or dropped): requests, a run when
@@ -964,6 +1062,7 @@ enum Writer {
     Completions { chunks: completions::Chunks, usage: bool },
     Responses(responses::Writer),
     Anthropic(anthropic::Events),
+    AnthropicCompletion(anthropic::Completion),
 }
 
 impl Writer {
@@ -976,6 +1075,7 @@ impl Writer {
             Writer::Completions { .. } => Bytes::from_static(openai::HEARTBEAT),
             Writer::Responses(w) => w.start(),
             Writer::Anthropic(events) => events.start(usage.unwrap_or(&Usage::default())),
+            Writer::AnthropicCompletion(_) => anthropic::ping(),
         }
     }
 
@@ -985,7 +1085,7 @@ impl Writer {
 
     fn heartbeat(&self) -> Bytes {
         match self {
-            Writer::Anthropic(_) => anthropic::ping(),
+            Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => anthropic::ping(),
             _ => Bytes::from_static(openai::HEARTBEAT),
         }
     }
@@ -996,6 +1096,7 @@ impl Writer {
             Writer::Completions { chunks, .. } => vec![chunks.text(text)],
             Writer::Responses(w) => w.text(text),
             Writer::Anthropic(events) => events.text(text),
+            Writer::AnthropicCompletion(completion) => vec![completion.event(text, None)],
         }
     }
 
@@ -1022,6 +1123,7 @@ impl Writer {
             Writer::Responses(w) => w.end(calls, usage, finish),
             Writer::Anthropic(events) if calls.is_empty() => events.done(usage, finish),
             Writer::Anthropic(events) => events.tool_calls(calls, usage),
+            Writer::AnthropicCompletion(completion) => vec![completion.event("", Some(finish))],
         }
     }
 
@@ -1039,7 +1141,9 @@ impl Writer {
                 vec![openai::error_event(message, &failure), Bytes::from_static(openai::DONE)]
             }
             Writer::Responses(w) => w.error(message, failure.code),
-            Writer::Anthropic(_) => vec![anthropic::error_event(message, failure.anthropic)],
+            Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => {
+                vec![anthropic::error_event(message, failure.anthropic)]
+            }
         }
     }
 
@@ -1051,6 +1155,7 @@ impl Writer {
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
             Writer::Responses(w) => w.whole(text, calls, usage, finish),
             Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
+            Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
         };
         http::json(200, value.to_string())
     }
@@ -1086,12 +1191,6 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
     resp
 }
 
-enum WholeWriter<'a> {
-    /// A code fence is taken off a whole JSON answer when what is inside is valid JSON.
-    Completion(&'a mut Writer, bool),
-    Images(images::ResponseFormat, u64),
-}
-
 fn no_image(protocol: Protocol, text: &str, fallback: &str) -> Response<Body> {
     let text = text.trim();
     let message = if text.is_empty() { fallback } else { text };
@@ -1100,14 +1199,20 @@ fn no_image(protocol: Protocol, text: &str, fallback: &str) -> Response<Body> {
     response
 }
 
-/// Collects a run's events into one answer. If the client goes away meanwhile, hyper drops this
-/// future with `events`, and the run sees its response gone and ends.
-async fn whole(
-    writer: WholeWriter<'_>,
+struct WholeAnswer {
+    text: String,
+    images: Vec<Image>,
+    calls: Vec<OutCall>,
+    usage: Usage,
+    finish: Option<Finish>,
+}
+
+/// If the client goes away, hyper drops this future with `events` and the run ends.
+async fn collect_whole(
     mut events: mpsc::Receiver<Event>,
-    (protocol, ended): (Protocol, &'static str),
-    mut meter: Meter,
-) -> Response<Body> {
+    ended: &'static str,
+    meter: &mut Meter,
+) -> Result<WholeAnswer, (&'static str, String)> {
     let mut text = String::new();
     let mut images = Vec::new();
     let (calls, usage, finish) = loop {
@@ -1117,33 +1222,33 @@ async fn whole(
             Some(Event::Images(list)) => images = list,
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
-            error => {
-                meter.failed();
-                let message = if let Some(Event::Error(message)) = error { message } else { ended };
-                return match writer {
-                    WholeWriter::Completion(..) => whole_error(protocol, message),
-                    WholeWriter::Images(..) => no_image(protocol, &text, message),
-                };
-            }
+            Some(Event::Error(message)) => return Err((message, text)),
+            None => return Err((ended, text)),
         }
     };
     meter.usage(&usage);
-    match writer {
-        WholeWriter::Completion(writer, json) => {
-            let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
-            let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
-            answer.push_str(&images_markdown(!answer.is_empty(), &images));
-            writer.images(&images);
-            writer.whole(&answer, &calls, &usage, &finish)
+    Ok(WholeAnswer { text, images, calls, usage, finish })
+}
+
+async fn whole(
+    mut writer: Writer,
+    events: mpsc::Receiver<Event>,
+    json: bool,
+    (protocol, ended): (Protocol, &'static str),
+    mut meter: Meter,
+) -> Response<Body> {
+    let WholeAnswer { text, images, calls, usage, finish } = match collect_whole(events, ended, &mut meter).await {
+        Ok(answer) => answer,
+        Err((message, _)) => {
+            meter.failed();
+            return whole_error(protocol, message);
         }
-        WholeWriter::Images(format, created) => match images.into_iter().next() {
-            Some(image) => http::json(200, format.body(created, image)),
-            None => {
-                meter.failed();
-                no_image(protocol, &text, "the Codex model ended its turn without generating an image")
-            }
-        },
-    }
+    };
+    let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
+    let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+    answer.push_str(&images_markdown(!answer.is_empty(), &images));
+    writer.images(&images);
+    writer.whole(&answer, &calls, &usage, &finish)
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel

@@ -282,6 +282,85 @@ fn stop_of(finish: &Finish) -> (&'static str, Value) {
     }
 }
 
+const HUMAN: &str = "\n\nHuman:";
+const ASSISTANT: &str = "\n\nAssistant:";
+const BAD_COMPLETION_PROMPT: Refusal = Refusal::InvalidTextCompletion(
+    "prompt",
+    "prompt must begin with a Human turn, alternate Human and Assistant turns, and end with an empty Assistant turn",
+);
+
+fn completion_turns(prompt: &str, limits: &Limits) -> Result<Vec<Message>, Refusal> {
+    let prompt = prompt
+        .trim_end()
+        .strip_prefix(HUMAN)
+        .and_then(|text| text.strip_suffix(ASSISTANT))
+        .ok_or(BAD_COMPLETION_PROMPT)?;
+    let mut messages = Vec::new();
+    let mut push_turn = |human, text: &str| {
+        if text.trim().is_empty() {
+            return Err(BAD_COMPLETION_PROMPT);
+        }
+        if messages.len() >= limits.max_messages {
+            return Err(Refusal::TooManyMessages(openai::Over { got: messages.len() + 1, max: limits.max_messages }));
+        }
+        let text = text.strip_prefix(' ').unwrap_or(text);
+        messages.push(if human {
+            Message::User(text.into())
+        } else {
+            Message::Assistant { text: text.to_owned(), calls: Vec::new() }
+        });
+        Ok(())
+    };
+    let mut human = true;
+    let mut from = 0;
+    for (at, _) in prompt.match_indices('\n') {
+        let turn = &prompt[at..];
+        let (next_human, marker) = if turn.starts_with(HUMAN) {
+            (true, HUMAN)
+        } else if turn.starts_with(ASSISTANT) {
+            (false, ASSISTANT)
+        } else {
+            continue;
+        };
+        if next_human == human {
+            return Err(BAD_COMPLETION_PROMPT);
+        }
+        push_turn(human, &prompt[from..at])?;
+        from = at + marker.len();
+        human = next_human;
+    }
+    if !human {
+        return Err(BAD_COMPLETION_PROMPT);
+    }
+    push_turn(human, &prompt[from..])?;
+    Ok(messages)
+}
+
+pub fn parse_completion(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
+    let body = openai::json_body(body, limits)?;
+    let model = body["model"].as_str().ok_or(Refusal::InvalidTextCompletion("model", "model must be a string"))?;
+    if !models.iter().any(|m| m == model) {
+        return Err(Refusal::UnknownModel);
+    }
+    let max_tokens = openai::max_tokens_of(body.get("max_tokens_to_sample")).ok().flatten().ok_or(
+        Refusal::InvalidTextCompletion("max_tokens_to_sample", "max_tokens_to_sample must be a positive integer"),
+    )?;
+    let stream = match &body["stream"] {
+        Value::Null => false,
+        Value::Bool(stream) => *stream,
+        _ => return Err(Refusal::InvalidTextCompletion("stream", "stream must be a boolean")),
+    };
+    let mut stop = openai::stop_of(body.get("stop_sequences")).map_err(|_| {
+        Refusal::InvalidTextCompletion("stop_sequences", "stop_sequences must contain valid stop strings")
+    })?;
+    if !stop.iter().any(|s| s == HUMAN) {
+        stop.push(HUMAN.to_owned());
+    }
+    let messages = completion_turns(body["prompt"].as_str().ok_or(BAD_COMPLETION_PROMPT)?, limits)?;
+    openai::check_conversation(&messages, limits)?;
+    Ok(ChatRequest { stream, stop, max_tokens: Some(max_tokens), ..ChatRequest::new(model, messages) })
+}
+
 // ---- answers --------------------------------------------------------------------------------
 
 /// The four counts, as a stream's `message_delta` carries them, and, when the model thought,
@@ -399,6 +478,22 @@ pub fn error_event(message: &str, kind: &str) -> Bytes {
 
 pub fn ping() -> Bytes {
     event("ping", json!({"type": "ping"}))
+}
+
+pub struct Completion {
+    pub id: String,
+    pub model: String,
+}
+
+impl Completion {
+    pub fn body(&self, text: &str, finish: Option<&Finish>) -> Value {
+        let reason = finish.map(|finish| if *finish == Finish::Length { "max_tokens" } else { "stop_sequence" });
+        json!({"type": "completion", "id": self.id, "completion": text, "stop_reason": reason, "model": self.model})
+    }
+
+    pub fn event(&self, text: &str, finish: Option<&Finish>) -> Bytes {
+        event("completion", self.body(text, finish))
+    }
 }
 
 /// Writes the events of one streamed answer: `message_start`, content blocks (text, then the

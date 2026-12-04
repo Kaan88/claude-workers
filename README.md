@@ -219,8 +219,8 @@ c03bb9a5  laptop                   made 2026-11-25  expires 2027-02-23  (models 
 `prune` answers `removed 2 revoked keys from <file>`. The file is
 `~/.config/model-gateway/keys.json` (`%APPDATA%\model-gateway\keys.json`) unless `--keys` names
 another; the serving gateway uses it only when started with `--keys <that file>`, and then picks
-up every change within 2 s. `--routes` takes `chat` (including image generations), `responses`,
-`completions` and `messages`. `--models` takes names the gateway offers. A key without
+up every change within 2 s. `--routes` takes `chat` (including the Images routes), `responses`,
+`completions` and `messages` (including legacy Text Completions). `--models` takes names the gateway offers. A key without
 `--max-runs` may have half of the gateway's. More in [Named keys](#named-keys).
 
 ### Tunnel on/off
@@ -625,7 +625,19 @@ clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
 | `POST /v1/messages/count_tokens` | an **estimate** of the input tokens, `{"input_tokens": n}`, marked by the header `model-gateway-token-count: estimate`; runs nothing (below) |
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
-| `POST /v1/images/generations` | OpenAI Images: one image per request through the Codex CLI, with `b64_json` or an inline data URL (below) |
+| `POST /v1/complete` | Legacy Anthropic Text Completions with a `Human`/`Assistant` prompt, whole JSON or `completion` and `ping` SSE events |
+| `POST /v1/images/generations` | Generate 1 to 4 images through Codex. Returns `b64_json` or inline data URLs |
+| `POST /v1/images/edits` | Edit images through Codex from multipart uploads or inline JSON image URLs, with an optional mask |
+| `POST /v1/images/variations` | Make variations of one multipart image through Codex |
+| `POST /v1/embeddings` | 501, embeddings are unavailable through the CLIs |
+| `POST /v1/audio/transcriptions` | 501, audio transcription is unavailable through the CLIs |
+| `POST /v1/audio/translations` | 501, audio translation is unavailable through the CLIs |
+| `POST /v1/audio/speech` | 501, speech synthesis is unavailable through the CLIs |
+| `POST /v1/moderations` | 501, moderation scores are unavailable through the CLIs |
+| `/v1/realtime`, `/v1/realtime/*` | 501, realtime sessions are unavailable through the CLIs |
+| `/v1/files` | 501, not available yet |
+| `/v1/batches` | 501, not available yet |
+| `/v1/messages/batches` | 501, not available yet |
 | `GET /v1/models`, `GET /v1/models/<id>` | the models offered, in a form both kinds of client read (OpenAI's fields plus the Models API's `type`, `display_name`, `created_at`, effort capabilities, `has_more`, `first_id`, `last_id`); pages with `limit`, `after_id`, `before_id`; the id in the path is percent-decoded (`sonnet%5B1m%5D` is `sonnet[1m]`) |
 | `GET /health` | `204`, no body, no key needed |
 | `GET /healthz` | `200` with the text `ok`, no key needed (for checkers that want a body) |
@@ -634,10 +646,18 @@ clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
 Either key header works on every route: `Authorization: Bearer <key>` or `x-api-key: <key>`; when
 a client sends both (one of them a placeholder), the request is let in if either is a key. The
 `/v1` routes also answer without the prefix (`/chat/completions`, `/models`, ...), for clients
-whose base URL was set without `/v1`. `HEAD` works wherever `GET` does. A wrong method on a known
-route is a 405 with an `Allow` header; an unknown path is a 404 before the key is looked at
-(in Anthropic's error form for a request with `anthropic-version` or `x-api-key`, in OpenAI's
-otherwise).
+whose base URL was set without `/v1`. `HEAD` works wherever `GET` does. A wrong method on a
+supported route is a 405 with an `Allow` header. The 501 routes check authentication and return
+OpenAI's `not_supported` error without reading a request body or starting a run. An unknown
+path returns 404 before the key check, in Anthropic's error form when a request has
+`anthropic-version` or `x-api-key`, and in OpenAI's form otherwise.
+
+`POST /v1/complete` requires `model`, a positive `max_tokens_to_sample`, and a `prompt` that
+starts with `\n\nHuman:`, alternates Human and Assistant turns, and ends with `\n\nAssistant:`.
+The gateway reads that transcript as a conversation and stops at `\n\nHuman:` or a supplied
+`stop_sequences` entry. `temperature` is accepted and ignored. With `stream: true`,
+`completion` events carry text deltas and a final stop reason. Otherwise the reply is one JSON
+`completion` object. This route uses Anthropic errors and the `messages` key scope.
 
 A model served by the Codex CLI (`--codex-model`) is asked for on the same routes, by its id. An
 image its model generates is part of the answer: on the text routes as markdown at the end of the
@@ -646,7 +666,7 @@ answer's text, `![image](data:image/png;base64,...)`, and on `/v1/responses` als
 
 ## How it works
 
-Every request runs `claude -p` with the conversation on standard input: as plain text, or, when
+For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
 the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
 the CLI takes a prompt that begins with `/` and the name of one of its own commands as that
@@ -1203,25 +1223,34 @@ the client note. What differs:
 
 #### OpenAI Images API
 
-`POST /v1/images/generations` (also `/images/generations`) requires a non-empty `prompt`.
-Omit `model` or send a `gpt-image-*` or `dall-e-*` image model id to use the default Codex
-model. Set it with `--image-model <id>` or `image-model = <id>` in `gateway.conf`. The id must
-be a served `--codex-model`, and without an override the first `--codex-model` is the default.
-A request can also name a served Codex model directly. A Claude or unknown model is refused
-with 400. With no Codex CLI configured the route returns 404. Named key model restrictions
-check the selected Codex model. The usual `chat` route scope covers image generations, and
-usage reports them under `images`.
+All three Images routes accept a served Codex model by id. An omitted `model`, a `gpt-image-*`
+or `dall-e-*` id, or a Claude id uses the default Codex image model. This includes configured
+Claude models and aliases such as `sonnet`, as well as versioned, dated and `[1m]` forms. Set the
+default with `--image-model <id>` or `image-model = <id>` in `gateway.conf`. The id must be served
+by `--codex-model`. The first `--codex-model` is the default when there is no override. Unknown
+model ids return 400. A gateway with no Codex CLI configured returns 404.
 
-Each request starts one normal Codex run and asks for exactly one image generation tool call.
-`n` defaults to `1`, and every other value is refused with 400. `size` accepts positive `WxH`
-dimensions or `auto`. Size, quality and background are instructions for the model. The response
-uses the first image produced, usually a PNG, and accepts `output_format` and `user` without
-using them.
+- **Generations** takes a JSON object with a non-empty `prompt`.
+- **Edits** takes that prompt and one or more multipart `image` or `image[]` parts. The optional
+  `mask` part applies to the first input image. A JSON edit can send
+  `"images": [{"image_url": "data:image/png;base64,..."}]` and an optional `mask` object with
+  its own inline `image_url`. The model receives the images and mask as attachments, with
+  instructions to edit the transparent areas of the first input image. Both formats use the
+  chat image byte and count limits, and the mask counts as an attachment.
+- **Variations** takes one multipart `image` part and asks Codex for a variation of that image.
 
-The response is `{"created": <unix seconds>, "data": [{"b64_json": "<base64>"}]}`. Set
-`response_format` to `url` for an inline `data:` URL in `data[0].url`. A run that ends without
-an image returns 502 with the model's reply when available. Generation uses the same limits,
-lockdown and disconnect handling as other Codex runs.
+`n` accepts integers from 1 to 4 and defaults to 1. Each result comes from a separate Codex run
+that asks for one image-tool call. The runs execute sequentially, releasing their slots before
+the next run is admitted. The normal lockdown, run limits and disconnect handling apply. The
+`chat` key scope covers all three Images routes, key allow-lists check the resolved Codex model,
+and usage records one request and each started run under `images`.
+
+`size` accepts positive `WxH` dimensions or `auto`. Size, quality, background and mask behavior
+are model instructions. The response is `{"created": <unix seconds>, "data": [{"b64_json":
+"<base64>"}, ...]}`. `response_format: "url"` changes each item to an inline `data:` URL in `url`.
+The gateway returns the original image bytes and accepts `output_format` and `user` without
+using them. If a run produces no image, the request returns 502 with the model's reply when
+available. Admission or run failures end the request without partial results.
 
 ## Safety model
 
@@ -1652,8 +1681,8 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   up to 10 s for another one and then says so.
 - Per key you can set an expiry in days, at most N runs at once (`--max-runs`), the models it
   may name (`--models`), and the routes it may use (`--routes`: chat, responses, completions,
-  messages). `count_tokens` belongs to `messages`. A `chat`-only key can call chat completions
-  and image generations. Keys with unrestricted routes can call image generations too.
+  messages). `count_tokens` and legacy `/v1/complete` belong to `messages`. A `chat`-only key
+  can call chat completions and all three Images routes. Unrestricted keys can call them too.
   - A request outside them is refused with 403 (wrong model or route) or 429 (too many runs).
   - These limits only narrow what the gateway allows; they never widen it.
 - **Runs per key.** A key with `--max-runs N` may have N runs at once, waiting ones included. A
@@ -1691,7 +1720,7 @@ The gateway counts, per key label, model, route, day (400 days) and hour (48 hou
 - time.
 
 What is counted:
-- every request to a run route (chat, responses, completions, messages, images) that came with a good
+- every request to a run route (chat, responses, completions, messages, complete, images) that came with a good
   key, whatever became of it. A refused one (403, 409, 429, 503, a body the gateway could not
   read or did not accept) counts as an error; one refused before its model was read is under
   the model `-`. Requests without a good key, the models routes and `count_tokens` are not in
@@ -2418,7 +2447,20 @@ Not touched: issued keys (a key stays kweb_<id>_<secret>), the usage history, th
 Note: the old program, %h/.local/bin/kweb-bridge, is left where it is; remove it when you like.
 ```
 
-## Left out on purpose
+<a id="left-out-on-purpose"></a>
+
+## What it does not serve
+
+| Route | Why |
+|---|---|
+| `/v1/embeddings` | The Claude and Codex CLIs have no embeddings operation. |
+| `/v1/audio/transcriptions` | The CLIs provide no audio transcription API. |
+| `/v1/audio/translations` | The CLIs provide no audio translation API. |
+| `/v1/audio/speech` | The CLIs provide no speech synthesis API. |
+| `/v1/moderations` | The CLIs provide no moderation scores or categories. |
+| `/v1/realtime`, `/v1/realtime/*` | The gateway runs discrete CLI turns. Realtime needs a live session and transport. |
+| `/v1/files` | Not available yet. File uploads and retrieval would require storage. |
+| `/v1/batches`, `/v1/messages/batches` | Not available yet. Batch submission and results would require job state. |
 
 - **TLS.** rustls needs a crypto backend (ring or aws-lc) that is built from C for the target,
   which the static musl build from Windows cannot do with `rust-lld` alone, and it would roughly
@@ -2426,8 +2468,7 @@ Note: the old program, %h/.local/bin/kweb-bridge, is left where it is; remove it
 - **Fetching images by URL**: a server-side request risk (see Images above).
 - **Audio, files and PDFs**: the CLI's stream-json input might take document blocks, but nothing
   here needs them yet.
-- **Embeddings, audio, image edits and variations, files, fine-tuning, assistants, batches,
-  skills, the Admin API**: the CLI cannot do them, or they need state the gateway does not keep.
+- **Fine-tuning, assistants, skills and the upstream Admin API** are outside the CLI run API.
 - **A real token count**: only a model call can count (above).
 - **Stored state in the Responses API** (`previous_response_id`, conversations, `GET` or
   `DELETE /v1/responses/<id>`, background responses): the gateway keeps nothing of a request or an
@@ -2438,7 +2479,7 @@ Note: the old program, %h/.local/bin/kweb-bridge, is left where it is; remove it
   input only.
 - **An `install` subcommand** for the unit: printing it keeps the gateway from writing outside its
   own files; the shell line above installs it.
-- **Several answers (`n`), logprobs**: the CLI gives one answer and no token probabilities.
+- **Several text answers (`n`), logprobs**: a text request has one answer and no token probabilities.
 - **The CLI's `--json-schema`**: it takes the schema on the command line, where request content
   must not go; `response_format` is asked for in the system prompt instead (above).
 

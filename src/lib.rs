@@ -29,6 +29,7 @@ pub mod limits;
 pub mod log;
 pub mod mcp;
 pub mod migrate;
+mod multipart;
 pub mod openai;
 pub mod panel;
 pub mod public;
