@@ -145,17 +145,23 @@ impl App {
         p.fill(whole, pal.title);
         let mut ui = Ui::new(pal, self.hover.clone(), self.pressed.clone(), whole);
         self.field_rects.clear();
+        self.studio.area_rects.clear();
         ui.hit(Rect::new(0.0, 0.0, w, TITLE_H), Act::Title);
         title_bar(&mut ui, p, w, maximized, &self.title_chips());
         self.paint_sidebar(&mut ui, p, h);
 
-        let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H).max(0.0));
+        let bar_h = if self.show_local_bar() { 58.0 } else { 0.0 };
+        let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H - bar_h).max(0.0));
         self.view = view;
         page_surface(&ui, p, view);
         if self.page == Page::Settings {
             self.paint_settings(&mut ui, p, view, focused);
         } else {
             self.paint_scrolled(&mut ui, p, view, focused);
+        }
+        if bar_h > 0.0 {
+            ui.clip = whole;
+            self.paint_local_bar(&mut ui, p, Rect::new(view.x, view.bottom(), view.w, bar_h));
         }
 
         if self.dialog.is_none() && self.find.is_none() {
@@ -171,7 +177,28 @@ impl App {
             ui.hits.retain(|(_, a)| matches!(a, Act::Caption(_)));
             overlay::draw_backdrop(p, &pal, w, h);
             ui.clip = whole;
-            self.paint_dialog(&mut ui, p, w, h, focused);
+            self.field_rects.clear();
+            self.studio.area_rects.clear();
+            if matches!(self.dialog, Some(Dialog::Local)) {
+                self.paint_studio_dialog(&mut ui, p, w, h, focused);
+            } else {
+                self.paint_dialog(&mut ui, p, w, h, focused);
+            }
+        }
+        if focused {
+            if let Some(keyboard) = self.studio.keyboard.as_ref().filter(|a| matches!(a, Act::Studio(_))) {
+                if let Some((r, _)) = ui.hits.iter().rev().find(|(_, a)| a == keyboard) {
+                    let pixel = p.px();
+                    for edge in [
+                        Rect::new(r.x, r.y, r.w, pixel),
+                        Rect::new(r.x, r.bottom() - pixel, r.w, pixel),
+                        Rect::new(r.x, r.y, pixel, r.h),
+                        Rect::new(r.right() - pixel, r.y, pixel, r.h),
+                    ] {
+                        p.fill(edge, pal.accent);
+                    }
+                }
+            }
         }
         if let Some(find) = &mut self.find {
             overlay::draw_backdrop(p, &pal, w, h);
@@ -276,8 +303,9 @@ impl App {
     fn paint_sidebar(&mut self, ui: &mut Ui, p: &mut Painter, h: f32) {
         let find_y = h - 107.0;
         let view = Rect::new(0.0, TITLE_H, SIDEBAR_W, (find_y - TITLE_H).max(0.0));
+        let resized = self.rail_view.h != view.h;
         self.rail_view = view;
-        if std::mem::take(&mut self.reveal_rail_page) {
+        if std::mem::take(&mut self.reveal_rail_page) || resized {
             if let Some((top, _, _)) = rail_rows().find(|&(_, _, page)| page == Some(self.page)) {
                 self.rail_scroll = self.rail_scroll.min(top).max(top + NAV_H - view.h);
             }
@@ -362,6 +390,7 @@ impl App {
             if unit_summary.is_empty() { 0.0 } else { p.paragraph_height(Face::Ui, 13.5, inner, unit_summary) + 12.0 };
         // The body's height first, so the card is as tall as what it holds.
         let (title, body_h, yes, yes_kind, yes_on): (String, f32, String, Kind, bool) = match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { job, title, text, warnings, yes, .. } => {
                 let mut bh = p.paragraph_height(Face::Ui, 13.5, inner, text);
                 for warning in warnings {
@@ -419,6 +448,7 @@ impl App {
         y += 34.0;
         let body_clip = p.clip(Rect::new(card.x, y - 4.0, card.w, (footer.y - y + 4.0).max(0.0)));
         match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { job, text, warnings, .. } => {
                 y += ui::para(p, x, y, inner, text, 13.5, pal.text);
                 for warning in warnings {
@@ -577,6 +607,7 @@ impl App {
         }
         ui.button_in(p, yes_rect, &yes, yes_kind, yes_on.then_some(Act::DialogYes));
         let no = match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { .. } => Some("No, leave it"),
             Dialog::NewKey { .. } | Dialog::SetupConfirm(_) => Some("Cancel"),
             Dialog::Secret { .. } => None,

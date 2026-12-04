@@ -11,6 +11,9 @@
 //!
 //! `--live` also starts the real app on the same setup for that many seconds (in the
 //! background: `MDSHARED_BACKGROUND=1`) and checks that it is still running when it is closed.
+//!
+//! `--pages <shots dir> <isolated work dir>` paints the local pages and dialogs using supplied
+//! fixture records. It does not start SSH, OpenCode, a bridge, or an inference client.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -31,6 +34,8 @@ use model_gateway_desktop::work::{self, Done};
 #[allow(dead_code)]
 #[path = "../../tests/support/cf.rs"]
 mod cf;
+#[path = "shots/studio.rs"]
+mod studio_shots;
 
 const W: f32 = 1240.0;
 const H: f32 = 820.0;
@@ -555,6 +560,10 @@ fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--pages") {
+        studio_shots::render(Path::new(&args[1]), Path::new(&args[2]));
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "-T") {
         std::process::exit(setup_ssh(&args));
     }

@@ -10,6 +10,80 @@ fn check(value: &Value) {
 }
 
 #[test]
+fn agent_offer_is_atomic_and_keeps_other_workers() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(home, home)).unwrap();
+    let mut agent = json!({"model":"local/sol","mode":"subagent"});
+    assert!(put_agent(&mut draft, None, "review", agent.clone(), Some(("reviewer", true))).is_err());
+    assert!(draft.opencode()["agents"].get("review").is_none());
+    set_edit_policy(&mut agent, EditPolicy::Deny);
+    put_agent(&mut draft, None, "review", agent.clone(), Some(("reviewer", true))).unwrap();
+    put_agent(&mut draft, Some("review"), "renamed", agent, None).unwrap();
+    assert_eq!(draft.workers()["workers"]["reviewer"]["agent"], "renamed");
+    assert_eq!(effective_default_worker(draft.workers()), Some("deepseek-flash"));
+}
+
+#[test]
+fn schema_edits_handle_escaped_fields_and_reorder_arrays() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(folder.path(), folder.path())).unwrap();
+    let path = field_pointer("", "section/~private");
+    draft.set_schema_field(&path, json!([true, false])).unwrap();
+    draft.add_schema_item(&path, json!(3)).unwrap();
+    let first = field_pointer(&path, "0");
+    assert!(draft.move_schema_item(&first, -1).is_err());
+    draft.move_schema_item(&first, 1).unwrap();
+    draft.remove_schema_field(&first).unwrap();
+    assert_eq!(draft.opencode().pointer(&path), Some(&json!([true, 3])));
+}
+
+#[test]
+fn worker_route_uses_override_before_agent_and_preserves_default_on_rename() {
+    let config = json!({
+        "providers":{"local":{"settings":{"baseURL":"http://localhost:18090/v1/"}}},
+        "agents":{"review":{"model":"local/sonnet#low"}},
+    });
+    let worker = json!({"runs":"opencode","agent":"review","model":"local/gpt-6.2-sol","effort":"high"});
+    let route = resolve_worker_route(&config, &worker, Some("http://localhost:18090/v1"));
+    assert_eq!((&*route.model, &*route.effort, &*route.account), ("local/gpt-6.2-sol", "high", "Server Codex"));
+    let mut file = json!({"default":"old","workers":{"old":worker}});
+    let entry = file["workers"]["old"].clone();
+    put_worker(&mut file, Some("old"), "new", entry).unwrap();
+    assert_eq!(default_worker(&file), Some("new"));
+}
+
+#[test]
+fn review_redacts_keys_and_rebase_keeps_disjoint_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let paths = LocalPaths::for_home(folder.path(), folder.path());
+    std::fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+    std::fs::write(
+        &paths.opencode,
+        r#"{"theme":"light","providers":{"local":{"settings":{"apiKey":"test-original"}}}}"#,
+    )
+    .unwrap();
+    let mut ours = LocalDraft::open(paths.clone()).unwrap();
+    ours.opencode_mut()["theme"] = json!("dark");
+    ours.opencode_mut()["providers"]["local"]["settings"]["apiKey"] = json!("test-replacement");
+    let review = ours.review_changes(LocalFile::OpenCode);
+    assert!(review.iter().any(|change| change.proposed == "Protected value"));
+    assert!(!review.iter().any(|change| change.proposed.contains("test-replacement")));
+    std::fs::write(
+        &paths.opencode,
+        r#"{"theme":"system","logLevel":"DEBUG","providers":{"local":{"settings":{"apiKey":"test-original"}}}}"#,
+    )
+    .unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    let latest = LocalDraft::open(paths).unwrap();
+    let (merged, conflicts) = ours.rebase(latest, &[0].into_iter().collect());
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(merged.opencode()["theme"], "dark");
+    assert_eq!(merged.opencode()["logLevel"], "DEBUG");
+    assert_eq!(merged.opencode()["providers"]["local"]["settings"]["apiKey"], "test-replacement");
+}
+
+#[test]
 fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
     let write = |config: &mut Value| {
         write_gateway_provider(

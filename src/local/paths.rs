@@ -78,6 +78,17 @@ impl LocalPaths {
         self.bridge_server.parent().unwrap_or_else(|| Path::new(""))
     }
 
+    pub fn display_path(&self, path: &Path) -> String {
+        for (root, label) in [(&self.home, "~"), (&self.local_appdata, "%LOCALAPPDATA%")] {
+            if !root.as_os_str().is_empty() {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    return format!("{label}/{}", relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        path.display().to_string()
+    }
+
     /// Earlier settings that bridge setup must migrate before workers can be saved.
     pub fn unmigrated(&self) -> Option<PathBuf> {
         let old = self.home.join(".config/opencode-bridge");
@@ -136,6 +147,36 @@ pub(super) fn registered_server(file: &Path) -> Option<PathBuf> {
         .filter_map(|arg| arg.as_str())
         .find(|arg| arg.ends_with("server.mjs"))
         .map(PathBuf::from)
+}
+
+pub(super) fn registered_mcp_command(paths: &LocalPaths) -> Result<std::process::Command, String> {
+    for path in [&paths.claude_code_config, &paths.claude_desktop_config] {
+        let Ok(bytes) = fs::read(path) else { continue };
+        let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        let server = &config["mcpServers"]["workers"];
+        let Some(program) = server["command"].as_str() else { continue };
+        let Some(args) = server["args"].as_array() else { continue };
+        let args = args
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("The bridge registration has invalid arguments.")?;
+        if !args
+            .iter()
+            .any(|name| Path::new(name).is_absolute() && Path::new(name).file_name().is_some_and(|f| f == "server.mjs"))
+        {
+            continue;
+        }
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        for (name, value) in server["env"].as_object().into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                command.env(name, value);
+            }
+        }
+        return Ok(command);
+    }
+    Err("The Claude Workers bridge is not registered on this PC.".into())
 }
 
 #[cfg(test)]

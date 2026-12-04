@@ -29,7 +29,7 @@ static DRAFT_REVISION: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static SAVE_TEST: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalFile {
     OpenCode,
     Workers,
@@ -46,6 +46,7 @@ impl LocalFile {
     }
 }
 
+#[derive(Clone)]
 pub struct ConfigFile {
     pub path: PathBuf,
     pub raw: String,
@@ -84,18 +85,21 @@ fn revision(bytes: Option<&[u8]>) -> String {
     bytes.map_or_else(|| "missing".into(), |bytes| format!("{:x}", Sha256::digest(bytes)))
 }
 
+#[derive(Clone)]
 struct DraftFile {
     snapshot: ConfigFile,
     base: Value,
     value: Value,
 }
 
+#[derive(Clone)]
 struct PendingWorkerSave {
     opencode_revision: String,
     targets: Vec<(String, String)>,
 }
 
 /// Two logical drafts, each retaining its own source text and content revision.
+#[derive(Clone)]
 pub struct LocalDraft {
     paths: LocalPaths,
     config: DraftFile,
@@ -256,6 +260,61 @@ impl LocalDraft {
     pub fn reload(&mut self) -> Result<(), String> {
         *self = Self::open(self.paths.clone())?;
         Ok(())
+    }
+
+    pub fn changed_on_disk(&self) -> Result<bool, String> {
+        let mut changed = false;
+        for snapshot in [&self.config.snapshot, &self.workers.snapshot] {
+            match snapshot.checked_bytes() {
+                Ok(_) => {}
+                Err(SaveIssue::Conflict) => changed = true,
+                Err(error) => return Err(format!("{} · {error}", snapshot.path.display())),
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn review_changes(&self, file: LocalFile) -> Vec<FieldDifference> {
+        let draft = match file {
+            LocalFile::OpenCode => &self.config,
+            LocalFile::Workers => &self.workers,
+            LocalFile::LegacyWorkers => return vec![],
+        };
+        let mut changes = vec![];
+        collect_changes("", Some(&draft.base), Some(&draft.value), &mut changes);
+        changes
+    }
+
+    pub fn rebase(
+        &self,
+        mut latest: Self,
+        use_draft: &std::collections::BTreeSet<usize>,
+    ) -> (Self, Vec<(LocalFile, FieldDifference)>) {
+        let mut conflicts = vec![];
+        for (file, draft, target) in [
+            (LocalFile::OpenCode, &self.config, &mut latest.config),
+            (LocalFile::Workers, &self.workers, &mut latest.workers),
+        ] {
+            target.value =
+                merge_fields("", Some(&draft.base), Some(&draft.value), Some(&target.base), &mut |path, disk, ours| {
+                    let index = conflicts.len();
+                    conflicts.push((file, preview_change(path, disk, ours)));
+                    use_draft.contains(&index)
+                })
+                .unwrap_or_default();
+        }
+        latest.save_import = self.save_import && latest.workers_imported;
+        (latest, conflicts)
+    }
+
+    /// Reverts the saved OpenCode values without writing the unfinished worker draft.
+    /// Normal save preflight protects the completed OpenCode revision from newer disk edits.
+    pub fn undo_saved_opencode(&self, mut saved: Self) -> Self {
+        *saved.opencode_mut() = self.config.base.clone();
+        saved.workers.value = saved.workers.base.clone();
+        saved.save_import = false;
+        saved.pending_worker_save = None;
+        saved
     }
 
     /// Previews and validates pending changes without writing either file.
@@ -431,6 +490,88 @@ impl LocalDraft {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct FieldDifference {
+    pub path: String,
+    pub disk: String,
+    pub proposed: String,
+}
+
+fn preview_change(path: &str, disk: Option<&Value>, proposed: Option<&Value>) -> FieldDifference {
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    let protected =
+        path.split('/').any(super::schema::sensitive_key) || super::schema::sensitive_container_field(leaf, path);
+    let preview = |value: Option<&Value>| match value {
+        None => "—".into(),
+        Some(_) if protected => "Protected value".into(),
+        Some(Value::Object(fields)) => format!("{} fields", fields.len()),
+        Some(Value::Array(items)) => format!("{} items", items.len()),
+        Some(Value::String(value)) if value.contains("kweb_") || value.contains("Bearer ") => "Protected value".into(),
+        Some(Value::String(value)) if leaf == "baseURL" => super::display_endpoint(value),
+        Some(Value::String(value)) => value.lines().next().unwrap_or("").chars().take(120).collect(),
+        Some(value) => value.to_string(),
+    };
+    FieldDifference { path: path.into(), disk: preview(disk), proposed: preview(proposed) }
+}
+
+fn collect_changes(path: &str, disk: Option<&Value>, proposed: Option<&Value>, output: &mut Vec<FieldDifference>) {
+    if disk == proposed {
+        return;
+    }
+    match (disk, proposed) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+                collect_changes(&pointer(path, key), a.get(key), b.get(key), output);
+            }
+        }
+        (None, Some(Value::Object(fields))) if !fields.is_empty() => {
+            for (key, value) in fields {
+                collect_changes(&pointer(path, key), None, Some(value), output);
+            }
+        }
+        _ => output.push(preview_change(path, disk, proposed)),
+    }
+}
+
+fn merge_fields(
+    path: &str,
+    base: Option<&Value>,
+    ours: Option<&Value>,
+    disk: Option<&Value>,
+    conflict: &mut impl FnMut(&str, Option<&Value>, Option<&Value>) -> bool,
+) -> Option<Value> {
+    if base == ours || disk == ours {
+        return disk.cloned();
+    }
+    if disk == base {
+        return ours.cloned();
+    }
+    if let (Some(Value::Object(a)), Some(Value::Object(b))) = (ours, disk) {
+        if base.is_none_or(Value::is_object) {
+            let object = b
+                .keys()
+                .chain(a.keys().filter(|k| !b.contains_key(*k)))
+                .filter_map(|key| {
+                    let value = merge_fields(
+                        &pointer(path, key),
+                        base.and_then(|v| v.get(key)),
+                        a.get(key),
+                        b.get(key),
+                        conflict,
+                    )?;
+                    Some((key.clone(), value))
+                })
+                .collect();
+            return Some(Value::Object(object));
+        }
+    }
+    if conflict(path, disk, ours) {
+        ours.cloned()
+    } else {
+        disk.cloned()
     }
 }
 
@@ -712,6 +853,22 @@ impl RawConfig {
 
     /// Applies valid raw JSON to the same draft revision the editor opened on.
     pub fn apply(&self, draft: &mut LocalDraft, input: &str) -> Result<(), String> {
+        let value = self.decode(draft, input)?;
+        *draft.opencode_mut() = value;
+        Ok(())
+    }
+
+    pub fn apply_checked(&self, draft: &mut LocalDraft, schema: &ConfigSchema, input: &str) -> Result<(), String> {
+        let value = self.decode(draft, input)?;
+        let issues = schema.validate_edit(&draft.config.base, &value);
+        if !issues.is_empty() {
+            return Err(SaveIssue::Schema(issues).to_string());
+        }
+        *draft.opencode_mut() = value;
+        Ok(())
+    }
+
+    fn decode(&self, draft: &LocalDraft, input: &str) -> Result<Value, String> {
         if draft.opencode_revision != self.revision {
             return Err("The configuration changed since you opened Raw JSON; reopen it.".into());
         }
@@ -731,8 +888,7 @@ impl RawConfig {
             }
             Ok(())
         })?;
-        *draft.opencode_mut() = value;
-        Ok(())
+        Ok(value)
     }
 }
 

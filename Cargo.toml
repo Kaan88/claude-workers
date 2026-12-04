@@ -24,11 +24,13 @@ path = "src/main.rs"
 model-gateway = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.22"
 sha2 = "0.10"
 regex = "1"
 ureq = "3"
 url = "2"
 zeroize = "1"
+tempfile = "3"
 jsonschema = { version = "0.46", default-features = false }
 jsonc-parser = { version = "0.32", features = ["cst", "serde"] }
 opencode-cli = { git = "https://github.com/Kaan88/claude-switch.git", rev = "9a08478effc9ecfb38abd1b4b1ef6a6d5a1f49df" }
@@ -47,7 +49,6 @@ windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "W
 libc = "=0.2.191"
 
 [dev-dependencies]
-tempfile = "3"
 # examples/make_icon.rs writes the icon's PNGs with alpha (the toolkit's bitmap writes RGB only);
 # the version the toolkit already brings in.
 png = "=0.18.1"

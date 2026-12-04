@@ -12,6 +12,7 @@ pub mod pages;
 pub mod paint;
 pub mod settings;
 pub mod setup;
+pub mod studio;
 pub mod ui;
 pub mod window;
 pub mod work;

@@ -534,9 +534,7 @@ pub fn rename_model(config: &mut Value, provider: &str, id: &str, new_id: &str) 
         model["modelID"] = id.into();
     }
     if default.provider == provider && default.model == id {
-        // Studio clears the old effort on a model rename.
         default.model = new_id.into();
-        default.variant.clear();
         set_default_model(config, &default);
     }
     Ok(())
@@ -613,6 +611,7 @@ fn is_magic(value: &Value) -> bool {
     name.strip_prefix(MAGIC_PACKAGE).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('@'))
 }
 
+#[derive(Clone)]
 pub(super) struct MagicPlugin {
     key: &'static str,
     index: usize,
