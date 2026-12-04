@@ -1,5 +1,6 @@
 //! Native pages for OpenCode and Claude Workers. Document and runtime operations live in local.
 mod agents;
+mod bridge;
 mod configuration;
 mod models;
 mod view;
@@ -28,6 +29,8 @@ pub enum Reply {
     Runtime(Result<String, String>, bool),
     Auth(Result<local::WorkerAuthStatus, String>),
     AuthChanged(Result<(), String>, bool),
+    Bridge(local::BridgeStatus),
+    SetupBridge(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,8 @@ pub enum Action {
     OpenBridge,
     ToggleSignIns,
     CheckSignIns,
+    CheckBridge,
+    BridgeSetup,
     ViewManagedKey,
     AuthTerminal(String, bool),
     AuthKey(String),
@@ -159,6 +164,7 @@ enum Edit {
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
+    BridgeSetup,
 }
 
 struct Form {
@@ -213,6 +219,9 @@ pub struct Studio {
     runtime_busy: bool,
     restart_required: bool,
     pub auth: Option<local::WorkerAuthStatus>,
+    pub bridge: Option<local::BridgeStatus>,
+    bridge_busy: bool,
+    bridge_started: bool,
     auth_error: Option<String>,
     auth_busy: bool,
     sign_ins_collapsed: bool,
@@ -251,6 +260,9 @@ impl App {
         }
         if self.studio.draft.is_none() && !self.studio.opening && self.studio.error.is_none() {
             self.open_local();
+        }
+        if self.page == Page::Bridge && self.studio.bridge.is_none() {
+            self.check_bridge();
         }
         if matches!(self.page, Page::Models | Page::Agents) && !self.studio.catalog_started {
             self.studio.catalog_started = true;
@@ -332,6 +344,14 @@ impl App {
                     Err(error) => self.toast(error, Level::Bad),
                 }
             }
+            Reply::Bridge(status) => self.bridge_done(status),
+            Reply::SetupBridge(result) => match result {
+                Ok(message) => {
+                    self.studio.bridge_started = true;
+                    self.toast(message, Level::Good);
+                }
+                Err(error) => self.toast(error, Level::Bad),
+            },
         }
     }
 
@@ -547,6 +567,7 @@ impl App {
             | Action::ViewManagedKey
             | Action::AuthTerminal(..)
             | Action::AuthKey(_)) => self.workers_action(action),
+            action @ (Action::CheckBridge | Action::BridgeSetup) => self.bridge_action(action),
             action => self.models_action(action),
         };
         if let Err(err) = result {
@@ -616,6 +637,10 @@ impl App {
             | Edit::Restart => self.submit_configuration_form(&form),
             Edit::Worker(_) | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
+            }
+            Edit::BridgeSetup => {
+                self.submit_bridge_form();
+                Ok(())
             }
             _ => self.submit_model_form(&form),
         };
