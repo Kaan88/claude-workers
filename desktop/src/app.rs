@@ -608,7 +608,7 @@ impl App {
         }
         let mut find = CommandPalette::new();
         find.set_placeholder("Find a page");
-        find.set_footer(Some("↑ ↓  Navigate     Enter  Open     Esc  Close".into()));
+        find.set_footer(Some("↑ ↓  Navigate".into()));
         find.set_entries(
             Page::GROUPS
                 .iter()
