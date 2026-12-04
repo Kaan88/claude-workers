@@ -165,6 +165,7 @@ impl App {
                 }
             }
         }
+        self.paint_toasts(&mut ui, p, w, h);
         if self.dialog.is_some() {
             // Only the dialog (and the caption buttons) answer while it is open.
             ui.hits.retain(|(_, a)| matches!(a, Act::Caption(_)));
@@ -172,7 +173,6 @@ impl App {
             ui.clip = whole;
             self.paint_dialog(&mut ui, p, w, h, focused);
         }
-        self.paint_toasts(&mut ui, p, w, h);
         if let Some(find) = &mut self.find {
             overlay::draw_backdrop(p, &pal, w, h);
             find.draw(p, &pal, whole, TITLE_H, focused);
@@ -345,9 +345,21 @@ impl App {
     fn paint_dialog(&mut self, ui: &mut Ui, p: &mut Painter, w: f32, h: f32, focused: bool) {
         let pal = self.pal;
         let Some(dialog) = self.dialog.clone() else { return };
-        let width: f32 = if matches!(dialog, Dialog::SetupConfirm(_)) { 720.0 } else { 520.0 };
+        let width: f32 = if matches!(dialog, Dialog::SetupConfirm(_) | Dialog::Secret { .. }) { 720.0 } else { 520.0 };
+        let (command_body, unit_summary) = match &dialog {
+            Dialog::SetupConfirm(request) => match &request.review {
+                Some(review) if !review.diff().is_empty() => {
+                    (format!("{}\n\nCommand\n{}", review.diff(), request.command), review.summary())
+                }
+                Some(review) => (request.command.clone(), review.summary()),
+                None => (request.command.clone(), ""),
+            },
+            _ => (String::new(), ""),
+        };
         let cw = width.min(w - 48.0);
         let inner = cw - 2.0 * overlay::DIALOG_PAD;
+        let summary_h =
+            if unit_summary.is_empty() { 0.0 } else { p.paragraph_height(Face::Ui, 13.5, inner, unit_summary) + 12.0 };
         // The body's height first, so the card is as tall as what it holds.
         let (title, body_h, yes, yes_kind, yes_on): (String, f32, String, Kind, bool) = match &dialog {
             Dialog::Confirm { job, title, text, warnings, yes, .. } => {
@@ -365,10 +377,10 @@ impl App {
                     Face::Mono,
                     12.5,
                     inner - 24.0,
-                    &request.command,
+                    &command_body,
                     mdshared_ui::gfx::Wrap::Anywhere,
                 );
-                let height = (code_h + 20.0).min((h - 190.0).max(40.0));
+                let height = summary_h + (code_h + 20.0).min((h - 190.0 - summary_h).max(40.0));
                 let yes = if request.id.interactive() { "Open in terminal" } else { "Run command" };
                 (format!("Run on {}?", request.remote.host), height, yes.into(), Kind::Destructive, true)
             }
@@ -392,10 +404,10 @@ impl App {
             Dialog::Secret { made, .. } => {
                 let bh = p.paragraph_height(Face::Ui, 13.5, inner, SECRET_TEXT)
                     + 20.0
-                    + 40.0
+                    + 76.0
                     + 30.0
                     + p.paragraph_height(Face::Ui, 12.5, inner, &made.note);
-                (format!("New key for {}", made.label), bh, "I have copied it, close".into(), Kind::Primary, true)
+                (format!("New key for {}", made.label), bh, "Close".into(), Kind::Secondary, true)
             }
         };
         let ch = overlay::DIALOG_PAD + 34.0 + body_h + 12.0 + overlay::DIALOG_FOOTER;
@@ -431,18 +443,22 @@ impl App {
                     self.paint_field(ui, p, FieldId::RotateDays, Rect::new(x, y, 220.0, 32.0), focused);
                 }
             }
-            Dialog::SetupConfirm(request) => {
-                let viewport = Rect::new(x, y, inner, body_h);
+            Dialog::SetupConfirm(_) => {
+                if summary_h > 0.0 {
+                    ui::para(p, x, y, inner, unit_summary, 13.5, pal.text);
+                    y += summary_h;
+                }
+                let viewport = Rect::new(x, y, inner, body_h - summary_h);
                 p.frame(viewport, 6.0, pal.field, pal.line);
                 let text_w = inner - 24.0;
                 let full = p.paragraph_height_wrapped(
                     Face::Mono,
                     12.5,
                     text_w,
-                    &request.command,
+                    &command_body,
                     mdshared_ui::gfx::Wrap::Anywhere,
                 );
-                let view = Rect::new(x + 10.0, y + 10.0, inner - 14.0, body_h - 20.0);
+                let view = Rect::new(x + 10.0, y + 10.0, inner - 14.0, viewport.h - 20.0);
                 self.setup.confirm_view = view;
                 self.setup.confirm_max_scroll = (full - view.h).max(0.0);
                 self.setup.confirm_scroll = self.setup.confirm_scroll.clamp(0.0, self.setup.confirm_max_scroll);
@@ -453,7 +469,7 @@ impl App {
                     view.x,
                     view.y - self.setup.confirm_scroll,
                     text_w,
-                    &request.command,
+                    &command_body,
                     pal.text,
                     mdshared_ui::gfx::Wrap::Anywhere,
                 );
@@ -518,18 +534,31 @@ impl App {
                     ui::para(p, x, y, inner, e, 13.0, ink(&pal, Level::Bad));
                 }
             }
-            Dialog::Secret { made, copied } => {
+            Dialog::Secret { made, copied, revealed } => {
                 y += ui::para(p, x, y, inner, SECRET_TEXT, 13.5, pal.text) + 20.0;
-                let copy_w = button::width(p, "Copy", Kind::Primary);
-                let bx = Rect::new(x, y, inner - copy_w - 8.0, 36.0);
+                let bx = Rect::new(x, y, inner, 36.0);
                 p.frame(bx, 6.0, pal.field, pal.line);
-                p.text(Face::Mono, 13.0, bx.x + 10.0, bx.cy(), &made.key, pal.text, bx.w - 20.0);
-                ui.button(p, bx.right() + 8.0, y + 2.0, "Copy", Kind::Primary, Some(Act::CopySecret));
-                y += 40.0;
+                let key = if *revealed {
+                    made.key.as_str()
+                } else {
+                    "kweb_••••••••_••••••••••••••••"
+                };
+                p.text(Face::Mono, 12.5, bx.x + 10.0, bx.cy(), key, pal.text, bx.w - 20.0);
+                let label = if *revealed { "Hide" } else { "Reveal" };
+                let reveal = ui.button(p, x, y + 42.0, label, Kind::Secondary, Some(Act::RevealSecret));
+                ui.button(
+                    p,
+                    reveal.right() + 8.0,
+                    y + 42.0,
+                    "Copy",
+                    Kind::Primary,
+                    revealed.then_some(Act::CopySecret),
+                );
+                y += 76.0;
                 let said = match copied {
                     None => String::new(),
                     Some(true) => "Copied to the clipboard.".into(),
-                    Some(false) => "The clipboard could not be used; select the key and copy it.".into(),
+                    Some(false) => "Could not copy the key. Try Copy again.".into(),
                 };
                 p.text(Face::Ui, 12.5, x, y + 12.0, &said, ink(&pal, Level::Good), inner);
                 y += 30.0;
@@ -542,7 +571,11 @@ impl App {
         let by = footer.y + (footer.h - button::HEIGHT) / 2.0;
         let yw = button::width(p, &yes, yes_kind);
         bx -= yw;
-        ui.button_in(p, Rect::new(bx, by, yw, button::HEIGHT), &yes, yes_kind, yes_on.then_some(Act::DialogYes));
+        let yes_rect = Rect::new(bx, by, yw, button::HEIGHT);
+        if focused && self.confirmation_open() && self.confirm_yes_focused {
+            p.rbox(yes_rect.inset(-2.0), 6.0, pal.accent);
+        }
+        ui.button_in(p, yes_rect, &yes, yes_kind, yes_on.then_some(Act::DialogYes));
         let no = match &dialog {
             Dialog::Confirm { .. } => Some("No, leave it"),
             Dialog::NewKey { .. } | Dialog::SetupConfirm(_) => Some("Cancel"),
@@ -551,7 +584,11 @@ impl App {
         if let Some(no) = no {
             let nw = button::width(p, no, Kind::Secondary);
             bx -= nw + 8.0;
-            ui.button_in(p, Rect::new(bx, by, nw, button::HEIGHT), no, Kind::Secondary, Some(Act::DialogNo));
+            let no_rect = Rect::new(bx, by, nw, button::HEIGHT);
+            if focused && self.confirmation_open() && !self.confirm_yes_focused {
+                p.rbox(no_rect.inset(-2.0), 6.0, pal.accent);
+            }
+            ui.button_in(p, no_rect, no, Kind::Secondary, Some(Act::DialogNo));
         }
     }
 }
@@ -559,4 +596,4 @@ impl App {
 const EDIT_TEXT: &str = "From the key's next request on; runs it started keep theirs. The key, its label and id stay.";
 
 const SECRET_TEXT: &str =
-    "Give this key to the client now. It is shown only this once and cannot be shown again: the gateway keeps only a hash of it.";
+    "Reveal or copy the key now. Paste it before closing this dialog, which clears the app's copy from the clipboard.";

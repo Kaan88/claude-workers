@@ -53,7 +53,7 @@ impl Pane {
             ui.small_button(p, toggle_x, cy, label, Kind::Subtle, Some(Act::SetupToggleOutput(id)));
             text_right = toggle_x;
         }
-        if self.running() && !id.interactive() {
+        if self.running() && !self.previewing() && !id.interactive() {
             let stop_x = toggle_x - Ui::small_button_w(p, "Stop") - 6.0;
             ui.small_button(p, stop_x, cy, "Stop", Kind::Secondary, (!self.stopping()).then_some(Act::SetupStop(id)));
             text_right = stop_x;

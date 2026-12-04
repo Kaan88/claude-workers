@@ -1677,6 +1677,7 @@ version = "0.1.0"
 dependencies = [
  "jsonc-parser",
  "jsonschema",
+ "libc",
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",

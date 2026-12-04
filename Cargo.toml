@@ -41,7 +41,10 @@ mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d9
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d9b4e7cfee970fca9cdfaf43f49809e25484f00e" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
 
 [dev-dependencies]
 tempfile = "3"

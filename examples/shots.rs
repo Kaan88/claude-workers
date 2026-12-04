@@ -164,6 +164,22 @@ fn shot_sized(app: &mut App, dir: &Path, name: &str, w: f32, h: f32) {
     println!("wrote {name}.png");
 }
 
+fn scroll_to_setup_check(app: &mut App, check: Check) {
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(W as u32, H as u32);
+    loop {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        app.paint(&mut p, W, H, true, false);
+        if let Some((rect, _)) = app.hits.iter().find(|(_, act)| *act == Act::SetupCheck(check)) {
+            app.wheel(120.0 - rect.y);
+            break;
+        }
+        let at = app.scroll[Page::Setup.index()];
+        app.wheel(-480.0);
+        assert!(app.scroll[Page::Setup.index()] > at, "Setup check {check:?} is missing");
+    }
+}
+
 const SETUP_SERVER: &str = "operator@192.168.1.3";
 const SETUP_KEY: &str = "C:\\SSH keys\\gateway";
 const SETUP_BINARY: &str = "/home/operator/.local/bin/model-gateway";
@@ -180,8 +196,8 @@ fn setup_ssh(args: &[String]) -> i32 {
             "BatchMode=yes",
             "-o",
             "Port=2222",
-            "-o",
-            &format!("IdentityFile={SETUP_KEY}"),
+            "-i",
+            SETUP_KEY,
             "-o",
             "ConnectTimeout=15",
             "--",
@@ -190,6 +206,12 @@ fn setup_ssh(args: &[String]) -> i32 {
     );
     match &args[11..] {
         [command] if command.contains(" setup-run ") => setup_run_fixture(command),
+        [command] if command.starts_with("bash -c ") && command.contains("label installed") => {
+            assert!(!command.contains("daemon-reload"));
+            println!("{} {}", "a".repeat(64), "b".repeat(64));
+            println!("--- installed\n+++ proposed\n@@ -2,3 +2,3 @@\n [Service]\n-RestartSec=17\n+RestartSec=5\n NoNewPrivileges=yes");
+            0
+        }
         [binary, admin] if binary == SETUP_BINARY && admin == "admin-stdio" => {
             let status = Command::new(std::env::var_os("SHOTS_SETUP_GATEWAY").unwrap())
                 .arg("admin-stdio")
@@ -208,7 +230,7 @@ fn setup_ssh(args: &[String]) -> i32 {
                 "test -f ~/.config/model-gateway/keys.json || exit 3; {SETUP_BINARY} keys list --local --keys ~/.config/model-gateway/keys.json --json"
             ));
             if std::env::var_os("SHOTS_SETUP_READY").is_some() {
-                println!(r#"[{{"label":"one"}},{{"label":"two"}}]"#);
+                println!(r#"[{{"label":"opencode","expires":null,"revoked":null}},{{"label":"other"}}]"#);
                 0
             } else {
                 3
@@ -229,8 +251,24 @@ fn setup_ssh(args: &[String]) -> i32 {
 
 fn setup_run_fixture(command: &str) -> i32 {
     let mut input = BufReader::new(std::io::stdin().lock());
+    let before_ready = std::env::var_os("SHOTS_BEFORE_READY").map(PathBuf::from);
+    if let Some(gate) = &before_ready {
+        println!("Waiting for the SSH supervisor");
+        std::io::stdout().flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !gate.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gate.is_file());
+    }
+    println!("model-gateway-setup-ready");
+    std::io::stdout().flush().unwrap();
     let mut start = String::new();
     input.read_line(&mut start).unwrap();
+    if before_ready.is_some() {
+        assert!(start.is_empty(), "Stop before ready must never send start");
+        return 130;
+    }
     assert_eq!(start.trim(), "start");
     assert!(command.contains("setsid sh -c"));
     if command.contains("uname -sm") {
@@ -254,7 +292,8 @@ fn setup_run_fixture(command: &str) -> i32 {
         }
         println!("/home/operator/.local/bin/claude");
     } else if command.contains("cargo build --release --locked") {
-        assert!(command.contains("git -C ~/src/model-gateway pull --ff-only"));
+        assert!(command.contains(".local/share/model-gateway/src"));
+        assert!(command.contains("pull --ff-only origin"));
         assert!(command.contains("model-gateway.bak"));
         println!("Already up to date.");
         println!("   Compiling model-gateway");
@@ -264,6 +303,11 @@ fn setup_run_fixture(command: &str) -> i32 {
         let key = fixture_key();
         eprintln!("This diagnostic must stay private: {key}");
         println!("{key}\nThis is the key for opencode.");
+    } else if command.contains("systemd-unit") {
+        assert!(command.contains(&"a".repeat(64)) && command.contains(&"b".repeat(64)));
+        assert!(command.contains("restart"));
+        println!("Previous unit backed up.");
+        println!("Service restarted.");
     } else {
         panic!("Unexpected setup run");
     }
@@ -297,7 +341,7 @@ fn finish_setup_run(app: &mut App, serial: u64, rx: mpsc::Receiver<RunEvent>, ex
 }
 
 fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
-    app.wheel(5000.0);
+    app.wheel(f32::INFINITY);
     app.wheel_rail(5000.0);
     let gate = work_dir.join("showed-streaming");
     std::env::set_var("SHOTS_RUN_GATE", &gate);
@@ -312,6 +356,7 @@ fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
     finish_setup_run(app, serial, rx, RunOutcome::Exit(0));
     shot(app, dir, "17-setup-run-success");
     shot_sized(app, dir, "17-setup-run-minimum-success", 880.0, 560.0);
+    assert!(app.hits.iter().any(|(_, act)| *act == Act::SetupToggleOutput(CommandId::Requirements)));
     app.activate(Act::SetupToggleOutput(CommandId::Requirements));
     shot(app, dir, "17-setup-run-collapsed");
 
@@ -331,7 +376,20 @@ fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
     app.activate(Act::SetupStop(CommandId::Requirements));
     finish_setup_run(app, serial, rx, RunOutcome::Stopped);
     std::env::remove_var("SHOTS_RUN_STOP");
+
     shot(app, dir, "17-setup-run-stopped");
+
+    let ready_gate = work_dir.join("stop-before-ready");
+    std::env::set_var("SHOTS_BEFORE_READY", &ready_gate);
+    app.activate(Act::SetupRun(CommandId::Requirements));
+    let (serial, rx) = spawn_setup_run(app);
+    let event = rx.recv_timeout(Duration::from_secs(10)).expect("SSH reached the ready gate");
+    assert!(matches!(&event, RunEvent::Lines(lines) if lines == &["Waiting for the SSH supervisor"]));
+    app.setup_run_event(serial, event);
+    app.activate(Act::SetupStop(CommandId::Requirements));
+    std::fs::write(ready_gate, "").unwrap();
+    finish_setup_run(app, serial, rx, RunOutcome::Stopped);
+    std::env::remove_var("SHOTS_BEFORE_READY");
 
     app.wheel(-350.0);
     app.activate(Act::SetupRun(CommandId::Install));
@@ -343,6 +401,8 @@ fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
     assert!(app.take_setup_runs().is_empty(), "Cancel leaves the server alone");
     app.activate(Act::SetupRun(CommandId::Install));
     app.activate(Act::DialogYes);
+    app.activate(Act::SetupRun(CommandId::Key));
+    assert!(app.dialog.is_none(), "the same host already has a changing run");
     let (serial, rx) = spawn_setup_run(app);
     finish_setup_run(app, serial, rx, RunOutcome::Exit(0));
     let [check] = app.take_jobs().try_into().ok().expect("successful install queued the binary check");
@@ -358,6 +418,9 @@ fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
     app.setup_run_event(serial, event);
     let Some(Dialog::Secret { made, .. }) = &app.dialog else { panic!("expected the one-time key dialog") };
     assert!(made.key == fixture_key(), "the one-time key dialog received the generated key");
+    assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, .. })));
+    shot(app, dir, "18-setup-key-masked");
+    shot_sized(app, dir, "18-setup-key-masked-minimum", 880.0, 560.0);
     app.activate(Act::DialogNo);
     assert!(app.dialog.is_none());
     let [check] = app.take_jobs().try_into().ok().expect("successful key creation queued the keys check");
@@ -367,8 +430,24 @@ fn setup_run_shots(app: &mut App, dir: &Path, work_dir: &Path) {
     std::env::remove_var("SHOTS_SETUP_READY");
     assert!(matches!(&result, Ok(work::Reply::Setup(text)) if text.contains("2 named keys")));
     app.done(Done { gen: check.gen, origin: check.origin, job: check.job, result });
-    app.wheel(-600.0);
+    scroll_to_setup_check(app, Check::Keys);
     shot(app, dir, "17-setup-run-key-created");
+
+    scroll_to_setup_check(app, Check::Service);
+    app.activate(Act::SetupRun(CommandId::Service));
+    assert!(app.dialog.is_none(), "the unit preview comes back before confirmation");
+    let (serial, rx) = spawn_setup_run(app);
+    let preview = rx.recv_timeout(Duration::from_secs(10)).expect("read-only unit preview");
+    assert!(matches!(&preview, RunEvent::Prepared(Ok(review)) if review.diff().contains("-RestartSec=17")));
+    app.setup_run_event(serial, preview);
+    assert!(matches!(&app.dialog, Some(Dialog::SetupConfirm(request)) if request.review.is_some()));
+    shot(app, dir, "18-setup-unit-diff");
+    shot_sized(app, dir, "18-setup-unit-diff-minimum", 880.0, 560.0);
+    app.activate(Act::DialogYes);
+    let (serial, rx) = spawn_setup_run(app);
+    finish_setup_run(app, serial, rx, RunOutcome::Exit(0));
+    let [check] = app.take_jobs().try_into().ok().expect("successful systemd run queued the service check");
+    assert!(matches!(check.origin, work::Origin::Setup { check: Check::Service, .. }));
 }
 
 fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
@@ -442,8 +521,10 @@ fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
         app.done(Done { gen: outgoing.gen, origin: outgoing.origin, job: outgoing.job, result });
     }
     app.wheel(-600.0);
+    shot(&mut app, dir, "15-setup-check-results");
+    scroll_to_setup_check(&mut app, Check::Service);
     shot(&mut app, dir, "15-setup-service");
-    app.wheel(-2000.0);
+    scroll_to_setup_check(&mut app, Check::Connection);
     shot(&mut app, dir, "15-setup-connect-and-web");
 
     app.show(Page::Overview);
@@ -455,7 +536,7 @@ fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
     shot_sized(&mut app, dir, "16-minimum-setup-top", 880.0, 560.0);
     assert!(app.hits.iter().any(|(_, act)| act == &Act::Nav(Page::Setup)));
     app.wheel_rail(-2000.0);
-    app.wheel(-2000.0);
+    app.wheel(f32::NEG_INFINITY);
     shot_sized(&mut app, dir, "16-minimum-setup-bottom", 880.0, 560.0);
     assert!(app.hits.iter().any(|(_, act)| act == &Act::Nav(Page::Settings)));
 
@@ -713,7 +794,7 @@ fn main() {
     }
     assert!(matches!(
         work::run(app.gateway.as_ref().unwrap(), &work::Job::Setup(model_gateway_desktop::setup::Probe::Connection)),
-        Ok(work::Reply::Setup(text)) if text.contains("the gateway answers")
+        Err(error) if error.message.contains("Set a remote Server")
     ));
     setup_shots(&shots, &work_dir, &bins);
 
