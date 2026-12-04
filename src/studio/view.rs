@@ -2,7 +2,7 @@ use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::{overlay, scroll};
 
-use crate::app::{App, FieldId, Page};
+use crate::app::{Act, App, FieldId, Page};
 use crate::ui::{self, Level, Ui};
 
 use super::{act, matches_filter, Action, Row, FILTER, PICK_FILTER};
@@ -90,6 +90,8 @@ impl App {
             }
         } else if self.page == Page::Models {
             self.paint_models(&mut view);
+        } else if self.page == Page::Agents {
+            self.paint_agents(&mut view);
         } else {
             view.head(self.page.label(), "", &[]);
         }
@@ -269,6 +271,10 @@ impl App {
                     view.focused,
                 );
             }
+            Row::Area(name, n, height) => {
+                label(view.p, name);
+                self.paint_studio_area(view, *n, Rect::new(view.x + label_w, y, view.w - label_w, *height));
+            }
             Row::Choice(name, n, choices) => {
                 label(view.p, name);
                 let current = self.input(*n);
@@ -292,6 +298,20 @@ impl App {
         }
         view.y = y + row_height(view.p, view.w, row);
     }
+
+    pub(super) fn paint_studio_area(&mut self, view: &mut View, n: u16, bounds: Rect) {
+        use mdshared_ui::textarea::{Area, AreaColors};
+        let focused = view.focused && self.studio.area_focus == Some(n);
+        if let Some(text) = self.studio.areas.get_mut(&n) {
+            let pal = view.ui.pal;
+            view.p.frame(bounds, 5.0, pal.field, if focused { pal.accent } else { pal.line });
+            let area = Area::new(bounds.inset(4.0), Face::Mono, 13.0, view.p.scale);
+            text.draw(view.p, area, &AreaColors::from_palette(&pal), focused, focused);
+            text.draw_bars(view.p, &pal, area, focused);
+            self.studio.area_rects.insert(n, area);
+            view.ui.hit(bounds, Act::StudioArea(n));
+        }
+    }
 }
 
 fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
@@ -299,6 +319,7 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         Row::Text(value) => p.paragraph_height(Face::Ui, 13.0, w, value) + 10.0,
         Row::Heading(_) => 30.0,
         Row::Check(..) => 32.0,
+        Row::Area(_, _, h) => h + 10.0,
         _ => 42.0,
     }
 }

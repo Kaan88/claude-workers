@@ -313,7 +313,7 @@ fn compare_labels(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ImportCandidate {
     pub reference: String,
     pub provider: String,

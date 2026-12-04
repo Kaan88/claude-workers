@@ -591,6 +591,7 @@ impl App {
                 self.discover(id.clone())?;
             }
             Edit::ProviderMenu => {}
+            _ => unreachable!(),
         }
         Ok(())
     }
