@@ -33,6 +33,7 @@ mod paths;
 mod runtime;
 mod schema;
 mod schema_edits;
+mod worker_routes;
 mod workers;
 
 pub use agent_edits::*;
@@ -47,6 +48,7 @@ pub use paths::LocalPaths;
 pub use runtime::*;
 pub use schema::*;
 pub use schema_edits::field_pointer;
+pub use worker_routes::*;
 pub use workers::*;
 
 #[cfg(test)]

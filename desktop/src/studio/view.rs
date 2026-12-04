@@ -94,6 +94,8 @@ impl App {
             self.paint_agents(&mut view);
         } else if self.page == Page::Configuration {
             self.paint_configuration(&mut view);
+        } else if self.page == Page::Workers {
+            self.paint_workers(&mut view);
         } else {
             view.head(self.page.label(), "", &[]);
         }
