@@ -33,13 +33,7 @@ impl App {
 
     /// The page's title and a line under it; the y below them.
     fn head(&self, p: &mut Painter, x: f32, y: f32, w: f32, title: &str, sub: &str) -> f32 {
-        let pal = self.pal;
-        p.text(Face::Semibold, 24.0, x, y + 16.0, title, pal.text, w);
-        if sub.is_empty() {
-            return y + 50.0;
-        }
-        p.text(Face::Ui, 13.0, x, y + 44.0, sub, pal.muted, w);
-        y + 70.0
+        ui::page_head(p, &self.pal, x, y, w, title, sub)
     }
 
     /// Why the gateway's data is not there, when it is not: the settings, connecting, not

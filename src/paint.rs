@@ -19,7 +19,7 @@ pub const TITLE_H: f32 = chrome::TITLE_H;
 pub const SIDEBAR_W: f32 = 212.0;
 pub const PAD: f32 = 32.0;
 pub const MAX_W: f32 = 1120.0;
-const NAV_H: f32 = 38.0;
+pub const NAV_H: f32 = 38.0;
 
 /// The app's mark: an arch over a road, our own drawing on the toolkit's 16 grid.
 pub const MARK: &str = "M4 13.5V8.5a4 4 0 0 1 8 0v5M2 13.5h12M8 13.5v-2.5";
@@ -42,6 +42,64 @@ pub fn page_icon(page: Page) -> &'static str {
     }
 }
 
+/// Draws the common title bar over the window background, with room left for dragging.
+pub fn title_bar(ui: &mut Ui, p: &mut Painter, w: f32, maximized: bool, chips: &[(impl AsRef<str>, Level)]) {
+    let pal = ui.pal;
+    let mark = Rect::new(14.0, 10.0, 20.0, 20.0);
+    p.rbox(mark, 5.0, pal.accent);
+    p.icon(MARK, 14.0, mark.cx(), mark.cy(), pal.on_accent);
+    p.text(Face::Semibold, 13.0, 44.0, TITLE_H / 2.0, "Model Gateway", pal.text, 150.0);
+    let room = chrome::win_button_rect(w, 2).x - chrome::DRAG_MIN;
+    let mut x = 162.0;
+    for (text, level) in chips {
+        let text = text.as_ref();
+        if x + ui::chip_width(p, text) > room {
+            break;
+        }
+        x += ui::chip(p, &pal, x, TITLE_H / 2.0, text, *level) + 6.0;
+    }
+    for (n, b) in [WinButton::Close, WinButton::Max, WinButton::Min].into_iter().enumerate() {
+        let r = chrome::win_button_rect(w, n);
+        let act = Act::Caption(b);
+        let hovered = ui.hover.as_ref() == Some(&act);
+        chrome::draw_win_button(p, &pal, b, r, maximized, hovered, hovered && ui.pressed.as_ref() == Some(&act));
+        ui.hit(r, act);
+    }
+}
+
+/// Draws one rail item, optionally recording its pointer target.
+pub fn nav_row(ui: &mut Ui, p: &mut Painter, y: f32, label: &str, icon: &str, chosen: bool, act: Option<Act>) {
+    let pal = ui.pal;
+    let r = Rect::new(8.0, y, SIDEBAR_W - 16.0, NAV_H - 2.0);
+    let hovered = act.is_some() && ui.hover == act;
+    if chosen {
+        p.rbox(r, 6.0, if hovered { mix(pal.on, pal.text, 0.04) } else { pal.on });
+        p.rbox(Rect::new(r.x, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent);
+    } else if hovered {
+        p.rbox(r, 6.0, if ui.pressed == act { pal.press } else { pal.hover });
+    }
+    p.icon(icon, 16.0, r.x + 22.0, r.cy(), if chosen { pal.accent } else { pal.muted });
+    let face = if chosen { Face::Semibold } else { Face::Ui };
+    p.text(face, 13.5, r.x + 42.0, r.cy(), label, pal.text, r.w - 50.0);
+    if let Some(act) = act {
+        ui.hit(r, act);
+    }
+}
+
+pub fn rail_status(ui: &Ui, p: &mut Painter, foot: f32, word: &str, level: Level, target: &str) {
+    let pal = ui.pal;
+    p.fill(Rect::new(16.0, foot - 10.0, SIDEBAR_W - 32.0, p.px()), pal.line);
+    let dot = Rect::new(18.0, foot + 6.0, 8.0, 8.0);
+    p.rbox(dot, 4.0, ink(&pal, level));
+    p.text(Face::Semibold, 12.0, 34.0, foot + 10.0, word, pal.text, SIDEBAR_W - 50.0);
+    p.text(Face::Ui, 12.0, 18.0, foot + 30.0, target, pal.muted, SIDEBAR_W - 34.0);
+}
+
+/// The page surface, rounded where it meets the title row and the rail.
+pub fn page_surface(ui: &Ui, p: &mut Painter, view: Rect) {
+    p.frame(Rect::new(view.x, view.y, view.w + 16.0, view.h + 16.0), 8.0, ui.pal.page, ui.pal.line);
+}
+
 impl App {
     /// Paints the whole window, `w` by `h` logical px, and records where every control is.
     pub fn paint(&mut self, p: &mut Painter, w: f32, h: f32, focused: bool, maximized: bool) {
@@ -51,13 +109,12 @@ impl App {
         let mut ui = Ui::new(pal, self.hover.clone(), self.pressed.clone(), whole);
         self.field_rects.clear();
         ui.hit(Rect::new(0.0, 0.0, w, TITLE_H), Act::Title);
-        self.paint_title(&mut ui, p, w, maximized);
+        title_bar(&mut ui, p, w, maximized, &self.title_chips());
         self.paint_sidebar(&mut ui, p, h);
 
         let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H).max(0.0));
         self.view = view;
-        // The page sits on its own surface, rounded where it meets the title row and the sidebar.
-        p.frame(Rect::new(view.x, view.y, view.w + 16.0, view.h + 16.0), 8.0, pal.page, pal.line);
+        page_surface(&ui, p, view);
         if self.page == Page::Settings {
             self.paint_settings(&mut ui, p, view, focused);
         } else {
@@ -139,31 +196,6 @@ impl App {
         }
     }
 
-    fn paint_title(&mut self, ui: &mut Ui, p: &mut Painter, w: f32, maximized: bool) {
-        let pal = self.pal;
-        let mark = Rect::new(14.0, 10.0, 20.0, 20.0);
-        p.rbox(mark, 5.0, pal.accent);
-        p.icon(MARK, 14.0, mark.cx(), mark.cy(), pal.on_accent);
-        p.text(Face::Semibold, 13.0, 44.0, TITLE_H / 2.0, "Model Gateway", pal.text, 150.0);
-        // The state in chips, as far as there is room before the caption buttons.
-        let room = chrome::win_button_rect(w, 2).x - chrome::DRAG_MIN;
-        let mut x = 162.0;
-        for (text, level) in self.title_chips() {
-            let cw = ui::chip_width(p, &text);
-            if x + cw > room {
-                break;
-            }
-            x += ui::chip(p, &pal, x, TITLE_H / 2.0, &text, level) + 6.0;
-        }
-        for (n, b) in [WinButton::Close, WinButton::Max, WinButton::Min].into_iter().enumerate() {
-            let r = chrome::win_button_rect(w, n);
-            let act = Act::Caption(b);
-            let hovered = self.hover.as_ref() == Some(&act);
-            chrome::draw_win_button(p, &pal, b, r, maximized, hovered, hovered && self.pressed.as_ref() == Some(&act));
-            ui.hit(r, act);
-        }
-    }
-
     /// The title row's chips: the link's state, then what the gateway reports.
     pub fn title_chips(&self) -> Vec<(String, Level)> {
         let mut out = vec![self.conn_words()];
@@ -193,36 +225,16 @@ impl App {
     }
 
     fn paint_sidebar(&mut self, ui: &mut Ui, p: &mut Painter, h: f32) {
-        let pal = self.pal;
         let mut y = TITLE_H + 10.0;
         for page in Page::ALL {
-            let r = Rect::new(8.0, y, SIDEBAR_W - 16.0, NAV_H - 2.0);
-            let act = Act::Nav(page);
-            let chosen = self.page == page;
-            let hovered = self.hover.as_ref() == Some(&act);
-            if chosen {
-                p.rbox(r, 6.0, if hovered { mix(pal.on, pal.text, 0.04) } else { pal.on });
-                p.rbox(Rect::new(r.x, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent);
-            } else if hovered {
-                let pressed = self.pressed.as_ref() == Some(&act);
-                p.rbox(r, 6.0, if pressed { pal.press } else { pal.hover });
-            }
-            p.icon(page_icon(page), 16.0, r.x + 22.0, r.cy(), if chosen { pal.accent } else { pal.muted });
-            let face = if chosen { Face::Semibold } else { Face::Ui };
-            p.text(face, 13.5, r.x + 42.0, r.cy(), page.label(), pal.text, r.w - 50.0);
-            ui.hit(r, act);
+            nav_row(ui, p, y, page.label(), page_icon(page), self.page == page, Some(Act::Nav(page)));
             y += NAV_H;
         }
         // At the foot: where the app points.
         let (word, level) = self.conn_words();
         let foot = h - 58.0;
         if foot > y + 10.0 {
-            p.fill(Rect::new(16.0, foot - 10.0, SIDEBAR_W - 32.0, p.px()), pal.line);
-            let dot = Rect::new(18.0, foot + 6.0, 8.0, 8.0);
-            p.rbox(dot, 4.0, ink(&pal, level));
-            p.text(Face::Semibold, 12.0, 34.0, foot + 10.0, &word, pal.text, SIDEBAR_W - 50.0);
-            let target = self.target_words();
-            p.text(Face::Ui, 12.0, 18.0, foot + 30.0, &target, pal.muted, SIDEBAR_W - 34.0);
+            rail_status(ui, p, foot, &word, level, &self.target_words());
         }
     }
 

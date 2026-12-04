@@ -10,6 +10,7 @@
 
 use mdshared_ui::controls::button::{self, Kind, Look};
 use mdshared_ui::controls::checkbox::{self, State};
+use mdshared_ui::controls::radio::{self, OptionItem, RadioGroup};
 use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::gfx::{mix, rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::segments;
@@ -111,6 +112,9 @@ pub enum Cell {
     Chips(Vec<(String, Level)>),
     /// Buttons, each with its action (none: disabled).
     Buttons(Vec<(String, Kind, Option<Act>)>),
+    Check(bool, Option<Act>),
+    Switch(bool, Option<Act>),
+    Radio(bool, Option<Act>),
 }
 
 pub const ROW_H: f32 = 38.0;
@@ -261,6 +265,16 @@ pub fn heading(p: &mut Painter, pal: &Palette, x: f32, y: f32, text: &str) -> f3
     30.0
 }
 
+/// The page title and subtitle. Returns the y below them.
+pub fn page_head(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, title: &str, sub: &str) -> f32 {
+    p.text(Face::Semibold, 24.0, x, y + 16.0, title, pal.text, w);
+    if sub.is_empty() {
+        return y + 50.0;
+    }
+    p.text(Face::Ui, 13.0, x, y + 44.0, sub, pal.muted, w);
+    y + 70.0
+}
+
 /// A wrapped paragraph; returns its height.
 pub fn para(p: &mut Painter, x: f32, y: f32, w: f32, text: &str, size: f32, color: Rgb) -> f32 {
     p.paragraph(Face::Ui, size, x, y, w, text, color)
@@ -314,6 +328,20 @@ pub fn table(
     rows: Vec<Vec<Cell>>,
     empty: &str,
 ) -> f32 {
+    table_with_selection(ui, p, Rect::new(x, y, w, 0.0), cols, rows, empty, None)
+}
+
+/// A table with an optional selected row. The rectangle supplies the origin and width.
+pub fn table_with_selection(
+    ui: &mut Ui,
+    p: &mut Painter,
+    bounds: Rect,
+    cols: &[Col],
+    rows: Vec<Vec<Cell>>,
+    empty: &str,
+    selected: Option<usize>,
+) -> f32 {
+    let Rect { x, y, w, .. } = bounds;
     let pal = ui.pal;
     if rows.is_empty() {
         let h = 52.0;
@@ -340,6 +368,10 @@ pub fn table(
     let px = p.px();
     for (i, row) in rows.into_iter().enumerate() {
         let ry = y + HEAD_H + i as f32 * ROW_H;
+        if selected == Some(i) {
+            p.rbox(Rect::new(x + 2.0, ry + 1.0, w - 4.0, ROW_H - 2.0), 5.0, pal.on);
+            p.rbox(Rect::new(x + 2.0, ry + 11.0, 3.0, 16.0), 1.5, pal.accent);
+        }
         p.fill(Rect::new(x + 1.0, ry, w - 2.0, px), pal.line);
         let cy = ry + ROW_H / 2.0;
         let mut cx = x + CELL_PAD;
@@ -380,6 +412,22 @@ pub fn table(
                         at += ui.small_button(p, at, cy, &label, kind, act).w + 6.0;
                     }
                 }
+                Cell::Check(on, act) => {
+                    ui.checkbox(p, cx - 6.0, cy - 14.0, "", on, act);
+                }
+                Cell::Switch(on, act) => {
+                    ui.switch(p, cx, cy, on, act);
+                }
+                Cell::Radio(on, act) => {
+                    let r = Rect::new(cx - 6.0, cy - radio::ROW_H / 2.0, radio::option_width(p, ""), radio::ROW_H);
+                    let items = [OptionItem { label: "", disabled: act.is_none() }];
+                    let group = RadioGroup::new(on.then_some(0));
+                    let hovered = (act.is_some() && ui.hover == act).then_some(0);
+                    radio::draw(p, &pal, r, &items, &group, hovered, ChoiceLook::default());
+                    if let Some(act) = act {
+                        ui.hit(r, act);
+                    }
+                }
             }
             cx += cw;
         }
@@ -389,15 +437,32 @@ pub fn table(
 
 /// Label and value pairs in a card, one a row. Returns its height.
 pub fn pairs(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, rows: &[(&str, String)]) -> f32 {
-    let rows: Vec<&(&str, String)> = rows.iter().filter(|(_, v)| !v.is_empty()).collect();
+    pairs_with_faces(
+        p,
+        pal,
+        Rect::new(x, y, w, 0.0),
+        rows.iter().map(|(label, value)| (*label, value.as_str(), Face::Ui)),
+    )
+}
+
+/// Label and value pairs with a face for each value, for example monospace for paths.
+pub fn pairs_with_faces<'a>(
+    p: &mut Painter,
+    pal: &Palette,
+    bounds: Rect,
+    rows: impl Iterator<Item = (&'a str, &'a str, Face)>,
+) -> f32 {
+    let Rect { x, y, w, .. } = bounds;
+    let rows: Vec<_> = rows.filter(|(_, value, _)| !value.is_empty()).collect();
     let line = 30.0;
     let h = rows.len() as f32 * line + 12.0;
     card(p, pal, Rect::new(x, y, w, h));
     let label_w = 170.0_f32.min(w * 0.35);
-    for (i, (label, value)) in rows.iter().enumerate() {
+    for (i, (label, value, face)) in rows.into_iter().enumerate() {
         let cy = y + 6.0 + line * (i as f32 + 0.5);
         p.text(Face::Ui, 13.0, x + 16.0, cy, label, pal.muted, label_w - 8.0);
-        p.text(Face::Ui, 13.0, x + 16.0 + label_w, cy, value, pal.text, w - label_w - 32.0);
+        let size = if matches!(face, Face::Mono) { 12.5 } else { 13.0 };
+        p.text(face, size, x + 16.0 + label_w, cy, value, pal.text, w - label_w - 32.0);
     }
     h
 }
