@@ -41,9 +41,11 @@ pub struct ConnectionReceipt {
     pub provider: String,
     config_path: PathBuf,
     baseline: Option<PathBuf>,
+    baseline_revision: Option<String>,
     restore_provider: bool,
     revisions: [String; 2],
     credential_digest: Option<String>,
+    undo_target_revision: Option<String>,
     pub revocation_pending: bool,
 }
 
@@ -403,8 +405,8 @@ pub fn provision_connection(
     if !journal.gateway.is_empty() && journal.gateway != identity {
         return Err("The managed credential belongs to a different gateway administrator connection.".into());
     }
-    if journal.revocation_pending {
-        return Err("Finish the pending key revocation before reconnecting this endpoint.".into());
+    if journal.revocation_pending || journal.undo_target_revision.is_some() {
+        return Err("Finish the pending connection undo before reconnecting this endpoint.".into());
     }
     if journal.connected && journal.revisions != snapshot_revisions(&draft) {
         // This is a later connection review, after other configuration changes.
@@ -551,6 +553,7 @@ fn finish_connection(
     mut journal: ConnectionReceipt,
 ) -> Result<(LocalDraft, ConnectOutcome), ConnectFailure> {
     let was_changed = draft.is_changed(super::LocalFile::OpenCode);
+    let previous_revision = snapshot_revisions(&draft)[0].clone();
     let report = draft.save(schema).map_err(|e| ConnectFailure {
         message: e.to_string(),
         key_id: Some(id.clone()),
@@ -558,6 +561,7 @@ fn finish_connection(
     })?;
     if !journal.connected {
         journal.baseline = report.opencode.as_ref().and_then(|file| file.backup.clone());
+        journal.baseline_revision = journal.baseline.as_ref().map(|_| previous_revision);
         journal.restore_provider = was_changed;
     }
     journal.revisions = snapshot_revisions(&draft);
@@ -625,7 +629,9 @@ pub fn saved_connection(paths: &LocalPaths, identity: &str) -> Option<Connection
                 && (receipt.connected || receipt.created)
         })
         .collect();
-    receipts.sort_by_key(|receipt| (!receipt.revocation_pending, !receipt.created, !receipt.connected));
+    receipts.sort_by_key(|receipt| {
+        (!receipt.revocation_pending, receipt.undo_target_revision.is_none(), !receipt.created, !receipt.connected)
+    });
     receipts.into_iter().next()
 }
 
@@ -644,7 +650,12 @@ fn stage_receipt_undo(draft: &mut LocalDraft, receipt: &ConnectionReceipt) -> Re
     if receipt.revocation_pending || !receipt.connected || !receipt.restore_provider {
         return Ok(None);
     }
-    if snapshot_revisions(draft) != receipt.revisions {
+    let revisions = snapshot_revisions(draft);
+    if receipt.undo_target_revision.as_deref() == Some(revisions[0].as_str()) && revisions[1] == receipt.revisions[1] {
+        // A previous attempt committed the reviewed restore before it could record revocation.
+        return Ok(None);
+    }
+    if revisions != receipt.revisions {
         return Err("The local configuration changed after connecting. Review the provider and its dependants before undoing it.".into());
     }
     let mut previous = match &receipt.baseline {
@@ -653,6 +664,9 @@ fn stage_receipt_undo(draft: &mut LocalDraft, receipt: &ConnectionReceipt) -> Re
                 return Err("The backup of the provider baseline could not be verified.".into());
             }
             let raw = Zeroizing::new(fs::read_to_string(path).map_err(|_| "Could not read the provider baseline.")?);
+            if receipt.baseline_revision.as_ref().is_some_and(|hash| *hash != secret_digest(raw.as_bytes())) {
+                return Err("The provider backup changed after the connection was saved.".into());
+            }
             super::decode_jsonc(&raw)?["providers"].get(&receipt.provider).cloned()
         }
         None => None,
@@ -695,12 +709,70 @@ fn restore_literal_reference(
 }
 
 fn delete_matching_credential(path: &Path, receipt: &ConnectionReceipt) -> Result<(), String> {
-    if let Some(digest) = &receipt.credential_digest {
-        if let Some(secret) = existing_secret(path) {
-            if secret_digest(secret.as_bytes()) == *digest {
-                fs::remove_file(path).map_err(|e| format!("Could not remove the revoked credential: {e}"))?;
-            }
+    if let Some(digest) = receipt.credential_digest.as_deref() {
+        remove_credential_if_identical(path, digest)
+            .map_err(|e| format!("Could not remove the revoked credential: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_credential_if_identical(path: &Path, digest: &str) -> io::Result<()> {
+    use std::{
+        io::Read,
+        os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::GENERIC_READ,
+        Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        },
+    };
+    // Keep the same handle from the digest check through deletion, excluding
+    // writers and renames for that entire interval.
+    let file = match fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(());
+    }
+    let mut contents = Zeroizing::new(Vec::new());
+    (&file).take(1025).read_to_end(&mut contents)?;
+    if secret_digest(&contents) == digest {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: The file handle is live and the buffer points to an initialized
+        // FILE_DISPOSITION_INFO with the matching buffer size.
+        let success = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_credential_if_identical(path: &Path, digest: &str) -> io::Result<()> {
+    if existing_secret(path).is_some_and(|secret| secret_digest(secret.as_bytes()) == digest) {
+        fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -720,6 +792,7 @@ pub fn undo_connection(
     if current.gateway != receipt.gateway
         || current.key_id != receipt.key_id
         || current.revocation_pending != receipt.revocation_pending
+        || current.undo_target_revision != receipt.undo_target_revision
         || current.revisions != receipt.revisions
         || current.config_path != draft.paths().opencode
     {
@@ -730,6 +803,11 @@ pub fn undo_connection(
     }
     let prior = stage_receipt_undo(&mut draft, &current)?;
     if !current.revocation_pending {
+        if current.created && draft.is_changed(super::LocalFile::OpenCode) {
+            current.undo_target_revision =
+                Some(draft.planned_opencode_revision(schema).map_err(|error| error.to_string())?);
+            write_receipt(&path, &current)?;
+        }
         if let Some((file, secret)) = prior {
             check_destination(draft.paths(), &file)?;
             if existing_secret(&file).is_some_and(|existing| *existing != *secret) {
@@ -1153,6 +1231,50 @@ mod tests {
         assert_eq!(restored["settings"]["apiKey"], credential_ref(&recovery).unwrap());
         assert!(draft.preflight(&ConfigSchema::bundled().unwrap()).is_ok());
         assert!(check_managed_origin("http://127.0.0.1:18091/v1", &recovery).is_err());
+    }
+
+    #[test]
+    fn undo_resumes_after_a_restart_between_the_provider_save_and_revocation() {
+        let _serial = super::super::document::SAVE_TEST.lock().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = paths_for_fixture(fixture.path());
+        let endpoint = request().endpoint;
+        let path = credential_path(&paths, &endpoint).unwrap();
+        fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        let baseline = paths.opencode.with_extension("backup");
+        let before = json!({"providers":{"local":super::super::new_backend("Existing", &endpoint, None)}});
+        fs::write(&baseline, before.to_string()).unwrap();
+        let connected = json!({"providers":{"local":super::super::new_backend("Connected", &endpoint, Some(&credential_ref(&path).unwrap()))}});
+        fs::write(&paths.opencode, connected.to_string()).unwrap();
+        let mut draft = LocalDraft::open(paths.clone()).unwrap();
+        let schema = ConfigSchema::bundled().unwrap();
+        let mut receipt = ConnectionReceipt {
+            gateway: "fixture | default keys".into(),
+            key_id: Some("81234567".into()),
+            created: true,
+            connected: true,
+            restore_provider: true,
+            endpoint,
+            provider: "local".into(),
+            config_path: paths.opencode.clone(),
+            baseline: Some(baseline.clone()),
+            baseline_revision: Some(secret_digest(before.to_string().as_bytes())),
+            revisions: snapshot_revisions(&draft),
+            ..Default::default()
+        };
+        review_connection_undo(&mut draft, &receipt).unwrap();
+        receipt.undo_target_revision = Some(draft.planned_opencode_revision(&schema).unwrap());
+        write_receipt(&path, &receipt).unwrap();
+        draft.save(&schema).unwrap();
+        let mut reopened = LocalDraft::open(paths.clone()).unwrap();
+        let receipt = saved_connection(&paths, &receipt.gateway).unwrap();
+        review_connection_undo(&mut reopened, &receipt).unwrap();
+        assert!(!reopened.is_changed(super::super::LocalFile::OpenCode));
+        assert_eq!(reopened.opencode()["providers"]["local"]["name"], "Existing");
+        fs::write(&paths.opencode, connected.to_string()).unwrap();
+        fs::write(&baseline, "{}").unwrap();
+        let mut stale = LocalDraft::open(paths).unwrap();
+        assert!(review_connection_undo(&mut stale, &receipt).unwrap_err().contains("backup changed"));
     }
 
     #[test]
