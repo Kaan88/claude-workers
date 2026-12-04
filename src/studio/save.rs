@@ -1,4 +1,4 @@
-use super::{Action, Edit, Form, Reply, Row};
+use super::{Action, Edit, Form, RawDestination, Reply, Row};
 use crate::app::{App, Page};
 use crate::local::{LocalDraft, LocalFile, SaveError, SaveIssue, SaveReport};
 use crate::ui::{Level, Ui};
@@ -63,7 +63,10 @@ impl App {
                 if self.studio.save_busy || !self.local_dirty() {
                     return Ok(());
                 }
-                self.apply_raw()?;
+                if self.raw_dirty() {
+                    self.prompt_raw(RawDestination::Save);
+                    return Ok(());
+                }
                 let d = self.studio.draft.clone().ok_or("Load configuration first.")?;
                 let schema = self.studio.schema.clone().ok_or("The schema is unavailable.")?;
                 self.begin_form();
@@ -122,21 +125,12 @@ impl App {
         if self.studio.watching || self.studio.save_busy {
             return;
         }
-        let Some(d) = self.studio.draft.clone() else {
+        let Some(stamp) = self.studio.draft.as_ref().map(LocalDraft::disk_stamp) else {
             return;
         };
         self.studio.watching = true;
         let base_gens = self.studio.disk_gen;
-        self.studio.tasks.push(Box::new(move || {
-            let result = d.changed_on_disk().and_then(|changed| {
-                if changed {
-                    LocalDraft::open(d.paths().clone()).map(Some)
-                } else {
-                    Ok(None)
-                }
-            });
-            Reply::Disk(base_gens, result)
-        }));
+        self.studio.tasks.push(Box::new(move || Reply::Disk(base_gens, stamp.refresh())));
     }
 
     pub(super) fn disk_done(&mut self, generation: u64, result: Result<Option<LocalDraft>, String>) {
@@ -191,7 +185,7 @@ impl App {
             ));
             for (i, (file, change)) in conflicts.into_iter().enumerate() {
                 rows.push(Row::Heading(format!("{} · {}", file_label(file), change.path)));
-                rows.push(Row::Changes(vec![change]));
+                rows.push(Row::Changes(change.details));
                 rows.push(Row::Check("Use draft value".into(), i));
             }
         }
@@ -329,13 +323,41 @@ impl App {
         if self.studio.save_busy {
             return false;
         }
+        if self.studio.route.progress.is_some() || self.studio.form.as_ref().is_some_and(|form| form.modified) {
+            if self.studio.exit_after_route
+                || self.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::ExitPrompt))
+            {
+                return false;
+            }
+            let running = self.studio.route.progress.is_some();
+            self.studio.suspended_form = self.studio.form.take();
+            self.studio.suspended_picker = self.studio.picker.take();
+            self.open_form(Form::new(
+                if running { "A route test is running" } else { "Unapplied form edits" },
+                Edit::ExitPrompt,
+                "",
+                vec![
+                    Row::Text(if running {
+                        "Close Model Gateway after the test has cancelled its jobs and sessions.".into()
+                    } else {
+                        "Apply the open form before closing to keep its edits.".into()
+                    }),
+                    Row::Buttons(vec![if running {
+                        ("Cancel test and exit", Action::ExitTest)
+                    } else {
+                        ("Discard form and close", Action::ExitForm)
+                    }]),
+                ],
+            ));
+            return false;
+        }
         if !self.local_dirty() {
             return true;
         }
         let mut rows = self.draft_file_rows("Review or discard the draft before closing Model Gateway.");
         rows.push(Row::Buttons(vec![("Discard draft", Action::ExitDiscard), ("Review & save", Action::ExitSave)]));
         self.begin_form();
-        self.open_form(Form::new("Unsaved local changes", Edit::ProviderMenu, "", rows));
+        self.open_form(Form::new("Unsaved local changes", Edit::ExitPrompt, "", rows));
         false
     }
 

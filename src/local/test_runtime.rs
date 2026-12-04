@@ -22,24 +22,48 @@ pub(super) fn worker_job(
     let WorkerCheck { name, expected, direct, personal } = check;
     let deadline = start + timeout;
     let mut mcp = Mcp::open(paths, workspace)?;
-    mcp.call("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Model Gateway","version":"0.1.0"}}),deadline)?;
+    let cancelled = || progress.cancelled();
+    mcp.call("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Model Gateway","version":"0.1.0"}}),deadline,cancelled)?;
     mcp.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-    mcp.tool("list", json!({}), deadline)?;
+    mcp.tool_until("list", json!({}), deadline, cancelled)?;
     progress.stage(start, "Bridge list", true);
     if progress.cancelled() {
         return Err("Cancelled before starting a worker.".into());
     }
-    let acknowledged = mcp.tool(
+    let label = workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Unable to label the test job.")?
+        .to_ascii_lowercase();
+    let acknowledged = mcp.tool_until(
         "run",
         json!({"worker":name,"directory":workspace,"prompt":ROUTE_PROMPT,
-        "allow_edits":false,"files":[],"timeout_seconds":timeout.as_secs(),"label":"route-test"}),
+        "allow_edits":false,"files":[],"timeout_seconds":timeout.as_secs(),"label":label}),
         deadline,
-    )?;
+        cancelled,
+    );
     let job = acknowledged
-        .strip_prefix("started ")
+        .as_deref()
+        .ok()
+        .and_then(|ack| ack.strip_prefix("started "))
         .and_then(|s| s.split_whitespace().next())
-        .filter(|id| id.starts_with("job_") && safe_id(id))
-        .ok_or("The bridge did not return a job ID.")?;
+        .filter(|id| id.starts_with("job_") && safe_id(id));
+    let Some(job) = job else {
+        if let Ok(list) = mcp.tool("list", json!({}), Instant::now() + Duration::from_secs(5)) {
+            let owned: std::collections::BTreeSet<_> = list
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+                .filter(|id| id.starts_with("job_") && id.ends_with(&label) && safe_id(id))
+                .collect();
+            for id in owned {
+                cancel_job(&mut mcp, id, start, progress);
+            }
+        }
+        if !direct {
+            interrupt_sessions(paths, workspace, personal, start, progress);
+        }
+        return Err(acknowledged.err().unwrap_or_else(|| "The bridge did not return a job ID.".into()));
+    };
+    let acknowledged = acknowledged.as_deref().expect("job acknowledgement");
     progress.job(job);
     progress.stage(start, "Worker started", true);
     let result = (|| {
@@ -62,20 +86,16 @@ pub(super) fn worker_job(
             if Instant::now() >= deadline {
                 return Err("The worker did not finish before its deadline.".into());
             }
-            let text = mcp.tool("result", json!({"job":job,"wait_seconds":2}), deadline)?;
-            if text.contains("still running")
-                || text.contains(" status: queued")
-                || text.starts_with(&format!("{job} running"))
-                || text.starts_with(&format!("{job} queued"))
-            {
-                continue;
+            let text = mcp.tool_until("result", json!({"job":job,"wait_seconds":2}), deadline, cancelled)?;
+            if terminal_worker_reply(&text) {
+                break text;
             }
-            break text;
+            std::thread::sleep(Duration::from_millis(75));
         };
         if progress.cancelled() {
             return Err("Cancellation requested.".into());
         }
-        let (answer, meta) = response.split_once("\n\n---\n").unwrap_or((&response, ""));
+        let (answer, meta) = response.rsplit_once("\n\n---\n").expect("terminal reply footer");
         if !direct {
             let session = meta
                 .lines()
@@ -98,14 +118,38 @@ pub(super) fn worker_job(
         progress.stage(start, "Reply “OK”", true);
         Ok(())
     })();
-    if progress.cancelled()
-        || (result.is_err() && Instant::now() >= deadline)
-        || result.as_ref().err().is_some_and(|s| s == "The bridge assigned a different worker or model.")
-    {
-        let ack = mcp.tool("cancel", json!({"job":job}), Instant::now() + Duration::from_secs(8)).is_ok();
-        progress.stage(start, if ack { "Bridge acknowledged cancellation" } else { "Cancellation unconfirmed" }, ack);
+    if result.is_err() || progress.cancelled() {
+        cancel_job(&mut mcp, job, start, progress);
+        if !direct {
+            interrupt_sessions(paths, workspace, personal, start, progress);
+        }
     }
     result
+}
+
+fn terminal_worker_reply(text: &str) -> bool {
+    text.rsplit_once("\n\n---\n")
+        .is_some_and(|(_, meta)| meta.lines().any(|line| line.starts_with("stats: ") || line.starts_with("session: ")))
+}
+
+fn cancel_job(mcp: &mut Mcp, job: &str, start: Instant, progress: &RouteProgress) {
+    let ack = mcp.tool("cancel", json!({"job":job}), Instant::now() + Duration::from_secs(30)).is_ok_and(|text| {
+        text.strip_prefix(job).is_some_and(|status| {
+            [" stopped", " cancelled", " already", " has no record", " failed by", " done by", ": its server"]
+                .into_iter()
+                .any(|prefix| status.starts_with(prefix))
+        })
+    });
+    progress.stage(start, if ack { "Bridge acknowledged cancellation" } else { "Cancellation unconfirmed" }, ack);
+}
+
+fn interrupt_sessions(paths: &LocalPaths, workspace: &Path, personal: bool, start: Instant, progress: &RouteProgress) {
+    let acknowledged = Service::open(paths, personal).and_then(|service| service.cancel_in(workspace)).unwrap_or(false);
+    progress.stage(
+        start,
+        if acknowledged { "OpenCode acknowledged interruption" } else { "Interruption unconfirmed" },
+        acknowledged,
+    );
 }
 
 pub(super) struct WorkerCheck<'a> {
@@ -116,6 +160,22 @@ pub(super) struct WorkerCheck<'a> {
 }
 
 pub(super) fn named_subagent(
+    paths: &LocalPaths,
+    workspace: &Path,
+    name: &str,
+    expected: &str,
+    timeout: Duration,
+    start: Instant,
+    progress: &RouteProgress,
+) -> Result<(), String> {
+    let result = run_named_subagent(paths, workspace, name, expected, timeout, start, progress);
+    if result.is_err() || progress.cancelled() {
+        interrupt_sessions(paths, workspace, true, start, progress);
+    }
+    result
+}
+
+fn run_named_subagent(
     paths: &LocalPaths,
     workspace: &Path,
     name: &str,
@@ -144,15 +204,7 @@ pub(super) fn named_subagent(
         timeout,
         || progress.cancelled(),
     );
-    // A cancelled client may have left a background session. Resolve only the controlled
-    // directory's unique session and issue a targeted interrupt where the service supports it.
     if progress.cancelled() {
-        let acknowledged = Service::open(paths, true).and_then(|service| service.cancel_in(workspace)).unwrap_or(false);
-        progress.stage(
-            start,
-            if acknowledged { "OpenCode acknowledged interruption" } else { "Interruption unconfirmed" },
-            acknowledged,
-        );
         return Err("The OpenCode test was cancelled.".into());
     }
     let output = output?;
@@ -268,18 +320,28 @@ impl Service {
     fn cancel_in(&self, workspace: &Path) -> Result<bool, String> {
         let workspace = workspace.to_str().ok_or("Unable to identify the test directory.")?;
         let sessions = self.request("/api/session", &[("directory", workspace)], false)?;
-        let targets: Vec<_> = sessions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["directory"] == workspace)
+        let sessions = sessions.as_array().ok_or("OpenCode did not return a session list.")?;
+        let normalize = |path: &str| path.strip_prefix(r"\\?\").unwrap_or(path).replace('\\', "/");
+        let directory = normalize(workspace);
+        let targets = sessions
+            .iter()
+            .filter(|v| {
+                v["directory"].as_str().is_some_and(|path| {
+                    let target = normalize(path);
+                    if cfg!(windows) {
+                        directory.eq_ignore_ascii_case(&target)
+                    } else {
+                        directory == target
+                    }
+                })
+            })
             .filter_map(|v| v["id"].as_str().filter(|id| safe_id(id)))
-            .collect();
-        if targets.len() != 1 {
-            return Ok(false);
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut acknowledged = true;
+        for id in targets {
+            acknowledged &= self.request(&format!("/api/session/{id}/interrupt"), &[], true).is_ok();
         }
-        self.request(&format!("/api/session/{}/interrupt", targets[0]), &[], true)?;
-        Ok(true)
+        Ok(acknowledged)
     }
 }
 
@@ -304,7 +366,7 @@ fn observed_reply(messages: &Value) -> Option<String> {
 
 struct Mcp {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     replies: mpsc::Receiver<Value>,
     serial: u64,
 }
@@ -351,22 +413,36 @@ impl Mcp {
                 }
             }
         });
-        Ok(Self { child, input, replies, serial: 0 })
+        Ok(Self { child, input: Some(input), replies, serial: 0 })
     }
 
     fn send(&mut self, value: &Value) -> Result<(), String> {
-        writeln!(self.input, "{value}").map_err(|_| "The Claude Workers bridge pipe closed.".into())
+        let input = self.input.as_mut().ok_or("The Claude Workers bridge pipe closed.")?;
+        writeln!(input, "{value}").map_err(|_| "The Claude Workers bridge pipe closed.".into())
     }
-    fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, String> {
+        if cancelled() {
+            return Err("Cancellation requested.".into());
+        }
         self.serial += 1;
         let id = self.serial;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         loop {
+            if cancelled() {
+                return Err("Cancellation requested.".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
-            let value = self
-                .replies
-                .recv_timeout(left)
-                .map_err(|_| "The Claude Workers bridge did not reply before the deadline.")?;
+            let value = match self.replies.recv_timeout(left.min(Duration::from_millis(150))) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(_) => return Err("The Claude Workers bridge did not reply before the deadline.".into()),
+            };
             if value["id"] != id {
                 continue;
             }
@@ -377,7 +453,17 @@ impl Mcp {
         }
     }
     fn tool(&mut self, name: &str, args: Value, deadline: Instant) -> Result<String, String> {
-        let reply = self.call("tools/call", json!({"name":name,"arguments":args}), deadline)?;
+        self.tool_until(name, args, deadline, || false)
+    }
+
+    fn tool_until(
+        &mut self,
+        name: &str,
+        args: Value,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String, String> {
+        let reply = self.call("tools/call", json!({"name":name,"arguments":args}), deadline, cancelled)?;
         if reply["isError"] == true {
             return Err(format!("The bridge reported an error during {name}. Check the worker, service and sign-in."));
         }
@@ -386,6 +472,15 @@ impl Mcp {
 }
 impl Drop for Mcp {
     fn drop(&mut self) {
+        drop(self.input.take());
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -407,7 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_final_worker_reply_ends_polling() {
+        for text in ["job_a still queued", "job_a still running", "job_a starting", "OK"] {
+            assert!(!terminal_worker_reply(text));
+        }
+        assert!(terminal_worker_reply("OK\n\n---\nstats: fixture"));
+    }
+
+    #[test]
     fn worker_test_verifies_the_job_id_over_mcp() {
+        exercise_worker("good");
+    }
+
+    #[test]
+    fn worker_error_cancels_the_owned_job_and_closes_bridge_stdin() {
+        exercise_worker("bad");
+    }
+
+    #[test]
+    fn cancelling_a_pending_worker_waits_for_bridge_acknowledgement() {
+        exercise_worker("cancel");
+    }
+
+    fn exercise_worker(mode: &str) {
         if !Command::new("node")
             .arg("--version")
             .stdout(Stdio::null())
@@ -420,10 +537,13 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let paths = LocalPaths::for_home(folder.path(), folder.path());
         let script = folder.path().join("server.mjs");
+        let trace = folder.path().join("trace");
         fs::write(&script,r#"
 import {createInterface} from "node:readline";
-import {readdirSync} from "node:fs";
+import {readdirSync,appendFileSync} from "node:fs";
 const io=createInterface({input:process.stdin});
+const [trace, mode]=process.argv.slice(2);
+let polls=0;
 for await (const line of io) {
   const {id,method,params}=JSON.parse(line);
   if (id===undefined) continue;
@@ -439,30 +559,57 @@ for await (const line of io) {
       },
       result:()=> {
         if (args.job!=="job_fixture_1-route-test") throw Error("wrong job");
-        return "OK\n\n---\nstats: fixture";
+        if (++polls===1) return args.job+" still queued";
+        if (polls===2 || mode==="cancel") return args.job+" waiting on a fixture";
+        return (mode==="bad"?"wrong answer":"OK")+"\n\n---\nstats: fixture";
+      },
+      cancel:()=> {
+        if (args.job!=="job_fixture_1-route-test") throw Error("wrong cancellation");
+        appendFileSync(trace,"cancel\n");
+        return args.job+" already done";
       }
     };
     result={content:[{type:"text",text:responses[name]()}],isError:false};
   }
   console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
 }
+appendFileSync(trace,"eof "+polls+"\n");
 "#).unwrap();
         fs::write(
             &paths.claude_code_config,
-            json!({"mcpServers":{"workers":{"command":"node","args":[script]}}}).to_string(),
+            json!({"mcpServers":{"workers":{"command":"node","args":[script,trace,mode]}}}).to_string(),
         )
         .unwrap();
         fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
         fs::write(&paths.workers, json!({"workers":{"cc-reviewer":{"runs":"claude","model":"opus"}}}).to_string())
             .unwrap();
         let draft = super::super::LocalDraft::open(paths).unwrap();
-        let report = super::super::run_test_route(
-            draft,
-            super::super::RouteTarget::Worker("cc-reviewer".into()),
-            10,
-            &RouteProgress::default(),
-        );
-        assert_eq!(report.result, Some(Ok(())));
+        let progress = RouteProgress::default();
+        let canceller = (mode == "cancel").then(|| {
+            let progress = progress.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while progress.snapshot().job.is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                progress.cancel();
+            })
+        });
+        let report =
+            super::super::run_test_route(draft, super::super::RouteTarget::Worker("cc-reviewer".into()), 10, &progress);
+        if let Some(canceller) = canceller {
+            canceller.join().unwrap();
+        }
+        let fail = mode != "good";
+        assert_eq!(report.result.as_ref().unwrap().is_ok(), !fail);
         assert_eq!(report.job.as_deref(), Some("job_fixture_1-route-test"));
+        let trace = fs::read_to_string(trace).unwrap();
+        if mode == "cancel" {
+            assert!(trace.starts_with("cancel\neof "));
+            assert!(report.result.as_ref().unwrap().as_ref().unwrap_err().contains("Cancellation"));
+        } else {
+            assert_eq!(trace, if fail { "cancel\neof 3\n" } else { "eof 3\n" });
+        }
+        assert_eq!(report.stages.iter().any(|stage| stage.name == "Bridge acknowledged cancellation"), fail);
     }
 }

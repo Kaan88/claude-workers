@@ -1,6 +1,6 @@
 use super::view::View;
-use super::{act, Action, Choice, Edit, Form, Reply, Row};
-use crate::app::{App, FieldId, Page};
+use super::{act, Action, Choice, Edit, Form, RawDestination, Reply, Row};
+use crate::app::{Act, App, FieldId, Page};
 use crate::local::{self, ContextMode, ContextSelection, FieldKind, SchemaField, WorkerService};
 use crate::ui::{self, Cell, Col, Level};
 use mdshared_ui::{
@@ -9,8 +9,15 @@ use mdshared_ui::{
     textarea::FindOptions,
 };
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 pub(super) const RAW: u16 = 2;
+pub(super) struct SchemaTreeCache {
+    revision: u64,
+    scope: SchemaScope,
+    schema: Arc<local::ConfigSchema>,
+    tree: Arc<SchemaField>,
+}
 const FIND: u16 = 3;
 const VALUE: u16 = 55;
 const BRANCH: u16 = 56;
@@ -180,8 +187,8 @@ impl App {
             v.x,
             v.y,
             &[
-                ("Reload OpenCode", Kind::Secondary, ready.then_some(Action::ReloadRuntime)),
-                ("Restart OpenCode", Kind::Secondary, ready.then_some(Action::InspectRestart)),
+                ("Reload personal OpenCode", Kind::Secondary, ready.then_some(Action::ReloadRuntime)),
+                ("Restart personal OpenCode", Kind::Secondary, ready.then_some(Action::InspectRestart)),
             ],
         );
         v.y += 44.0;
@@ -218,6 +225,58 @@ impl App {
     pub(super) fn raw_dirty(&self) -> bool {
         self.studio.raw.as_ref().is_some_and(|editor| editor.text != self.area_text(RAW))
     }
+    pub fn defer_configuration_navigation(&mut self, page: Page) -> bool {
+        self.defer_raw_navigation(page, None)
+    }
+
+    pub(super) fn defer_raw_navigation(&mut self, page: Page, action: Option<Act>) -> bool {
+        if page != self.page && self.page == Page::Configuration && self.studio.config_tab == 2 && self.raw_dirty() {
+            self.prompt_raw(RawDestination::Page(page, action));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn prompt_raw(&mut self, destination: RawDestination) {
+        self.studio.raw_destination = Some(destination);
+        self.open_form(Form::new(
+            "Unapplied Raw JSON edits",
+            Edit::RawPrompt,
+            "",
+            vec![
+                Row::Text(
+                    "Apply the Raw JSON edits to the draft, discard the raw buffer, or stay in the editor.".into(),
+                ),
+                Row::Buttons(vec![
+                    ("Apply", Action::ResolveRaw(true)),
+                    ("Discard raw edits", Action::ResolveRaw(false)),
+                ]),
+            ],
+        ));
+    }
+
+    pub(super) fn resolve_raw_prompt(&mut self, apply: bool) -> Result<(), String> {
+        let destination = self.studio.raw_destination.clone().ok_or("No Raw JSON action is pending.")?;
+        if apply {
+            self.apply_raw()?;
+        } else {
+            self.refresh_raw();
+        }
+        self.close_studio_dialog();
+        match destination {
+            RawDestination::Page(page, action) => {
+                self.show(page);
+                if let Some(action) = action {
+                    self.activate(action);
+                }
+            }
+            RawDestination::Tab(tab) => self.configuration_action(Action::ConfigTab(tab))?,
+            RawDestination::Save => self.save_action(Action::ReviewSave)?,
+        }
+        Ok(())
+    }
+
     pub(super) fn local_dirty(&self) -> bool {
         self.raw_dirty()
             || self.studio.draft.as_ref().is_some_and(|d| {
@@ -248,15 +307,26 @@ impl App {
         self.studio.raw_message = None;
     }
 
-    fn schema_tree(&self) -> Option<SchemaField> {
+    fn schema_tree(&self) -> Option<Arc<SchemaField>> {
         let schema = self.studio.schema.as_ref()?;
+        let draft = self.studio.draft.as_ref()?;
         let scope = &self.studio.schema_scope;
-        let (schema_path, label, _) = scope.details();
-        if *scope == SchemaScope::Global {
-            Some(schema.all_settings_fields(self.config()))
-        } else {
-            schema.fields(schema_path, self.config().pointer(&scope.base())?, label)
+        let mut cache = self.studio.schema_tree_cache.borrow_mut();
+        let revision = draft.opencode_revision();
+        if let Some(entry) = cache
+            .as_ref()
+            .filter(|entry| entry.revision == revision && &entry.scope == scope && Arc::ptr_eq(&entry.schema, schema))
+        {
+            return Some(entry.tree.clone());
         }
+        let (schema_path, label, _) = scope.details();
+        let tree = Arc::new(if *scope == SchemaScope::Global {
+            schema.all_settings_fields(draft.opencode())
+        } else {
+            schema.fields(schema_path, draft.opencode().pointer(&scope.base())?, label)?
+        });
+        *cache = Some(SchemaTreeCache { revision, scope: scope.clone(), schema: schema.clone(), tree: tree.clone() });
+        Some(tree)
     }
 
     fn paint_schema(&self, v: &mut View) {
@@ -341,11 +411,9 @@ impl App {
         let branch = matches!(a, Action::SchemaBranch(_));
         match a {
             Action::ConfigTab(tab) => {
-                if tab != 2 && self.studio.config_tab == 2 {
-                    self.apply_raw().inspect_err(|err| {
-                        self.studio.raw_message = Some(err.clone());
-                        self.studio.raw_error = true;
-                    })?;
+                if tab != 2 && self.studio.config_tab == 2 && self.raw_dirty() {
+                    self.prompt_raw(RawDestination::Tab(tab));
+                    return Ok(());
                 }
                 if tab == 2 && !self.raw_dirty() {
                     self.refresh_raw();
@@ -587,10 +655,11 @@ impl App {
         }
         self.begin_form();
         self.open_form(Form::new(
-            "Restart OpenCode",
+            "Restart personal OpenCode",
             Edit::Restart,
-            "Restart OpenCode",
+            "Restart personal OpenCode",
             vec![
+                Row::Text("Target profile · Personal OpenCode".into()),
                 Row::Text(format!("Active sessions · {}", active.map_or("Unknown".into(), |n| n.to_string()))),
                 Row::Text(local::restart_warning(active)),
             ],
@@ -604,9 +673,31 @@ fn node_at<'a>(tree: &'a SchemaField, path: &str) -> Option<&'a SchemaField> {
     }
     tree.children.iter().filter(|child| path.starts_with(&child.path)).find_map(|child| node_at(child, path))
 }
+
 fn scalar_label(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 fn parse_json(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| format!("Invalid JSON at line {}, column {}.", e.line(), e.column()))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn schema_tree_is_cached_only_for_the_current_revision_and_schema() {
+        let home = tempfile::tempdir().unwrap();
+        let draft = local::LocalDraft::open(local::LocalPaths::for_home(home.path(), home.path())).unwrap();
+        let mut app = App::new(home.path().join("operator.conf"), mdshared_ui::theme::LIGHT, std::time::Instant::now());
+        app.studio.draft = Some(draft);
+        app.studio.schema = Some(Arc::new(local::ConfigSchema::bundled().unwrap()));
+        let first = app.schema_tree().unwrap();
+        assert!(Arc::ptr_eq(&first, &app.schema_tree().unwrap()));
+        app.draft_mut().unwrap().opencode_mut()["compaction"] = json!({"auto":true});
+        let second = app.schema_tree().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        app.studio.schema = Some(Arc::new(local::ConfigSchema::bundled().unwrap()));
+        assert!(!Arc::ptr_eq(&second, &app.schema_tree().unwrap()));
+    }
 }

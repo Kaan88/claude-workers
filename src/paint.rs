@@ -576,14 +576,7 @@ impl App {
                 p.text(Face::Mono, 12.5, bx.x + 10.0, bx.cy(), key, pal.text, bx.w - 20.0);
                 let label = if *revealed { "Hide" } else { "Reveal" };
                 let reveal = ui.button(p, x, y + 42.0, label, Kind::Secondary, Some(Act::RevealSecret));
-                ui.button(
-                    p,
-                    reveal.right() + 8.0,
-                    y + 42.0,
-                    "Copy",
-                    Kind::Primary,
-                    revealed.then_some(Act::CopySecret),
-                );
+                ui.button(p, reveal.right() + 8.0, y + 42.0, "Copy", Kind::Primary, Some(Act::CopySecret));
                 y += 76.0;
                 let said = match copied {
                     None => String::new(),

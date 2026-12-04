@@ -74,8 +74,12 @@ fn wait_for_opencode(
 }
 
 pub fn opencode_reload(paths: &LocalPaths) -> Result<String, String> {
-    let text = studio_opencode(paths, &["reload"], 20)?;
-    Ok(if text.is_empty() { "Configuration reloaded".into() } else { text })
+    let _guard = OPENCODE_MUTATION.lock().map_err(|_| "The OpenCode operation was interrupted.")?;
+    let exe = opencode_executable(paths)?;
+    match service_command(&exe, &["reload"])? {
+        CommandOutcome::Success => Ok("Personal OpenCode configuration reloaded".into()),
+        CommandOutcome::Failed => Err("Personal OpenCode reload failed.".into()),
+    }
 }
 
 // How many OpenCode sessions are working right now: a restart interrupts them, so the window asks first.
@@ -93,17 +97,45 @@ fn active_count(text: &str) -> Option<usize> {
 // Stops the background service and starts a fresh one: for what a reload does not reach (plugins, MCP
 // servers, providers, a service that failed at boot). If the restart itself fails, stop and start apart.
 pub fn opencode_restart(paths: &LocalPaths) -> Result<String, String> {
-    restart_with(|args, secs| studio_opencode(paths, args, secs))
+    let _guard = OPENCODE_MUTATION.lock().map_err(|_| "The OpenCode operation was interrupted.")?;
+    let exe = opencode_executable(paths)?;
+    restart_with(|args| service_command(&exe, args), || studio_opencode(paths, &["api", "session.active"], 60))
 }
 
-fn restart_with(mut run: impl FnMut(&'static [&'static str], u64) -> Result<String, String>) -> Result<String, String> {
-    if run(&["service", "restart"], 60).is_err() {
-        let _ = run(&["service", "stop"], 30);
-        run(&["service", "start"], 60)?;
+static OPENCODE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(PartialEq)]
+enum CommandOutcome {
+    Success,
+    Failed,
+}
+
+fn service_command(exe: &Path, args: &[&str]) -> Result<CommandOutcome, String> {
+    let mut command = Command::new(exe);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
     }
-    // Unlike the crate's restart_service, Studio treats any successful exit as an answer.
-    run(&["api", "session.active"], 60).map_err(|e| format!("OpenCode restarted but does not answer: {e}"))?;
-    Ok("OpenCode restarted".into())
+    let status = command
+        .status()
+        .map_err(|e| format!("Couldn't confirm that personal OpenCode {} exited: {e}", args.join(" ")))?;
+    Ok(if status.success() { CommandOutcome::Success } else { CommandOutcome::Failed })
+}
+
+fn restart_with(
+    mut run: impl FnMut(&[&str]) -> Result<CommandOutcome, String>,
+    probe: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    if run(&["service", "restart"])? == CommandOutcome::Failed {
+        run(&["service", "stop"])?;
+        if run(&["service", "start"])? == CommandOutcome::Failed {
+            return Err("Personal OpenCode did not start.".into());
+        }
+    }
+    probe().map_err(|e| format!("Personal OpenCode restarted but does not answer: {e}"))?;
+    Ok("Personal OpenCode restarted".into())
 }
 
 // Every model OpenCode knows (cloud and local) with its effort variants: feeds the model pickers.
@@ -246,23 +278,18 @@ pub fn bridge_status(paths: &LocalPaths, check_latest: bool) -> BridgeStatus {
 pub fn bridge_install() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let command = bridge_setup_command();
-        Command::new("cmd")
-            .args([
-                "/c",
-                "start",
-                "Claude Workers setup",
-                "powershell",
-                "-NoExit",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                command.as_str(),
-            ])
-            .spawn()
-            .map(|_| "A terminal window is running the setup. When it finishes, press Check again.".to_string())
-            .map_err(|e| format!("Could not open a terminal: {e}"))
+        use std::os::windows::process::CommandExt;
+        let command = format!("$ErrorActionPreference='Stop'; {}", bridge_setup_command());
+        let status = Command::new("powershell.exe")
+            .creation_flags(0x10)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command.as_str()])
+            .status()
+            .map_err(|e| format!("Could not run bridge setup: {e}"))?;
+        if status.success() {
+            Ok("Bridge setup finished. Restart Claude Desktop and start a new Claude Code session.".into())
+        } else {
+            Err(format!("Bridge setup ended with {status}."))
+        }
     }
     #[cfg(not(windows))]
     {
@@ -420,6 +447,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restart_falls_back_only_after_a_confirmed_failed_exit() {
+        let mut calls = Vec::new();
+        assert!(restart_with(
+            |args| {
+                calls.push(args.join(" "));
+                Err("restart exit unknown".into())
+            },
+            || panic!("Unknown exit must stop the sequence")
+        )
+        .is_err());
+        assert_eq!(calls, ["service restart"]);
+        calls.clear();
+        restart_with(
+            |args| {
+                calls.push(args.join(" "));
+                Ok(if args[1] == "restart" { CommandOutcome::Failed } else { CommandOutcome::Success })
+            },
+            || Ok(String::new()),
+        )
+        .unwrap();
+        assert_eq!(calls, ["service restart", "service stop", "service start"]);
+    }
+
+    #[test]
     fn helper_contract_accepts_only_three_absolute_profile_paths() {
         let dir = tempfile::tempdir().unwrap();
         let mut value = serde_json::json!({
@@ -474,45 +525,35 @@ mod tests {
     #[test]
     fn restart_accepts_a_non_json_answer_and_only_falls_back_if_restart_fails() {
         let mut calls = Vec::new();
-        let result = restart_with(|args, secs| {
-            calls.push((args.join(" "), secs));
-            Ok("not JSON".into())
-        });
-        assert_eq!(result, Ok("OpenCode restarted".into()));
-        assert_eq!(calls, [("service restart".to_owned(), 60), ("api session.active".to_owned(), 60)]);
+        let result = restart_with(
+            |args| {
+                calls.push(args.join(" "));
+                Ok(CommandOutcome::Success)
+            },
+            || Ok("not JSON".into()),
+        );
+        assert_eq!(result, Ok("Personal OpenCode restarted".into()));
+        assert_eq!(calls, ["service restart"]);
     }
 
     #[test]
     fn restart_ignores_stop_errors_and_reports_a_failed_probe() {
         let mut calls = Vec::new();
-        let result = restart_with(|args, secs| {
-            calls.push((args.join(" "), secs));
-            match args {
-                ["service", "start"] => Ok(String::new()),
-                ["api", "session.active"] => Err("probe failed".into()),
-                _ => Err("service command failed".into()),
-            }
-        });
-        assert_eq!(result, Err("OpenCode restarted but does not answer: probe failed".into()));
-        assert_eq!(
-            calls,
-            [
-                ("service restart".to_owned(), 60),
-                ("service stop".to_owned(), 30),
-                ("service start".to_owned(), 60),
-                ("api session.active".to_owned(), 60),
-            ]
+        let result = restart_with(
+            |args| {
+                calls.push(args.join(" "));
+                Ok(if args[1] == "start" { CommandOutcome::Success } else { CommandOutcome::Failed })
+            },
+            || Err("probe failed".into()),
         );
+        assert_eq!(result, Err("Personal OpenCode restarted but does not answer: probe failed".into()));
+        assert_eq!(calls, ["service restart", "service stop", "service start"]);
     }
 
     #[test]
     fn failed_start_is_reported_without_probing() {
-        let result = restart_with(|args, _| match args {
-            ["service", "start"] => Err("start failed".into()),
-            ["service", "restart" | "stop"] => Err("restart or stop failed".into()),
-            _ => panic!("must not probe after a failed start"),
-        });
-        assert_eq!(result, Err("start failed".into()));
+        let result = restart_with(|_| Ok(CommandOutcome::Failed), || panic!("must not probe after a failed start"));
+        assert_eq!(result, Err("Personal OpenCode did not start.".into()));
     }
 
     #[test]

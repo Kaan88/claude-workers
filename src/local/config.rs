@@ -705,7 +705,7 @@ pub fn set_skip_magic(agent: &mut Value, on: bool) {
 
 pub fn restart_warning(active: Option<usize>) -> String {
     match active {
-        None => "The OpenCode service is not answering. Restarting starts a fresh one.".into(),
+        None => "The OpenCode service is not answering. The active session count is unknown, and a restart may interrupt work.".into(),
         Some(0) => "No session is working right now. The service stops and starts again; plugins, MCP servers and providers are started anew.".into(),
         Some(n) => format!("{n} session{} working right now and will be interrupted. Jobs started through the bridge are picked up again afterwards; anything else has to be continued by hand.", if n == 1 { " is" } else { "s are" }),
     }

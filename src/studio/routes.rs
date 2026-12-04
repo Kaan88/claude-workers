@@ -222,6 +222,13 @@ impl App {
         let passed = matches!(report.result, Some(Ok(())));
         self.studio.route.progress = None;
         self.studio.route.report = Some(report);
+        if std::mem::take(&mut self.studio.exit_after_route) {
+            self.studio.suspended_form = None;
+            self.studio.suspended_picker = None;
+            self.close_studio_dialog();
+            self.studio.exit_ready = self.request_local_exit();
+            return;
+        }
         if matches!(self.studio.form.as_ref().map(|f| &f.edit), Some(Edit::TestRoute)) {
             self.refresh_route_form();
         } else {
@@ -265,5 +272,12 @@ impl App {
     pub fn test_route_fixture(&mut self, target: RouteTarget, report: RouteReport) {
         self.open_route_test(Some(target));
         self.route_done(report);
+    }
+
+    #[doc(hidden)]
+    pub fn running_route_fixture(&mut self, target: RouteTarget) {
+        self.open_route_test(Some(target));
+        self.studio.route.progress = Some(RouteProgress::default());
+        self.refresh_route_form();
     }
 }

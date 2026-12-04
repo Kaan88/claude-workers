@@ -28,18 +28,21 @@ pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
+    ProviderProbe(String, Value, local::BackendProbe, std::time::SystemTime),
     Active(Option<usize>),
     Runtime(Result<String, String>, bool),
     Schema(Result<Arc<ConfigSchema>, String>),
     Auth(Result<local::WorkerAuthStatus, String>),
     AuthChanged(Result<(), String>, bool),
     Bridge(local::BridgeStatus),
-    SetupBridge(Result<String, String>),
+    SetupBridge(Result<String, String>, Result<LocalDraft, String>),
     Disk(u64, Result<Option<LocalDraft>, String>),
     Preflight(u64, Result<(), local::SaveError>),
     Saved(LocalDraft, Result<local::SaveReport, local::SaveError>),
     Discarded(Result<LocalDraft, String>),
     ConnectKeys(u64, Result<model_gateway::panel::KeyList, String>),
+    ConnectionReceipt(u64, Option<local::ConnectionReceipt>),
+    UndoPreview(Result<Vec<local::FieldDifference>, String>),
     Connected(Result<(LocalDraft, local::ConnectOutcome), local::ConnectFailure>),
     ConnectionUndone(Result<(LocalDraft, Option<String>), String>),
     Route(local::RouteReport),
@@ -56,6 +59,7 @@ pub enum Action {
     Connect,
     ConnectBack,
     ConnectDiff,
+    ReplaceCredential,
     UndoConnect,
     ConnectAll(bool),
     Load,
@@ -65,6 +69,9 @@ pub enum Action {
     CompareDisk,
     ExitSave,
     ExitDiscard,
+    ExitTest,
+    ExitForm,
+    ResolveRaw(bool),
     DefaultModel,
     DefaultAgent,
     Agent(Option<String>, Option<String>),
@@ -210,6 +217,8 @@ enum Edit {
     AuthKey(String),
     AuthTerminal(String, bool),
     BridgeSetup,
+    ExitPrompt,
+    RawPrompt,
 }
 
 struct Form {
@@ -223,6 +232,7 @@ struct Form {
     flags: BTreeSet<u16>,
     error: Option<String>,
     scroll: f32,
+    modified: bool,
 }
 
 impl Form {
@@ -238,12 +248,41 @@ impl Form {
             flags: BTreeSet::new(),
             error: None,
             scroll: 0.0,
+            modified: false,
         }
     }
 
     fn flag(&self, n: u16) -> bool {
         self.flags.contains(&n)
     }
+
+    fn confirmation(&self) -> bool {
+        matches!(
+            self.edit,
+            Edit::UndoConnect
+                | Edit::ReviewSave
+                | Edit::UndoPartialSave
+                | Edit::DiscardDraft
+                | Edit::Rebase
+                | Edit::Delete(..)
+                | Edit::DeleteAgent(_)
+                | Edit::DeleteWorker(_)
+                | Edit::SchemaRemove(_)
+                | Edit::Restart
+                | Edit::AuthTerminal(_, true)
+                | Edit::BridgeSetup
+                | Edit::Twin(..)
+                | Edit::ExitPrompt
+                | Edit::RawPrompt
+        ) || matches!(self.rows.first(), Some(Row::Steps(3)))
+    }
+}
+
+#[derive(Clone)]
+enum RawDestination {
+    Page(Page, Option<Act>),
+    Tab(usize),
+    Save,
 }
 
 const FILTER: u16 = 0;
@@ -263,6 +302,7 @@ pub struct Studio {
     pub worker: Option<String>,
     pub config_tab: usize,
     schema_scope: SchemaScope,
+    schema_tree_cache: std::cell::RefCell<Option<configuration::SchemaTreeCache>>,
     schema_path: String,
     raw: Option<local::RawConfig>,
     raw_message: Option<String>,
@@ -284,7 +324,9 @@ pub struct Studio {
     error: Option<String>,
     tasks: Vec<Task>,
     collapsed: BTreeSet<String>,
-    discoveries: BTreeMap<String, (Value, Result<usize, String>)>,
+    discoveries: BTreeMap<String, models::ProviderObservation>,
+    probing: BTreeSet<String>,
+    fixture_no_probes: bool,
     discovering: BTreeSet<String>,
     sync: Option<SyncPlan>,
     form: Option<Form>,
@@ -307,6 +349,10 @@ pub struct Studio {
     compare_pending: bool,
     external_error: Option<String>,
     exit_after_save: bool,
+    exit_after_route: bool,
+    suspended_form: Option<Form>,
+    suspended_picker: Option<Picker>,
+    raw_destination: Option<RawDestination>,
     exit_ready: bool,
 }
 
@@ -320,8 +366,12 @@ impl App {
     }
 
     pub fn load_studio_page(&mut self) {
-        if !is_local_page(self.page) {
+        if !is_local_page(self.page) || self.studio.bridge_started {
             return;
+        }
+        if self.page == Page::Models {
+            self.probe_providers();
+            self.load_connection_receipt();
         }
         if self.studio.draft.is_none() && !self.studio.opening && self.studio.error.is_none() {
             self.open_local();
@@ -362,6 +412,10 @@ impl App {
                         self.studio.draft = Some(draft);
                         self.studio.schema = Some(schema);
                         self.studio.unmigrated = unmigrated;
+                        if self.page == Page::Models {
+                            self.probe_providers();
+                            self.load_connection_receipt();
+                        }
                         if std::mem::take(&mut self.studio.route_pending) {
                             self.open_route_test(None);
                         }
@@ -374,6 +428,7 @@ impl App {
                 Err(err) => self.studio.catalog_error = Some(err),
             },
             Reply::Discovery(id, provider, result, twin) => self.discovery_done(id, provider, result, twin),
+            Reply::ProviderProbe(id, provider, status, at) => self.provider_probe_done(id, provider, status, at),
             Reply::Active(active) => self.runtime_active(active),
             Reply::Runtime(result, restart) => {
                 self.studio.runtime_busy = false;
@@ -428,16 +483,16 @@ impl App {
             Reply::Saved(draft, result) => self.save_done(draft, result),
             Reply::Discarded(result) => self.discard_done(result),
             Reply::ConnectKeys(generation, result) => self.connect_keys_done(generation, result),
+            Reply::ConnectionReceipt(generation, receipt) => {
+                if generation == self.gen && !self.studio.save_busy {
+                    self.studio.wizard.receipt = receipt;
+                }
+            }
+            Reply::UndoPreview(result) => self.connection_undo_preview(result),
             Reply::Connected(result) => self.connected(result),
             Reply::ConnectionUndone(result) => self.connection_undone(result),
             Reply::Route(report) => self.route_done(report),
-            Reply::SetupBridge(result) => match result {
-                Ok(message) => {
-                    self.studio.bridge_started = true;
-                    self.toast(message, Level::Good);
-                }
-                Err(error) => self.toast(error, Level::Bad),
-            },
+            Reply::SetupBridge(result, latest) => self.setup_bridge_done(result, latest),
         }
     }
 
@@ -471,11 +526,12 @@ impl App {
     }
 
     fn open_form(&mut self, form: Form) {
+        let confirmation = form.confirmation();
         self.studio.form = Some(form);
         self.studio.picker = None;
         self.show_dialog(Dialog::Local);
         self.focus = None;
-        self.studio.keyboard = None;
+        self.studio.keyboard = confirmation.then(|| act(Action::Back));
     }
 
     fn begin_form(&mut self) {
@@ -485,9 +541,21 @@ impl App {
     }
 
     pub fn close_studio_dialog(&mut self) {
-        if self.studio.save_busy {
+        if self.studio.save_busy || self.studio.exit_after_route {
             return;
         }
+        if self.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::ExitPrompt))
+            && self.studio.suspended_form.is_some()
+        {
+            self.studio.form = self.studio.suspended_form.take();
+            self.studio.picker = self.studio.suspended_picker.take();
+            self.studio.keyboard = None;
+            if self.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::TestRoute)) {
+                self.refresh_route_form();
+            }
+            return;
+        }
+        self.studio.raw_destination = None;
         if self.studio.picker.take().is_some() && self.studio.form.is_some() {
             self.focus = None;
             self.studio.keyboard = None;
@@ -556,17 +624,45 @@ impl App {
     }
 
     pub fn studio_action(&mut self, action: Action) {
+        if self.studio.bridge_started {
+            return;
+        }
         let result = match action {
             action @ (Action::Connect
             | Action::ConnectBack
             | Action::ConnectAll(_)
             | Action::ConnectDiff
+            | Action::ReplaceCredential
             | Action::UndoConnect) => self.connection_action(action),
             action @ (Action::ReviewSave | Action::DiscardDraft | Action::CompareDisk | Action::UndoPartialSave) => {
                 self.save_action(action)
             }
             Action::ExitSave => self.review_for_exit(true),
             Action::ExitDiscard => self.review_for_exit(false),
+            Action::ExitTest => {
+                if let Some(progress) = &self.studio.route.progress {
+                    self.studio.exit_after_route = true;
+                    progress.cancel();
+                    if let Some(form) = &mut self.studio.form {
+                        form.rows =
+                            vec![Row::Text("Waiting for the route test to clean up its jobs and sessions…".into())];
+                    }
+                } else {
+                    self.studio.suspended_form = None;
+                    self.studio.suspended_picker = None;
+                    self.close_studio_dialog();
+                    self.studio.exit_ready = self.request_local_exit();
+                }
+                Ok(())
+            }
+            Action::ExitForm => {
+                self.studio.suspended_form = None;
+                self.studio.suspended_picker = None;
+                self.close_studio_dialog();
+                self.studio.exit_ready = self.request_local_exit();
+                Ok(())
+            }
+            Action::ResolveRaw(apply) => self.resolve_raw_prompt(apply),
             Action::Load => {
                 self.open_local();
                 Ok(())
@@ -612,6 +708,7 @@ impl App {
             Action::Pick(i) => self.pick_studio(i),
             Action::Toggle(n) => {
                 if let Some(form) = &mut self.studio.form {
+                    form.modified = true;
                     if !form.flags.remove(&n) {
                         form.flags.insert(n);
                     }
@@ -622,6 +719,7 @@ impl App {
             }
             Action::Mark(i) => {
                 if let Some(form) = &mut self.studio.form {
+                    form.modified = true;
                     if !form.marked.remove(&i) {
                         form.marked.insert(i);
                     }
@@ -631,6 +729,7 @@ impl App {
             }
             Action::MarkAll(on) => {
                 if let Some(form) = &mut self.studio.form {
+                    form.modified = true;
                     form.marked = form
                         .rows
                         .iter()
@@ -733,6 +832,7 @@ impl App {
             }
             PickTarget::Field(n) => {
                 self.set_field_text(FieldId::Studio(n), &choice.value);
+                self.local_field_edited(FieldId::Studio(n));
                 self.model_form_choice(n, &choice.value);
                 self.worker_form_choice(n);
                 self.route_form_choice(n, &choice.value);
@@ -773,10 +873,7 @@ impl App {
             Edit::Worker(_) | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
-            Edit::BridgeSetup => {
-                self.submit_bridge_form();
-                Ok(())
-            }
+            Edit::BridgeSetup => self.submit_bridge_form(),
             _ => self.submit_model_form(&form),
         };
         match result {
@@ -793,11 +890,18 @@ impl App {
         Ok(())
     }
 
-    pub fn local_key(&mut self, key: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+    pub fn local_key(&mut self, key: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods, repeat: bool) -> bool {
         use mdshared_ui::keys::KeyName::*;
         let modal = matches!(self.dialog, Some(Dialog::Local));
         if self.find.is_some() || !modal && (self.dialog.is_some() || !is_local_page(self.page)) {
             return false;
+        }
+        if modal
+            && self.studio.picker.is_none()
+            && self.studio.form.as_ref().is_some_and(Form::confirmation)
+            && (*key == Enter || *key == Space && repeat)
+        {
+            return true;
         }
         let current = self
             .studio
@@ -846,11 +950,23 @@ impl App {
                 self.scroll_studio_dialog(if *key == PageUp { amount } else { -amount });
                 true
             }
-            Escape if modal && self.studio.route.progress.is_some() => {
+            Escape
+                if modal
+                    && self.studio.route.progress.is_some()
+                    && self.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::TestRoute)) =>
+            {
                 self.studio_action(Action::CancelRoute);
                 true
             }
             _ => false,
+        }
+    }
+
+    pub fn local_field_edited(&mut self, id: FieldId) {
+        if matches!(id, FieldId::Studio(n) if n >= FIRST_FORM_FIELD) {
+            if let Some(form) = &mut self.studio.form {
+                form.modified = true;
+            }
         }
     }
 
@@ -915,6 +1031,9 @@ impl App {
         if let Some(&page) = Page::ALL.get(id) {
             self.show(page);
         } else if let Some((page, action)) = self.studio.find_actions.get(id - Page::ALL.len()).cloned() {
+            if self.defer_raw_navigation(page, action.clone()) {
+                return;
+            }
             self.show(page);
             if let Some(action) = action {
                 self.activate(action);
@@ -948,4 +1067,92 @@ fn matches_filter(filter: &str, values: &[&str]) -> bool {
 
 fn optional(value: String) -> Option<Value> {
     (!value.is_empty()).then(|| json!(value))
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    use mdshared_ui::{
+        keys::{KeyName, Mods},
+        theme::LIGHT,
+    };
+    use std::time::Instant;
+
+    fn app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(dir.path(), dir.path());
+        let mut app = App::new(dir.path().join("operator.conf"), LIGHT, Instant::now());
+        app.use_local_page_fixtures();
+        app.studio.schema = Some(Arc::new(ConfigSchema::bundled().unwrap()));
+        app.studio.draft = Some(LocalDraft::open(paths).unwrap());
+        (dir, app)
+    }
+
+    #[test]
+    fn local_confirmations_focus_cancel_and_ignore_enter_even_after_focus_moves() {
+        let (_dir, mut app) = app();
+        for edit in [
+            Edit::BridgeSetup,
+            Edit::Restart,
+            Edit::AuthTerminal("fixture".into(), true),
+            Edit::UndoConnect,
+            Edit::UndoPartialSave,
+        ] {
+            app.open_form(Form::new("Review", edit, "Apply", vec![]));
+            assert_eq!(app.studio.keyboard, Some(act(Action::Back)));
+            app.studio.keyboard = Some(act(Action::Submit));
+            for repeat in [false, true] {
+                assert!(app.local_key(&KeyName::Enter, Mods::default(), repeat));
+                assert!(app.studio.form.is_some());
+                assert!(app.take_local_jobs().is_empty());
+            }
+            assert!(app.local_key(&KeyName::Space, Mods::default(), true));
+            app.close_studio_dialog();
+        }
+    }
+
+    #[test]
+    fn raw_navigation_and_save_can_discard_only_the_buffer_and_close_preserves_modified_forms() {
+        let (_dir, mut app) = app();
+        app.page = Page::Configuration;
+        app.studio_action(Action::ConfigTab(2));
+        app.form_area(configuration::RAW, "invalid fixture JSON");
+        app.show(Page::Workers);
+        assert_eq!(app.page, Page::Configuration);
+        assert!(app.resolve_raw_prompt(true).is_err());
+        app.close_studio_dialog();
+        assert!(app.raw_dirty());
+        app.studio.draft.as_mut().unwrap().opencode_mut()["compaction"] = json!({"auto":false});
+        app.studio_action(Action::ReviewSave);
+        app.resolve_raw_prompt(false).unwrap();
+        assert!(!app.raw_dirty());
+        assert!(app.studio.draft.as_ref().unwrap().is_changed(local::LocalFile::OpenCode));
+        assert!(app.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::ReviewSave)));
+        app.close_studio_dialog();
+        app.studio_action(Action::Provider(None));
+        app.local_field_edited(FieldId::Studio(FIRST_FORM_FIELD));
+        assert!(!app.request_local_exit());
+        assert!(app.studio.suspended_form.as_ref().is_some_and(|form| form.modified));
+        app.close_studio_dialog();
+        assert!(app.studio.form.as_ref().is_some_and(|form| form.modified));
+    }
+
+    #[test]
+    fn exit_waits_for_route_cancellation_and_cleanup_reply() {
+        let (_dir, mut app) = app();
+        let progress = local::RouteProgress::default();
+        app.studio.route.progress = Some(progress.clone());
+        app.open_form(Form::new("Test route", Edit::TestRoute, "", vec![]));
+        assert!(!app.request_local_exit());
+        assert!(!progress.cancelled());
+        assert!(!app.local_key(&KeyName::Escape, Mods::default(), false));
+        app.close_studio_dialog();
+        assert!(!progress.cancelled());
+        assert!(!app.request_local_exit());
+        app.studio_action(Action::ExitTest);
+        assert!(progress.cancelled());
+        assert!(!app.take_local_exit());
+        app.local_done(Reply::Route(local::RouteReport::default()));
+        assert!(app.take_local_exit());
+    }
 }

@@ -86,8 +86,8 @@ impl RouteProgress {
     }
 }
 
-pub fn test_directory(paths: &LocalPaths) -> PathBuf {
-    paths.settings_dir.join("tests")
+pub fn test_directory(_paths: &LocalPaths) -> PathBuf {
+    std::env::temp_dir()
 }
 
 pub fn route_expected(
@@ -201,8 +201,26 @@ fn run(
 }
 
 fn with_workspace(paths: &LocalPaths, run: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let root = test_directory(paths);
-    std::fs::create_dir_all(&root).map_err(|e| format!("Could not create the test directory: {e}"))?;
+    with_workspace_at(paths, &test_directory(paths), run)
+}
+
+fn with_workspace_at(
+    paths: &LocalPaths,
+    root: &Path,
+    run: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    paths.check_migrated()?;
+    let root = root.canonicalize().map_err(|e| format!("Could not locate the system temporary directory: {e}"))?;
+    for tree in [
+        paths.settings_dir.clone(),
+        paths.home().join(".config/claude-workers"),
+        paths.home().join(".config/opencode-bridge"),
+    ] {
+        let tree = tree.canonicalize().unwrap_or(tree);
+        if root.starts_with(&tree) {
+            return Err("The system temporary directory must be outside the bridge configuration trees.".into());
+        }
+    }
     let dir = tempfile::Builder::new()
         .prefix("route-")
         .tempdir_in(&root)
@@ -225,7 +243,10 @@ fn gateway_test(
     if url.query().is_some() || url.fragment().is_some() {
         return Err("Remove the query or fragment from the provider URL before testing.".into());
     }
-    let bearer = super::discovery::resolve_provider_key(p["settings"]["apiKey"].as_str().unwrap_or(""))?;
+    let bearer = super::discovery::resolve_provider_origin_key(
+        endpoint,
+        p["settings"]["apiKey"].as_str().or_else(|| p["apiKey"].as_str()).unwrap_or(""),
+    )?;
     let base = url.path().trim_end_matches('/').to_owned();
     let list = if base.ends_with("/v1") && !bearer.is_empty() {
         super::gateway_listing(endpoint, bearer.trim())?
@@ -345,6 +366,29 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn workspace_checks_migration_and_uses_disposable_system_temp() {
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(fixture.path(), fixture.path());
+        let legacy = fixture.path().join(".config/opencode-bridge");
+        let temp = fixture.path().join("scratch");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir(&temp).unwrap();
+        assert!(with_workspace_at(&paths, &temp, |_| panic!("migrated first")).is_err());
+        assert_eq!(temp.read_dir().unwrap().count(), 0);
+        std::fs::create_dir(&paths.settings_dir).unwrap();
+        for tree in [&legacy, &paths.settings_dir] {
+            assert!(with_workspace_at(&paths, tree, |_| panic!("outside config")).is_err());
+        }
+        with_workspace_at(&paths, &temp, |workspace| {
+            assert_eq!(workspace.parent(), Some(temp.canonicalize().unwrap().as_path()));
+            assert_eq!(workspace.read_dir().unwrap().count(), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(temp.read_dir().unwrap().count(), 0);
+    }
 
     #[test]
     fn gateway_route_checks_membership_and_sends_one_bounded_prompt() {

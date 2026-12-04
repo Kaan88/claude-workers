@@ -13,7 +13,7 @@ impl App {
         let check = (!self.studio.bridge_busy).then_some(Action::CheckBridge);
         let state = self.studio.bridge.as_ref();
         let subtitle = if self.studio.bridge_started {
-            "Setup started · check again after the terminal finishes"
+            "Setup is running in a terminal"
         } else {
             match state {
                 Some(b) if b.installed => "Installed · workers",
@@ -86,7 +86,11 @@ impl App {
         let y = v.y + 14.0;
         let x = v.right_buttons(
             y + if narrow { 35.0 } else { 0.0 },
-            &[(&label, if b.installed { Kind::Secondary } else { Kind::Primary }, Some(Action::BridgeSetup))],
+            &[(
+                &label,
+                if b.installed { Kind::Secondary } else { Kind::Primary },
+                (!self.studio.bridge_started).then_some(Action::BridgeSetup),
+            )],
         );
         v.p.text(
             Face::Mono,
@@ -138,10 +142,11 @@ impl App {
         match a {
             Action::CheckBridge => self.check_bridge(),
             Action::BridgeSetup => {
+                self.can_setup_bridge()?;
                 let b = self.studio.bridge.as_ref().ok_or("Check the bridge installation first.")?;
                 let mut rows=vec![Row::Text(format!("Setup source · {}",local::bridge_setup_source())),
                     Row::Text(format!("Installation folder · {}",b.dir.display())),
-                    Row::Text("The terminal installs missing dependencies and registers workers with Claude Code and Claude Desktop.".into()),
+                    Row::Text("Setup edits ~/.config/opencode/opencode.json. It backs up the file and adds or updates the deepseek-flash agent. It may run one short DeepSeek test request.".into()),
                     Row::Text("After setup finishes, restart Claude Desktop and start a new Claude Code session.".into())];
                 if let Some(path) = &b.unmigrated {
                     rows.push(Row::Text(format!("Setup migrates {} when earlier jobs have finished.", path.display())));
@@ -155,14 +160,93 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn submit_bridge_form(&mut self) {
-        self.studio.tasks.push(Box::new(|| Reply::SetupBridge(local::bridge_install())));
+    fn can_setup_bridge(&self) -> Result<(), String> {
+        if self.local_dirty() || self.studio.save_busy || self.studio.bridge_started {
+            return Err("Save or discard local changes before starting bridge setup.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_bridge_form(&mut self) -> Result<(), String> {
+        self.can_setup_bridge()?;
+        let stamp = self.studio.draft.as_ref().ok_or("Load the local configuration first.")?.disk_stamp();
+        self.studio.bridge_started = true;
+        self.studio.save_busy = true;
+        self.studio.tasks.push(Box::new(move || bridge_setup_with(stamp, local::bridge_install)));
+        Ok(())
+    }
+
+    pub(super) fn setup_bridge_done(
+        &mut self,
+        result: Result<String, String>,
+        latest: Result<local::LocalDraft, String>,
+    ) {
+        self.studio.save_busy = false;
+        self.studio.bridge_started = false;
+        self.close_studio_dialog();
+        self.disk_done(self.studio.disk_gen, latest.map(Some));
+        if let Some(latest) = self.studio.external.take() {
+            self.install_draft(latest);
+        }
+        match result {
+            Ok(message) => self.toast(message, Level::Good),
+            Err(error) => self.toast(error, Level::Bad),
+        }
+        self.check_bridge();
     }
 
     pub(super) fn bridge_done(&mut self, b: BridgeStatus) {
         self.studio.bridge_busy = false;
-        self.studio.bridge_started = false;
         self.studio.unmigrated = b.unmigrated.clone();
         self.studio.bridge = Some(b);
+    }
+}
+
+fn bridge_setup_with(stamp: local::DraftStamp, install: impl FnOnce() -> Result<String, String>) -> Reply {
+    let result = match stamp.refresh() {
+        Ok(None) => install(),
+        Ok(Some(_)) => Err("The local files changed on disk. Review them before running setup.".into()),
+        Err(error) => Err(error),
+    };
+    Reply::SetupBridge(result, stamp.reload())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn bridge_setup_refuses_dirty_draft_and_reloads_both_files_after_installer_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(dir.path(), dir.path());
+        for file in [&paths.opencode, &paths.workers] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "{}").unwrap();
+        }
+        let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, std::time::Instant::now());
+        let draft = local::LocalDraft::open(paths.clone()).unwrap();
+        let stamp = draft.disk_stamp();
+        app.studio.draft = Some(draft);
+        app.studio.draft.as_mut().unwrap().opencode_mut()["compaction"] = json!({"auto":false});
+        assert!(app.submit_bridge_form().is_err());
+        assert!(app.take_local_jobs().is_empty());
+        let result = bridge_setup_with(stamp, || {
+            fs::write(&paths.opencode, r#"{"agents":{"deepseek-flash":{"mode":"all"}}}"#).unwrap();
+            fs::write(&paths.workers, r#"{"default":"review","workers":{}}"#).unwrap();
+            Err("The installer exited after editing.".into())
+        });
+        app.studio.draft = Some(local::LocalDraft::open(paths.clone()).unwrap());
+        app.local_done(result);
+        let reloaded = app.studio.draft.as_ref().unwrap();
+        assert!(reloaded.opencode()["agents"]["deepseek-flash"].is_object());
+        assert_eq!(reloaded.workers()["default"], "review");
+        let stamp = reloaded.disk_stamp();
+        fs::write(&paths.workers, "{}").unwrap();
+        assert!(matches!(
+            bridge_setup_with(stamp, || panic!("external edit must be loaded first")),
+            Reply::SetupBridge(Err(_), Ok(_))
+        ));
     }
 }

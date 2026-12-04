@@ -17,7 +17,7 @@ pub fn edit_provider(
         rename_provider(config, previous, id)?;
         let p = &mut config["providers"][id];
         set_path(p, &["name"], Some(json!(name)));
-        set_path(p, &["settings", "baseURL"], Some(json!(endpoint)));
+        change_provider_endpoint(p, endpoint)?;
         if let Some(key) = credential {
             set_path(p, &["settings", "apiKey"], key.map(Value::from));
         }
@@ -29,6 +29,58 @@ pub fn edit_provider(
         providers.insert(id.into(), new_backend(name, endpoint, credential.flatten()));
     }
     Ok(())
+}
+
+pub fn same_origin(a: &str, b: &str) -> bool {
+    super::discovery::http_url(a)
+        .ok()
+        .zip(super::discovery::http_url(b).ok())
+        .is_some_and(|(a, b)| a.origin() == b.origin())
+}
+
+/// A provider's credentials are scoped to its reviewed origin. Changing the URL
+/// within that origin preserves them, but a different host, scheme or port clears them.
+pub fn change_provider_endpoint(provider: &mut Value, endpoint: &str) -> Result<bool, String> {
+    super::discovery::http_url(endpoint)?;
+    let previous = provider["settings"]["baseURL"].as_str().unwrap_or_default();
+    let changed = !same_origin(previous, endpoint) && previous != endpoint;
+    if changed {
+        clear_provider_credentials(provider);
+    }
+    set_path(provider, &["settings", "baseURL"], Some(json!(endpoint)));
+    Ok(changed)
+}
+
+pub(super) fn clear_changed_provider_origins(before: &Value, after: &mut Value) {
+    if let Some(providers) = after.get_mut("providers").and_then(Value::as_object_mut) {
+        for (id, provider) in providers {
+            if let Some(original) = before["providers"].get(id) {
+                let from = original["settings"]["baseURL"].as_str().unwrap_or_default();
+                let to = provider["settings"]["baseURL"].as_str().unwrap_or_default();
+                if from != to && !same_origin(from, to) {
+                    clear_provider_credentials(provider);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn clear_provider_credentials(provider: &mut Value) {
+    set_path(provider, &["settings", "apiKey"], None);
+    set_path(provider, &["apiKey"], None);
+    let clean = |value: Option<&mut Value>| {
+        // Allow only recognizable content negotiation headers. Provider-specific
+        // headers can carry credentials under arbitrary names.
+        if let Some(headers) = value.and_then(Value::as_object_mut) {
+            headers.retain(|name, _| non_credential_header(name));
+        }
+    };
+    clean(provider.get_mut("headers"));
+    clean(provider.get_mut("settings").and_then(|settings| settings.get_mut("headers")));
+}
+
+pub(super) fn non_credential_header(name: &str) -> bool {
+    ["accept", "accept-language", "content-type", "user-agent"].iter().any(|header| name.eq_ignore_ascii_case(header))
 }
 
 pub fn display_endpoint(value: &str) -> String {

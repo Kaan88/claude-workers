@@ -135,7 +135,7 @@ impl std::fmt::Display for DiscoveryError {
 }
 impl std::error::Error for DiscoveryError {}
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub enum BackendProbe {
     #[default]
     NoUrl,
@@ -145,6 +145,23 @@ pub enum BackendProbe {
         loaded: usize,
     },
     Offline,
+}
+
+impl BackendProbe {
+    pub fn from_listing(listing: &BackendListing) -> Self {
+        Self::Online {
+            kind: listing.kind,
+            served: listing.models.len(),
+            loaded: listing.models.iter().filter(|m| m.loaded == Some(true)).count(),
+        }
+    }
+}
+
+pub fn probe_backend(provider: &serde_json::Value) -> BackendProbe {
+    if provider["settings"]["baseURL"].as_str().is_none_or(str::is_empty) {
+        return BackendProbe::NoUrl;
+    }
+    list_backend(provider, Some(2500)).as_ref().map(BackendProbe::from_listing).unwrap_or(BackendProbe::Offline)
 }
 
 /// Studio's per-URL 30-second probe cache. Status is fetched only when requested.
@@ -159,14 +176,7 @@ impl BackendProbes {
         }
         let entry = self.0.entry(url.into()).or_insert((Instant::now(), BackendProbe::NoUrl));
         if matches!(entry.1, BackendProbe::NoUrl) || entry.0.elapsed() >= Duration::from_secs(30) {
-            let result = match list_backend(provider, Some(2500)) {
-                Ok(list) => BackendProbe::Online {
-                    kind: list.kind,
-                    served: list.models.len(),
-                    loaded: list.models.iter().filter(|m| m.loaded == Some(true)).count(),
-                },
-                Err(_) => BackendProbe::Offline,
-            };
+            let result = probe_backend(provider);
             *entry = (Instant::now(), result);
         }
         &entry.1
@@ -213,15 +223,24 @@ pub(super) fn resolve_provider_key(key: &str) -> Result<Zeroizing<String>, Strin
     }
 }
 
-fn headers(provider: &serde_json::Value) -> Result<BTreeMap<String, String>, String> {
-    let mut headers: BTreeMap<_, _> = provider["headers"]
-        .as_object()
+pub(super) fn resolve_provider_origin_key(endpoint: &str, key: &str) -> Result<Zeroizing<String>, String> {
+    if let Some(file) = key.strip_prefix("{file:").and_then(|path| path.strip_suffix('}')) {
+        super::connection::check_managed_origin(endpoint, PathBuf::from(file).as_path())?;
+    }
+    resolve_provider_key(key)
+}
+
+pub(super) fn headers(provider: &serde_json::Value) -> Result<BTreeMap<String, String>, String> {
+    let mut headers: BTreeMap<_, _> = [&provider["headers"], &provider["settings"]["headers"]]
         .into_iter()
+        .filter_map(serde_json::Value::as_object)
         .flatten()
         .filter_map(|(name, value)| value.as_str().map(|v| (name.clone(), expand_env(v))))
         .collect();
-    if let Some(key) = provider["settings"]["apiKey"].as_str().filter(|key| !key.is_empty()) {
-        let token = resolve_provider_key(key)?;
+    if let Some(key) =
+        provider["settings"]["apiKey"].as_str().or_else(|| provider["apiKey"].as_str()).filter(|key| !key.is_empty())
+    {
+        let token = resolve_provider_origin_key(provider["settings"]["baseURL"].as_str().unwrap_or(""), key)?;
         if !token.trim().is_empty() {
             headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
             headers.insert("Authorization".into(), format!("Bearer {}", token.trim()));
@@ -319,6 +338,33 @@ mod tests {
     #[test]
     fn discovery_falls_back_without_redirecting_and_local_twin_drops_credentials() {
         exercise_backend_probe("fixture-key", || {});
+    }
+
+    #[test]
+    fn changed_origin_clears_bearer_and_credential_headers_before_discovery() {
+        let mut provider = json!({"settings":{
+            "baseURL":"http://fiction.example:18090/v1","apiKey":"{env:FIXTURE_KEY}",
+            "headers":{"Cookie":"fixture-cookie","X-Custom":"fixture-secret"}
+        },"headers":{"Authorization":"Bearer fixture","Accept":"application/json"}});
+        assert!(
+            !super::super::change_provider_endpoint(&mut provider, "http://fiction.example:18090/other/v1").unwrap()
+        );
+        assert_eq!(provider["settings"]["apiKey"], "{env:FIXTURE_KEY}");
+        assert!(super::super::change_provider_endpoint(&mut provider, "http://127.0.0.1:18090/v1").unwrap());
+        assert_eq!(headers(&provider).unwrap(), BTreeMap::from([("Accept".into(), "application/json".into())]));
+        assert!(provider["settings"]["apiKey"].is_null());
+    }
+
+    #[test]
+    fn probe_counts_served_models_and_only_reports_loaded_for_lm_studio() {
+        for kind in [BackendKind::LmStudio, BackendKind::OpenAiCompatible] {
+            let models = normalise_listing(
+                &json!({"data":[{"id":"first","state":"loaded"},{"id":"second","state":"not-loaded"}]}),
+                true,
+            );
+            let status = BackendProbe::from_listing(&BackendListing { kind, models });
+            assert!(matches!(status, BackendProbe::Online { served: 2, loaded: 1, .. }));
+        }
     }
 
     #[test]
