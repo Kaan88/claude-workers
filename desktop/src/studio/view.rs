@@ -460,6 +460,23 @@ impl App {
                     view.ui.chip(view.p, x, y + 14.0, &text, level);
                 }
             }
+            Row::RouteIdentity(target, account) => {
+                label(view.p, "Target");
+                let left = view.x + 75.0;
+                let cut = (view.w * 0.52).max(240.0);
+                let bounds = Rect::new(left, y, cut - 75.0, 32.0);
+                view.p.frame(bounds, 5.0, pal.field, pal.line);
+                view.p.text(Face::Mono, 12.5, left + 10.0, bounds.cy(), target, pal.text, bounds.w - 20.0);
+                view.p.text(
+                    Face::Ui,
+                    13.0,
+                    view.x + cut + 18.0,
+                    bounds.cy(),
+                    &format!("Account · {account}"),
+                    pal.muted,
+                    view.w - cut - 18.0,
+                );
+            }
             Row::RouteStages(stages) => {
                 let cols = [
                     Col::new("Stage", 2.1),
@@ -532,6 +549,7 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         Row::SelectionCount(_) => 25.0,
         Row::Facts(facts) => facts_height(p, w, facts) + 10.0,
         Row::RoutePaths(..) => 42.0,
+        Row::RouteIdentity(..) => 42.0,
         Row::RouteStages(stages) => {
             if stages.is_empty() {
                 62.0

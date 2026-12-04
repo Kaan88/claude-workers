@@ -105,10 +105,7 @@ impl App {
         if !running && self.studio.route.report.is_none() {
             rows.push(Row::Choice("Target", TARGET, choices));
         } else {
-            rows.push(Row::Facts(vec![
-                ("Target", target.map_or("—", RouteTarget::name).into()),
-                ("Account", account.clone()),
-            ]));
+            rows.push(Row::RouteIdentity(target.map_or("—", RouteTarget::name).into(), account.clone()));
         }
         let path =
             saved.map_or_else(|| "Unresolved".into(), |d| d.paths().display_path(&local::test_directory(d.paths())));
