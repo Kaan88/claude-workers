@@ -712,6 +712,22 @@ impl RawConfig {
 
     /// Applies valid raw JSON to the same draft revision the editor opened on.
     pub fn apply(&self, draft: &mut LocalDraft, input: &str) -> Result<(), String> {
+        let value = self.decode(draft, input)?;
+        *draft.opencode_mut() = value;
+        Ok(())
+    }
+
+    pub fn apply_checked(&self, draft: &mut LocalDraft, schema: &ConfigSchema, input: &str) -> Result<(), String> {
+        let value = self.decode(draft, input)?;
+        let issues = schema.validate_edit(&draft.config.base, &value);
+        if !issues.is_empty() {
+            return Err(SaveIssue::Schema(issues).to_string());
+        }
+        *draft.opencode_mut() = value;
+        Ok(())
+    }
+
+    fn decode(&self, draft: &LocalDraft, input: &str) -> Result<Value, String> {
         if draft.opencode_revision != self.revision {
             return Err("The configuration changed since you opened Raw JSON; reopen it.".into());
         }
@@ -731,8 +747,7 @@ impl RawConfig {
             }
             Ok(())
         })?;
-        *draft.opencode_mut() = value;
-        Ok(())
+        Ok(value)
     }
 }
 

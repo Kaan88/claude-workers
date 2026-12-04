@@ -25,6 +25,20 @@ fn agent_offer_is_atomic_and_keeps_other_workers() {
 }
 
 #[test]
+fn schema_edits_handle_escaped_fields_and_reorder_arrays() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(folder.path(), folder.path())).unwrap();
+    let path = field_pointer("", "section/~private");
+    draft.set_schema_field(&path, json!([true, false])).unwrap();
+    draft.add_schema_item(&path, json!(3)).unwrap();
+    let first = field_pointer(&path, "0");
+    assert!(draft.move_schema_item(&first, -1).is_err());
+    draft.move_schema_item(&first, 1).unwrap();
+    draft.remove_schema_field(&first).unwrap();
+    assert_eq!(draft.opencode().pointer(&path), Some(&json!([true, 3])));
+}
+
+#[test]
 fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
     let write = |config: &mut Value| {
         write_gateway_provider(
