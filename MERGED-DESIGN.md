@@ -437,3 +437,18 @@ Advance `mdshared-ui`, `mdshared-app`, and `mdshared-text` together from `0ac718
 6. **Quota evidence.** A Claude usage-limit 429 alone cannot identify the weekly bucket or its reset time.
 7. **Recovery boundary.** SSH failure after key creation or rotation can leave ambiguous remote state; recovery must reconcile by identity before retrying.
 8. **Release verification.** This was a read-only source review. No files were changed, builds or screenshot harnesses run, or live services contacted. Native rendering, installer upgrade, and the end-to-end acceptance journey remain implementation checks.
+## 8. Owner decisions and changes after the mockups (2026-12-04)
+
+- **One key.** One gateway key, `opencode`, serves both the owner's OpenCode and Claude Workers' worker service. No separate worker key.
+- **LAN HTTP is accepted** for `http://192.168.1.3:18090/v1`. The connect flow shows the endpoint in its review; no extra warning step.
+- **The merged app replaces Workers Studio** in Claude Workers' setup (setup.ps1/setup.sh install the merged app; the Tauri Studio is retired after parity).
+- **GPT model limits are known values, not "Unset".** Context is the ChatGPT-login cap the gateway runs under: gpt-6.2-sol and gpt-6.1-terra 500,000; gpt-6.2-astra and gpt-6-luna 272,000. Output is 128,000 for all four (OpenAI's own entries in OpenCode's bundled model data: context 1,050,000, input 922,000, output 128,000; the 1,050,000 context applies to the paid API, not a ChatGPT login). Claude aliases: context 1,000,000, output 128,000 (measured).
+- **Set up the gateway** (new page; Application group, also the Overview empty state and linked from Settings): step-by-step installation of model-gateway on a Linux server, following README "Use", "Config file" and "systemd user unit":
+  1. Requirements on the server: Linux x86_64, the user the gateway runs as, the Claude CLI logged in (`claude` path), optionally the Codex CLI (`codex login`).
+  2. Get the binary: `cargo build --release -p model-gateway`, or the static musl build, then `scp model-gateway <user>@<host>:~/.local/bin/`.
+  3. Named keys: `model-gateway keys new opencode` (secret shown once).
+  4. Service: `model-gateway systemd-unit --limits-in ~/.config/model-gateway/gateway.conf --host <lan address> --port 18090 --keys ~/.config/model-gateway/keys.json --claude ~/.local/bin/claude [--codex ~/.local/bin/codex --codex-model ...] > ~/.config/systemd/user/model-gateway.service`, `systemctl --user daemon-reload && systemctl --user enable --now model-gateway`, `loginctl enable-linger "$USER"`.
+  5. Connect this app: Settings → Server and SSH key file, **Test SSH**.
+  6. Optional: the web panel (`model-gateway web password`, `web systemd-unit`), the Cloudflare tunnel and Access.
+  Every command has **Copy**; steps 2–5 have **Check** buttons that verify over SSH (binary and version, keys file, service active, `/health` 204) and show the result inline. Commands are filled in from Settings (host, user, port).
+- **Reviews** use a gpt-6.2-astra (high) worker, not an Opus-high agent.
