@@ -1,0 +1,188 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+/// Resolved Studio paths. A snapshot keeps a draft bound to the files it opened.
+#[derive(Debug, Clone)]
+pub struct LocalPaths {
+    pub opencode: PathBuf,
+    pub workers: PathBuf,
+    pub legacy_workers: PathBuf,
+    pub settings_dir: PathBuf,
+    pub bridge_server: PathBuf,
+    pub claude_code_config: PathBuf,
+    pub claude_desktop_config: PathBuf,
+    home: PathBuf,
+    appdata: PathBuf,
+    local_appdata: PathBuf,
+    workers_overridden: bool,
+    pub(super) default_worker_agent: String,
+}
+
+impl LocalPaths {
+    /// Resolves Studio's paths and registrations using the launching environment.
+    pub fn resolve() -> Self {
+        Self::from_env(home_path(), env::var_os)
+    }
+
+    pub(super) fn from_env(home: PathBuf, lookup: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Self {
+        let path = |key| lookup(key).map(PathBuf::from);
+        let appdata = path("APPDATA").unwrap_or_default();
+        let local_appdata = path("LOCALAPPDATA").unwrap_or_default();
+        let config = home.join(".config");
+        let opencode = opencode_config_path(&home, path("OPENCODE_GUI_CONFIG"));
+        let workers_overridden = path("WORKERS_HOME").is_some() || path("WORKERS_FILE").is_some();
+        let settings_dir = path("WORKERS_HOME").unwrap_or_else(|| config.join("claude-workers"));
+        let workers = path("WORKERS_FILE").unwrap_or_else(|| settings_dir.join("workers.json"));
+        let legacy_workers = path("WORKERS_CLAUDE_FILE").unwrap_or_else(|| home.join(".claude/claude-workers.json"));
+        let default_worker_agent = lookup("WORKERS_OPENCODE_AGENT")
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| super::workers::DEFAULT_WORKER_AGENT.into(), |name| name.to_string_lossy().into_owned());
+        let claude_code_config = home.join(".claude.json");
+        let desktop_root = if cfg!(windows) {
+            appdata.clone()
+        } else if cfg!(target_os = "macos") {
+            home.join("Library/Application Support")
+        } else {
+            config
+        };
+        let claude_desktop_config = desktop_root.join("Claude/claude_desktop_config.json");
+        let bridge_server = registered_server(&claude_code_config)
+            .or_else(|| registered_server(&claude_desktop_config))
+            .unwrap_or_else(|| home.join(".claude/mcp-servers/workers/server.mjs"));
+        Self {
+            home,
+            appdata,
+            local_appdata,
+            opencode,
+            workers,
+            legacy_workers,
+            settings_dir,
+            bridge_server,
+            claude_code_config,
+            claude_desktop_config,
+            workers_overridden,
+            default_worker_agent,
+        }
+    }
+
+    /// Resolves default paths beneath an explicit home without reading launch overrides.
+    pub fn for_home(home: impl Into<PathBuf>, appdata: impl Into<PathBuf>) -> Self {
+        let appdata = appdata.into();
+        Self::from_env(home.into(), |key| (key == "APPDATA").then(|| appdata.as_os_str().to_owned()))
+    }
+
+    /// Directory of the registered installation, or the default installation location.
+    pub fn bridge_dir(&self) -> &Path {
+        self.bridge_server.parent().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// Earlier settings that bridge setup must migrate before workers can be saved.
+    pub fn unmigrated(&self) -> Option<PathBuf> {
+        let old = self.home.join(".config/opencode-bridge");
+        (!self.workers_overridden && !self.home.join(".config/claude-workers").exists() && old.is_dir()).then_some(old)
+    }
+
+    pub(super) fn check_migrated(&self) -> Result<(), String> {
+        if let Some(old) = self.unmigrated() {
+            return Err(format!(
+                "This PC still has the bridge's settings from before version 4.0.0 in {}. Run the setup on the Bridge page first: it moves them to {}. Nothing was saved or started.",
+                old.display(), self.settings_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn home(&self) -> &Path {
+        &self.home
+    }
+    pub(super) fn appdata(&self) -> &Path {
+        &self.appdata
+    }
+    pub(super) fn local_appdata(&self) -> &Path {
+        &self.local_appdata
+    }
+
+    pub(super) fn current_bridge_server(&self) -> PathBuf {
+        registered_server(&self.claude_code_config)
+            .or_else(|| registered_server(&self.claude_desktop_config))
+            .unwrap_or_else(|| self.home.join(".claude/mcp-servers/workers/server.mjs"))
+    }
+}
+
+pub(super) fn home_path() -> PathBuf {
+    env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(super) fn opencode_config_path(home: &Path, path: Option<PathBuf>) -> PathBuf {
+    path.unwrap_or_else(|| {
+        let dir = home.join(".config/opencode");
+        let json = dir.join("opencode.json");
+        let jsonc = dir.join("opencode.jsonc");
+        if !json.exists() && jsonc.exists() {
+            jsonc
+        } else {
+            json
+        }
+    })
+}
+
+pub(super) fn registered_server(file: &Path) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    value["mcpServers"]["workers"]["args"]
+        .as_array()?
+        .iter()
+        .filter_map(|arg| arg.as_str())
+        .find(|arg| arg.ends_with("server.mjs"))
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_current_bridge_registration_is_found_and_code_has_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        fs::write(&file, r#"{"mcpServers":{"opencode":{"args":["C:/old/server.mjs"]},"deepseek-flash":{"args":["C:/older/server.mjs"]}}}"#).unwrap();
+        assert_eq!(registered_server(&file), None);
+        fs::write(&file, r#"{"mcpServers":{"opencode":{"args":["C:/old/server.mjs"]},"workers":{"command":"node","args":["C:/new/server.mjs"]}}}"#).unwrap();
+        assert_eq!(LocalPaths::for_home(dir.path(), dir.path()).bridge_server, PathBuf::from("C:/new/server.mjs"));
+    }
+
+    #[test]
+    fn old_settings_guard_and_path_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join(".config");
+        let old = config.join("opencode-bridge");
+        let defaults = || LocalPaths::for_home(home, home);
+        assert_eq!(defaults().unmigrated(), None);
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(defaults().unmigrated(), Some(old));
+        let custom = |key: &str| home.join(key);
+        for variable in ["WORKERS_HOME", "WORKERS_FILE"] {
+            let paths = LocalPaths::from_env(home.into(), |key| {
+                [variable, "OPENCODE_GUI_CONFIG", "WORKERS_CLAUDE_FILE"]
+                    .contains(&key)
+                    .then(|| custom(key).into_os_string())
+            });
+            assert_eq!(paths.unmigrated(), None);
+            assert_eq!(paths.opencode, custom("OPENCODE_GUI_CONFIG"));
+            assert_eq!(paths.legacy_workers, custom("WORKERS_CLAUDE_FILE"));
+            let workers =
+                if variable == "WORKERS_HOME" { custom(variable).join("workers.json") } else { custom(variable) };
+            assert_eq!(paths.workers, workers);
+        }
+        fs::create_dir_all(config.join("claude-workers")).unwrap();
+        assert_eq!(defaults().unmigrated(), None);
+        let dir = config.join("opencode");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("opencode.jsonc"), "{}").unwrap();
+        assert_eq!(defaults().opencode, dir.join("opencode.jsonc"));
+        fs::write(dir.join("opencode.json"), "{}").unwrap();
+        assert_eq!(defaults().opencode, dir.join("opencode.json"));
+    }
+}
