@@ -261,7 +261,7 @@ pub(crate) fn ssh_test_result(s: &Status) -> TestState {
         }
         (Conn::Up, None) => TestState::Passed("the gateway answers.".into()),
         (Conn::NotRunning, _) => {
-            TestState::Failed(format!("no gateway is running there. {}", sentence(s.problem.as_deref().unwrap_or(""))))
+            TestState::Failed(sentence(s.problem.as_deref().unwrap_or("No gateway is running there")))
         }
         (Conn::Unreachable, _) => {
             TestState::Failed(format!("ssh does not get there. {}", sentence(s.problem.as_deref().unwrap_or(""))))

@@ -69,7 +69,7 @@ impl Probe {
                 Ok(format!("{path} exists and contains {} {word}.", keys.len()))
             }
             Self::Service(remote, endpoint) => {
-                let url = format!("http://{}/health", endpoint.authority(endpoint.port));
+                let url = format!("http://{}/health", endpoint.authority());
                 let command = format!(
                     "systemctl --user is-active model-gateway; curl --disable --noproxy '*' --silent \
                      --max-time 8 --output /dev/null --write-out '%{{http_code}}\\n' {}",

@@ -101,22 +101,17 @@ impl App {
             || self.status.as_ref().is_some_and(|s| s.conn != Conn::Up)
             || (self.status.is_none() && !self.conf.exists)
         {
-            let height = 72.0;
-            ui::card(p, &pal, Rect::new(x, y, w, height));
-            p.text(Face::Semibold, 14.5, x + 16.0, y + 23.0, "No gateway yet", pal.text, w - 200.0);
-            p.text(
-                Face::Ui,
-                13.0,
-                x + 16.0,
-                y + 47.0,
-                "Install a gateway or connect to one in Settings.",
-                pal.muted,
-                w - 200.0,
-            );
+            let details = self.conf_error.as_deref().or_else(|| self.status.as_ref()?.problem.as_deref());
+            let details = details.map_or_else(|| "Install a gateway or connect to one in Settings.".into(), sentence);
             let label = Page::Setup.label();
             let bw = button::width(p, label, Kind::Secondary);
+            let text_w = w - bw - 48.0;
+            let height = 52.0 + p.paragraph_height(Face::Ui, 13.0, text_w, &details);
+            ui::card(p, &pal, Rect::new(x, y, w, height));
+            p.text(Face::Semibold, 14.5, x + 16.0, y + 23.0, "No gateway yet", pal.text, text_w);
+            ui::para(p, x + 16.0, y + 38.0, text_w, &details, 13.0, pal.muted);
             ui.button(p, x + w - 16.0 - bw, y + 20.0, label, Kind::Secondary, Some(Act::Nav(Page::Setup)));
-            y += height + GAP;
+            return y + height;
         }
         y += self.state_banner(ui, p, x, y, w);
         let Some(g) = self.running().cloned() else { return y };

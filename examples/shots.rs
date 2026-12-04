@@ -1,12 +1,12 @@
 //! Screenshots of every page and dialog, painted without a window, against a live test setup:
 //! the real gateway (`model-gateway.exe` with `fake-claude.exe` as its CLI, as the server's
 //! integration tests run it) and Cloudflare played by the tests' own zone
-//! (`tests/support/cf.rs`, served on 127.0.0.1). Nothing here talks to Cloudflare or ssh, and
-//! nothing reads or writes the user's own settings: APPDATA and LOCALAPPDATA point into the
-//! work folder before anything else runs.
+//! (`tests/support/cf.rs`, served on 127.0.0.1). The setup checks use this example itself as
+//! the SSH process. No live SSH server or Cloudflare account is contacted. APPDATA and
+//! LOCALAPPDATA point into the work folder before the app starts.
 //!
 //! ```text
-//! cargo run --example shots -- <shots dir> <work dir> <folder of model-gateway.exe and fake-claude.exe> [--live <app exe> <seconds>]
+//! cargo run --locked --example shots -- <shots dir> <work dir> <folder of model-gateway.exe and fake-claude.exe> [--live <app exe> <seconds>]
 //! ```
 //!
 //! `--live` also starts the real app on the same setup for that many seconds (in the
@@ -25,6 +25,7 @@ use mdshared_ui::settings::Value;
 use mdshared_ui::theme::{DARK, LIGHT};
 use model_gateway_desktop::app::{Act, App, FieldId, Page};
 use model_gateway_desktop::settings;
+use model_gateway_desktop::setup::Check;
 use model_gateway_desktop::work::{self, Done};
 
 #[allow(dead_code)]
@@ -148,25 +149,188 @@ fn settle(app: &mut App) {
 }
 
 fn shot(app: &mut App, dir: &Path, name: &str) {
-    shot_at(app, dir, name, 1.0);
+    shot_sized(app, dir, name, W, H);
 }
 
-fn shot_at(app: &mut App, dir: &Path, name: &str, scale: f32) {
+fn shot_sized(app: &mut App, dir: &Path, name: &str, w: f32, h: f32) {
     let mut gfx = Gfx::new();
-    // Two paints: the first measures the page, so the second has its scroll right.
+    let mut bmp = Bitmap::new(w as u32, h as u32);
+    // The first paint measures the page, so the second has its scroll right.
     for _ in 0..2 {
-        let mut bmp = Bitmap::new((W * scale).round() as u32, (H * scale).round() as u32);
-        {
-            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-            app.paint(&mut p, W, H, true, false);
-        }
-        bmp.write_png(&dir.join(format!("{name}.png"))).unwrap();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        app.paint(&mut p, w, h, true, false);
     }
+    bmp.write_png(&dir.join(format!("{name}.png"))).unwrap();
     println!("wrote {name}.png");
+}
+
+const SETUP_SERVER: &str = "operator@192.168.1.3";
+const SETUP_KEY: &str = "C:\\SSH keys\\gateway";
+const SETUP_BINARY: &str = "/home/operator/.local/bin/model-gateway";
+const SETUP_URL: &str = "http://192.168.1.3:18100/v1";
+
+/// OpenSSH's replacement for this fixture. The connection check still speaks the
+/// gateway's real stdio protocol, using an empty state directory to simulate a stopped service.
+fn setup_ssh(args: &[String]) -> i32 {
+    assert_eq!(
+        &args[..11],
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "Port=2222",
+            "-o",
+            &format!("IdentityFile={SETUP_KEY}"),
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+            SETUP_SERVER
+        ]
+    );
+    match &args[11..] {
+        [binary, admin] if binary == SETUP_BINARY && admin == "admin-stdio" => {
+            let status = Command::new(std::env::var_os("SHOTS_SETUP_GATEWAY").unwrap())
+                .arg("admin-stdio")
+                .arg("--state-dir")
+                .arg(std::env::var_os("SHOTS_SETUP_STATE").unwrap())
+                .status()
+                .unwrap();
+            status.code().unwrap_or(1)
+        }
+        [command] if command == &format!("{SETUP_BINARY} --version") => {
+            println!("model-gateway 0.1.0");
+            0
+        }
+        [command] if command.starts_with("test -f ") => {
+            assert_eq!(command, &format!(
+                "test -f ~/.config/model-gateway/keys.json || exit 3; {SETUP_BINARY} keys list --local --keys ~/.config/model-gateway/keys.json --json"
+            ));
+            if std::env::var_os("SHOTS_SETUP_READY").is_some() {
+                println!(r#"[{{"label":"one"}},{{"label":"two"}}]"#);
+                0
+            } else {
+                3
+            }
+        }
+        [command] if command.starts_with("systemctl --user is-active model-gateway; ") => {
+            assert!(command.ends_with("'http://192.168.1.3:18100/health'"));
+            if std::env::var_os("SHOTS_SETUP_READY").is_some() {
+                println!("active\n204");
+            } else {
+                println!("inactive\n503");
+            }
+            0
+        }
+        command => panic!("Unexpected setup command: {command:?}"),
+    }
+}
+
+fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
+    let setup_dir = work_dir.join("setup");
+    let path = setup_dir.join("operator.conf");
+    let state = setup_dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "remote = {SETUP_SERVER}\nremote-command = {SETUP_BINARY}\nssh-option = Port=2222\n\
+             ssh-option = IdentityFile={SETUP_KEY}\nssh-program = {}\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    std::env::set_var("SHOTS_SETUP_GATEWAY", bins.join("model-gateway.exe"));
+    std::env::set_var("SHOTS_SETUP_STATE", state);
+    let mut app = App::new(path.clone(), LIGHT, Instant::now());
+    app.take_jobs();
+    app.settings.form.set_value(settings::INFERENCE_URL, Value::Text(SETUP_URL.into()));
+    app.settings.edited(&app.conf);
+    app.settings_action(settings::SAVE);
+
+    let mut app = App::new(path, LIGHT, Instant::now());
+    assert_eq!(app.settings.inference_url(), SETUP_URL);
+    settle(&mut app);
+    app.show(Page::Setup);
+    app.activate(Act::SetupCheck(Check::Binary));
+    app.activate(Act::SetupCheck(Check::Keys));
+    shot(&mut app, dir, "15-setup-checking");
+    let jobs = app.take_jobs();
+    assert_eq!(jobs.len(), 2);
+    for outgoing in jobs {
+        let result = work::run(&outgoing.gateway, &outgoing.job);
+        match outgoing.origin {
+            work::Origin::Setup { check: Check::Binary, .. } => {
+                assert!(matches!(&result, Ok(work::Reply::Setup(text)) if text == "model-gateway 0.1.0 found."));
+            }
+            work::Origin::Setup { check: Check::Keys, .. } => {
+                assert!(matches!(&result, Err(error) if error.message.contains("does not exist")));
+            }
+            _ => panic!("Unexpected setup check"),
+        }
+        app.done(Done { gen: outgoing.gen, origin: outgoing.origin, job: outgoing.job, result });
+    }
+    shot(&mut app, dir, "15-setup-light");
+    for page in Page::ALL {
+        assert!(app.hits.iter().any(|(_, act)| act == &Act::Nav(page)), "Missing rail page {page:?}");
+    }
+    app.pal = DARK;
+    shot(&mut app, dir, "15-setup-dark");
+    app.pal = LIGHT;
+
+    app.activate(Act::SetupCheck(Check::Service));
+    app.activate(Act::SetupCheck(Check::Connection));
+    let jobs = app.take_jobs();
+    assert_eq!(jobs.len(), 2);
+    for outgoing in jobs {
+        let result = work::run(&outgoing.gateway, &outgoing.job);
+        match outgoing.origin {
+            work::Origin::Setup { check: Check::Service, .. } => {
+                assert!(matches!(&result, Err(error) if error.message.contains("Service inactive")
+                    && error.message.contains("HTTP 503")));
+            }
+            work::Origin::Setup { check: Check::Connection, .. } => {
+                assert!(matches!(&result, Err(error) if error.message.starts_with("No gateway is running")));
+            }
+            _ => panic!("Unexpected setup check"),
+        }
+        app.done(Done { gen: outgoing.gen, origin: outgoing.origin, job: outgoing.job, result });
+    }
+    app.wheel(-600.0);
+    shot(&mut app, dir, "15-setup-service");
+    app.wheel(-2000.0);
+    shot(&mut app, dir, "15-setup-connect-and-web");
+
+    app.show(Page::Overview);
+    app.wheel_rail(2000.0);
+    shot_sized(&mut app, dir, "16-minimum-rail-top", 880.0, 560.0);
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Find));
+    app.show(Page::Setup);
+    app.wheel(2000.0);
+    shot_sized(&mut app, dir, "16-minimum-setup-top", 880.0, 560.0);
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Nav(Page::Setup)));
+    app.wheel_rail(-2000.0);
+    app.wheel(-2000.0);
+    shot_sized(&mut app, dir, "16-minimum-setup-bottom", 880.0, 560.0);
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Nav(Page::Settings)));
+
+    // Retry the failed checks with a keys file and a healthy service.
+    std::env::set_var("SHOTS_SETUP_READY", "1");
+    for (check, expected) in [(Check::Keys, "contains 2 named keys"), (Check::Service, "returned HTTP 204")] {
+        app.activate(Act::SetupCheck(check));
+        let [outgoing] = app.take_jobs().try_into().ok().expect("one setup job");
+        let result = work::run(&outgoing.gateway, &outgoing.job);
+        assert!(matches!(&result, Ok(work::Reply::Setup(text)) if text.contains(expected)));
+        app.done(Done { gen: outgoing.gen, origin: outgoing.origin, job: outgoing.job, result });
+    }
+    std::env::remove_var("SHOTS_SETUP_READY");
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "-T") {
+        std::process::exit(setup_ssh(&args));
+    }
     let (shots, work_dir, bins) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let live = args
         .iter()
@@ -302,14 +466,17 @@ fn main() {
 
     app.show(Page::Activity);
     settle(&mut app);
-    shot(&mut app, &shots, "02-runs");
-    let working = app.running().unwrap().runs.iter().find(|r| r.waiting_secs.is_none()).map(|r| r.id.clone());
-    if let Some(id) = working {
-        app.activate(Act::CancelRun(id));
-        settle(&mut app);
-        shot(&mut app, &shots, "02-runs-confirm-cancel");
-        app.activate(Act::DialogNo);
-    }
+    shot(&mut app, &shots, "02-activity-gateway-runs");
+    app.activate(Act::ActivitySource(1));
+    shot(&mut app, &shots, "02-activity-worker-jobs");
+    app.activate(Act::ActivitySource(0));
+    let running = app.running().unwrap();
+    assert!(running.runs.iter().any(|r| r.waiting_secs.is_some()), "Expected a run waiting for tool results");
+    let active = running.runs.iter().find(|r| r.waiting_secs.is_none()).expect("Expected an active run");
+    app.activate(Act::CancelRun(active.id.clone()));
+    settle(&mut app);
+    shot(&mut app, &shots, "02-activity-confirm-cancel");
+    app.activate(Act::DialogNo);
 
     app.show(Page::Usage);
     settle(&mut app);
@@ -380,6 +547,29 @@ fn main() {
     app.show(Page::Log);
     settle(&mut app);
     shot(&mut app, &shots, "06-log");
+
+    app.activate(Act::Find);
+    shot(&mut app, &shots, "09-find");
+    app.find.as_mut().unwrap().set_query("mop");
+    assert_eq!(app.find.as_ref().unwrap().selected_id(), Some(Page::Models.index() as u32));
+    shot(&mut app, &shots, "09-find-filtered");
+    app.find = None;
+
+    for (page, name) in [
+        (Page::Models, "10-models-and-providers"),
+        (Page::Agents, "11-agents"),
+        (Page::Configuration, "12-configuration"),
+        (Page::Workers, "13-workers"),
+        (Page::Bridge, "14-bridge"),
+    ] {
+        app.show(page);
+        shot(&mut app, &shots, name);
+    }
+    assert!(matches!(
+        work::run(app.gateway.as_ref().unwrap(), &work::Job::Setup(model_gateway_desktop::setup::Probe::Connection)),
+        Ok(work::Reply::Setup(text)) if text.contains("the gateway answers")
+    ));
+    setup_shots(&shots, &work_dir, &bins);
 
     // The settings of the owner's kind: a server through ssh with a key file, a token saved.
     // Nothing is asked of that server: the app is painted, its jobs are never run.

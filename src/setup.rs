@@ -52,11 +52,12 @@ impl Endpoint {
         Ok(Self { host: host.into(), port })
     }
 
-    fn authority(&self, port: u16) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{port}", self.host)
+    fn authority(&self) -> String {
+        let Self { host, port } = self;
+        if host.contains(':') {
+            format!("[{host}]:{port}")
         } else {
-            format!("{}:{port}", self.host)
+            format!("{host}:{port}")
         }
     }
 }
@@ -130,7 +131,7 @@ impl Target {
         let keys = shell_path(&self.keys);
         let limits = shell_path(&self.limits);
         let dest = shell_word(&format!("{scp_host}:{binary}"));
-        let lan = if !self.server.is_empty() && self.endpoint.host.parse::<IpAddr>().is_ok() {
+        let lan = if self.endpoint.host.parse::<IpAddr>().is_ok() {
             self.endpoint.host.clone()
         } else {
             "GATEWAY_LAN_IP".into()
@@ -140,7 +141,7 @@ impl Target {
             "{bin} systemd-unit --limits-in {limits} \\\n    --host {lan} --port {} --keys {keys} \\\n    --claude ~/.local/bin/claude",
             self.endpoint.port
         );
-        let web_listen = Endpoint { host: lan, port: 18091 }.authority(18091);
+        let web_listen = Endpoint { host: lan, port: 18091 }.authority();
         let mut service_dirs = vec!["~/.config/systemd/user".to_string()];
         if let Some((dir, _)) = self.limits.rsplit_once('/') {
             service_dirs.push(shell_path(if dir.is_empty() { "/" } else { dir }));
@@ -158,8 +159,8 @@ impl Target {
                 explanation: "Create the destination on the server. From a checkout of the gateway source, choose the native Linux build or the static musl build and copy it over.",
                 commands: vec![
                     format!("mkdir -p -- {}", shell_path(dir)),
-                    format!("cargo build --release -p model-gateway\nscp -- target/release/model-gateway {dest}"),
-                    format!("rustup target add x86_64-unknown-linux-musl\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \\\n    cargo build --release -p model-gateway --target x86_64-unknown-linux-musl\nscp -- target/x86_64-unknown-linux-musl/release/model-gateway {dest}"),
+                    format!("cargo build --release -p model-gateway && \\\n    scp -- target/release/model-gateway {dest}"),
+                    format!("rustup target add x86_64-unknown-linux-musl\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \\\n    cargo build --release -p model-gateway --target x86_64-unknown-linux-musl && \\\n    scp -- target/x86_64-unknown-linux-musl/release/model-gateway {dest}"),
                 ],
                 check: Some(Check::Binary),
             },
@@ -173,8 +174,8 @@ impl Target {
                 title: "Enable the gateway service",
                 explanation: "Run on the server. Replace GATEWAY_LAN_IP if shown, and use the Claude CLI path from step 1. The second block regenerates the unit with Codex.",
                 commands: vec![
-                    format!("mkdir -p {service_dirs}\n{unit} \\\n    > {SERVICE}\nsystemctl --user daemon-reload && systemctl --user enable --now model-gateway\nloginctl enable-linger \"$USER\""),
-                    format!("{unit} \\\n    --codex \"$(command -v codex)\" --codex-model gpt-6.2-sol \\\n    > {SERVICE}\nsystemctl --user daemon-reload && systemctl --user restart model-gateway"),
+                    format!("mkdir -p -- {service_dirs} && \\\n{unit} \\\n    > {SERVICE} && \\\nsystemctl --user daemon-reload && systemctl --user enable --now model-gateway && \\\nloginctl enable-linger \"$USER\""),
+                    format!("{unit} \\\n    --codex \"$(command -v codex)\" --codex-model gpt-6.2-sol \\\n    > {SERVICE} && \\\nsystemctl --user daemon-reload && systemctl --user restart model-gateway"),
                 ],
                 check: Some(Check::Service),
             },
@@ -188,7 +189,7 @@ impl Target {
                 title: "Optional web panel and public access",
                 explanation: "Run on the server to enable the web panel. For a Cloudflare tunnel, configure the zone and hostname in Settings and manage public access on Access.",
                 commands: vec![format!(
-                    "{bin} web password\n{bin} web systemd-unit --listen {web_listen} \\\n    > ~/.config/systemd/user/model-gateway-web.service\nsystemctl --user daemon-reload && systemctl --user enable --now model-gateway-web"
+                    "{bin} web password && \\\n{bin} web systemd-unit --listen {web_listen} \\\n    > ~/.config/systemd/user/model-gateway-web.service && \\\nsystemctl --user daemon-reload && systemctl --user enable --now model-gateway-web"
                 )],
                 check: None,
             },
@@ -244,7 +245,7 @@ impl App {
             let host = if valid_host(ssh_host) || ssh_host.parse::<IpAddr>().is_ok() {
                 ssh_host.to_string()
             } else {
-                "127.0.0.1".into()
+                "gateway.lan".into()
             };
             let port = observed.and_then(|g| u16::try_from(g.config.port).ok()).filter(|&p| p != 0).unwrap_or(PORT);
             Endpoint { host, port }
@@ -408,7 +409,7 @@ impl App {
             if let Some((text, level)) = status {
                 ui::para(p, left, bottom, inner_w, &text, 13.0, ui::ink(&pal, level));
             }
-            top = bottom + status_h + 20.0;
+            top = bottom + status_h + 30.0;
         }
         top
     }
@@ -434,7 +435,7 @@ mod tests {
     fn the_inference_url_only_accepts_a_plain_gateway_endpoint() {
         assert_eq!(Endpoint::parse("http://gateway.lan/v1").unwrap().port, 18090);
         let ipv6 = Endpoint::parse("http://[fd00::1]:18100/v1").unwrap();
-        assert_eq!(ipv6.authority(ipv6.port), "[fd00::1]:18100");
+        assert_eq!(ipv6.authority(), "[fd00::1]:18100");
         for url in [
             "http://operator:secret@gateway.lan:18100/v1",
             "http://gateway.lan:0/v1",
