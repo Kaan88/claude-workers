@@ -1264,8 +1264,10 @@ requested settings, with `auto` as the default.
 
 The generated file and the encoded result must each fit `--max-image-bytes`. The output worker
 bounds source dimensions, pixel count and decoder allocations, and renders one image at a time.
-An output that cannot be opened or rendered within those limits returns 502. If a run produces no image, the 502 includes the
-model's reply when available. A request that fails returns no partial results.
+An output that cannot be opened or rendered within those limits returns 502. If a run produces
+no image and Codex reports a content filter refusal, the route returns 400 with
+`content_policy_violation` and the model's reason when brief. Other runs that produce no image
+return 502 with the model's reply when available. A request that fails returns no partial results.
 
 ## Safety model
 

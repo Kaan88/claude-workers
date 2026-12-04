@@ -132,6 +132,7 @@ pub const CLI_ENDED: &str = "the Claude CLI ended without an answer";
 /// The same two for a run of the Codex CLI.
 pub const CODEX_ERROR: &str = "the Codex CLI reported an error";
 pub const CODEX_ENDED: &str = "the Codex CLI ended without an answer";
+pub const IMAGE_CONTENT_POLICY: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
 pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
 pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
@@ -1414,8 +1415,11 @@ impl Actor {
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
                         Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
+                        Some(stream::Refused::ImageContentPolicy) if self.handle.meta.route == "images" => {
+                            IMAGE_CONTENT_POLICY
+                        }
                         None if too_long => PROMPT_TOO_LONG,
-                        None => self.backend().error(),
+                        _ => self.backend().error(),
                     };
                     self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);

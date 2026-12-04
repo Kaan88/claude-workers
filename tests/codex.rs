@@ -924,6 +924,64 @@ fn images_generation_reports_a_missing_image_and_accounts_for_the_turn() {
 }
 
 #[test]
+fn images_report_content_policy_violations_from_model_text_or_a_failed_turn() {
+    const MESSAGE: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
+    let reason = "tools safety filter blocked output";
+    let long_reason = format!("The image was blocked by OpenAI’s content filter. {}", "More context. ".repeat(30));
+    let gateway = codex_gateway(
+        json!([
+            {"when": "Short reason", "steps": [{"text": reason}]},
+            {"when": "Long reason", "steps": [{"text": long_reason}]},
+            {"when": "Create a variation", "steps": [{"error": "tools safety filter blocked output (CLI diagnostic)"}]},
+        ]),
+        &[],
+    );
+    let request = |prompt| gateway.request("POST", IMAGES, None, Some(&json!({"prompt": prompt}).to_string()));
+    let short = request("Short reason");
+    let long = request("Long reason");
+    let failed = post_image_form(&gateway, "/v1/images/variations", &[(r#"name="image""#, &png_bytes())]);
+    for (response, expected) in
+        [(short, format!("{MESSAGE} {reason}")), (long, MESSAGE.to_owned()), (failed, MESSAGE.to_owned())]
+    {
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(
+            response.json()["error"],
+            json!({"type": "invalid_request_error", "code": "content_policy_violation",
+            "param": null, "message": expected})
+        );
+        assert!(response.head.to_ascii_lowercase().contains("x-should-retry: false"));
+    }
+
+    // The same terminal Codex error on a text route keeps its usual gateway error.
+    let chat = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Create a variation")]}));
+    assert_eq!(chat.status, 502);
+    assert_eq!(chat.json()["error"]["message"], "the Codex CLI reported an error");
+}
+
+#[test]
+fn images_keep_other_empty_runs_at_502_and_return_successful_images() {
+    let reason = "tools safety filter blocked output";
+    let gateway = codex_gateway(
+        json!([
+            {"when": "Temporary block", "steps": [{"text": "Image generation was blocked by a rate limit."}]},
+            {"when": "Unrelated filter", "steps": [{"text": "The image was not blocked by the safety filter."}]},
+            {"when": "Retry notice", "steps": [{"dropped": reason}, {"error": "connection lost"}]},
+            {"when": "Successful image", "steps": [{"text": reason}, {"image": "png"}]},
+        ]),
+        &[],
+    );
+    let request = |prompt| gateway.request("POST", IMAGES, None, Some(&json!({"prompt": prompt}).to_string()));
+    for prompt in ["Temporary block", "Unrelated filter", "Retry notice"] {
+        let response = request(prompt);
+        assert_eq!(response.status, 502, "{prompt}: {}", response.body);
+        assert_eq!(response.json()["error"]["code"], "no_image_generated");
+    }
+    let response = request("Successful image");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["data"], json!([{"b64_json": PNG}]));
+}
+
+#[test]
 fn images_generation_requires_auth_and_uses_the_chat_scope() {
     let files = unique_dir();
     let keys = files.join("keys.json");

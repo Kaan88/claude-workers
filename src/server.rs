@@ -1202,9 +1202,19 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
 
 fn no_image(protocol: Protocol, text: &str, fallback: &str) -> Response<Body> {
     let text = text.trim();
-    let message = if text.is_empty() { fallback } else { text };
-    let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
-    response.extensions_mut().insert(ErrorKind("no_image_generated"));
+    let (status, kind, code, message) =
+        if fallback == run::IMAGE_CONTENT_POLICY || crate::codex::image_policy_blocked(text) {
+            let mut message = run::IMAGE_CONTENT_POLICY.to_owned();
+            if !text.is_empty() && text.chars().take(241).count() <= 240 {
+                message.push(' ');
+                message.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            (400, "invalid_request_error", "content_policy_violation", message)
+        } else {
+            (502, "server_error", "no_image_generated", if text.is_empty() { fallback } else { text }.to_owned())
+        };
+    let mut response = error_response(protocol, status, &message, kind, code, None, false);
+    response.extensions_mut().insert(ErrorKind(code));
     response
 }
 

@@ -163,6 +163,8 @@ pub enum Refused {
     TooLong,
     /// The login the CLI runs with has reached a rate or usage limit.
     RateLimit,
+    /// Codex reported an image content policy refusal in a failed turn.
+    ImageContentPolicy,
 }
 
 /// What the CLI writes, as the answer's text, for a conversation that does not fit the model

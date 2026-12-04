@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::config::{valid_model_name, EFFORTS};
 use crate::image::Image;
 use crate::openai::{Content, Part};
-use crate::stream::{CliEvent, Usage, MAX_ARGUMENTS};
+use crate::stream::{CliEvent, Refused, Usage, MAX_ARGUMENTS};
 
 /// The variable the run's MCP secret travels in. Codex is told its name
 /// (`bearer_token_env_var`), never its value.
@@ -260,7 +260,17 @@ impl Translator {
                     CliEvent::Result { is_error: false, text: None },
                 ]
             }
-            Some("turn.failed") => vec![CliEvent::Result { is_error: true, text: None }],
+            Some("turn.failed") => {
+                let error = &v["error"];
+                let mut events = Vec::new();
+                if error["code"].as_str() == Some("content_policy_violation")
+                    || error["message"].as_str().is_some_and(image_policy_blocked)
+                {
+                    events.push(CliEvent::Refused(Refused::ImageContentPolicy));
+                }
+                events.push(CliEvent::Result { is_error: true, text: None });
+                events
+            }
             _ => Vec::new(),
         }
     }
@@ -269,6 +279,40 @@ impl Translator {
     pub fn thread(&self) -> Option<&str> {
         self.thread.as_deref()
     }
+}
+
+/// Matches explicit refusals from the image tool or the model's answer, including the
+/// `tools safety filter blocked output` reported by Codex.
+pub(crate) fn image_policy_blocked(text: &str) -> bool {
+    let text = text.to_ascii_lowercase().replace('’', "'");
+    [
+        "content_policy_violation",
+        "content policy violation",
+        "safety filter blocked",
+        "safety filter rejected",
+        "content filter blocked",
+        "moderation filter rejected",
+        "moderation blocked",
+        "moderation rejected",
+        "blocked by the safety filter",
+        "blocked by the content filter",
+        "blocked by openai's content filter",
+        "blocked by moderation",
+        "blocked by the moderation",
+        "rejected by the safety filter",
+        "rejected by moderation",
+        "rejected by the moderation",
+        "flagged by the moderation",
+        "violates the content policy",
+        "violates openai's content policy",
+    ]
+    .into_iter()
+    .any(|phrase| {
+        text.match_indices(phrase).any(|(at, _)| {
+            let before = text[..at].trim_end();
+            !matches!(before.split_whitespace().next_back(), Some("no" | "not" | "never")) && !before.ends_with("not a")
+        })
+    })
 }
 
 /// A thread id as Codex writes one (a UUID). It names a directory, so nothing else is taken:
