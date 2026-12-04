@@ -1628,6 +1628,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1667,8 +1673,11 @@ dependencies = [
  "bytes",
  "getrandom 0.3.4",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
+ "memchr",
+ "mime",
  "rustix 1.1.6",
  "serde",
  "serde_json",
