@@ -568,6 +568,7 @@ impl App {
     pub fn tick(&mut self) {
         let now = self.now;
         self.tick_toasts();
+        self.local_tick();
         if self.gateway.is_none() {
             return;
         }
@@ -863,7 +864,7 @@ impl App {
 
     pub fn close_dialog(&mut self) {
         if matches!(self.dialog, Some(Dialog::Local)) {
-            self.close_studio_dialog();
+            self.studio_action(crate::studio::Action::Back);
             return;
         }
         // A new key goes with its dialog: nothing keeps it after.

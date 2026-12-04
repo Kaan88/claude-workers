@@ -54,6 +54,36 @@ fn worker_route_uses_override_before_agent_and_preserves_default_on_rename() {
 }
 
 #[test]
+fn review_redacts_keys_and_rebase_keeps_disjoint_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let paths = LocalPaths::for_home(folder.path(), folder.path());
+    std::fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+    std::fs::write(
+        &paths.opencode,
+        r#"{"theme":"light","providers":{"local":{"settings":{"apiKey":"test-original"}}}}"#,
+    )
+    .unwrap();
+    let mut ours = LocalDraft::open(paths.clone()).unwrap();
+    ours.opencode_mut()["theme"] = json!("dark");
+    ours.opencode_mut()["providers"]["local"]["settings"]["apiKey"] = json!("test-replacement");
+    let review = ours.review_changes(LocalFile::OpenCode);
+    assert!(review.iter().any(|change| change.proposed == "Protected value"));
+    assert!(!review.iter().any(|change| change.proposed.contains("test-replacement")));
+    std::fs::write(
+        &paths.opencode,
+        r#"{"theme":"system","logLevel":"DEBUG","providers":{"local":{"settings":{"apiKey":"test-original"}}}}"#,
+    )
+    .unwrap();
+    assert!(ours.changed_on_disk().unwrap());
+    let latest = LocalDraft::open(paths).unwrap();
+    let (merged, conflicts) = ours.rebase(latest, &[0].into_iter().collect());
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(merged.opencode()["theme"], "dark");
+    assert_eq!(merged.opencode()["logLevel"], "DEBUG");
+    assert_eq!(merged.opencode()["providers"]["local"]["settings"]["apiKey"], "test-replacement");
+}
+
+#[test]
 fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
     let write = |config: &mut Value| {
         write_gateway_provider(
