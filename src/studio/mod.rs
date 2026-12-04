@@ -1,5 +1,6 @@
 //! Native pages for OpenCode and Claude Workers. Document and runtime operations live in local.
 mod agents;
+mod configuration;
 mod models;
 mod view;
 
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use crate::app::{Act, App, Dialog, Field, FieldId, Page};
 use crate::local::{self, BackendListing, CatalogModel, ConfigSchema, LocalDraft, LocalPaths, SyncPlan};
 use crate::ui::Level;
+pub use configuration::SchemaScope;
 
 pub type Task = Box<dyn FnOnce() -> Reply + Send>;
 
@@ -21,6 +23,8 @@ pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
+    Active(Option<usize>),
+    Runtime(Result<String, String>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +40,22 @@ pub enum Action {
     OfferAgent(String),
     OpenAgentWorker(String),
     ImportAgents,
+    ConfigTab(usize),
+    Context(bool),
+    WorkerService(bool),
+    RawFind(bool),
+    ApplyRaw,
+    SchemaOpen(SchemaScope),
+    SchemaBack(Page),
+    SchemaNode(String),
+    SchemaAdd(String),
+    SchemaCustom(String),
+    SchemaItem(String),
+    SchemaRemove(String),
+    SchemaMove(String, isize),
+    SchemaBranch(String),
+    ReloadRuntime,
+    InspectRestart,
     FilterClear,
     Collapse(String),
     Provider(Option<String>),
@@ -110,6 +130,12 @@ enum Edit {
     Agent(Option<String>, bool),
     DeleteAgent(String),
     ImportAgents,
+    SchemaValue(String),
+    SchemaAdd(String),
+    SchemaCustom(String),
+    SchemaRemove(String),
+    SchemaBranch(String),
+    Restart,
 }
 
 struct Form {
@@ -155,6 +181,14 @@ pub struct Studio {
     pub catalog: Vec<CatalogModel>,
     pub agent: Option<String>,
     pub worker: Option<String>,
+    pub config_tab: usize,
+    schema_scope: SchemaScope,
+    schema_path: String,
+    raw: Option<local::RawConfig>,
+    raw_message: Option<String>,
+    raw_error: bool,
+    runtime_busy: bool,
+    restart_required: bool,
     import_agents: Vec<local::ImportCandidate>,
     catalog_error: Option<String>,
     catalog_started: bool,
@@ -230,6 +264,23 @@ impl App {
                 Err(err) => self.studio.catalog_error = Some(err),
             },
             Reply::Discovery(id, provider, result, twin) => self.discovery_done(id, provider, result, twin),
+            Reply::Active(active) => self.runtime_active(active),
+            Reply::Runtime(result, restart) => {
+                self.studio.runtime_busy = false;
+                match result {
+                    Ok(_) => {
+                        if restart {
+                            self.studio.restart_required = false;
+                        }
+                        self.studio.catalog_started = false;
+                        self.toast(
+                            if restart { "OpenCode restarted." } else { "OpenCode configuration reloaded." },
+                            Level::Good,
+                        );
+                    }
+                    Err(error) => self.toast(error, Level::Bad),
+                }
+            }
         }
     }
 
@@ -414,6 +465,22 @@ impl App {
             | Action::OfferAgent(_)
             | Action::OpenAgentWorker(_)
             | Action::ImportAgents) => self.agent_action(action),
+            action @ (Action::ConfigTab(_)
+            | Action::Context(_)
+            | Action::WorkerService(_)
+            | Action::RawFind(_)
+            | Action::ApplyRaw
+            | Action::SchemaOpen(_)
+            | Action::SchemaBack(_)
+            | Action::SchemaNode(_)
+            | Action::SchemaAdd(_)
+            | Action::SchemaCustom(_)
+            | Action::SchemaItem(_)
+            | Action::SchemaRemove(_)
+            | Action::SchemaMove(..)
+            | Action::SchemaBranch(_)
+            | Action::ReloadRuntime
+            | Action::InspectRestart) => self.configuration_action(action),
             action => self.models_action(action),
         };
         if let Err(err) = result {
@@ -467,6 +534,12 @@ impl App {
         }
         let result = match form.edit {
             Edit::Agent(..) | Edit::DeleteAgent(_) | Edit::ImportAgents => self.submit_agent_form(&form),
+            Edit::SchemaValue(_)
+            | Edit::SchemaAdd(_)
+            | Edit::SchemaCustom(_)
+            | Edit::SchemaRemove(_)
+            | Edit::SchemaBranch(_)
+            | Edit::Restart => self.submit_configuration_form(&form),
             _ => self.submit_model_form(&form),
         };
         match result {

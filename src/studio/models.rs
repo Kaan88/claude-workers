@@ -240,6 +240,7 @@ impl App {
                     "",
                     vec![Row::Buttons(vec![
                         ("Edit provider", Action::Provider(Some(id.clone()))),
+                        ("All fields", Action::SchemaOpen(super::SchemaScope::Provider(id.clone()))),
                         ("Delete provider", Action::Delete(id, None)),
                     ])],
                 ));
@@ -445,6 +446,7 @@ impl App {
         if let Some(mid) = mid {
             rows.push(Row::Buttons(vec![
                 ("Duplicate", Action::Duplicate(pid.clone(), mid.clone())),
+                ("All fields", Action::SchemaOpen(super::SchemaScope::Model(pid.clone(), mid.clone()))),
                 ("Delete model", Action::Delete(pid.clone(), Some(mid.clone()))),
             ]));
         }

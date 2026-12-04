@@ -180,6 +180,7 @@ impl App {
                     vec![Row::Buttons(vec![
                         ("Edit", Action::Agent(Some(name.clone()), None)),
                         ("Offer as worker", Action::OfferAgent(name.clone())),
+                        ("Permissions & all fields", Action::SchemaOpen(super::SchemaScope::Agent(name.clone()))),
                         ("Delete", Action::DeleteAgent(name)),
                     ])],
                 ));
