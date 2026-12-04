@@ -7,6 +7,13 @@ pub fn field_pointer(parent: &str, name: &str) -> String {
 
 impl LocalDraft {
     pub fn set_schema_field(&mut self, path: &str, value: Value) -> Result<(), String> {
+        if let Some(provider) =
+            path.strip_suffix("/settings/baseURL").filter(|p| p.starts_with("/providers/") && p.split('/').count() == 3)
+        {
+            let endpoint = value.as_str().ok_or("Enter an HTTP or HTTPS URL.")?;
+            let provider = self.opencode_mut().pointer_mut(provider).ok_or("The provider was removed.")?;
+            return super::change_provider_endpoint(provider, endpoint).map(|_| ());
+        }
         let (parent, name) = field_parent(path)?;
         let current = self.opencode_mut().pointer_mut(parent).ok_or("The parent field was removed.")?;
         match current {

@@ -631,6 +631,9 @@ impl App {
 
     pub fn show(&mut self, page: Page) {
         if self.page != page {
+            if self.defer_configuration_navigation(page) {
+                return;
+            }
             self.local_nav();
             self.page = page;
             self.reveal_rail_page = true;
@@ -831,12 +834,7 @@ impl App {
                 }
             }
             Act::CopySecret => {
-                if let Some(Dialog::Secret { made, copied, revealed: true }) = &mut self.dialog {
-                    let success = mdshared_ui::platform::set_clipboard_text(&made.key);
-                    if success || *copied != Some(true) {
-                        *copied = Some(success);
-                    }
-                }
+                self.copy_one_time_key(mdshared_ui::platform::set_clipboard_text);
             }
             Act::Toast(i) => {
                 if i < self.toasts.len() {
@@ -853,6 +851,15 @@ impl App {
             | Act::SetupText(_)
             | Act::SetupOutputScroll(_)
             | Act::SetupUnavailable(_) => {}
+        }
+    }
+
+    fn copy_one_time_key(&mut self, copy: impl FnOnce(&str) -> bool) {
+        if let Some(Dialog::Secret { made, copied, .. }) = &mut self.dialog {
+            let success = copy(&made.key);
+            if success || *copied != Some(true) {
+                *copied = Some(success);
+            }
         }
     }
 
@@ -1289,6 +1296,7 @@ impl App {
                     self.close_dialog();
                 }
                 self.show_secret(made);
+                self.load_connection_receipt();
                 self.focus = None;
                 self.keys.loading = true;
                 self.send(Job::Keys);
@@ -1403,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn one_time_key_stays_masked_until_reveal_and_queues_confirmations() {
+    fn one_time_key_can_be_copied_while_masked_and_queues_confirmations() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, Instant::now());
         app.show_secret(MadeKey {
@@ -1412,8 +1420,8 @@ mod tests {
             expires: None,
             note: String::new(),
         });
-        app.activate(Act::CopySecret);
-        assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, copied: None, .. })));
+        app.copy_one_time_key(|key| key == "fixture");
+        assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, copied: Some(true), .. })));
         app.ask(Job::Drain { on: true, plan: None }, Error::new(ErrorKind::Confirm, "Drain?"));
         assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, .. })));
         app.activate(Act::RevealSecret);

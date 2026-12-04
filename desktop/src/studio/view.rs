@@ -209,7 +209,12 @@ impl App {
             v.ui.hit(track, Act::StudioScrollbar);
         }
         let fy = footer.cy() - button::HEIGHT / 2.0;
-        let cancel = if yes.is_empty() { "Close" } else { "Cancel" };
+        let cancel = match form.as_ref().map(|f| &f.edit) {
+            Some(super::Edit::RawPrompt) => "Stay",
+            Some(super::Edit::ExitPrompt) => "Cancel",
+            _ if yes.is_empty() => "Close",
+            _ => "Cancel",
+        };
         let route_actions = if matches!(form.as_ref().map(|f| &f.edit), Some(super::Edit::TestRoute)) {
             self.route_footer()
         } else {
@@ -218,7 +223,14 @@ impl App {
         if !route_actions.is_empty() {
             v.right_buttons(fy, &route_actions);
         } else if yes.is_empty() {
-            v.right_buttons(fy, &[(cancel, Kind::Secondary, (!self.studio.save_busy).then_some(Action::Back))]);
+            v.right_buttons(
+                fy,
+                &[(
+                    cancel,
+                    Kind::Secondary,
+                    (!self.studio.save_busy && !self.studio.exit_after_route).then_some(Action::Back),
+                )],
+            );
         } else {
             let mut buttons = vec![];
             if back {
@@ -325,26 +337,34 @@ impl App {
                 view.draw_buttons(view.x, y, &buttons);
             }
             Row::Changes(changes) => {
-                let cols = [ui::Col::new("Field", 1.45), ui::Col::new("On disk", 1.0), ui::Col::new("Proposed", 1.0)];
-                ui::table(
-                    view.ui,
-                    view.p,
-                    view.x,
-                    y,
-                    view.w,
-                    &cols,
-                    changes
-                        .iter()
-                        .map(|c| {
-                            vec![
-                                ui::Cell::Mono(c.path.clone()),
-                                ui::Cell::Text(c.disk.clone()),
-                                ui::Cell::Text(c.proposed.clone()),
-                            ]
-                        })
-                        .collect(),
-                    "",
-                );
+                let widths = change_columns(view.w);
+                let height = changes_height(view.p, view.w, changes);
+                ui::card(view.p, &pal, Rect::new(view.x, y, view.w, height));
+                let mut left = view.x + 12.0;
+                for (caption, width) in ["Field", "On disk", "Proposed"].into_iter().zip(widths) {
+                    view.p.text(Face::Ui, 12.0, left, y + 16.0, caption, pal.muted, width - 12.0);
+                    left += width;
+                }
+                let mut top = y + 32.0;
+                for change in changes {
+                    view.p.fill(Rect::new(view.x, top, view.w, view.p.px()), pal.line);
+                    left = view.x + 12.0;
+                    let cells = [(Face::Mono, &change.path), (Face::Ui, &change.disk), (Face::Ui, &change.proposed)];
+                    for ((face, value), width) in cells.into_iter().zip(widths) {
+                        view.p.paragraph_wrapped(
+                            face,
+                            12.5,
+                            left,
+                            top + 9.0,
+                            width - 12.0,
+                            value,
+                            pal.text,
+                            Wrap::Anywhere,
+                        );
+                        left += width;
+                    }
+                    top += change_height(view.p, widths, change);
+                }
             }
             Row::Steps(step) => {
                 let mut x = view.x;
@@ -537,7 +557,7 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         Row::Heading(_) => 30.0,
         Row::Check(..) => 32.0,
         Row::Area(_, _, h) => h + 10.0,
-        Row::Changes(changes) => 44.0 + changes.len() as f32 * ui::ROW_H,
+        Row::Changes(changes) => changes_height(p, w, changes) + 10.0,
         Row::Steps(_) => 44.0,
         Row::ConnectModels(models) => {
             if models.is_empty() {
@@ -559,6 +579,25 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         }
         _ => 42.0,
     }
+}
+
+fn change_columns(width: f32) -> [f32; 3] {
+    let width = width - 12.0;
+    [width * 0.52, width * 0.24, width * 0.24]
+}
+
+fn change_height(p: &mut Painter, widths: [f32; 3], change: &crate::local::FieldDifference) -> f32 {
+    [(Face::Mono, &change.path), (Face::Ui, &change.disk), (Face::Ui, &change.proposed)]
+        .into_iter()
+        .zip(widths)
+        .map(|((face, value), width)| p.paragraph_height_wrapped(face, 12.5, width - 12.0, value, Wrap::Anywhere))
+        .fold(18.0, f32::max)
+        + 18.0
+}
+
+fn changes_height(p: &mut Painter, width: f32, changes: &[crate::local::FieldDifference]) -> f32 {
+    let widths = change_columns(width);
+    32.0 + changes.iter().map(|change| change_height(p, widths, change)).sum::<f32>()
 }
 
 fn measured_fact(p: &mut Painter, width: f32, value: &str) -> f32 {

@@ -1,7 +1,7 @@
 use mdshared_ui::theme::{DARK, LIGHT};
-use model_gateway::panel::{Conn, GatewayConfig, KeyCounts, KeyList, Public, Running, Slots, Status};
+use model_gateway::panel::{Conn, GatewayConfig, KeyCounts, KeyList, MadeKey, Public, Running, Slots, Status};
 use model_gateway_desktop::{
-    app::{Act, App, Page},
+    app::{Act, App, Dialog, Page},
     local::{
         self, BackendKind, BackendListing, BridgeStatus, CatalogModel, ConfigSchema, LocalDraft, LocalPaths,
         RouteReport, RouteStage, RouteTarget, ServedModel, WorkerAuthStatus, WorkerProviderAuth,
@@ -47,7 +47,7 @@ pub(super) fn render(dir: &Path, work: &Path) {
     fs::write(&operator, format!("state-dir = {}\n", work.join("fake-gateway").display())).unwrap();
     let mut cfg = json!({"$schema":"https://opencode.ai/config.json",
     "compaction":{"auto":true},"logLevel":"INFO",
-    "providers":{"local":local::new_backend("Home gateway",ENDPOINT,None)},
+            "providers":{"local":local::new_backend("Home gateway",ENDPOINT,None)},
     "agents":{
       "review-sol":{"model":"local/gpt-6.2-sol","mode":"subagent","description":"Reviews code and reports findings",
         "system":"Return specific findings with file and line references."},
@@ -72,6 +72,7 @@ pub(super) fn render(dir: &Path, work: &Path) {
     save_json(&config, &cfg);
     save_json(&worker_file, &workers);
     let mut app = App::new(operator, LIGHT, Instant::now());
+    app.use_local_page_fixtures();
     app.status = Some(status());
     app.location.as_mut().expect("fixture admin connection").remote = Some("192.168.1.3".into());
     app.show(Page::Models);
@@ -119,18 +120,20 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.studio.auth = Some(sign_ins());
     let discovery = || {
         Ok(BackendListing {
-            kind: BackendKind::OpenAiCompatible,
+            kind: BackendKind::LmStudio,
             models: vec![
                 ServedModel {
                     id: "gpt-6.2-sol".into(),
                     name: "GPT-6.2 Sol".into(),
                     context: Some(500_000),
+                    loaded: Some(true),
                     ..Default::default()
                 },
                 ServedModel {
                     id: "sonnet".into(),
                     name: "Sonnet".into(),
                     context: Some(1_000_000),
+                    loaded: Some(true),
                     ..Default::default()
                 },
                 ServedModel {
@@ -186,7 +189,18 @@ pub(super) fn render(dir: &Path, work: &Path) {
         app.close_dialog();
         let _ = app.take_local_jobs();
     }
+    app.connect_fixture(KeyList { file: None, from_gateway: true, keys: vec![] }, 2);
+    emit(&mut app, Action::ReplaceCredential);
+    emit(&mut app, Action::Submit);
+    pair(&mut app, dir, "connect-review-replacement");
+    app.close_dialog();
+    let _ = app.take_local_jobs();
 
+    app.connect_fixture(KeyList { file: None, from_gateway: true, keys: vec![] }, 3);
+    app.connection_origin_fixture("https://fixture.example.invalid/v1");
+    pair(&mut app, dir, "connect-review-origin");
+    app.close_dialog();
+    let _ = app.take_local_jobs();
     app.connect_fixture(KeyList { file: None, from_gateway: true, keys: vec![] }, 3);
     emit(&mut app, Action::ConnectDiff);
     pair(&mut app, dir, "connect-field-review");
@@ -197,12 +211,24 @@ pub(super) fn render(dir: &Path, work: &Path) {
     let draft_provider = &mut connected.opencode_mut()["providers"]["local"]["models"];
     draft_provider["haiku"] = json!({"name":"Haiku","limit":{"context":1000000,"output":128000}});
     let report = connected.save(&schema).unwrap();
+    let mut receipt = local::ConnectionReceipt::default();
+    receipt.provider = "local".into();
+    receipt.key_label = "opencode".into();
+    receipt.key_id = Some("4e81aa03".into());
+    receipt.created = true;
     app.local_done(Reply::Connected(Ok((
         connected,
-        local::ConnectOutcome { provider: "local".into(), key_id: "4e81aa03".into(), report, reused: false },
+        local::ConnectOutcome {
+            provider: "local".into(),
+            key_id: "4e81aa03".into(),
+            report,
+            reused: false,
+            receipt: Box::new(receipt),
+        },
     ))));
     pair(&mut app, dir, "connection-saved");
     emit(&mut app, Action::UndoConnect);
+    settle_fixture_jobs(&mut app);
     pair(&mut app, dir, "undo-connection");
     app.close_dialog();
     let restored = LocalDraft::open(paths.clone()).unwrap();
@@ -243,8 +269,15 @@ pub(super) fn render(dir: &Path, work: &Path) {
     modal(&mut app, dir, "schema-custom-field", Action::SchemaCustom("/settings".into()));
     emit(&mut app, Action::ConfigTab(2));
     pair(&mut app, dir, "configuration-raw");
+    app.studio.areas.insert(2, mdshared_ui::textarea::TextArea::with_text("{\n  \"logLevel\": \"DEBUG\"\n}"));
+    app.show(Page::Workers);
+    pair(&mut app, dir, "unapplied-raw-navigation");
+    app.close_dialog();
+    emit(&mut app, Action::ReviewSave);
+    pair(&mut app, dir, "unapplied-raw-save");
+    emit(&mut app, Action::ResolveRaw(false));
     emit(&mut app, Action::ConfigTab(0));
-    app.local_done(Reply::Active(Some(2)));
+    app.local_done(Reply::Active(None));
     pair(&mut app, dir, "restart-opencode");
     app.close_dialog();
 
@@ -275,6 +308,10 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.show(Page::Overview);
     let target = RouteTarget::Worker("gateway-reviewer".into());
     modal(&mut app, dir, "test-route", Action::TestRoute(Some(target.clone())));
+    app.running_route_fixture(target.clone());
+    assert!(!app.request_local_exit());
+    pair(&mut app, dir, "test-route-exit");
+    app.close_dialog();
     let report = RouteReport {
         stages: [
             ("Bridge list", "14:32:12.042", 42),
@@ -320,6 +357,7 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.show(Page::Workers);
     let draft = app.studio.draft.as_mut().unwrap();
     draft.opencode_mut()["compaction"]["auto"] = false.into();
+    draft.opencode_mut()["agents"]["review-sol"]["permissions"][0]["effect"] = "ask".into();
     draft.workers_mut()["default"] = "gateway-reviewer".into();
     pair(&mut app, dir, "workers-unsaved");
     emit(&mut app, Action::ReviewSave);
@@ -332,10 +370,22 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.close_dialog();
     let mut external = cfg.clone();
     external["compaction"]["auto"] = Value::Null;
+    external["agents"]["review-sol"]["permissions"][0]["effect"] = "allow".into();
     save_json(&config, &external);
     app.local_tick();
     settle_fixture_jobs(&mut app);
     modal(&mut app, dir, "external-conflict", Action::CompareDisk);
+    app.dialog = Some(Dialog::Secret {
+        made: MadeKey {
+            key: "synthetic key never sent to a gateway".into(),
+            label: "opencode".into(),
+            expires: None,
+            note: "The managed credential file was not updated. The new key is available here to copy.".into(),
+        },
+        copied: None,
+        revealed: false,
+    });
+    pair(&mut app, dir, "rotated-key-masked");
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)

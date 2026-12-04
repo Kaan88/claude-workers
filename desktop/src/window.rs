@@ -241,6 +241,7 @@ impl Window {
                 let out = f.field.on_event(cx, &mut f.input, r, true, event);
                 if out.taken() {
                     if out == FieldOutcome::Edited {
+                        self.app.local_field_edited(id);
                         cx.request_redraw_all();
                     }
                     return true;
@@ -284,6 +285,9 @@ impl Window {
         let Some(&rect) = self.app.studio.area_rects.get(&n) else { return false };
         let Some(text) = self.app.studio.areas.get_mut(&n) else { return false };
         let outcome = text.on_event(cx, rect, self.app.studio.area_focus == Some(n), event);
+        if outcome == mdshared_ui::textarea::Outcome::Edited {
+            self.app.local_field_edited(FieldId::Studio(n));
+        }
         if outcome.redraw() {
             cx.request_redraw_all();
         }
@@ -554,7 +558,7 @@ impl HostApp for Window {
             _ => {}
         }
         if let Event::Key(key) = &event {
-            if key.name.as_ref().is_some_and(|name| self.app.local_key(name, key.mods)) {
+            if key.name.as_ref().is_some_and(|name| self.app.local_key(name, key.mods, key.repeat)) {
                 self.flush(cx);
                 cx.request_redraw_all();
                 return;

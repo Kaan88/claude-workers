@@ -92,12 +92,6 @@ struct DraftFile {
     value: Value,
 }
 
-#[derive(Clone)]
-struct PendingWorkerSave {
-    opencode_revision: String,
-    targets: Vec<(String, String)>,
-}
-
 /// Two logical drafts, each retaining its own source text and content revision.
 #[derive(Clone)]
 pub struct LocalDraft {
@@ -108,7 +102,36 @@ pub struct LocalDraft {
     save_import: bool,
     opencode_revision: u64,
     last_magic_plugins: Vec<MagicPlugin>,
-    pending_worker_save: Option<PendingWorkerSave>,
+}
+
+/// The disk watcher needs paths and hashes, not editor text or credential values.
+pub struct DraftStamp {
+    paths: LocalPaths,
+    revisions: [String; 2],
+}
+
+impl DraftStamp {
+    pub fn refresh(&self) -> Result<Option<LocalDraft>, String> {
+        if self.changed()? {
+            self.reload().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn reload(&self) -> Result<LocalDraft, String> {
+        LocalDraft::open(self.paths.clone())
+    }
+
+    fn changed(&self) -> Result<bool, String> {
+        let mut changed = false;
+        for (file, expected) in [LocalFile::OpenCode, LocalFile::Workers].into_iter().zip(&self.revisions) {
+            let path = file.path(&self.paths);
+            let bytes = read_bytes(path).map_err(|error| format!("{} · {error}", path.display()))?;
+            changed |= revision(bytes.as_deref()) != *expected;
+        }
+        Ok(changed)
+    }
 }
 
 #[derive(Debug)]
@@ -195,7 +218,6 @@ impl LocalDraft {
             save_import: false,
             last_magic_plugins,
             opencode_revision: DRAFT_REVISION.fetch_add(1, Ordering::Relaxed),
-            pending_worker_save: None,
         })
     }
 
@@ -204,6 +226,9 @@ impl LocalDraft {
     }
     pub fn opencode(&self) -> &Value {
         &self.config.value
+    }
+    pub fn opencode_revision(&self) -> u64 {
+        self.opencode_revision
     }
     pub fn opencode_mut(&mut self) -> &mut Value {
         self.opencode_revision = DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -263,15 +288,14 @@ impl LocalDraft {
     }
 
     pub fn changed_on_disk(&self) -> Result<bool, String> {
-        let mut changed = false;
-        for snapshot in [&self.config.snapshot, &self.workers.snapshot] {
-            match snapshot.checked_bytes() {
-                Ok(_) => {}
-                Err(SaveIssue::Conflict) => changed = true,
-                Err(error) => return Err(format!("{} · {error}", snapshot.path.display())),
-            }
+        self.disk_stamp().changed()
+    }
+
+    pub fn disk_stamp(&self) -> DraftStamp {
+        DraftStamp {
+            paths: self.paths.clone(),
+            revisions: [self.config.snapshot.revision.clone(), self.workers.snapshot.revision.clone()],
         }
-        Ok(changed)
     }
 
     pub fn review_changes(&self, file: LocalFile) -> Vec<FieldDifference> {
@@ -289,7 +313,7 @@ impl LocalDraft {
         &self,
         mut latest: Self,
         use_draft: &std::collections::BTreeSet<usize>,
-    ) -> (Self, Vec<(LocalFile, FieldDifference)>) {
+    ) -> (Self, Vec<(LocalFile, FieldConflict)>) {
         let mut conflicts = vec![];
         for (file, draft, target) in [
             (LocalFile::OpenCode, &self.config, &mut latest.config),
@@ -298,7 +322,9 @@ impl LocalDraft {
             target.value =
                 merge_fields("", Some(&draft.base), Some(&draft.value), Some(&target.base), &mut |path, disk, ours| {
                     let index = conflicts.len();
-                    conflicts.push((file, preview_change(path, disk, ours)));
+                    let mut details = Vec::new();
+                    collect_changes(path, disk, ours, &mut details);
+                    conflicts.push((file, FieldConflict { path: path.into(), details }));
                     use_draft.contains(&index)
                 })
                 .unwrap_or_default();
@@ -313,7 +339,6 @@ impl LocalDraft {
         *saved.opencode_mut() = self.config.base.clone();
         saved.workers.value = saved.workers.base.clone();
         saved.save_import = false;
-        saved.pending_worker_save = None;
         saved
     }
 
@@ -333,6 +358,8 @@ impl LocalDraft {
         if !config_changed && !workers_changed {
             return Ok(vec![]);
         }
+        validate_gateway_key_references(self.opencode())
+            .map_err(|message| error(LocalFile::OpenCode, SaveIssue::Invalid(message)))?;
         let canonical = |path: &Path| {
             fs::canonicalize(path).unwrap_or_else(|_| {
                 fs::canonicalize(parent(path))
@@ -379,9 +406,9 @@ impl LocalDraft {
             self.paths.check_migrated().map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
             check_workers(&self.workers.value).map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
             if config_changed {
-                self.validate_pending_targets(&self.config.value).map_err(|issue| error(LocalFile::Workers, issue))?;
+                self.validate_worker_targets(&self.config.value).map_err(|issue| error(LocalFile::Workers, issue))?;
             } else {
-                self.verify_pending_worker_save().map_err(|issue| error(LocalFile::Workers, issue))?;
+                self.verify_worker_targets_on_disk().map_err(|issue| error(LocalFile::Workers, issue))?;
             }
             let raw = self.workers.render(false).map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
             edits.push((LocalFile::Workers, raw));
@@ -408,12 +435,11 @@ impl LocalDraft {
             completed: Box::default(),
         })?;
         let edits = self.prepare(schema)?;
-        let saving_workers = edits.iter().any(|(file, _)| *file == LocalFile::Workers);
         let mut report = SaveReport::default();
         let plugins_changed = ["plugins", "plugin"].iter().any(|key| self.config.base[*key] != self.config.value[*key]);
         for (file, raw) in edits {
             if file == LocalFile::Workers {
-                if let Err(issue) = self.verify_pending_worker_save() {
+                if let Err(issue) = self.verify_worker_targets_on_disk() {
                     return Err(SaveError { file: self.paths.workers.clone(), issue, completed: Box::new(report) });
                 }
             }
@@ -427,62 +453,36 @@ impl LocalDraft {
             if file == LocalFile::OpenCode {
                 report.opencode = Some(saved);
                 report.restart_required = plugins_changed;
-                if saving_workers {
-                    self.pending_worker_save = Some(self.worker_save_dependency());
-                }
             } else {
                 report.workers = Some(saved);
                 self.workers_imported = false;
                 self.save_import = false;
-                self.pending_worker_save = None;
             }
         }
         Ok(report)
     }
 
-    fn worker_save_dependency(&self) -> PendingWorkerSave {
-        let targets = entries(&self.workers.value["workers"])
-            .filter_map(|(name, worker)| {
-                let agent = worker["agent"].as_str()?;
-                let changed = self.workers.base["workers"].get(name) != Some(worker);
-                (changed
-                    && WorkerRuns::of(worker) == Some(WorkerRuns::OpenCode)
-                    && self.config.base["agents"].get(agent).is_some_and(Value::is_object)
-                    && !super::BUILTIN_AGENTS.contains(&agent))
-                .then(|| (name.clone(), agent.to_owned()))
-            })
-            .collect();
-        PendingWorkerSave { opencode_revision: self.config.snapshot.revision.clone(), targets }
-    }
-
-    fn verify_pending_worker_save(&self) -> Result<(), SaveIssue> {
-        let Some(pending) = &self.pending_worker_save else { return Ok(()) };
-        if pending.targets.is_empty() {
-            return Ok(());
-        }
+    fn verify_worker_targets_on_disk(&self) -> Result<(), SaveIssue> {
         let current = config_read(&self.paths, LocalFile::OpenCode).map_err(SaveIssue::Invalid)?;
-        if current.revision == pending.opencode_revision && current.revision == self.config.snapshot.revision {
-            return self.validate_pending_targets(&self.config.base);
+        if current.revision == self.config.snapshot.revision {
+            return self.validate_worker_targets(&self.config.base);
         }
         let current = decode_jsonc(&current.raw).map_err(|_| {
             SaveIssue::Invalid(
                 "The OpenCode configuration changed and could not be verified for the pending workers.".into(),
             )
         })?;
-        self.validate_pending_targets(&current)
+        self.validate_worker_targets(&current)
     }
 
-    fn validate_pending_targets(&self, config: &Value) -> Result<(), SaveIssue> {
-        let Some(pending) = &self.pending_worker_save else { return Ok(()) };
-        for (worker, original_agent) in &pending.targets {
-            let entry = &self.workers()["workers"][worker];
-            let agent = if WorkerRuns::of(entry) == Some(WorkerRuns::OpenCode) {
-                text(&entry["agent"])
-            } else if !super::workers_of_agent(self.workers(), original_agent).is_empty() {
-                original_agent
-            } else {
+    fn validate_worker_targets(&self, config: &Value) -> Result<(), SaveIssue> {
+        for (name, entry) in entries(&self.workers()["workers"]) {
+            if self.workers.base["workers"].get(name) == Some(entry)
+                || WorkerRuns::of(entry) != Some(WorkerRuns::OpenCode)
+            {
                 continue;
-            };
+            }
+            let agent = text(&entry["agent"]);
             if !super::BUILTIN_AGENTS.contains(&agent) && !config["agents"].get(agent).is_some_and(Value::is_object) {
                 return Err(SaveIssue::Invalid(format!(
                     "The OpenCode agent \"{agent}\" is missing from the current configuration. Restore it or update the pending worker before retrying."
@@ -493,11 +493,28 @@ impl LocalDraft {
     }
 }
 
+fn validate_gateway_key_references(config: &Value) -> Result<(), String> {
+    for (id, provider) in entries(&config["providers"]) {
+        if [&provider["settings"]["apiKey"], &provider["apiKey"]]
+            .into_iter()
+            .any(|value| text(value).trim_start().starts_with("kweb_"))
+        {
+            return Err(format!("Provider {id} has a literal gateway API key. Replace it with an OpenCode {{file:…}} or {{env:…}} reference before saving."));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct FieldDifference {
     pub path: String,
     pub disk: String,
     pub proposed: String,
+}
+
+pub struct FieldConflict {
+    pub path: String,
+    pub details: Vec<FieldDifference>,
 }
 
 fn preview_change(path: &str, disk: Option<&Value>, proposed: Option<&Value>) -> FieldDifference {
@@ -532,6 +549,21 @@ fn collect_changes(path: &str, disk: Option<&Value>, proposed: Option<&Value>, o
                 collect_changes(&pointer(path, key), None, Some(value), output);
             }
         }
+        (Some(Value::Object(fields)), None) if !fields.is_empty() => {
+            for (key, value) in fields {
+                collect_changes(&pointer(path, key), Some(value), None, output);
+            }
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            for i in 0..a.len().max(b.len()) {
+                collect_changes(&pointer(path, &i.to_string()), a.get(i), b.get(i), output);
+            }
+        }
+        (None, Some(Value::Array(values))) | (Some(Value::Array(values)), None) if !values.is_empty() => {
+            for (i, value) in values.iter().enumerate() {
+                collect_changes(&pointer(path, &i.to_string()), disk.map(|_| value), proposed.map(|_| value), output);
+            }
+        }
         _ => output.push(preview_change(path, disk, proposed)),
     }
 }
@@ -548,6 +580,22 @@ fn merge_fields(
     }
     if disk == base {
         return ours.cloned();
+    }
+    // Permission rules and other arrays are order-sensitive. Apply a structural conflict
+    // together, while allowing independent field edits within stable positions to merge.
+    if let (Some(Value::Array(base)), Some(Value::Array(ours)), Some(Value::Array(disk))) = (base, ours, disk) {
+        let moved =
+            |values: &[Value]| values.iter().enumerate().any(|(i, item)| item != &base[i] && base.contains(item));
+        if base.len() == ours.len() && base.len() == disk.len() && !moved(ours) && !moved(disk) {
+            return Some(Value::Array(
+                (0..base.len())
+                    .map(|i| {
+                        merge_fields(&pointer(path, &i.to_string()), base.get(i), ours.get(i), disk.get(i), conflict)
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            ));
+        }
     }
     if let (Some(Value::Object(a)), Some(Value::Object(b))) = (ours, disk) {
         if base.is_none_or(Value::is_object) {
@@ -888,6 +936,7 @@ impl RawConfig {
             }
             Ok(())
         })?;
+        super::model_edits::clear_changed_provider_origins(draft.opencode(), &mut value);
         Ok(value)
     }
 }
@@ -918,6 +967,75 @@ fn walk(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn save_and_external_conflicts_show_permission_array_fields_without_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(root.path(), root.path());
+        fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        let base = json!({"agents":{"review":{"permissions":[{"action":"edit","resource":"*","effect":"ask"}]}},
+            "providers":{"local":{"settings":{"headers":{"Authorization":["Bearer old"]}}}}});
+        fs::write(&paths.opencode, base.to_string()).unwrap();
+        let mut ours = LocalDraft::open(paths.clone()).unwrap();
+        ours.opencode_mut()["agents"]["review"]["permissions"][0]["effect"] = "deny".into();
+        ours.opencode_mut()["providers"]["local"]["settings"]["headers"]["Authorization"][0] = "Bearer new".into();
+        let diff = ours.review_changes(LocalFile::OpenCode);
+        assert!(diff
+            .iter()
+            .any(|d| d.path.ends_with("/permissions/0/effect") && d.disk == "ask" && d.proposed == "deny"));
+        assert!(diff.iter().any(|d| d.path.ends_with("/Authorization/0") && d.proposed == "Protected value"));
+        let mut disk = base;
+        disk["agents"]["review"]["permissions"][0]["effect"] = "allow".into();
+        disk["agents"]["review"]["permissions"][0]["resource"] = "src/**".into();
+        fs::write(&paths.opencode, disk.to_string()).unwrap();
+        let latest = LocalDraft::open(paths).unwrap();
+        let (resolved, conflicts) = ours.rebase(latest, &[0].into_iter().collect());
+        assert_eq!(conflicts[0].1.details[0].disk, "allow");
+        assert_eq!(conflicts[0].1.details[0].proposed, "deny");
+        assert_eq!(resolved.opencode()["agents"]["review"]["permissions"][0]["resource"], "src/**");
+    }
+
+    #[test]
+    fn workers_only_save_rechecks_the_open_code_file_for_changed_targets() {
+        let _guard = SAVE_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(root.path(), root.path());
+        fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        fs::write(&paths.opencode, r#"{"agents":{"review":{"mode":"all"}}}"#).unwrap();
+        let mut draft = LocalDraft::open(paths.clone()).unwrap();
+        super::super::write_agent_worker(draft.workers_mut(), "review", "review", false).unwrap();
+        let schema = ConfigSchema::bundled().unwrap();
+        assert!(draft.preflight(&schema).is_ok());
+        fs::write(&paths.opencode, "{}").unwrap();
+        assert!(draft.save(&schema).unwrap_err().to_string().contains("agent \"review\" is missing"));
+        assert!(!paths.workers.exists());
+    }
+
+    #[test]
+    fn save_refuses_literal_gateway_keys_without_echoing_the_secret() {
+        let root = tempfile::tempdir().unwrap();
+        let mut draft = LocalDraft::open(LocalPaths::for_home(root.path(), root.path())).unwrap();
+        draft.opencode_mut()["providers"] =
+            json!({"local":super::super::new_backend("Test","http://localhost:18090/v1",Some("kweb_private"))});
+        let schema = ConfigSchema::bundled().unwrap();
+        let error = draft.preflight(&schema).unwrap_err().to_string();
+        assert!(error.contains("{file:…} or {env:…}"));
+        assert!(!error.contains("kweb_private"));
+        draft.opencode_mut()["providers"]["local"]["settings"]["apiKey"] = "{env:FIXTURE_GATEWAY_KEY}".into();
+        assert!(draft.preflight(&schema).is_ok());
+    }
+
+    #[test]
+    fn watcher_stamp_detects_disk_edits_after_draft_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(root.path(), root.path());
+        let mut draft = LocalDraft::open(paths.clone()).unwrap();
+        let stamp = draft.disk_stamp();
+        draft.opencode_mut()["compaction"] = json!({"auto":false});
+        fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        fs::write(&paths.opencode, r#"{"compaction":{"auto":true}}"#).unwrap();
+        assert_eq!(stamp.refresh().unwrap().unwrap().opencode()["compaction"]["auto"], true);
+    }
 
     #[test]
     fn partial_save_retry_rechecks_worker_agent_on_disk() {

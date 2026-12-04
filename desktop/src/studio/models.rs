@@ -8,6 +8,7 @@ use mdshared_ui::{
     gfx::{Face, Rect},
 };
 use serde_json::{json, Value};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ID: u16 = 10;
 const NAME: u16 = 11;
@@ -45,6 +46,12 @@ impl App {
                 "Revocation pending for the previously connected key.",
                 Level::Warn,
                 Some(("Retry revocation", Action::UndoConnect)),
+            );
+        } else if self.studio.wizard.receipt.is_some() {
+            v.notice(
+                "A gateway connection receipt is available.",
+                Level::Plain,
+                Some(("Undo connection", Action::UndoConnect)),
             );
         }
         let providers = local::providers(self.config());
@@ -168,22 +175,26 @@ impl App {
         let endpoint = local::display_endpoint(p.base_url.unwrap_or(""));
         let info = format!("{id} · {endpoint}");
         let (x, y, w) = if narrow {
-            (v.x + 22.0, v.y + 37.0, v.w - 22.0)
+            (v.x + 22.0, v.y + 43.0, v.w - 22.0)
         } else {
             (v.x + heading, v.y + 15.0, edge - v.x - heading - 8.0)
         };
         v.p.text(Face::Mono, 12.5, x, y, &info, v.ui.pal.text, w);
         let end = v.p.measure(Face::Mono, 12.5, &info) + 12.0;
-        if end + 120.0 < w {
-            if let Some((snapshot, result)) = self.studio.discoveries.get(id) {
-                if snapshot == &self.config()["providers"][id] {
-                    let (label, level) =
-                        if result.is_ok() { ("Reachable", Level::Good) } else { ("Discovery failed", Level::Warn) };
-                    v.ui.chip(v.p, x + end, y, label, level);
-                }
+        let mut status_line = 0.0;
+        if let Some(observed) =
+            self.studio.discoveries.get(id).filter(|seen| seen.provider == self.config()["providers"][id])
+        {
+            let (label, level) = probe_label(&observed.status, observed.at);
+            if end + ui::chip_width(v.p, &label) < w {
+                v.ui.chip(v.p, x + end, y, &label, level);
+            } else {
+                status_line = 24.0;
+                v.ui.chip(v.p, x, y + 22.0, &label, level);
             }
         }
-        v.y += if narrow { 54.0 } else { 38.0 };
+        v.y += if narrow { 62.0 } else { 38.0 };
+        v.y += status_line;
         if collapsed {
             return;
         }
@@ -240,6 +251,9 @@ impl App {
     }
 
     pub(super) fn draft_mut(&mut self) -> Result<&mut LocalDraft, String> {
+        if self.studio.bridge_started {
+            return Err("Wait for bridge setup to finish and reload the local files.".into());
+        }
         self.studio.draft.as_mut().ok_or_else(|| "Load local configuration first.".into())
     }
 
@@ -608,11 +622,7 @@ impl App {
                 }
             }
             Edit::Twin(id, url) => {
-                local::set_path(
-                    &mut self.draft_mut()?.opencode_mut()["providers"][id],
-                    &["settings", "baseURL"],
-                    Some(json!(url)),
-                );
+                local::change_provider_endpoint(&mut self.draft_mut()?.opencode_mut()["providers"][id], url)?;
                 self.discover(id.clone())?;
             }
             Edit::ProviderMenu => {}
@@ -636,6 +646,48 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn probe_providers(&mut self) {
+        if self.studio.fixture_no_probes {
+            return;
+        }
+        let Some(draft) = &self.studio.draft else { return };
+        let Some(providers) = draft.opencode()["providers"].as_object() else { return };
+        for (id, provider) in providers {
+            if self
+                .studio
+                .discoveries
+                .get(id)
+                .is_some_and(|seen| &seen.provider == provider && seen.received.elapsed() < Duration::from_secs(30))
+                || !self.studio.probing.insert(id.clone())
+            {
+                continue;
+            }
+            let (id, provider) = (id.clone(), provider.clone());
+            self.studio.tasks.push(Box::new(move || {
+                let status = local::probe_backend(&provider);
+                Reply::ProviderProbe(id, provider, status, SystemTime::now())
+            }));
+        }
+    }
+
+    pub(super) fn provider_probe_done(
+        &mut self,
+        id: String,
+        provider: Value,
+        status: local::BackendProbe,
+        at: SystemTime,
+    ) {
+        self.studio.probing.remove(&id);
+        if self.config()["providers"][&id] == provider {
+            self.studio.discoveries.insert(id, ProviderObservation { provider, status, received: Instant::now(), at });
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn use_local_page_fixtures(&mut self) {
+        self.studio.fixture_no_probes = true;
+    }
+
     pub(super) fn discovery_done(
         &mut self,
         id: String,
@@ -647,9 +699,10 @@ impl App {
         if self.config()["providers"][&id] != p {
             return;
         }
-        self.studio
-            .discoveries
-            .insert(id.clone(), (p.clone(), result.as_ref().map(|v| v.models.len()).map_err(Clone::clone)));
+        let at = SystemTime::now();
+        let status = result.as_ref().map(local::BackendProbe::from_listing).unwrap_or(local::BackendProbe::Offline);
+        let (observed, _) = probe_label(&status, at);
+        self.provider_probe_done(id.clone(), p.clone(), status, at);
         if self.page != Page::Models || self.dialog.is_some() {
             return;
         }
@@ -662,7 +715,8 @@ impl App {
                         "Server not reachable",
                         Edit::Twin(id, twin.clone()),
                         "Use this PC’s server",
-                        vec![Row::Text(e), Row::Text(format!("The same server type answered at {twin}."))],
+                        vec![Row::Text(e), Row::Text(format!("The same server type answered at {twin}.")),
+                            Row::Text("The new origin will be checked without the previous credential or sensitive headers. Review any new credential in Edit provider.".into())],
                     ));
                 } else {
                     self.toast(e, Level::Bad);
@@ -675,7 +729,7 @@ impl App {
             BackendKind::LmStudio => "LM Studio",
             BackendKind::OpenAiCompatible => "OpenAI-compatible /models",
         };
-        let mut rows = vec![Row::Text(format!("{} models reported by {source}.", listing.models.len()))];
+        let mut rows = vec![Row::Text(format!("{source} · {observed}"))];
         if !plan.add.is_empty() {
             rows.push(Row::Heading("New".into()));
             rows.extend(
@@ -723,4 +777,64 @@ impl App {
 
 fn tokens(value: Option<u64>) -> String {
     value.map_or("Unset".into(), |n| local::format_tokens(Some(n)))
+}
+
+pub(super) struct ProviderObservation {
+    provider: Value,
+    status: local::BackendProbe,
+    received: Instant,
+    at: SystemTime,
+}
+
+fn probe_label(status: &local::BackendProbe, at: SystemTime) -> (String, Level) {
+    let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 86400;
+    let time = format!("{:02}:{:02} UTC", secs / 3600, secs / 60 % 60);
+    match status {
+        local::BackendProbe::Online { kind: BackendKind::LmStudio, served, loaded } => {
+            (format!("{served} served · {loaded} loaded · {time}"), Level::Good)
+        }
+        local::BackendProbe::Online { served, .. } => (format!("{served} served · {time}"), Level::Good),
+        local::BackendProbe::Offline => (format!("Offline · {time}"), Level::Warn),
+        local::BackendProbe::NoUrl => ("No URL".into(), Level::Plain),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn models_page_queues_a_probe_and_sync_preview_shows_the_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = local::LocalPaths::for_home(dir.path(), dir.path());
+        let mut draft = LocalDraft::open(paths).unwrap();
+        let provider = local::new_backend("Fixture", "http://127.0.0.1:1/v1", None);
+        draft.opencode_mut()["providers"] = json!({"fixture":provider});
+        let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, Instant::now());
+        app.studio.draft = Some(draft);
+        app.studio.catalog_started = true;
+        app.location = None;
+        app.show(Page::Models);
+        assert_eq!(app.take_local_jobs().len(), 1);
+        assert!(app.studio.probing.contains("fixture"));
+        let listing = BackendListing {
+            kind: BackendKind::LmStudio,
+            models: vec![local::ServedModel { id: "fixture".into(), loaded: Some(true), ..Default::default() }],
+        };
+        let status = local::BackendProbe::from_listing(&listing);
+        app.provider_probe_done(
+            "fixture".into(),
+            provider.clone(),
+            status,
+            UNIX_EPOCH + Duration::from_secs(12 * 3600),
+        );
+        let observation = &app.studio.discoveries["fixture"];
+        assert_eq!(probe_label(&observation.status, observation.at).0, "1 served · 1 loaded · 12:00 UTC");
+        app.show(Page::Models);
+        assert!(app.take_local_jobs().is_empty());
+        app.discovery_done("fixture".into(), provider, Ok(listing), None);
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(
+            |row| matches!(row, Row::Text(text) if text.contains("1 served · 1 loaded") && text.ends_with("UTC"))
+        ));
+    }
 }

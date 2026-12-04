@@ -211,7 +211,9 @@ pub fn run(gw: &Gateway, job: &Job) -> Result<Reply, Error> {
         Job::Drain { on, plan } => Reply::Draining(gw.drain_planned(*on, plan.as_deref())?),
         Job::CreateKey(new) => Reply::Made(gw.create_key(new)?),
         Job::RevokeKey { name, plan } => Reply::KeyChange(gw.revoke_key_planned(name, plan.as_deref())?),
-        Job::RotateKey { name, days, plan } => Reply::Made(gw.rotate_key_planned(name, *days, plan.as_deref())?),
+        Job::RotateKey { name, days, plan } => {
+            Reply::Made(crate::local::rotate_gateway_key(gw, name, *days, plan.as_deref())?)
+        }
         Job::PruneKeys { plan } => Reply::KeyChange(gw.prune_keys_planned(plan.as_deref())?),
         Job::SetPublic { on, cancel, plan } => Reply::Public(gw.set_public_planned(*on, *cancel, plan.as_deref())?),
         Job::ChangeList { list, address, add, overwrite, plan } => {
