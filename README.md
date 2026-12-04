@@ -2172,6 +2172,55 @@ the `plan`'s token, and is done when sent again with `"plan": "<token>"`, if wha
 still exactly what was asked; otherwise it answers 409 again, with "It changed since you were
 asked; look again." and the new question and token. (`"confirm": true` alone is not enough.)
 
+## The desktop app (Windows)
+
+`desktop/` is the Model Gateway app for Windows: one native window that runs a gateway on a Linux
+server and edits what uses it on this PC. It replaces Workers Studio, the desktop app of
+[Claude Workers](https://github.com/Kaan88/claude-workers), so OpenCode's configuration, the worker
+list and the gateway are edited in one place. Its sidebar has five groups:
+
+| Group | Pages |
+|---|---|
+| Monitor | Overview, Activity (gateway runs and worker jobs), Log |
+| Gateway | Keys, Usage, Limits, Access |
+| OpenCode | Models & providers, Agents, Configuration (Context, All settings, Raw JSON) |
+| Claude Workers | Workers (with worker sign-ins), Bridge |
+| Application | Set up the gateway, Settings |
+
+Find (Ctrl+K) jumps to any page or item.
+
+**Gateway pages** talk to the gateway over SSH as set in Settings (server, user, port, key file);
+see "A gateway on another machine (`--remote`)". **Set up the gateway** walks through installing
+it on a Linux server: every command can be copied, and with SSH set up each one has a Run button
+that runs it on the server, with its output underneath and Stop. Commands that change the server
+show exactly what they will run (for a service file that differs from the installed one, the
+diff) and ask first. Sign-ins that need typing (`claude`, `codex login`, the web panel's
+password) open a terminal with `ssh -t` instead. A key created there is shown once, masked until
+Reveal.
+
+**OpenCode and Claude Workers pages** edit `~/.config/opencode/opencode.json` (or `.jsonc`;
+`OPENCODE_GUI_CONFIG` overrides it) and `~/.config/claude-workers/workers.json`. Edits are staged:
+nothing is written until **Save**, which shows what changes in each file, keeps comments and
+formatting, backs up the old file, and refuses when the file changed on disk meanwhile (the
+change is shown field by field). Secrets are masked in Raw JSON.
+
+Between the two halves:
+
+- **Connect to OpenCode** adds the gateway's models to OpenCode as a provider, with each model's
+  context and output limits. It creates (or reuses) one key named `opencode`, used by both your
+  own OpenCode and Claude Workers, keeps it in a file only your Windows account can read
+  (`%LOCALAPPDATA%\ModelGateway\credentials`), and puts only a `{file:…}` reference in
+  `opencode.json`. A provider that already points at the gateway is updated in place, keeping
+  its ID. **Undo connection** removes what it added and revokes the key it created.
+- **Create agent** on a gateway model makes an OpenCode agent on it and, optionally, offers it to
+  Claude as a worker.
+- **Test route** checks the gateway API, an OpenCode subagent and a Claude worker stage by stage.
+  A test sends a real request and so uses the model's quota; the app says so before it runs.
+
+Build and install: `pwsh packaging\inno\build.ps1` builds both programs in release and writes
+`dist\model-gateway-setup-<version>.exe` (Inno Setup 6 or 7). The setup is per user, needs no
+administrator rights, and leaves your settings, keys and OpenCode files alone.
+
 ## Coming from kweb-bridge
 
 Until version 0.1.0 the project was called kweb-bridge. The program keeps no fallback to the
