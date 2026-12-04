@@ -175,8 +175,8 @@ ROUTES
                                 max_tokens, stop, suffix); no tools
     POST /v1/complete           legacy Anthropic Text Completions (Human/Assistant transcript,
                                 stream or whole); named keys use the messages scope
-    POST /v1/images/generations  generate images with Codex (n = 1 to 4), in b64_json or as
-                                data URLs; named keys use the chat scope
+    POST /v1/images/generations  generate images with Codex (n = 1 to 4), with exact sizing and
+                                PNG, JPEG or WebP output; named keys use the chat scope
     POST /v1/images/edits       edit multipart or inline JSON images with Codex
     POST /v1/images/variations  make variations of one multipart image with Codex
     GET  /v1/models[/<id>]      the models offered (read by both kinds of client); pages

@@ -626,7 +626,7 @@ clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
 | `POST /v1/responses` | OpenAI Responses: streamed (semantic events) or whole, `input` as a string or items (`message` with `input_text`/`input_image`/`output_text`, `function_call`, `function_call_output`), `instructions`, function tools, `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning.effort`, `text.format`, `usage`; keeps no state (below) |
 | `POST /v1/completions` | legacy OpenAI completions: one `prompt`, streamed or whole, `max_tokens`, `stop`, `suffix`, `stream_options.include_usage`; no tools (below) |
 | `POST /v1/complete` | Legacy Anthropic Text Completions with a `Human`/`Assistant` prompt, whole JSON or `completion` and `ping` SSE events |
-| `POST /v1/images/generations` | Generate 1 to 4 images through Codex. Returns `b64_json` or inline data URLs |
+| `POST /v1/images/generations` | Generate 1 to 4 images through Codex. Resize and encode as PNG, JPEG or WebP, returned as `b64_json` or inline data URLs |
 | `POST /v1/images/edits` | Edit images through Codex from multipart uploads or inline JSON image URLs, with an optional mask |
 | `POST /v1/images/variations` | Make variations of one multipart image through Codex |
 | `POST /v1/embeddings` | 501, embeddings are unavailable through the CLIs |
@@ -1245,12 +1245,27 @@ the next run is admitted. The normal lockdown, run limits and disconnect handlin
 `chat` key scope covers all three Images routes, key allow-lists check the resolved Codex model,
 and usage records one request and each started run under `images`.
 
-`size` accepts positive `WxH` dimensions or `auto`. Size, quality, background and mask behavior
-are model instructions. The response is `{"created": <unix seconds>, "data": [{"b64_json":
-"<base64>"}, ...]}`. `response_format: "url"` changes each item to an inline `data:` URL in `url`.
-The gateway returns the original image bytes and accepts `output_format` and `user` without
-using them. If a run produces no image, the request returns 502 with the model's reply when
-available. Admission or run failures end the request without partial results.
+All three routes accept `size: "WxH"` with each dimension from 64 to 4096 pixels. The gateway
+scales to cover the requested dimensions and crops to the centre for an exact fit. `size: "auto"`
+or an omitted size preserves the source dimensions. The gateway also passes the requested size,
+quality, background and any mask instructions to the model.
+
+`output_format` accepts `png` (the default), `jpeg` and `webp`. An already correctly sized PNG
+is returned byte for byte. JPEG and WebP accept integer `output_compression` values from 0 to 100,
+with higher values preserving more detail. Both default to 85. `background: "transparent"` with
+JPEG returns 400. JPEG composites existing transparency onto white, while PNG and WebP can carry
+alpha.
+
+The response contains `created`, `data`, `output_format`, `size`, `quality` and `background`.
+Each `data` item has `b64_json` by default. `response_format: "url"` returns `url` with an inline
+`data:` URL of the encoded image's media type. `size` reports the common output dimensions, or
+`auto` if several outputs kept different source dimensions. `quality` and `background` report the
+requested settings, with `auto` as the default.
+
+The generated file and the encoded result must each fit `--max-image-bytes`. The output worker
+bounds source dimensions, pixel count and decoder allocations, and renders one image at a time.
+An output that cannot be opened or rendered within those limits returns 502. If a run produces no image, the 502 includes the
+model's reply when available. A request that fails returns no partial results.
 
 ## Safety model
 

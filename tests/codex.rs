@@ -9,6 +9,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 use model_gateway::panel::{Gateway as AdminGateway, NewKey};
 use serde_json::{json, Value};
 use support::*;
@@ -516,26 +517,183 @@ fn png_bytes() -> Vec<u8> {
         .unwrap()
 }
 
+fn fixture_gateway(pixels: &RgbImage) -> (Gateway, Vec<u8>) {
+    let gateway = codex_gateway(json!([{"when": "Draw", "steps": [{"image": "fixture"}]}]), &[]);
+    let mut fixture = Vec::new();
+    PngEncoder::new(&mut fixture)
+        .write_image(pixels.as_raw(), pixels.width(), pixels.height(), ExtendedColorType::Rgb8)
+        .unwrap();
+    std::fs::write(gateway.dir.join("generated-fixture.png"), &fixture).unwrap();
+    (gateway, fixture)
+}
+
+fn draw(gateway: &Gateway, mut options: Value) -> Resp {
+    options["prompt"] = json!("Draw");
+    gateway.request("POST", IMAGES, None, Some(&options.to_string()))
+}
+
+fn output_bytes(item: &Value, media: &str) -> Vec<u8> {
+    let limits = model_gateway::config::Limits::default();
+    let image = if let Some(url) = item["url"].as_str() {
+        model_gateway::image::Image::from_url(url, &limits).unwrap()
+    } else {
+        model_gateway::image::Image::from_base64(media, item["b64_json"].as_str().unwrap(), &limits).unwrap()
+    };
+    assert_eq!(image.media_type, media);
+    image.bytes().unwrap()
+}
+
+fn texture(width: u32, height: u32) -> RgbImage {
+    let mut seed = 1u32;
+    RgbImage::from_fn(width, height, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let [r, g, b, _] = seed.to_le_bytes();
+        Rgb([r, g, b])
+    })
+}
+
 #[test]
 fn images_generation_returns_one_base64_image_with_the_first_codex_model() {
     let prompt = "Draw a square bridge";
     let gateway = codex_gateway(json!([{"when": prompt, "steps": image_steps()}]), &["--codex-model", "gpt-second"]);
-    let request = json!({"prompt": prompt, "n": 1, "size": "1024x1024"});
+    let request = json!({"prompt": prompt, "n": 1});
     let response = gateway.request("POST", IMAGES, None, Some(&request.to_string()));
     assert_eq!(response.status, 200, "{}", response.body);
     let result = response.json();
     assert!(result["created"].as_u64().is_some_and(|t| t.abs_diff(model_gateway::keys::now()) < 60));
-    assert_eq!(result, json!({"created": result["created"], "data": [{"b64_json": PNG}]}));
+    assert_eq!(
+        result,
+        json!({"created": result["created"], "data": [{"b64_json": PNG}],
+        "size": "1x1", "output_format": "png", "quality": "auto", "background": "auto"})
+    );
     let records = gateway.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert!(args_of(record).windows(2).any(|pair| pair == ["-m", CODEX_MODEL]));
     assert_eq!(record["prompt"], prompt);
     let system = record["system"].as_str().unwrap();
-    assert!(system.contains("(image_gen) exactly once") && system.contains("1024x1024"), "{system}");
+    assert!(system.contains("(image_gen) exactly once"), "{system}");
     assert!(record["mcp_url"].is_null() && !args_of(record).iter().any(|arg| arg.contains(prompt)));
     gateway.assert_no_cli_left();
     assert!(!Path::new(record["generated_dir"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn images_generation_resizes_to_1024_square_with_a_center_crop() {
+    let pixels = RgbImage::from_fn(1254, 836, |x, y| {
+        if x < 209 {
+            Rgb([255, 0, 0])
+        } else if x >= 1045 {
+            Rgb([0, 0, 255])
+        } else if y < 418 {
+            Rgb([0, 255, 0])
+        } else {
+            Rgb([255, 255, 0])
+        }
+    });
+    let (gateway, _) = fixture_gateway(&pixels);
+    let response = draw(&gateway, json!({"size":"1024x1024", "quality":"high", "background":"opaque"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let output = response.json();
+    assert_eq!(output["size"], "1024x1024");
+    assert_eq!(output["output_format"], "png");
+    assert_eq!(output["quality"], "high");
+    assert_eq!(output["background"], "opaque");
+    let file = output_bytes(&output["data"][0], "image/png");
+    let rendered = image::load_from_memory(&file).unwrap().into_rgb8();
+    assert_eq!(rendered.dimensions(), (1024, 1024));
+    for x in [8, 512, 1015] {
+        assert_eq!(rendered.get_pixel(x, 256).0, [0, 255, 0]);
+        assert_eq!(rendered.get_pixel(x, 768).0, [255, 255, 0]);
+    }
+    assert!(gateway.records()[0]["system"].as_str().unwrap().contains("1024x1024"));
+}
+
+#[test]
+fn images_generation_auto_preserves_png_bytes_and_dimensions() {
+    let (gateway, source) = fixture_gateway(&texture(141, 80));
+    let response = draw(&gateway, json!({"size": "auto", "response_format":"url"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let output = response.json();
+    assert_eq!(output["size"], "141x80");
+    assert_eq!(output["output_format"], "png");
+    let encoded = output_bytes(&output["data"][0], "image/png");
+    assert_eq!(encoded, source);
+}
+
+#[test]
+fn images_generation_jpeg_uses_compression_and_is_smaller_than_png() {
+    let (gateway, png) = fixture_gateway(&texture(320, 192));
+    let jpeg = |options| {
+        let response = draw(&gateway, options);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let output = response.json();
+        assert_eq!(output["output_format"], "jpeg");
+        assert_eq!(output["size"], "320x192");
+        let bytes = output_bytes(&output["data"][0], "image/jpeg");
+        assert!(bytes.starts_with(b"\xff\xd8\xff"));
+        assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgb8().dimensions(), (320, 192));
+        bytes
+    };
+    let normal = jpeg(json!({"output_format":"jpeg"}));
+    let low = jpeg(json!({"output_format":"jpeg", "output_compression":30, "response_format":"url"}));
+    assert!(low.len() < normal.len() && normal.len() < png.len());
+}
+
+#[test]
+fn images_generation_webp_honors_compression_and_data_url_mime() {
+    let (gateway, _) = fixture_gateway(&texture(96, 64));
+    let webp = |quality| {
+        let response =
+            draw(&gateway, json!({"output_format":"webp", "output_compression":quality, "response_format":"url"}));
+        assert_eq!(response.status, 200, "{}", response.body);
+        let output = response.json();
+        assert_eq!(output["output_format"], "webp");
+        assert_eq!(output["size"], "96x64");
+        let file = output_bytes(&output["data"][0], "image/webp");
+        assert!(file.starts_with(b"RIFF") && &file[8..12] == b"WEBP");
+        assert_eq!(image::load_from_memory(&file).unwrap().into_rgb8().dimensions(), (96, 64));
+        file
+    };
+    assert!(webp(0).len() < webp(100).len());
+}
+
+#[test]
+fn images_generation_validates_dimensions_format_and_compression_before_a_run() {
+    let gateway = codex_gateway(plain(), &[]);
+    for (options, param) in [
+        (json!({"size":"63x1024"}), "size"),
+        (json!({"size":"1024x4097"}), "size"),
+        (json!({"size":"portrait"}), "size"),
+        (json!({"output_format":"gif"}), "output_format"),
+        (json!({"output_format":"jpeg", "output_compression":101}), "output_compression"),
+        (json!({"output_format":"webp", "output_compression":-1}), "output_compression"),
+        (json!({"output_format":"png", "output_compression":50}), "output_compression"),
+        (json!({"output_format":"jpeg", "background":"transparent"}), "background"),
+    ] {
+        let response = draw(&gateway, options.clone());
+        assert_eq!(response.status, 400, "{options}: {}", response.body);
+        assert_eq!(response.json()["error"]["param"], param);
+    }
+    assert!(gateway.records().is_empty());
+}
+
+#[test]
+fn images_generation_applies_max_image_bytes_to_the_encoded_result() {
+    let gateway = codex_gateway(json!([{"when": "Draw", "steps": [{"image": "png"}]}]), &["--max-image-bytes", "80"]);
+    let response = draw(&gateway, json!({"size":"64x64", "output_format":"jpeg"}));
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "image_output_too_large");
+}
+
+#[test]
+fn images_generation_rejects_oversized_source_dimensions_before_resizing() {
+    let (gateway, _) = fixture_gateway(&texture(8193, 1));
+    let response = draw(&gateway, json!({"size":"64x64"}));
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "image_output_too_large");
 }
 
 #[test]
@@ -547,8 +705,8 @@ fn images_generation_accepts_aliases_and_returns_an_inline_url() {
     let image_url = json!([{"url": format!("data:image/png;base64,{PNG}")}]);
     for (model, expected) in [("gpt-image-1", "gpt-second"), ("dall-e-3", "gpt-second"), (CODEX_MODEL, CODEX_MODEL)] {
         let prompt = format!("Draw {model}");
-        let request = json!({"prompt": prompt, "model": model, "size": "768x1024", "quality": "high",
-            "background": "transparent", "response_format": "url", "output_format": "jpeg", "user": "end-user",
+        let request = json!({"prompt": prompt, "model": model, "quality": "high",
+            "background": "transparent", "response_format": "url", "user": "end-user",
             "ignored_field": true});
         let response = gateway.request("POST", "/images/generations", None, Some(&request.to_string()));
         assert_eq!(response.status, 200, "{}", response.body);
@@ -556,7 +714,7 @@ fn images_generation_accepts_aliases_and_returns_an_inline_url() {
         let record = gateway.records().into_iter().find(|r| r["prompt"] == prompt).unwrap();
         assert!(args_of(&record).windows(2).any(|pair| pair == ["-m", expected]));
         let system = record["system"].as_str().unwrap();
-        for instruction in ["768x1024", "high", "transparent"] {
+        for instruction in ["high", "transparent"] {
             assert!(system.contains(instruction), "{system}");
         }
         assert!(!system.contains("end-user"));
@@ -651,13 +809,20 @@ fn images_edits_accept_multipart_images_and_mask_in_order() {
             (r#"name="mask"; filename="mask.png""#, &png),
             (r#"name="model""#, b"sonnet[1m]"),
             (r#"name="n""#, b"2"),
-            (r#"name="size""#, b"768x1024"),
+            (r#"name="size""#, b"64x96"),
             (r#"name="quality""#, b"high"),
             (r#"name="background""#, b"transparent"),
         ],
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json()["data"], json!([{"b64_json": PNG}, {"b64_json": PNG}]));
+    let output = r.json();
+    assert_eq!(output["size"], "64x96");
+    let data = output["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    for item in data {
+        let file = output_bytes(item, "image/png");
+        assert_eq!(image::load_from_memory(&file).unwrap().into_rgb8().dimensions(), (64, 96));
+    }
     let records = gateway.records();
     assert_eq!(records.len(), 2);
     for record in records {
@@ -671,7 +836,7 @@ fn images_edits_accept_multipart_images_and_mask_in_order() {
         let prompt = record["prompt"].as_str().unwrap();
         assert!(prompt.contains("Mask for the first input image: [image 3]"), "{prompt}");
         let system = record["system"].as_str().unwrap();
-        for fragment in ["Edit the attached", "Transparent areas are where to edit", "768x1024", "high"] {
+        for fragment in ["Edit the attached", "Transparent areas are where to edit", "64x96", "high"] {
             assert!(system.contains(fragment), "{system}");
         }
     }
@@ -718,10 +883,17 @@ fn images_variations_pass_the_source_to_codex_and_return_an_inline_url() {
             (r#"name="image"; filename="one.png""#, &png_bytes()),
             (r#"name="model""#, b"dall-e-2"),
             (r#"name="response_format""#, b"url"),
+            (r#"name="output_format""#, b"webp"),
+            (r#"name="output_compression""#, b"65"),
+            (r#"name="size""#, b"96x64"),
         ],
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json()["data"], json!([{"url": format!("data:image/png;base64,{PNG}")}]));
+    let output = r.json();
+    assert_eq!(output["output_format"], "webp");
+    assert_eq!(output["size"], "96x64");
+    let file = output_bytes(&output["data"][0], "image/webp");
+    assert_eq!(image::load_from_memory(&file).unwrap().into_rgb8().dimensions(), (96, 64));
     let record = &gateway.records()[0];
     assert_eq!(record["images"].as_array().unwrap().len(), 1);
     assert!(record["prompt"].as_str().unwrap().contains("[image 1]"));

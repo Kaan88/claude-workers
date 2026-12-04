@@ -24,7 +24,8 @@
 //!                                // ("name!=result;" when the gateway marked it an error)
 //!     {"image": "png"},          // a generated image: a file in the thread's folder under
 //!                                // $CODEX_HOME/generated_images ("png", "jpeg", or "text" for
-//!                                // a file that is no image); {"image": "png", "bytes": n} pads it
+//!                                // a file that is no image, or "fixture" to copy generated-fixture.png
+//!                                // from CODEX_HOME); {"image": "png", "bytes": n} pads it
 //!     {"notice": "words"},       // an item of type error, which is no failure
 //!     {"dropped": "words"},      // a top-level error line, which is none either
 //!     {"sleep_ms": 100}, {"hang_ms": 30000},
@@ -236,6 +237,7 @@ fn main() -> ExitCode {
             let mut bytes = match kind {
                 "jpeg" => JPEG.to_vec(),
                 "text" => b"this is no image".to_vec(),
+                "fixture" => std::fs::read(home.join("generated-fixture.png")).unwrap_or_default(),
                 _ => PNG.to_vec(),
             };
             if let Some(n) = step["bytes"].as_u64() {

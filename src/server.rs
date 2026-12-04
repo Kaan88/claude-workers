@@ -989,7 +989,16 @@ async fn image_answer(
         meter.counts.runs += 1;
         match collect_whole(events, run::Backend::Codex.ended(), meter).await {
             Ok(answer) => match answer.images.into_iter().next() {
-                Some(image) => images.push(image),
+                Some(image) => match reply.output.render(image, state.limits().max_image_bytes).await {
+                    Ok(rendered) => images.push(rendered),
+                    Err(error) => {
+                        meter.failed();
+                        let mut response =
+                            error_response(protocol, 502, error.message(), "server_error", error.code(), None, false);
+                        response.extensions_mut().insert(ErrorKind(error.code()));
+                        return Ok(response);
+                    }
+                },
                 None => {
                     meter.failed();
                     return Ok(no_image(
@@ -1009,7 +1018,7 @@ async fn image_answer(
             run.await.map_err(|_| Refusal::Internal)?;
         }
     }
-    Ok(http::json(200, reply.body(created, images)))
+    Ok(http::json(200, reply.body(created, images)?))
 }
 
 /// Counts one answer into the usage history when it is done (or dropped): requests, a run when

@@ -1,11 +1,11 @@
 //! OpenAI Images operations, with one served Codex run per result.
 
-use std::num::NonZeroU32;
-
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::config::{valid_model_name, Config, Limits, BUILTIN_MODELS};
 use crate::image::Image;
+use crate::image_output::{self, Format, Rendered, Settings};
 use crate::multipart;
 use crate::openai::{self, ChatRequest, Content, Message, Refusal};
 
@@ -23,19 +23,51 @@ enum ResponseFormat {
 
 pub struct Reply {
     pub count: usize,
+    pub output: Settings,
     format: ResponseFormat,
+    quality: &'static str,
+    background: &'static str,
 }
 
 impl Reply {
-    pub fn body(self, created: u64, images: Vec<Image>) -> String {
-        let data: Vec<_> = images
+    pub fn body(self, created: u64, images: Vec<Rendered>) -> Result<String, Refusal> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Item {
+            B64Json(String),
+            Url(String),
+        }
+        #[derive(Serialize)]
+        struct Body {
+            created: u64,
+            data: Vec<Item>,
+            output_format: &'static str,
+            size: String,
+            quality: &'static str,
+            background: &'static str,
+        }
+        let size = images
+            .first()
+            .filter(|first| images.iter().all(|image| image.size == first.size))
+            .map_or_else(|| "auto".to_owned(), |first| format!("{}x{}", first.size.0, first.size.1));
+        let data = images
             .into_iter()
-            .map(|image| match self.format {
-                ResponseFormat::Base64 => json!({"b64_json": Value::String(image.data)}),
-                ResponseFormat::Url => json!({"url": format!("data:{};base64,{}", image.media_type, image.data)}),
+            .map(|result| match self.format {
+                ResponseFormat::Base64 => Item::B64Json(result.image.data),
+                ResponseFormat::Url => {
+                    Item::Url(format!("data:{};base64,{}", result.image.media_type, result.image.data))
+                }
             })
             .collect();
-        json!({"created": created, "data": data}).to_string()
+        serde_json::to_string(&Body {
+            created,
+            data,
+            output_format: self.output.format.name(),
+            size,
+            quality: self.quality,
+            background: self.background,
+        })
+        .map_err(|_| Refusal::Internal)
     }
 }
 
@@ -85,12 +117,69 @@ fn model<'a>(config: &'a Config, requested: Option<&Value>) -> Result<&'a str, R
     }
 }
 
-fn dimensions(size: &str) -> Option<(NonZeroU32, NonZeroU32)> {
+fn dimensions(size: &str) -> Option<(u32, u32)> {
     let (width, height) = size.split_once('x')?;
     if !width.bytes().chain(height.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((width.parse().ok()?, height.parse().ok()?))
+    let bounded = |side: &str| {
+        side.parse().ok().filter(|n| (image_output::MIN_DIMENSION..=image_output::MAX_DIMENSION).contains(n))
+    };
+    Some((bounded(width)?, bounded(height)?))
+}
+
+const BAD_COMPRESSION: Refusal =
+    Refusal::InvalidImageRequest("output_compression", "output_compression must be a whole number from 0 to 100");
+
+fn output_settings(body: &Value, background: &str) -> Result<Settings, Refusal> {
+    let size = match &body["size"] {
+        Value::Null => None,
+        Value::String(s) if s == "auto" => None,
+        other => Some(other.as_str().and_then(dimensions).ok_or(Refusal::InvalidImageRequest(
+            "size",
+            "size must be auto or WxH with both dimensions from 64 to 4096 pixels",
+        ))?),
+    };
+    let format = match &body["output_format"] {
+        Value::Null => Format::Png,
+        Value::String(s) if s == "png" => Format::Png,
+        Value::String(s) if s == "jpeg" => Format::Jpeg,
+        Value::String(s) if s == "webp" => Format::Webp,
+        _ => return Err(Refusal::InvalidImageRequest("output_format", "output_format must be png, jpeg or webp")),
+    };
+    if format == Format::Jpeg && background == "transparent" {
+        return Err(Refusal::InvalidImageRequest(
+            "background",
+            "transparent background is unavailable with jpeg output",
+        ));
+    }
+    let compression = match &body["output_compression"] {
+        Value::Null => 85,
+        _ if format == Format::Png => {
+            return Err(Refusal::InvalidImageRequest(
+                "output_compression",
+                "output_compression requires jpeg or webp output",
+            ))
+        }
+        value => value.as_u64().filter(|n| *n <= 100).ok_or(BAD_COMPRESSION)? as u8,
+    };
+    Ok(Settings { format, size, compression })
+}
+
+fn setting(
+    body: &Value,
+    field: &'static str,
+    allowed: &[&'static str],
+    message: &'static str,
+) -> Result<&'static str, Refusal> {
+    match &body[field] {
+        Value::Null => Ok("auto"),
+        value => allowed
+            .iter()
+            .copied()
+            .find(|&word| value.as_str() == Some(word))
+            .ok_or(Refusal::InvalidImageRequest(field, message)),
+    }
 }
 
 #[derive(Default)]
@@ -121,13 +210,14 @@ fn form_request(content_type: &str, body: &[u8], limits: &Limits) -> Result<(Val
                     inputs.images.push(image);
                 }
             }
-            "prompt" | "model" | "n" | "size" | "quality" | "response_format" | "background" => {
+            "prompt" | "model" | "n" | "size" | "quality" | "response_format" | "background" | "output_format"
+            | "output_compression" => {
                 let text = std::str::from_utf8(field.bytes)
                     .map_err(|_| Refusal::InvalidImageRequest("body", "multipart text fields must be UTF-8"))?;
-                let value = if name == "n" {
-                    text.parse::<u64>().map(Value::from).map_err(|_| BAD_COUNT)?
-                } else {
-                    Value::from(text)
+                let value = match name {
+                    "n" => text.parse::<u64>().map(Value::from).map_err(|_| BAD_COUNT)?,
+                    "output_compression" => text.parse::<u64>().map(Value::from).map_err(|_| BAD_COMPRESSION)?,
+                    _ => Value::from(text),
                 };
                 if options.insert(name.to_string(), value).is_some() {
                     return Err(Refusal::InvalidImageRequest("body", "multipart text fields may appear only once"));
@@ -212,6 +302,19 @@ pub fn parse_request(
         Value::String(s) if s == "url" => ResponseFormat::Url,
         _ => return Err(Refusal::InvalidImageRequest("response_format", "response_format must be b64_json or url")),
     };
+    let quality = setting(
+        &body,
+        "quality",
+        &["auto", "low", "medium", "high", "standard", "hd"],
+        "quality must be auto, low, medium, high, standard or hd",
+    )?;
+    let background = setting(
+        &body,
+        "background",
+        &["auto", "opaque", "transparent"],
+        "background must be auto, opaque or transparent",
+    )?;
+    let output = output_settings(&body, background)?;
 
     let task = match operation {
         Operation::Generate => "Use the user's message as the image prompt.",
@@ -220,34 +323,16 @@ pub fn parse_request(
     };
     let mut notes = vec![format!("Call the image generation tool (image_gen) exactly once to generate one image. {task} \
         Do no other work and return no text after generating the image. If you cannot generate it, briefly explain why.")];
-    if !body["size"].is_null() && body["size"].as_str() != Some("auto") {
-        let (width, height) = body["size"].as_str().and_then(dimensions).ok_or(Refusal::InvalidImageRequest(
-            "size",
-            "size must be auto or WxH with positive integer dimensions, for example 1024x1024",
-        ))?;
+    if let Some((width, height)) = output.size {
         notes.push(format!(
             "Use a size of {width}x{height} pixels. If the exact size is unavailable, match its aspect ratio."
         ));
     }
-    for (field, allowed, message) in [
-        (
-            "quality",
-            &["auto", "low", "medium", "high", "standard", "hd"][..],
-            "quality must be auto, low, medium, high, standard or hd",
-        ),
-        ("background", &["auto", "opaque", "transparent"][..], "background must be auto, opaque or transparent"),
-    ] {
-        if !body[field].is_null() {
-            let value = body[field].as_str().filter(|v| allowed.contains(v));
-            match value {
-                Some("auto") => {}
-                Some(value) => notes.push(format!("Use {value} for the image's {field}.")),
-                None => return Err(Refusal::InvalidImageRequest(field, message)),
-            }
+    for (field, value) in [("quality", quality), ("background", background)] {
+        if value != "auto" {
+            notes.push(format!("Use {value} for the image's {field}."));
         }
     }
-    // `output_format` and `user` are accepted as compatibility fields. The bytes are the
-    // tool's own output, and no end-user identifier is needed by Codex.
     let mut content = Content::from(prompt);
     for image in inputs.images {
         content.push_text("\n");
@@ -264,5 +349,8 @@ pub fn parse_request(
     }
     let messages = vec![Message::User(content)];
     openai::check_conversation(&messages, limits)?;
-    Ok((ChatRequest { extra_notes: notes, ..ChatRequest::new(model, messages) }, Reply { count, format }))
+    Ok((
+        ChatRequest { extra_notes: notes, ..ChatRequest::new(model, messages) },
+        Reply { count, format, output, quality, background },
+    ))
 }

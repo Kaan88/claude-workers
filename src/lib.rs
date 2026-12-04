@@ -23,6 +23,7 @@ pub mod config;
 pub mod ctl;
 pub mod http;
 pub mod image;
+mod image_output;
 mod images;
 pub mod keys;
 pub mod limits;
