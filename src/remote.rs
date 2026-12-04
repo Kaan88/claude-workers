@@ -55,7 +55,7 @@ pub struct Remote {
     pub command: Option<String>,
     /// The gateway's state directory on the far side, when it is not the default there.
     pub state_dir: Option<String>,
-    /// Passed through as `-o <option>`.
+    /// Passed through as `-o <option>`, except IdentityFile which uses `-i <path>`.
     pub options: Vec<String>,
     /// The ssh program; `ssh` when none.
     pub program: Option<PathBuf>,
@@ -99,8 +99,17 @@ impl Remote {
         // gateway's own timeout for the same reason, the other way round.
         let mut args: Vec<String> = vec!["-T".into(), "-o".into(), "BatchMode=yes".into()];
         for option in &self.options {
-            args.push("-o".into());
-            args.push(option.clone());
+            if let Some((name, path)) = option.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("IdentityFile") {
+                    let path = path.trim().trim_matches('"');
+                    if path.is_empty() {
+                        return Err("IdentityFile needs a path".into());
+                    }
+                    args.extend(["-i".into(), path.into()]);
+                    continue;
+                }
+            }
+            args.extend(["-o".into(), option.clone()]);
         }
         args.extend(["-o".into(), "ConnectTimeout=15".into(), "--".into(), self.host.clone()]);
         args.push(self.command().to_string());
@@ -546,7 +555,7 @@ mod tests {
             host: "server.example.org".into(),
             command: Some("~/.local/bin/model-gateway".into()),
             state_dir: Some("/home/me/.local/state/model-gateway".into()),
-            options: vec!["Port=2222".into(), "IdentityFile=~/.ssh/id_gateway".into()],
+            options: vec!["Port=2222".into(), "IdentityFile=~/.ssh/my gateway".into()],
             program: None,
         };
         assert_eq!(
@@ -557,8 +566,8 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "Port=2222",
-                "-o",
-                "IdentityFile=~/.ssh/id_gateway",
+                "-i",
+                "~/.ssh/my gateway",
                 "-o",
                 "ConnectTimeout=15",
                 "--",

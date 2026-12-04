@@ -6,7 +6,7 @@
 //! Every action is something on the screen (a button, a switch, a check box, a menu of the
 //! sidebar). The window also routes shortcuts and keyboard input.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -195,6 +195,7 @@ pub enum Act {
     DialogYes,
     DialogNo,
     CopySecret,
+    RevealSecret,
     Toast(usize),
 }
 
@@ -224,6 +225,7 @@ pub enum Dialog {
     Secret {
         made: MadeKey,
         copied: Option<bool>,
+        revealed: bool,
     },
 }
 
@@ -326,6 +328,9 @@ pub struct App {
     pub usage_group: usize,
     pub cancel_public: bool,
     pub dialog: Option<Dialog>,
+    queued_dialogs: VecDeque<Dialog>,
+    pub(crate) confirm_yes_focused: bool,
+    confirm_opened: Option<Instant>,
     pub toasts: Vec<Toast>,
     /// Changes on their way: their buttons wait.
     pub busy: Vec<Job>,
@@ -425,6 +430,9 @@ impl App {
             usage_group: 0,
             cancel_public: false,
             dialog: None,
+            queued_dialogs: VecDeque::new(),
+            confirm_yes_focused: false,
+            confirm_opened: None,
             toasts: Vec::new(),
             busy: Vec::new(),
             in_flight: Vec::new(),
@@ -806,9 +814,17 @@ impl App {
             }
             Act::DialogYes => self.dialog_yes(),
             Act::DialogNo => self.close_dialog(),
+            Act::RevealSecret => {
+                if let Some(Dialog::Secret { revealed, .. }) = &mut self.dialog {
+                    *revealed = !*revealed;
+                }
+            }
             Act::CopySecret => {
-                if let Some(Dialog::Secret { made, copied }) = &mut self.dialog {
-                    *copied = Some(mdshared_ui::platform::set_clipboard_text(&made.key));
+                if let Some(Dialog::Secret { made, copied, revealed: true }) = &mut self.dialog {
+                    let success = mdshared_ui::platform::set_clipboard_text(&made.key);
+                    if success || *copied != Some(true) {
+                        *copied = Some(success);
+                    }
                 }
             }
             Act::Toast(i) => {
@@ -851,8 +867,53 @@ impl App {
         self.chosen.insert(app, ids);
     }
 
+    pub(crate) fn show_dialog(&mut self, dialog: Dialog) {
+        if matches!(self.dialog, Some(Dialog::Secret { .. }))
+            || (self.dialog.is_some() && matches!(dialog, Dialog::Secret { .. } | Dialog::SetupConfirm(_)))
+        {
+            self.queued_dialogs.push_back(dialog);
+            return;
+        }
+        self.find = None;
+        self.pressed = None;
+        self.confirm_yes_focused = false;
+        self.confirm_opened = matches!(dialog, Dialog::Confirm { .. } | Dialog::SetupConfirm(_)).then_some(self.now);
+        self.setup.confirm_scroll = 0.0;
+        self.dialog = Some(dialog);
+    }
+
+    pub(crate) fn show_secret(&mut self, made: MadeKey) {
+        self.show_dialog(Dialog::Secret { made, copied: None, revealed: false });
+    }
+
+    pub(crate) fn clear_dialog_clipboard(&self) {
+        if let Some(Dialog::Secret { made, copied: Some(true), .. }) = &self.dialog {
+            crate::setup::clear_if_matches(&made.key);
+        }
+    }
+
+    pub(crate) fn confirmation_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Confirm { .. } | Dialog::SetupConfirm(_)))
+    }
+
+    pub(crate) fn can_confirm_pointer(&self, clicks: u32) -> bool {
+        !self.confirmation_open()
+            || (clicks == 1
+                && self
+                    .confirm_opened
+                    .is_some_and(|opened| self.now.saturating_duration_since(opened) >= Duration::from_millis(350)))
+    }
+
+    pub(crate) fn confirmation_answer(&self) -> Act {
+        if self.confirm_yes_focused {
+            Act::DialogYes
+        } else {
+            Act::DialogNo
+        }
+    }
+
     pub fn close_dialog(&mut self) {
-        // A new key goes with its dialog: nothing keeps it after.
+        self.clear_dialog_clipboard();
         self.dialog = None;
         if matches!(
             self.focus,
@@ -866,7 +927,9 @@ impl App {
         ) {
             self.focus = None;
         }
-        self.offer_setup_key();
+        if let Some(dialog) = self.queued_dialogs.pop_front() {
+            self.show_dialog(dialog);
+        }
     }
 
     fn dialog_yes(&mut self) {
@@ -1055,7 +1118,7 @@ impl App {
             self.set_field_text(FieldId::RotateDays, "");
         }
         let job = job.unplanned();
-        self.dialog = Some(Dialog::Confirm { job, plan: e.plan, title: title.into(), text, warnings, yes: yes.into() });
+        self.show_dialog(Dialog::Confirm { job, plan: e.plan, title: title.into(), text, warnings, yes: yes.into() });
     }
 
     /// A job's answer came back.
@@ -1203,7 +1266,10 @@ impl App {
                 Level::Good,
             ),
             (Job::CreateKey(_) | Job::RotateKey { .. }, Reply::Made(made)) => {
-                self.dialog = Some(Dialog::Secret { made, copied: None });
+                if matches!(self.dialog, Some(Dialog::NewKey { busy: true, .. })) {
+                    self.close_dialog();
+                }
+                self.show_secret(made);
                 self.focus = None;
                 self.keys.loading = true;
                 self.send(Job::Keys);
@@ -1297,6 +1363,46 @@ pub fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmations_start_on_cancel_and_ignore_the_opening_click_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, Instant::now());
+        app.show_dialog(Dialog::Confirm {
+            job: Job::Drain { on: true, plan: None },
+            plan: None,
+            title: "Drain?".into(),
+            text: String::new(),
+            warnings: vec![],
+            yes: "Drain".into(),
+        });
+        assert_eq!(app.confirmation_answer(), Act::DialogNo);
+        assert!(!app.can_confirm_pointer(1));
+        app.now += Duration::from_millis(500);
+        assert!(!app.can_confirm_pointer(2));
+        assert!(app.can_confirm_pointer(1));
+    }
+
+    #[test]
+    fn one_time_key_stays_masked_until_reveal_and_queues_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, Instant::now());
+        app.show_secret(MadeKey {
+            key: "fixture".into(),
+            label: "opencode".into(),
+            expires: None,
+            note: String::new(),
+        });
+        app.activate(Act::CopySecret);
+        assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, copied: None, .. })));
+        app.ask(Job::Drain { on: true, plan: None }, Error::new(ErrorKind::Confirm, "Drain?"));
+        assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: false, .. })));
+        app.activate(Act::RevealSecret);
+        assert!(matches!(app.dialog, Some(Dialog::Secret { revealed: true, .. })));
+        app.close_dialog();
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        assert_eq!(app.confirmation_answer(), Act::DialogNo);
+    }
 
     #[test]
     fn a_message_becomes_a_sentence() {

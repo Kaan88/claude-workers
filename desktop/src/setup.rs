@@ -2,12 +2,16 @@
 
 mod activity;
 mod check;
+mod clipboard;
 mod commands;
 mod paint;
+mod pipes;
 mod run;
+mod unit;
 
 pub use activity::TextId;
 pub use check::Probe;
+pub(crate) use clipboard::clear_if_matches;
 pub use commands::CommandId;
 pub use run::{Outcome, Request, RunEvent, Task};
 
@@ -105,6 +109,7 @@ struct Target {
     ssh_key: String,
     command: String,
     remote_state: Option<String>,
+    ssh_options: Vec<String>,
     endpoint: Endpoint,
     keys: String,
     limits: String,
@@ -201,11 +206,13 @@ impl App {
         let matching_server = !values.server.is_empty() && values.server == self.conf.values.server;
         let keys = matching_server.then(|| self.running()?.keys.file.clone()).flatten();
         let limits = matching_server.then(|| self.limits.data.as_ref()?.config_file.clone()).flatten();
+        let remote = self.setup_remote().ok();
         Target {
             server: values.server,
             ssh_key: values.key_file,
             command: values.remote_command,
-            remote_state: self.setup_remote().ok().and_then(|remote| remote.state_dir),
+            remote_state: remote.as_ref().and_then(|remote| remote.state_dir.clone()),
+            ssh_options: remote.and_then(|remote| remote.ssh_args().ok()).unwrap_or_default(),
             endpoint,
             keys: keys.unwrap_or_else(|| KEYS_PATH.into()),
             limits: limits.unwrap_or_else(|| LIMITS_PATH.into()),
@@ -230,10 +237,10 @@ impl App {
     }
 
     fn setup_probe(&self, check: Check, target: &Target) -> Result<(Gateway, Probe), String> {
-        if check == Check::Connection {
-            return Ok((self.settings_gateway()?, Probe::Connection));
-        }
         let remote = self.setup_remote()?;
+        if check == Check::Connection {
+            return Ok((Gateway::remote(remote), Probe::Connection));
+        }
         let gateway = Gateway::remote(remote.clone());
         let probe = match check {
             Check::Binary => Probe::Binary(remote),
@@ -287,6 +294,7 @@ mod tests {
             ssh_key: "C:\\SSH keys\\gateway".into(),
             command: "/opt/bin/model-gateway".into(),
             remote_state: Some("~/gateway-state".into()),
+            ssh_options: vec![],
             endpoint,
             keys: "/srv/gateway config/keys.json".into(),
             limits: "/srv/gateway config/gateway.conf".into(),
@@ -313,11 +321,13 @@ mod tests {
     fn installation_commands_use_the_target_and_quote_paths() {
         let steps = target(Endpoint::parse("http://192.168.1.3:18100/v1").unwrap()).steps();
         assert!(steps[1].commands[0].text.contains("cp -p ~/.local/bin/model-gateway ~/.local/bin/model-gateway.bak"));
-        assert!(steps[1].commands[1].text.contains("'operator@gateway.lan:~/.local/bin/model-gateway'"));
+        assert!(steps[1].commands[1].text.contains("'operator@gateway.lan:~/.local/bin/model-gateway.scp-new'"));
         assert!(steps[2].commands[0].text.contains("--keys '/srv/gateway config/keys.json'"));
-        assert!(steps[3].commands[0].text.contains("--limits-in '/srv/gateway config/gateway.conf'"));
-        assert!(steps[3].commands[0].text.contains("lan='192.168.1.3'"));
-        assert!(steps[3].commands[0].text.contains("--port 18100"));
+        let unit = steps[3].commands[0].unit.as_ref().unwrap();
+        assert_eq!(unit.config.as_deref(), Some("/srv/gateway config/gateway.conf"));
+        assert!(unit.generate.contains("cfg='/srv/gateway config/gateway.conf'"));
+        assert!(steps[3].commands[0].unit.as_ref().unwrap().generate.contains("lan='192.168.1.3'"));
+        assert!(unit.generate.contains("--port 18100"));
         assert!(steps[4].commands[0].text.contains("--state-dir ~/gateway-state"));
     }
 

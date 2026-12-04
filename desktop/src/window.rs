@@ -259,7 +259,7 @@ impl Window {
     }
 
     /// Enter and Escape: a dialog's answers, and Enter in an address field presses its button.
-    fn answer_key(&mut self, key: &KeyName) -> bool {
+    fn answer_key(&mut self, key: &KeyName, repeat: bool) -> bool {
         match key {
             KeyName::Escape if self.app.dialog.is_some() => {
                 if !matches!(self.app.dialog, Some(Dialog::NewKey { busy: true, .. })) {
@@ -269,6 +269,18 @@ impl Window {
             }
             KeyName::Escape if self.app.focus.is_some() => {
                 self.app.focus = None;
+                true
+            }
+            KeyName::Tab | KeyName::Left | KeyName::Right if self.app.confirmation_open() => {
+                if !repeat {
+                    self.app.confirm_yes_focused = !self.app.confirm_yes_focused;
+                }
+                true
+            }
+            KeyName::Enter if self.app.confirmation_open() => {
+                if !repeat {
+                    self.app.activate(self.app.confirmation_answer());
+                }
                 true
             }
             KeyName::Enter if self.app.dialog.is_some() => {
@@ -435,7 +447,10 @@ impl Window {
             return;
         }
         match act {
-            Act::Caption(WinButton::Close) => cx.exit(),
+            Act::Caption(WinButton::Close) => {
+                self.app.clear_dialog_clipboard();
+                cx.exit();
+            }
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
             Act::Title
@@ -469,6 +484,7 @@ impl HostApp for Window {
                 return;
             }
             Event::CloseRequested => {
+                self.app.clear_dialog_clipboard();
                 cx.exit();
                 return;
             }
@@ -546,7 +562,8 @@ impl HostApp for Window {
                 }
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
-                let act = self.hit_at(x, y);
+                let act =
+                    self.hit_at(x, y).filter(|act| *act != Act::DialogYes || self.app.can_confirm_pointer(clicks));
                 if self.app.focus.is_some() {
                     self.app.focus = None;
                 }
@@ -596,7 +613,7 @@ impl HostApp for Window {
             }
             Event::Key(key) => {
                 if let Some(name) = &key.name {
-                    if self.answer_key(name) {
+                    if self.answer_key(name, key.repeat) {
                         cx.request_redraw_all();
                     }
                 }
