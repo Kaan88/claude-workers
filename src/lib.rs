@@ -24,6 +24,7 @@ pub mod ctl;
 pub mod http;
 pub mod image;
 mod image_output;
+mod image_work;
 mod images;
 pub mod keys;
 pub mod limits;

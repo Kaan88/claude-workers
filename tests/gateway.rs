@@ -2296,6 +2296,38 @@ fn legacy_anthropic_completion_converts_turns_and_stops_at_human() {
 }
 
 #[test]
+fn legacy_anthropic_completion_uses_the_system_preamble_and_continues_the_prefill() {
+    let gateway =
+        Gateway::start(script(json!([{"when":"<assistant_prefill", "steps":[{"text":"le monde."}]}])), &[], None);
+    let mut body = json!({"model":"haiku", "max_tokens_to_sample":32,
+        "prompt":"Answer in French.\n\nHuman: Say hello\n\nAssistant: Bonjour "});
+    let r = gateway.request("POST", "/v1/complete", None, Some(&body.to_string()));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["completion"], "le monde.");
+
+    body["stream"] = true.into();
+    let r = gateway.request("POST", "/complete", None, Some(&body.to_string()));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let completion: String = r
+        .body
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: completion\ndata: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap()["completion"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(completion, "le monde.");
+
+    for record in gateway.records() {
+        assert_eq!(record["system"], "Answer in French.");
+        let prompt = record["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Say hello") && prompt.contains("Return only the continuation."), "{prompt}");
+        assert!(
+            prompt.contains("<assistant_prefill ") && prompt.contains("\nBonjour \n</assistant_prefill "),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
 fn legacy_anthropic_completion_streams_ping_deltas_and_the_final_stop_reason() {
     let gateway = Gateway::start(script(json!([{"when": "Count", "steps": [{"text": "abcdefghij"}]}])), &[], None);
     for (extra, expected, reason) in [

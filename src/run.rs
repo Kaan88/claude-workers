@@ -31,6 +31,7 @@ use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
 use crate::config::{Config, Limits};
 use crate::image::Image;
+use crate::image_work;
 use crate::log;
 use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
@@ -796,6 +797,12 @@ pub enum StartError {
 /// How long a request waits for the run it ended to make room.
 const ROOM_WAIT: Duration = Duration::from_secs(15);
 
+#[derive(Default)]
+pub(crate) struct StartOptions {
+    pub room_coming: bool,
+    pub image: Option<Arc<image_work::Lease>>,
+}
+
 /// Starts a run for `req`, attached to `sink`.
 ///
 /// A request that ends with tool results also comes here when no live run waits for them (the
@@ -811,14 +818,14 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 ///
 /// `room_coming`: a run of this key was ended just now for this request (see [`abandon`]); its
 /// slot comes free in a moment and is waited for.
-pub async fn start(
+pub(crate) async fn start(
     state: &Arc<State>,
     req: &ChatRequest,
     key: Option<Secret>,
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    room_coming: bool,
+    StartOptions { room_coming, image }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -866,7 +873,7 @@ pub async fn start(
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
-    let (mut system, prompt) = openai::flatten(&req.messages, &nonce);
+    let (mut system, prompt) = req.prompt(&nonce);
     let mut notes = req.notes();
     // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
     if limits.client_note && !req.tools.is_empty() {
@@ -890,17 +897,34 @@ pub async fn start(
     } else {
         Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
-    let (mut command, input) = match (backend, &state.config.codex) {
+    let (mut command, input, dir) = match (backend, &state.config.codex) {
         (Backend::Codex, Some(codex_path)) => {
             // Codex takes images as files: each goes into the run's private directory, and only
             // its path, which says nothing of the request, is an argument.
-            let (text, images) = codex::prompt(&prompt);
-            let mut files = Vec::with_capacity(images.len());
-            for (n, image) in images.iter().enumerate() {
-                let bytes = image.bytes().ok_or(StartError::Internal)?;
-                let name = format!("image-{}.{}", n + 1, image.extension());
-                files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
-            }
+            let (dir, text, files) = if prompt.images() > 0 {
+                let lease = image.clone();
+                image_work::blocking(move || {
+                    let _lease = lease;
+                    let (text, images) = codex::prompt(&prompt);
+                    let mut files = Vec::with_capacity(images.len());
+                    for (n, image) in images.iter().enumerate() {
+                        let bytes = image.bytes().ok_or(StartError::Internal)?;
+                        let name = format!("image-{}.{}", n + 1, image.extension());
+                        files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
+                    }
+                    Ok::<_, StartError>((dir, text, files))
+                })
+                .await
+                .map_err(|refusal| {
+                    if refusal == openai::Refusal::Busy {
+                        StartError::Busy
+                    } else {
+                        StartError::Internal
+                    }
+                })??
+            } else {
+                (dir, prompt.text(), Vec::new())
+            };
             // The tool's own limit from the gateway's limit as it is now, as for Claude below.
             let endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
                 port: state.mcp_port,
@@ -922,7 +946,7 @@ pub async fn start(
                 // In the environment of this one process, never on its command line.
                 command.env(codex::SECRET_ENV, secret.expose());
             }
-            (command, text)
+            (command, text, dir)
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
@@ -954,10 +978,9 @@ pub async fn start(
             // the `--followup-timeout` in force, and its CLI must not give up on the call before
             // that.
             command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
-            (command, input)
+            (command, input, dir)
         }
     };
-    drop(prompt);
     command
         .current_dir(&dir.work)
         .stdin(Stdio::piped())
@@ -1009,12 +1032,18 @@ pub async fn start(
         return Err(StartError::Internal);
     };
     // Written from its own task, so a long prompt cannot block reading the answer.
+    let stdin_lease = image.clone();
     tokio::spawn(async move {
+        let _lease = stdin_lease;
         let _ = stdin.write_all(input.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
 
-    let max_line = limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20);
+    let max_line = if image.is_some() {
+        image_work::MAX_CLI_LINE
+    } else {
+        limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
+    };
     let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
@@ -1046,6 +1075,7 @@ pub async fn start(
         refused: false,
         no_answer: None,
         codex: (backend == Backend::Codex).then(codex::Translator::default),
+        image_work: image,
         gathered: Vec::new(),
         gather_until: None,
         unsent: String::new(),
@@ -1229,6 +1259,8 @@ struct Actor {
     no_answer: Option<stream::Refused>,
     /// A run of the Codex CLI: the reader of its output.
     codex: Option<codex::Translator>,
+    /// Covers generated data and any blocking work even if the response goes away.
+    image_work: Option<Arc<image_work::Lease>>,
     /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
     /// the client, and when they will be (see [`GATHER`]).
     gathered: Vec<ToolUse>,
@@ -1544,9 +1576,13 @@ impl Actor {
     /// the answer and are not kept on this machine.
     async fn generated_images(&mut self) -> Vec<Image> {
         let Some(dir) = self.generated_dir() else { return Vec::new() };
+        let lease = self.image_work.clone();
         let max = self.limits.max_image_bytes;
         let read = tokio::task::spawn_blocking(move || {
-            let images = codex::read_generated(&dir, max);
+            let images = match &lease {
+                Some(lease) => codex::read_generated_at_most(&dir, max.min(lease.max_bytes), 1),
+                None => codex::read_generated(&dir, max),
+            };
             codex::remove_generated(&dir);
             images
         });
@@ -1726,7 +1762,11 @@ impl Actor {
             _ => None,
         };
         if let (Some(message), Some(sink)) = (message, &self.sink) {
-            let _ = sink.try_send(Event::Error(message));
+            if self.image_work.is_some() {
+                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message))).await;
+            } else {
+                let _ = sink.try_send(Event::Error(message));
+            }
         }
         self.sink = None;
         // What the run used and no response carried (the client had gone, the run was ended).

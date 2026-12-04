@@ -93,19 +93,27 @@ pub struct Body {
     kind: Kind,
     sent: u64,
     log: Option<LogInfo>,
+    _image: Option<Arc<crate::image_work::Lease>>,
 }
 
 impl Body {
     pub fn full(bytes: impl Into<Bytes>) -> Self {
-        Body { kind: Kind::Full(Some(bytes.into())), sent: 0, log: None }
+        Body { kind: Kind::Full(Some(bytes.into())), sent: 0, log: None, _image: None }
     }
 
     pub fn empty() -> Self {
-        Body { kind: Kind::Full(None), sent: 0, log: None }
+        Body { kind: Kind::Full(None), sent: 0, log: None, _image: None }
     }
 
     pub fn stream(rx: mpsc::Receiver<Bytes>) -> Self {
-        Body { kind: Kind::Stream(rx), sent: 0, log: None }
+        Body { kind: Kind::Stream(rx), sent: 0, log: None, _image: None }
+    }
+
+    pub(crate) fn hold_image(&mut self, lease: Arc<crate::image_work::Lease>) {
+        if let Kind::Full(bytes) = &mut self.kind {
+            *bytes = bytes.take().map(|bytes| lease.clone().hold(bytes));
+        }
+        self._image = Some(lease);
     }
 }
 

@@ -519,6 +519,8 @@ pub struct ChatRequest {
     pub model: String,
     pub stream: bool,
     pub messages: Vec<Message>,
+    /// A partial assistant answer supplied to legacy Anthropic Text Completions.
+    pub assistant_prefill: Option<String>,
     pub tools: Vec<ToolDef>,
     /// One of [`EFFORTS`], when the request names one.
     pub effort: Option<String>,
@@ -602,6 +604,7 @@ impl ChatRequest {
             model: model.to_string(),
             stream: false,
             messages,
+            assistant_prefill: None,
             tools: Vec::new(),
             effort: None,
             thinking: None,
@@ -613,6 +616,17 @@ impl ChatRequest {
             parallel_calls: true,
             extra_notes: Vec::new(),
         }
+    }
+
+    pub fn prompt(&self, nonce: &str) -> (String, Content) {
+        let (system, mut prompt) = flatten(&self.messages, nonce);
+        if let Some(prefix) = &self.assistant_prefill {
+            prompt.push_text(
+                "\n\nContinue the assistant answer from the supplied prefix. Return only the continuation.\n\n",
+            );
+            block(&mut prompt, "assistant_prefill", "", nonce, prefix);
+        }
+        (system, prompt)
     }
 
     /// What the gateway adds to the system prompt for what the client asked: a structured answer
@@ -645,7 +659,7 @@ impl ChatRequest {
             tools: self.tools.len(),
             images: self.images(),
             stream: self.stream,
-            msgs: self.messages.len(),
+            msgs: self.messages.len() + usize::from(self.assistant_prefill.is_some()),
             sys: system_len(&self.messages),
             fmt: self.format.is_some(),
         }

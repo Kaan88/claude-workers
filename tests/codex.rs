@@ -517,6 +517,22 @@ fn png_bytes() -> Vec<u8> {
         .unwrap()
 }
 
+/// Keep a tiny PNG body and give it a checksummed IHDR with the requested dimensions.
+fn png_header_dimensions(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = png_bytes();
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    let mut crc = u32::MAX;
+    for &byte in &bytes[12..29] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    bytes
+}
+
 fn fixture_gateway(pixels: &RgbImage) -> (Gateway, Vec<u8>) {
     let gateway = codex_gateway(json!([{"when": "Draw", "steps": [{"image": "fixture"}]}]), &[]);
     let mut fixture = Vec::new();
@@ -621,6 +637,17 @@ fn images_generation_auto_preserves_png_bytes_and_dimensions() {
     assert_eq!(output["output_format"], "png");
     let encoded = output_bytes(&output["data"][0], "image/png");
     assert_eq!(encoded, source);
+}
+
+#[test]
+fn images_png_passthrough_rejects_a_corrupt_pixel_stream() {
+    let (gateway, mut png) = fixture_gateway(&texture(72, 72));
+    let body = png.windows(4).position(|b| b == b"IDAT").unwrap() + 4;
+    png[body] ^= 0x80;
+    std::fs::write(gateway.dir.join("generated-fixture.png"), png).unwrap();
+    let r = draw(&gateway, json!({"size":"auto"}));
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "image_processing_failed");
 }
 
 #[test]
@@ -797,7 +824,8 @@ fn images_generation_runs_four_times_with_one_slot_and_counts_each_run() {
 fn images_edits_accept_multipart_images_and_mask_in_order() {
     let gateway = codex_gateway(json!([{"when": "Make it blue", "steps": [{"image": "png"}]}]), &[]);
     let png = png_bytes();
-    let mut jpeg = b"\xff\xd8\xff\xe0".to_vec();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(&[0, 0, 0], 1, 1, ExtendedColorType::Rgb8).unwrap();
     write!(jpeg, "\r\n--{FORM_BOUNDARY}--not-a-delimiter\r\n").unwrap();
     let r = post_image_form(
         &gateway,
@@ -874,6 +902,73 @@ fn images_edits_accept_inline_json_and_enforce_upload_limits() {
 }
 
 #[test]
+fn images_validate_attachment_headers_and_the_combined_decoded_budget_before_codex() {
+    let gateway = codex_gateway(plain(), &[]);
+    let png_url =
+        |bytes: &[u8]| json!({"image_url": format!("data:image/png;base64,{}", model_gateway::image::encode(bytes))});
+    let big = png_header_dimensions(4097, 4096);
+    let at_limit = png_header_dimensions(4096, 4096);
+    let post = |body: Value| gateway.request("POST", "/v1/images/edits", None, Some(&body.to_string()));
+    let r = post(json!({"prompt":"Edit", "images":[png_url(&big)]}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["param"], "images");
+    assert!(r.body.contains("attachment dimensions"));
+    let r = post_image_form(
+        &gateway,
+        "/v1/images/edits",
+        &[(r#"name="prompt""#, b"Edit"), (r#"name="image""#, &png_bytes()), (r#"name="mask""#, &big)],
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["param"], "mask");
+    assert!(r.body.contains("attachment dimensions"));
+
+    // Each of these headers is within the per-image limit. The mask tips the aggregate over.
+    let r =
+        post(json!({"prompt":"Edit", "images":[png_url(&at_limit), png_url(&at_limit)], "mask":png_url(&png_bytes())}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["param"], "mask");
+    assert!(r.body.contains("combined 128 MiB"));
+    let r = post_image_form(&gateway, "/v1/images/variations", &[(r#"name="image""#, b"\x89PNG\r\n\x1a\n")]);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("readable image header"));
+    assert!(gateway.records().is_empty());
+}
+
+#[test]
+fn images_multipart_limits_parts_including_ignored_fields() {
+    let gateway = codex_gateway(json!([{"when":"Create a variation", "steps":[{"image":"png"}]}]), &[]);
+    let png = png_bytes();
+    let mut parts = vec![(r#"name="ignored""#, b"skip".as_slice()); 64];
+    parts.push((r#"name="image""#, &png));
+    let r = post_image_form(&gateway, "/v1/images/variations", &parts);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("at most 64 parts"));
+    assert!(gateway.records().is_empty());
+    let r = post_image_form(&gateway, "/v1/images/variations", &parts[1..]);
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[test]
+fn images_reject_streaming_on_json_and_multipart_routes_before_codex() {
+    let gateway = codex_gateway(plain(), &[]);
+    let edit = json!({"prompt":"Edit", "images":[{"image_url":format!("data:image/png;base64,{PNG}")}], "stream":true});
+    for r in [
+        draw(&gateway, json!({"stream":true})),
+        gateway.request("POST", "/v1/images/edits", None, Some(&edit.to_string())),
+        post_image_form(
+            &gateway,
+            "/v1/images/variations",
+            &[(r#"name="image""#, &png_bytes()), (r#"name="stream""#, b"true")],
+        ),
+    ] {
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert_eq!(r.json()["error"]["param"], "stream");
+        assert_eq!(r.json()["error"]["message"], "streaming image responses are not supported");
+    }
+    assert!(gateway.records().is_empty());
+}
+
+#[test]
 fn images_variations_pass_the_source_to_codex_and_return_an_inline_url() {
     let gateway = codex_gateway(json!([{"when": "Create a variation", "steps": [{"image": "png"}]}]), &[]);
     let r = post_image_form(
@@ -927,10 +1022,14 @@ fn images_generation_reports_a_missing_image_and_accounts_for_the_turn() {
 fn images_report_content_policy_violations_from_model_text_or_a_failed_turn() {
     const MESSAGE: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
     let reason = "tools safety filter blocked output";
+    let live_reason = "I couldn’t generate the image because the image tool flagged the output for violence.";
+    let similar_reason = "The image prompt was flagged for graphic violence.";
     let long_reason = format!("The image was blocked by OpenAI’s content filter. {}", "More context. ".repeat(30));
     let gateway = codex_gateway(
         json!([
             {"when": "Short reason", "steps": [{"text": reason}]},
+            {"when": "Live wording", "steps": [{"text": live_reason}]},
+            {"when": "Similar wording", "steps": [{"text": similar_reason}]},
             {"when": "Long reason", "steps": [{"text": long_reason}]},
             {"when": "Create a variation", "steps": [{"error": "tools safety filter blocked output (CLI diagnostic)"}]},
         ]),
@@ -940,9 +1039,13 @@ fn images_report_content_policy_violations_from_model_text_or_a_failed_turn() {
     let short = request("Short reason");
     let long = request("Long reason");
     let failed = post_image_form(&gateway, "/v1/images/variations", &[(r#"name="image""#, &png_bytes())]);
-    for (response, expected) in
-        [(short, format!("{MESSAGE} {reason}")), (long, MESSAGE.to_owned()), (failed, MESSAGE.to_owned())]
-    {
+    for (response, expected) in [
+        (short, format!("{MESSAGE} {reason}")),
+        (request("Live wording"), format!("{MESSAGE} {live_reason}")),
+        (request("Similar wording"), format!("{MESSAGE} {similar_reason}")),
+        (long, MESSAGE.to_owned()),
+        (failed, MESSAGE.to_owned()),
+    ] {
         assert_eq!(response.status, 400, "{}", response.body);
         assert_eq!(
             response.json()["error"],
@@ -965,13 +1068,14 @@ fn images_keep_other_empty_runs_at_502_and_return_successful_images() {
         json!([
             {"when": "Temporary block", "steps": [{"text": "Image generation was blocked by a rate limit."}]},
             {"when": "Unrelated filter", "steps": [{"text": "The image was not blocked by the safety filter."}]},
-            {"when": "Retry notice", "steps": [{"dropped": reason}, {"error": "connection lost"}]},
+            {"when": "Other flag", "steps": [{"text":"The tool flagged the output for being too large."}]},
+            {"when": "Retry notice", "steps": [{"dropped": reason}, {"text":"The connection was lost."}]},
             {"when": "Successful image", "steps": [{"text": reason}, {"image": "png"}]},
         ]),
         &[],
     );
     let request = |prompt| gateway.request("POST", IMAGES, None, Some(&json!({"prompt": prompt}).to_string()));
-    for prompt in ["Temporary block", "Unrelated filter", "Retry notice"] {
+    for prompt in ["Temporary block", "Unrelated filter", "Other flag", "Retry notice"] {
         let response = request(prompt);
         assert_eq!(response.status, 502, "{prompt}: {}", response.body);
         assert_eq!(response.json()["error"]["code"], "no_image_generated");
@@ -979,6 +1083,53 @@ fn images_keep_other_empty_runs_at_502_and_return_successful_images() {
     let response = request("Successful image");
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.json()["data"], json!([{"b64_json": PNG}]));
+}
+
+#[test]
+fn images_use_the_shared_error_mapping_for_failed_or_exited_runs() {
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Failed", "steps":[{"text":"The image was blocked by the safety filter."}, {"error":"connection lost"}]},
+            {"when":"Exited", "steps":[{"text":"partial reply"}, {"exit":3}]},
+        ]),
+        &[],
+    );
+    for (prompt, expected) in
+        [("Failed", "the Codex CLI reported an error"), ("Exited", "the Codex CLI ended without an answer")]
+    {
+        let response = gateway.request("POST", IMAGES, None, Some(&json!({"prompt":prompt}).to_string()));
+        assert_eq!(response.status, 502, "{}", response.body);
+        assert_eq!(response.json()["error"]["code"], "server_error");
+        assert_eq!(response.json()["error"]["message"], expected);
+        assert!(response.head.to_ascii_lowercase().contains("x-should-retry: true"));
+    }
+}
+
+#[test]
+fn images_admission_refuses_when_the_byte_budget_is_occupied_and_refunds_on_disconnect() {
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Hang", "steps":[{"hang_ms":30000}]}, {"when":"Draw", "steps":[{"image":"png"}]},
+        ]),
+        &["--max-image-bytes", "16777216", "--max-runs", "8"],
+    );
+    let first = send(gateway.addr, "POST", IMAGES, None, Some(r#"{"prompt":"Hang","n":4}"#), false);
+    assert_eq!(gateway.wait_records(1).len(), 1);
+    let response = draw(&gateway, json!({"n":4}));
+    assert_eq!(response.status, 429, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "rate_limit_exceeded");
+    assert!(response.head.to_ascii_lowercase().contains("retry-after: 1"));
+    assert_eq!(gateway.records().len(), 1);
+    drop(first);
+    wait_for("image budget to be released", || {
+        let r = draw(&gateway, json!({"n":4}));
+        if r.status == 429 {
+            return false;
+        }
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.json()["data"].as_array().unwrap().len(), 4);
+        true
+    });
 }
 
 #[test]

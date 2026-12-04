@@ -285,6 +285,25 @@ impl Translator {
 /// `tools safety filter blocked output` reported by Codex.
 pub(crate) fn image_policy_blocked(text: &str) -> bool {
     let text = text.to_ascii_lowercase().replace('’', "'");
+    let flagged_for_policy = text.split(['.', '\n', '!', '?']).any(|sentence| {
+        let Some((before, after)) = sentence.split_once("flagged ") else { return false };
+        if matches!(before.split_whitespace().next_back(), Some("not" | "never")) {
+            return false;
+        }
+        let Some(category) = after.strip_prefix("for ").or_else(|| after.split_once(" for ").map(|(_, c)| c)) else {
+            return false;
+        };
+        let category = category.trim_start_matches(['\'', '"']);
+        let first = category.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next();
+        matches!(
+            first,
+            Some("violence" | "violent" | "sexual" | "nudity" | "self-harm" | "hate" | "harassment" | "safety")
+        ) || category.starts_with("graphic violence")
+            || category.starts_with("content policy")
+    });
+    if flagged_for_policy {
+        return true;
+    }
     [
         "content_policy_violation",
         "content policy violation",
@@ -304,7 +323,13 @@ pub(crate) fn image_policy_blocked(text: &str) -> bool {
         "rejected by the moderation",
         "flagged by the moderation",
         "violates the content policy",
+        "violates our content policy",
         "violates openai's content policy",
+        "rejected due to content policy",
+        "blocked for safety reasons",
+        "couldn't generate the image due to content policy",
+        "could not generate the image for safety reasons",
+        "rejected as a result of our safety system",
     ]
     .into_iter()
     .any(|phrase| {
@@ -342,12 +367,18 @@ pub fn generated_dir(root: &Path, thread: &str) -> Option<PathBuf> {
 /// of PNG, JPEG, GIF or WebP, each at most `max_bytes`, at most [`MAX_GENERATED`] of them.
 /// Anything else there is left out. Reads files: call it off the async threads.
 pub fn read_generated(dir: &Path, max_bytes: usize) -> Vec<Image> {
+    read_generated_at_most(dir, max_bytes, MAX_GENERATED)
+}
+
+pub(crate) fn read_generated_at_most(dir: &Path, max_bytes: usize, count: usize) -> Vec<Image> {
+    use std::io::Read;
+
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     let mut images = Vec::new();
     for file in files {
-        if images.len() == MAX_GENERATED {
+        if images.len() == count {
             break;
         }
         // Not through a link: only what is in the directory itself.
@@ -355,8 +386,12 @@ pub fn read_generated(dir: &Path, max_bytes: usize) -> Vec<Image> {
         if !small {
             continue;
         }
-        let image = std::fs::read(&file).ok().filter(|b| b.len() <= max_bytes).and_then(|b| Image::from_bytes(&b));
-        images.extend(image);
+        if let Ok(file) = std::fs::File::open(&file) {
+            let mut bytes = Vec::new();
+            if file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= max_bytes {
+                images.extend(Image::from_bytes(&bytes));
+            }
+        }
     }
     images
 }

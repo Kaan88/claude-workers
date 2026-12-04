@@ -2,12 +2,14 @@
 //! bytes. Separate bounds cover decoded pixels, work in progress and the final encoded bytes.
 
 use std::io::{self, Cursor, Write};
+use std::sync::Arc;
 
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
 use tokio::sync::Semaphore;
 
 use crate::image::Image;
+use crate::image_work::Lease;
 
 pub const MIN_DIMENSION: u32 = 64;
 pub const MAX_DIMENSION: u32 = 4096;
@@ -79,11 +81,11 @@ impl Error {
 }
 
 impl Settings {
-    pub async fn render(self, image: Image, max_bytes: usize) -> Result<Rendered, Error> {
+    pub async fn render(self, image: Image, lease: Arc<Lease>, live_limit: usize) -> Result<Rendered, Error> {
         let permit = RENDERER.acquire().await.map_err(|_| Error::Encode)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            self.render_blocking(image, max_bytes)
+            self.render_blocking(image, live_limit.min(lease.max_bytes))
         })
         .await
         .map_err(|_| Error::Encode)?
@@ -94,28 +96,17 @@ impl Settings {
         if bytes.len() > max_bytes {
             return Err(Error::TooLarge);
         }
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
-        limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
-        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| Error::Decode)?;
-        reader.limits(limits.clone());
-        let mut decoder = reader.into_decoder().map_err(Error::decode)?;
-        let (width, height) = decoder.dimensions();
+        let mut limits = decode_limits(MAX_DECODE_BYTES);
+        let mut decoder = open_header(&bytes, limits.clone())?;
+        let (width, height) = checked_dimensions(&decoder)?;
         let size = self.size.unwrap_or((width, height));
-        if width == 0 || height == 0 {
-            return Err(Error::Decode);
-        }
-        if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(Error::TooLarge);
-        }
-        if self.format == Format::Png && image.media_type == "image/png" && size == (width, height) {
-            return Ok(Rendered { image, size });
-        }
-
         limits.reserve(decoder.total_bytes()).map_err(Error::decode)?;
         decoder.set_limits(limits).map_err(Error::decode)?;
         let decoded = DynamicImage::from_decoder(decoder).map_err(Error::decode)?;
+        if self.format == Format::Png && image.media_type == "image/png" && size == (width, height) {
+            return Ok(Rendered { image, size });
+        }
+        drop(bytes);
         let has_alpha = decoded.color().has_alpha();
         let mut pixels = decoded.into_rgba8();
         if size != (width, height) {
@@ -171,6 +162,43 @@ impl Settings {
         result.map_err(|_| Error::Encode)?;
         Ok(output.bytes)
     }
+}
+
+fn decode_limits(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+fn open_header(bytes: &[u8], limits: image::Limits) -> Result<impl ImageDecoder + '_, Error> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| Error::Decode)?;
+    reader.limits(limits);
+    reader.into_decoder().map_err(Error::decode)
+}
+
+fn checked_dimensions(decoder: &impl ImageDecoder) -> Result<(u32, u32), Error> {
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(Error::Decode);
+    }
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    Ok((width, height))
+}
+
+/// Checks attachment dimensions without reading pixels. Charge at least an RGBA8 buffer,
+/// since a consumer may expand a palette, grayscale image or RGB image to four channels.
+pub(crate) fn attachment_bytes(bytes: &[u8]) -> Result<u64, Error> {
+    let decoder = open_header(bytes, decode_limits(4 * 1024 * 1024))?;
+    let (width, height) = checked_dimensions(&decoder)?;
+    let decoded = decoder.total_bytes().max(u64::from(width) * u64::from(height) * 4);
+    if decoded > MAX_DECODE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    Ok(decoded)
 }
 
 fn cover(source: RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Error> {

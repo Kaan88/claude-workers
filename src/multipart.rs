@@ -6,10 +6,12 @@ use memchr::memmem::Finder;
 use crate::openai::Refusal;
 
 const MALFORMED: Refusal = Refusal::InvalidImageRequest("body", "expected well-formed multipart/form-data");
+const MAX_PARTS: usize = 64;
 
 pub struct Fields<'a> {
     marker: Finder<'static>,
     remaining: Option<&'a [u8]>,
+    parts: usize,
 }
 
 pub struct Field<'a> {
@@ -36,11 +38,15 @@ impl<'a> Fields<'a> {
             .and_then(boundary_line)
             .or_else(|| delimiter(&finder, body).map(|(_, next)| next))
             .ok_or(MALFORMED)?;
-        Ok(Self { marker: finder, remaining })
+        Ok(Self { marker: finder, remaining, parts: 0 })
     }
 
     pub fn next_field(&mut self) -> Result<Option<Field<'a>>, Refusal> {
         let Some(remaining) = self.remaining else { return Ok(None) };
+        if self.parts >= MAX_PARTS {
+            return Err(Refusal::InvalidImageRequest("body", "multipart image requests allow at most 64 parts"));
+        }
+        self.parts += 1;
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let httparse::Status::Complete((offset, headers)) =
             httparse::parse_headers(&remaining[..remaining.len().min(16 * 1024)], &mut headers)

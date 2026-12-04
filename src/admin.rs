@@ -743,7 +743,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     let Ok(own_key) = Secret::random(32) else {
         return json!({"pass": false, "why": "the run could not start (Internal)"});
     };
-    if let Err(e) = run::start(state, &req, Some(own_key), sink, meta, None, false).await {
+    if let Err(e) = run::start(state, &req, Some(own_key), sink, meta, None, run::StartOptions::default()).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }
     // The self-test is a real run and is counted as one, under the label `admin`.

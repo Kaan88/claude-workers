@@ -286,22 +286,28 @@ const HUMAN: &str = "\n\nHuman:";
 const ASSISTANT: &str = "\n\nAssistant:";
 const BAD_COMPLETION_PROMPT: Refusal = Refusal::InvalidTextCompletion(
     "prompt",
-    "prompt must begin with a Human turn, alternate Human and Assistant turns, and end with an empty Assistant turn",
+    "prompt must alternate Human and Assistant turns and end with an Assistant marker or prefix",
 );
 
-fn completion_turns(prompt: &str, limits: &Limits) -> Result<Vec<Message>, Refusal> {
-    let prompt = prompt
-        .trim_end()
-        .strip_prefix(HUMAN)
-        .and_then(|text| text.strip_suffix(ASSISTANT))
-        .ok_or(BAD_COMPLETION_PROMPT)?;
+fn completion_turns(prompt: &str, limits: &Limits) -> Result<(Vec<Message>, Option<String>), Refusal> {
+    let (preamble, turns) = prompt.split_once(HUMAN).ok_or(BAD_COMPLETION_PROMPT)?;
+    let (prompt, prefix) = turns.rsplit_once(ASSISTANT).ok_or(BAD_COMPLETION_PROMPT)?;
+    if prefix.contains(HUMAN) {
+        return Err(BAD_COMPLETION_PROMPT);
+    }
+    let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
+    let prefill = (!prefix.trim().is_empty()).then(|| prefix.to_owned());
     let mut messages = Vec::new();
+    if !preamble.trim().is_empty() {
+        messages.push(Message::System(preamble.to_owned()));
+    }
     let mut push_turn = |human, text: &str| {
         if text.trim().is_empty() {
             return Err(BAD_COMPLETION_PROMPT);
         }
-        if messages.len() >= limits.max_messages {
-            return Err(Refusal::TooManyMessages(openai::Over { got: messages.len() + 1, max: limits.max_messages }));
+        let got = messages.len() + 1 + usize::from(prefill.is_some());
+        if got > limits.max_messages {
+            return Err(Refusal::TooManyMessages(openai::Over { got, max: limits.max_messages }));
         }
         let text = text.strip_prefix(' ').unwrap_or(text);
         messages.push(if human {
@@ -333,7 +339,7 @@ fn completion_turns(prompt: &str, limits: &Limits) -> Result<Vec<Message>, Refus
         return Err(BAD_COMPLETION_PROMPT);
     }
     push_turn(human, &prompt[from..])?;
-    Ok(messages)
+    Ok((messages, prefill))
 }
 
 pub fn parse_completion(body: &[u8], limits: &Limits, models: &[String]) -> Result<ChatRequest, Refusal> {
@@ -356,9 +362,16 @@ pub fn parse_completion(body: &[u8], limits: &Limits, models: &[String]) -> Resu
     if !stop.iter().any(|s| s == HUMAN) {
         stop.push(HUMAN.to_owned());
     }
-    let messages = completion_turns(body["prompt"].as_str().ok_or(BAD_COMPLETION_PROMPT)?, limits)?;
+    let (messages, assistant_prefill) =
+        completion_turns(body["prompt"].as_str().ok_or(BAD_COMPLETION_PROMPT)?, limits)?;
     openai::check_conversation(&messages, limits)?;
-    Ok(ChatRequest { stream, stop, max_tokens: Some(max_tokens), ..ChatRequest::new(model, messages) })
+    Ok(ChatRequest {
+        stream,
+        stop,
+        assistant_prefill,
+        max_tokens: Some(max_tokens),
+        ..ChatRequest::new(model, messages)
+    })
 }
 
 // ---- answers --------------------------------------------------------------------------------

@@ -29,6 +29,8 @@ pub struct State {
     slot_debt: Mutex<usize>,
     /// The request body bytes held at once, in KiB.
     pub body_budget: Arc<Semaphore>,
+    /// The parsing and output memory held by admitted Images API requests.
+    pub(crate) image_budget: crate::image_work::Budget,
     /// What each named key holds of that budget now, in KiB, by the key's id.
     pub body_shares: Arc<Mutex<HashMap<String, usize>>>,
     pub lockout: Lockout,
@@ -81,6 +83,7 @@ impl State {
             slots: Arc::new(Semaphore::new(limits.max_runs)),
             slot_debt: Mutex::new(0),
             body_budget: Arc::new(Semaphore::new(body)),
+            image_budget: crate::image_work::Budget::new(),
             body_shares: Arc::default(),
             lockout: parts.lockout,
             proxy_ceiling: ProxyCeiling::new(limits.auth_failures, limits.lockout),

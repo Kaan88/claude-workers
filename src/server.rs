@@ -21,6 +21,7 @@ use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
 use crate::image::Image;
+use crate::image_work;
 use crate::images;
 use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
@@ -834,29 +835,40 @@ async fn answer(
     let limits = state.limits();
     let content_type = req.headers().get(CONTENT_TYPE).cloned();
     let body = read_body(state, req, &limits, identity).await?;
-    let (limits, models) = (&*limits, &state.config.models);
     let mut echo = None;
     let mut image_reply = None;
-    let bytes = &body.bytes;
-    let parsed = match route {
-        Route::Messages => anthropic::parse_request(bytes, limits, models),
-        Route::Complete => anthropic::parse_completion(bytes, limits, models),
-        Route::Completions => completions::parse_request(bytes, limits, models),
-        Route::Responses => responses::parse_request(bytes, limits, models).map(|(chat, e)| {
-            echo = Some(e);
-            chat
-        }),
-        Route::Images(operation) => {
-            let content_type = content_type.as_ref().and_then(|value| value.to_str().ok());
-            images::parse_request(operation, content_type, bytes, limits, &state.config).map(|(chat, reply)| {
-                image_reply = Some(reply);
+    let chat = if let Route::Images(operation) = route {
+        let request =
+            state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
+        let parsing = request.clone();
+        let config_state = state.clone();
+        let parse_limits = limits.clone();
+        let (chat, reply) = image_work::blocking(move || {
+            let _reservation = parsing;
+            let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
+            // Keep the body and its read permits in the worker if the client disconnects.
+            let body = body;
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.config)
+        })
+        .await??;
+        image_reply = Some((reply, request));
+        chat
+    } else {
+        let bytes = &body.bytes;
+        let models = &state.config.models;
+        let parsed = match route {
+            Route::Messages => anthropic::parse_request(bytes, &limits, models),
+            Route::Complete => anthropic::parse_completion(bytes, &limits, models),
+            Route::Completions => completions::parse_request(bytes, &limits, models),
+            Route::Responses => responses::parse_request(bytes, &limits, models).map(|(chat, e)| {
+                echo = Some(e);
                 chat
-            })
-        }
-        _ => openai::parse_request(bytes, limits, models),
+            }),
+            _ => openai::parse_request(bytes, &limits, models),
+        };
+        drop(body);
+        parsed.map_err(|refusal| refusal.on_route(route_name))?
     };
-    let chat = parsed.map_err(|refusal| refusal.on_route(route_name))?;
-    drop(body);
     let shape = chat.shape();
     if let Some(meter) = meter.as_mut() {
         meter.model = chat.model.clone();
@@ -876,9 +888,12 @@ async fn answer(
         public,
         shape,
     };
-    if let Some(reply) = image_reply {
+    if let Some((reply, request)) = image_reply {
         let meter = meter.as_mut().ok_or(Refusal::Internal)?;
-        let mut response = image_answer(state, &chat, key, &meta, (identity, protocol), meter, reply).await?;
+        let lease = state.image_budget.finish_admission(request, reply.count, limits.max_image_bytes)?;
+        let mut response =
+            image_answer(state, &chat, key, &meta, (identity, protocol), meter, (reply, lease.clone())).await?;
+        response.body_mut().hold_image(lease);
         response.extensions_mut().insert(shape);
         return Ok(response);
     }
@@ -887,7 +902,8 @@ async fn answer(
     let (results, room_coming) = results_of(state, &chat, key.as_ref());
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            drop(start_run(state, &chat, key, sink, meta, identity, room_coming).await?);
+            let options = run::StartOptions { room_coming, image: None };
+            drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
             started = true;
         }
         Continuation::Continue(handle, results) => {
@@ -947,7 +963,7 @@ async fn start_run(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     identity: &Identity,
-    room_coming: bool,
+    options: run::StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, Refusal> {
     if state.is_draining() {
         return Err(Refusal::Draining);
@@ -957,7 +973,7 @@ async fn start_run(
         .id
         .as_ref()
         .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)));
-    run::start(state, chat, key, sink, meta, key_cap, room_coming).await.map_err(|error| match error {
+    run::start(state, chat, key, sink, meta, key_cap, options).await.map_err(|error| match error {
         StartError::Busy => Refusal::Busy,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.config, &chat.model) {
@@ -975,7 +991,7 @@ async fn image_answer(
     meta: &RunMeta,
     (identity, protocol): (&Identity, Protocol),
     meter: &mut Meter,
-    reply: images::Reply,
+    (reply, lease): (images::Reply, Arc<image_work::Lease>),
 ) -> Result<Response<Body>, Refusal> {
     let created = crate::keys::now();
     let mut images = Vec::with_capacity(reply.count);
@@ -984,12 +1000,17 @@ async fn image_answer(
             meter.failed();
             return Ok(public_off_error(protocol));
         }
-        let (sink, events) = mpsc::channel(64);
-        let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, false).await?;
+        let (sink, events) = mpsc::channel(1);
+        let options = run::StartOptions { room_coming: false, image: Some(lease.clone()) };
+        let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, options).await?;
         meter.counts.runs += 1;
-        match collect_whole(events, run::Backend::Codex.ended(), meter).await {
+        match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
+            Ok(answer) if answer.finish.is_none() => {
+                meter.failed();
+                return Ok(whole_error(protocol, run::CODEX_ERROR));
+            }
             Ok(answer) => match answer.images.into_iter().next() {
-                Some(image) => match reply.output.render(image, state.limits().max_image_bytes).await {
+                Some(image) => match reply.output.render(image, lease.clone(), state.limits().max_image_bytes).await {
                     Ok(rendered) => images.push(rendered),
                     Err(error) => {
                         meter.failed();
@@ -1001,16 +1022,12 @@ async fn image_answer(
                 },
                 None => {
                     meter.failed();
-                    return Ok(no_image(
-                        protocol,
-                        &answer.text,
-                        "the Codex model ended its turn without generating an image",
-                    ));
+                    return Ok(no_image(protocol, &answer.text));
                 }
             },
             Err((message, text)) => {
                 meter.failed();
-                return Ok(no_image(protocol, &text, message));
+                return Ok(image_run_error(protocol, message, &text));
             }
         }
         if index + 1 < reply.count {
@@ -1018,7 +1035,12 @@ async fn image_answer(
             run.await.map_err(|_| Refusal::Internal)?;
         }
     }
-    Ok(http::json(200, reply.body(created, images)?))
+    let body = image_work::blocking(move || {
+        let _lease = lease;
+        reply.body(created, images)
+    })
+    .await??;
+    Ok(http::json(200, body))
 }
 
 /// Counts one answer into the usage history when it is done (or dropped): requests, a run when
@@ -1200,20 +1222,34 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
     resp
 }
 
-fn no_image(protocol: Protocol, text: &str, fallback: &str) -> Response<Body> {
+fn no_image(protocol: Protocol, text: &str) -> Response<Body> {
     let text = text.trim();
-    let (status, kind, code, message) =
-        if fallback == run::IMAGE_CONTENT_POLICY || crate::codex::image_policy_blocked(text) {
-            let mut message = run::IMAGE_CONTENT_POLICY.to_owned();
-            if !text.is_empty() && text.chars().take(241).count() <= 240 {
-                message.push(' ');
-                message.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-            (400, "invalid_request_error", "content_policy_violation", message)
-        } else {
-            (502, "server_error", "no_image_generated", if text.is_empty() { fallback } else { text }.to_owned())
-        };
-    let mut response = error_response(protocol, status, &message, kind, code, None, false);
+    if crate::codex::image_policy_blocked(text) {
+        return image_policy_error(protocol, text);
+    }
+    let message = if text.is_empty() { "the Codex model ended its turn without generating an image" } else { text };
+    let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
+    response.extensions_mut().insert(ErrorKind("no_image_generated"));
+    response
+}
+
+fn image_run_error(protocol: Protocol, message: &str, text: &str) -> Response<Body> {
+    if message == run::IMAGE_CONTENT_POLICY {
+        image_policy_error(protocol, text)
+    } else {
+        whole_error(protocol, message)
+    }
+}
+
+fn image_policy_error(protocol: Protocol, text: &str) -> Response<Body> {
+    let text = text.trim();
+    let mut message = run::IMAGE_CONTENT_POLICY.to_owned();
+    if !text.is_empty() && text.chars().take(241).count() <= 240 {
+        message.push(' ');
+        message.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let code = "content_policy_violation";
+    let mut response = error_response(protocol, 400, &message, "invalid_request_error", code, None, false);
     response.extensions_mut().insert(ErrorKind(code));
     response
 }
@@ -1231,13 +1267,17 @@ async fn collect_whole(
     mut events: mpsc::Receiver<Event>,
     ended: &'static str,
     meter: &mut Meter,
+    max_text: usize,
 ) -> Result<WholeAnswer, (&'static str, String)> {
     let mut text = String::new();
     let mut images = Vec::new();
     let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
-            Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Text(t)) => {
+                let end = t.floor_char_boundary((max_text - text.len()).min(t.len()));
+                text.push_str(&t[..end]);
+            }
             Some(Event::Images(list)) => images = list,
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
@@ -1256,13 +1296,14 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, images, calls, usage, finish } = match collect_whole(events, ended, &mut meter).await {
-        Ok(answer) => answer,
-        Err((message, _)) => {
-            meter.failed();
-            return whole_error(protocol, message);
-        }
-    };
+    let WholeAnswer { text, images, calls, usage, finish } =
+        match collect_whole(events, ended, &mut meter, usize::MAX).await {
+            Ok(answer) => answer,
+            Err((message, _)) => {
+                meter.failed();
+                return whole_error(protocol, message);
+            }
+        };
     let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
     let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
     answer.push_str(&images_markdown(!answer.is_empty(), &images));
@@ -1647,6 +1688,18 @@ pub(crate) async fn wait_for_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_image_run_interrupted_by_shutdown_uses_the_shared_503() {
+        let protocol = Protocol::OpenAi(RequestId::new(false));
+        let response = image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.");
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["x-should-retry"], "true");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "server_error");
+        assert_eq!(error["error"]["message"], run::SHUTTING_DOWN);
+    }
 
     #[test]
     fn a_body_has_a_time_that_grows_with_its_size_and_a_key_a_share_of_the_budget() {

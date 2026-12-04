@@ -186,7 +186,33 @@ fn setting(
 struct Inputs {
     images: Vec<Image>,
     mask: Option<Image>,
+    decoded_bytes: u64,
 }
+
+impl Inputs {
+    fn check_image(&mut self, bytes: &[u8], param: &'static str) -> Result<(), Refusal> {
+        const DECODE_BUDGET: u64 = 128 * 1024 * 1024;
+        let size = image_output::attachment_bytes(bytes).map_err(|error| {
+            let message = match error {
+                image_output::Error::TooLarge => {
+                    "the attachment dimensions exceed the 16 megapixel or decoded size limit"
+                }
+                _ => "the attachment does not have a readable image header",
+            };
+            Refusal::InvalidImageRequest(param, message)
+        })?;
+        self.decoded_bytes = self.decoded_bytes.saturating_add(size);
+        if self.decoded_bytes > DECODE_BUDGET {
+            return Err(Refusal::InvalidImageRequest(
+                param,
+                "attachments exceed the combined 128 MiB decoded image budget",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const STREAM_TYPE: Refusal = Refusal::InvalidImageRequest("stream", "stream must be a boolean");
 
 fn form_request(content_type: &str, body: &[u8], limits: &Limits) -> Result<(Value, Inputs), Refusal> {
     let mut fields = multipart::Fields::new(content_type, body)?;
@@ -202,6 +228,7 @@ fn form_request(content_type: &str, body: &[u8], limits: &Limits) -> Result<(Val
                     return Err(Refusal::ImageTooLarge);
                 }
                 let image = Image::from_bytes(field.bytes).ok_or(Refusal::ImageType)?;
+                inputs.check_image(field.bytes, if name == "mask" { "mask" } else { "image" })?;
                 if name == "mask" {
                     if inputs.mask.replace(image).is_some() {
                         return Err(Refusal::InvalidImageRequest("mask", "send at most one mask"));
@@ -211,12 +238,13 @@ fn form_request(content_type: &str, body: &[u8], limits: &Limits) -> Result<(Val
                 }
             }
             "prompt" | "model" | "n" | "size" | "quality" | "response_format" | "background" | "output_format"
-            | "output_compression" => {
+            | "output_compression" | "stream" => {
                 let text = std::str::from_utf8(field.bytes)
                     .map_err(|_| Refusal::InvalidImageRequest("body", "multipart text fields must be UTF-8"))?;
                 let value = match name {
                     "n" => text.parse::<u64>().map(Value::from).map_err(|_| BAD_COUNT)?,
                     "output_compression" => text.parse::<u64>().map(Value::from).map_err(|_| BAD_COMPRESSION)?,
+                    "stream" => text.parse::<bool>().map(Value::from).map_err(|_| STREAM_TYPE)?,
                     _ => Value::from(text),
                 };
                 if options.insert(name.to_string(), value).is_some() {
@@ -238,14 +266,18 @@ fn json_edit_inputs(body: &Value, limits: &Limits) -> Result<Inputs, Refusal> {
         let url = image["image_url"]
             .as_str()
             .ok_or(Refusal::InvalidImageRequest("images", "each image needs an inline image_url"))?;
-        inputs.images.push(Image::from_url(url, limits)?);
+        let image = Image::from_url(url, limits)?;
+        inputs.check_image(&image.bytes().ok_or(Refusal::BadImage)?, "images")?;
+        inputs.images.push(image);
     }
     if !body["mask"].is_null() {
         openai::count_image(&mut count, limits)?;
         let url = body["mask"]["image_url"]
             .as_str()
             .ok_or(Refusal::InvalidImageRequest("mask", "the mask needs an inline image_url"))?;
-        inputs.mask = Some(Image::from_url(url, limits)?);
+        let image = Image::from_url(url, limits)?;
+        inputs.check_image(&image.bytes().ok_or(Refusal::BadImage)?, "mask")?;
+        inputs.mask = Some(image);
     }
     Ok(inputs)
 }
@@ -275,6 +307,13 @@ pub fn parse_request(
         }
         Operation::Generate => (openai::json_body(body, limits)?, Inputs::default()),
     };
+    match body["stream"] {
+        Value::Bool(true) => {
+            return Err(Refusal::InvalidImageRequest("stream", "streaming image responses are not supported"))
+        }
+        Value::Null | Value::Bool(false) => {}
+        _ => return Err(STREAM_TYPE),
+    }
     let model = model(config, body.get("model"))?;
     let prompt = match operation {
         Operation::Vary => "Create a variation of the attached image, preserving its recognizable subject and style.",

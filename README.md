@@ -612,9 +612,10 @@ With `cloudflared` on the same host:
    The gateway keeps one rule of its own among the zone's custom rules and never touches
    another. More in [Blocking addresses at Cloudflare](#blocking-addresses-at-cloudflare).
 
-Streamed answers are safe behind Cloudflare's 100 s idle limit (a heartbeat goes out every 15 s);
-a whole, non-streamed answer that takes longer than 100 s is cut by Cloudflare with a 524, so
-clients should stream. More in [Tunnel switch](#tunnel-switch-public-access).
+Streamed text answers send a heartbeat every 15 s. A whole response that has yet to start when
+the Proxy Read Timeout expires gets a 524. This timeout is on the order of 100 seconds, with
+125 seconds currently documented as the default. See [Cloudflare's 524 documentation](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)
+and the [tunnel switch](#tunnel-switch-public-access).
 
 ## Routes
 
@@ -652,9 +653,10 @@ OpenAI's `not_supported` error without reading a request body or starting a run.
 path returns 404 before the key check, in Anthropic's error form when a request has
 `anthropic-version` or `x-api-key`, and in OpenAI's form otherwise.
 
-`POST /v1/complete` requires `model`, a positive `max_tokens_to_sample`, and a `prompt` that
-starts with `\n\nHuman:`, alternates Human and Assistant turns, and ends with `\n\nAssistant:`.
-The gateway reads that transcript as a conversation and stops at `\n\nHuman:` or a supplied
+`POST /v1/complete` requires `model`, a positive `max_tokens_to_sample`, and a `prompt` with
+alternating Human and Assistant turns. Text before the first `\n\nHuman:` is the system preamble.
+Text after the final `\n\nAssistant:` is a prefix for the model to continue. Both response forms
+return the continuation. The gateway stops at `\n\nHuman:` or a supplied
 `stop_sequences` entry. `temperature` is accepted and ignored. With `stream: true`,
 `completion` events carry text deltas and a final stop reason. Otherwise the reply is one JSON
 `completion` object. This route uses Anthropic errors and the `messages` key scope.
@@ -1239,11 +1241,21 @@ model ids return 400. A gateway with no Codex CLI configured returns 404.
   chat image byte and count limits, and the mask counts as an attachment.
 - **Variations** takes one multipart `image` part and asks Codex for a variation of that image.
 
+The Images routes check every attachment's header before starting Codex, including masks. Each
+image may have up to 4096² pixels, with each side at most 8192 pixels. The combined decoded
+budget is 128 MiB, charged at a minimum of four bytes per pixel. Multipart requests may have
+up to 64 parts, including ignored fields. Invalid headers and exceeded limits return 400.
+
 `n` accepts integers from 1 to 4 and defaults to 1. Each result comes from a separate Codex run
 that asks for one image-tool call. The runs execute sequentially, releasing their slots before
 the next run is admitted. The normal lockdown, run limits and disconnect handling apply. The
 `chat` key scope covers all three Images routes, key allow-lists check the resolved Codex model,
 and usage records one request and each started run under `images`.
+
+The Images routes return whole responses and reject `stream: true` with 400 before starting a
+run. A generation through Cloudflare Tunnel that takes on the order of 100 seconds can hit
+the [proxy read timeout](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)
+and return 524. Cloudflare currently documents a default of 125 seconds.
 
 All three routes accept `size: "WxH"` with each dimension from 64 to 4096 pixels. The gateway
 scales to cover the requested dimensions and crops to the centre for an exact fit. `size: "auto"`
@@ -1251,23 +1263,30 @@ or an omitted size preserves the source dimensions. The gateway also passes the 
 quality, background and any mask instructions to the model.
 
 `output_format` accepts `png` (the default), `jpeg` and `webp`. An already correctly sized PNG
-is returned byte for byte. JPEG and WebP accept integer `output_compression` values from 0 to 100,
+is decoded under the output limits to validate its pixels, then returned byte for byte. JPEG and
+WebP accept integer `output_compression` values from 0 to 100,
 with higher values preserving more detail. Both default to 85. `background: "transparent"` with
 JPEG returns 400. JPEG composites existing transparency onto white, while PNG and WebP can carry
 alpha.
 
 The response contains `created`, `data`, `output_format`, `size`, `quality` and `background`.
 Each `data` item has `b64_json` by default. `response_format: "url"` returns `url` with an inline
-`data:` URL of the encoded image's media type. `size` reports the common output dimensions, or
+`data:` URL of the encoded image's media type. The gateway has no file-hosting service.
+`size` reports the common output dimensions, or
 `auto` if several outputs kept different source dimensions. `quality` and `background` report the
 requested settings, with `auto` as the default.
 
-The generated file and the encoded result must each fit `--max-image-bytes`. The output worker
-bounds source dimensions, pixel count and decoder allocations, and renders one image at a time.
+The generated file and the encoded result must each fit `--max-image-bytes`. A gateway admits
+up to four Images requests and reserves their working and response data against a shared
+512 MiB budget. The reservation stays with the HTTP response through its body and buffered
+bytes. Requests that cannot reserve capacity get 429 with `Retry-After: 1`. Blocking workers
+handle parsing, image file writes and response encoding. The renderer handles one image at a
+time and applies separate bounds to its source dimensions, pixels and decoder allocations.
 An output that cannot be opened or rendered within those limits returns 502. If a run produces
 no image and Codex reports a content filter refusal, the route returns 400 with
-`content_policy_violation` and the model's reason when brief. Other runs that produce no image
-return 502 with the model's reply when available. A request that fails returns no partial results.
+`content_policy_violation` and the model's reason when brief. A completed turn that otherwise
+produces no image returns 502 `no_image_generated`. CLI and gateway failures use the shared
+run error mapping. A request that fails returns no partial results.
 
 ## Safety model
 
