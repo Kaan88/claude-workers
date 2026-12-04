@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod conf;
+pub mod local;
 pub mod pages;
 pub mod paint;
 pub mod settings;
