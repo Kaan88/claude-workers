@@ -184,6 +184,21 @@ impl App {
                 self.paint_dialog(&mut ui, p, w, h, focused);
             }
         }
+        if focused {
+            if let Some(keyboard) = self.studio.keyboard.as_ref().filter(|a| matches!(a, Act::Studio(_))) {
+                if let Some((r, _)) = ui.hits.iter().rev().find(|(_, a)| a == keyboard) {
+                    let pixel = p.px();
+                    for edge in [
+                        Rect::new(r.x, r.y, r.w, pixel),
+                        Rect::new(r.x, r.bottom() - pixel, r.w, pixel),
+                        Rect::new(r.x, r.y, pixel, r.h),
+                        Rect::new(r.right() - pixel, r.y, pixel, r.h),
+                    ] {
+                        p.fill(edge, pal.accent);
+                    }
+                }
+            }
+        }
         self.paint_toasts(&mut ui, p, w, h);
         if let Some(find) = &mut self.find {
             overlay::draw_backdrop(p, &pal, w, h);
@@ -288,8 +303,9 @@ impl App {
     fn paint_sidebar(&mut self, ui: &mut Ui, p: &mut Painter, h: f32) {
         let find_y = h - 107.0;
         let view = Rect::new(0.0, TITLE_H, SIDEBAR_W, (find_y - TITLE_H).max(0.0));
+        let resized = self.rail_view.h != view.h;
         self.rail_view = view;
-        if std::mem::take(&mut self.reveal_rail_page) {
+        if std::mem::take(&mut self.reveal_rail_page) || resized {
             if let Some((top, _, _)) = rail_rows().find(|&(_, _, page)| page == Some(self.page)) {
                 self.rail_scroll = self.rail_scroll.min(top).max(top + NAV_H - view.h);
             }

@@ -405,4 +405,64 @@ mod tests {
         assert_eq!(observed_reply(&events).as_deref(), Some("OK"));
         assert_eq!(observed_model(&json!([{"modelID":"sol"}])), None);
     }
+
+    #[test]
+    fn worker_test_verifies_the_job_id_over_mcp() {
+        if !Command::new("node")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(folder.path(), folder.path());
+        let script = folder.path().join("server.mjs");
+        fs::write(&script,r#"
+import {createInterface} from "node:readline";
+import {readdirSync} from "node:fs";
+const io=createInterface({input:process.stdin});
+for await (const line of io) {
+  const {id,method,params}=JSON.parse(line);
+  if (id===undefined) continue;
+  let result={};
+  if (method==="initialize") result={protocolVersion:"2024-11-05"};
+  if (method==="tools/call") {
+    const {name,arguments:args}=params;
+    const responses={
+      list:()=> "Workers: cc-reviewer",
+      run:()=> {
+        if (args.worker!=="cc-reviewer" || args.prompt!=="Reply with exactly OK." || args.allow_edits || args.files.length || readdirSync(args.directory).length) throw Error("unexpected request");
+        return "started job_fixture_1-route-test on worker cc-reviewer (claude-code/opus)";
+      },
+      result:()=> {
+        if (args.job!=="job_fixture_1-route-test") throw Error("wrong job");
+        return "OK\n\n---\nstats: fixture";
+      }
+    };
+    result={content:[{type:"text",text:responses[name]()}],isError:false};
+  }
+  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+}
+"#).unwrap();
+        fs::write(
+            &paths.claude_code_config,
+            json!({"mcpServers":{"workers":{"command":"node","args":[script]}}}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
+        fs::write(&paths.workers, json!({"workers":{"cc-reviewer":{"runs":"claude","model":"opus"}}}).to_string())
+            .unwrap();
+        let draft = super::super::LocalDraft::open(paths).unwrap();
+        let report = super::super::run_test_route(
+            draft,
+            super::super::RouteTarget::Worker("cc-reviewer".into()),
+            10,
+            &RouteProgress::default(),
+        );
+        assert_eq!(report.result, Some(Ok(())));
+        assert_eq!(report.job.as_deref(), Some("job_fixture_1-route-test"));
+    }
 }

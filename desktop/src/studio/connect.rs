@@ -23,6 +23,19 @@ pub(super) struct Wizard {
     review: Option<ConnectRequest>,
     failure_id: Option<String>,
     recovery: Option<Zeroizing<String>>,
+    show_diff: bool,
+    pub receipt: Option<Receipt>,
+}
+
+#[derive(Clone)]
+pub(super) struct Receipt {
+    before: Option<serde_json::Value>,
+    connected: LocalDraft,
+    provider: String,
+    key: String,
+    owned: bool,
+    generation: u64,
+    pub revocation_pending: bool,
 }
 
 impl App {
@@ -39,6 +52,7 @@ impl App {
             wizard.models.iter().enumerate().filter_map(|(i, id)| local::gateway_limits(id).map(|_| i)).collect();
         wizard.recovery = self.studio.wizard.recovery.take();
         wizard.failure_id = self.studio.wizard.failure_id.take();
+        wizard.receipt = self.studio.wizard.receipt.take();
         self.studio.wizard = wizard;
         let gateway = self.gateway.clone().ok_or("Configure the gateway administrator connection first.")?;
         let generation = self.gen;
@@ -73,6 +87,37 @@ impl App {
                         .filter_map(|(i, id)| (on && local::gateway_limits(id).is_some()).then_some(i))
                         .collect();
                 }
+            }
+            Action::ConnectDiff => {
+                self.studio.wizard.show_diff = !self.studio.wizard.show_diff;
+                self.connect_form();
+            }
+            Action::UndoConnect => {
+                let receipt = self.studio.wizard.receipt.as_ref().ok_or("There is no connection to undo.")?;
+                let mut rows = vec![];
+                if !receipt.revocation_pending {
+                    let mut draft = self.studio.draft.clone().ok_or("Load local files first.")?;
+                    local::stage_connection_undo(
+                        &mut draft,
+                        &receipt.connected,
+                        receipt.before.as_ref(),
+                        &receipt.provider,
+                    )?;
+                    rows.push(Row::Text(format!(
+                        "Restore the earlier OpenCode configuration for {}.",
+                        receipt.provider
+                    )));
+                    rows.push(Row::Changes(draft.review_changes(local::LocalFile::OpenCode)));
+                }
+                if receipt.owned {
+                    rows.push(Row::Text(format!(
+                        "Revoke opencode key {}. Its clients will be refused on their next request.",
+                        receipt.key
+                    )));
+                }
+                let label = if receipt.revocation_pending { "Retry revocation" } else { "Undo connection" };
+                self.begin_form();
+                self.open_form(Form::new(label, Edit::UndoConnect, label, rows));
             }
             _ => unreachable!(),
         }
@@ -183,7 +228,7 @@ impl App {
                             format!("Add provider {}.", report.id)
                         }));
                         rows.push(Row::Heading("Files to write".into()));
-                        let config = draft.paths().opencode.display().to_string();
+                        let config = draft.paths().display_path(&draft.paths().opencode);
                         let key_log = self
                             .studio
                             .wizard
@@ -194,7 +239,7 @@ impl App {
                             .or_else(|| self.location.as_ref().and_then(|l| l.keys_file.clone()))
                             .unwrap_or_else(|| "Gateway’s configured keys file".into());
                         let credential = local::credential_path(draft.paths(), &request.endpoint)
-                            .map(|p| p.display().to_string())
+                            .map(|p| draft.paths().display_path(&p))
                             .unwrap_or_default();
                         rows.push(Row::Facts(vec![("OpenCode config", config), ("Gateway key record", key_log)]));
                         rows.push(Row::Heading(if existing.is_some() {
@@ -226,13 +271,16 @@ impl App {
                             ("Worker service", "Uses this provider when a worker selects it".into()),
                         ]));
                         rows.push(Row::Facts(vec![("Inference endpoint", request.endpoint.clone())]));
-                        let changes = candidate.review_changes(local::LocalFile::OpenCode);
-                        if !changes.is_empty() {
-                            rows.push(Row::Heading("OpenCode fields to change".into()));
-                            rows.push(Row::Changes(changes));
-                        }
-                        if !report.differences.is_empty() {
-                            rows.push(Row::Heading("Existing provider fields".into()));
+                        rows.push(Row::Buttons(vec![(
+                            if self.studio.wizard.show_diff { "Hide field changes" } else { "Show field changes" },
+                            Action::ConnectDiff,
+                        )]));
+                        if self.studio.wizard.show_diff {
+                            let changes = candidate.review_changes(local::LocalFile::OpenCode);
+                            if !changes.is_empty() {
+                                rows.push(Row::Heading("OpenCode fields to change".into()));
+                                rows.push(Row::Changes(changes));
+                            }
                             let differences = report
                                 .differences
                                 .into_iter()
@@ -244,6 +292,7 @@ impl App {
                                 })
                                 .collect::<Vec<_>>();
                             if !differences.is_empty() {
+                                rows.push(Row::Heading("Existing provider fields".into()));
                                 rows.push(Row::Changes(differences));
                             }
                         }
@@ -328,20 +377,34 @@ impl App {
         self.studio.save_busy = false;
         match outcome {
             Ok((draft, result)) => {
+                let previous = self.config()["providers"].get(&result.provider).cloned();
+                let receipt = Receipt {
+                    before: previous,
+                    connected: draft.clone(),
+                    provider: result.provider.clone(),
+                    key: result.key_id.clone(),
+                    owned: !result.reused,
+                    generation: self.gen,
+                    revocation_pending: false,
+                };
                 self.studio.wizard = Wizard::default();
+                self.studio.wizard.receipt = Some(receipt);
                 self.install_draft(draft);
                 self.studio.restart_required |= result.report.restart_required;
                 self.studio.auth = None;
-                self.close_studio_dialog();
-                self.toast(
-                    format!(
-                        "Connected {} using {} opencode key {}.",
-                        result.provider,
-                        if result.reused { "existing" } else { "new" },
-                        result.key_id
-                    ),
-                    Level::Good,
+                let summary = format!(
+                    "Connected {} using the {} opencode key {}.",
+                    result.provider,
+                    if result.reused { "existing" } else { "new" },
+                    result.key_id
                 );
+                self.begin_form();
+                self.open_form(Form::new(
+                    "Connection saved",
+                    Edit::ProviderMenu,
+                    "",
+                    vec![Row::Text(summary), Row::Buttons(vec![("Undo connection", Action::UndoConnect)])],
+                ));
                 self.send(crate::work::Job::Status);
             }
             Err(error) => {
@@ -354,6 +417,86 @@ impl App {
                     form.error = Some(error.message);
                 }
             }
+        }
+    }
+
+    pub(super) fn submit_connection_undo(&mut self) -> Result<(), String> {
+        if self.local_dirty() {
+            return Err("Save the current local draft before undoing the connection.".into());
+        }
+        let receipt = self.studio.wizard.receipt.clone().ok_or("The connection receipt is unavailable.")?;
+        if receipt.generation != self.gen {
+            return Err("The gateway connection changed. Inspect the recorded key on the original gateway.".into());
+        }
+        let gateway = self.gateway.clone().ok_or("Connect to the reviewed gateway first.")?;
+        let mut draft = self.studio.draft.clone().ok_or("Load local files first.")?;
+        let schema = self.studio.schema.clone().ok_or("The OpenCode schema is unavailable.")?;
+        self.studio.save_busy = true;
+        self.studio.tasks.push(Box::new(move || {
+            let outcome = (|| {
+                if !receipt.revocation_pending {
+                    if draft.changed_on_disk()? {
+                        return Err(
+                            "A local file changed on disk. Reload and inspect the connection before undoing it.".into(),
+                        );
+                    }
+                    local::stage_connection_undo(
+                        &mut draft,
+                        &receipt.connected,
+                        receipt.before.as_ref(),
+                        &receipt.provider,
+                    )?;
+                    draft.save(&schema).map_err(|e| e.to_string())?;
+                }
+                let pending = if receipt.owned {
+                    gateway
+                        .keys()
+                        .and_then(|list| match list.keys.iter().find(|k| k.id == receipt.key) {
+                            Some(key) if key.live && key.label == local::SHARED_KEY => {
+                                gateway.revoke_key(&receipt.key, true).map(|_| ())
+                            }
+                            _ => Ok(()),
+                        })
+                        .err()
+                        .map(|error| error.message)
+                } else {
+                    None
+                };
+                Ok((draft, pending))
+            })();
+            Reply::ConnectionUndone(outcome)
+        }));
+        Ok(())
+    }
+
+    pub(super) fn connection_undone(&mut self, result: Result<(LocalDraft, Option<String>), String>) {
+        self.studio.save_busy = false;
+        self.close_studio_dialog();
+        match result {
+            Ok((draft, pending)) => {
+                self.install_draft(draft);
+                if let Some(error) = pending {
+                    if let Some(receipt) = &mut self.studio.wizard.receipt {
+                        receipt.revocation_pending = true;
+                    }
+                    self.open_form(Form::new(
+                        "Revocation pending",
+                        Edit::ProviderMenu,
+                        "",
+                        vec![
+                            Row::Text(format!(
+                                "The provider was restored. The gateway key still needs revocation. {error}"
+                            )),
+                            Row::Buttons(vec![("Retry revocation", Action::UndoConnect)]),
+                        ],
+                    ));
+                } else {
+                    self.studio.wizard.receipt = None;
+                    self.toast("Connection undone.", Level::Good);
+                    self.send(crate::work::Job::Status);
+                }
+            }
+            Err(error) => self.toast(error, Level::Bad),
         }
     }
 

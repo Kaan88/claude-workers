@@ -307,6 +307,16 @@ impl LocalDraft {
         (latest, conflicts)
     }
 
+    /// Reverts the saved OpenCode values without writing the unfinished worker draft.
+    /// Normal save preflight protects the completed OpenCode revision from newer disk edits.
+    pub fn undo_saved_opencode(&self, mut saved: Self) -> Self {
+        *saved.opencode_mut() = self.config.base.clone();
+        saved.workers.value = saved.workers.base.clone();
+        saved.save_import = false;
+        saved.pending_worker_save = None;
+        saved
+    }
+
     /// Previews and validates pending changes without writing either file.
     pub fn preflight(&self, schema: &ConfigSchema) -> Result<Vec<LocalFile>, SaveError> {
         Ok(self.prepare(schema)?.into_iter().map(|(file, _)| file).collect())

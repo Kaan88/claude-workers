@@ -2,7 +2,7 @@
 use super::{write_gateway_provider, ConfigSchema, GatewayProvider, LocalDraft, LocalPaths, SaveReport};
 use model_gateway::panel::{Gateway, Key, NewKey};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,10 @@ struct Journal {
     key_id: Option<String>,
     creating: bool,
     connected: bool,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    models: Vec<String>,
 }
 
 pub struct ConnectOutcome {
@@ -234,6 +238,7 @@ pub fn provision_connection(
     let provider = stage_connection(&mut draft, request)?.id;
     draft.preflight(schema).map_err(|e| e.to_string())?;
     let path = credential_path(draft.paths(), &request.endpoint)?;
+    check_destination(draft.paths(), &path)?;
     let journal_path = path.with_extension("json");
     // Establish the destination and its current-user ACL before recording any remote key.
     let mut journal = if safe_file(&journal_path).map_err(|e| e.to_string())? {
@@ -242,6 +247,8 @@ pub fn provision_connection(
     } else {
         Journal::default()
     };
+    journal.provider = provider.clone();
+    journal.models = request.models.clone();
     let save_journal = |journal: &Journal| {
         let bytes = serde_json::to_vec(journal).map_err(|_| "Could not prepare the connection journal.")?;
         super::document::write_private_atomic(&journal_path, &bytes)
@@ -297,6 +304,7 @@ pub fn provision_connection(
     let id = key_id(secret.trim()).ok_or("The gateway returned an invalid named key.")?.to_owned();
     if repeated {
         verify_runtime_file_reference(draft.paths(), &path)?;
+        check_key_models(request, &id, secret.trim())?;
     }
     if let Err(error) = super::document::write_private_atomic(&path, secret.trim().as_bytes()) {
         return Err(ConnectFailure {
@@ -308,17 +316,8 @@ pub fn provision_connection(
     journal.key_id = Some(id.clone());
     journal.creating = false;
     save_journal(&journal).map_err(|message| ConnectFailure { message, key_id: Some(id.clone()), recovery: None })?;
-    let listing = gateway_listing(&request.endpoint, secret.trim()).map_err(|message| ConnectFailure {
-        message,
-        key_id: Some(id.clone()),
-        recovery: None,
-    })?;
-    if request.models.iter().any(|m| !listing.contains(m)) {
-        return Err(ConnectFailure {
-            message: "The authenticated gateway did not list every selected model.".into(),
-            key_id: Some(id),
-            recovery: None,
-        });
+    if !repeated {
+        check_key_models(request, &id, secret.trim())?;
     }
     let report = draft.save(schema).map_err(|e| ConnectFailure {
         message: e.to_string(),
@@ -328,6 +327,28 @@ pub fn provision_connection(
     journal.connected = true;
     let _ = save_journal(&journal);
     Ok((draft, ConnectOutcome { provider, key_id: id, report, reused: repeated }))
+}
+
+fn check_destination(paths: &LocalPaths, path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("The credential destination has no parent folder.")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Could not prepare the protected credential folder: {e}"))?;
+    let destination = fs::canonicalize(parent).map_err(|e| format!("Could not verify the credential folder: {e}"))?;
+    if let Some(source) = paths.opencode.parent().and_then(|dir| fs::canonicalize(dir).ok()) {
+        if destination.starts_with(source) {
+            return Err("The credential destination resolves inside the OpenCode configuration folder.".into());
+        }
+    }
+    safe_file(path).map_err(|e| format!("Could not verify the credential destination: {e}"))?;
+    Ok(())
+}
+
+fn check_key_models(request: &ConnectRequest, id: &str, secret: &str) -> Result<(), ConnectFailure> {
+    let fail = |message| ConnectFailure { message, key_id: Some(id.into()), recovery: None };
+    let listing = gateway_listing(&request.endpoint, secret).map_err(fail)?;
+    if request.models.iter().any(|m| !listing.contains(m)) {
+        return Err(fail("The authenticated gateway did not list every selected model.".into()));
+    }
+    Ok(())
 }
 
 fn supplied_secret_is_empty(secret: &Option<Zeroizing<String>>) -> bool {
@@ -464,6 +485,31 @@ pub fn reusable_provider_secret(draft: &LocalDraft, request: &ConnectRequest) ->
     let provider = stage_connection(&mut preview, request).ok()?.id;
     let key = draft.opencode()["providers"][provider]["settings"]["apiKey"].as_str()?;
     super::discovery::resolve_provider_key(key).ok().filter(|s| key_id(s.trim()).is_some())
+}
+
+/// Restores the provider that preceded a managed connection. The post-connection file
+/// revision guards dependants added after the connection and the adopted provider's fields.
+pub fn stage_connection_undo(
+    current: &mut LocalDraft,
+    connected: &LocalDraft,
+    previous: Option<&Value>,
+    provider: &str,
+) -> Result<(), String> {
+    if [super::LocalFile::OpenCode, super::LocalFile::Workers].into_iter().any(|file| {
+        current.is_changed(file)
+            || current.snapshot(file).map(|file| &file.revision) != connected.snapshot(file).map(|file| &file.revision)
+    }) {
+        return Err(
+            "OpenCode changed after connecting. Review the provider and its dependants before undoing the connection."
+                .into(),
+        );
+    }
+    let path = super::field_pointer("/providers", provider);
+    if let Some(previous) = previous {
+        current.set_schema_field(&path, previous.clone())
+    } else {
+        current.remove_schema_field(&path)
+    }
 }
 
 #[cfg(test)]

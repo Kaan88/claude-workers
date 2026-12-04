@@ -64,7 +64,11 @@ impl App {
         let selected =
             list.iter().position(|w| Some(w.name) == self.studio.worker.as_deref()).or((!list.is_empty()).then_some(0));
         let wide = v.w >= 730.0;
-        let mut cols = vec![Col::new("Worker", 1.2), Col::new("Runs", 1.0), Col::new("Effective target", 2.15)];
+        let mut cols = vec![Col::new("Worker", 1.2)];
+        if wide {
+            cols.push(Col::new("Runs", 1.0));
+        }
+        cols.push(Col::new("Effective target", 2.15));
         if wide {
             cols.push(Col::new("Account", 1.0));
         }
@@ -82,7 +86,11 @@ impl App {
                     &d.workers()["workers"][w.name],
                     self.running().map(|g| g.listen.as_str()),
                 );
-                let mut row = vec![Cell::Mono(w.name.into()), Cell::Text(runner(w.runs).into()), Cell::Mono(r.model)];
+                let mut row = vec![Cell::Mono(w.name.into())];
+                if wide {
+                    row.push(Cell::Text(runner(w.runs).into()));
+                }
+                row.push(Cell::Mono(r.model));
                 if wide {
                     row.push(Cell::Text(r.account));
                 }
@@ -145,6 +153,7 @@ impl App {
                 v.w,
                 &[
                     ("Account source", source),
+                    ("Runs", if wide { String::new() } else { runner(w.runs).into() }),
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),

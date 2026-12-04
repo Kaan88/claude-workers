@@ -30,6 +30,7 @@ pub enum Reply {
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
     Active(Option<usize>),
     Runtime(Result<String, String>, bool),
+    Schema(Result<Arc<ConfigSchema>, String>),
     Auth(Result<local::WorkerAuthStatus, String>),
     AuthChanged(Result<(), String>, bool),
     Bridge(local::BridgeStatus),
@@ -40,6 +41,7 @@ pub enum Reply {
     Discarded(Result<LocalDraft, String>),
     ConnectKeys(u64, Result<model_gateway::panel::KeyList, String>),
     Connected(Result<(LocalDraft, local::ConnectOutcome), local::ConnectFailure>),
+    ConnectionUndone(Result<(LocalDraft, Option<String>), String>),
     Route(local::RouteReport),
 }
 
@@ -53,10 +55,13 @@ pub enum Action {
     ViewTestKey,
     Connect,
     ConnectBack,
+    ConnectDiff,
+    UndoConnect,
     ConnectAll(bool),
     Load,
     ReviewSave,
     DiscardDraft,
+    UndoPartialSave,
     CompareDisk,
     ExitSave,
     ExitDiscard,
@@ -86,6 +91,7 @@ pub enum Action {
     SchemaBranch(String),
     ReloadRuntime,
     InspectRestart,
+    RefreshSchema,
     Worker(Option<String>),
     WorkerMenu(String),
     SelectWorker(String),
@@ -178,7 +184,9 @@ enum Row {
 enum Edit {
     TestRoute,
     Connect,
+    UndoConnect,
     ReviewSave,
+    UndoPartialSave,
     DiscardDraft,
     Rebase,
     Provider(Option<String>),
@@ -248,6 +256,7 @@ pub struct Studio {
     wizard: connect::Wizard,
     pub draft: Option<LocalDraft>,
     pub schema: Option<Arc<ConfigSchema>>,
+    schema_busy: bool,
     pub catalog: Vec<CatalogModel>,
     pub agent: Option<String>,
     pub worker: Option<String>,
@@ -284,12 +293,17 @@ pub struct Studio {
     pub areas: BTreeMap<u16, TextArea>,
     pub area_rects: BTreeMap<u16, Area>,
     pub area_focus: Option<u16>,
+    pub keyboard: Option<Act>,
+    find_actions: Vec<(Page, Option<Act>)>,
+    pub modal_scrollbar: Option<(mdshared_ui::gfx::Rect, mdshared_ui::gfx::Rect)>,
     save_busy: bool,
     preview_gen: u64,
     disk_gen: u64,
     watching: bool,
     external: Option<LocalDraft>,
     rebase_snapshot: Option<LocalDraft>,
+    undo_save: Option<LocalDraft>,
+    compare_pending: bool,
     external_error: Option<String>,
     exit_after_save: bool,
     exit_ready: bool,
@@ -376,6 +390,16 @@ impl App {
                     Err(error) => self.toast(error, Level::Bad),
                 }
             }
+            Reply::Schema(result) => {
+                self.studio.schema_busy = false;
+                match result {
+                    Ok(schema) => {
+                        self.studio.schema = Some(schema);
+                        self.toast("OpenCode schema refreshed.", Level::Good);
+                    }
+                    Err(message) => self.toast(message, Level::Bad),
+                }
+            }
             Reply::Auth(result) => {
                 self.studio.auth_busy = false;
                 match result {
@@ -404,6 +428,7 @@ impl App {
             Reply::Discarded(result) => self.discard_done(result),
             Reply::ConnectKeys(generation, result) => self.connect_keys_done(generation, result),
             Reply::Connected(result) => self.connected(result),
+            Reply::ConnectionUndone(result) => self.connection_undone(result),
             Reply::Route(report) => self.route_done(report),
             Reply::SetupBridge(result) => match result {
                 Ok(message) => {
@@ -418,6 +443,7 @@ impl App {
     pub fn local_nav(&mut self) {
         self.fields.remove(&FieldId::Studio(FILTER));
         self.studio.area_focus = None;
+        self.studio.keyboard = None;
     }
 
     fn config(&self) -> &Value {
@@ -448,6 +474,7 @@ impl App {
         self.studio.picker = None;
         self.dialog = Some(Dialog::Local);
         self.focus = None;
+        self.studio.keyboard = None;
     }
 
     fn begin_form(&mut self) {
@@ -462,12 +489,14 @@ impl App {
         }
         if self.studio.picker.take().is_some() && self.studio.form.is_some() {
             self.focus = None;
+            self.studio.keyboard = None;
             return;
         }
         self.studio.form = None;
         self.begin_form();
         self.dialog = None;
         self.focus = None;
+        self.studio.keyboard = None;
     }
 
     pub fn scroll_studio_dialog(&mut self, dy: f32) {
@@ -483,6 +512,7 @@ impl App {
 
     fn open_picker(&mut self, title: impl Into<String>, choices: Vec<Choice>, destination: PickTarget) {
         self.studio.area_focus = None;
+        self.studio.keyboard = None;
         self.form_input(PICK_FILTER, "", false);
         self.studio.picker = Some(Picker { title: title.into(), choices, destination, scroll: 0.0 });
         self.dialog = Some(Dialog::Local);
@@ -523,8 +553,14 @@ impl App {
 
     pub fn studio_action(&mut self, action: Action) {
         let result = match action {
-            action @ (Action::Connect | Action::ConnectBack | Action::ConnectAll(_)) => self.connection_action(action),
-            action @ (Action::ReviewSave | Action::DiscardDraft | Action::CompareDisk) => self.save_action(action),
+            action @ (Action::Connect
+            | Action::ConnectBack
+            | Action::ConnectAll(_)
+            | Action::ConnectDiff
+            | Action::UndoConnect) => self.connection_action(action),
+            action @ (Action::ReviewSave | Action::DiscardDraft | Action::CompareDisk | Action::UndoPartialSave) => {
+                self.save_action(action)
+            }
             Action::ExitSave => self.review_for_exit(true),
             Action::ExitDiscard => self.review_for_exit(false),
             Action::Load => {
@@ -626,7 +662,8 @@ impl App {
             | Action::SchemaMove(..)
             | Action::SchemaBranch(_)
             | Action::ReloadRuntime
-            | Action::InspectRestart) => self.configuration_action(action),
+            | Action::InspectRestart
+            | Action::RefreshSchema) => self.configuration_action(action),
             action @ (Action::Worker(_)
             | Action::WorkerMenu(_)
             | Action::SelectWorker(_)
@@ -718,7 +755,10 @@ impl App {
             return self.begin_route_test();
         }
         let result = match form.edit {
-            Edit::ReviewSave | Edit::DiscardDraft | Edit::Rebase => self.submit_save_form(&form),
+            Edit::UndoConnect => self.submit_connection_undo(),
+            Edit::ReviewSave | Edit::DiscardDraft | Edit::Rebase | Edit::UndoPartialSave => {
+                self.submit_save_form(&form)
+            }
             Edit::Agent(..) | Edit::DeleteAgent(_) | Edit::ImportAgents => self.submit_agent_form(&form),
             Edit::SchemaValue(_)
             | Edit::SchemaAdd(_)
@@ -747,6 +787,146 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    pub fn local_key(&mut self, key: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+        use mdshared_ui::keys::KeyName::*;
+        let modal = matches!(self.dialog, Some(Dialog::Local));
+        if self.find.is_some() || !modal && (self.dialog.is_some() || !is_local_page(self.page)) {
+            return false;
+        }
+        let current = self
+            .studio
+            .keyboard
+            .clone()
+            .or_else(|| self.focus.map(Act::Field))
+            .or_else(|| self.studio.area_focus.map(Act::StudioArea));
+        match key {
+            Tab | Up | Down if *key == Tab || self.studio.picker.is_some() => {
+                let mut choices = Vec::new();
+                for (_, a) in &self.hits {
+                    let include = if *key == Tab {
+                        matches!(a, Act::Studio(_) | Act::Field(FieldId::Studio(_)) | Act::StudioArea(_))
+                    } else {
+                        matches!(a, Act::Studio(Action::Pick(_)))
+                    };
+                    if include && !choices.contains(a) {
+                        choices.push(a.clone());
+                    }
+                }
+                if choices.is_empty() {
+                    return false;
+                }
+                let at = current.as_ref().and_then(|a| choices.iter().position(|v| v == a));
+                let back = (*key == Tab && mods.shift) || *key == Up;
+                let next = match at {
+                    Some(i) if back => (i + choices.len() - 1) % choices.len(),
+                    Some(i) => (i + 1) % choices.len(),
+                    None if back => choices.len() - 1,
+                    None => 0,
+                };
+                let action = choices.swap_remove(next);
+                self.focus = if let Act::Field(id) = action { Some(id) } else { None };
+                self.studio.area_focus = if let Act::StudioArea(id) = action { Some(id) } else { None };
+                self.studio.keyboard = Some(action);
+                true
+            }
+            Enter | Space if matches!(current, Some(Act::Studio(_))) => {
+                if let Some(action) = current {
+                    self.activate(action);
+                }
+                true
+            }
+            PageUp | PageDown if modal && self.studio.area_focus.is_none() => {
+                let amount = self.studio.modal_view.h * 0.8;
+                self.scroll_studio_dialog(if *key == PageUp { amount } else { -amount });
+                true
+            }
+            Escape if modal && self.studio.route.progress.is_some() => {
+                self.studio_action(Action::CancelRoute);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn studio_scroll_offset(&self) -> f32 {
+        self.studio
+            .picker
+            .as_ref()
+            .map(|p| p.scroll)
+            .or_else(|| self.studio.form.as_ref().map(|f| f.scroll))
+            .unwrap_or(0.0)
+    }
+
+    pub fn local_find_entries(&mut self) -> Vec<mdshared_ui::palette::Entry> {
+        use mdshared_ui::palette::Entry;
+        let mut found = vec![];
+        let mut add = |title: &str, hint: &str, page: Page, action: Option<Act>| {
+            found.push((title.to_owned(), hint.to_owned(), page, action));
+        };
+        if let Some(d) = &self.studio.draft {
+            for provider in local::providers(d.opencode()) {
+                add(provider.name, provider.id, Page::Models, Some(act(Action::ProviderMenu(provider.id.into()))));
+                for model in provider.models {
+                    add(
+                        model.id,
+                        provider.id,
+                        Page::Models,
+                        Some(act(Action::Model(provider.id.into(), Some(model.id.into())))),
+                    );
+                }
+            }
+            for agent in local::agents(d.opencode()) {
+                add(agent.name, "OpenCode agent", Page::Agents, Some(act(Action::SelectAgent(agent.name.into()))));
+            }
+            for worker in local::workers(d.workers()) {
+                add(worker.name, "Claude worker", Page::Workers, Some(act(Action::SelectWorker(worker.name.into()))));
+            }
+        }
+        if let Some(keys) = &self.keys.data {
+            for key in &keys.keys {
+                add(&key.label, &format!("Gateway key · {}", key.id), Page::Keys, None);
+            }
+        }
+        if self.connect_enabled() && self.studio.draft.is_some() {
+            add("Connect to OpenCode", "Action", Page::Models, Some(act(Action::Connect)));
+        }
+        if self.local_dirty() {
+            add("Review local changes", "Action", self.page, Some(act(Action::ReviewSave)));
+        }
+        self.studio.find_actions.clear();
+        found
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, hint, page, action))| {
+                self.studio.find_actions.push((page, action));
+                Entry::new((Page::ALL.len() + i) as u32, label).hint(hint).icon(crate::paint::page_icon(page))
+            })
+            .collect()
+    }
+
+    pub fn choose_find_result(&mut self, id: u32) {
+        let id = id as usize;
+        if let Some(&page) = Page::ALL.get(id) {
+            self.show(page);
+        } else if let Some((page, action)) = self.studio.find_actions.get(id - Page::ALL.len()).cloned() {
+            self.show(page);
+            if let Some(action) = action {
+                self.activate(action);
+            }
+        }
+    }
+
+    pub fn drag_studio_scroll(&mut self, start_y: f32, start: f32, y: f32) {
+        let Some((track, thumb)) = self.studio.modal_scrollbar else {
+            return;
+        };
+        let room = (track.h - thumb.h).max(1.0);
+        let offset =
+            (start + (y - start_y) * self.studio.modal_max_scroll / room).clamp(0.0, self.studio.modal_max_scroll);
+        let current = self.studio_scroll_offset();
+        self.scroll_studio_dialog(current - offset);
     }
 }
 

@@ -93,11 +93,19 @@ impl App {
                 if let Some(latest) = self.studio.external.clone() {
                     self.conflict_form(&latest);
                 } else {
+                    self.studio.compare_pending = true;
                     self.check_local_files();
                     if let Some(error) = self.studio.external_error.clone() {
                         self.toast(error, Level::Bad);
                     }
                 }
+            }
+            Action::UndoPartialSave => {
+                let undo = self.studio.undo_save.as_ref().ok_or("There is no completed save step to undo.")?;
+                let mut rows=vec![Row::Text("Restore the OpenCode values from before the partial save. The unfinished worker draft will be discarded.".into())];
+                rows.extend(review_rows(undo));
+                self.begin_form();
+                self.open_form(Form::new("Undo completed changes", Edit::UndoPartialSave, "Restore OpenCode", rows));
             }
             _ => unreachable!(),
         }
@@ -133,13 +141,17 @@ impl App {
 
     pub(super) fn disk_done(&mut self, generation: u64, result: Result<Option<LocalDraft>, String>) {
         self.studio.watching = false;
+        let comparison = std::mem::take(&mut self.studio.compare_pending);
         if generation != self.studio.disk_gen || self.studio.save_busy {
             return;
         }
         match result {
             Ok(Some(latest)) => {
                 self.studio.external_error = None;
-                if self.local_dirty() || self.dialog.is_some() {
+                if comparison {
+                    self.studio.external = Some(latest.clone());
+                    self.conflict_form(&latest);
+                } else if self.local_dirty() || self.dialog.is_some() {
                     self.studio.external = Some(latest);
                 } else {
                     self.install_draft(latest);
@@ -190,11 +202,16 @@ impl App {
 
     pub(super) fn submit_save_form(&mut self, form: &Form) -> Result<(), String> {
         match form.edit {
-            Edit::ReviewSave => {
+            Edit::ReviewSave | Edit::UndoPartialSave => {
                 if !form.allowed || self.studio.save_busy {
                     return Ok(());
                 }
-                let mut d = self.studio.draft.clone().ok_or("Load configuration first.")?;
+                let mut d = (if matches!(form.edit, Edit::UndoPartialSave) {
+                    self.studio.undo_save.clone()
+                } else {
+                    self.studio.draft.clone()
+                })
+                .ok_or("Load configuration first.")?;
                 let schema = self.studio.schema.clone().ok_or("The schema is unavailable.")?;
                 self.studio.save_busy = true;
                 self.studio.tasks.push(Box::new(move || {
@@ -238,6 +255,11 @@ impl App {
 
     pub(super) fn save_done(&mut self, draft: LocalDraft, result: Result<SaveReport, SaveError>) {
         self.studio.save_busy = false;
+        self.studio.undo_save = result
+            .as_ref()
+            .err()
+            .filter(|e| e.completed.opencode.is_some())
+            .and_then(|_| self.studio.draft.as_ref().map(|earlier| earlier.undo_saved_opencode(draft.clone())));
         self.install_draft(draft);
         match result {
             Ok(report) => {
@@ -260,7 +282,11 @@ impl App {
                 } else {
                     ("Review remaining changes", Action::ReviewSave)
                 };
-                rows.push(Row::Buttons(vec![(label, action)]));
+                let mut buttons = vec![(label, action)];
+                if self.studio.undo_save.is_some() {
+                    buttons.push(("Undo completed changes", Action::UndoPartialSave));
+                }
+                rows.push(Row::Buttons(buttons));
                 self.open_form(Form::new("Save needs attention", Edit::ProviderMenu, "", rows));
                 self.check_local_files();
             }
@@ -323,7 +349,7 @@ impl App {
     }
 
     pub fn review_local_shortcut(&mut self) -> bool {
-        if !self.local_dirty() || self.find.is_some() || self.dialog.is_some() {
+        if !super::is_local_page(self.page) || !self.local_dirty() || self.find.is_some() || self.dialog.is_some() {
             return false;
         }
         self.studio_action(Action::ReviewSave);
