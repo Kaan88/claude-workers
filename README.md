@@ -1284,9 +1284,12 @@ handle parsing, image file writes and response encoding. The renderer handles on
 time and applies separate bounds to its source dimensions, pixels and decoder allocations.
 An output that cannot be opened or rendered within those limits returns 502. If a run produces
 no image and Codex reports a content filter refusal, the route returns 400 with
-`content_policy_violation` and the model's reason when brief. A completed turn that otherwise
-produces no image returns 502 `no_image_generated`. CLI and gateway failures use the shared
-run error mapping. A request that fails returns no partial results.
+`error.type: "invalid_request_error"`, `error.code: "moderation_blocked"`, `error.param: null`,
+and the model's reason when brief. `error.moderation_details.moderation_stage` is `input` for a
+refused prompt or `output` for a blocked result. The response omits `moderation_details` when
+Codex's report leaves the stage unclear. A completed turn that otherwise produces no image
+returns 502 `no_image_generated`. CLI and gateway failures use the shared run error mapping.
+A request that fails returns no partial results.
 
 ## Safety model
 

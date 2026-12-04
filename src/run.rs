@@ -51,6 +51,8 @@ pub enum Event {
     /// Images the model generated (a Codex run), at the end of the answer's text and before
     /// `Done`. They are not text: no stop sequence and no token limit looks at them.
     Images(Vec<Image>),
+    /// Moderation and completion signals from the image tool, used by whole Images responses.
+    ImageTool(codex::ImageTool),
     Done(Usage, Finish),
     /// A fixed sentence of the gateway's; never the CLI's own text.
     Error(&'static str),
@@ -1447,7 +1449,8 @@ impl Actor {
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
                         Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
-                        Some(stream::Refused::ImageContentPolicy) if self.handle.meta.route == "images" => {
+                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {
+                            self.emit_image_tool().await;
                             IMAGE_CONTENT_POLICY
                         }
                         None if too_long => PROMPT_TOO_LONG,
@@ -1465,6 +1468,9 @@ impl Actor {
                 }
                 if self.codex.is_some() {
                     self.images = self.generated_images().await;
+                    if self.image_work.is_some() && self.images.is_empty() {
+                        self.emit_image_tool().await;
+                    }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
                 return Some(match self.done(finish).await {
@@ -1475,6 +1481,13 @@ impl Actor {
             CliEvent::Other => {}
         }
         None
+    }
+
+    async fn emit_image_tool(&mut self) {
+        let tool = self.codex.as_ref().map_or_else(codex::ImageTool::default, codex::Translator::image_tool);
+        if tool != codex::ImageTool::default() {
+            self.emit(Event::ImageTool(tool)).await;
+        }
     }
 
     /// The usage of this response so far, taken: the model turns that ended, and, of a turn

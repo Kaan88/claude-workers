@@ -216,6 +216,7 @@ pub fn prompt(content: &Content) -> (String, Vec<Image>) {
 #[derive(Debug, Default)]
 pub struct Translator {
     thread: Option<String>,
+    image_tool: ImageTool,
 }
 
 impl Translator {
@@ -235,10 +236,26 @@ impl Translator {
                 }
                 Vec::new()
             }
-            Some("turn.started") => vec![CliEvent::MessageStart { usage: Usage::default() }],
+            Some("turn.started") => {
+                self.image_tool = ImageTool::default();
+                vec![CliEvent::MessageStart { usage: Usage::default() }]
+            }
             Some("item.completed") => {
-                let item = v.get("item");
-                let field = |k: &str| item.and_then(|i| i.get(k)).and_then(Value::as_str);
+                let item = &v["item"];
+                let field = |k: &str| item[k].as_str();
+                if matches!(field("type"), Some("image_generation" | "image_generation_call"))
+                    || field("type") == Some("mcp_tool_call") && field("tool") == Some("image_gen")
+                {
+                    match field("status") {
+                        Some("completed") => self.image_tool.completed = true,
+                        Some("failed") => {
+                            if let Some(stage) = moderation_error(&item["error"]) {
+                                self.image_tool.moderation = Some(stage.in_failed_tool());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match (field("type"), field("text")) {
                     (Some("agent_message"), Some(text)) if !text.is_empty() => vec![CliEvent::Text(text.to_owned())],
                     _ => Vec::new(),
@@ -263,9 +280,18 @@ impl Translator {
             Some("turn.failed") => {
                 let error = &v["error"];
                 let mut events = Vec::new();
-                if error["code"].as_str() == Some("content_policy_violation")
-                    || error["message"].as_str().is_some_and(image_policy_blocked)
-                {
+                if let Some(stage) = moderation_error(error) {
+                    let stage = if error["message"]
+                        .as_str()
+                        .is_some_and(|text| text.to_ascii_lowercase().starts_with("image generation failed:"))
+                    {
+                        stage.in_failed_tool()
+                    } else {
+                        stage
+                    };
+                    if stage != ModerationStage::Unknown || self.image_tool.moderation.is_none() {
+                        self.image_tool.moderation = Some(stage);
+                    }
                     events.push(CliEvent::Refused(Refused::ImageContentPolicy));
                 }
                 events.push(CliEvent::Result { is_error: true, text: None });
@@ -279,14 +305,102 @@ impl Translator {
     pub fn thread(&self) -> Option<&str> {
         self.thread.as_deref()
     }
+
+    pub(crate) fn image_tool(&self) -> ImageTool {
+        self.image_tool
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModerationStage {
+    Input,
+    Output,
+    Unknown,
+}
+
+impl ModerationStage {
+    fn in_failed_tool(self) -> Self {
+        match self {
+            Self::Unknown => Self::Output,
+            stage => stage,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTool {
+    completed: bool,
+    moderation: Option<ModerationStage>,
+}
+
+impl ImageTool {
+    pub(crate) fn moderation(self, model_text: &str) -> Option<ModerationStage> {
+        let stage = match self.moderation {
+            Some(ModerationStage::Input | ModerationStage::Output) => self.moderation,
+            _ => image_moderation(model_text).or(self.moderation),
+        };
+        if self.completed && stage == Some(ModerationStage::Input) {
+            return Some(ModerationStage::Unknown);
+        }
+        stage
+    }
+}
+
+fn moderation_error(error: &Value) -> Option<ModerationStage> {
+    let text = error["message"].as_str().or_else(|| error.as_str()).and_then(image_moderation);
+    let reported = match error["moderation_details"]["moderation_stage"].as_str() {
+        Some("input") => Some(ModerationStage::Input),
+        Some("output") => Some(ModerationStage::Output),
+        _ => None,
+    };
+    reported.or(text).or_else(|| {
+        matches!(error["code"].as_str(), Some("moderation_blocked" | "content_policy_violation"))
+            .then_some(ModerationStage::Unknown)
+    })
+}
+
+fn image_moderation(text: &str) -> Option<ModerationStage> {
+    let text = text.to_ascii_lowercase().replace('’', "'");
+    let mut blocked = false;
+    let mut input = false;
+    let mut output = false;
+    let mut blocked_prompt = false;
+    let mut blocked_output = false;
+    for sentence in text.split(['.', '\n', '!', '?']) {
+        if !image_policy_blocked(sentence) {
+            continue;
+        }
+        blocked = true;
+        for word in sentence.split(|c: char| !c.is_ascii_alphabetic()) {
+            input |= matches!(word, "input" | "prompt" | "request");
+            output |= word == "output";
+        }
+        output |= ["generated image", "generated picture", "picture it made", "result was blocked", "tool's result"]
+            .iter()
+            .any(|phrase| sentence.contains(phrase));
+        blocked_prompt |= ["flagged the prompt", "rejected the prompt", "prompt was rejected", "prompt was blocked"]
+            .iter()
+            .any(|phrase| sentence.contains(phrase));
+        // A refusal can name the blocked output and then suggest changing the prompt.
+        blocked_output |= ["flagged the output", "filter blocked output", "filter blocked the output"]
+            .iter()
+            .any(|phrase| sentence.contains(phrase));
+    }
+    if blocked_prompt || blocked_output {
+        (input, output) = (blocked_prompt, blocked_output);
+    }
+    blocked.then_some(match (input, output) {
+        (true, false) => ModerationStage::Input,
+        (false, true) => ModerationStage::Output,
+        _ => ModerationStage::Unknown,
+    })
 }
 
 /// Matches explicit refusals from the image tool or the model's answer, including the
 /// `tools safety filter blocked output` reported by Codex.
-pub(crate) fn image_policy_blocked(text: &str) -> bool {
-    let text = text.to_ascii_lowercase().replace('’', "'");
-    let flagged_for_policy = text.split(['.', '\n', '!', '?']).any(|sentence| {
-        let Some((before, after)) = sentence.split_once("flagged ") else { return false };
+fn image_policy_blocked(text: &str) -> bool {
+    let flagged_for_policy = || {
+        let Some((before, after)) = text.split_once("flagged ") else { return false };
         if matches!(before.split_whitespace().next_back(), Some("not" | "never")) {
             return false;
         }
@@ -300,13 +414,15 @@ pub(crate) fn image_policy_blocked(text: &str) -> bool {
             Some("violence" | "violent" | "sexual" | "nudity" | "self-harm" | "hate" | "harassment" | "safety")
         ) || category.starts_with("graphic violence")
             || category.starts_with("content policy")
-    });
-    if flagged_for_policy {
+    };
+    if flagged_for_policy() {
         return true;
     }
     [
         "content_policy_violation",
+        "moderation_blocked",
         "content policy violation",
+        "safety policy violation",
         "safety filter blocked",
         "safety filter rejected",
         "content filter blocked",
@@ -319,12 +435,16 @@ pub(crate) fn image_policy_blocked(text: &str) -> bool {
         "blocked by moderation",
         "blocked by the moderation",
         "rejected by the safety filter",
+        "refused by the safety filter",
+        "rejected by the content filter",
         "rejected by moderation",
         "rejected by the moderation",
         "flagged by the moderation",
         "violates the content policy",
         "violates our content policy",
         "violates openai's content policy",
+        "violates the safety policy",
+        "violates our safety policies",
         "rejected due to content policy",
         "blocked for safety reasons",
         "couldn't generate the image due to content policy",

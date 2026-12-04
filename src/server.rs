@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use crate::anthropic;
 use crate::auth::{self, Lockout};
 use crate::cli;
+use crate::codex::{ImageTool, ModerationStage};
 use crate::completions;
 use crate::config::Config;
 use crate::http::{self, Body};
@@ -223,6 +224,10 @@ fn error_response(
         Protocol::OpenAi(_) => openai::error_body(message, kind, code, param),
         Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str()),
     };
+    json_error(status, body, retryable)
+}
+
+fn json_error(status: u16, body: impl Into<Bytes>, retryable: bool) -> Response<Body> {
     let mut resp = http::json(status, body);
     // The OpenAI and Anthropic SDKs follow this header over their own guess from the status.
     let retry = HeaderValue::from_static(if retryable { "true" } else { "false" });
@@ -1022,12 +1027,12 @@ async fn image_answer(
                 },
                 None => {
                     meter.failed();
-                    return Ok(no_image(protocol, &answer.text));
+                    return Ok(no_image(protocol, &answer.text, answer.image_tool));
                 }
             },
-            Err((message, text)) => {
+            Err((message, text, tool)) => {
                 meter.failed();
-                return Ok(image_run_error(protocol, message, &text));
+                return Ok(image_run_error(protocol, message, &text, tool));
             }
         }
         if index + 1 < reply.count {
@@ -1222,10 +1227,10 @@ fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
     resp
 }
 
-fn no_image(protocol: Protocol, text: &str) -> Response<Body> {
+fn no_image(protocol: Protocol, text: &str, tool: ImageTool) -> Response<Body> {
     let text = text.trim();
-    if crate::codex::image_policy_blocked(text) {
-        return image_policy_error(protocol, text);
+    if let Some(stage) = tool.moderation(text) {
+        return image_policy_error(text, stage);
     }
     let message = if text.is_empty() { "the Codex model ended its turn without generating an image" } else { text };
     let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
@@ -1233,23 +1238,34 @@ fn no_image(protocol: Protocol, text: &str) -> Response<Body> {
     response
 }
 
-fn image_run_error(protocol: Protocol, message: &str, text: &str) -> Response<Body> {
+fn image_run_error(protocol: Protocol, message: &str, text: &str, tool: ImageTool) -> Response<Body> {
     if message == run::IMAGE_CONTENT_POLICY {
-        image_policy_error(protocol, text)
+        image_policy_error(text, tool.moderation(text).unwrap_or(ModerationStage::Unknown))
     } else {
         whole_error(protocol, message)
     }
 }
 
-fn image_policy_error(protocol: Protocol, text: &str) -> Response<Body> {
+fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
     let text = text.trim();
     let mut message = run::IMAGE_CONTENT_POLICY.to_owned();
     if !text.is_empty() && text.chars().take(241).count() <= 240 {
         message.push(' ');
         message.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
     }
-    let code = "content_policy_violation";
-    let mut response = error_response(protocol, 400, &message, "invalid_request_error", code, None, false);
+    let code = "moderation_blocked";
+    let mut body = serde_json::json!({"error": {
+        "type": "invalid_request_error", "code": code, "param": null, "message": message
+    }});
+    let stage = match stage {
+        ModerationStage::Input => Some("input"),
+        ModerationStage::Output => Some("output"),
+        ModerationStage::Unknown => None,
+    };
+    if let Some(stage) = stage {
+        body["error"]["moderation_details"] = serde_json::json!({"moderation_stage": stage});
+    }
+    let mut response = json_error(400, body.to_string(), false);
     response.extensions_mut().insert(ErrorKind(code));
     response
 }
@@ -1257,6 +1273,7 @@ fn image_policy_error(protocol: Protocol, text: &str) -> Response<Body> {
 struct WholeAnswer {
     text: String,
     images: Vec<Image>,
+    image_tool: ImageTool,
     calls: Vec<OutCall>,
     usage: Usage,
     finish: Option<Finish>,
@@ -1268,9 +1285,10 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (&'static str, String)> {
+) -> Result<WholeAnswer, (&'static str, String, ImageTool)> {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut image_tool = ImageTool::default();
     let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
@@ -1279,14 +1297,15 @@ async fn collect_whole(
                 text.push_str(&t[..end]);
             }
             Some(Event::Images(list)) => images = list,
+            Some(Event::ImageTool(tool)) => image_tool = tool,
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
-            Some(Event::Error(message)) => return Err((message, text)),
-            None => return Err((ended, text)),
+            Some(Event::Error(message)) => return Err((message, text, image_tool)),
+            None => return Err((ended, text, image_tool)),
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, images, calls, usage, finish })
+    Ok(WholeAnswer { text, images, image_tool, calls, usage, finish })
 }
 
 async fn whole(
@@ -1296,10 +1315,10 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, images, calls, usage, finish } =
+    let WholeAnswer { text, images, calls, usage, finish, .. } =
         match collect_whole(events, ended, &mut meter, usize::MAX).await {
             Ok(answer) => answer,
-            Err((message, _)) => {
+            Err((message, ..)) => {
                 meter.failed();
                 return whole_error(protocol, message);
             }
@@ -1362,7 +1381,7 @@ fn stream(
                 out.push(writer.start(None));
             }
             let last = match event {
-                Some(Event::Started(_)) => false,
+                Some(Event::Started(_) | Event::ImageTool(_)) => false,
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
                         Some(f) => f.push(&t),
@@ -1692,7 +1711,8 @@ mod tests {
     #[tokio::test]
     async fn an_image_run_interrupted_by_shutdown_uses_the_shared_503() {
         let protocol = Protocol::OpenAi(RequestId::new(false));
-        let response = image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.");
+        let response =
+            image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.", Default::default());
         assert_eq!(response.status(), 503);
         assert_eq!(response.headers()["x-should-retry"], "true");
         let body = response.into_body().collect().await.unwrap().to_bytes();

@@ -29,7 +29,8 @@
 //!     {"notice": "words"},       // an item of type error, which is no failure
 //!     {"dropped": "words"},      // a top-level error line, which is none either
 //!     {"sleep_ms": 100}, {"hang_ms": 30000},
-//!     {"error": "message"},      // turn.failed, then exit code 1
+//!     {"item": {...}},           // an item.completed with the supplied item
+//!     {"error": "message"},      // turn.failed (also accepts an error object), then exit code 1
 //!     {"exit": 3}
 //! ]}]}
 //! ```
@@ -249,6 +250,8 @@ fn main() -> ExitCode {
             save(&home, &record);
         } else if let Some(words) = step["notice"].as_str() {
             line(json!({"type": "item.completed", "item": {"id": "item_n", "type": "error", "message": words}}));
+        } else if step["item"].is_object() {
+            line(json!({"type": "item.completed", "item": step["item"]}));
         } else if let Some(words) = step["dropped"].as_str() {
             line(json!({"type": "error", "message": words}));
         } else if let Some(ms) = step["sleep_ms"].as_u64().or(step["hang_ms"].as_u64()) {
@@ -256,6 +259,9 @@ fn main() -> ExitCode {
         } else if let Some(words) = step["error"].as_str() {
             line(json!({"type": "error", "message": words}));
             line(json!({"type": "turn.failed", "error": {"message": words}}));
+            return ExitCode::from(1);
+        } else if step["error"].is_object() {
+            line(json!({"type": "turn.failed", "error": step["error"]}));
             return ExitCode::from(1);
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));

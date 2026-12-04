@@ -1019,19 +1019,30 @@ fn images_generation_reports_a_missing_image_and_accounts_for_the_turn() {
 }
 
 #[test]
-fn images_report_content_policy_violations_from_model_text_or_a_failed_turn() {
+fn images_report_moderation_stage_from_model_text_or_a_failed_turn() {
     const MESSAGE: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
     let reason = "tools safety filter blocked output";
     let live_reason = "I couldn’t generate the image because the image tool flagged the output for violence.";
-    let similar_reason = "The image prompt was flagged for graphic violence.";
+    let output_with_prompt = "The image tool flagged the output for violence, so try changing the prompt.";
+    let input_reason = "The image prompt was flagged for graphic violence.";
+    let input_without_output = "There is no output because the prompt was rejected by the safety filter.";
+    let unknown_reason = "The image was blocked by OpenAI’s content filter.";
+    let generic_reason = "This was rejected as a result of our safety system.";
     let long_reason = format!("The image was blocked by OpenAI’s content filter. {}", "More context. ".repeat(30));
     let gateway = codex_gateway(
         json!([
             {"when": "Short reason", "steps": [{"text": reason}]},
             {"when": "Live wording", "steps": [{"text": live_reason}]},
-            {"when": "Similar wording", "steps": [{"text": similar_reason}]},
+            {"when": "Output and advice", "steps": [{"text": output_with_prompt}]},
+            {"when": "Prompt wording", "steps": [{"text": input_reason}]},
+            {"when": "Prompt with no picture", "steps": [{"text": input_without_output}]},
+            {"when": "Unclear stage", "steps": [{"text": unknown_reason}]},
+            {"when": "Generic reason", "steps": [{"text": generic_reason}]},
             {"when": "Long reason", "steps": [{"text": long_reason}]},
             {"when": "Create a variation", "steps": [{"error": "tools safety filter blocked output (CLI diagnostic)"}]},
+            {"when": "Structured input", "steps": [{"error": {"code":"moderation_blocked",
+                "moderation_details":{"moderation_stage":"input"}}}]},
+            {"when": "Legacy code only", "steps": [{"error": {"code":"content_policy_violation"}}]},
         ]),
         &[],
     );
@@ -1039,26 +1050,65 @@ fn images_report_content_policy_violations_from_model_text_or_a_failed_turn() {
     let short = request("Short reason");
     let long = request("Long reason");
     let failed = post_image_form(&gateway, "/v1/images/variations", &[(r#"name="image""#, &png_bytes())]);
-    for (response, expected) in [
-        (short, format!("{MESSAGE} {reason}")),
-        (request("Live wording"), format!("{MESSAGE} {live_reason}")),
-        (request("Similar wording"), format!("{MESSAGE} {similar_reason}")),
-        (long, MESSAGE.to_owned()),
-        (failed, MESSAGE.to_owned()),
+    for (response, message, stage) in [
+        (short, format!("{MESSAGE} {reason}"), Some("output")),
+        (request("Live wording"), format!("{MESSAGE} {live_reason}"), Some("output")),
+        (request("Output and advice"), format!("{MESSAGE} {output_with_prompt}"), Some("output")),
+        (request("Prompt wording"), format!("{MESSAGE} {input_reason}"), Some("input")),
+        (request("Prompt with no picture"), format!("{MESSAGE} {input_without_output}"), Some("input")),
+        (request("Unclear stage"), format!("{MESSAGE} {unknown_reason}"), None),
+        (request("Generic reason"), format!("{MESSAGE} {generic_reason}"), None),
+        (long, MESSAGE.to_owned(), None),
+        (failed, MESSAGE.to_owned(), Some("output")),
+        (request("Structured input"), MESSAGE.to_owned(), Some("input")),
+        (request("Legacy code only"), MESSAGE.to_owned(), None),
     ] {
-        assert_eq!(response.status, 400, "{}", response.body);
-        assert_eq!(
-            response.json()["error"],
-            json!({"type": "invalid_request_error", "code": "content_policy_violation",
-            "param": null, "message": expected})
-        );
-        assert!(response.head.to_ascii_lowercase().contains("x-should-retry: false"));
+        assert_image_moderation(response, &message, stage);
     }
 
     // The same terminal Codex error on a text route keeps its usual gateway error.
     let chat = gateway.chat(None, &json!({"model": CODEX_MODEL, "messages": [user("Create a variation")]}));
     assert_eq!(chat.status, 502);
     assert_eq!(chat.json()["error"]["message"], "the Codex CLI reported an error");
+}
+
+fn assert_image_moderation(response: Resp, message: &str, stage: Option<&str>) {
+    assert_eq!(response.status, 400, "{}", response.body);
+    let mut expected = json!({"type": "invalid_request_error", "code": "moderation_blocked",
+        "param": null, "message": message});
+    if let Some(stage) = stage {
+        expected["moderation_details"] = json!({"moderation_stage": stage});
+    }
+    assert_eq!(response.json(), json!({"error": expected}));
+    assert!(response.head.to_ascii_lowercase().contains("x-should-retry: false"));
+}
+
+#[test]
+fn images_use_the_image_tool_result_as_moderation_evidence() {
+    const MESSAGE: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
+    let prompt_reason = "The prompt was rejected by the safety filter.";
+    let gateway = codex_gateway(
+        json!([
+            {"when":"Output tool failure", "steps":[{"item":{"type":"mcp_tool_call", "tool":"image_gen",
+                "status":"failed", "error":{"message":"safety policy violation"}}}]},
+            {"when":"Input tool failure", "steps":[{"item":{"type":"image_generation", "status":"failed",
+                "error":{"message":prompt_reason}}}]},
+            {"when":"Successful tool", "steps":[{"item":{"type":"image_generation", "status":"completed"}},
+                {"text":prompt_reason}]},
+            {"when":"Tool diagnostic", "steps":[{"error":"image generation failed: blocked by the safety filter"}]},
+            {"when":"Other tool", "steps":[{"item":{"type":"mcp_tool_call", "tool":"unrelated",
+                "status":"failed", "error":{"message":"moderation rejected the image"}}}]},
+        ]),
+        &[],
+    );
+    let request = |prompt| gateway.request("POST", IMAGES, None, Some(&json!({"prompt": prompt}).to_string()));
+    assert_image_moderation(request("Output tool failure"), MESSAGE, Some("output"));
+    assert_image_moderation(request("Input tool failure"), MESSAGE, Some("input"));
+    assert_image_moderation(request("Successful tool"), &format!("{MESSAGE} {prompt_reason}"), None);
+    assert_image_moderation(request("Tool diagnostic"), MESSAGE, Some("output"));
+    let other = request("Other tool");
+    assert_eq!(other.status, 502, "{}", other.body);
+    assert_eq!(other.json()["error"]["code"], "no_image_generated");
 }
 
 #[test]
