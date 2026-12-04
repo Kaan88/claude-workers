@@ -2,6 +2,7 @@
 mod agents;
 mod bridge;
 mod configuration;
+mod connect;
 mod models;
 mod save;
 mod view;
@@ -36,10 +37,15 @@ pub enum Reply {
     Preflight(u64, Result<(), local::SaveError>),
     Saved(LocalDraft, Result<local::SaveReport, local::SaveError>),
     Discarded(Result<LocalDraft, String>),
+    ConnectKeys(u64, Result<model_gateway::panel::KeyList, String>),
+    Connected(Result<(LocalDraft, local::ConnectOutcome), local::ConnectFailure>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Connect,
+    ConnectBack,
+    ConnectAll(bool),
     Load,
     ReviewSave,
     DiscardDraft,
@@ -152,10 +158,15 @@ enum Row {
     Check(String, usize),
     Buttons(Vec<(&'static str, Action)>),
     Changes(Vec<local::FieldDifference>),
+    Steps(usize),
+    ConnectModels(Vec<String>),
+    SelectionCount(&'static str),
+    Facts(Vec<(&'static str, String)>),
 }
 
 #[derive(Clone)]
 enum Edit {
+    Connect,
     ReviewSave,
     DiscardDraft,
     Rebase,
@@ -221,6 +232,7 @@ const FIRST_FORM_FIELD: u16 = 10;
 
 #[derive(Default)]
 pub struct Studio {
+    wizard: connect::Wizard,
     pub draft: Option<LocalDraft>,
     pub schema: Option<Arc<ConfigSchema>>,
     pub catalog: Vec<CatalogModel>,
@@ -374,6 +386,8 @@ impl App {
             Reply::Preflight(generation, result) => self.preflight_done(generation, result),
             Reply::Saved(draft, result) => self.save_done(draft, result),
             Reply::Discarded(result) => self.discard_done(result),
+            Reply::ConnectKeys(generation, result) => self.connect_keys_done(generation, result),
+            Reply::Connected(result) => self.connected(result),
             Reply::SetupBridge(result) => match result {
                 Ok(message) => {
                     self.studio.bridge_started = true;
@@ -492,6 +506,7 @@ impl App {
 
     pub fn studio_action(&mut self, action: Action) {
         let result = match action {
+            action @ (Action::Connect | Action::ConnectBack | Action::ConnectAll(_)) => self.connection_action(action),
             action @ (Action::ReviewSave | Action::DiscardDraft | Action::CompareDisk) => self.save_action(action),
             Action::ExitSave => self.review_for_exit(true),
             Action::ExitDiscard => self.review_for_exit(false),
@@ -664,6 +679,10 @@ impl App {
         if form.yes.is_empty() || !form.allowed || form.required.iter().any(|n| self.input(*n).is_empty()) {
             self.studio.form = Some(form);
             return Ok(());
+        }
+        if matches!(form.edit, Edit::Connect) {
+            self.studio.form = Some(form);
+            return self.advance_connect();
         }
         let result = match form.edit {
             Edit::ReviewSave | Edit::DiscardDraft | Edit::Rebase => self.submit_save_form(&form),
