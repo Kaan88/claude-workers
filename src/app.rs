@@ -107,6 +107,7 @@ impl Page {
 /// The text fields of the pages and dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldId {
+    Studio(u16),
     RunsFilter,
     LogFilter,
     BlockAddress,
@@ -123,6 +124,7 @@ pub enum FieldId {
 /// Everything on the screen that does something when pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
+    Studio(crate::studio::Action),
     Nav(Page),
     Find,
     ActivitySource(usize),
@@ -201,6 +203,7 @@ pub enum Act {
 /// What is open over the page.
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Local,
     /// The core's question for a change, its warnings and the token of its plan; Yes sends the
     /// job again with the token.
     Confirm {
@@ -333,6 +336,7 @@ pub struct App {
     outbox: Vec<Outgoing>,
     pub settings: SettingsPage,
     pub setup: SetupPage,
+    pub studio: crate::studio::Studio,
     // ---- the screen ----
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
@@ -431,6 +435,7 @@ impl App {
             outbox: Vec::new(),
             settings,
             setup: SetupPage::default(),
+            studio: crate::studio::Studio::default(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -587,6 +592,7 @@ impl App {
 
     /// What a page needs read when it opens.
     fn load_page(&mut self) {
+        self.load_studio_page();
         match self.page {
             Page::Keys => {
                 self.keys.loading = true;
@@ -614,6 +620,7 @@ impl App {
 
     pub fn show(&mut self, page: Page) {
         if self.page != page {
+            self.local_nav();
             self.page = page;
             self.reveal_rail_page = true;
             self.focus = None;
@@ -671,6 +678,7 @@ impl App {
     /// buttons, which need it).
     pub fn activate(&mut self, act: Act) {
         match act {
+            Act::Studio(action) => self.studio_action(action),
             Act::Nav(page) => self.show(page),
             Act::Find => self.open_find(),
             Act::SetupCheck(check) => self.check_setup(check),
@@ -852,6 +860,10 @@ impl App {
     }
 
     pub fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Local)) {
+            self.close_studio_dialog();
+            return;
+        }
         // A new key goes with its dialog: nothing keeps it after.
         self.dialog = None;
         if matches!(
@@ -871,6 +883,7 @@ impl App {
 
     fn dialog_yes(&mut self) {
         match self.dialog.clone() {
+            Some(Dialog::Local) => self.studio_action(crate::studio::Action::Submit),
             Some(Dialog::SetupConfirm(request)) => {
                 self.close_dialog();
                 self.start_setup_run(*request);

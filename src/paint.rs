@@ -170,7 +170,12 @@ impl App {
             ui.hits.retain(|(_, a)| matches!(a, Act::Caption(_)));
             overlay::draw_backdrop(p, &pal, w, h);
             ui.clip = whole;
-            self.paint_dialog(&mut ui, p, w, h, focused);
+            self.field_rects.clear();
+            if matches!(self.dialog, Some(Dialog::Local)) {
+                self.paint_studio_dialog(&mut ui, p, w, h, focused);
+            } else {
+                self.paint_dialog(&mut ui, p, w, h, focused);
+            }
         }
         self.paint_toasts(&mut ui, p, w, h);
         if let Some(find) = &mut self.find {
@@ -350,6 +355,7 @@ impl App {
         let inner = cw - 2.0 * overlay::DIALOG_PAD;
         // The body's height first, so the card is as tall as what it holds.
         let (title, body_h, yes, yes_kind, yes_on): (String, f32, String, Kind, bool) = match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { job, title, text, warnings, yes, .. } => {
                 let mut bh = p.paragraph_height(Face::Ui, 13.5, inner, text);
                 for warning in warnings {
@@ -407,6 +413,7 @@ impl App {
         y += 34.0;
         let body_clip = p.clip(Rect::new(card.x, y - 4.0, card.w, (footer.y - y + 4.0).max(0.0)));
         match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { job, text, warnings, .. } => {
                 y += ui::para(p, x, y, inner, text, 13.5, pal.text);
                 for warning in warnings {
@@ -544,6 +551,7 @@ impl App {
         bx -= yw;
         ui.button_in(p, Rect::new(bx, by, yw, button::HEIGHT), &yes, yes_kind, yes_on.then_some(Act::DialogYes));
         let no = match &dialog {
+            Dialog::Local => unreachable!("local dialogs have their own painter"),
             Dialog::Confirm { .. } => Some("No, leave it"),
             Dialog::NewKey { .. } | Dialog::SetupConfirm(_) => Some("Cancel"),
             Dialog::Secret { .. } => None,

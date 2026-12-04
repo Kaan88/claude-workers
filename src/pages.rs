@@ -29,18 +29,7 @@ impl App {
             Page::Log => self.log_page(ui, p, x, top, w, focused),
             Page::Settings => top,
             Page::Setup => self.paint_setup(ui, p, Rect::new(x, top, w, 0.0), focused),
-            page => {
-                let subtitle = match page {
-                    Page::Models => "Gateway catalog and configured OpenCode providers",
-                    Page::Agents => "Named OpenCode agents and the workers that use them",
-                    Page::Configuration => "OpenCode settings for this PC",
-                    Page::Workers => "The workers Claude can run from this PC",
-                    Page::Bridge => "Installation, registration, and runtime checks",
-                    _ => unreachable!(),
-                };
-                let y = self.head(p, x, top, w, page.label(), subtitle);
-                y + ui::notice(ui, p, x, y, w, Level::Plain, "Coming in the next build step.", None)
-            }
+            _ => self.paint_studio_page(ui, p, Rect::new(x, top, w, 0.0), focused),
         }
     }
 

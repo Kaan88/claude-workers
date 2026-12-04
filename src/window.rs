@@ -29,6 +29,7 @@ const FIND_TEXT: &str = "find-text";
 
 pub enum Msg {
     Done(Box<Done>),
+    Local(Box<crate::studio::Reply>),
     SetupRun { serial: u64, event: RunEvent },
     KeyFile(PathBuf),
 }
@@ -47,6 +48,10 @@ impl Window {
 
     /// Starts the jobs the app asked for, each on a thread of its own.
     fn flush(&mut self, cx: &mut Cx<'_, Msg>) {
+        for task in self.app.take_local_jobs() {
+            let proxy = cx.proxy();
+            std::thread::spawn(move || proxy.send(Msg::Local(Box::new(task()))));
+        }
         for o in self.app.take_jobs() {
             let proxy = cx.proxy();
             std::thread::spawn(move || {
@@ -570,7 +575,12 @@ impl HostApp for Window {
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if matches!(self.app.dialog, Some(Dialog::SetupConfirm(_)))
+                if matches!(self.app.dialog, Some(Dialog::Local))
+                    && self.pointer.is_some_and(|(x, y)| self.app.studio.modal_view.contains(x, y))
+                {
+                    self.app.scroll_studio_dialog(dy);
+                    cx.request_redraw_all();
+                } else if matches!(self.app.dialog, Some(Dialog::SetupConfirm(_)))
                     && self.pointer.is_some_and(|(x, y)| self.app.setup.confirm_view.contains(x, y))
                 {
                     let setup = &mut self.app.setup;
@@ -647,6 +657,7 @@ impl HostApp for Window {
         self.app.now = cx.now();
         match message {
             Msg::Done(done) => self.app.done(*done),
+            Msg::Local(reply) => self.app.local_done(*reply),
             Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
         }
