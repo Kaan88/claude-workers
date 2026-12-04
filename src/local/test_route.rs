@@ -4,7 +4,7 @@ use crate::local::test_runtime::{named_subagent, worker_job, WorkerCheck};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -84,10 +84,6 @@ impl RouteProgress {
         let stage = RouteStage { name: name.into(), observed, elapsed_ms: start.elapsed().as_millis(), passed };
         self.update(|r| r.stages.push(stage));
     }
-}
-
-pub fn test_directory(_paths: &LocalPaths) -> PathBuf {
-    std::env::temp_dir()
 }
 
 pub fn route_expected(
@@ -201,7 +197,7 @@ fn run(
 }
 
 fn with_workspace(paths: &LocalPaths, run: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    with_workspace_at(paths, &test_directory(paths), run)
+    with_workspace_at(paths, &std::env::temp_dir(), run)
 }
 
 fn with_workspace_at(

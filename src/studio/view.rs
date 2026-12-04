@@ -193,7 +193,7 @@ impl App {
                 v.text(error, Level::Bad);
             }
             yes = form.yes;
-            enabled = form.allowed && form.required.iter().all(|n| !self.input(*n).is_empty());
+            enabled = form.ready(|field| !self.input(field).is_empty());
             back = matches!(form.rows.first(), Some(Row::Steps(step)) if *step > 0);
         }
         v.p.restore(clip);

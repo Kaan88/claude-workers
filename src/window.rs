@@ -48,6 +48,11 @@ impl Window {
 
     /// Starts the jobs the app asked for, each on a thread of its own.
     fn flush(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.app.take_local_exit() {
+            self.app.clear_dialog_clipboard();
+            cx.exit();
+            return;
+        }
         for task in self.app.take_local_jobs() {
             let proxy = cx.proxy();
             std::thread::spawn(move || proxy.send(Msg::Local(Box::new(task()))));
@@ -735,9 +740,6 @@ impl HostApp for Window {
             Msg::Local(reply) => self.app.local_done(*reply),
             Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
-        }
-        if self.app.take_local_exit() {
-            cx.exit();
         }
         self.flush(cx);
         cx.request_redraw_all();

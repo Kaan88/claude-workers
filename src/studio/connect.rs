@@ -191,6 +191,7 @@ impl App {
         let mut rows = vec![Row::Steps(step)];
         let mut yes = "Next";
         let mut allowed = true;
+        let mut required_toggle = None;
         match step {
             0 => {
                 let gateway = self.location.as_ref().and_then(|l| l.remote.as_deref()).unwrap_or("This PC");
@@ -273,10 +274,11 @@ impl App {
                         }));
                         rows.push(Row::Text(format!("Inference endpoint · {}", request.endpoint)));
                         if self.needs_origin_approval(&request.endpoint) {
-                            rows.push(Row::Toggle(
-                                "Approve sending the credential to this inference origin",
-                                APPROVE_ORIGIN,
+                            rows.push(Row::Text(
+                                "Approve this origin to send the credential to the endpoint above.".into(),
                             ));
+                            rows.push(Row::Toggle("Approve this origin", APPROVE_ORIGIN));
+                            required_toggle = Some(APPROVE_ORIGIN);
                         }
                         if !references.is_empty() {
                             rows.push(Row::Heading("Existing references covered by the replacement".into()));
@@ -374,6 +376,7 @@ impl App {
         }
         let mut form = Form::new("Connect to OpenCode", Edit::Connect, yes, rows);
         form.modified = self.studio.wizard.modified;
+        form.required_toggle = required_toggle;
         form.allowed = allowed;
         form.marked = self.studio.wizard.selected.clone();
         if step == 0 {

@@ -228,6 +228,7 @@ struct Form {
     yes: &'static str,
     allowed: bool,
     required: Vec<u16>,
+    required_toggle: Option<u16>,
     marked: BTreeSet<usize>,
     flags: BTreeSet<u16>,
     error: Option<String>,
@@ -244,6 +245,7 @@ impl Form {
             yes,
             allowed: true,
             required: vec![],
+            required_toggle: None,
             marked: BTreeSet::new(),
             flags: BTreeSet::new(),
             error: None,
@@ -254,6 +256,12 @@ impl Form {
 
     fn flag(&self, n: u16) -> bool {
         self.flags.contains(&n)
+    }
+
+    fn ready(&self, filled: impl Fn(u16) -> bool) -> bool {
+        self.allowed
+            && self.required_toggle.is_none_or(|toggle| self.flag(toggle))
+            && self.required.iter().copied().all(filled)
     }
 
     fn confirmation(&self) -> bool {
@@ -846,7 +854,7 @@ impl App {
             return Ok(());
         }
         let Some(form) = self.studio.form.take() else { return Ok(()) };
-        if form.yes.is_empty() || !form.allowed || form.required.iter().any(|n| self.input(*n).is_empty()) {
+        if form.yes.is_empty() || !form.ready(|field| !self.input(field).is_empty()) {
             self.studio.form = Some(form);
             return Ok(());
         }
@@ -1154,5 +1162,25 @@ mod review_regressions {
         assert!(!app.take_local_exit());
         app.local_done(Reply::Route(local::RouteReport::default()));
         assert!(app.take_local_exit());
+    }
+
+    #[test]
+    fn discarding_unapplied_edits_can_finish_close_without_a_save_job() {
+        let (_dir, mut app) = app();
+        app.studio_action(Action::Provider(None));
+        app.local_field_edited(FieldId::Studio(FIRST_FORM_FIELD));
+        assert!(!app.request_local_exit());
+        app.studio_action(Action::ExitForm);
+        assert!(app.take_local_exit());
+        assert!(app.take_local_jobs().is_empty());
+
+        app.page = Page::Configuration;
+        app.studio_action(Action::ConfigTab(2));
+        app.form_area(configuration::RAW, "unapplied fixture");
+        assert!(!app.request_local_exit());
+        app.studio_action(Action::ExitSave);
+        app.studio_action(Action::ResolveRaw(false));
+        assert!(app.take_local_exit());
+        assert!(app.take_local_jobs().is_empty());
     }
 }

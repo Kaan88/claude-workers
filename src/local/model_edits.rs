@@ -19,6 +19,7 @@ pub fn edit_provider(
         set_path(p, &["name"], Some(json!(name)));
         change_provider_endpoint(p, endpoint)?;
         if let Some(key) = credential {
+            set_path(p, &["apiKey"], None);
             set_path(p, &["settings", "apiKey"], key.map(Value::from));
         }
     } else {
