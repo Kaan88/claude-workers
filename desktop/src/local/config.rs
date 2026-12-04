@@ -534,9 +534,7 @@ pub fn rename_model(config: &mut Value, provider: &str, id: &str, new_id: &str) 
         model["modelID"] = id.into();
     }
     if default.provider == provider && default.model == id {
-        // Studio clears the old effort on a model rename.
         default.model = new_id.into();
-        default.variant.clear();
         set_default_model(config, &default);
     }
     Ok(())

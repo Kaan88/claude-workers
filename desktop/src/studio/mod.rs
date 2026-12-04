@@ -1,0 +1,424 @@
+//! Native pages for OpenCode and Claude Workers. Document and runtime operations live in local.
+mod models;
+mod view;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use mdshared_ui::controls::field::FramedField;
+use mdshared_ui::textfield::FieldInput;
+use serde_json::{json, Value};
+
+use crate::app::{Act, App, Dialog, Field, FieldId, Page};
+use crate::local::{self, BackendListing, CatalogModel, ConfigSchema, LocalDraft, LocalPaths, SyncPlan};
+use crate::ui::Level;
+
+pub type Task = Box<dyn FnOnce() -> Reply + Send>;
+
+pub enum Reply {
+    Open(Result<(LocalDraft, Arc<ConfigSchema>), String>),
+    Catalog(Result<Vec<CatalogModel>, String>),
+    Discovery(String, Value, Result<BackendListing, String>, Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Load,
+    DefaultModel,
+    FilterClear,
+    Collapse(String),
+    Provider(Option<String>),
+    ProviderMenu(String),
+    Model(String, Option<String>),
+    Duplicate(String, String),
+    Delete(String, Option<String>),
+    ToggleModel(String, String),
+    UseModel(String, String),
+    Discover(String),
+    PickField(u16),
+    Pick(usize),
+    Toggle(u16),
+    Mark(usize),
+    Submit,
+    Back,
+}
+
+fn act(action: Action) -> Act {
+    Act::Studio(action)
+}
+
+#[derive(Clone)]
+struct Choice {
+    value: String,
+    label: String,
+    group: String,
+    enabled: bool,
+}
+
+impl Choice {
+    fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { value: value.into(), label: label.into(), group: String::new(), enabled: true }
+    }
+}
+
+struct Picker {
+    title: String,
+    choices: Vec<Choice>,
+    destination: PickTarget,
+    scroll: f32,
+}
+
+enum PickTarget {
+    DefaultModel,
+    Field(u16),
+}
+
+#[derive(Clone)]
+enum Row {
+    Text(String),
+    Heading(String),
+    Input(&'static str, u16),
+    Choice(&'static str, u16, Vec<Choice>),
+    Toggle(&'static str, u16),
+    Check(String, usize),
+    Buttons(Vec<(&'static str, Action)>),
+}
+
+#[derive(Clone)]
+enum Edit {
+    Provider(Option<String>),
+    ProviderMenu,
+    Model(String, Option<String>),
+    Delete(String, Option<String>),
+    Sync(String),
+    Twin(String, String),
+}
+
+struct Form {
+    title: String,
+    edit: Edit,
+    rows: Vec<Row>,
+    yes: &'static str,
+    required: Vec<u16>,
+    marked: BTreeSet<usize>,
+    flags: BTreeSet<u16>,
+    error: Option<String>,
+    scroll: f32,
+}
+
+impl Form {
+    fn new(title: impl Into<String>, edit: Edit, yes: &'static str, rows: Vec<Row>) -> Self {
+        Self {
+            title: title.into(),
+            edit,
+            rows,
+            yes,
+            required: vec![],
+            marked: BTreeSet::new(),
+            flags: BTreeSet::new(),
+            error: None,
+            scroll: 0.0,
+        }
+    }
+
+    fn flag(&self, n: u16) -> bool {
+        self.flags.contains(&n)
+    }
+}
+
+const FILTER: u16 = 0;
+const PICK_FILTER: u16 = 1;
+const FIRST_FORM_FIELD: u16 = 10;
+
+#[derive(Default)]
+pub struct Studio {
+    pub draft: Option<LocalDraft>,
+    pub schema: Option<Arc<ConfigSchema>>,
+    pub catalog: Vec<CatalogModel>,
+    catalog_error: Option<String>,
+    catalog_started: bool,
+    opening: bool,
+    error: Option<String>,
+    tasks: Vec<Task>,
+    collapsed: BTreeSet<String>,
+    discoveries: BTreeMap<String, (Value, Result<usize, String>)>,
+    discovering: BTreeSet<String>,
+    sync: Option<SyncPlan>,
+    form: Option<Form>,
+    picker: Option<Picker>,
+    pub modal_view: mdshared_ui::gfx::Rect,
+    pub modal_max_scroll: f32,
+}
+
+pub fn is_local_page(page: Page) -> bool {
+    matches!(page, Page::Models | Page::Agents | Page::Configuration | Page::Workers | Page::Bridge)
+}
+
+impl App {
+    pub fn take_local_jobs(&mut self) -> Vec<Task> {
+        std::mem::take(&mut self.studio.tasks)
+    }
+
+    pub fn load_studio_page(&mut self) {
+        if !is_local_page(self.page) {
+            return;
+        }
+        if self.studio.draft.is_none() && !self.studio.opening && self.studio.error.is_none() {
+            self.open_local();
+        }
+        if matches!(self.page, Page::Models | Page::Agents) && !self.studio.catalog_started {
+            self.studio.catalog_started = true;
+            self.studio.tasks.push(Box::new(|| {
+                let paths = LocalPaths::resolve();
+                Reply::Catalog(local::opencode_models(&paths).and_then(|output| local::parse_catalog(&output)))
+            }));
+        }
+    }
+
+    fn open_local(&mut self) {
+        if self.studio.opening {
+            return;
+        }
+        self.studio.opening = true;
+        self.studio.error = None;
+        self.studio.tasks.push(Box::new(|| {
+            Reply::Open(LocalDraft::open(LocalPaths::resolve()).and_then(|draft| {
+                let schema = ConfigSchema::load(Some(&draft.paths().settings_dir), false)?;
+                Ok((draft, Arc::new(schema)))
+            }))
+        }));
+    }
+
+    pub fn local_done(&mut self, reply: Reply) {
+        match reply {
+            Reply::Open(result) => {
+                self.studio.opening = false;
+                match result {
+                    Ok((draft, schema)) => {
+                        self.studio.draft = Some(draft);
+                        self.studio.schema = Some(schema);
+                    }
+                    Err(err) => self.studio.error = Some(err),
+                }
+            }
+            Reply::Catalog(result) => match result {
+                Ok(models) => self.studio.catalog = models,
+                Err(err) => self.studio.catalog_error = Some(err),
+            },
+            Reply::Discovery(id, provider, result, twin) => self.discovery_done(id, provider, result, twin),
+        }
+    }
+
+    pub fn local_nav(&mut self) {
+        self.fields.remove(&FieldId::Studio(FILTER));
+    }
+
+    fn config(&self) -> &Value {
+        self.studio.draft.as_ref().map_or(&Value::Null, LocalDraft::opencode)
+    }
+
+    fn form_input(&mut self, n: u16, value: &str, secret: bool) {
+        let mut field = FramedField::new().with_undo();
+        field.field_mut().set_secret(secret);
+        field.field_mut().set_text(value);
+        self.fields.insert(FieldId::Studio(n), Field { field, input: FieldInput::new() });
+    }
+
+    fn input(&self, n: u16) -> String {
+        self.field_text(FieldId::Studio(n))
+    }
+
+    fn open_form(&mut self, form: Form) {
+        self.studio.form = Some(form);
+        self.studio.picker = None;
+        self.dialog = Some(Dialog::Local);
+        self.focus = None;
+    }
+
+    fn begin_form(&mut self) {
+        self.fields.retain(|id, _| !matches!(id, FieldId::Studio(n) if *n >= FIRST_FORM_FIELD));
+    }
+
+    pub fn close_studio_dialog(&mut self) {
+        if self.studio.picker.take().is_some() && self.studio.form.is_some() {
+            self.focus = None;
+            return;
+        }
+        self.studio.form = None;
+        self.begin_form();
+        self.dialog = None;
+        self.focus = None;
+    }
+
+    pub fn scroll_studio_dialog(&mut self, dy: f32) {
+        let offset = if let Some(picker) = &mut self.studio.picker {
+            &mut picker.scroll
+        } else if let Some(form) = &mut self.studio.form {
+            &mut form.scroll
+        } else {
+            return;
+        };
+        *offset = (*offset - dy).clamp(0.0, self.studio.modal_max_scroll);
+    }
+
+    fn open_picker(&mut self, title: impl Into<String>, choices: Vec<Choice>, destination: PickTarget) {
+        self.form_input(PICK_FILTER, "", false);
+        self.studio.picker = Some(Picker { title: title.into(), choices, destination, scroll: 0.0 });
+        self.dialog = Some(Dialog::Local);
+        self.focus = Some(FieldId::Studio(PICK_FILTER));
+    }
+
+    fn model_picker(&self, current: &str, empty: &str) -> Vec<Choice> {
+        let current = local::ModelRef::parse(&json!(current));
+        let mut choices = vec![Choice::new("", empty)];
+        for model in local::model_choices(self.config(), &self.studio.catalog, &current) {
+            let mut choice = Choice::new(&model.reference, &model.label);
+            choice.group = model.provider;
+            choice.enabled = !model.disabled && !model.missing;
+            let variants = if current.base() == model.reference
+                && !current.variant.is_empty()
+                && !model.variants.contains(&current.variant)
+            {
+                let mut variants = model.variants;
+                variants.push(current.variant.clone());
+                variants
+            } else {
+                model.variants
+            };
+            for variant in variants {
+                let mut entry = choice.clone();
+                entry.value = format!("{}#{variant}", choice.value);
+                entry.label = format!("{} · {variant}", choice.label);
+                if variant == current.variant && entry.value == current.format() && !choice.enabled {
+                    entry.enabled = false;
+                }
+                choices.push(entry);
+            }
+            choices.push(choice);
+        }
+        choices.sort_by(|a, b| a.group.cmp(&b.group).then(a.label.cmp(&b.label)));
+        choices
+    }
+
+    pub fn studio_action(&mut self, action: Action) {
+        let result = match action {
+            Action::Load => {
+                self.open_local();
+                Ok(())
+            }
+            Action::Back => {
+                self.close_studio_dialog();
+                Ok(())
+            }
+            Action::Submit => self.submit_studio(),
+            Action::FilterClear => {
+                self.set_field_text(FieldId::Studio(FILTER), "");
+                Ok(())
+            }
+            Action::DefaultModel => {
+                let current = local::default_model(self.config()).format();
+                self.open_picker(
+                    "Default model",
+                    self.model_picker(&current, "Let OpenCode choose"),
+                    PickTarget::DefaultModel,
+                );
+                Ok(())
+            }
+            Action::PickField(n) => {
+                let row = self.studio.form.as_ref().and_then(|f| {
+                    f.rows.iter().find_map(|row| match row {
+                        Row::Choice(label, key, choices) if *key == n => Some((*label, choices.clone())),
+                        _ => None,
+                    })
+                });
+                if let Some((label, choices)) = row {
+                    self.open_picker(label, choices, PickTarget::Field(n));
+                }
+                Ok(())
+            }
+            Action::Pick(i) => self.pick_studio(i),
+            Action::Toggle(n) => {
+                if let Some(form) = &mut self.studio.form {
+                    if !form.flags.remove(&n) {
+                        form.flags.insert(n);
+                    }
+                }
+                self.refresh_model_form();
+                Ok(())
+            }
+            Action::Mark(i) => {
+                if let Some(form) = &mut self.studio.form {
+                    if !form.marked.remove(&i) {
+                        form.marked.insert(i);
+                    }
+                }
+                self.refresh_model_form();
+                Ok(())
+            }
+            action => self.models_action(action),
+        };
+        if let Err(err) = result {
+            if let Some(form) = &mut self.studio.form {
+                form.error = Some(err);
+            } else {
+                self.toast(err, Level::Bad);
+            }
+        }
+    }
+
+    fn pick_studio(&mut self, i: usize) -> Result<(), String> {
+        let Some(picker) = self.studio.picker.take() else { return Ok(()) };
+        let Some(choice) = picker.choices.get(i).filter(|c| c.enabled) else {
+            self.studio.picker = Some(picker);
+            return Ok(());
+        };
+        self.focus = None;
+        match picker.destination {
+            PickTarget::DefaultModel => {
+                let draft = self.studio.draft.as_mut().ok_or("Load OpenCode configuration first.")?;
+                local::set_default_model(draft.opencode_mut(), &local::ModelRef::parse(&json!(choice.value)));
+                self.close_studio_dialog();
+            }
+            PickTarget::Field(n) => {
+                self.set_field_text(FieldId::Studio(n), &choice.value);
+                self.model_form_choice(n, &choice.value);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_studio(&mut self) -> Result<(), String> {
+        if self.studio.picker.is_some() {
+            return Ok(());
+        }
+        let Some(form) = self.studio.form.take() else { return Ok(()) };
+        if form.yes.is_empty() || form.required.iter().any(|n| self.input(*n).is_empty()) {
+            self.studio.form = Some(form);
+            return Ok(());
+        }
+        match self.submit_model_form(&form) {
+            Ok(()) => self.close_studio_dialog(),
+            Err(err) => {
+                self.studio.form = Some(form);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn string(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn options(items: &[(&str, &str)]) -> Vec<Choice> {
+    items.iter().map(|(v, l)| Choice::new(*v, *l)).collect()
+}
+
+fn matches_filter(filter: &str, values: &[&str]) -> bool {
+    values.iter().any(|v| v.to_lowercase().contains(filter))
+}
+
+fn optional(value: String) -> Option<Value> {
+    (!value.is_empty()).then(|| json!(value))
+}
