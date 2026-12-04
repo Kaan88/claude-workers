@@ -23,22 +23,26 @@ pub const NAV_H: f32 = 38.0;
 
 /// The app's mark: an arch over a road, our own drawing on the toolkit's 16 grid.
 pub const MARK: &str = "M4 13.5V8.5a4 4 0 0 1 8 0v5M2 13.5h12M8 13.5v-2.5";
-/// The pages' icons where the toolkit has none: a grid of four tiles, and a key.
-const TILES: &str = "M2.5 2.5h4.5v4.5h-4.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5h-4.5zM9 9h4.5v4.5H9z";
-const KEY: &str = "M1.5 8a3 3 0 1 0 6 0a3 3 0 1 0-6 0zM7.5 8h7M12.5 8v2.5M10.5 8v2";
-const GAUGE: &str = "M2 11.5a6 6 0 0 1 12 0M8 11.5l2.8-3.6M4.2 8.2l.9.6M11.8 8.2l-.9.6M8 5.5v1";
-const RUNS: &str = "M2 4h8M2 8h12M2 12h6M12 2.5l2 1.5-2 1.5";
+const RAIL_TOP_PAD: f32 = 8.0;
+const RAIL_GROUP_H: f32 = 25.0;
+const RAIL_CONTENT_H: f32 = RAIL_TOP_PAD + Page::GROUPS.len() as f32 * RAIL_GROUP_H + Page::ALL.len() as f32 * NAV_H;
 
 pub fn page_icon(page: Page) -> &'static str {
     match page {
-        Page::Overview => TILES,
-        Page::Runs => RUNS,
-        Page::Keys => KEY,
-        Page::Usage => glyph::TABLE,
-        Page::Access => glyph::GLOBE,
-        Page::Limits => GAUGE,
+        Page::Overview => glyph::TREEMAP,
+        Page::Activity => glyph::CLOCK,
         Page::Log => glyph::DOC,
-        Page::Settings => glyph::SLIDERS,
+        Page::Keys => glyph::KEY,
+        Page::Usage => glyph::TABLE,
+        Page::Limits => glyph::SLIDERS,
+        Page::Access => glyph::SHIELD,
+        Page::Models => glyph::SYSTEM,
+        Page::Agents => glyph::SPARK,
+        Page::Configuration => glyph::CODE,
+        Page::Workers => glyph::BOX,
+        Page::Bridge => glyph::LINK,
+        Page::Setup => glyph::DOWNLOAD,
+        Page::Settings => glyph::GEAR,
     }
 }
 
@@ -86,6 +90,39 @@ pub fn nav_row(ui: &mut Ui, p: &mut Painter, y: f32, label: &str, icon: &str, ch
     }
 }
 
+fn rail_rows() -> impl Iterator<Item = (f32, &'static str, Option<Page>)> {
+    Page::GROUPS
+        .iter()
+        .flat_map(|&(group, pages)| {
+            std::iter::once((group, None)).chain(pages.iter().map(|&page| (page.label(), Some(page))))
+        })
+        .scan(RAIL_TOP_PAD, |y, (label, page)| {
+            let row = (*y, label, page);
+            *y += if page.is_some() { NAV_H } else { RAIL_GROUP_H };
+            Some(row)
+        })
+}
+
+pub fn grouped_rail(ui: &mut Ui, p: &mut Painter, view: Rect, offset: f32, selected: Page) {
+    let previous = std::mem::replace(&mut ui.clip, view);
+    let clip = p.clip(view);
+    for (top, label, page) in rail_rows() {
+        let y = view.y + top - offset;
+        if let Some(page) = page {
+            nav_row(ui, p, y, label, page_icon(page), selected == page, Some(Act::Nav(page)));
+        } else {
+            p.text(Face::Semibold, 12.0, 22.0, y + 14.0, label, ui.pal.muted, SIDEBAR_W - 44.0);
+        }
+    }
+    p.restore(clip);
+    ui.clip = previous;
+}
+
+pub fn rail_find(ui: &mut Ui, p: &mut Painter, y: f32) {
+    nav_row(ui, p, y, "Find…", glyph::SEARCH, false, Some(Act::Find));
+    p.text(Face::Ui, 12.0, 148.0, y + 18.0, "Ctrl+K", ui.pal.muted, 54.0);
+}
+
 pub fn rail_status(ui: &Ui, p: &mut Painter, foot: f32, word: &str, level: Level, target: &str) {
     let pal = ui.pal;
     p.fill(Rect::new(16.0, foot - 10.0, SIDEBAR_W - 32.0, p.px()), pal.line);
@@ -129,6 +166,11 @@ impl App {
             self.paint_dialog(&mut ui, p, w, h, focused);
         }
         self.paint_toasts(&mut ui, p, w, h);
+        if let Some(find) = &mut self.find {
+            overlay::draw_backdrop(p, &pal, w, h);
+            find.draw(p, &pal, whole, TITLE_H, focused);
+            ui.hits.clear();
+        }
         self.hits = ui.hits;
     }
 
@@ -225,16 +267,34 @@ impl App {
     }
 
     fn paint_sidebar(&mut self, ui: &mut Ui, p: &mut Painter, h: f32) {
-        let mut y = TITLE_H + 10.0;
-        for page in Page::ALL {
-            nav_row(ui, p, y, page.label(), page_icon(page), self.page == page, Some(Act::Nav(page)));
-            y += NAV_H;
+        let find_y = h - 107.0;
+        let view = Rect::new(0.0, TITLE_H, SIDEBAR_W, (find_y - TITLE_H).max(0.0));
+        self.rail_view = view;
+        if std::mem::take(&mut self.reveal_rail_page) {
+            if let Some((top, _, _)) = rail_rows().find(|&(_, _, page)| page == Some(self.page)) {
+                self.rail_scroll = self.rail_scroll.min(top).max(top + NAV_H - view.h);
+            }
         }
-        // At the foot: where the app points.
+        self.wheel_rail(0.0);
+        grouped_rail(ui, p, view, self.rail_scroll, self.page);
+        if let Some((track, thumb)) = scroll::scrollbar(view, RAIL_CONTENT_H, view.h, self.rail_scroll) {
+            let active = self.hover == Some(Act::RailScrollbar) || self.pressed == Some(Act::RailScrollbar);
+            scroll::draw_scrollbar(p, &ui.pal, track, thumb, active);
+            ui.hit(track, Act::RailScrollbar);
+        }
+        rail_find(ui, p, find_y);
         let (word, level) = self.conn_words();
-        let foot = h - 58.0;
-        if foot > y + 10.0 {
-            rail_status(ui, p, foot, &word, level, &self.target_words());
+        rail_status(ui, p, h - 58.0, &word, level, &self.target_words());
+    }
+
+    pub fn wheel_rail(&mut self, dy: f32) {
+        self.rail_scroll = (self.rail_scroll - dy).clamp(0.0, (RAIL_CONTENT_H - self.rail_view.h).max(0.0));
+    }
+
+    pub fn drag_rail(&mut self, start_y: f32, start_scroll: f32, y: f32) {
+        let view = self.rail_view;
+        if let Some((track, thumb)) = scroll::scrollbar(view, RAIL_CONTENT_H, view.h, start_scroll) {
+            self.rail_scroll = scroll::offset_for_thumb(track, thumb.h, thumb.y + y - start_y, RAIL_CONTENT_H, view.h);
         }
     }
 

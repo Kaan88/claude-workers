@@ -11,6 +11,7 @@ use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{App as HostApp, Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
+use mdshared_ui::palette::Outcome as FindOutcome;
 use mdshared_ui::settings::Outcome;
 use mdshared_ui::submenu::{self, Cascade};
 use mdshared_ui::textfield::{ContextAction, FieldOutcome};
@@ -23,6 +24,7 @@ use crate::work::{self, Done};
 
 const TICK_TIMER: &str = "tick";
 const FORM_SCROLL: &str = "form-scroll";
+const FIND_TEXT: &str = "find-text";
 
 pub enum Msg {
     Done(Box<Done>),
@@ -277,6 +279,70 @@ impl Window {
         }
     }
 
+    fn find_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(find) = &mut self.app.find else { return false };
+        let now = cx.now();
+        let mods = cx.mods();
+        let outcome = match event {
+            Event::Key(key) => {
+                let fallback = KeyName::Char('\0');
+                let name = key.name.as_ref().unwrap_or(&fallback);
+                cx.gfx().map_or(FindOutcome::None, |gfx| find.key_with_menu(name, key.mods, key.text.as_deref(), gfx))
+            }
+            Event::Text(text) => find.key(&KeyName::Char('\0'), Default::default(), Some(text)),
+            Event::Preedit(preedit) => {
+                find.set_preedit(preedit.clone());
+                FindOutcome::Redraw
+            }
+            Event::Press { x, y, button, clicks } => cx.gfx().map_or(FindOutcome::None, |gfx| match button {
+                Button::Left => find.pointer_press((*x, *y), mods, u8::try_from(*clicks).unwrap_or(u8::MAX), now, gfx),
+                Button::Right => find.secondary_press((*x, *y), now, gfx),
+                _ => FindOutcome::None,
+            }),
+            Event::PointerMove { x, y } => {
+                let redraw = cx.gfx().is_some_and(|gfx| find.pointer_motion((*x, *y), now, gfx));
+                cx.set_cursor(find.cursor_at((*x, *y)).unwrap_or(Cursor::Default));
+                if redraw {
+                    FindOutcome::Redraw
+                } else {
+                    FindOutcome::None
+                }
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                cx.gfx().map_or(FindOutcome::None, |gfx| find.pointer_release((*x, *y), now, gfx))
+            }
+            Event::Wheel { dy, .. } if self.pointer.is_some_and(|(x, y)| find.contains(x, y)) => {
+                if find.wheel(*dy) {
+                    FindOutcome::Redraw
+                } else {
+                    FindOutcome::None
+                }
+            }
+            Event::Wake(_) | Event::Resize { .. } => return false,
+            _ => FindOutcome::None,
+        };
+        let deadline = find.text_deadline();
+        match outcome {
+            FindOutcome::Chosen(id) => {
+                self.app.find = None;
+                if let Some(&page) = Page::ALL.get(id as usize) {
+                    self.app.show(page);
+                }
+            }
+            FindOutcome::Closed => self.app.find = None,
+            _ => {}
+        }
+        if let Some(at) = deadline.filter(|_| self.app.find.is_some()) {
+            cx.timer_at(FIND_TEXT, at);
+        } else {
+            cx.cancel_timer(FIND_TEXT);
+        }
+        if !matches!(outcome, FindOutcome::None | FindOutcome::Unused) {
+            cx.request_redraw_all();
+        }
+        true
+    }
+
     fn release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
         self.app.scroll_drag = None;
         let Some(act) = self.app.pressed.take() else { return };
@@ -287,7 +353,7 @@ impl Window {
             Act::Caption(WinButton::Close) => cx.exit(),
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
-            Act::Title | Act::Scrollbar | Act::Field(_) => {}
+            Act::Title | Act::Scrollbar | Act::RailScrollbar | Act::Field(_) => {}
             act => self.app.activate(act),
         }
     }
@@ -321,6 +387,9 @@ impl HostApp for Window {
                 self.app.settings.form.cancel();
                 self.app.settings.form.cancel_text_pointer();
                 self.menu = None;
+                if let Some(find) = &mut self.app.find {
+                    find.cancel();
+                }
                 for f in self.app.fields.values_mut() {
                     f.input.cancel();
                 }
@@ -335,14 +404,36 @@ impl HostApp for Window {
             }
             _ => {}
         }
-        if self.form_event(cx, &event) || self.field_event(cx, &event) {
+        if let Event::Key(key) = &event {
+            if key.name == Some(KeyName::Char('k'))
+                && key.mods.ctrl
+                && !key.mods.alt
+                && !key.mods.shift
+                && !key.mods.control
+                && self.app.dialog.is_none()
+            {
+                self.menu = None;
+                self.app.settings.form.cancel_text_pointer();
+                if let Some(f) = self.app.focus.and_then(|id| self.app.fields.get_mut(&id)) {
+                    f.input.cancel();
+                }
+                self.app.open_find();
+                cx.request_redraw_all();
+                return;
+            }
+        }
+        if self.find_event(cx, &event) || self.form_event(cx, &event) || self.field_event(cx, &event) {
             self.flush(cx);
             return;
         }
         match event {
             Event::PointerMove { x, y } => {
                 if let Some((start_y, start)) = self.app.scroll_drag {
-                    self.app.drag_scroll(start_y, start, y);
+                    if self.app.pressed == Some(Act::RailScrollbar) {
+                        self.app.drag_rail(start_y, start, y);
+                    } else {
+                        self.app.drag_scroll(start_y, start, y);
+                    }
                     cx.request_redraw_all();
                 }
                 let hover = self.hit_at(x, y);
@@ -363,6 +454,7 @@ impl HostApp for Window {
                 match &act {
                     Some(Act::Title) if clicks == 2 => cx.title_double_click(),
                     Some(Act::Title) => cx.drag_window(),
+                    Some(Act::RailScrollbar) => self.app.scroll_drag = Some((y, self.app.rail_scroll)),
                     Some(Act::Scrollbar) => {
                         self.app.scroll_drag = Some((y, self.app.scroll[self.app.page.index()]));
                     }
@@ -376,7 +468,10 @@ impl HostApp for Window {
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if self.app.dialog.is_none()
+                if self.app.dialog.is_none() && self.pointer.is_some_and(|(x, y)| self.app.rail_view.contains(x, y)) {
+                    self.app.wheel_rail(dy);
+                    cx.request_redraw_all();
+                } else if self.app.dialog.is_none()
                     && self.app.page != Page::Settings
                     && self.pointer.is_some_and(|(x, y)| self.app.view.contains(x, y))
                 {
@@ -407,6 +502,15 @@ impl HostApp for Window {
             self.app.tick();
             cx.timer_at(TICK_TIMER, cx.now() + TICK);
             cx.request_redraw_all();
+        } else if name == FIND_TEXT {
+            if let (Some(find), Some(gfx)) = (&mut self.app.find, cx.gfx()) {
+                if find.tick_text(self.app.now, gfx) {
+                    cx.request_redraw_all();
+                }
+                if let Some(at) = find.text_deadline() {
+                    cx.timer_at(FIND_TEXT, at);
+                }
+            }
         } else if name == FORM_SCROLL {
             let now = cx.now();
             if let Some(gfx) = cx.gfx() {
@@ -440,7 +544,7 @@ impl HostApp for Window {
         self.app.paint(p, w, h, cx.focused(), cx.maximized());
         let whole = Rect::new(0.0, 0.0, w, h);
         let pal = self.app.pal;
-        if let Some(id) = self.app.focus {
+        if let Some(id) = self.app.focus.filter(|_| self.app.find.is_none()) {
             if let Some(f) = self.app.fields.get_mut(&id) {
                 f.input.draw_menu(p, &pal, whole);
             }
@@ -455,7 +559,7 @@ impl HostApp for Window {
             max.h -= window::EDGE;
         }
         cx.set_maximize_button(Some(max));
-        if self.app.page == Page::Settings {
+        if self.app.page == Page::Settings && self.app.find.is_none() {
             self.form_input(cx);
         }
     }

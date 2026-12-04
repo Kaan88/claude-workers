@@ -300,7 +300,7 @@ fn main() {
     shot(&mut app, &shots, "01-overview-dark");
     app.pal = LIGHT;
 
-    app.show(Page::Runs);
+    app.show(Page::Activity);
     settle(&mut app);
     shot(&mut app, &shots, "02-runs");
     let working = app.running().unwrap().runs.iter().find(|r| r.waiting_secs.is_none()).map(|r| r.id.clone());
