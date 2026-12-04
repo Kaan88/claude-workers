@@ -24,6 +24,7 @@
 mod agent_edits;
 mod catalog;
 mod config;
+mod connection;
 mod discovery;
 mod document;
 mod gateway;
@@ -39,6 +40,7 @@ mod workers;
 pub use agent_edits::*;
 pub use catalog::*;
 pub use config::*;
+pub use connection::*;
 pub use discovery::*;
 pub use document::*;
 pub use gateway::*;

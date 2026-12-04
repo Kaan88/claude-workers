@@ -3,7 +3,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::{overlay, scroll};
 
 use crate::app::{Act, App, FieldId, Page};
-use crate::ui::{self, Level, Ui};
+use crate::ui::{self, Cell, Col, Level, Ui};
 
 use super::{act, matches_filter, Action, Row, FILTER, PICK_FILTER};
 
@@ -174,6 +174,7 @@ impl App {
         let mut v = View { ui, p, x: card.x + pad, y: card.y + header_h - offset, w: inner, focused };
         let mut yes = "";
         let mut enabled = false;
+        let mut back = false;
         if let Some(picker) = &mut picker {
             picker.scroll = offset;
             self.paint_studio_picker(&mut v, &field_filter, &picker.choices);
@@ -187,6 +188,7 @@ impl App {
             }
             yes = form.yes;
             enabled = form.allowed && form.required.iter().all(|n| !self.input(*n).is_empty());
+            back = matches!(form.rows.first(), Some(Row::Steps(step)) if *step > 0);
         }
         v.p.restore(clip);
         v.ui.clip = Rect::new(0.0, 0.0, w, h);
@@ -198,13 +200,13 @@ impl App {
         if yes.is_empty() {
             v.right_buttons(fy, &[(cancel, Kind::Secondary, (!self.studio.save_busy).then_some(Action::Back))]);
         } else {
-            v.right_buttons(
-                fy,
-                &[
-                    (cancel, Kind::Secondary, Some(Action::Back)),
-                    (yes, Kind::Primary, enabled.then_some(Action::Submit)),
-                ],
-            );
+            let mut buttons = vec![];
+            if back {
+                buttons.push(("Back", Kind::Secondary, Some(Action::ConnectBack)));
+            }
+            buttons.push((cancel, Kind::Secondary, Some(Action::Back)));
+            buttons.push((yes, Kind::Primary, enabled.then_some(Action::Submit)));
+            v.right_buttons(fy, &buttons);
         }
         self.studio.form = form;
         self.studio.picker = picker;
@@ -324,6 +326,89 @@ impl App {
                     "",
                 );
             }
+            Row::Steps(step) => {
+                let mut x = view.x;
+                for (i, label) in ["Target", "Models", "Access", "Review"].into_iter().enumerate() {
+                    let width = view.p.measure(Face::Ui, 13.0, label) + 26.0;
+                    let r = Rect::new(x, y, width, 28.0);
+                    if i == *step {
+                        view.p.rbox(r, 5.0, pal.accent);
+                    }
+                    view.p.text(
+                        Face::Ui,
+                        13.0,
+                        x + 13.0,
+                        r.cy(),
+                        label,
+                        if i == *step { pal.on_accent } else { pal.text },
+                        width,
+                    );
+                    x += width + 10.0;
+                    if i != 3 {
+                        view.p.icon(mdshared_ui::glyph::RIGHT, 10.0, x - 4.0, r.cy(), pal.muted);
+                    }
+                }
+            }
+            Row::ConnectModels(models) => {
+                let cols = [
+                    Col::fixed("", 42.0),
+                    Col::new("Model", 1.15),
+                    Col::num("Context", 0.9),
+                    Col::num("Output", 0.78),
+                    Col::new("Source", 1.4),
+                ];
+                ui::table(
+                    view.ui,
+                    view.p,
+                    view.x,
+                    y,
+                    view.w,
+                    &cols,
+                    models
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| {
+                            let l = crate::local::gateway_limits(id);
+                            let source = if l.is_none() {
+                                "Context unknown"
+                            } else if id.starts_with("gpt-") {
+                                "Owner · ChatGPT login"
+                            } else {
+                                "Owner · Claude login"
+                            };
+                            vec![
+                                Cell::Check(form.marked.contains(&i), Some(act(Action::Mark(i)))),
+                                Cell::Mono(id.clone()),
+                                Cell::Text(
+                                    l.map_or("Unknown".into(), |l| crate::local::format_tokens(Some(l.context))),
+                                ),
+                                Cell::Text(l.map_or("Unset".into(), |l| crate::local::format_tokens(Some(l.output)))),
+                                Cell::Text(source.into()),
+                            ]
+                        })
+                        .collect(),
+                    "No models reported.",
+                );
+            }
+            Row::SelectionCount(label) => {
+                view.p.text(
+                    Face::Ui,
+                    12.5,
+                    view.x,
+                    y + 11.0,
+                    &format!("{} {label}", form.marked.len()),
+                    pal.muted,
+                    view.w,
+                );
+            }
+            Row::Facts(facts) => {
+                ui::pairs_with_faces(
+                    view.p,
+                    &pal,
+                    Rect::new(view.x, y, view.w, 0.0),
+                    facts.iter().map(|(label, value)| (*label, value.as_str(), Face::Mono)),
+                );
+            }
         }
         view.y = y + row_height(view.p, view.w, row);
     }
@@ -350,6 +435,16 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
         Row::Check(..) => 32.0,
         Row::Area(_, _, h) => h + 10.0,
         Row::Changes(changes) => 44.0 + changes.len() as f32 * ui::ROW_H,
+        Row::Steps(_) => 44.0,
+        Row::ConnectModels(models) => {
+            if models.is_empty() {
+                62.0
+            } else {
+                42.0 + models.len() as f32 * ui::ROW_H
+            }
+        }
+        Row::SelectionCount(_) => 25.0,
+        Row::Facts(facts) => 22.0 + facts.iter().filter(|(_, value)| !value.is_empty()).count() as f32 * 30.0,
         _ => 42.0,
     }
 }

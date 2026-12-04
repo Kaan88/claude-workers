@@ -154,7 +154,7 @@ impl App {
         }
     }
 
-    fn install_draft(&mut self, draft: LocalDraft) {
+    pub(super) fn install_draft(&mut self, draft: LocalDraft) {
         self.studio.draft = Some(draft);
         self.studio.disk_gen += 1;
         self.studio.external = None;

@@ -206,6 +206,13 @@ fn file_api_key(reference: &str) -> Result<Zeroizing<String>, String> {
     Ok(contents)
 }
 
+pub(super) fn resolve_provider_key(key: &str) -> Result<Zeroizing<String>, String> {
+    match key.strip_prefix("{file:").and_then(|path| path.strip_suffix('}')) {
+        Some(path) if !path.is_empty() => file_api_key(path),
+        _ => Ok(Zeroizing::new(expand_env(key))),
+    }
+}
+
 fn headers(provider: &serde_json::Value) -> Result<BTreeMap<String, String>, String> {
     let mut headers: BTreeMap<_, _> = provider["headers"]
         .as_object()
@@ -214,10 +221,7 @@ fn headers(provider: &serde_json::Value) -> Result<BTreeMap<String, String>, Str
         .filter_map(|(name, value)| value.as_str().map(|v| (name.clone(), expand_env(v))))
         .collect();
     if let Some(key) = provider["settings"]["apiKey"].as_str().filter(|key| !key.is_empty()) {
-        let token = match key.strip_prefix("{file:").and_then(|path| path.strip_suffix('}')) {
-            Some(path) if !path.is_empty() => file_api_key(path)?,
-            _ => Zeroizing::new(expand_env(key)),
-        };
+        let token = resolve_provider_key(key)?;
         if !token.trim().is_empty() {
             headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
             headers.insert("Authorization".into(), format!("Bearer {}", token.trim()));

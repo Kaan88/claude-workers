@@ -30,7 +30,7 @@ impl App {
         v.head(
             "Models & providers",
             "Gateway catalog and configured OpenCode providers",
-            &[("Add provider", Kind::Secondary, Some(Action::Provider(None)))],
+            &[self.connect_action_button(), ("Add provider", Kind::Secondary, Some(Action::Provider(None)))],
         );
         let default = local::default_model(self.config());
         let value = default.format();
@@ -186,7 +186,7 @@ impl App {
             Col::num("Output", 1.0),
             Col::fixed("Enabled", 75.0),
             Col::fixed("Use as default", 100.0),
-            Col::fixed("Actions", 72.0),
+            Col::fixed("Actions", 170.0),
         ];
         let rows = models
             .iter()
@@ -200,11 +200,14 @@ impl App {
                         default == format!("{id}/{}", m.id),
                         (m.enabled && p.enabled).then(|| act(Action::UseModel(id.into(), m.id.into()))),
                     ),
-                    Cell::Buttons(vec![(
-                        "Edit".into(),
-                        Kind::Secondary,
-                        Some(act(Action::Model(id.into(), Some(m.id.into())))),
-                    )]),
+                    Cell::Buttons(vec![
+                        ("Edit".into(), Kind::Secondary, Some(act(Action::Model(id.into(), Some(m.id.into()))))),
+                        (
+                            "Create agent".into(),
+                            Kind::Secondary,
+                            (m.enabled && p.enabled).then(|| act(Action::Agent(None, Some(format!("{id}/{}", m.id))))),
+                        ),
+                    ]),
                 ]
             })
             .collect();
