@@ -272,7 +272,13 @@ impl App {
                 }
             }
             RawDestination::Tab(tab) => self.configuration_action(Action::ConfigTab(tab))?,
-            RawDestination::Save => self.save_action(Action::ReviewSave)?,
+            RawDestination::Save => {
+                if self.studio.exit_after_save && !self.local_dirty() {
+                    self.studio.exit_ready = true;
+                } else {
+                    self.save_action(Action::ReviewSave)?;
+                }
+            }
         }
         Ok(())
     }

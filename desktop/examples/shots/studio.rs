@@ -208,14 +208,19 @@ pub(super) fn render(dir: &Path, work: &Path) {
     let _ = app.take_local_jobs();
 
     let mut connected = app.studio.draft.clone().unwrap();
+    let initial_revision = connected.snapshot(local::LocalFile::OpenCode).unwrap().revision.clone();
     let draft_provider = &mut connected.opencode_mut()["providers"]["local"]["models"];
     draft_provider["haiku"] = json!({"name":"Haiku","limit":{"context":1000000,"output":128000}});
     let report = connected.save(&schema).unwrap();
-    let mut receipt = local::ConnectionReceipt::default();
-    receipt.provider = "local".into();
-    receipt.key_label = "opencode".into();
-    receipt.key_id = Some("4e81aa03".into());
-    receipt.created = true;
+    let revisions =
+        [local::LocalFile::OpenCode, local::LocalFile::Workers].map(|file| &connected.snapshot(file).unwrap().revision);
+    let receipt = serde_json::from_value(json!({
+        "provider":"local", "key_label":"opencode", "key_id":"4e81aa03",
+        "created":true, "connected":true, "restore_provider":true, "endpoint":ENDPOINT,
+        "baseline":report.opencode.as_ref().unwrap().backup,
+        "baseline_revision":initial_revision, "revisions":revisions
+    }))
+    .unwrap();
     app.local_done(Reply::Connected(Ok((
         connected,
         local::ConnectOutcome {
@@ -231,11 +236,11 @@ pub(super) fn render(dir: &Path, work: &Path) {
     settle_fixture_jobs(&mut app);
     pair(&mut app, dir, "undo-connection");
     app.close_dialog();
+    save_json(&config, &cfg);
     let restored = LocalDraft::open(paths.clone()).unwrap();
     app.local_done(Reply::ConnectionUndone(Ok((restored, Some("Administrator connection unavailable.".into())))));
     pair(&mut app, dir, "revocation-pending");
     app.close_dialog();
-    save_json(&config, &cfg);
     app.local_done(Reply::ConnectionUndone(Ok((LocalDraft::open(paths.clone()).unwrap(), None))));
     app.toasts.clear();
 
@@ -375,6 +380,7 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.local_tick();
     settle_fixture_jobs(&mut app);
     modal(&mut app, dir, "external-conflict", Action::CompareDisk);
+    app.show(Page::Keys);
     app.dialog = Some(Dialog::Secret {
         made: MadeKey {
             key: "synthetic key never sent to a gateway".into(),

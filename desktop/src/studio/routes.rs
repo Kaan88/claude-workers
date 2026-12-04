@@ -107,10 +107,11 @@ impl App {
         } else {
             rows.push(Row::RouteIdentity(target.map_or("—", RouteTarget::name).into(), account.clone()));
         }
-        let path =
-            saved.map_or_else(|| "Unresolved".into(), |d| d.paths().display_path(&local::test_directory(d.paths())));
-        let mut facts =
-            vec![("Expected model", expected), ("Prompt", local::ROUTE_PROMPT.into()), ("Test directory", path)];
+        let mut facts = vec![("Expected model", expected), ("Prompt", local::ROUTE_PROMPT.into())];
+        if path != 0 {
+            let directory = if cfg!(windows) { "%TEMP%/route-…" } else { "System temporary directory / route-…" };
+            facts.push(("Test directory", directory.into()));
+        }
         if running || self.studio.route.report.is_some() {
             facts.push(("Timeout", format!("{} s", self.input(TIMEOUT))));
         }
