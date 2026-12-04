@@ -21,26 +21,39 @@
 //! URLs with queries and carry no configured headers. Gateway differences redact keys and URL credentials.
 //! The bundled schemas are verbatim Studio snapshots, embedded with `include_str!`.
 
+mod agent_edits;
 mod catalog;
 mod config;
+mod connection;
 mod discovery;
 mod document;
 mod gateway;
 mod jsonc;
+mod model_edits;
 mod paths;
 mod runtime;
 mod schema;
+mod schema_edits;
+mod test_route;
+mod test_runtime;
+mod worker_routes;
 mod workers;
 
+pub use agent_edits::*;
 pub use catalog::*;
 pub use config::*;
+pub use connection::*;
 pub use discovery::*;
 pub use document::*;
 pub use gateway::*;
 pub use jsonc::{decode_jsonc, patch_jsonc};
+pub use model_edits::*;
 pub use paths::LocalPaths;
 pub use runtime::*;
 pub use schema::*;
+pub use schema_edits::field_pointer;
+pub use test_route::*;
+pub use worker_routes::*;
 pub use workers::*;
 
 #[cfg(test)]

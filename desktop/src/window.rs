@@ -29,6 +29,7 @@ const FIND_TEXT: &str = "find-text";
 
 pub enum Msg {
     Done(Box<Done>),
+    Local(Box<crate::studio::Reply>),
     SetupRun { serial: u64, event: RunEvent },
     KeyFile(PathBuf),
 }
@@ -47,6 +48,10 @@ impl Window {
 
     /// Starts the jobs the app asked for, each on a thread of its own.
     fn flush(&mut self, cx: &mut Cx<'_, Msg>) {
+        for task in self.app.take_local_jobs() {
+            let proxy = cx.proxy();
+            std::thread::spawn(move || proxy.send(Msg::Local(Box::new(task()))));
+        }
         for o in self.app.take_jobs() {
             let proxy = cx.proxy();
             std::thread::spawn(move || {
@@ -249,6 +254,7 @@ impl Window {
                     let out = f.field.on_event(cx, &mut f.input, r, false, event);
                     if out.taken() || *button == Button::Left {
                         self.app.focus = Some(id);
+                        self.app.studio.area_focus = None;
                         cx.request_redraw_all();
                         return true;
                     }
@@ -256,6 +262,32 @@ impl Window {
             }
         }
         false
+    }
+
+    fn area_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let point = match event {
+            Event::Press { x, y, .. } => Some((*x, *y)),
+            _ => self.pointer,
+        };
+        let area = point.and_then(|(x, y)| match self.hit_at(x, y) {
+            Some(Act::StudioArea(n)) => Some(n),
+            _ => None,
+        });
+        if matches!(event, Event::Press { .. }) {
+            self.app.studio.keyboard = None;
+            self.app.studio.area_focus = area;
+            if area.is_some() {
+                self.app.focus = None;
+            }
+        }
+        let Some(n) = self.app.studio.area_focus.or(area) else { return false };
+        let Some(&rect) = self.app.studio.area_rects.get(&n) else { return false };
+        let Some(text) = self.app.studio.areas.get_mut(&n) else { return false };
+        let outcome = text.on_event(cx, rect, self.app.studio.area_focus == Some(n), event);
+        if outcome.redraw() {
+            cx.request_redraw_all();
+        }
+        outcome.taken()
     }
 
     /// Enter and Escape: a dialog's answers, and Enter in an address field presses its button.
@@ -349,9 +381,7 @@ impl Window {
         match outcome {
             FindOutcome::Chosen(id) => {
                 self.app.find = None;
-                if let Some(&page) = Page::ALL.get(id as usize) {
-                    self.app.show(page);
-                }
+                self.app.choose_find_result(id);
             }
             FindOutcome::Closed => self.app.find = None,
             _ => {}
@@ -448,14 +478,18 @@ impl Window {
         }
         match act {
             Act::Caption(WinButton::Close) => {
-                self.app.clear_dialog_clipboard();
-                cx.exit();
+                if self.app.request_local_exit() {
+                    self.app.clear_dialog_clipboard();
+                    cx.exit();
+                }
             }
             Act::Caption(WinButton::Max) => cx.toggle_maximize(),
             Act::Caption(WinButton::Min) => cx.minimize(),
             Act::Title
             | Act::Scrollbar
             | Act::RailScrollbar
+            | Act::StudioArea(_)
+            | Act::StudioScrollbar
             | Act::Field(_)
             | Act::SetupText(_)
             | Act::SetupOutputScroll(_)
@@ -484,8 +518,12 @@ impl HostApp for Window {
                 return;
             }
             Event::CloseRequested => {
-                self.app.clear_dialog_clipboard();
-                cx.exit();
+                if self.app.request_local_exit() {
+                    self.app.clear_dialog_clipboard();
+                    cx.exit();
+                } else {
+                    cx.request_redraw_all();
+                }
                 return;
             }
             Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => {
@@ -516,6 +554,20 @@ impl HostApp for Window {
             _ => {}
         }
         if let Event::Key(key) = &event {
+            if key.name.as_ref().is_some_and(|name| self.app.local_key(name, key.mods)) {
+                self.flush(cx);
+                cx.request_redraw_all();
+                return;
+            }
+            if key.name == Some(KeyName::Char('s'))
+                && key.mods.ctrl
+                && !key.mods.alt
+                && self.app.review_local_shortcut()
+            {
+                self.flush(cx);
+                cx.request_redraw_all();
+                return;
+            }
             if key.name == Some(KeyName::Char('k'))
                 && key.mods.ctrl
                 && !key.mods.alt
@@ -536,6 +588,7 @@ impl HostApp for Window {
         if self.find_event(cx, &event)
             || self.form_event(cx, &event)
             || self.setup_text_event(cx, &event)
+            || self.area_event(cx, &event)
             || self.field_event(cx, &event)
         {
             self.flush(cx);
@@ -547,13 +600,14 @@ impl HostApp for Window {
                     match self.app.pressed {
                         Some(Act::RailScrollbar) => self.app.drag_rail(start_y, start, y),
                         Some(Act::SetupOutputScroll(id)) => self.app.drag_setup_output(id, start_y, start, y),
+                        Some(Act::StudioScrollbar) => self.app.drag_studio_scroll(start_y, start, y),
                         _ => self.app.drag_scroll(start_y, start, y),
                     }
                     cx.request_redraw_all();
                 }
                 let hover = self.hit_at(x, y);
                 cx.set_cursor(match &hover {
-                    Some(Act::Field(_) | Act::SetupText(_)) => Cursor::Text,
+                    Some(Act::Field(_) | Act::SetupText(_) | Act::StudioArea(_)) => Cursor::Text,
                     _ => Cursor::Default,
                 });
                 if hover != self.app.hover {
@@ -571,6 +625,7 @@ impl HostApp for Window {
                     Some(Act::Title) if clicks == 2 => cx.title_double_click(),
                     Some(Act::Title) => cx.drag_window(),
                     Some(Act::RailScrollbar) => self.app.scroll_drag = Some((y, self.app.rail_scroll)),
+                    Some(Act::StudioScrollbar) => self.app.scroll_drag = Some((y, self.app.studio_scroll_offset())),
                     Some(Act::SetupOutputScroll(id)) => {
                         self.app.scroll_drag = Some((y, self.app.setup_output_offset(*id)))
                     }
@@ -587,7 +642,12 @@ impl HostApp for Window {
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if matches!(self.app.dialog, Some(Dialog::SetupConfirm(_)))
+                if matches!(self.app.dialog, Some(Dialog::Local))
+                    && self.pointer.is_some_and(|(x, y)| self.app.studio.modal_view.contains(x, y))
+                {
+                    self.app.scroll_studio_dialog(dy);
+                    cx.request_redraw_all();
+                } else if matches!(self.app.dialog, Some(Dialog::SetupConfirm(_)))
                     && self.pointer.is_some_and(|(x, y)| self.app.setup.confirm_view.contains(x, y))
                 {
                     let setup = &mut self.app.setup;
@@ -651,6 +711,10 @@ impl HostApp for Window {
                 }
             }
             self.form_input(cx);
+        } else if let Some(n) = self.app.studio.area_focus {
+            if let (Some(area), Some(text)) = (self.app.studio.area_rects.get(&n), self.app.studio.areas.get_mut(&n)) {
+                text.on_timer(cx, *area, name);
+            }
         } else if let Some(id) = self.app.focus {
             let r = self.app.field_rects.get(&id).copied().unwrap_or_default();
             if let Some(f) = self.app.fields.get_mut(&id) {
@@ -664,8 +728,12 @@ impl HostApp for Window {
         self.app.now = cx.now();
         match message {
             Msg::Done(done) => self.app.done(*done),
+            Msg::Local(reply) => self.app.local_done(*reply),
             Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
+        }
+        if self.app.take_local_exit() {
+            cx.exit();
         }
         self.flush(cx);
         cx.request_redraw_all();

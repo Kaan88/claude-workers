@@ -107,6 +107,7 @@ impl Page {
 /// The text fields of the pages and dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldId {
+    Studio(u16),
     RunsFilter,
     LogFilter,
     BlockAddress,
@@ -123,6 +124,9 @@ pub enum FieldId {
 /// Everything on the screen that does something when pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
+    Studio(crate::studio::Action),
+    StudioArea(u16),
+    StudioScrollbar,
     Nav(Page),
     Find,
     ActivitySource(usize),
@@ -202,6 +206,7 @@ pub enum Act {
 /// What is open over the page.
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Local,
     /// The core's question for a change, its warnings and the token of its plan; Yes sends the
     /// job again with the token.
     Confirm {
@@ -328,7 +333,7 @@ pub struct App {
     pub usage_group: usize,
     pub cancel_public: bool,
     pub dialog: Option<Dialog>,
-    queued_dialogs: VecDeque<Dialog>,
+    pub(crate) queued_dialogs: VecDeque<Dialog>,
     pub(crate) confirm_yes_focused: bool,
     confirm_opened: Option<Instant>,
     pub toasts: Vec<Toast>,
@@ -338,6 +343,7 @@ pub struct App {
     outbox: Vec<Outgoing>,
     pub settings: SettingsPage,
     pub setup: SetupPage,
+    pub studio: crate::studio::Studio,
     // ---- the screen ----
     pub hits: Vec<(Rect, Act)>,
     pub hover: Option<Act>,
@@ -439,6 +445,7 @@ impl App {
             outbox: Vec::new(),
             settings,
             setup: SetupPage::default(),
+            studio: crate::studio::Studio::default(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -570,6 +577,7 @@ impl App {
     pub fn tick(&mut self) {
         let now = self.now;
         self.tick_toasts();
+        self.local_tick();
         if self.gateway.is_none() {
             return;
         }
@@ -595,6 +603,7 @@ impl App {
 
     /// What a page needs read when it opens.
     fn load_page(&mut self) {
+        self.load_studio_page();
         match self.page {
             Page::Keys => {
                 self.keys.loading = true;
@@ -622,6 +631,7 @@ impl App {
 
     pub fn show(&mut self, page: Page) {
         if self.page != page {
+            self.local_nav();
             self.page = page;
             self.reveal_rail_page = true;
             self.focus = None;
@@ -637,18 +647,18 @@ impl App {
             return;
         }
         let mut find = CommandPalette::new();
-        find.set_placeholder("Find a page");
+        find.set_placeholder("Find a page, model, worker, key or action");
         find.set_footer(Some("↑ ↓  Navigate".into()));
-        find.set_entries(
-            Page::GROUPS
-                .iter()
-                .flat_map(|(group, pages)| {
-                    pages.iter().map(|&page| {
-                        Entry::new(page.index() as u32, page.label()).hint(*group).icon(crate::paint::page_icon(page))
-                    })
+        let mut entries: Vec<_> = Page::GROUPS
+            .iter()
+            .flat_map(|(group, pages)| {
+                pages.iter().map(|&page| {
+                    Entry::new(page.index() as u32, page.label()).hint(*group).icon(crate::paint::page_icon(page))
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        entries.extend(self.local_find_entries());
+        find.set_entries(entries);
         find.open("");
         self.hover = None;
         self.pressed = None;
@@ -679,6 +689,7 @@ impl App {
     /// buttons, which need it).
     pub fn activate(&mut self, act: Act) {
         match act {
+            Act::Studio(action) => self.studio_action(action),
             Act::Nav(page) => self.show(page),
             Act::Find => self.open_find(),
             Act::SetupCheck(check) => self.check_setup(check),
@@ -833,6 +844,8 @@ impl App {
                 }
             }
             Act::Caption(_)
+            | Act::StudioArea(_)
+            | Act::StudioScrollbar
             | Act::Title
             | Act::Field(_)
             | Act::Scrollbar
@@ -913,6 +926,11 @@ impl App {
     }
 
     pub fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Local)) {
+            self.studio_action(crate::studio::Action::Back);
+            return;
+        }
+        // A new key goes with its dialog: nothing keeps it after.
         self.clear_dialog_clipboard();
         self.dialog = None;
         if matches!(
@@ -934,6 +952,7 @@ impl App {
 
     fn dialog_yes(&mut self) {
         match self.dialog.clone() {
+            Some(Dialog::Local) => self.studio_action(crate::studio::Action::Submit),
             Some(Dialog::SetupConfirm(request)) => {
                 self.close_dialog();
                 self.start_setup_run(*request);

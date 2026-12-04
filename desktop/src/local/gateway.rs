@@ -125,6 +125,10 @@ fn normalized_endpoint(value: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
+pub fn same_endpoint(current: &str, proposed: &str) -> bool {
+    normalized_endpoint(current).ok().zip(normalized_endpoint(proposed).ok()).is_some_and(|(a, b)| a == b)
+}
+
 fn infer_provider_id<'a>(config: &'a Value, endpoint: &url::Url) -> Result<&'a str, String> {
     let providers = &config["providers"];
     let mut matches = entries(providers).filter(|(_, provider)| {

@@ -136,6 +136,14 @@ const SERVER_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-worker
 const SETUP_PS1_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.ps1";
 const SETUP_SH_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh";
 
+pub fn bridge_setup_source() -> &'static str {
+    if cfg!(windows) {
+        SETUP_PS1_URL
+    } else {
+        SETUP_SH_URL
+    }
+}
+
 #[derive(Debug)]
 pub struct BridgeStatus {
     pub dir: PathBuf,
