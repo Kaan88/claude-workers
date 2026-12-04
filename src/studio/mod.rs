@@ -3,6 +3,7 @@ mod agents;
 mod configuration;
 mod models;
 mod view;
+mod workers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -20,11 +21,13 @@ pub use configuration::SchemaScope;
 pub type Task = Box<dyn FnOnce() -> Reply + Send>;
 
 pub enum Reply {
-    Open(Result<(LocalDraft, Arc<ConfigSchema>), String>),
+    Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
     Active(Option<usize>),
     Runtime(Result<String, String>, bool),
+    Auth(Result<local::WorkerAuthStatus, String>),
+    AuthChanged(Result<(), String>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +59,21 @@ pub enum Action {
     SchemaBranch(String),
     ReloadRuntime,
     InspectRestart,
+    Worker(Option<String>),
+    WorkerMenu(String),
+    SelectWorker(String),
+    DeleteWorker(String),
+    ToggleWorker(String),
+    DefaultWorker,
+    Starters,
+    SaveImportedWorkers,
+    OpenWorkerAgent(String),
+    OpenBridge,
+    ToggleSignIns,
+    CheckSignIns,
+    ViewManagedKey,
+    AuthTerminal(String, bool),
+    AuthKey(String),
     FilterClear,
     Collapse(String),
     Provider(Option<String>),
@@ -103,6 +121,7 @@ struct Picker {
 enum PickTarget {
     DefaultModel,
     DefaultAgent,
+    DefaultWorker,
     OpenWorker,
     Field(u16),
 }
@@ -136,6 +155,10 @@ enum Edit {
     SchemaRemove(String),
     SchemaBranch(String),
     Restart,
+    Worker(Option<String>),
+    DeleteWorker(String),
+    AuthKey(String),
+    AuthTerminal(String, bool),
 }
 
 struct Form {
@@ -189,6 +212,11 @@ pub struct Studio {
     raw_error: bool,
     runtime_busy: bool,
     restart_required: bool,
+    pub auth: Option<local::WorkerAuthStatus>,
+    auth_error: Option<String>,
+    auth_busy: bool,
+    sign_ins_collapsed: bool,
+    unmigrated: Option<std::path::PathBuf>,
     import_agents: Vec<local::ImportCandidate>,
     catalog_error: Option<String>,
     catalog_started: bool,
@@ -242,7 +270,8 @@ impl App {
         self.studio.tasks.push(Box::new(|| {
             Reply::Open(LocalDraft::open(LocalPaths::resolve()).and_then(|draft| {
                 let schema = ConfigSchema::load(Some(&draft.paths().settings_dir), false)?;
-                Ok((draft, Arc::new(schema)))
+                let unmigrated = draft.paths().unmigrated();
+                Ok((draft, Arc::new(schema), unmigrated))
             }))
         }));
     }
@@ -252,9 +281,10 @@ impl App {
             Reply::Open(result) => {
                 self.studio.opening = false;
                 match result {
-                    Ok((draft, schema)) => {
+                    Ok((draft, schema, unmigrated)) => {
                         self.studio.draft = Some(draft);
                         self.studio.schema = Some(schema);
+                        self.studio.unmigrated = unmigrated;
                     }
                     Err(err) => self.studio.error = Some(err),
                 }
@@ -278,6 +308,27 @@ impl App {
                             Level::Good,
                         );
                     }
+                    Err(error) => self.toast(error, Level::Bad),
+                }
+            }
+            Reply::Auth(result) => {
+                self.studio.auth_busy = false;
+                match result {
+                    Ok(auth) => {
+                        self.studio.auth = Some(auth);
+                        self.studio.auth_error = None;
+                    }
+                    Err(error) => self.studio.auth_error = Some(error),
+                }
+            }
+            Reply::AuthChanged(result, refresh) => {
+                self.studio.auth_busy = false;
+                match result {
+                    Ok(()) if refresh => {
+                        self.toast("Worker key saved.", Level::Good);
+                        let _ = self.check_sign_ins();
+                    }
+                    Ok(()) => self.toast("Finish in the terminal, then select Check sign-ins.", Level::Good),
                     Err(error) => self.toast(error, Level::Bad),
                 }
             }
@@ -481,6 +532,21 @@ impl App {
             | Action::SchemaBranch(_)
             | Action::ReloadRuntime
             | Action::InspectRestart) => self.configuration_action(action),
+            action @ (Action::Worker(_)
+            | Action::WorkerMenu(_)
+            | Action::SelectWorker(_)
+            | Action::DeleteWorker(_)
+            | Action::ToggleWorker(_)
+            | Action::DefaultWorker
+            | Action::Starters
+            | Action::SaveImportedWorkers
+            | Action::OpenWorkerAgent(_)
+            | Action::OpenBridge
+            | Action::ToggleSignIns
+            | Action::CheckSignIns
+            | Action::ViewManagedKey
+            | Action::AuthTerminal(..)
+            | Action::AuthKey(_)) => self.workers_action(action),
             action => self.models_action(action),
         };
         if let Err(err) = result {
@@ -500,6 +566,13 @@ impl App {
         };
         self.focus = None;
         match picker.destination {
+            PickTarget::DefaultWorker => {
+                local::set_default_worker(
+                    self.draft_mut()?.workers_mut(),
+                    (!choice.value.is_empty()).then_some(&choice.value),
+                );
+                self.close_studio_dialog();
+            }
             PickTarget::DefaultAgent => {
                 let d = self.draft_mut()?;
                 local::set_default_agent(d.opencode_mut(), (!choice.value.is_empty()).then_some(&choice.value));
@@ -518,6 +591,7 @@ impl App {
             PickTarget::Field(n) => {
                 self.set_field_text(FieldId::Studio(n), &choice.value);
                 self.model_form_choice(n, &choice.value);
+                self.worker_form_choice(n);
             }
         }
         Ok(())
@@ -540,6 +614,9 @@ impl App {
             | Edit::SchemaRemove(_)
             | Edit::SchemaBranch(_)
             | Edit::Restart => self.submit_configuration_form(&form),
+            Edit::Worker(_) | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
+                self.submit_worker_form(&form)
+            }
             _ => self.submit_model_form(&form),
         };
         match result {

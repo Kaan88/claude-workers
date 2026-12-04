@@ -39,6 +39,21 @@ fn schema_edits_handle_escaped_fields_and_reorder_arrays() {
 }
 
 #[test]
+fn worker_route_uses_override_before_agent_and_preserves_default_on_rename() {
+    let config = json!({
+        "providers":{"local":{"settings":{"baseURL":"http://localhost:18090/v1/"}}},
+        "agents":{"review":{"model":"local/sonnet#low"}},
+    });
+    let worker = json!({"runs":"opencode","agent":"review","model":"local/gpt-6.2-sol","effort":"high"});
+    let route = resolve_worker_route(&config, &worker, Some("http://localhost:18090/v1"));
+    assert_eq!((&*route.model, &*route.effort, &*route.account), ("local/gpt-6.2-sol", "high", "Server Codex"));
+    let mut file = json!({"default":"old","workers":{"old":worker}});
+    let entry = file["workers"]["old"].clone();
+    put_worker(&mut file, Some("old"), "new", entry).unwrap();
+    assert_eq!(default_worker(&file), Some("new"));
+}
+
+#[test]
 fn gateway_adopts_unique_normalized_endpoint_and_refuses_collisions() {
     let write = |config: &mut Value| {
         write_gateway_provider(
