@@ -4,8 +4,7 @@
 //! (`examples/shots.rs`) drive the same state without a window.
 //!
 //! Every action is something on the screen (a button, a switch, a check box, a menu of the
-//! sidebar); none needs a key. Keys only edit text, and Enter and Escape answer a dialog as its
-//! buttons do.
+//! sidebar). The window also routes shortcuts and keyboard input.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use std::time::{Duration, Instant};
 use mdshared_ui::chrome::WinButton;
 use mdshared_ui::controls::field::FramedField;
 use mdshared_ui::gfx::Rect;
+use mdshared_ui::palette::{Entry, Palette as CommandPalette};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use model_gateway::panel::{
@@ -38,34 +38,68 @@ const LOG_MAX: usize = 2000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Overview,
-    Runs,
+    Activity,
+    Log,
     Keys,
     Usage,
-    Access,
     Limits,
-    Log,
+    Access,
+    Models,
+    Agents,
+    Configuration,
+    Workers,
+    Bridge,
+    Setup,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] =
-        [Page::Overview, Page::Runs, Page::Keys, Page::Usage, Page::Access, Page::Limits, Page::Log, Page::Settings];
+    pub const ALL: [Page; 14] = [
+        Self::Overview,
+        Self::Activity,
+        Self::Log,
+        Self::Keys,
+        Self::Usage,
+        Self::Limits,
+        Self::Access,
+        Self::Models,
+        Self::Agents,
+        Self::Configuration,
+        Self::Workers,
+        Self::Bridge,
+        Self::Setup,
+        Self::Settings,
+    ];
+
+    pub const GROUPS: [(&str, &[Page]); 5] = [
+        ("Monitor", &[Self::Overview, Self::Activity, Self::Log]),
+        ("Gateway", &[Self::Keys, Self::Usage, Self::Limits, Self::Access]),
+        ("OpenCode", &[Self::Models, Self::Agents, Self::Configuration]),
+        ("Claude Workers", &[Self::Workers, Self::Bridge]),
+        ("Application", &[Self::Setup, Self::Settings]),
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Page::Overview => "Overview",
-            Page::Runs => "Runs",
+            Page::Activity => "Activity",
             Page::Keys => "Keys",
             Page::Usage => "Usage",
             Page::Access => "Access",
             Page::Limits => "Limits",
             Page::Log => "Log",
+            Page::Models => "Models & providers",
+            Page::Agents => "Agents",
+            Page::Configuration => "Configuration",
+            Page::Workers => "Workers",
+            Page::Bridge => "Bridge",
+            Page::Setup => "Set up the gateway",
             Page::Settings => "Settings",
         }
     }
 
     pub fn index(self) -> usize {
-        Page::ALL.iter().position(|p| *p == self).unwrap_or(0)
+        self as usize
     }
 }
 
@@ -89,11 +123,14 @@ pub enum FieldId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Nav(Page),
+    Find,
+    ActivitySource(usize),
     Caption(WinButton),
     /// The title row: drags the window, double-click maximizes.
     Title,
     Field(FieldId),
     Scrollbar,
+    RailScrollbar,
     Refresh,
     Drain(bool),
     EndAll,
@@ -230,6 +267,8 @@ pub struct Field {
 pub struct App {
     pub pal: Palette,
     pub page: Page,
+    pub find: Option<CommandPalette>,
+    pub activity_source: usize,
     pub conf: Conf,
     /// The gateway of the saved settings; none when they cannot make one (`conf_error` says why).
     pub gateway: Option<Arc<Gateway>>,
@@ -272,7 +311,10 @@ pub struct App {
     pub hover: Option<Act>,
     pub pressed: Option<Act>,
     /// Each page's scroll, and the height of its content and of its view at the last frame.
-    pub scroll: [f32; 8],
+    pub scroll: [f32; Page::ALL.len()],
+    pub rail_scroll: f32,
+    pub rail_view: Rect,
+    pub(crate) reveal_rail_page: bool,
     pub content_h: f32,
     pub view: Rect,
     /// Where the Settings form was drawn.
@@ -329,6 +371,8 @@ impl App {
         let mut app = App {
             pal,
             page: Page::Overview,
+            find: None,
+            activity_source: 0,
             conf,
             gateway: None,
             conf_error: None,
@@ -362,7 +406,10 @@ impl App {
             hits: Vec::new(),
             hover: None,
             pressed: None,
-            scroll: [0.0; 8],
+            scroll: [0.0; Page::ALL.len()],
+            rail_scroll: 0.0,
+            rail_view: Rect::default(),
+            reveal_rail_page: true,
             content_h: 0.0,
             view: Rect::default(),
             settings_rect: Rect::default(),
@@ -535,12 +582,37 @@ impl App {
     pub fn show(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            self.reveal_rail_page = true;
             self.focus = None;
             if page == Page::Log {
                 self.log_to_end = self.follow;
             }
         }
         self.load_page();
+    }
+
+    pub fn open_find(&mut self) {
+        if self.dialog.is_some() || self.find.is_some() {
+            return;
+        }
+        let mut find = CommandPalette::new();
+        find.set_placeholder("Find a page");
+        find.set_footer(Some("↑ ↓  Navigate     Enter  Open     Esc  Close".into()));
+        find.set_entries(
+            Page::GROUPS
+                .iter()
+                .flat_map(|(group, pages)| {
+                    pages.iter().map(|&page| {
+                        Entry::new(page.index() as u32, page.label()).hint(*group).icon(crate::paint::page_icon(page))
+                    })
+                })
+                .collect(),
+        );
+        find.open("");
+        self.hover = None;
+        self.pressed = None;
+        self.scroll_drag = None;
+        self.find = Some(find);
     }
 
     pub fn field_text(&self, id: FieldId) -> String {
@@ -567,7 +639,18 @@ impl App {
     pub fn activate(&mut self, act: Act) {
         match act {
             Act::Nav(page) => self.show(page),
-            Act::GoRuns => self.show(Page::Runs),
+            Act::Find => self.open_find(),
+            Act::ActivitySource(source) => {
+                if self.activity_source != source {
+                    self.activity_source = source;
+                    self.scroll[Page::Activity.index()] = 0.0;
+                    self.focus = None;
+                }
+            }
+            Act::GoRuns => {
+                self.activate(Act::ActivitySource(0));
+                self.show(Page::Activity);
+            }
             Act::GoSettings => self.show(Page::Settings),
             Act::Refresh => {
                 self.send(Job::Status);
@@ -695,7 +778,7 @@ impl App {
                     self.toasts.remove(i);
                 }
             }
-            Act::Caption(_) | Act::Title | Act::Field(_) | Act::Scrollbar => {}
+            Act::Caption(_) | Act::Title | Act::Field(_) | Act::Scrollbar | Act::RailScrollbar => {}
         }
     }
 

@@ -21,13 +21,26 @@ impl App {
     pub fn paint_page(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32, focused: bool) -> f32 {
         match self.page {
             Page::Overview => self.overview(ui, p, x, top, w),
-            Page::Runs => self.runs_page(ui, p, x, top, w, focused),
+            Page::Activity => self.activity_page(ui, p, x, top, w, focused),
             Page::Keys => self.keys_page(ui, p, x, top, w),
             Page::Usage => self.usage_page(ui, p, x, top, w),
             Page::Access => self.access_page(ui, p, x, top, w, focused),
             Page::Limits => self.limits_page(ui, p, x, top, w, focused),
             Page::Log => self.log_page(ui, p, x, top, w, focused),
             Page::Settings => top,
+            page => {
+                let subtitle = match page {
+                    Page::Models => "Gateway catalog and configured OpenCode providers",
+                    Page::Agents => "Named OpenCode agents and the workers that use them",
+                    Page::Configuration => "OpenCode settings for this PC",
+                    Page::Workers => "The workers Claude can run from this PC",
+                    Page::Bridge => "Installation, registration, and runtime checks",
+                    Page::Setup => "Install Model Gateway on a Linux server",
+                    _ => unreachable!(),
+                };
+                let y = self.head(p, x, top, w, page.label(), subtitle);
+                y + ui::notice(ui, p, x, y, w, Level::Plain, "Coming in the next build step.", None)
+            }
         }
     }
 
@@ -155,7 +168,7 @@ impl App {
         let end_busy = self.busy_any(|j| matches!(j, Job::EndWaiting { id: None, .. }));
         let end = (g.waiting_for_tools > 0 && !end_busy).then_some(Act::EndAll);
         bx += ui.button(p, bx, y, "End all waiting runs", Kind::Secondary, end).w + 8.0;
-        ui.button(p, bx, y, "Go to the runs", Kind::Subtle, Some(Act::GoRuns));
+        ui.button(p, bx, y, "View activity", Kind::Subtle, Some(Act::GoRuns));
         y += button::HEIGHT + GAP;
 
         y += ui::heading(p, &pal, x, y, "Runs in progress");
@@ -283,9 +296,31 @@ impl App {
 
     // ---- Runs ----
 
-    fn runs_page(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32, focused: bool) -> f32 {
-        let mut y =
-            self.head(p, x, top, w, "Runs", "The runs in progress, read every few seconds. Never their content.");
+    fn activity_page(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32, focused: bool) -> f32 {
+        let subtitle = if self.activity_source == 0 {
+            "The runs in progress, read every few seconds. Never their content."
+        } else {
+            "Jobs reported by the Claude Workers bridge"
+        };
+        let y = self.head(p, x, top, w, "Activity", subtitle);
+        let tabs = ui.selector(p, x, y, &["Gateway runs", "Worker jobs"], self.activity_source, Act::ActivitySource);
+        let y = tabs.bottom() + 14.0;
+        if self.activity_source != 0 {
+            return y + ui::notice(
+                ui,
+                p,
+                x,
+                y,
+                w,
+                Level::Plain,
+                "Worker jobs appear here once the bridge is connected.",
+                None,
+            );
+        }
+        self.runs_page(ui, p, x, y, w, focused)
+    }
+
+    fn runs_page(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, mut y: f32, w: f32, focused: bool) -> f32 {
         let fw = 340.0_f32.min(w * 0.45);
         self.paint_field(ui, p, FieldId::RunsFilter, Rect::new(x, y, fw, button::HEIGHT), focused);
         let mut bx = x + fw + 12.0;

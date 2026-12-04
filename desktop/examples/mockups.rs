@@ -13,7 +13,7 @@ use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::theme::{Palette, DARK, LIGHT};
 use mdshared_ui::{glyph, overlay};
 use model_gateway_desktop::app::{Act, Page};
-use model_gateway_desktop::paint::{self, NAV_H, PAD, SIDEBAR_W, TITLE_H};
+use model_gateway_desktop::paint::{self, PAD, SIDEBAR_W, TITLE_H};
 use model_gateway_desktop::ui::{self, Cell, Col, Level, Ui};
 
 use Kind::{Primary, Secondary, Subtle};
@@ -46,7 +46,7 @@ struct Scene<'p, 'bmp> {
 }
 
 impl Scene<'_, '_> {
-    fn frame(&mut self, selected: &str) {
+    fn frame(&mut self, selected: Page) {
         self.p.fill(Rect::new(0.0, 0.0, W, H), self.pal.title);
         paint::title_bar(
             &mut self.ui,
@@ -55,48 +55,10 @@ impl Scene<'_, '_> {
             false,
             &[("Connected", Good), ("public OFF", Warn), ("runs 2 of 8", Plain), ("1 waiting for tools", Plain)],
         );
-        let pages: &[(&str, &[(&str, &str)])] = &[
-            (
-                "Monitor",
-                &[
-                    ("Overview", paint::page_icon(Page::Overview)),
-                    ("Activity", paint::page_icon(Page::Runs)),
-                    ("Log", paint::page_icon(Page::Log)),
-                ],
-            ),
-            (
-                "Gateway",
-                &[
-                    ("Keys", paint::page_icon(Page::Keys)),
-                    ("Usage", paint::page_icon(Page::Usage)),
-                    ("Limits", paint::page_icon(Page::Limits)),
-                    ("Access", paint::page_icon(Page::Access)),
-                ],
-            ),
-            (
-                "OpenCode",
-                &[
-                    ("Models & providers", glyph::SYSTEM),
-                    ("Agents", glyph::FUNCTIONS),
-                    ("Configuration", glyph::SLIDERS),
-                ],
-            ),
-            ("Claude Workers", &[("Workers", glyph::TASK), ("Bridge", glyph::LINK)]),
-            ("Application", &[("Settings", paint::page_icon(Page::Settings))]),
-        ];
-        let mut y = TITLE_H + 10.0;
-        for (group, items) in pages {
-            self.muted(22.0, y + 9.0, 174.0, group);
-            y += 21.0;
-            for (label, icon) in *items {
-                paint::nav_row(&mut self.ui, self.p, y, label, icon, *label == selected, None);
-                y += NAV_H;
-            }
-            y += 12.0;
-        }
         let find_y = H - 107.0;
-        paint::nav_row(&mut self.ui, self.p, find_y, "Find…", glyph::SEARCH, false, None);
-        self.muted(134.0, find_y + 17.0, 64.0, "Ctrl+K");
+        let rail = Rect::new(0.0, TITLE_H, SIDEBAR_W, find_y - TITLE_H);
+        paint::grouped_rail(&mut self.ui, self.p, rail, 0.0, selected);
+        paint::rail_find(&mut self.ui, self.p, find_y);
         paint::rail_status(&self.ui, self.p, H - 58.0, "Connected", Good, "192.168.1.3");
         paint::page_surface(&self.ui, self.p, Rect::new(SIDEBAR_W, TITLE_H, W - SIDEBAR_W, H - TITLE_H));
     }
@@ -928,15 +890,15 @@ enum Screen {
 impl Screen {
     fn paint(self, s: &mut Scene<'_, '_>) {
         s.frame(match self {
-            Self::Overview | Self::RouteResult => "Overview",
-            Self::Activity => "Activity",
-            Self::Keys => "Keys",
-            Self::Models | Self::ConnectModels | Self::ConnectReview => "Models & providers",
-            Self::Agents => "Agents",
-            Self::Configuration => "Configuration",
-            Self::Workers => "Workers",
-            Self::Bridge => "Bridge",
-            Self::Settings => "Settings",
+            Self::Overview | Self::RouteResult => Page::Overview,
+            Self::Activity => Page::Activity,
+            Self::Keys => Page::Keys,
+            Self::Models | Self::ConnectModels | Self::ConnectReview => Page::Models,
+            Self::Agents => Page::Agents,
+            Self::Configuration => Page::Configuration,
+            Self::Workers => Page::Workers,
+            Self::Bridge => Page::Bridge,
+            Self::Settings => Page::Settings,
         });
         match self {
             Self::Overview | Self::RouteResult => s.overview(),
