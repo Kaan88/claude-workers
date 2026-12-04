@@ -55,6 +55,39 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// No Codex run starts without the locked catalog: when Codex cannot give its own, the request
+/// fails and no `codex exec` is started. The catalog is asked for anew for each run.
+#[test]
+fn no_codex_run_starts_without_its_locked_catalog() {
+    let gateway = codex_gateway(plain(), &[]);
+    let body = json!({"model": CODEX_MODEL, "messages": [user("Say hello")]});
+    let catalogs = || std::fs::read_to_string(gateway.dir.join("catalogs.log")).unwrap_or_default().lines().count();
+
+    std::fs::write(gateway.dir.join("catalog-exit"), "2").unwrap();
+    let r = gateway.chat(None, &body);
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(r.json()["error"]["type"], "server_error");
+    wait_for("the refusal is logged", || gateway.log().contains("codex: no model catalog"));
+    std::fs::remove_file(gateway.dir.join("catalog-exit")).unwrap();
+
+    // What it printed is no catalog.
+    for bad in ["not json", "[]", r#"{"models": []}"#] {
+        std::fs::write(gateway.dir.join("catalog.json"), bad).unwrap();
+        assert_eq!(gateway.chat(None, &body).status, 500, "{bad}");
+    }
+    assert!(gateway.records().is_empty(), "no `codex exec` was started");
+    assert_eq!(catalogs(), 4);
+
+    std::fs::remove_file(gateway.dir.join("catalog.json")).unwrap();
+    for _ in 0..2 {
+        let v = gateway.chat(None, &body).json();
+        assert_eq!(v["choices"][0]["message"]["content"], "Hello from the fake Codex.");
+    }
+    assert_eq!(catalogs(), 6, "once for each run");
+    assert_eq!(gateway.wait_records(2).len(), 2);
+    gateway.assert_no_cli_left();
+}
+
 #[test]
 fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
     let gateway = codex_gateway(plain(), &["--effort", "low"]);
@@ -117,6 +150,14 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
         assert_eq!(after("-m"), [CODEX_MODEL]);
         assert!(set.contains(&"model_reasoning_effort=\"low\""));
         assert!(!set.iter().any(|v| v.starts_with("mcp_servers")), "no MCP server without tools");
+        // Codex's catalog as the run got it: no model in it has sub-agents or `apply_patch`.
+        let models = r["catalog"]["models"].as_array().expect("a catalog file");
+        assert_eq!(models.len(), 2);
+        for model in models {
+            assert!(model.get("multi_agent_version").is_none(), "{model}");
+            assert_eq!(model["apply_patch_tool_type"], Value::Null, "{model}");
+            assert!(model["context_window"].is_u64(), "the rest is kept: {model}");
+        }
         // Nothing of the request is an argument: the prompt came on standard input, the system
         // prompt (when there is one) in a file.
         assert!(!args.iter().any(|a| a.contains("Say hello") || a.contains("Be brief")));

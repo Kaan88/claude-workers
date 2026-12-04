@@ -34,8 +34,13 @@
 //! ```
 //!
 //! Each run writes what it saw (arguments, environment names, prompt, system prompt file, the
-//! image files it was given, the MCP secret, the results) to `$CODEX_HOME/run-<pid>.json` for
-//! the tests to check.
+//! model catalog file, the image files it was given, the MCP secret, the results) to
+//! `$CODEX_HOME/run-<pid>.json` for the tests to check.
+//!
+//! `debug models` prints a model catalog as codex-cli 0.173.0 does: `$CODEX_HOME/catalog.json`
+//! as it is when there is one, else a catalog whose models have a `multi_agent_version` and an
+//! `apply_patch_tool_type`. With `$CODEX_HOME/catalog-exit` it exits with the code written there
+//! instead. Each time it adds a line to `$CODEX_HOME/catalogs.log`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -60,6 +65,9 @@ fn main() -> ExitCode {
     let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) else {
         return ExitCode::from(3);
     };
+    if args == ["debug", "models"] {
+        return catalog(&home);
+    }
     // `exec -`: the prompt is standard input.
     if args.first().map(String::as_str) != Some("exec") || args.get(1).map(String::as_str) != Some("-") {
         return ExitCode::from(7);
@@ -102,6 +110,9 @@ fn main() -> ExitCode {
         "env": env,
         "prompt": prompt,
         "system": config(&args, "model_instructions_file").and_then(|p| std::fs::read_to_string(p).ok()),
+        "catalog": config(&args, "model_catalog_json")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok()),
         "images": images,
         "cwd_is_work": cwd.is_some() && cwd == work,
         "work_entries": work_entries,
@@ -251,6 +262,29 @@ fn main() -> ExitCode {
     // The whole turn's usage, the cached tokens counted inside the input as Codex does.
     line(json!({"type": "turn.completed", "usage": {"input_tokens": 3420, "cached_input_tokens": 3400,
         "cache_write_input_tokens": 0, "output_tokens": 9, "reasoning_output_tokens": 4}}));
+    ExitCode::SUCCESS
+}
+
+/// `codex debug models`.
+fn catalog(home: &Path) -> ExitCode {
+    let mut log = std::fs::read_to_string(home.join("catalogs.log")).unwrap_or_default();
+    log.push_str("debug models\n");
+    let _ = std::fs::write(home.join("catalogs.log"), log);
+    if let Ok(code) = std::fs::read_to_string(home.join("catalog-exit")) {
+        return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
+    }
+    let text = std::fs::read_to_string(home.join("catalog.json")).unwrap_or_else(|_| {
+        json!({"models": [
+            {"slug": "gpt-6.2-sol", "context_window": 500000, "multi_agent_version": "v2",
+                "apply_patch_tool_type": "freeform"},
+            {"slug": "gpt-6-luna", "context_window": 272000, "multi_agent_version": "v2",
+                "apply_patch_tool_type": "freeform"},
+        ]})
+        .to_string()
+    });
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
     ExitCode::SUCCESS
 }
 

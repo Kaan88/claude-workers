@@ -1269,6 +1269,21 @@ how), and do not offer a Codex model to anyone you would not let try.
   `view_image`, `hooks`, `skill_search`, `tool_suggest`, `browser_use`, `browser_use_external`,
   `computer_use`, `in_app_browser` and `workspace_dependencies`. A unit test
   (`arguments_keep_every_safety_switch`, src/codex.rs) pins every one of them;
+- it gets a model catalog of the gateway's (`-c model_catalog_json="<file in the run's private
+  directory>"`) in the place of its own: what `codex debug models` prints, asked anew for each
+  run with the run's environment, with `multi_agent_version` taken out of every model and
+  `apply_patch_tool_type` set to null. From codex-cli 0.173.0 a model whose entry says
+  `multi_agent_version: "v2"` (every GPT-6 model) is given the `collaboration` tools
+  (`spawn_agent`, `wait_agent`, `followup_task`, ...) and a developer message that makes it "the
+  primary agent in a team of agents", whatever `--disable multi_agent` says, and sub-agents
+  started that way work: asked to, `gpt-6.2-sol` started a `gpt-6-luna` agent inside Codex and
+  passed on its answer. In OpenCode that looked like this: asked to have another model review a
+  change, the model said that model was reviewing it, and the sub-agent's tool calls reached
+  OpenCode as the model's own; OpenCode's own `subagent` tool was never called. With the
+  gateway's catalog the model has neither, and says it has no way to start a sub-agent. A
+  model the catalog does not name gets Codex's fallback, which has neither either. When Codex
+  cannot give its catalog the run is refused (500, or 502 when Codex cannot be started at all)
+  and `codex: no model catalog (...)` is logged;
 - your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are not read
   (`--ignore-user-config`, `--ignore-rules`), and no session file is kept (`--ephemeral`). The
   login is still read from `CODEX_HOME` (default `~/.codex`);
@@ -1288,7 +1303,17 @@ how), and do not offer a Codex model to anyone you would not let try.
 - `code_mode_host` is left on, and has to be: every current model reaches all its tools, the
   gateway's included, through it, and with it off every tool call failed.
 
-What the model still had, by its own list through the gateway: `functions.exec` (a JavaScript
+What the model is given, as `codex debug prompt-input` with the same switches and catalog
+shows it (codex-cli 0.173.0, `gpt-6.2-sol`, Linux): `exec` (the JavaScript sandbox the
+client's tools are called from), `wait`, `request_user_input`, `request_user_input_async` and
+`send_message_to_user_async`; no `collaboration` namespace, no `apply_patch`, no shell. To
+repeat the check after updating Codex, run `codex debug prompt-input` with the arguments of
+`codex::arguments` (the `-c` and `--disable` ones, and `-c model_catalog_json=` naming a catalog
+locked as above) and look for `collaboration`, `spawn_agent`, `multi_agent_role`,
+`apply_patch` and any tool that reaches the shell, the disk or the network.
+
+What the model had with codex-cli 0.170.0, before the catalog, by its own list through the
+gateway: `functions.exec` (a JavaScript
 sandbox), `functions.wait`, `functions.request_user_input_async`,
 `functions.send_message_to_user_async`, `apply_patch`, `clock__curr_time`,
 `image_gen__imagegen`, the three MCP resource tools and six `collaboration.*` tools. Asked in a
