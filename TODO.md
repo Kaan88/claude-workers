@@ -5,14 +5,11 @@
 Settings that decide what Codex workers can do, editable in the UI instead of by hand in `~/.codex/config.toml`
 or in claude-flash-bridge's `server.mjs`.
 
-- **Network for read-only jobs.** The workers server starts a read-only Codex job with
-  `sandbox_mode="read-only"` and `approval_policy="never"` (`server.mjs`, the `if (codex)` block in the job
-  runner), so the job has no network: `gh`, `git fetch` and web lookups fail. Add a per-worker switch
-  (e.g. `"network": true` in `workers.json`) that adds `-c sandbox_read_only.network_access=true` or the
-  equivalent Codex accepts, and show it on the worker's page.
-- **Network for edit jobs.** Edit jobs run `workspace-write` with `approvals_reviewer="auto_review"`: network use
-  goes to Codex's automatic reviewer and may be refused. Offer `[sandbox_workspace_write] network_access = true`
-  as a switch (global, or per worker via `-c`).
+- **Network switch per Codex worker.** Built in claude-flash-bridge (76067dd): `"network": true` in `workers.json`
+  runs the worker's read-only jobs in Codex's write sandbox with network on (Codex has no network setting for its
+  read-only sandbox), and edit jobs always get network. Network jobs get gh's token as GH_TOKEN and git set to
+  OpenSSL + gh credentials, because Codex's Windows sandbox user sees neither. The UI needs: a switch on the
+  worker's page, saying read-only is then only an instruction and the job can use the user's GitHub account.
 - **Show the Codex sign-in** (`codex login status`: ChatGPT or API key) with Sign in / Sign out buttons; workers
   always use whatever account Codex on this PC is signed in to.
 - **Show and edit the rest of the sandbox settings** that matter for workers: `[windows] sandbox`, trusted
