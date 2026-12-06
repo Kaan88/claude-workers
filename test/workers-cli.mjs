@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const root = mkdtempSync(join(tmpdir(), "workers-cli-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+const cli = fileURLToPath(new URL("../workers.mjs", import.meta.url));
+const fixture = new URL("./fake-opencode.mjs", import.meta.url);
+const tty = join(root, "tty.mjs");
+writeFileSync(tty, 'if (process.argv[1]?.endsWith("workers.mjs")) {\n' +
+  '  Object.defineProperty(process.stdin, "isTTY", { value: true });\n' +
+  '  Object.defineProperty(process.stdout, "isTTY", { value: true });\n}\n');
+const exe = {};
+for (const name of ["opencode", "codex"]) {
+  exe[name] = join(root, name + (process.platform === "win32" ? ".exe" : ""));
+  try { linkSync(process.execPath, exe[name]); } catch { copyFileSync(process.execPath, exe[name]); }
+}
+const execute = promisify(execFile);
+
+function profile() {
+  const home = mkdtempSync(join(root, "home-"));
+  const file = join(home, "workers.json");
+  const fake = join(home, "fake");
+  mkdirSync(fake);
+  const env = {
+    ...process.env,
+    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, CODEX_HOME: join(home, "codex"),
+    WORKERS_HOME: join(home, "bridge"), WORKERS_STATE_DIR: join(home, "state"),
+    WORKERS_FILE: file, WORKERS_CLAUDE_FILE: join(home, "claude-workers.json"),
+    WORKERS_OPENCODE_AGENT: "deepseek-flash",
+    WORKERS_ALLOW_ANY: "", WORKERS_INSIDE_WORKER: "", WORKERS_CLAUDE: "0", WORKERS_CODEX: "",
+    OPENCODE_EXE: exe.opencode, CODEX_EXE: exe.codex, OPENCODE_CONFIG_DIR: join(home, "opencode"),
+    OPENCODE_SERVICE_FILE: join(home, "no-service.json"), WORKERS_ADD_WORKER: "",
+    NODE_OPTIONS: "--import " + fixture.href, FAKE_DIR: fake,
+  };
+  delete env.OPENCODE_DB;
+  delete env.WORKERS_OPENCODE_CONFIG_DIR;
+  return {
+    file, fake, env,
+    cli: (...args) => execute(process.execPath, [cli, ...args], { cwd: home, env, timeout: 20000 }).then(r => r.stdout),
+    write: raw => writeFileSync(file, JSON.stringify(raw)),
+    read: () => JSON.parse(readFileSync(file, "utf8")),
+  };
+}
+
+function guide(p, args, input) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    env: { ...p.env, NODE_OPTIONS: p.env.NODE_OPTIONS + " --import " + pathToFileURL(tty).href },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let content = "", rest = "", errors = "", sent = 0;
+  child.stdin.on("error", () => {});
+  child.stdout.setEncoding("utf8").on("data", text => {
+    content += text;
+    rest += text;
+    const next = input[sent];
+    const end = next && rest.indexOf(next[0]);
+    if (next && end >= 0) {
+      rest = rest.slice(end + next[0].length);
+      child.stdin.write(next[1] + "\n");
+      sent++;
+    }
+  });
+  child.stderr.setEncoding("utf8").on("data", text => { errors += text; });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(Error("Guide stopped before " + input[sent]?.[0] + "\n" + content + "\n" + errors));
+    }, 20000);
+    child.once("error", error => { clearTimeout(timer); reject(error); });
+    child.once("close", code => {
+      clearTimeout(timer);
+      if (code || sent !== input.length) reject(Error("Guide failed (" + code + ")\n" + content + "\n" + errors));
+      else resolve(content);
+    });
+  });
+}
+
+test("list, add, default and remove preserve caller-owned data and serialize concurrent edits", async () => {
+  const p = profile();
+  p.write({ favorite: { anything: ["kept"] }, default: "old", workers: {
+    old: { runs: "claude", model: "haiku", ownField: "kept" },
+    disabled: { runs: "codex", disabled: true },
+  } });
+  assert.match(await p.cli("list"), /old \(default\).*Claude Code.*haiku/);
+  assert.match(await p.cli("list"), /disabled\s+disabled/);
+  await Promise.all([
+    p.cli("add", "model-gateway-review", "--runs", "opencode", "--agent", "deepseek-flash", "--model", "home-gateway/sonnet"),
+    p.cli("add", "local-codex", "--runs", "codex", "--model", "gpt-test", "--effort", "high", "--read-only", "--network"),
+  ]);
+  assert.equal(p.read().workers["model-gateway-review"].model, "home-gateway/sonnet");
+  assert.deepEqual(p.read().workers["local-codex"], { runs: "codex", model: "gpt-test", effort: "high", network: true, readOnly: true });
+  assert.deepEqual(p.read().favorite, { anything: ["kept"] });
+  assert.equal(p.read().workers.old.ownField, "kept");
+  assert.match(readFileSync(p.file, "utf8"), /\n  "workers": \{\n/);
+  await assert.rejects(p.cli("default", "disabled"), { stderr: /enabled, valid/ });
+  await p.cli("default", "local-codex");
+  assert.equal(p.read().default, "local-codex");
+  await p.cli("remove", "local-codex");
+  assert.ok(!Object.hasOwn(p.read(), "default"));
+  assert.match(await p.cli("list"), /model-gateway-review \(default\)/);
+});
+
+test("invalid definitions and malformed files leave the saved configuration alone", async () => {
+  const p = profile();
+  for (const [args, error] of [
+    [["m", "--runs", "claude", "--model", "bad-alias"], /Invalid model/],
+    [["m", "--runs", "codex", "--effort", "turbo"], /Invalid effort/],
+    [["m", "--runs", "opencode"], /require --agent/],
+    [["m", "--runs", "opencode", "--agent=-a"], /may not begin with a dash/],
+    [["m", "--runs", "claude", "--network"], /Invalid network/],
+  ]) await assert.rejects(p.cli("add", ...args), { stderr: error });
+  assert.ok(!existsSync(p.file));
+  writeFileSync(p.file, '{"workers":');
+  await assert.rejects(p.cli("add", "m", "--runs", "claude"), { stderr: /Invalid JSON/ });
+  assert.equal(readFileSync(p.file, "utf8"), '{"workers":');
+});
+
+test("first edit carries forward the implicit default and legacy workers; setup stays quiet on pipes", async () => {
+  const p = profile();
+  writeFileSync(p.env.WORKERS_CLAUDE_FILE, JSON.stringify({ workers: { legacy: { model: "opus", ownField: 42 } } }));
+  p.env.WORKERS_ADD_WORKER = "1";
+  assert.equal(await p.cli("add", "--offer"), "");
+  assert.ok(!existsSync(p.file));
+  assert.match(await p.cli("list"), /deepseek-flash \(default\)/);
+  await p.cli("add", "cc", "--runs", "claude", "--model", "haiku");
+  assert.equal(p.read().workers["deepseek-flash"].agent, "deepseek-flash");
+  assert.deepEqual(p.read().workers.legacy, { model: "opus", ownField: 42, runs: "claude" });
+  await assert.rejects(p.cli("add", "cc", "--runs", "codex"), { stderr: /already exists/ });
+});
+
+test("terminal setup can be skipped and discovers OpenCode agents and models", async () => {
+  const p = profile();
+  await guide(p, ["add", "--offer"], [["Add a Claude Workers worker now?", "n"]]);
+  assert.ok(!existsSync(p.file));
+  p.write({ magicContextInJobs: true, workers: {} });
+  const output = await guide(p, ["add", "--offer"], [
+    ["Add a Claude Workers worker now?", "y"], ["Backend (number or name):", "1"],
+    ["Worker name:", "review"], ["OpenCode agent", "deepseek-flash"],
+    ["Model override", "fake/model"], ["Effort (Enter", "high"],
+    ["Description for Claude", "Code review"], ["Allow only read-only jobs?", "y"],
+    ["Make it the default worker?", "y"],
+  ]);
+  assert.match(output, /\d+\. deepseek-flash/);
+  assert.match(output, /\d+\. fake\/model/);
+  assert.equal(p.read().default, "review");
+  assert.match(await p.cli("test", "review"), /review answered PONG/);
+  assert.match(readFileSync(join(p.fake, "run.log"), "utf8"), /"--agent","deepseek-flash"/);
+  await guide(p, ["add", "--offer"], []);
+  p.env.WORKERS_ADD_WORKER = "1";
+  await guide(p, ["add", "--offer"], [["Add a Claude Workers worker now?", "n"]]);
+});
+
+test("the Codex picker follows model pages, and the test uses the named runtime", async () => {
+  const p = profile();
+  const output = await guide(p, ["add", "cx"], [
+    ["Backend (number or name):", "codex"], ["Model (Enter", "gpt-page-two"],
+    ["Effort (Enter", "high"], ["Description for Claude", ""], ["Allow only read-only jobs?", "y"],
+    ["Enable network and GitHub sign-in", "n"], ["Make it the default worker?", "n"],
+  ]);
+  assert.match(output, /\d+\. gpt-test/);
+  assert.match(output, /\d+\. gpt-page-two/);
+  assert.match(await p.cli("test", "cx"), /cx answered PONG/);
+  const entry = JSON.parse(readFileSync(join(p.fake, "codex.log"), "utf8").trim());
+  assert.match(entry.argv.join(" "), /sandbox_mode="read-only"/);
+  assert.ok(entry.argv.includes("gpt-page-two"));
+  assert.match(entry.prompt, /Reply with exactly: PONG/);
+  await p.cli("add", "broken", "--runs", "codex", "--model", "exit-early");
+  await assert.rejects(p.cli("test", "broken"), { stderr: /codex exited 1/i });
+  await assert.rejects(p.cli("test", "missing"), { stderr: /unknown worker "missing"/ });
+});
+
+test("the Claude picker offers the bridge's aliases", async () => {
+  const p = profile();
+  p.env.WORKERS_CLAUDE = "";
+  p.env.CLAUDE_EXE = process.execPath;
+  const output = await guide(p, ["add", "cc"], [
+    ["Backend (number or name):", "claude"], ["Claude model", "3"],
+    ["Effort (Enter", "medium"], ["Description for Claude", ""], ["Allow only read-only jobs?", "n"],
+    ["Make it the default worker?", "y"],
+  ]);
+  for (const alias of ["fable", "opus", "sonnet", "haiku"]) assert.ok(output.includes(". " + alias), output);
+  assert.deepEqual(p.read().workers.cc, { runs: "claude", model: "sonnet", effort: "medium" });
+  assert.equal(p.read().default, "cc");
+});

@@ -17,10 +17,6 @@ say() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN  %s\033[0m\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 export PATH="$HOME/.local/bin:$PATH"
-# piped into bash, stdin is the script: interactive prompts read the terminal instead
-TTY=/dev/tty
-[ -r "$TTY" ] || TTY=/dev/stdin
-
 # 1. Node.js
 if ! have node; then
   if have brew; then say "Installing Node.js"; brew install node
@@ -118,4 +114,14 @@ fi
 # 5. Registration, sign-in and smoke test against the worker's actual profile.
 say "Registering the bridge"
 [ -f "$DIR/install.mjs" ] || { echo "$DIR has no install.mjs (an old copy?); register it by hand or delete the folder and run this again." >&2; exit 1; }
-cd "$DIR" && node install.mjs --signin <"$TTY"
+cd "$DIR"
+# Piped setup still uses the controlling terminal for the interactive sign-in and picker.
+if [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+  node install.mjs --signin </dev/tty
+  if [ -f workers.mjs ]; then
+    node workers.mjs add --offer </dev/tty ||
+      warn "Worker setup did not finish. Run node workers.mjs add from $DIR to try again."
+  fi
+else
+  node install.mjs </dev/null
+fi

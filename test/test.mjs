@@ -921,7 +921,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.0.0");
+  assert.equal((await t.start()).serverInfo.version, "4.1.0");
   t.stop();
 });
 

@@ -63,9 +63,9 @@ function replace(tmp, file) {
     }
   }
 }
-export const atomic = (file, value) => {
+export const atomic = (file, value, space) => {
   const tmp = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value) + "\n", { mode: 0o600 });
+  writeFileSync(tmp, JSON.stringify(value, null, space) + "\n", { mode: 0o600 });
   replace(tmp, file);
 };
 const magic = "@cortexkit/opencode-magic-context";
@@ -209,10 +209,10 @@ async function listener(address) {
   await new Promise((ok, fail) => server.once("error", fail).listen({ ...address, exclusive: true }, ok));
   return server;
 }
-async function locked(action) {
+async function locked(action, dir = join(root, "admission")) {
   // Lamport's bakery: per-acquisition, never-reused filenames avoid stealing
   // a successor's lock. Publish choosing (0), then (ticket, unique name).
-  const dir = join(root,"admission"), id = randomUUID(), file = join(dir,id);
+  const id = randomUUID(), file = join(dir,id);
   mkdirSync(dir,{recursive:true,mode:0o700});
   const self = {pid:process.pid,birth:await selfBirth(), ticket:0};
   const peers = async () => {
@@ -240,6 +240,7 @@ async function locked(action) {
   } finally { rmSync(file,{force:true}); }
 }
 const selfBirth = memo(() => birth(process.pid));
+export const editWorkers = action => locked(action, workerFile + ".locks");
 async function healthy(svc, timeout=1500) {
   try { return (await api(svc, "/api/info", { timeout })).pid === svc.pid; } catch { return false; }
 }

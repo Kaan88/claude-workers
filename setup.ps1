@@ -102,7 +102,7 @@ function Install-BundledBridge {
 
         $required = @(
             'bridge-auth.mjs', 'install.mjs', 'job-service.mjs', 'migrate.mjs',
-            'process-identity.mjs', 'server.mjs', 'supervisor.mjs', 'setup.ps1', 'setup.sh'
+            'process-identity.mjs', 'server.mjs', 'supervisor.mjs', 'worker-config.mjs', 'workers.mjs', 'setup.ps1', 'setup.sh'
         )
         $bundledVersion = Bridge-Version (Join-Path $source 'server.mjs')
         if (!$bundledVersion) { throw 'The bundled bridge has no readable version.' }
@@ -292,5 +292,14 @@ if (Test-Path (Join-Path $Dir "server.mjs")) {
 # 6. Registration, sign-in and smoke test against the worker's actual profile.
 Say "Registering the bridge"
 if (-not (Test-Path (Join-Path $Dir "install.mjs"))) { throw "$Dir has no install.mjs (an old copy?); register it by hand or delete the folder and run this again." }
+$interactive = [Environment]::UserInteractive -and
+    -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and
+    -not ([Environment]::GetCommandLineArgs() -match '^[-/]non')
 Push-Location $Dir
-try { node install.mjs --signin } finally { Pop-Location }
+try {
+    if ($interactive) { node install.mjs --signin } else { node install.mjs }
+    if ($LASTEXITCODE -eq 0 -and $interactive -and (Test-Path -LiteralPath 'workers.mjs' -PathType Leaf)) {
+        node workers.mjs add --offer
+        if ($LASTEXITCODE -ne 0) { Warn 'Worker setup did not finish. Run node workers.mjs add from the bridge folder to try again.' }
+    }
+} finally { Pop-Location }

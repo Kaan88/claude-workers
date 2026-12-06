@@ -43,6 +43,21 @@ if (/^opencode(\.exe)?$/i.test(basename(process.execPath))) {
 if (/^codex(\.exe)?$/i.test(basename(process.execPath))) {
   const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
   const argv = [basename(process.argv[1] || ""), ...process.argv.slice(2)];
+  if (argv[0] === "app-server") {
+    const { createInterface } = await import("node:readline");
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialize") out({ id, result: {} });
+      if (method === "model/list") {
+        const model = params.cursor ? "gpt-page-two" : "gpt-test";
+        out({ id, result: {
+          data: [{ model, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+          nextCursor: params.cursor ? null : "next",
+        } });
+      }
+    }
+    process.exit(0);
+  }
   if (argv.includes("exit-early")) process.exit(1);
   let prompt = "";
   for await (const d of process.stdin) prompt += d;
@@ -115,7 +130,7 @@ if (/^codex(\.exe)?$/i.test(basename(process.execPath))) {
     await new Promise((r) => process.stdout.write("", r));
     process.exit(1);
   }
-  out({ type: "item.completed", item: { id: "item_4", type: "agent_message", text: "CODEX PONG" } });
+  out({ type: "item.completed", item: { id: "item_4", type: "agent_message", text: prompt.includes("Reply with exactly: PONG") ? "PONG" : "CODEX PONG" } });
   out({ type: "turn.completed", usage: { input_tokens: 100, output_tokens: 5, reasoning_output_tokens: 2 } });
   await new Promise((r) => process.stdout.write("", r));
   process.exit(0);

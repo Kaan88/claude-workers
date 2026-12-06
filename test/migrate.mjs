@@ -124,11 +124,11 @@ await test("the name table: tools with and without the server, other servers lef
   assert.equal(repath(`${from.replaceAll("\\", "/")}/x`, pairs), `${to.replaceAll("\\", "/")}/x`);
 });
 
-await test("the server's files hold no old name, and the README's table is the migration's table", () => {
+await test("the server's files hold no old name, and the bridge reference table is the migration's table", () => {
   const root = new URL("../", import.meta.url);
   const text = (name) => readFileSync(new URL(name, root), "utf8");
   const old = new RegExp(`\\b(${[...Object.keys(VARIABLES), ...Object.keys(TOOLS)].join("|")})\\b|mcp__opencode|BRIDGE_|opencode-agent|claude-flash-bridge`);
-  for (const file of ["server.mjs", "job-service.mjs", "process-identity.mjs", "bridge-auth.mjs", "supervisor.mjs"]) {
+  for (const file of ["server.mjs", "job-service.mjs", "process-identity.mjs", "bridge-auth.mjs", "supervisor.mjs", "worker-config.mjs"]) {
     const lines = text(file).split("\n");
     lines.forEach((line, i) => assert.doesNotMatch(line, old, `${file}:${i + 1}`));
     // the one mention of the old settings folder is the notice in job-service.mjs, which only looks whether it is there
@@ -138,9 +138,9 @@ await test("the server's files hold no old name, and the README's table is the m
     for (const [name] of text(file).matchAll(/\bWORKERS_[A-Z_]+\b/g))
       assert.ok(Object.values(VARIABLES).includes(name) || name === "WORKERS_PROVIDER_", `${file}: ${name} is not in the table`);
   }
-  const readme = text("README.md");
-  for (const [from, to] of Object.entries(VARIABLES)) assert.ok(readme.includes(`| \`${from}\` | \`${to}\` |`), `README: ${from} -> ${to}`);
-  for (const [from, to] of Object.entries(TOOLS)) assert.ok(readme.includes(`\`${from}\``) && readme.includes(`\`mcp__workers__${to}\``), `README: ${from}`);
+  const guide = text("docs/bridge.md");
+  for (const [from, to] of Object.entries(VARIABLES)) assert.ok(guide.includes(`| \`${from}\` | \`${to}\` |`), `docs/bridge.md: ${from} -> ${to}`);
+  for (const [from, to] of Object.entries(TOOLS)) assert.ok(guide.includes(`\`${from}\``) && guide.includes(`\`mcp__workers__${to}\``), `docs/bridge.md: ${from}`);
 });
 
 const full = oldInstallation("full");

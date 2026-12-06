@@ -39,6 +39,8 @@ Claude sees them as `mcp__workers__run`, `mcp__workers__result`, `mcp__workers__
 
 ### Workers
 
+Use the [configuration guide](configuration.md) to add, list, or test workers in a terminal and look up every field.
+
 ```json
 {
   "default": "deepseek-flash",
@@ -533,6 +535,8 @@ that started it: name the worker), and Studio's window state, which belonged to 
 limits, the stats line) and then drives the server over MCP stdio against `test/fake-opencode.mjs`, a stand-in
 for the `opencode` and `codex` executables, so no model is called. Run it on a machine that is not busy: several
 tests time the start of the worker service.
+
+Run `node --test test/workers-cli.mjs` for terminal configuration and test-job coverage with fake runtimes.
 
 ## The working-mode prompt
 

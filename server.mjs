@@ -17,6 +17,8 @@ import * as profile from "./job-service.mjs";
 import { alive, ancestors, birth, instanceAlive, ownsPort, sameBirth } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
+import { CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
+export { readWorker } from "./worker-config.mjs";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
@@ -35,9 +37,8 @@ function findClaude() {
 }
 const CLAUDE_EXE = findClaude();
 const CLAUDE_PROVIDER = "claude-code";
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const CLAUDE_MODELS = CLAUDE_EXE
-  ? ["fable", "opus", "sonnet", "haiku"].map((id) => ({ ref: `${CLAUDE_PROVIDER}/${id}`, provider: CLAUDE_PROVIDER, id, efforts: CLAUDE_EFFORTS, free: false, local: false }))
+  ? CLAUDE_ALIASES.map((id) => ({ ref: `${CLAUDE_PROVIDER}/${id}`, provider: CLAUDE_PROVIDER, id, efforts: CLAUDE_EFFORTS, free: false, local: false }))
   : [];
 // Claude and Codex sessions are UUIDs, OpenCode's start with "ses_": a session alone says whether OpenCode or one
 // of the two CLIs continues it (which of the two, the job that started it remembers).
@@ -56,17 +57,14 @@ function findCodex() {
 }
 const CODEX_EXE = findCodex();
 const CODEX_PROVIDER = "codex";
-const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
-const CODEX_MODEL = /^[A-Za-z0-9][\w.:-]*$/;
 // Where Codex keeps what it is signed in to, its sessions and the images it generates.
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
-const DEFAULT_AGENT = process.env.WORKERS_OPENCODE_AGENT || "deepseek-flash";
 
 // ---- workers: the one list of what a caller may run ----
 // A caller (Claude) sees and can run only the workers the user set up, each picked by name with `worker`. A worker
 // runs an OpenCode agent, Claude Code itself, or the Codex CLI ({ "runs": "codex", "model": "gpt-6.2-sol" }). The list is ~/.config/claude-workers/workers.json
-// (WORKERS_FILE), edited on the Model Gateway app's Workers page:
+// (WORKERS_FILE), edited with workers.mjs or on the Claude Workers app's Workers page:
 // { "default": "deepseek-flash", "workers": {
 //     "deepseek-flash": { "runs": "opencode", "agent": "deepseek-flash", "effort": "high", "description": "…" },
 //     "cc-reviewer":    { "runs": "claude", "model": "opus", "effort": "high", "readOnly": true, "instructions": "…" } } }
@@ -76,9 +74,6 @@ const DEFAULT_AGENT = process.env.WORKERS_OPENCODE_AGENT || "deepseek-flash";
 // any OpenCode agent or model can be asked for with `agent` and `model`.
 const ALLOW_ANY = process.env.WORKERS_ALLOW_ANY === "1";
 const WORKERS_FILE = profile.workerFile;
-const LEGACY_WORKERS_FILE = process.env.WORKERS_CLAUDE_FILE || join(homedir(), ".claude", "claude-workers.json");
-const CLAUDE_ALIASES = ["fable", "opus", "sonnet", "haiku"];
-const WORKER_NAME = /^[A-Za-z0-9][\w.-]*$/;
 const mtimeOf = (file) => {
   try {
     return statSync(file).mtimeMs;
@@ -86,55 +81,19 @@ const mtimeOf = (file) => {
     return 0;
   }
 };
-// One entry of a workers file as the bridge uses it, or null when it is switched off or incomplete.
-export function readWorker(name, w, legacy = false) {
-  if (!WORKER_NAME.test(name) || !w || typeof w !== "object" || w.disabled) return null;
-  const runs = legacy ? "claude" : w.runs;
-  const base = { name, runs, readOnly: !!w.readOnly, description: String(w.description || "").slice(0, 200) };
-  if (runs === "claude")
-    return { ...base, model: CLAUDE_ALIASES.includes(w.model) ? w.model : "sonnet", effort: CLAUDE_EFFORTS.includes(w.effort) ? w.effort : "", instructions: String(w.instructions || "") };
-  // no `model`: the one Codex's own config names
-  if (runs === "codex")
-    return { ...base, model: typeof w.model === "string" && CODEX_MODEL.test(w.model) ? w.model : "", effort: CODEX_EFFORTS.includes(w.effort) ? w.effort : "", instructions: String(w.instructions || ""), network: w.network === true };
-  if (runs !== "opencode" || typeof w.agent !== "string" || !w.agent) return null;
-  return { ...base, agent: w.agent, model: typeof w.model === "string" ? w.model.replace(/#.*$/, "") : "", effort: typeof w.effort === "string" ? w.effort : "" };
-}
-let workersCache = { key: "", list: {}, def: "", accounts: [], use: "same", magic: false };
+let workersCache = { key: "", ...workerSettings({}) };
 function workerSet() {
   const mtime = mtimeOf(WORKERS_FILE);
   const legacy = mtime ? 0 : mtimeOf(LEGACY_WORKERS_FILE);
   const key = `${mtime}:${legacy}`;
   if (key === workersCache.key) return workersCache;
-  let list = {};
-  let def = "";
-  let accounts = [];
-  let use = "same";
-  let magic = false;
   try {
-    if (mtime) {
-      const raw = JSON.parse(readFileSync(WORKERS_FILE, "utf8"));
-      accounts = Array.isArray(raw.claudeAccounts) ? raw.claudeAccounts.filter((d) => typeof d === "string" && d) : [];
-      use = typeof raw.claudeWorkersUse === "string" && raw.claudeWorkersUse ? raw.claudeWorkersUse : "same";
-      magic = raw.magicContextInJobs === true;
-      for (const [name, w] of Object.entries(raw.workers || {})) {
-        const entry = readWorker(name, w);
-        if (entry) list[name] = entry;
-      }
-      def = typeof raw.default === "string" && list[raw.default] ? raw.default : "";
-    } else {
-      list[DEFAULT_AGENT] = { name: DEFAULT_AGENT, runs: "opencode", agent: DEFAULT_AGENT, model: "", effort: "", readOnly: false, description: "" };
-      if (legacy)
-        for (const [name, w] of Object.entries(JSON.parse(readFileSync(LEGACY_WORKERS_FILE, "utf8")).workers || {})) {
-          const entry = name === DEFAULT_AGENT ? null : readWorker(name, w, true);
-          if (entry) list[name] = entry;
-        }
-    }
-    // no default named: the first OpenCode worker (work that leaves the Claude plan alone), else the first one
-    def ||= Object.values(list).find((w) => w.runs === "opencode")?.name || Object.keys(list)[0] || "";
+    const raw = mtime ? JSON.parse(readFileSync(WORKERS_FILE, "utf8")) : implicitWorkers();
+    workersCache = { key, ...workerSettings(raw) };
   } catch {
-    ({ list, def, accounts, use, magic } = workersCache); // half-written or invalid: keep the last good list
+    // Keep the last good list while a hand-edited file is invalid.
+    workersCache = { ...workersCache, key };
   }
-  workersCache = { key, list, def, accounts, use, magic };
   return workersCache;
 }
 // The Claude Code workers alone, by name (what `agent` could name before there was one list).
@@ -1103,7 +1062,7 @@ function previousSession(session, exclude) {
 // is the only way in.
 function useWorker(a) {
   const { list, def } = workerSet();
-  const offer = `Workers: ${Object.keys(list).join(", ") || "(none set up; add one in the Model Gateway app)"}`;
+  const offer = `Workers: ${Object.keys(list).join(", ") || "(none set up; run node workers.mjs add or use the Claude Workers app)"}`;
   let name = a.worker;
   if (name !== undefined && !list[name]) return `unknown worker "${name}". ${offer}`;
   if (name === undefined && a.agent && list[a.agent]) name = a.agent;
@@ -2533,7 +2492,7 @@ const send = (msg) => {
 // What this client offers, kept for `list` and in clients.jsonl: whether a client can take a long job as an
 // MCP task (the io.modelcontextprotocol/tasks extension) is known only from what it sends.
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
-const VERSION = "4.0.0";
+const VERSION = "4.1.0";
 
 // ---- MCP tasks (WORKERS_TASKS=1) ----
 // With protocol 2026-07-28 and the tasks extension a client takes a long job as a task: `run` returns at
@@ -2595,6 +2554,51 @@ function noteClient(method, params) {
     writeFileSync(join(STATE_DIR, "clients.jsonl"), `${JSON.stringify(line)}\n`, { flag: "a" });
   } catch {
     // a record only
+  }
+}
+
+// The CLI uses the same backend catalog and command discovery as MCP.
+export async function workerChoices(kind) {
+  if (kind === "claude") return { models: CLAUDE_MODELS.map((m) => ({ id: m.id, efforts: m.efforts })) };
+  if (kind === "codex") return { exe: CODEX_EXE, env: codexEnv(process.cwd()) };
+  const migration = profile.unmigrated();
+  if (migration) throw Error(migration);
+  const { agents, models } = await fetchCatalog();
+  return { agents, models: models.filter((m) => !offReason(m.ref)) };
+}
+
+async function runProblem(a, named = !ALLOW_ANY) {
+  const old = profile.unmigrated();
+  if (old) return old;
+  const wrong = checkArgs(a);
+  if (wrong) return wrong;
+  const by = await workerAbove();
+  if (by) return NESTED(by);
+  if (named) {
+    const refused = useWorker(a);
+    if (refused) return refused;
+  }
+  const bad = await validate(a);
+  return bad && a._w ? `worker "${a._w.name}": ${bad}` : bad;
+}
+
+export async function testWorker(name) {
+  const a = {
+    worker: name, label: "worker test",
+    prompt: "Reply with exactly: PONG. Do not use tools or change any files.",
+    allow_edits: false, timeout_seconds: 60, idle_seconds: 45,
+  };
+  const bad = await runProblem(a, true);
+  if (bad) throw Error(bad);
+  const id = startJob(a);
+  const job = jobs.get(id);
+  const cancel = () => { void cancelJob(id).catch(() => {}); };
+  process.once("SIGINT", cancel);
+  try {
+    await job.promise;
+    return job.state;
+  } finally {
+    process.off("SIGINT", cancel);
   }
 }
 
@@ -2672,18 +2676,8 @@ async function handle(msg) {
     const reply = (text, isError = false) => out({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError } });
     const a = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
     if (params?.name === "run") {
-      const old = profile.unmigrated();
-      if (old) return reply(old, true);
-      const wrong = checkArgs(a);
-      if (wrong) return reply(wrong, true);
-      const by = await workerAbove();
-      if (by) return reply(NESTED(by), true);
-      if (!ALLOW_ANY) {
-        const refused = useWorker(a);
-        if (refused) return reply(refused, true);
-      }
-      const bad = await validate(a);
-      if (bad) return reply(a._w ? `worker "${a._w.name}": ${bad}` : bad, true);
+      const bad = await runProblem(a);
+      if (bad) return reply(bad, true);
       const waiting = inUse("all") >= MAX_CONCURRENT ? ` (queued: ${MAX_CONCURRENT} jobs already running on this machine)` : "";
       const job = startJob(a);
       const s = jobs.get(job).state;
