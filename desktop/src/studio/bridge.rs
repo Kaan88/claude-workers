@@ -40,6 +40,21 @@ impl App {
                 None,
             );
         }
+        let label = b.setup_label();
+        let ready = !self.studio.bridge_started;
+        v.heading("Setup");
+        if !b.claude {
+            v.notice("Install Claude Code, then run Bridge setup to register workers.", Level::Warn, None);
+        }
+        if b.git_checkout {
+            v.notice("This bridge is a Git checkout. Update it with git pull --ff-only in its folder.", Level::Plain, None);
+        }
+        let mut buttons = vec![(label, Kind::Primary, ready.then_some(Action::BridgeSetup))];
+        if b.installed && !b.git_checkout {
+            buttons.push(("Update from GitHub", Kind::Secondary, ready.then_some(Action::BridgeUpdate)));
+        }
+        v.right_buttons(v.y, &buttons);
+        v.y += 48.0;
         let pal = v.ui.pal;
         v.heading("Installation");
         let bundled = b.bundled_version.as_deref().unwrap_or("Unknown");
@@ -74,21 +89,6 @@ impl App {
             "Found",
             "Missing",
         );
-        let label = b.setup_label();
-        let ready = !self.studio.bridge_started;
-        v.heading("Setup");
-        if !b.claude {
-            v.notice("Install Claude Code, then run Bridge setup to register workers.", Level::Warn, None);
-        }
-        if b.git_checkout {
-            v.notice("This bridge is a Git checkout. Update it with git pull --ff-only in its folder.", Level::Plain, None);
-        }
-        let mut buttons = vec![(label, Kind::Primary, ready.then_some(Action::BridgeSetup))];
-        if b.installed && !b.git_checkout {
-            buttons.push(("Update from GitHub", Kind::Secondary, ready.then_some(Action::BridgeUpdate)));
-        }
-        v.right_buttons(v.y, &buttons);
-        v.y += 48.0;
         self.runtime_buttons(v);
     }
 
