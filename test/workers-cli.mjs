@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -187,4 +187,79 @@ test("the Claude picker offers the bridge's aliases", async () => {
   for (const alias of ["fable", "opus", "sonnet", "haiku"]) assert.ok(output.includes(". " + alias), output);
   assert.deepEqual(p.read().workers.cc, { runs: "claude", model: "sonnet", effort: "medium" });
   assert.equal(p.read().default, "cc");
+});
+
+test("first edit keeps disabled legacy entries and their unknown numeric tokens", async () => {
+  const p = profile();
+  const exact = "123456789012345678901234567890";
+  writeFileSync(p.env.WORKERS_CLAUDE_FILE,
+    '{"workers":{"archived":{"model":"opus","disabled":true,"meta":{"id":' + exact +
+    '}},"deepseek-flash":{"model":"haiku","disabled":true},"deepseek-flash-legacy":{"model":"sonnet"}}}');
+  await p.cli("add", "review", "--runs", "claude");
+  const result = readFileSync(p.file, "utf8");
+  assert.match(result, new RegExp('"id":' + exact));
+  assert.equal(p.read().workers.archived.disabled, true);
+  assert.equal(p.read().workers.archived.runs, "claude");
+  assert.equal(p.read().workers["deepseek-flash-legacy-2"].disabled, true);
+  assert.equal(p.read().workers.review.model, "sonnet");
+});
+
+test("edits preserve an implicit default and untouched JSON numbers", async () => {
+  const p = profile();
+  const exact = "184467440737095516160001";
+  writeFileSync(p.file, '{"custom":{"n":' + exact + '},"workers":{"existing":{"runs":"codex","tag":' + exact + '}}}');
+  await p.cli("add", "opencode-review", "--runs", "opencode", "--agent", "deepseek-flash");
+  await p.cli("add", "other", "--runs", "claude");
+  await p.cli("remove", "other");
+  assert.equal(p.read().default, "existing");
+  assert.equal(readFileSync(p.file, "utf8").split(exact).length, 3);
+});
+
+test("CLI honors the desktop lock and sees edits made before it acquires the lock", async () => {
+  const p = profile();
+  p.write({ workers: {} });
+  writeFileSync(p.file + ".lock", "");
+  await assert.rejects(p.cli("add", "cli", "--runs", "claude"), { stderr: /Workers file is locked/ });
+  p.write({ workers: { desktop: { runs: "codex" } } });
+  rmSync(p.file + ".lock");
+  await p.cli("add", "cli", "--runs", "claude");
+  assert.deepEqual(Object.keys(p.read().workers), ["desktop", "cli"]);
+  assert.ok(!existsSync(p.file + ".lock"));
+});
+
+test("editing a symlinked list writes the target and retains the link", async t => {
+  const p = profile();
+  const target = p.file + ".target";
+  writeFileSync(target, '{"workers":{}}');
+  try { symlinkSync(target, p.file, "file"); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") { t.skip("File symlinks are disabled on this host"); return; }
+    throw error;
+  }
+  await p.cli("add", "review", "--runs", "claude");
+  assert.ok(lstatSync(p.file).isSymbolicLink());
+  assert.equal(JSON.parse(readFileSync(target, "utf8")).workers.review.model, "sonnet");
+  rmSync(target);
+  await p.cli("add", "new-target", "--runs", "claude");
+  assert.ok(lstatSync(p.file).isSymbolicLink());
+  assert.equal(JSON.parse(readFileSync(target, "utf8")).workers["new-target"].model, "sonnet");
+});
+
+test("registration pins an OpenCode executable found only on setup's temporary PATH", async () => {
+  const p = profile();
+  const { dirname } = await import("node:path");
+  const config = join(p.env.HOME, ".claude.json");
+  const profiles = join(p.env.HOME, ".config", "opencode", "opencode.json");
+  mkdirSync(dirname(profiles), { recursive: true });
+  const original = '{"agents":{"kept":{"model":"original"}}}';
+  writeFileSync(profiles, original);
+  writeFileSync(config, '{"mcpServers":{}}');
+  const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
+  const env = {
+    ...p.env, OPENCODE_EXE: "", WORKERS_SETUP_PERSISTENT_PATH: "",
+    PATH: dirname(exe.opencode) + (process.platform === "win32" ? ";" : ":") + p.env.PATH,
+  };
+  await execute(process.execPath, [installer, "--register-only", "--bridge-dir", dirname(installer)], { env });
+  assert.equal(JSON.parse(readFileSync(config, "utf8")).mcpServers.workers.env.OPENCODE_EXE, exe.opencode);
+  assert.equal(readFileSync(profiles, "utf8"), original);
 });

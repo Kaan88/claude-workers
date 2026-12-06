@@ -6,7 +6,7 @@
 import { execFileSync, execSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { claudeJsonOf, migrate, SERVER } from "./migrate.mjs";
 
@@ -22,15 +22,22 @@ const ok = (m) => console.log(`ok    ${m}`);
 const warn = (m) => console.log(`WARN  ${m}`);
 
 // Same lookup as server.mjs, plus common install folders when OpenCode is not on PATH.
-function findOpencode() {
-  if (process.env.OPENCODE_EXE) return process.env.OPENCODE_EXE;
+function opencodeOn(path, extra = []) {
   const exe = process.platform === "win32" ? "opencode.exe" : "opencode";
-  const dirs = (process.env.PATH || "").split(delimiter).filter(Boolean);
+  const dirs = [...(path || "").split(delimiter), ...extra].filter(Boolean);
   for (const dir of dirs) {
     const real = join(dir, "node_modules", "@opencode", "cli", "bin", exe);
     if (existsSync(real)) return real;
     if (existsSync(join(dir, exe))) return join(dir, exe);
   }
+  return null;
+}
+
+function findOpencode() {
+  if (process.env.OPENCODE_EXE) return process.env.OPENCODE_EXE;
+  const fromPath = opencodeOn(process.env.PATH);
+  if (fromPath) return fromPath;
+  const exe = process.platform === "win32" ? "opencode.exe" : "opencode";
   const extra = [
     join(process.env.LOCALAPPDATA || "", "Programs", "opencode"),
     join(process.env.LOCALAPPDATA || "", "Programs", "OpenCode"),
@@ -44,18 +51,15 @@ function findOpencode() {
   return null;
 }
 const opencode = findOpencode();
-// Off-PATH installs are handed to the server through OPENCODE_EXE. "On PATH" is what the server's own lookup
-// finds (job-service.mjs): a PATH folder or ~/.local/bin. An empty PATH entry (a trailing ";" is common on
-// Windows) is no folder, and a folder whose name only begins like another's is not that folder.
-function serverFinds() {
-  const exe = process.platform === "win32" ? "opencode.exe" : "opencode";
-  for (const dir of [...(process.env.PATH || "").split(delimiter), join(homedir(), ".local", "bin")].filter(Boolean))
-    for (const file of [join(dir, "node_modules", "@opencode", "cli", "bin", exe), join(dir, exe)]) if (existsSync(file)) return file;
-  return null;
-}
-const onPath = !!opencode && !process.env.OPENCODE_EXE && serverFinds() === opencode;
-// The job time limits are the server's own defaults (server.mjs); only a non-PATH opencode needs an env entry.
-const serverEnv = opencode && !onPath ? { OPENCODE_EXE: opencode } : {};
+// setup.ps1 may add private discovery paths. Use the persistent Windows PATH to
+// decide whether a future Claude process needs the selected absolute executable.
+const persistentPath = process.env.WORKERS_SETUP_PERSISTENT_PATH;
+const onPath = !!opencode && !process.env.OPENCODE_EXE && (
+  persistentPath === undefined
+    ? opencodeOn(process.env.PATH, [join(homedir(), ".local", "bin")]) === opencode
+    : opencodeOn(persistentPath)?.toLowerCase() === opencode.toLowerCase()
+);
+const serverEnv = opencode && !onPath ? { OPENCODE_EXE: resolve(opencode) } : {};
 opencode ? ok(`OpenCode: ${opencode}`) : warn("OpenCode executable not found; set OPENCODE_EXE=<full path to opencode.exe> and re-run");
 
 // Accepts JSONC: strips comments and trailing commas (outside strings) before parsing.
@@ -139,68 +143,70 @@ if (!done.registered.includes(claudeJsonOf(join(homedir(), ".claude"), join(home
   }
 }
 
-// 2. OpenCode agents
-const shell = (r) => ({ action: "shell", resource: r, effect: "allow" });
-const model = "deepseek/deepseek-flash#high";
-const ocDir = join(homedir(), ".config", "opencode");
-const ocConfig =
-  ["opencode.json", "opencode.jsonc"].map((f) => join(ocDir, f)).find(existsSync) ||
-  (mkdirSync(ocDir, { recursive: true }), writeFileSync(join(ocDir, "opencode.json"), '{ "$schema": "https://opencode.ai/config.json" }\n'), join(ocDir, "opencode.json"));
-// One agent for every job. Its edits and shell commands are "ask": a read-only job runs without --auto, so
-// OpenCode rejects them; an edit job runs with --auto, which approves them. Read-only commands are always allowed.
-editJson(ocConfig, (c) => {
-  c.agents ??= {};
-  const { permissions: _old, ...kept } = c.agents["deepseek-flash"] || {};
-  c.agents["deepseek-flash"] = {
-    ...kept,
-    description: "Delegates work to DeepSeek Flash with high reasoning effort. Asks before edits and shell commands.",
-    mode: kept.mode || "subagent",
-    model: kept.model || model,
-    permissions: [
-      { action: "subagent", resource: "*", effect: "deny" },
-      { action: "edit", resource: "*", effect: "ask" },
-      { action: "shell", resource: "*", effect: "ask" },
-      // `cargo clippy --fix` rewrites files, so clippy is not on the list of commands a read-only job may run
-      ...["git status*", "git diff*", "git log*", "git show*", "cargo check*", "cargo test*"].map(shell),
-      // the last matching rule wins: a worker never pushes, whatever an edit job approves
-      { action: "shell", resource: "git push*", effect: "deny" },
-    ],
-  };
-  delete c.agents["deepseek-flash-ro"]; // the old read-only twin, no longer needed
-});
-
-// 3. Claude Code's own wait on a tool call; jobs return at once now, so this is only a safety net.
-const settings = join(homedir(), ".claude", "settings.json");
-if (!existsSync(settings)) (mkdirSync(dirname(settings), { recursive: true }), writeFileSync(settings, "{}\n"));
-editJson(settings, (c) => {
-  c.env ??= {};
-  c.env.MCP_TOOL_TIMEOUT ??= "1800000";
-});
-
-// 4. Sign-in and smoke test in the same profile that actually runs workers.
-if (!process.argv.includes("--skip-smoke")) {
-  try {
-    if (!opencode) throw new Error("OpenCode executable not found");
-    process.env.OPENCODE_EXE = opencode;
-    const profile = await import("./job-service.mjs");
-    const personal = existsSync(profile.workerFile) && JSON.parse(readFileSync(profile.workerFile, "utf8")).magicContextInJobs === true;
-    const smoke = async svc => {
-      const target = personal ? [] : profile.targetArgs(svc);
-      const cwd = personal ? homedir() : dirname(profile.paths.OPENCODE_DB);
-      const opts = { env: personal ? process.env : profile.environment(svc, cwd), cwd };
-      const signed = () => JSON.parse(execFileSync(opencode, ["auth","list","--format","json",...target], { ...opts, timeout:20000, encoding:"utf8" }))
-        .some(row => row.id === "deepseek" && row.connections?.length) ||
-        execFileSync(opencode, ["models",...target], { ...opts, timeout:20000, encoding:"utf8" }).split(/\r?\n/).includes("deepseek/deepseek-flash");
-      if (!signed() && process.argv.includes("--signin"))
-        execFileSync(opencode, ["auth","login","deepseek",...target], { ...opts, stdio:"inherit" });
-      if (!signed()) return warn(personal ? "Sign in with opencode auth login deepseek." : "Sign in for DeepSeek in Claude Workers › Workers, or run node bridge-auth.mjs login deepseek.");
-      const out = execFileSync(opencode, ["run","--agent","deepseek-flash","--archived",...target,"Reply with exactly: PONG"],
-        { ...opts, input:"", encoding:"utf8", timeout:120000 });
-      out.includes("PONG") ? ok("OpenCode + DeepSeek reply: PONG") : warn("OpenCode did not reply PONG.");
+if (!process.argv.includes("--register-only")) {
+  // 2. OpenCode agents
+  const shell = (r) => ({ action: "shell", resource: r, effect: "allow" });
+  const model = "deepseek/deepseek-flash#high";
+  const ocDir = join(homedir(), ".config", "opencode");
+  const ocConfig =
+    ["opencode.json", "opencode.jsonc"].map((f) => join(ocDir, f)).find(existsSync) ||
+    (mkdirSync(ocDir, { recursive: true }), writeFileSync(join(ocDir, "opencode.json"), '{ "$schema": "https://opencode.ai/config.json" }\n'), join(ocDir, "opencode.json"));
+  // One agent for every job. Its edits and shell commands are "ask": a read-only job runs without --auto, so
+  // OpenCode rejects them; an edit job runs with --auto, which approves them. Read-only commands are always allowed.
+  editJson(ocConfig, (c) => {
+    c.agents ??= {};
+    const { permissions: _old, ...kept } = c.agents["deepseek-flash"] || {};
+    c.agents["deepseek-flash"] = {
+      ...kept,
+      description: "Delegates work to DeepSeek Flash with high reasoning effort. Asks before edits and shell commands.",
+      mode: kept.mode || "subagent",
+      model: kept.model || model,
+      permissions: [
+        { action: "subagent", resource: "*", effect: "deny" },
+        { action: "edit", resource: "*", effect: "ask" },
+        { action: "shell", resource: "*", effect: "ask" },
+        // `cargo clippy --fix` rewrites files, so clippy is not on the list of commands a read-only job may run
+        ...["git status*", "git diff*", "git log*", "git show*", "cargo check*", "cargo test*"].map(shell),
+        // the last matching rule wins: a worker never pushes, whatever an edit job approves
+        { action: "shell", resource: "git push*", effect: "deny" },
+      ],
     };
-    if (personal) await smoke(null); else await profile.using(smoke);
-  } catch {
-    warn("OpenCode smoke test failed. Check the worker's DeepSeek sign-in.");
+    delete c.agents["deepseek-flash-ro"]; // the old read-only twin, no longer needed
+  });
+
+  // 3. Claude Code's own wait on a tool call; jobs return at once now, so this is only a safety net.
+  const settings = join(homedir(), ".claude", "settings.json");
+  if (!existsSync(settings)) (mkdirSync(dirname(settings), { recursive: true }), writeFileSync(settings, "{}\n"));
+  editJson(settings, (c) => {
+    c.env ??= {};
+    c.env.MCP_TOOL_TIMEOUT ??= "1800000";
+  });
+
+  // 4. Sign-in and smoke test in the same profile that actually runs workers.
+  if (!process.argv.includes("--skip-smoke")) {
+    try {
+      if (!opencode) throw new Error("OpenCode executable not found");
+      process.env.OPENCODE_EXE = opencode;
+      const profile = await import("./job-service.mjs");
+      const personal = existsSync(profile.workerFile) && JSON.parse(readFileSync(profile.workerFile, "utf8")).magicContextInJobs === true;
+      const smoke = async svc => {
+        const target = personal ? [] : profile.targetArgs(svc);
+        const cwd = personal ? homedir() : dirname(profile.paths.OPENCODE_DB);
+        const opts = { env: personal ? process.env : profile.environment(svc, cwd), cwd };
+        const signed = () => JSON.parse(execFileSync(opencode, ["auth","list","--format","json",...target], { ...opts, timeout:20000, encoding:"utf8" }))
+          .some(row => row.id === "deepseek" && row.connections?.length) ||
+          execFileSync(opencode, ["models",...target], { ...opts, timeout:20000, encoding:"utf8" }).split(/\r?\n/).includes("deepseek/deepseek-flash");
+        if (!signed() && process.argv.includes("--signin"))
+          execFileSync(opencode, ["auth","login","deepseek",...target], { ...opts, stdio:"inherit" });
+        if (!signed()) return warn(personal ? "Sign in with opencode auth login deepseek." : "Sign in for DeepSeek in Claude Workers › Workers, or run node bridge-auth.mjs login deepseek.");
+        const out = execFileSync(opencode, ["run","--agent","deepseek-flash","--archived",...target,"Reply with exactly: PONG"],
+          { ...opts, input:"", encoding:"utf8", timeout:120000 });
+        out.includes("PONG") ? ok("OpenCode + DeepSeek reply: PONG") : warn("OpenCode did not reply PONG.");
+      };
+      if (personal) await smoke(null); else await profile.using(smoke);
+    } catch {
+      warn("OpenCode smoke test failed. Check the worker's DeepSeek sign-in.");
+    }
   }
 }
 if (done.summary.length) console.log(`\n${done.summary.join("\n")}`);

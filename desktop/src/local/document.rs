@@ -429,7 +429,7 @@ impl LocalDraft {
 
     /// Validates both drafts first and commits OpenCode before workers. A partial save is retryable.
     pub fn save(&mut self, schema: &ConfigSchema) -> Result<SaveReport, SaveError> {
-        self.save_with(schema, |_, draft, raw| draft.commit(raw))
+        self.save_with(schema, |file, draft, raw| draft.commit(raw, file))
     }
 
     fn save_with(
@@ -672,9 +672,16 @@ impl DraftFile {
         serde_json::to_string_pretty(&self.value).map(|s| s + "\n").map_err(|e| e.to_string())
     }
 
-    fn commit(&mut self, raw: String) -> Result<SavedFile, SaveIssue> {
+    fn commit(&mut self, raw: String, file: LocalFile) -> Result<SavedFile, SaveIssue> {
+        let logical = &self.snapshot.path;
+        let target = if file == LocalFile::Workers {
+            worker_target(logical).map_err(SaveIssue::Io)?
+        } else {
+            logical.clone()
+        };
+        let _worker_lock = (file == LocalFile::Workers).then(|| WorkerFileLock::acquire(&target)).transpose()?;
         let current = self.snapshot.checked_bytes()?;
-        let path = &self.snapshot.path;
+        let path = &target;
         fs::create_dir_all(parent(path)).map_err(SaveIssue::Io)?;
         // The worker service skips .bak and .backup files when snapshotting this folder.
         let staged = StagedFile::new(path, "bak-tmp", raw.as_bytes()).map_err(SaveIssue::Io)?;
@@ -683,6 +690,9 @@ impl DraftFile {
             .map(|bytes| StagedFile::new(path, "backup", bytes))
             .transpose()
             .map_err(SaveIssue::Io)?;
+        if file == LocalFile::Workers && worker_target(logical).map_err(SaveIssue::Io)? != target {
+            return Err(SaveIssue::Conflict);
+        }
         self.snapshot.checked_bytes()?;
         // An external editor can still change the destination between this check and replacement.
         staged.replace(path, current.is_some()).map_err(|e| {
@@ -697,7 +707,7 @@ impl DraftFile {
         self.snapshot.raw = raw;
         self.snapshot.exists = true;
         self.base = self.value.clone();
-        Ok(SavedFile { path: path.clone(), revision: self.snapshot.revision.clone(), backup })
+        Ok(SavedFile { path: logical.clone(), revision: self.snapshot.revision.clone(), backup })
     }
 }
 
@@ -709,6 +719,52 @@ fn same_worker_order(before: &Value, after: &Value) -> bool {
 
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+// This must match worker-config-edit.mjs. The exclusive file belongs to the
+// resolved target, so a symlink and its target can't grant two write locks.
+fn worker_target(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        match fs::canonicalize(&path) {
+            Ok(target) => return Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        path = parent(&path).join(fs::read_link(&path)?);
+                        continue;
+                    }
+                    Ok(_) => return Err(error),
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                fs::create_dir_all(parent(&path))?;
+                return Ok(fs::canonicalize(parent(&path))?.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many symlinks in the workers path."))
+}
+
+struct WorkerFileLock(PathBuf);
+
+impl WorkerFileLock {
+    fn acquire(target: &Path) -> Result<Self, SaveIssue> {
+        let mut lock = target.as_os_str().to_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        drop(private_create(&lock).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists { SaveIssue::Busy } else { SaveIssue::Io(error) }
+        })?);
+        Ok(Self(lock))
+    }
+}
+
+impl Drop for WorkerFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 struct StagedFile(Option<PathBuf>);
@@ -1046,6 +1102,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_commit_honors_the_cli_lock_and_rechecks_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workers.json");
+        let original = r#"{"workers":{"review":{"runs":"claude"}}}"#;
+        fs::write(&path, original).unwrap();
+        let target = worker_target(&path).unwrap();
+        let snapshot = ConfigFile {
+            revision: revision(Some(original.as_bytes())), raw: original.into(), exists: true, path: path.clone(),
+        };
+        let mut draft = DraftFile::new(snapshot, parse_workers).unwrap();
+        check_workers(&draft.value).unwrap();
+        draft.value["default"] = "review".into();
+        let next = draft.render(false).unwrap();
+
+        // Create the exact exclusive file used by workers.mjs.
+        let mut lock_path = target.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        fs::write(&lock_path, "").unwrap();
+        assert!(matches!(draft.commit(next.clone(), LocalFile::Workers), Err(SaveIssue::Busy)));
+        let other = r#"{"workers":{"from-cli":{"runs":"codex"}}}"#;
+        fs::write(&path, other).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+
+        assert!(matches!(draft.commit(next, LocalFile::Workers), Err(SaveIssue::Conflict)));
+        assert_eq!(fs::read_to_string(path).unwrap(), other);
+        assert!(!Path::new(&lock_path).exists());
+    }
+
+    #[test]
     fn partial_save_retry_rechecks_worker_agent_on_disk() {
         let _guard = SAVE_TEST.lock().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -1059,7 +1144,7 @@ mod tests {
                 if file == LocalFile::Workers {
                     return Err(SaveIssue::Io(io::ErrorKind::PermissionDenied.into()));
                 }
-                draft.commit(raw)
+                draft.commit(raw, file)
             })
             .unwrap_err();
         assert!(error.completed.opencode.is_some());

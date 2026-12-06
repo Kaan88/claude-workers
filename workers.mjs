@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { createInterface as linesFrom } from "node:readline";
 import { createInterface } from "node:readline/promises";
-import { atomic, editWorkers, unmigrated, workerFile } from "./job-service.mjs";
-import { DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, implicitWorkers, readWorker, workerSettings } from "./worker-config.mjs";
+import { atomicText, unmigrated, workerFile } from "./job-service.mjs";
+import { lockWorkers, memberText, patchMembers, renderMembers, workerTarget, workerText } from "./worker-config-edit.mjs";
+import { DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, LEGACY_WORKERS_FILE, implicitWorkers, readWorker, workerSettings } from "./worker-config.mjs";
 
 const HELP = [
   "Usage: node workers.mjs list | add | remove <name> | default <name> | test <name>",
@@ -50,25 +50,44 @@ function addArguments(args) {
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
-function configuration() {
-  let text;
-  try {
-    text = readFileSync(workerFile, "utf8");
-  } catch (e) {
-    if (e.code === "ENOENT") return null;
-    throw e;
-  }
+function configuration(path = workerFile) {
+  const text = workerText(path);
+  if (text === null) return null;
   let raw;
   try { raw = JSON.parse(text); }
-  catch (e) { throw Error("Invalid JSON in " + workerFile + ": " + e.message); }
+  catch (e) { throw Error("Invalid JSON in " + path + ": " + e.message); }
   if (!isObject(raw) || (raw.workers !== undefined && !isObject(raw.workers)))
-    throw Error("Expected a JSON object with a workers object in " + workerFile + ".");
+    throw Error("Expected a JSON object with a workers object in " + path + ".");
   raw.workers ??= {};
-  return raw;
+  return { raw, text };
+}
+
+function initialDocument() {
+  const legacyText = workerText(LEGACY_WORKERS_FILE);
+  const legacy = legacyText === null ? {} : JSON.parse(legacyText);
+  const raw = implicitWorkers(legacy);
+  const sources = memberText(memberText(legacyText || "{}").get("workers") || "{}");
+  const fields = new Map([[DEFAULT_AGENT, JSON.stringify(raw.workers[DEFAULT_AGENT])]]);
+  for (const [name, value] of Object.entries(legacy.workers || {})) {
+    let dest = name;
+    if (name === DEFAULT_AGENT) {
+      for (let n = 1; ; n++) {
+        dest = name + "-legacy" + (n === 1 ? "" : "-" + n);
+        if (!Object.hasOwn(raw.workers, dest)) break;
+      }
+      raw.workers[dest] = isObject(value) ? { ...value, runs: "claude" } : value;
+    }
+    const source = sources.get(name);
+    if (!source) continue;
+    const entry = isObject(value) ? memberText(source) : null;
+    if (entry) entry.set("runs", '"claude"');
+    fields.set(dest, entry ? renderMembers(entry, 4) : source);
+  }
+  return { raw, fields };
 }
 
 function list() {
-  const raw = configuration();
+  const raw = configuration()?.raw;
   const { workers } = raw || implicitWorkers();
   const { list: active, def } = workerSettings(raw || { workers });
   console.log(workerFile + (raw ? "" : " (built-in and legacy workers)"));
@@ -84,11 +103,22 @@ function list() {
 async function edit(action) {
   const migration = unmigrated();
   if (migration) throw Error(migration);
-  await editWorkers(() => {
-    const saved = configuration();
-    const raw = saved || implicitWorkers();
+  const target = workerTarget(workerFile);
+  await lockWorkers(target, () => {
+    const saved = configuration(target);
+    const outer = memberText(saved?.text || "{}");
+    const { raw, fields } = saved
+      ? { raw: saved.raw, fields: memberText(outer.get("workers") || "{}") }
+      : initialDocument();
+    const before = { ...raw };
+    const beforeWorkers = { ...raw.workers };
     action(raw, !!saved);
-    atomic(workerFile, raw, 2);
+    const changed = patchMembers(outer, before, raw);
+    changed.set("workers", renderMembers(patchMembers(fields, beforeWorkers, raw.workers), 2));
+    atomicText(target, renderMembers(changed) + "\n", () => {
+      if (workerTarget(workerFile) !== target || workerText(target) !== (saved?.text ?? null))
+        throw Error("The workers file changed on disk. Retry with the current file.");
+    });
   });
 }
 
@@ -195,7 +225,7 @@ async function add(args) {
   const tty = process.stdin.isTTY && process.stdout.isTTY;
   if (values.offer) {
     if (!tty || process.env.WORKERS_ADD_WORKER === "0") return;
-    const raw = configuration();
+    const raw = configuration()?.raw;
     if (process.env.WORKERS_ADD_WORKER !== "1" && Object.keys(workerSettings(raw || {}).list).length) return;
   }
 
@@ -222,12 +252,16 @@ async function add(args) {
       throw Error("Invalid " + key + " for " + titled[worker.runs] + ". See docs/configuration.md.");
   const invalid = (await loadServer()).checkArgs({ prompt: "Validate worker", worker: name, agent: parsed.agent, model: parsed.model, effort: parsed.effort });
   if (invalid) throw Error(invalid);
+  if (worker.runs === "claude" && worker.model === undefined) worker.model = parsed.model;
   if (makeDefault && worker.disabled) throw Error("A disabled worker cannot be the default.");
 
   await edit((raw, saved) => {
     if (Object.hasOwn(raw.workers, name) && (saved || name !== DEFAULT_AGENT)) throw Error("Worker " + name + " already exists.");
+    const previous = workerSettings(raw).def;
     raw.workers[name] = worker;
     if (makeDefault) raw.default = name;
+    else if (!Object.hasOwn(raw, "default") && previous && workerSettings(raw).def !== previous)
+      raw.default = previous;
   });
   console.log("Added " + name + " to " + workerFile + ".");
 }

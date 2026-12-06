@@ -40,6 +40,8 @@ Without a saved file, the bridge offers the configured default OpenCode agent (`
 default) and entries from the older `~/.claude/claude-workers.json` file if present. The terminal CLI
 carries those entries forward on its first edit. Save `{"workers": {}}` for an explicitly empty list.
 
+The app and CLI use a lock beside the actual workers file, including when opening it through a symlink. If a crashed editor leaves `workers.json.lock` behind, close all workers-file editors before removing the lock and retrying.
+
 ## Top-level fields
 
 | Field | What the bridge reads |

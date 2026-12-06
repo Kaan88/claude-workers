@@ -1,3 +1,4 @@
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$Bundled,
     [switch]$UpdateBridge,
@@ -8,7 +9,8 @@ param(
     [switch]$InstallClaude,
     [switch]$InstallOpenCode,
     [switch]$InstallCodex,
-    [switch]$InstallGit
+    [switch]$InstallGit,
+    [switch]$RegisterOnly
 )
 
 # One-step setup and update of Claude Workers (the bridge) on Windows:
@@ -36,6 +38,7 @@ function Have($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
 function Refresh-Path {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:WORKERS_SETUP_PERSISTENT_PATH = @($machine, $user) -join ';'
     $extra = @(
         (Join-Path $HOME '.local\bin'), (Join-Path $HOME '.claude\local'), (Join-Path $HOME '.opencode\bin'),
         (Join-Path $env:APPDATA 'npm'), (Join-Path $env:APPDATA 'npm\node_modules\@opencode\cli\bin'),
@@ -89,12 +92,16 @@ function Find-PrerequisiteApplications($item) {
 function Read-Prerequisite($item) {
     $found = $null
     foreach ($exe in (Find-PrerequisiteApplications $item | Select-Object -Unique)) {
-        $reply = (& $exe --version 2>$null | Select-Object -First 1)
-        $version = if ($reply -match '\d+\.\d+(?:\.\d+)?(?:[-+][a-zA-Z0-9.-]+)?') { $Matches[0] } else { '' }
-        if ($item.Id -ne 'node' -or ($version -and [int]($version.Split('.')[0]) -ge 18)) {
+        $reply = & $exe --version 2>$null
+        $code = $LASTEXITCODE
+        $version = if (($reply -join ' ') -match '\d+\.\d+(?:\.\d+)?(?:[-+][a-zA-Z0-9.-]+)?') { $Matches[0] } else { '' }
+        if ($code -ne 0 -or !$version) {
+            $found = "$($item.Name) was found, but --version could not confirm it (exit code $code). Repair it using the official download, then check again."
+        } elseif ($item.Id -eq 'node' -and [int]($version.Split('.')[0]) -lt 18) {
+            $found = "Found Node.js $version. Version 18 or newer is required. Update Node.js and open a new terminal."
+        } else {
             return @{ Ready = $true; Version = $version; Exe = $exe; Detail = '' }
         }
-        $found = "Node.js 18 or newer is required. Update Node.js from its official download and open a new terminal."
     }
     return @{ Ready = $false; Version = ''; Exe = ''; Detail = [string]$found }
 }
@@ -189,14 +196,16 @@ if (found.length) console.log(Buffer.from(found[0][1], "utf8").toString("base64"
 # The installer and Windows app use the copy of this script beside the bundled Node files.
 # This path can run unattended. The terminal setup below also installs and signs in backends.
 function Bridge-Version($path) {
-    if ((Test-Path -LiteralPath $path -PathType Leaf) -and
-        ((Get-Content -LiteralPath $path -Raw) -match 'const VERSION = "(\d+\.\d+\.\d+)"')) {
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $text = Get-Content -LiteralPath $path -Raw
+    if ($text -match '\bconst\s+VERSION\s*=\s*["''](\d+\.\d+\.\d+)["'']' -or
+        $text -match '\bserverInfo["'']?\s*:\s*\{[^}]*?\bversion["'']?\s*:\s*["''](\d+\.\d+\.\d+)["'']') {
         return [version]$Matches[1]
     }
     return $null
 }
 
-function Install-BundledBridge([switch]$Selected) {
+function Install-BundledBridge {
     $ErrorActionPreference = 'Stop'
     Refresh-Path
     $source = $PSScriptRoot
@@ -206,8 +215,9 @@ function Install-BundledBridge([switch]$Selected) {
 
     # Reuse the terminal setup's registration lookup when Node is already available.
     $target = $Dir
-    if (Have node) {
-        $registered = $findRegistered | node -
+    $node = Read-Prerequisite $prereqById.node
+    if ($node.Ready) {
+        $registered = $findRegistered | & $node.Exe -
         if ($LASTEXITCODE -ne 0) { throw 'Could not check the existing bridge registration.' }
         if ($registered) { $target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($registered.Trim())) }
     }
@@ -223,16 +233,24 @@ function Install-BundledBridge([switch]$Selected) {
         if ($checkout -and $UpdateBridge) {
             throw "This bridge is a Git checkout. To update it, run git -C ""$target"" pull --ff-only in a terminal."
         }
+        if ($hasBridge -and (!$installed -or ($checkout -and $installed -lt [version]'4.0.0'))) {
+            $how = if ($checkout) {
+                "Update the Git checkout at $target to Claude Workers 4.0.0 or newer, then run Bridge setup again."
+            } else {
+                "The bridge version in $target could not be confirmed. Back up that copy and reinstall a current bridge before registering it."
+            }
+            throw $how
+        }
         if ($UpdateBridge -and !$hasBridge) {
             throw 'Install the bundled bridge before checking for an online update.'
         }
 
         $required = @(
             'bridge-auth.mjs', 'install.mjs', 'job-service.mjs', 'migrate.mjs',
-            'process-identity.mjs', 'server.mjs', 'supervisor.mjs', 'worker-config.mjs', 'workers.mjs', 'setup.ps1', 'setup.sh'
+            'process-identity.mjs', 'server.mjs', 'supervisor.mjs', 'worker-config.mjs', 'worker-config-edit.mjs', 'workers.mjs', 'setup.ps1', 'setup.sh'
         )
         $bundledVersion = Bridge-Version (Join-Path $source 'server.mjs')
-        if (!$bundledVersion) { throw 'The bundled bridge has no readable version.' }
+        if (!$bundledVersion -or $bundledVersion -lt [version]'4.0.0') { throw 'The bundled bridge must be Claude Workers 4.0.0 or newer.' }
         $replace = !$checkout -and (!$hasBridge -or ($installed -and $bundledVersion -gt $installed) -or $UpdateBridge)
 
         if ($replace) {
@@ -251,7 +269,7 @@ function Install-BundledBridge([switch]$Selected) {
                     Invoke-WebRequest $url -OutFile (Join-Path $stage $name) -UseBasicParsing -TimeoutSec 30
                 }
                 $candidate = Bridge-Version (Join-Path $stage 'server.mjs')
-                if (!$candidate -or ($installed -and $candidate -lt $installed)) {
+                if (!$candidate -or $candidate -lt [version]'4.0.0' -or ($installed -and $candidate -lt $installed)) {
                     throw 'The online bridge is older than the installed copy or has no readable version.'
                 }
             } else {
@@ -297,27 +315,15 @@ function Install-BundledBridge([switch]$Selected) {
             Say "Using the existing bridge in $target"
         }
 
-        if ($Selected) {
-            $node = Read-Prerequisite $prereqById.node
-            $claude = Read-Prerequisite $prereqById.claude
-            if (!$node.Ready -or !$claude.Ready) { return $false }
-            $env:CLAUDE_EXE = $claude.Exe
-            $env:Path = (Split-Path -Parent $claude.Exe) + ';' + $env:Path
-            $nodeExe = $node.Exe
-        } else {
-            if (!(Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
-                Warn 'Claude Code was not found. Registration was skipped. Install Claude Code, then run Bridge setup in Claude Workers.'
-                return
-            }
-            if (!(Have node)) { Winget-Install 'OpenJS.NodeJS.LTS' 'Node.js' }
-            if (!(Have node)) { throw 'Node.js 18 or newer is needed. Install it, then run Bridge setup again.' }
-            $major = node -p "process.versions.node.split('.')[0]"
-            if ($LASTEXITCODE -ne 0 -or [int]$major -lt 18) { throw 'Node.js 18 or newer is needed.' }
-            $nodeExe = 'node'
-        }
-        & $nodeExe (Join-Path $source 'install.mjs') --skip-smoke --bridge-dir $target | Out-Host
+        $claude = Read-Prerequisite $prereqById.claude
+        if (!$node.Ready -or !$claude.Ready) { return $false }
+        $env:CLAUDE_EXE = $claude.Exe
+        $env:Path = (Split-Path -Parent $claude.Exe) + ';' + $env:Path
+        $flags = @('--skip-smoke', '--bridge-dir', $target)
+        if ($RegisterOnly) { $flags += '--register-only' }
+        & $node.Exe (Join-Path $source 'install.mjs') @flags | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Bridge registration failed with exit code $LASTEXITCODE." }
-        if ($Selected) { return $true }
+        return $true
     } finally {
         $lock.Dispose()
         if (!$keepStage -and (Test-Path -LiteralPath $stage)) {
@@ -331,7 +337,9 @@ function Install-BundledBridge([switch]$Selected) {
 $selection = @{
     node = $InstallNode; claude = $InstallClaude; opencode = $InstallOpenCode; codex = $InstallCodex; git = $InstallGit
 }
-$explicit = $SelectPrerequisites -or $PrerequisitesOnly -or (@($selection.Values | Where-Object { $_ }).Count -gt 0)
+$setupFlags = @('SelectPrerequisites', 'PrerequisitesOnly', 'ProbePrerequisites', 'Bundled', 'UpdateBridge',
+    'RegisterOnly', 'InstallNode', 'InstallClaude', 'InstallOpenCode', 'InstallCodex', 'InstallGit')
+$explicit = @($PSBoundParameters.Keys | Where-Object { $_ -in $setupFlags }).Count -gt 0
 if ($ProbePrerequisites -or $explicit) {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     Refresh-Path
@@ -355,7 +363,7 @@ if ($ProbePrerequisites -or $explicit) {
     }
     if (!$PrerequisitesOnly -and ($Bundled -or $UpdateBridge)) {
         try {
-            if (Install-BundledBridge -Selected) {
+            if (Install-BundledBridge) {
                 Emit-SetupResult 'bridge' 'installed' '' 'Registered as workers in Claude Code.'
             } else {
                 $failed = $true
@@ -368,11 +376,6 @@ if ($ProbePrerequisites -or $explicit) {
     }
     if ($failed) { exit 1 }
     exit 0
-}
-
-if ($Bundled -or $UpdateBridge) {
-    Install-BundledBridge
-    return
 }
 
 # 1. Node.js (runs the bridge and installs OpenCode)
@@ -470,10 +473,11 @@ if (Test-Path (Join-Path $Dir "server.mjs")) {
 }
 
 # 6. Registration, sign-in and smoke test against the worker's actual profile.
+Refresh-Path
 Say "Registering the bridge"
 if (-not (Test-Path (Join-Path $Dir "install.mjs"))) { throw "$Dir has no install.mjs (an old copy?); register it by hand or delete the folder and run this again." }
 $interactive = [Environment]::UserInteractive -and
-    -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and
+    -not [Console]::IsInputRedirected -and
     -not ([Environment]::GetCommandLineArgs() -match '^[-/]non')
 Push-Location $Dir
 try {

@@ -56,7 +56,14 @@ function Fake-Manager($dir, $name, $body) {
 function Run-Setup($dir, [string[]]$flags) {
     $env:CW_SETUP_TEST_ROOT = $dir
     $script = Join-Path $dir 'bundle\setup.ps1'
-    $lines = & $powerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @flags
+    if ($flags -contains '-InstallGit:$false') {
+        # Windows PowerShell's -File argument converter cannot pass a false switch.
+        $wrapper = Join-Path $dir 'false-switch.ps1'
+        [IO.File]::WriteAllText($wrapper, '& (Join-Path $env:CW_SETUP_TEST_ROOT "bundle/setup.ps1") -InstallGit:$false')
+        $lines = & $powerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $wrapper 2>&1
+    } else {
+        $lines = & $powerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @flags 2>&1
+    }
     return @{ Exit = $LASTEXITCODE; Text = $lines -join [char]10 }
 }
 
@@ -140,6 +147,82 @@ try {
         throw 'Bridge registration did not use the Node.js executable found after install.'
     }
     Write-Host 'PASS: selected prerequisites are available to registration in the same run'
+
+    $dir = New-Case 'strict-flags'
+    foreach ($flags in @(
+        @{ Args = @('-InstallGit:$false'); Exit = 0; Pattern = 'CW\|git\|skipped' },
+        @{ Args = @('-Bundled'); Exit = 1; Pattern = 'CW\|bridge\|skipped' }
+    )) {
+        Assert-Result (Run-Setup $dir $flags.Args) $flags.Exit $flags.Pattern
+    }
+    $dir = New-Case 'bare-update'
+    Fake-Manager $dir 'winget' @('exit /b 0')
+    Assert-Result (Run-Setup $dir @('-UpdateBridge')) 1 'CW\|bridge\|failed'
+    if (Test-Path -LiteralPath (Join-Path $dir 'calls.txt')) { throw 'Bare update installed a tool.' }
+    $run = Run-Setup $dir @('-InstallGti')
+    if ($run.Exit -eq 0 -or $run.Text -match 'legacy setup selected') { throw 'Unknown flag reached legacy setup.' }
+    Write-Host 'PASS: strict flags and no implicit bundled prerequisites'
+
+    $dir = New-Case 'version-errors'
+    Set-Content -LiteralPath (Join-Path $dir 'bin\git.cmd') -Encoding ascii -Value @('@echo 2.55.0','@exit /b 9')
+    Fake-Version $dir 'bin' 'claude' 'version unavailable'
+    $run = Run-Setup $dir @('-ProbePrerequisites')
+    Assert-Result $run 0 'CW\|git\|missing\|\|.*exit code 9'
+    Assert-Result $run 0 'CW\|claude\|missing\|\|.*could not confirm it'
+    Write-Host 'PASS: failed or unreadable versions are not ready'
+
+    $dir = New-Case 'pre4-checkout'
+    $installed = Join-Path $dir '.claude\mcp-servers\workers'
+    New-Item -ItemType Directory -Path (Join-Path $installed '.git') -Force | Out-Null
+    $old = 'send({ serverInfo: { name: "opencode", version: "3.8.1" } });'
+    [IO.File]::WriteAllText((Join-Path $installed 'server.mjs'), $old)
+    Assert-Result (Run-Setup $dir @('-Bundled')) 1 'CW\|bridge\|failed\|\|Update the Git checkout'
+    if ([IO.File]::ReadAllText((Join-Path $installed 'server.mjs')) -ne $old) { throw 'The checkout was overwritten.' }
+    Remove-Item -LiteralPath (Join-Path $installed '.git')
+    Fake-Version $dir 'bin' 'claude' '2.1.336'
+    Set-Content -LiteralPath (Join-Path $dir 'bin\node.cmd') -Encoding ascii -Value @(
+        '@echo off',
+        'if "%~1"=="--version" (echo v24.0.0 & exit /b 0)',
+        'if "%~1"=="-" (echo %CW_TEST_REGISTERED% & exit /b 0)',
+        'echo %*>>"%CW_SETUP_TEST_ROOT%\registration.txt"',
+        'exit /b 0'
+    )
+    $custom = Join-Path $dir 'custom-bridge'
+    New-Item -ItemType Directory -Path $custom | Out-Null
+    $oldServer = Join-Path $custom 'server.mjs'
+    [IO.File]::WriteAllText($oldServer, $old)
+    $env:CW_TEST_REGISTERED = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($custom))
+    Assert-Result (Run-Setup $dir @('-Bundled','-RegisterOnly')) 0 'CW\|bridge\|installed'
+    if ((Get-Content -LiteralPath $oldServer -Raw) -notmatch 'const VERSION = "4\.') { throw 'Old custom bridge was not upgraded.' }
+    if ((Get-Content -LiteralPath (Join-Path $dir 'registration.txt') -Raw) -notmatch '--register-only') { throw 'Registration-only was not forwarded.' }
+    Remove-Item Env:CW_TEST_REGISTERED
+    Write-Host 'PASS: old Git checkout is refused and old custom copy is replaced before registration'
+
+    if ([Environment]::UserInteractive -and ![Console]::IsInputRedirected) {
+        $dir = New-Case 'stdout-redirected'
+        $env:CW_SETUP_TEST_ROOT = $dir
+        $tail = Join-Path $dir 'terminal.ps1'
+        $real = [IO.File]::ReadAllText((Join-Path $repo 'setup.ps1'))
+        [IO.File]::WriteAllText($tail, '$Dir = $env:CW_SETUP_TEST_ROOT
+function node {
+    Add-Content -LiteralPath (Join-Path $Dir ''console-calls.txt'') -Value ($args -join '' '')
+    $global:LASTEXITCODE = 0
+}
+function Warn($message) { Write-Host $message }
+Write-Host "$([Console]::IsInputRedirected)/$([Console]::IsOutputRedirected)"' + [char]10 + $real.Substring($real.IndexOf('$interactive =')))
+        $start = [Diagnostics.ProcessStartInfo]::new($powerShell)
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $tail + '"'
+        $process = [Diagnostics.Process]::Start($start)
+        $console = $process.StandardOutput.ReadToEnd().Trim()
+        $process.WaitForExit()
+        $calls = Get-Content -LiteralPath (Join-Path $dir 'console-calls.txt')
+        if ($process.ExitCode -ne 0 -or $console -ne 'False/True' -or $calls -notcontains 'install.mjs --signin') {
+            throw "Stdout-only redirection lost sign-in: $console / $calls"
+        }
+        Write-Host 'PASS: stdout-only redirection keeps interactive sign-in'
+    }
 } finally {
     Remove-Item Env:CW_SETUP_TEST_ROOT -ErrorAction SilentlyContinue
     $resolved = [IO.Path]::GetFullPath($root)

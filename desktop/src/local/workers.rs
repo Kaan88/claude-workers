@@ -81,7 +81,7 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
         let model = text(&worker["model"]);
         let effort = text(&worker["effort"]);
         match runs {
-            WorkerRuns::Claude if !WORKER_MODELS.contains(&model) => return Err(error("pick a Claude model.")),
+            WorkerRuns::Claude if !model.is_empty() && !WORKER_MODELS.contains(&model) => return Err(error("pick a Claude model.")),
             WorkerRuns::Codex if !model.is_empty() && !valid_name(model, b"_.:-") => {
                 return Err(error("the Codex model is an id such as gpt-6.2-sol, or empty for Codex's own."))
             }

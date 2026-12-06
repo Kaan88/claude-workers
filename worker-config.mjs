@@ -1,5 +1,5 @@
 // Shared workers.json rules for the bridge and terminal configuration.
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -24,12 +24,15 @@ export function readWorker(name, w, legacy = false) {
   return { ...base, agent: w.agent, model: typeof w.model === "string" ? w.model.replace(/#.*$/, "") : "", effort: typeof w.effort === "string" ? w.effort : "" };
 }
 
-export function implicitWorkers() {
-  const workers = { [DEFAULT_AGENT]: { runs: "opencode", agent: DEFAULT_AGENT } };
-  if (existsSync(LEGACY_WORKERS_FILE)) {
-    const legacy = JSON.parse(readFileSync(LEGACY_WORKERS_FILE, "utf8"));
-    for (const [name, worker] of Object.entries(legacy.workers || {}))
-      if (name !== DEFAULT_AGENT && readWorker(name, worker, true)) workers[name] = { ...worker, runs: "claude" };
+export function implicitWorkers(legacy) {
+  if (legacy === undefined) {
+    try { legacy = JSON.parse(readFileSync(LEGACY_WORKERS_FILE, "utf8")); }
+    catch (error) { if (error.code === "ENOENT") legacy = {}; else throw error; }
+  }
+  const workers = Object.assign(Object.create(null), { [DEFAULT_AGENT]: { runs: "opencode", agent: DEFAULT_AGENT } });
+  for (const [name, worker] of Object.entries(legacy.workers || {})) {
+    if (name !== DEFAULT_AGENT)
+      workers[name] = worker && typeof worker === "object" && !Array.isArray(worker) ? { ...worker, runs: "claude" } : worker;
   }
   return { workers };
 }

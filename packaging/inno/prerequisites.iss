@@ -12,7 +12,7 @@ var
   PrerequisiteId, PrerequisiteName, PrerequisiteUse, PrerequisiteFlag: array[0..LastPrerequisite] of String;
   ProbeComplete: Boolean;
   SummaryText, FailedLinks: String;
-  ResultsReceived: Integer;
+  ResultsReceived, SetupFailureCode: Integer;
   ProgressLogIssue: String;
 
 procedure SetPrerequisite(Index: Integer; Id, Name, Purpose, Flag: String);
@@ -240,7 +240,7 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  Flags := '-Bundled -SelectPrerequisites';
+  Flags := '-Bundled -SelectPrerequisites -RegisterOnly';
   for I := 0 to LastPrerequisite do
     if PrerequisiteChoice[I].Checked then
       Flags := Flags + ' ' + PrerequisiteFlag[I];
@@ -250,6 +250,7 @@ begin
   SetupProgress.Show;
   try
     Detail := '';
+    ExitCode := 0;
     try
       if not ExecAndLogOutput(
         ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
@@ -260,6 +261,15 @@ begin
         Detail := Format('Setup stopped before reporting every result (PowerShell exit code %d).', [ExitCode]);
     except
       Detail := GetExceptionMessage;
+    end;
+    if ExitCode <> 0 then
+      SetupFailureCode := ExitCode
+    else if (Detail <> '') or (ProgressLogIssue <> '') then
+      SetupFailureCode := 1;
+    if WizardSilent and (SetupFailureCode <> 0) then
+    begin
+      Log('Stopping silent setup after a failed prerequisite or registration.');
+      Exit;
     end;
     if ProgressLogIssue <> '' then
       Detail := Detail + ' ' + ProgressLogIssue;
@@ -276,4 +286,11 @@ begin
   finally
     SetupProgress.Hide;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  { CurStepChanged(ssPostInstall) cannot terminate Setup with Abort. Preserve
+    its non-zero status through Inno's normal cleanup and process exit. }
+  Result := SetupFailureCode;
 end;

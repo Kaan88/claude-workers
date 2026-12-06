@@ -54,8 +54,9 @@ const optional = file => {
 };
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 // Windows refuses to replace a file for the instant another process has it open to read.
-function replace(tmp, file) {
+function replace(tmp, file, beforeReplace) {
   for (let n = 0;; n++) {
+    beforeReplace?.();
     try { return renameSync(tmp, file); }
     catch (e) {
       if (!["EPERM","EACCES","EBUSY"].includes(e.code) || n >= 80) { rmSync(tmp, { force: true }); throw e; }
@@ -63,11 +64,16 @@ function replace(tmp, file) {
     }
   }
 }
-export const atomic = (file, value, space) => {
+export const atomicText = (file, text, beforeReplace) => {
   const tmp = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, space) + "\n", { mode: 0o600 });
-  replace(tmp, file);
+  try {
+    writeFileSync(tmp, text, { mode: 0o600 });
+    replace(tmp, file, beforeReplace);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 };
+export const atomic = (file, value, space) => atomicText(file, JSON.stringify(value, null, space) + "\n");
 const magic = "@cortexkit/opencode-magic-context";
 export function withoutMagic(config) {
   const isMagic = e => {
@@ -240,7 +246,6 @@ async function locked(action, dir = join(root, "admission")) {
   } finally { rmSync(file,{force:true}); }
 }
 const selfBirth = memo(() => birth(process.pid));
-export const editWorkers = action => locked(action, workerFile + ".locks");
 async function healthy(svc, timeout=1500) {
   try { return (await api(svc, "/api/info", { timeout })).pid === svc.pid; } catch { return false; }
 }
