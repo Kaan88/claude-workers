@@ -58,8 +58,8 @@ pub(super) struct Step {
 
 const INSTALL: &str = r#"set -e
 export PATH="$HOME/.cargo/bin:$PATH" GIT_TERMINAL_PROMPT=0
-src=$HOME/.local/share/model-gateway/src
-repo=https://github.com/Kaan88/model-gateway
+src=$HOME/.local/share/model-gateway/claude-workers
+repo=https://github.com/Kaan88/claude-workers
 mkdir -p "$HOME/.local/share/model-gateway" ~/.local/bin
 if [ -e "$src" ] || [ -L "$src" ]; then
     top=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null || :)
@@ -69,16 +69,16 @@ if [ -e "$src" ] || [ -L "$src" ]; then
     fi
     origin=$(git -C "$src" remote get-url origin 2>/dev/null || :)
     if [ "$origin" != "$repo" ] && [ "$origin" != "$repo.git" ]; then
-        echo "$src has an unexpected origin. Use the official model-gateway repository." >&2
+        echo "$src has an unexpected origin. Use the official claude-workers repository." >&2
         exit 1
     fi
     git -C "$src" pull --ff-only origin
 else
-    git clone "$repo" "$src"
+    git clone --branch main "$repo" "$src"
 fi
 cd "$src"
-cargo build --release --locked -p model-gateway
-install -m 755 target/release/model-gateway ~/.local/bin/model-gateway.new
+cargo build --release --locked --manifest-path gateway/Cargo.toml --target-dir gateway/target --bin model-gateway
+install -m 755 gateway/target/release/model-gateway ~/.local/bin/model-gateway.new
 if [ -e ~/.local/bin/model-gateway ]; then
     cp -p ~/.local/bin/model-gateway ~/.local/bin/model-gateway.bak
 fi
@@ -125,9 +125,9 @@ fn transfer(server: &str, destination: &str, ssh_args: &[String]) -> String {
     format!(
         "# PowerShell, from the repository checkout\nrustup target add x86_64-unknown-linux-musl\n\
          $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'rust-lld'\n\
-         cargo build --release --locked -p model-gateway --target x86_64-unknown-linux-musl\n\
+         cargo build --release --locked --manifest-path gateway/Cargo.toml --target-dir gateway/target --bin model-gateway --target x86_64-unknown-linux-musl\n\
          if ($LASTEXITCODE -eq 0) {{\n    ssh {ssh} -- {server} 'mkdir -p ~/.local/bin'\n\
-         \x20   if ($LASTEXITCODE -eq 0) {{\n        scp {scp} -- target/x86_64-unknown-linux-musl/release/model-gateway {destination}\n\
+         \x20   if ($LASTEXITCODE -eq 0) {{\n        scp {scp} -- gateway/target/x86_64-unknown-linux-musl/release/model-gateway {destination}\n\
          \x20       if ($LASTEXITCODE -eq 0) {{ ssh {ssh} -- {server} {install} }}\n    }}\n}}"
     )
 }
@@ -272,7 +272,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("server");
         let installation = home.join(".local/bin/model-gateway");
-        let source = home.join(".local/share/model-gateway/src");
+        let source = home.join(".local/share/model-gateway/claude-workers");
+        let previous_source = home.join(".local/share/model-gateway/src");
+        std::fs::create_dir_all(&previous_source).unwrap();
         std::fs::create_dir_all(installation.parent().unwrap()).unwrap();
         std::fs::write(&installation, "installed binary").unwrap();
         let bash = std::env::var_os("MG_SETUP_TEST_BASH").unwrap_or_else(|| "bash".into());
@@ -285,15 +287,16 @@ mode={mode}
 git() {{
     case "$3" in
         rev-parse) test "$mode" != not_git && printf '%s\n' "$2" ;;
-        remote) if [ "$mode" = foreign ]; then echo https://elsewhere.example/project; else echo https://github.com/Kaan88/model-gateway.git; fi ;;
+        remote) if [ "$mode" = foreign ]; then echo https://elsewhere.example/project; else echo https://github.com/Kaan88/claude-workers.git; fi ;;
         pull) printf 'pulled %s\n' "$*" ;;
-        *) test "$1" = clone && mkdir -p "$3" ;;
+        *) test "$*" = "clone --branch main https://github.com/Kaan88/claude-workers $5" && mkdir -p "$5" ;;
     esac
 }}
 cargo() {{
     [ "$mode" != broken ] || return 88
-    mkdir -p target/release
-    printf 'built binary' > target/release/model-gateway
+    [ "$*" = 'build --release --locked --manifest-path gateway/Cargo.toml --target-dir gateway/target --bin model-gateway' ] || return 89
+    mkdir -p gateway/target/release
+    printf 'built binary' > gateway/target/release/model-gateway
 }}
 {script}"#
             );
@@ -303,7 +306,12 @@ cargo() {{
                 .output()
                 .unwrap()
         };
-        std::fs::create_dir_all(&source).unwrap();
+        let out = run_install("fresh");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(source.is_dir());
+        assert!(previous_source.is_dir());
+        assert_eq!(std::fs::read_to_string(&installation).unwrap(), "built binary");
+        std::fs::write(&installation, "installed binary").unwrap();
         for mode in ["not_git", "foreign", "broken"] {
             let out = run_install(mode);
             assert!(!out.status.success(), "{mode}");
@@ -383,6 +391,8 @@ generate"#,
         assert!(command.contains("'-P' '2222' '-i' 'C:\\SSH keys\\O''‘‘’’‚‚‛‛key' '-o' 'ProxyJump=bastion'"));
         assert!(command.contains("'user@host''‘‘’’‚‚‛‛name:~/.local/bin/model-gateway.scp-new'"));
         assert!(command.contains("mv -fT -- ~/.local/bin/model-gateway.scp-new"));
+        assert!(command.contains("--manifest-path gateway/Cargo.toml --target-dir gateway/target"));
+        assert!(command.contains("gateway/target/x86_64-unknown-linux-musl/release/model-gateway"));
     }
 
     #[test]

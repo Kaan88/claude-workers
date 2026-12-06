@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The panel's core (src/panel of the server's crate): every screen's data and every change.
-model-gateway = { git = "https://github.com/Kaan88/model-gateway", rev = "fe053ef53b71be59d69b15daf824344a276ec7ec" }
+model-gateway = { path = "../gateway" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"

@@ -132,7 +132,7 @@ GPT model, use the model ID shown by the picker for your account.
 
 Add the gateway’s OpenAI-compatible endpoint to your OpenCode configuration. Merge this example’s
 `home-gateway` entry into `providers` in `~/.config/opencode/opencode.json` (or `.jsonc`). Change the
-host and port to match your [gateway](https://github.com/Kaan88/model-gateway) and select a model the
+host and port to match your [gateway](../gateway/README.md) and select a model the
 gateway lists. For a keyed gateway, make `MODEL_GATEWAY_API_KEY` available to the bridge’s environment.
 A local gateway configured without authentication can omit `apiKey`.
 

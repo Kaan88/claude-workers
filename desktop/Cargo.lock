@@ -1751,7 +1751,6 @@ dependencies = [
 [[package]]
 name = "model-gateway"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/model-gateway?rev=fe053ef53b71be59d69b15daf824344a276ec7ec#fe053ef53b71be59d69b15daf824344a276ec7ec"
 dependencies = [
  "argon2",
  "bytes",

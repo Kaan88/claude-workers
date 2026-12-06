@@ -11,7 +11,7 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 - **OpenCode** runs workers that use OpenCode agents.
 - **Codex CLI** runs GPT workers using your Codex sign-in.
 - **Claude Code accounts** supply the logins or subscriptions for Claude workers. Use your existing login or configure another account.
-- **model-gateway** is optional. Connect it if you want workers to use models served by your gateway.
+- **Gateway (optional, Linux server).** [Install model-gateway](gateway/README.md#install-on-linux) to serve Claude Code and Codex models to OpenCode and other clients.
 
 ## Install
 
@@ -28,10 +28,6 @@ curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh
 1. Sign in to the backend you want to use. For example, install Codex and run `codex login`, or configure an agent and provider in OpenCode.
 2. In the Windows app, open **Workers → New worker**, give it a name such as `reviewer`, select its backend, and save. With the terminal on any OS, run `node workers.mjs add` from the bridge installation folder. See the [configuration guide](docs/configuration.md).
 3. Start a new Claude Code session. Ask Claude, “Use the `reviewer` worker to review this change. Bring me the findings before editing.”
-
-## Have a model-gateway server? Connect it
-
-[model-gateway](https://github.com/Kaan88/model-gateway) serves the Claude Code and Codex models on a machine you control. In the app, open **Settings** to connect over SSH, then use **Connect to OpenCode** to add the server’s models as a provider. See the [Windows app guide](docs/windows-app.md#have-a-model-gateway-server-connect-it).
 
 ## Documentation
 

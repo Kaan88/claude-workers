@@ -31,7 +31,7 @@ change is shown field by field). Secrets are masked in Raw JSON.
 
 ## Have a model-gateway server? Connect it
 
-Install the [gateway](https://github.com/Kaan88/model-gateway) on a Linux machine. In Claude Workers, set the server, user, port, and key file in **Settings**. See [gateway remote configuration](https://github.com/Kaan88/model-gateway/blob/main/docs/gateway.md#a-gateway-on-another-machine---remote).
+Install the [gateway](../gateway/README.md#install-on-linux) on a Linux machine. In Claude Workers, set the server, user, port, and key file in **Settings**. See [gateway remote configuration](../gateway/docs/gateway.md#a-gateway-on-another-machine---remote).
 
 **Set up the gateway** walks through installing
 it on a Linux server: every command can be copied, and with SSH set up each one has a Run button
@@ -61,6 +61,6 @@ $env:CARGO_TARGET_DIR = 'D:\cw-target'
 pwsh -File packaging\inno\build.ps1
 ```
 
-The script builds the desktop crate in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the desktop crate independently, use `cargo build --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path desktop/Cargo.toml`. The app uses the gateway’s library from a pinned Git revision. The gateway’s Linux executable is installed separately on the server.
+The script builds the desktop crate in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the desktop crate independently, use `cargo build --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path desktop/Cargo.toml`. The app compiles the library from the sibling `gateway/` directory. Install the Linux executable on the server with the [gateway installer](../gateway/README.md#install-on-linux).
 
 The former `model-gateway-setup-<version>.exe` packaged the Windows app and gateway command line together. It was built in the gateway repository with `packaging\inno\build.ps1` using Inno Setup 6 or 7 and installed per user. The Claude Workers setup has a new app identity, so Windows can manage it separately from that package.

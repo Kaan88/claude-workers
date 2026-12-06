@@ -447,9 +447,9 @@ Advance `mdshared-ui`, `mdshared-app`, and `mdshared-text` together from `0ac718
 - **LAN HTTP is accepted** for `http://192.168.1.3:18090/v1`. The connect flow shows the endpoint in its review; no extra warning step.
 - **The merged app replaces Workers Studio** in Claude Workers' setup (setup.ps1/setup.sh install the merged app; the Tauri Studio is retired after parity).
 - **GPT model limits are known values, not "Unset".** Context is the ChatGPT-login cap the gateway runs under: gpt-6.2-sol and gpt-6.1-terra 500,000; gpt-6.2-astra and gpt-6-luna 272,000. Output is 128,000 for all four (OpenAI's own entries in OpenCode's bundled model data: context 1,050,000, input 922,000, output 128,000; the 1,050,000 context applies to the paid API, not a ChatGPT login). Claude aliases: context 1,000,000, output 128,000 (measured).
-- **Set up the gateway** (new page; Application group, also the Overview empty state and linked from Settings): step-by-step installation of model-gateway on a Linux server, following README "Use", "Config file" and "systemd user unit":
+- **Set up the gateway** (new page; Application group, also the Overview empty state and linked from Settings): step-by-step installation of model-gateway on a Linux server, following the [gateway guide](../gateway/docs/gateway.md):
   1. Requirements on the server: Linux x86_64, the user the gateway runs as, the Claude CLI logged in (`claude` path), optionally the Codex CLI (`codex login`).
-  2. Get the binary: `cargo build --release -p model-gateway`, or the static musl build, then `scp model-gateway <user>@<host>:~/.local/bin/`.
+  2. Get the binary: `cargo build --release --locked --manifest-path gateway/Cargo.toml --bin model-gateway`, or the static musl build, then `scp model-gateway <user>@<host>:~/.local/bin/`.
   3. Named keys: `model-gateway keys new opencode` (secret shown once).
   4. Service: `model-gateway systemd-unit --limits-in ~/.config/model-gateway/gateway.conf --host <lan address> --port 18090 --keys ~/.config/model-gateway/keys.json --claude ~/.local/bin/claude [--codex ~/.local/bin/codex --codex-model ...] > ~/.config/systemd/user/model-gateway.service`, `systemctl --user daemon-reload && systemctl --user enable --now model-gateway`, `loginctl enable-linger "$USER"`.
   5. Connect this app: Settings → Server and SSH key file, **Test SSH**.

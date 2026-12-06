@@ -1,6 +1,6 @@
 # model-gateway guide
 
-For the Linux installer and first run, see the [quick start](../README.md).
+For the Linux installer and first run, see the [quick start](../README.md#install-on-linux). Existing deployments can follow the [standalone repository upgrade steps](../README.md#upgrade-from-the-standalone-repository).
 
 A small server that serves the Claude Code CLI and OpenAI's Codex CLI behind the standard APIs:
 the Anthropic Messages protocol and the OpenAI chat-completions, Responses and legacy
@@ -1587,10 +1587,11 @@ owner's decision under OpenAI's terms.
 ## Use
 
 ```
-cargo build --release -p model-gateway
+# Run from the Claude Workers repository root.
+cargo build --release --locked --manifest-path gateway/Cargo.toml --bin model-gateway
 # or, from any machine, a static Linux binary:
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    cargo build --release -p model-gateway --target x86_64-unknown-linux-musl
+    cargo build --release --locked --manifest-path gateway/Cargo.toml --bin model-gateway --target x86_64-unknown-linux-musl
 
 mkdir -p ~/.config/model-gateway
 model-gateway keygen > ~/.config/model-gateway/key && chmod 600 ~/.config/model-gateway/key
@@ -2307,8 +2308,8 @@ first list). An installed kweb-bridge is moved once, with `model-gateway migrate
 
 **Renamed** (old -> new):
 
-- the program, the crate and the GitHub repository: `kweb-bridge` -> `model-gateway`
-  (`Kaan88/kweb-bridge` -> `Kaan88/model-gateway`); the tests' stand-ins are still
+- the program and the crate went from `kweb-bridge` to `model-gateway`, now in the
+  `gateway/` directory of Claude Workers. The tests' stand-ins are still
   `fake-claude` and `fake-codex`;
 - the config folder: `~/.config/kweb-bridge` -> `~/.config/model-gateway`
   (`%APPDATA%\kweb-bridge` -> `%APPDATA%\model-gateway`), and with it the default keys file
@@ -2483,7 +2484,8 @@ Note: the old program, %h/.local/bin/kweb-bridge, is left where it is; remove it
 
 ## Development
 
-`cargo test -p model-gateway` runs the unit tests and integration tests that start the real
+From the Claude Workers repository root, `cargo test --locked --manifest-path gateway/Cargo.toml`
+runs the unit tests and integration tests that start the real
 gateway (`tests/gateway.rs`) on an ephemeral port with `fake-claude` (a second binary of this
 crate, `src/bin/fake_claude.rs`) in place of the CLI. The fake speaks the same stream-json (usage included) and makes the same MCP
 calls as CLI 2.1.325, driven by a script in `$CLAUDE_CONFIG_DIR/script.json`, so the tests need no

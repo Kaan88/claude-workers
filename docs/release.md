@@ -10,6 +10,10 @@ installed.
 pwsh -File packaging/inno/release.ps1
 ```
 
+The desktop build uses `desktop/Cargo.lock` and compiles the gateway library from
+`gateway/` at the same checkout. The **gateway** workflow tests and builds the Linux
+server separately.
+
 The local script writes `dist/release-<version>/` by default. The dry workflow uploads the same
 files as the `claude-workers-release` artifact.
 

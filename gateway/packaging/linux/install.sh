@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    printf '%s\n' 'Usage: packaging/linux/install.sh [model-gateway systemd-unit options]' \
+    printf '%s\n' 'Usage: gateway/packaging/linux/install.sh [model-gateway systemd-unit options]' \
         'Without options an existing user unit is kept. With options the unit is regenerated.'
     exit 0
 fi
@@ -12,11 +12,11 @@ if [[ $(uname -s) != Linux ]]; then
     exit 1
 fi
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+crate=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 bin="$HOME/.local/bin"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 unit="$unit_dir/model-gateway.service"
-target=$(realpath -m -- "${CARGO_TARGET_DIR:-$repo/target}")
+target=$(realpath -m -- "${CARGO_TARGET_DIR:-$crate/target}")
 exe="$bin/model-gateway"
 
 # Accept only unit/serving options. Help and version in the gateway CLI can exit
@@ -74,7 +74,7 @@ fi
 
 # Build for this Linux machine even if Cargo is configured to cross-compile.
 host=$(rustc -vV | sed -n 's/^host: //p')
-cargo build --release --locked --manifest-path "$repo/Cargo.toml" --bin model-gateway \
+cargo build --release --locked --manifest-path "$crate/Cargo.toml" --bin model-gateway \
     --target "$host" --target-dir "$target"
 
 mkdir -p -- "$bin" "$unit_dir"

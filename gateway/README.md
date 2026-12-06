@@ -7,14 +7,20 @@ Run Claude Code and optionally Codex on a machine you control, then call their m
 You’ll need Git, Rust with Cargo and a C linker, and Claude Code. Sign in with `claude` as the user who will run the gateway. To serve Codex models too, install Codex and run `codex login` as that user.
 
 ```sh
-git clone https://github.com/Kaan88/model-gateway.git
-cd model-gateway
-./packaging/linux/install.sh
+git clone https://github.com/Kaan88/claude-workers.git
+cd claude-workers
+./gateway/packaging/linux/install.sh
 systemctl --user daemon-reload
 systemctl --user enable --now model-gateway
 ```
 
 The installer builds from source, puts the binary in `~/.local/bin`, and generates a systemd user unit. The default endpoint is local to this machine. Running the installer again upgrades the binary and keeps an existing unit unless you pass new service options. When it replaces a unit, it saves the previous one as `model-gateway.service.bak`.
+
+### Upgrade from the standalone repository
+
+Clone Claude Workers as shown above. From that checkout, run `./gateway/packaging/linux/install.sh` with no options as the existing service user, then run `systemctl --user daemon-reload`, `systemctl --user restart model-gateway`, and `systemctl --user status model-gateway`. This keeps the existing user unit, configuration, keys, and state. If your unit or SSH command points directly into the old checkout, update it to use `~/.local/bin/model-gateway` before restarting or reconnecting. Update any source-based deploy scripts to use `gateway/Cargo.toml` and `gateway/packaging/linux/install.sh`.
+
+The Windows app’s setup uses a new managed checkout at `~/.local/share/model-gateway/claude-workers` and leaves the old checkout in place.
 
 ## Try it
 
@@ -28,7 +34,7 @@ To connect from another machine, configure an API key and a listen address befor
 
 ## Windows app
 
-The Windows app now lives in [Claude Workers](https://github.com/Kaan88/claude-workers). The gateway can run on its own. If you use the app, connect it to your Linux gateway over SSH.
+The gateway can run on its own. To manage it over SSH from Claude Workers, see the [Windows app guide](../docs/windows-app.md#have-a-model-gateway-server-connect-it).
 
 ## Documentation
 

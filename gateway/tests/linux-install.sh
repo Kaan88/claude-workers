@@ -2,7 +2,9 @@
 # Exercises the installer against fake Rust tools and a scratch home. No service is started.
 set -euo pipefail
 
-installer=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/packaging/linux/install.sh
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+installer="$repo/gateway/packaging/linux/install.sh"
+export EXPECTED_MANIFEST="$repo/gateway/Cargo.toml"
 tmp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd)
 scratch=$(mktemp -d "$tmp_root/model-gateway-install.XXXXXX")
 trap 'case "$scratch" in "$tmp_root"/model-gateway-install.*) rm -rf -- "$scratch";; esac' EXIT
@@ -25,6 +27,8 @@ SH
 cat > "$scratch/tools/cargo" <<'SH'
 #!/bin/bash
 set -e
+[[ $# == 11 && $4 == --manifest-path && $5 == "$EXPECTED_MANIFEST" ]]
+[[ ${10} == --target-dir && ${11} == "$CARGO_TARGET_DIR" ]]
 mkdir -p "$CARGO_TARGET_DIR/fixture-linux/release"
 cat > "$CARGO_TARGET_DIR/fixture-linux/release/model-gateway" <<'BIN'
 #!/bin/bash
@@ -40,6 +44,7 @@ SH
 chmod +x "$scratch/tools/"* "$HOME/.local/bin/claude"
 
 unit="$XDG_CONFIG_HOME/systemd/user/model-gateway.service"
+cd -- "$scratch"
 bash "$installer" --port 18100 > /dev/null
 grep -F -- "--port 18100 --claude $HOME/.local/bin/claude" "$unit"
 cp -- "$unit" "$scratch/original"
