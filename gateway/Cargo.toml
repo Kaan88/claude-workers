@@ -48,7 +48,7 @@ serde_json = "1"
 # The panel's plain data types (see `panel`) are serialized for the web panel's JSON.
 serde = { version = "1", features = ["derive"] }
 # The web panel's password, kept as an Argon2id hash (memory-hard, salted; see `web::auth`).
-argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 subtle = "2.6"
 # Hashes of the named keys (salted SHA-256, compared in constant time).
