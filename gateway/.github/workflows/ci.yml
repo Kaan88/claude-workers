@@ -1,0 +1,38 @@
+name: ci
+
+# Started by hand only (Actions tab, "Run workflow"): nothing runs on a push or a pull request,
+# so the repository uses no runner time unless asked. To run it on every push, add `push:` here.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # On Linux this also runs the tests Windows skips: key-file permissions and SIGTERM shutdown.
+      - run: cargo test --locked
+      - name: Build the static Linux binary
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin model-gateway
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-gateway-x86_64-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/model-gateway
+          if-no-files-found: error

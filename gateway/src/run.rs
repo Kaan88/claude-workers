@@ -1,0 +1,2330 @@
+//! CLI runs: starting one, parking it while the client runs its tools, and continuing it.
+//!
+//! Each run is owned by one task (the "actor") that holds the child process, reads its output,
+//! answers the MCP `tools/call` requests the CLI makes to the gateway, and sends [`Event`]s to the
+//! HTTP response currently attached to it. When the model asks for tools, the actor hands the
+//! calls to the client, drops the response (that HTTP exchange ends) and waits, with the CLI's
+//! `tools/call` requests held open, for the client's follow-up request carrying the results.
+//!
+//! A run of the Codex CLI (see `codex`) differs in two ways. Its output has whole messages and
+//! one usage at the end of the turn. And the model's tool call is the `tools/call` request
+//! itself: the actor gathers the requests that come within a moment of each other, hands them
+//! to the client as one turn's calls and holds them open as it does Claude's.
+//!
+//! The run ends, and the child is killed and waited for, when the answer is complete, the CLI
+//! fails or exits, the client does not come back in time, the run lives too long or uses too many
+//! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
+//! gateway shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::time::{sleep_until, timeout, Duration, Instant};
+
+use crate::cli::{self, RunDir, SystemArg};
+use crate::codex;
+use crate::codex_rollout;
+use crate::config::{Config, Limits};
+use crate::image::Image;
+use crate::image_work;
+use crate::log;
+use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
+use crate::secret::{random_alnum, random_hex, Secret};
+use crate::state::{Slot, State};
+use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
+
+/// What a run sends to the HTTP response attached to it.
+#[derive(Debug)]
+pub enum Event {
+    /// A model turn began; the input usage the service gave at its start (Anthropic's
+    /// `message_start` carries it).
+    Started(Usage),
+    Text(String),
+    /// The model wants these tools run; the response ends after them. With the usage of the
+    /// model turns this response saw.
+    ToolCalls(Vec<OutCall>, Usage),
+    /// Images the model generated (a Codex run), at the end of the answer's text and before
+    /// `Done`. They are not text: no stop sequence and no token limit looks at them.
+    Images(Vec<Image>),
+    ImageReport(ImageReport),
+    Done(Usage, Finish),
+    /// A fixed sentence of the gateway's; never the CLI's own text.
+    Error(&'static str),
+}
+
+#[derive(Debug, Default)]
+pub struct ImageReport {
+    pub(crate) rollout: codex_rollout::Report,
+    pub(crate) stdout: codex::ImageTool,
+}
+
+/// How an answer without tool calls ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finish {
+    /// The model ended its turn.
+    Stop,
+    /// A model turn reached the request's token limit.
+    Length,
+    /// The answer's text reached this stop sequence (left out of the text).
+    StopSequence(String),
+    /// The model declined to answer (its last turn ended with `refusal`).
+    Refusal,
+}
+
+impl Finish {
+    /// OpenAI's `finish_reason`.
+    pub fn openai(&self) -> &'static str {
+        match self {
+            Finish::Length => "length",
+            Finish::Stop | Finish::StopSequence(_) => "stop",
+            Finish::Refusal => "content_filter",
+        }
+    }
+}
+
+/// Holds back the end of the answer's text while it could be the start of a stop sequence, and
+/// cuts the text where one appears.
+#[derive(Debug, Default)]
+pub struct StopFilter {
+    stops: Vec<String>,
+    held: String,
+}
+
+impl StopFilter {
+    pub fn new(stops: Vec<String>) -> Self {
+        StopFilter { stops, held: String::new() }
+    }
+
+    /// The text that can go out now, and the stop sequence if one was reached (then nothing
+    /// after it goes out).
+    pub fn push(&mut self, text: &str) -> (String, Option<String>) {
+        if self.stops.is_empty() {
+            return (text.to_string(), None);
+        }
+        self.held.push_str(text);
+        let hit =
+            self.stops.iter().filter_map(|s| self.held.find(s.as_str()).map(|at| (at, s))).min_by_key(|(at, _)| *at);
+        if let Some((at, stop)) = hit {
+            let before = self.held[..at].to_string();
+            self.held.clear();
+            return (before, Some(stop.clone()));
+        }
+        let len = self.held.len();
+        let keep = (1..len.min(self.longest()).saturating_add(1))
+            .rev()
+            .find(|&k| {
+                self.held.is_char_boundary(len - k) && self.stops.iter().any(|s| s.starts_with(&self.held[len - k..]))
+            })
+            .unwrap_or(0);
+        let rest = self.held.split_off(len - keep);
+        (std::mem::replace(&mut self.held, rest), None)
+    }
+
+    /// What is held back, at the end of the text.
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+
+    fn longest(&self) -> usize {
+        self.stops.iter().map(String::len).max().unwrap_or(0)
+    }
+}
+
+pub const CLI_ERROR: &str = "the Claude CLI reported an error";
+pub const CLI_ENDED: &str = "the Claude CLI ended without an answer";
+/// The same two for a run of the Codex CLI.
+pub const CODEX_ERROR: &str = "the Codex CLI reported an error";
+pub const CODEX_ENDED: &str = "the Codex CLI ended without an answer";
+pub const IMAGE_CONTENT_POLICY: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
+pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
+pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
+pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
+pub const TOO_LONG: &str = "the run took too long";
+pub const SHUTTING_DOWN: &str = "the gateway is shutting down";
+pub const INTERNAL: &str = "the gateway failed";
+/// The operator ended the run (the admin channel's cancel, or the tunnel switch): asking again
+/// would only start it again, so it is not to be retried.
+pub const CANCELLED: &str = "the run was cancelled by the operator";
+/// The conversation does not fit the model. It begins with the words the Messages API uses,
+/// which clients look for to shorten a conversation (Claude Code does).
+pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
+/// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
+pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
+
+/// Whether an answer that failed with this message may be asked for again: a failure of the CLI
+/// or the gateway, not a limit the answer ran into.
+pub fn retryable(message: &str) -> bool {
+    [CLI_ERROR, CLI_ENDED, CODEX_ERROR, CODEX_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+}
+
+/// Which CLI runs a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Claude,
+    Codex,
+}
+
+impl Backend {
+    /// The CLI that serves `model`: Codex for the `--codex-model` ids, Claude for the rest.
+    pub fn of(config: &Config, model: &str) -> Backend {
+        if config.is_codex(model) {
+            Backend::Codex
+        } else {
+            Backend::Claude
+        }
+    }
+
+    /// The fixed sentence for a failure the CLI reported.
+    pub fn error(self) -> &'static str {
+        match self {
+            Backend::Claude => CLI_ERROR,
+            Backend::Codex => CODEX_ERROR,
+        }
+    }
+
+    /// The fixed sentence for a CLI that ended without an answer.
+    pub fn ended(self) -> &'static str {
+        match self {
+            Backend::Claude => CLI_ENDED,
+            Backend::Codex => CODEX_ENDED,
+        }
+    }
+}
+
+/// How a run's failure is told to the client: the status of a whole answer, and the error's
+/// type and code in each protocol's words (in a stream too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub status: u16,
+    /// The Messages API's error type.
+    pub anthropic: &'static str,
+    /// OpenAI's error type, code and the request field at fault.
+    pub openai: &'static str,
+    pub code: &'static str,
+    pub param: Option<&'static str>,
+}
+
+/// The failure a message of a run's stands for. What the services themselves refuse with a
+/// status of their own keeps that status here: a conversation that is too long is the
+/// request's fault (400; OpenAI's code is `context_length_exceeded`), a limit of the login is a
+/// 429. Everything else is the gateway's or the CLI's failure: 502, or 503 while shutting down.
+pub fn failure(message: &str) -> Failure {
+    let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
+    match message {
+        PROMPT_TOO_LONG => {
+            of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
+        }
+        UPSTREAM_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
+        SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
+        _ => of(502, "api_error", "server_error", "server_error", None),
+    }
+}
+
+/// The answer to a client's follow-up that left a call of the turn out.
+pub const NO_RESULT: &str = "the client sent no result for this call";
+
+/// The answer to the further calls of a turn when the client takes one call at a time.
+pub const ONE_AT_A_TIME: &str =
+    "the client takes one tool call at a time; make this call again after the first one's result";
+
+/// What a held `tools/call` is answered with: the client's result text (an error if the client says
+/// so), or one of the gateway's fixed sentences as an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolReply {
+    pub text: String,
+    pub is_error: bool,
+    pub images: Vec<Image>,
+}
+
+impl ToolReply {
+    pub fn error(text: &str) -> Self {
+        ToolReply { text: text.to_string(), is_error: true, images: Vec::new() }
+    }
+}
+
+/// The answer to a call of a tool the request did not offer (a Codex run; Claude's are left
+/// out of the turn as the stream is read).
+pub const NOT_OFFERED: &str = "this tool is not one the client offers";
+
+/// The answer to a call that cannot belong to the turn (another tool than the model named, or
+/// an id that is already waiting).
+pub const NO_MATCH: &str = "the call does not match the model's request";
+
+/// A `tools/call` request from the CLI, waiting for its result.
+pub struct McpCall {
+    /// The CLI's id for the call: Claude's `toolu_...`, Codex's `callId`.
+    pub tool_use_id: String,
+    pub name: String,
+    pub asked: Asked,
+    pub reply: oneshot::Sender<ToolReply>,
+}
+
+/// What a `tools/call` request is to its run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    /// Claude: the CLI's output names the model's tool use; the request waits for its result.
+    Result,
+    /// Codex: the request itself is the model's tool use, with these arguments (none when they
+    /// could not be read, see `codex::call_arguments`).
+    Call(Option<String>),
+}
+
+/// How long a Codex run gathers `tools/call` requests before it hands them to the client: calls
+/// the model makes together come within a moment of each other and go to the client together.
+const GATHER: Duration = Duration::from_millis(150);
+
+struct FollowUp {
+    /// `(toolu id, reply)` in the parked turn's order.
+    results: Vec<(String, ToolReply)>,
+    sink: mpsc::Sender<Event>,
+}
+
+/// A turn waiting for the client's results.
+struct Parked {
+    calls: Vec<CallMap>,
+    since: Instant,
+}
+
+/// One call of a parked turn: the id the client sees, the CLI's id and the tool's name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallMap {
+    pub gateway_id: String,
+    pub tool_use_id: String,
+    pub name: String,
+}
+
+/// What request handlers and the MCP endpoint know of a live run.
+pub struct RunHandle {
+    pub run_id: String,
+    secret: Secret,
+    pub model: String,
+    key: Option<Secret>,
+    pub tools: Vec<ToolDef>,
+    mcp_tx: mpsc::Sender<McpCall>,
+    follow_tx: mpsc::Sender<FollowUp>,
+    parked: Mutex<Option<Parked>>,
+    abort: Notify,
+    /// Ended to make room for a new request.
+    evict: Notify,
+    /// Set when the operator ends the run (the admin channel's cancel, or the tunnel switch).
+    cancelled: AtomicBool,
+    /// Set (with the parked turn taken) when the run is being ended to make room: a follow-up
+    /// for it then starts a fresh run instead of being refused.
+    evicted: AtomicBool,
+    /// What the status shows of it: no content.
+    pub meta: RunMeta,
+    pub started: Instant,
+}
+
+/// What a run is, for the status and the per-key limits: never anything of its content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunMeta {
+    /// The route it was started on, as displayed by the Activity and Usage pages.
+    pub route: &'static str,
+    /// The protocol of that route (`openai` or `anthropic`).
+    pub protocol: &'static str,
+    /// The key's label (`none`, `key-file` or a named key's).
+    pub label: String,
+    /// The named key's id.
+    pub key_id: Option<String>,
+    /// It was started by a public request: one that came through a trusted proxy (the tunnel).
+    pub public: bool,
+    /// The request that started it, in numbers and flags.
+    pub shape: openai::Shape,
+}
+
+/// A live run as the status shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInfo {
+    /// The first 8 characters of the run id: enough to name it for cancel and evict.
+    pub id: String,
+    pub age_secs: u64,
+    /// How long it has waited for tool results, when it waits.
+    pub parked_secs: Option<u64>,
+    pub model: String,
+    pub meta: RunMeta,
+}
+
+impl fmt::Debug for RunHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunHandle").field("model", &self.model).finish_non_exhaustive()
+    }
+}
+
+impl RunHandle {
+    /// Whether an `Authorization` header value carries this run's MCP secret (constant time).
+    pub fn authorizes(&self, header: &[u8]) -> bool {
+        Secret::new(format!("Bearer {}", self.secret.expose())).matches(header)
+    }
+
+    fn key_matches(&self, presented: Option<&Secret>) -> bool {
+        match (&self.key, presented) {
+            (None, None) => true,
+            (Some(k), Some(p)) => k.matches(p.expose().as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn parked(&self) -> MutexGuard<'_, Option<Parked>> {
+        self.parked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands a `tools/call` to the run; false if the run has ended.
+    pub async fn call(&self, call: McpCall) -> bool {
+        self.mcp_tx.send(call).await.is_ok()
+    }
+
+    /// Ends the run (a refused follow-up).
+    pub fn abort(&self) {
+        self.abort.notify_one();
+    }
+
+    /// Ends the run because the operator said so; its end is logged as that.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.abort.notify_one();
+    }
+
+    pub fn info(&self) -> RunInfo {
+        let parked_secs = self.parked().as_ref().map(|p| p.since.elapsed().as_secs());
+        RunInfo {
+            id: self.run_id.chars().take(8).collect(),
+            age_secs: self.started.elapsed().as_secs(),
+            parked_secs,
+            model: self.model.clone(),
+            meta: self.meta.clone(),
+        }
+    }
+}
+
+/// The live runs, by run id (for the MCP endpoint) and by the ids of their waiting tool calls.
+#[derive(Debug, Default)]
+pub struct Registry {
+    inner: Mutex<Inner>,
+    /// Told whenever a run leaves the registry (a request that ended a run to make room waits
+    /// for exactly that).
+    changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    runs: HashMap<String, Arc<RunHandle>>,
+    calls: HashMap<String, Arc<RunHandle>>,
+    /// Runs of a named key that are being started: counted against the key's limit from the
+    /// check until the run is in `runs`, so two requests at once cannot both take the last place.
+    starting: HashMap<String, usize>,
+}
+
+/// A place among a named key's runs, held while its run is being started. Dropped without a
+/// run (the start failed), it gives the place back.
+struct KeyPlace {
+    state: Arc<State>,
+    key_id: String,
+    held: bool,
+}
+
+impl Drop for KeyPlace {
+    fn drop(&mut self) {
+        if self.held {
+            self.state.registry.inner().give_back(&self.key_id);
+        }
+    }
+}
+
+impl Inner {
+    fn give_back(&mut self, key_id: &str) {
+        if let Some(n) = self.starting.get_mut(key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.starting.remove(key_id);
+            }
+        }
+    }
+}
+
+impl Registry {
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn run(&self, run_id: &str) -> Option<Arc<RunHandle>> {
+        self.inner().runs.get(run_id).cloned()
+    }
+
+    pub fn by_call(&self, call_id: &str) -> Option<Arc<RunHandle>> {
+        self.inner().calls.get(call_id).cloned()
+    }
+
+    /// The run that waits for this call's result, when it is a run of this key. A call of
+    /// another key's run names nothing here, exactly as an id that never was: whoever learns a
+    /// call id (they are sent to the client, and a client may log them) can neither continue nor
+    /// end a run that is not its own key's.
+    pub fn waiting(&self, call_id: &str, key: Option<&Secret>) -> Option<Arc<RunHandle>> {
+        self.by_call(call_id).filter(|h| h.key_matches(key))
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner().runs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every live run, oldest first.
+    pub fn snapshot(&self) -> Vec<RunInfo> {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
+        let mut out: Vec<(Instant, RunInfo)> = runs.iter().map(|h| (h.started, h.info())).collect();
+        out.sort_by_key(|(t, _)| *t);
+        out.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The live runs of a named key.
+    pub fn count_for_key(&self, key_id: &str) -> usize {
+        self.inner().runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count()
+    }
+
+    /// Takes a place among the key's runs if it has fewer than `cap` (running, waiting and
+    /// being started); the count and the taking are one step under the registry's lock.
+    fn take_place(&self, key_id: &str, cap: usize) -> bool {
+        let mut inner = self.inner();
+        let running = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count();
+        let starting = inner.starting.get(key_id).copied().unwrap_or(0);
+        if running.saturating_add(starting) >= cap {
+            return false;
+        }
+        *inner.starting.entry(key_id.to_string()).or_default() += 1;
+        true
+    }
+
+    /// Waits until some run leaves the registry, or a short while, at most until `deadline`.
+    async fn left(&self, deadline: Instant) {
+        let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
+        let _ = tokio::time::timeout_at(soon, self.changed.notified()).await;
+    }
+
+    /// Waits until the run is out of the registry; false if it is still there at `deadline`.
+    async fn gone(&self, run_id: &str, deadline: Instant) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the look, so a removal between the look and the wait is not missed.
+            changed.as_mut().enable();
+            if self.run(run_id).is_none() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return self.run(run_id).is_none();
+            }
+        }
+    }
+
+    /// The runs whose id starts with `prefix` (at least 4 characters).
+    fn named(&self, prefix: &str) -> Vec<Arc<RunHandle>> {
+        if prefix.len() < 4 {
+            return Vec::new();
+        }
+        self.inner().runs.values().filter(|h| h.run_id.starts_with(prefix)).cloned().collect()
+    }
+
+    /// Ends the run named by `prefix`; false when no single run has it.
+    pub fn cancel(&self, prefix: &str) -> bool {
+        match self.named(prefix).as_slice() {
+            [one] => {
+                one.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// How many live runs were started by public requests.
+    pub fn public_count(&self) -> usize {
+        self.inner().runs.values().filter(|h| h.meta.public).count()
+    }
+
+    /// Ends every run that was started by a public request, and no other. Returns how many.
+    pub fn cancel_public(&self) -> usize {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().filter(|h| h.meta.public).cloned().collect();
+        for run in &runs {
+            run.cancel();
+        }
+        runs.len()
+    }
+
+    /// How many runs wait for tool results.
+    pub fn parked_count(&self) -> usize {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
+        runs.iter().filter(|h| h.parked().is_some()).count()
+    }
+
+    /// Ends waiting runs: the one named by `prefix`, or all of them. Returns how many.
+    pub fn evict_parked(&self, prefix: Option<&str>) -> usize {
+        let runs = match prefix {
+            Some(p) => self.named(p),
+            None => self.inner().runs.values().cloned().collect(),
+        };
+        let mut n = 0;
+        for handle in runs {
+            let taken = handle.parked().take();
+            if let Some(turn) = taken {
+                handle.evicted.store(true, Ordering::SeqCst);
+                self.remove_calls(&turn.calls);
+                handle.evict.notify_one();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Puts a run in; the place its key held for it while it started becomes the run itself.
+    fn insert_run(&self, handle: &Arc<RunHandle>, place: Option<KeyPlace>) {
+        let mut inner = self.inner();
+        inner.runs.insert(handle.run_id.clone(), handle.clone());
+        if let Some(mut place) = place {
+            place.held = false;
+            inner.give_back(&place.key_id);
+        }
+    }
+
+    fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) {
+        let mut inner = self.inner();
+        for c in ids {
+            inner.calls.insert(c.gateway_id.clone(), handle.clone());
+        }
+    }
+
+    fn remove_calls(&self, ids: &[CallMap]) {
+        let mut inner = self.inner();
+        for c in ids {
+            inner.calls.remove(&c.gateway_id);
+        }
+    }
+
+    fn remove_run(&self, handle: &Arc<RunHandle>) {
+        {
+            let mut inner = self.inner();
+            inner.runs.remove(&handle.run_id);
+            inner.calls.retain(|_, h| !Arc::ptr_eq(h, handle));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Ends the run with this key that has waited longest for tool results, to make room.
+    /// False if there is none. (The client stops a chat by not sending the results, so a parked run
+    /// may wait for a follow-up that never comes.) Only ever a run of the same key: no request
+    /// can end another key's run.
+    fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
+        self.evict_longest(|h| h.key_matches(key)).is_some()
+    }
+
+    /// The same for a named key, by its id: the run that was ended, if there was one.
+    fn evict_longest_parked_of(&self, key_id: &str) -> Option<Arc<RunHandle>> {
+        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id))
+    }
+
+    /// The parked turn is taken under its lock, as a follow-up takes it: either the follow-up
+    /// continues the run or the eviction ends it, never both, and two requests never evict the
+    /// same run.
+    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool) -> Option<Arc<RunHandle>> {
+        let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
+        let mut parked: Vec<(Instant, Arc<RunHandle>)> = runs
+            .into_iter()
+            .filter(|h| mine(h))
+            .filter_map(|h| {
+                let since = h.parked().as_ref().map(|p| p.since)?;
+                Some((since, h))
+            })
+            .collect();
+        parked.sort_by_key(|(since, _)| *since);
+        for (_, handle) in parked {
+            let taken = handle.parked().take();
+            if let Some(turn) = taken {
+                handle.evicted.store(true, Ordering::SeqCst);
+                self.remove_calls(&turn.calls);
+                handle.evict.notify_one();
+                return Some(handle);
+            }
+        }
+        None
+    }
+}
+
+/// The results of a follow-up, in the parked turn's order and keyed by the CLI's ids, if the
+/// follow-up names only calls of the turn, each at most once, and at least one. A call it leaves
+/// out is answered with [`NO_RESULT`] as an error (a client may take fewer calls of a turn than
+/// the model made, as the client does beyond its own limit).
+pub fn map_results(parked: &[CallMap], trailing: &[ToolOut]) -> Option<Vec<(String, ToolReply)>> {
+    if trailing.is_empty() || trailing.len() > parked.len() {
+        return None;
+    }
+    let mut by_id = HashMap::new();
+    for out in trailing {
+        if !parked.iter().any(|c| c.gateway_id == out.id) || by_id.insert(out.id.as_str(), out).is_some() {
+            return None;
+        }
+    }
+    let reply = |c: &CallMap| match by_id.get(c.gateway_id.as_str()) {
+        Some(out) => ToolReply { text: out.text.clone(), is_error: out.is_error, images: out.images.clone() },
+        None => ToolReply::error(NO_RESULT),
+    };
+    Some(parked.iter().map(|c| (c.tool_use_id.clone(), reply(c))).collect())
+}
+
+/// What to do with a request, judged by the tool results it ends with.
+pub enum Continuation {
+    /// Start a new run.
+    Fresh,
+    /// Hand these results to a parked run and attach the response to it.
+    Continue(Arc<RunHandle>, Vec<(String, ToolReply)>),
+    /// Refuse; the runs named have been ended.
+    Refuse,
+}
+
+pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
+    // Only runs of this key are looked at, before anything of a run is taken or ended.
+    let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.waiting(&t.id, key)).collect();
+    let Some(handle) = handles.iter().flatten().next().cloned() else {
+        // No id names a live run of this key: nothing to continue (no tool results, or the run
+        // is gone because the gateway restarted or the run timed out, or the ids are those of
+        // another key's run, which is left alone). See `start` for what happens.
+        return Continuation::Fresh;
+    };
+    let same_run = handles.iter().all(|h| h.as_ref().is_some_and(|h| Arc::ptr_eq(h, &handle)));
+    if !same_run {
+        for h in handles.iter().flatten() {
+            h.abort();
+        }
+        return Continuation::Refuse;
+    }
+    let taken = handle.parked().take();
+    let Some(parked) = taken else {
+        if handle.evicted.load(Ordering::SeqCst) {
+            // Ended to make room just now: the conversation goes on in a fresh run.
+            return Continuation::Fresh;
+        }
+        // Another follow-up got there first; leave that one be.
+        return Continuation::Refuse;
+    };
+    registry.remove_calls(&parked.calls);
+    if handle.model != model {
+        handle.abort();
+        return Continuation::Refuse;
+    }
+    match map_results(&parked.calls, trailing) {
+        Some(results) => Continuation::Continue(handle, results),
+        None => {
+            handle.abort();
+            Continuation::Refuse
+        }
+    }
+}
+
+/// Ends the waiting run these tool results belong to, without continuing it: the request that
+/// carries them goes on in a fresh run (the user wrote something new after the results). Only a
+/// run of the same key. True if one was ended; its slot comes free once its process is gone.
+pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -> bool {
+    let mut ended = false;
+    for result in results {
+        let Some(handle) = registry.waiting(&result.id, key) else { continue };
+        let taken = handle.parked().take();
+        if let Some(turn) = taken {
+            handle.evicted.store(true, Ordering::SeqCst);
+            registry.remove_calls(&turn.calls);
+            handle.evict.notify_one();
+            ended = true;
+        }
+    }
+    ended
+}
+
+/// A fresh id for a tool call, as the protocol's own service writes one: `toolu_01` and 22
+/// letters and digits for the Messages API, `call_` and 24 for OpenAI's. Random either way (131
+/// bits and more): a follow-up is matched to its run by these.
+pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
+    match protocol {
+        "anthropic" => Ok(format!("toolu_01{}", random_alnum(22)?)),
+        _ => Ok(format!("call_{}", random_alnum(24)?)),
+    }
+}
+
+/// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
+pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
+    handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
+}
+
+/// Codex's model catalog as a run gets it (see [`codex::locked_catalog`]): what `codex debug
+/// models` prints, asked with the run's own environment in its empty directory, then locked.
+/// Asked anew for each run, so a catalog Codex updated is never missed. Err: why there is none,
+/// with [`StartError::Cli`] when Codex could not be started at all (as its run would not be).
+async fn codex_catalog(
+    codex_path: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    work: &std::path::Path,
+) -> Result<Vec<u8>, (StartError, String)> {
+    let failed = |why: String| (StartError::Internal, why);
+    let mut command = tokio::process::Command::new(codex_path);
+    command
+        .args(codex::CATALOG_ARGS)
+        .env_clear()
+        .envs(env.iter().cloned())
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = match timeout(codex::CATALOG_WAIT, command.output()).await {
+        Err(_) => return Err(failed(format!("`codex debug models` took over {} s", codex::CATALOG_WAIT.as_secs()))),
+        Ok(Err(e)) => return Err((StartError::Cli, format!("`codex debug models` could not be started: {e}"))),
+        Ok(Ok(output)) => output,
+    };
+    if !output.status.success() {
+        return Err(failed(format!("`codex debug models` failed: {}", output.status)));
+    }
+    if output.stdout.len() > codex::CATALOG_MAX {
+        return Err(failed("`codex debug models` printed too much".into()));
+    }
+    codex::locked_catalog(&output.stdout).ok_or_else(|| failed("`codex debug models` printed no model catalog".into()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartError {
+    Busy,
+    /// The key has as many runs as it may have, and none of them waits for tool results.
+    KeyBusy,
+    Cli,
+    Internal,
+}
+
+/// How long a request waits for the run it ended to make room.
+const ROOM_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub(crate) struct StartOptions {
+    pub room_coming: bool,
+    pub image: Option<Arc<image_work::Lease>>,
+}
+
+/// Starts a run for `req`, attached to `sink`.
+///
+/// A request that ends with tool results also comes here when no live run waits for them (the
+/// gateway restarted, or the run timed out and was killed): a CLI process cannot be rebuilt from
+/// the outside, so the whole conversation, earlier tool calls and results included, is flattened
+/// into the new run's prompt as fenced data and the model carries on from there.
+///
+/// `key_cap`: the most runs the named key of `meta` may have at once. At that number the key's
+/// own longest-waiting run is ended to make room (as at the gateway's own limit); a key whose
+/// runs are all busy is refused. The count and the start are one step: the place is taken under
+/// the registry's lock and held until the run is registered, so requests at the same moment
+/// cannot go over the cap together.
+///
+/// `room_coming`: a run of this key was ended just now for this request (see [`abandon`]); its
+/// slot comes free in a moment and is waited for.
+pub(crate) async fn start(
+    state: &Arc<State>,
+    req: &ChatRequest,
+    key: Option<Secret>,
+    sink: mpsc::Sender<Event>,
+    meta: RunMeta,
+    key_cap: Option<usize>,
+    StartOptions { room_coming, image }: StartOptions,
+) -> Result<tokio::task::JoinHandle<()>, StartError> {
+    if *state.shutdown.borrow() {
+        return Err(StartError::Busy);
+    }
+    let limits = state.limits();
+    let mut made_room = room_coming;
+    let place = match (&meta.key_id, key_cap) {
+        (Some(id), Some(cap)) => {
+            let deadline = Instant::now() + ROOM_WAIT;
+            // A run of this key may be on its way out (ended for this very request): its place
+            // comes free when it leaves the registry, which takes a moment.
+            let leaving_until = Instant::now() + if room_coming { Duration::from_secs(3) } else { Duration::ZERO };
+            while !state.registry.take_place(id, cap.max(1)) {
+                if Instant::now() < leaving_until {
+                    state.registry.left(leaving_until).await;
+                    continue;
+                }
+                // At its limit: only a run of this same key that waits for tool results may go.
+                let Some(ended) = state.registry.evict_longest_parked_of(id) else {
+                    return Err(StartError::KeyBusy);
+                };
+                made_room = true;
+                if !state.registry.gone(&ended.run_id, deadline).await {
+                    return Err(StartError::KeyBusy);
+                }
+            }
+            Some(KeyPlace { state: state.clone(), key_id: id.clone(), held: true })
+        }
+        _ => None,
+    };
+    let permit = match state.slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        // A run was ended just now for this request (above), or one is ended here: it gives its
+        // slot back once its process is gone. Not while `max-runs` was lowered and slots are
+        // still to be taken back: the slot of a run that ends then goes to no one, so the
+        // waiting run is left alone and the request is told to try again.
+        Err(_) if made_room || (!state.slots_owed() && state.registry.evict_longest_parked(key.as_ref())) => {
+            match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => return Err(StartError::Busy),
+            }
+        }
+        Err(_) => return Err(StartError::Busy),
+    };
+    let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
+    let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
+    let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
+    let (mut system, prompt) = req.prompt(&nonce);
+    let mut notes = req.notes();
+    // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
+    if limits.client_note && !req.tools.is_empty() {
+        notes.push(openai::CLIENT_NOTE.to_string());
+    }
+    for note in notes {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&note);
+    }
+    let backend = Backend::of(&state.config, &req.model);
+    let effort = req.effort.as_deref().or(state.config.effort.as_deref());
+
+    let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
+    dir.restrict().await;
+    // Always in a private file: the system prompt is request content and must not show on the
+    // CLI's command line, where other users of the machine could read it.
+    let system_file = if system.is_empty() {
+        None
+    } else {
+        Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
+    };
+    let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex) {
+        (Backend::Codex, Some(codex_path)) => {
+            // Codex takes images as files: each goes into the run's private directory, and only
+            // its path, which says nothing of the request, is an argument.
+            let (dir, text, files) = if prompt.images() > 0 {
+                let lease = image.clone();
+                image_work::blocking(move || {
+                    let _lease = lease;
+                    let (text, images) = codex::prompt(&prompt);
+                    let mut files = Vec::with_capacity(images.len());
+                    for (n, image) in images.iter().enumerate() {
+                        let bytes = image.bytes().ok_or(StartError::Internal)?;
+                        let name = format!("image-{}.{}", n + 1, image.extension());
+                        files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
+                    }
+                    Ok::<_, StartError>((dir, text, files))
+                })
+                .await
+                .map_err(|refusal| {
+                    if refusal == openai::Refusal::Busy {
+                        StartError::Busy
+                    } else {
+                        StartError::Internal
+                    }
+                })??
+            } else {
+                (dir, prompt.text(), Vec::new())
+            };
+            // The tool's own limit from the gateway's limit as it is now, as for Claude below.
+            let endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
+                port: state.mcp_port,
+                run_id: &run_id,
+                tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
+            });
+            // No run without the locked catalog: Codex's own gives a model tools no switch takes away.
+            let catalog = codex_catalog(codex_path, &state.codex_env, &dir.work).await.map_err(|(error, why)| {
+                log::line(format_args!("codex: no model catalog ({why}); the run was refused"));
+                error
+            })?;
+            let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
+            let private_home = image.as_ref().and_then(|_| {
+                let path = dir.cfg.join("codex");
+                codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+            });
+            let session = codex::Session { work: &dir.work, private_home: private_home.as_deref() };
+            let args =
+                codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
+                    .ok_or(StartError::Internal)?;
+            let mut command = tokio::process::Command::new(codex_path);
+            command.args(args).env_clear().envs(state.codex_env.iter().cloned());
+            if let Some(home) = &private_home {
+                command.env("CODEX_HOME", home);
+            }
+            if endpoint.is_some() {
+                // In the environment of this one process, never on its command line.
+                command.env(codex::SECRET_ENV, secret.expose());
+            }
+            (command, text, dir, private_home)
+        }
+        _ => {
+            // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
+            let stream_json = prompt.images() > 0;
+            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+            let mcp_config = if req.tools.is_empty() {
+                None
+            } else {
+                let config = cli::mcp_config_json(state.mcp_port, &run_id, &secret);
+                Some(dir.write_private("mcp.json", config.as_bytes()).map_err(|_| StartError::Internal)?)
+            };
+            let system_arg = system_file.as_deref().map(SystemArg::File).unwrap_or(SystemArg::None);
+            let mut command = tokio::process::Command::new(&state.config.claude);
+            command
+                .args(cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json))
+                .env_clear()
+                .envs(state.child_env.iter().cloned());
+            // Every turn gets the gateway's budget, so thinking never cuts an answer short. A small
+            // client limit is enforced on the answer's visible text instead (about four characters
+            // a token); a large one is "as much as you need" and not enforced.
+            command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
+            // Thinking follows the request (`--thinking request`); see `cli::thinking_tokens`.
+            let own_effort = state.config.effort.as_deref();
+            if let Some(tokens) = cli::thinking_tokens(limits.thinking, req.thinking, req.effort.as_deref(), own_effort)
+            {
+                command.env(cli::THINKING_ENV, tokens.to_string());
+            }
+            // From the limit as it is now, not as it was when the gateway started: a run parks for
+            // the `--followup-timeout` in force, and its CLI must not give up on the call before
+            // that.
+            command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
+            (command, input, dir, None)
+        }
+    };
+    command
+        .current_dir(&dir.work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Its own process group, so that the whole tree can be ended (see `finish`).
+    #[cfg(unix)]
+    command.process_group(0);
+    // The request's own token limit, when it is small enough to be meant (see above).
+    let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let (mcp_tx, mcp_rx) = mpsc::channel(16);
+    let (follow_tx, follow_rx) = mpsc::channel(1);
+    let handle = Arc::new(RunHandle {
+        run_id,
+        secret,
+        model: req.model.clone(),
+        key,
+        tools: req.tools.clone(),
+        mcp_tx,
+        follow_tx,
+        parked: Mutex::new(None),
+        abort: Notify::new(),
+        evict: Notify::new(),
+        evicted: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        meta,
+        started: Instant::now(),
+    });
+    state.registry.insert_run(&handle, place);
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            state.registry.remove_run(&handle);
+            dir.remove().await;
+            return Err(StartError::Cli);
+        }
+    };
+    state.stats.run_started(&req.model);
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        state.registry.remove_run(&handle);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        dir.remove().await;
+        return Err(StartError::Internal);
+    };
+    // Written from its own task, so a long prompt cannot block reading the answer.
+    let stdin_lease = image.clone();
+    tokio::spawn(async move {
+        let _lease = stdin_lease;
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    });
+
+    let max_line = if image.is_some() {
+        image_work::MAX_CLI_LINE
+    } else {
+        limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
+    };
+    let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
+    let cli_names: HashMap<String, String> =
+        req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
+    let actor = Actor {
+        state: state.clone(),
+        limits: (*limits).clone(),
+        handle: handle.clone(),
+        pid: child.id(),
+        child,
+        dir: Some(dir),
+        _permit: Slot::new(state, permit),
+        lines: LineReader::new(BufReader::new(stdout), max_line),
+        mcp_rx,
+        follow_rx,
+        shutdown: state.shutdown.clone(),
+        sink: Some(sink),
+        streamed: false,
+        turn: Turn::default(),
+        tool_names: cli_names,
+        stop: StopFilter::new(req.stop.clone()),
+        cut_at_length: enforced.is_some(),
+        one_call: !req.parallel_calls,
+        expected: HashMap::new(),
+        held: HashMap::new(),
+        waiting: HashMap::new(),
+        parked_until: None,
+        rounds: 0,
+        usage: Usage::default(),
+        refused: false,
+        no_answer: None,
+        codex: (backend == Backend::Codex).then(codex::Translator::default),
+        private_codex_home,
+        image_work: image,
+        gathered: Vec::new(),
+        gather_until: None,
+        unsent: String::new(),
+        images: Vec::new(),
+        deadline: Instant::now() + limits.run_timeout,
+        visible_limit,
+        visible_left: visible_limit,
+        announced: false,
+        emit_end: None,
+        turn_start: None,
+        turn_chars: 0,
+    };
+    Ok(tokio::spawn(actor.run()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Finished,
+    CliFailed,
+    CliGone,
+    ClientGone,
+    FollowUpTimeout,
+    RunTimeout,
+    Refused,
+    Evicted,
+    Limit,
+    /// A stop sequence or the token limit was reached; the answer is complete.
+    Cut,
+    Shutdown,
+    Internal,
+    /// The streaming client stopped reading for too long.
+    Stalled,
+    /// The CLI wrote a line longer than the gateway reads.
+    LineTooLong,
+    /// The operator ended it.
+    Cancelled,
+}
+
+impl End {
+    fn describe(self) -> &'static str {
+        match self {
+            End::Finished => "finished",
+            End::CliFailed => "the CLI reported an error",
+            End::CliGone => "the CLI exited without an answer",
+            End::ClientGone => "the client went away",
+            End::FollowUpTimeout => "no tool results in time",
+            End::RunTimeout => "the run took too long",
+            End::Refused => "a follow-up did not match",
+            End::Evicted => "it waited for tool results and a new request needed its slot",
+            End::Limit => "a tool limit was exceeded",
+            End::Cut => "the answer reached a stop sequence or its token limit",
+            End::Shutdown => "the gateway is shutting down",
+            End::Internal => "internal failure",
+            End::Stalled => "the client stopped reading",
+            End::LineTooLong => "the CLI wrote a line longer than the gateway reads",
+            End::Cancelled => "cancelled by the operator",
+        }
+    }
+}
+
+/// How many characters of visible text a token of a client's `max_tokens` allows.
+pub const CHARS_PER_TOKEN: usize = 4;
+
+/// One line of the CLI's output, read with a bound on its length.
+enum Line {
+    Text(String),
+    TooLong,
+    End,
+}
+
+/// Reads the CLI's output line by line, never holding more than `max` bytes of one line (a
+/// plain `lines()` would grow without end on a line with no newline). Cancel-safe: what was
+/// read stays in the buffer.
+struct LineReader<R = BufReader<ChildStdout>> {
+    inner: R,
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> LineReader<R> {
+    fn new(inner: R, max: usize) -> Self {
+        LineReader { inner, buf: Vec::new(), max }
+    }
+
+    async fn next_line(&mut self) -> Line {
+        loop {
+            let available = match self.inner.fill_buf().await {
+                Ok(b) => b,
+                Err(_) => return Line::End,
+            };
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Line::End;
+                }
+                let rest = std::mem::take(&mut self.buf);
+                return Line::Text(String::from_utf8_lossy(&rest).into_owned());
+            }
+            let (take, done) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            if self.buf.len() + take > self.max {
+                self.buf.clear();
+                return Line::TooLong;
+            }
+            self.buf.extend_from_slice(&available[..take]);
+            self.inner.consume(take);
+            if done {
+                let mut line = std::mem::take(&mut self.buf);
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Line::Text(String::from_utf8_lossy(&line).into_owned());
+            }
+        }
+    }
+}
+
+/// Most `tools/call` requests held at once: twice the calls a turn may have, and at least this.
+const HELD_MIN: usize = 32;
+
+/// The `tools/call` requests one run may hold open at once, with this many calls allowed a turn.
+pub fn held_calls(max_calls: usize) -> usize {
+    max_calls.saturating_mul(2).max(HELD_MIN)
+}
+
+struct Actor {
+    state: Arc<State>,
+    limits: Limits,
+    handle: Arc<RunHandle>,
+    child: Child,
+    dir: Option<RunDir>,
+    _permit: Slot,
+    lines: LineReader,
+    /// The child's process id (its process group on Unix), kept for `finish`.
+    pid: Option<u32>,
+    mcp_rx: mpsc::Receiver<McpCall>,
+    follow_rx: mpsc::Receiver<FollowUp>,
+    shutdown: watch::Receiver<bool>,
+    /// The attached response; none while parked.
+    sink: Option<mpsc::Sender<Event>>,
+    /// Whether text went to the attached response (else the final `result` text is sent).
+    streamed: bool,
+    turn: Turn,
+    /// The tools' names toward the CLI, with the client's own names.
+    tool_names: HashMap<String, String>,
+    stop: StopFilter,
+    /// The request set a token limit: a turn that reaches it ends the answer.
+    cut_at_length: bool,
+    /// The visible text the request's token limit allows, in characters, and what is left of it
+    /// for the attached response.
+    visible_limit: Option<usize>,
+    visible_left: Option<usize>,
+    /// The attached response heard of the current turn's start.
+    announced: bool,
+    deadline: Instant,
+    /// Why a send to the response gave up, when it did not simply go away.
+    emit_end: Option<End>,
+    /// The usage the service gave at the start of the model turn that is going on; none between
+    /// turns. A turn's whole usage comes only at its end, so when the gateway ends an answer in
+    /// the middle of a turn (a stop sequence, the text limit) this is what is known of it.
+    turn_start: Option<Usage>,
+    /// The characters of text the turn that is going on has given the response.
+    turn_chars: usize,
+    /// The client takes one tool call per turn.
+    one_call: bool,
+    /// The calls of the parked (or just resumed) turn: CLI id to tool name.
+    expected: HashMap<String, String>,
+    /// `tools/call` requests waiting for their result, by CLI id.
+    held: HashMap<String, oneshot::Sender<ToolReply>>,
+    /// Results that came before their `tools/call`, by CLI id.
+    waiting: HashMap<String, ToolReply>,
+    parked_until: Option<Instant>,
+    rounds: u32,
+    /// Tokens of the model turns since the current response was attached.
+    usage: Usage,
+    /// The last model turn ended with `refusal`.
+    refused: bool,
+    /// Why the service gave the CLI no answer, when the CLI said so.
+    no_answer: Option<stream::Refused>,
+    /// A run of the Codex CLI: the reader of its output.
+    codex: Option<codex::Translator>,
+    private_codex_home: Option<std::path::PathBuf>,
+    /// Covers generated data and any blocking work even if the response goes away.
+    image_work: Option<Arc<image_work::Lease>>,
+    /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
+    /// the client, and when they will be (see [`GATHER`]).
+    gathered: Vec<ToolUse>,
+    gather_until: Option<Instant>,
+    /// Codex: a message that came while no response was attached (the turn was parked); it
+    /// opens the next response.
+    unsent: String,
+    /// Codex: the images the model generated, read when its turn completed.
+    images: Vec<Image>,
+}
+
+async fn closed(sink: &Option<mpsc::Sender<Event>>) {
+    match sink {
+        Some(s) => s.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(until: Option<Instant>) {
+    match until {
+        Some(t) => sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Actor {
+    async fn run(mut self) {
+        let end = self.drive().await;
+        self.finish(end).await;
+    }
+
+    async fn drive(&mut self) -> End {
+        let deadline = self.deadline;
+        loop {
+            let parked_until = self.parked_until;
+            tokio::select! {
+                line = self.lines.next_line() => match line {
+                    Line::Text(line) => {
+                        if let Some(end) = self.on_line(&line).await {
+                            return end;
+                        }
+                    }
+                    Line::TooLong => {
+                        self.emit(Event::Error(INTERNAL)).await;
+                        return End::LineTooLong;
+                    }
+                    Line::End => {
+                        if self.image_work.is_some() {
+                            self.emit_image_report().await;
+                        }
+                        return End::CliGone;
+                    }
+                },
+                Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
+                Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                    self.on_follow(follow);
+                    if let Some(end) = self.after_follow().await {
+                        return end;
+                    }
+                }
+                _ = sleep_opt(self.gather_until) => {
+                    self.gather_until = None;
+                    let calls = std::mem::take(&mut self.gathered);
+                    if let Some(end) = self.park(calls).await {
+                        return end;
+                    }
+                }
+                _ = closed(&self.sink) => return End::ClientGone,
+                _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
+                _ = sleep_until(deadline) => return End::RunTimeout,
+                _ = self.handle.abort.notified() => return End::Refused,
+                _ = self.handle.evict.notified() => return End::Evicted,
+                _ = self.shutdown.changed() => return End::Shutdown,
+            }
+        }
+    }
+
+    /// Sends to the attached response; false if it has gone away, or has read nothing for
+    /// `--followup-timeout` (a streaming client that stopped reading), or the run must end
+    /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
+    /// against all of these, so a client that does not read cannot keep the run and its slot.
+    async fn emit(&mut self, event: Event) -> bool {
+        let Some(sink) = self.sink.clone() else { return true };
+        let stall = self.limits.followup_timeout;
+        let outcome = tokio::select! {
+            sent = sink.send(event) => if sent.is_ok() { None } else { Some(End::ClientGone) },
+            _ = tokio::time::sleep(stall) => Some(End::Stalled),
+            _ = sleep_until(self.deadline) => Some(End::RunTimeout),
+            _ = self.shutdown.changed() => Some(End::Shutdown),
+            _ = self.handle.abort.notified() => Some(End::Refused),
+        };
+        match outcome {
+            None => true,
+            Some(end) => {
+                self.emit_end.get_or_insert(end);
+                false
+            }
+        }
+    }
+
+    /// The part of `text` the request's token limit still allows, and whether the limit is now
+    /// reached.
+    fn within_limit(&mut self, text: String) -> (String, bool) {
+        let Some(left) = self.visible_left else { return (text, false) };
+        let count = text.chars().count();
+        // Text that just fits is not a cut: the answer ends as the model ends it, unless more comes.
+        if count <= left {
+            self.visible_left = Some(left - count);
+            return (text, false);
+        }
+        self.visible_left = Some(0);
+        let cut: String = text.chars().take(left).collect();
+        (cut, true)
+    }
+
+    async fn on_line(&mut self, line: &str) -> Option<End> {
+        let events = match self.codex.as_mut() {
+            Some(codex) => codex.line(line),
+            None => vec![stream::parse_line(line)],
+        };
+        for event in events {
+            if let Some(end) = self.on_event(event).await {
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    fn backend(&self) -> Backend {
+        if self.codex.is_some() {
+            Backend::Codex
+        } else {
+            Backend::Claude
+        }
+    }
+
+    async fn on_event(&mut self, event: CliEvent) -> Option<End> {
+        match event {
+            CliEvent::MessageStart { usage } => {
+                self.turn_start = Some(usage);
+                self.turn_chars = 0;
+                if !self.announced {
+                    self.announced = true;
+                    if !self.emit(Event::Started(usage)).await {
+                        return Some(End::ClientGone);
+                    }
+                }
+            }
+            CliEvent::Text(text) if self.codex.is_some() => {
+                // Codex writes whole messages, and may write several in a turn (a few words
+                // before its tool calls, then the answer): a blank line keeps them apart.
+                if self.sink.is_none() {
+                    if !self.unsent.is_empty() {
+                        self.unsent.push_str("\n\n");
+                    }
+                    self.unsent.push_str(&text);
+                    return None;
+                }
+                let text = if self.streamed { format!("\n\n{text}") } else { text };
+                self.streamed = true;
+                return self.on_text(&text).await;
+            }
+            CliEvent::Text(text) => {
+                self.streamed = true;
+                return self.on_text(&text).await;
+            }
+            CliEvent::ToolStart { index, id, name } => self.turn.start(index, id, name),
+            CliEvent::ToolInput { index, partial } => self.turn.input(index, &partial),
+            CliEvent::BlockStop { index } => self.turn.stop(index),
+            CliEvent::MessageEnd { stop_reason, usage } => {
+                // The turn's own figures replace what was known from its start.
+                let usage = usage.after(self.turn_start.take().as_ref());
+                self.turn_chars = 0;
+                self.usage.add(&usage);
+                self.refused = stop_reason == "refusal";
+                let calls = self.turn.take();
+                if stop_reason == "tool_use" {
+                    return self.park(calls).await;
+                }
+                if stop_reason == "max_tokens" && self.cut_at_length {
+                    return Some(self.done(Finish::Length).await);
+                }
+            }
+            CliEvent::Refused(why) => self.no_answer = Some(why),
+            CliEvent::Result { is_error, text } => {
+                if is_error {
+                    if self.image_work.is_some() {
+                        self.emit_image_report().await;
+                    }
+                    // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
+                    let too_long = text.as_deref().is_some_and(stream::too_long);
+                    let message = match self.no_answer {
+                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
+                        Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
+                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => IMAGE_CONTENT_POLICY,
+                        None if too_long => PROMPT_TOO_LONG,
+                        _ => self.backend().error(),
+                    };
+                    self.emit(Event::Error(message)).await;
+                    return Some(End::CliFailed);
+                }
+                if !self.streamed {
+                    if let Some(text) = text.filter(|t| !t.is_empty()) {
+                        if let Some(end) = self.on_text(&text).await {
+                            return Some(end);
+                        }
+                    }
+                }
+                if self.codex.is_some() {
+                    self.images = self.generated_images().await;
+                    if self.image_work.is_some() && self.images.is_empty() {
+                        self.emit_image_report().await;
+                    }
+                }
+                let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
+                return Some(match self.done(finish).await {
+                    End::Cut => End::Finished,
+                    other => other,
+                });
+            }
+            CliEvent::Other => {}
+        }
+        None
+    }
+
+    async fn emit_image_report(&mut self) {
+        let Some(codex) = &self.codex else { return };
+        let stdout = codex.image_tool();
+        let mut rollout = codex_rollout::Report::Unavailable;
+        if let Some((home, thread)) = self.private_codex_home.clone().zip(codex.thread().map(str::to_owned)) {
+            // Codex may have queued the rollout writes when it printed turn.completed. Let
+            // it close stdout on shutdown without reaping the Unix process-group leader.
+            let until = self.deadline.min(Instant::now() + Duration::from_secs(2));
+            let drain = async { tokio::io::copy(&mut self.lines.inner, &mut tokio::io::sink()).await };
+            tokio::select! {
+                _ = tokio::time::timeout_at(until, drain) => {},
+                _ = closed(&self.sink) => return,
+            }
+            let lease = self.image_work.clone();
+            rollout = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                codex_rollout::read(&home, &thread)
+            })
+            .await
+            .unwrap_or_default();
+        }
+        if !matches!(rollout, codex_rollout::Report::Unavailable) || stdout != codex::ImageTool::default() {
+            self.emit(Event::ImageReport(ImageReport { rollout, stdout })).await;
+        }
+    }
+
+    /// The usage of this response so far, taken: the model turns that ended, and, of a turn
+    /// that is cut short here, what is known of it: the input the service named at its start
+    /// and an estimate of its output from the text it gave (the service's own count would only
+    /// come at the turn's end, which never comes).
+    fn take_usage(&mut self) -> Usage {
+        let mut usage = std::mem::take(&mut self.usage);
+        if let Some(mut cut) = self.turn_start.take() {
+            let estimate = self.turn_chars.div_ceil(CHARS_PER_TOKEN) as u64;
+            cut.output = cut.output.max(estimate);
+            usage.add(&cut);
+        }
+        self.turn_chars = 0;
+        usage
+    }
+
+    /// Counts tokens into the usage history that no response carried (its client had gone, or
+    /// none was attached), so that what a key used is counted whether or not its answer arrived.
+    fn account(&self, usage: &Usage) {
+        if *usage == Usage::default() {
+            return;
+        }
+        let mut counts = crate::usage::Counts::default();
+        counts.tokens(usage);
+        let meta = &self.handle.meta;
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &meta.label, &self.handle.model, meta.route, &counts);
+    }
+
+    /// Sends the end of a response with its usage. When nobody takes it, the usage goes to the
+    /// history here, since the response's own count will not see it.
+    async fn deliver(&mut self, usage: Usage, event: Event) -> bool {
+        let attached = self.sink.is_some();
+        let delivered = self.emit(event).await && attached;
+        if !delivered {
+            self.account(&usage);
+        }
+        delivered
+    }
+
+    /// Text of the answer, through the stop sequences.
+    async fn on_text(&mut self, text: &str) -> Option<End> {
+        let (out, hit) = self.stop.push(text);
+        let (out, full) = self.within_limit(out);
+        self.turn_chars = self.turn_chars.saturating_add(out.chars().count());
+        if !out.is_empty() && !self.emit(Event::Text(out)).await {
+            return Some(End::ClientGone);
+        }
+        if full {
+            // The visible text reached the request's token limit.
+            let usage = self.take_usage();
+            self.deliver(usage, Event::Done(usage, Finish::Length)).await;
+            return Some(End::Cut);
+        }
+        match hit {
+            Some(stop) => {
+                let usage = self.take_usage();
+                self.deliver(usage, Event::Done(usage, Finish::StopSequence(stop))).await;
+                Some(End::Cut)
+            }
+            None => None,
+        }
+    }
+
+    /// Sends what the stop filter held back; false if the response has gone away.
+    async fn flush_text(&mut self) -> bool {
+        let rest = self.stop.flush();
+        let (rest, _) = self.within_limit(rest);
+        self.turn_chars = self.turn_chars.saturating_add(rest.chars().count());
+        rest.is_empty() || self.emit(Event::Text(rest)).await
+    }
+
+    /// Ends the answer (no tool calls).
+    async fn done(&mut self, finish: Finish) -> End {
+        if !self.flush_text().await {
+            return End::ClientGone;
+        }
+        if !self.images.is_empty() {
+            let images = std::mem::take(&mut self.images);
+            if !self.emit(Event::Images(images)).await {
+                return End::ClientGone;
+            }
+        }
+        let usage = self.take_usage();
+        self.deliver(usage, Event::Done(usage, finish)).await;
+        End::Cut
+    }
+
+    /// Where Codex saved the images of this run's thread, once the thread's id is known.
+    fn generated_dir(&self) -> Option<std::path::PathBuf> {
+        let thread = self.codex.as_ref()?.thread()?;
+        let env = &self.state.codex_env;
+        let root =
+            self.private_codex_home.as_ref().map(|home| home.join("generated_images")).or_else(|| {
+                codex::generated_root(&|name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+            })?;
+        codex::generated_dir(&root, thread)
+    }
+
+    /// The images the model generated in this run, taken out of Codex's folder: they belong to
+    /// the answer and are not kept on this machine.
+    async fn generated_images(&mut self) -> Vec<Image> {
+        let Some(dir) = self.generated_dir() else { return Vec::new() };
+        let lease = self.image_work.clone();
+        let max = self.limits.max_image_bytes;
+        let read = tokio::task::spawn_blocking(move || {
+            let images = match &lease {
+                Some(lease) => codex::read_generated_at_most(&dir, max.min(lease.max_bytes), 1),
+                None => codex::read_generated(&dir, max),
+            };
+            codex::remove_generated(&dir);
+            images
+        });
+        read.await.unwrap_or_default()
+    }
+
+    /// The model asked for tools: hand them to the client and wait for its follow-up.
+    async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
+        let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains_key(&c.name)).collect();
+        if calls.is_empty() {
+            return None;
+        }
+        if !self.flush_text().await {
+            return Some(End::ClientGone);
+        }
+        if calls.len() > self.limits.max_calls {
+            self.emit(Event::Error(TOO_MANY_CALLS)).await;
+            return Some(End::Limit);
+        }
+        // A call the gateway could not read is not handed on with arguments of the gateway's own
+        // making (an empty object would be a valid call the model never made): the answer ends.
+        if calls.iter().any(|c| c.arguments.is_none()) {
+            self.emit(Event::Error(BAD_CALL)).await;
+            return Some(End::Limit);
+        }
+        self.rounds += 1;
+        if self.rounds > self.limits.max_rounds {
+            self.emit(Event::Error(TOO_MANY_ROUNDS)).await;
+            return Some(End::Limit);
+        }
+        self.expected = calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        self.waiting.clear();
+        let mut calls = calls;
+        if self.one_call {
+            // Only the first goes to the client; the model is told the others wait.
+            for extra in calls.split_off(1) {
+                let reply = ToolReply::error(ONE_AT_A_TIME);
+                match self.held.remove(&extra.id) {
+                    Some(held) => {
+                        let _ = held.send(reply);
+                    }
+                    None => {
+                        self.waiting.insert(extra.id, reply);
+                    }
+                }
+            }
+        }
+        let mut map = Vec::with_capacity(calls.len());
+        let mut out = Vec::with_capacity(calls.len());
+        for call in calls {
+            let Ok(gateway_id) = call_id(self.handle.meta.protocol) else {
+                self.emit(Event::Error(INTERNAL)).await;
+                return Some(End::Internal);
+            };
+            let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
+            map.push(CallMap { gateway_id: gateway_id.clone(), tool_use_id: call.id, name: call.name });
+            out.push(OutCall { id: gateway_id, name, arguments: call.arguments.unwrap_or_default() });
+        }
+        // Registered before the client hears of the ids, so an immediate follow-up finds them.
+        *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
+        self.state.registry.add_calls(&map, &self.handle);
+        // Codex names a turn's usage once, at its end: a response that ends with tool calls
+        // has none, and the turn's last response carries all of it.
+        let usage = if self.codex.is_some() { Usage::default() } else { self.take_usage() };
+        self.turn_chars = 0;
+        let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
+        self.sink = None;
+        if !delivered {
+            return Some(End::ClientGone);
+        }
+        self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
+        None
+    }
+
+    fn on_mcp(&mut self, call: McpCall) {
+        let call = match call.asked {
+            Asked::Result => call,
+            Asked::Call(_) => return self.on_model_call(call),
+        };
+        if let Some(name) = self.expected.get(&call.tool_use_id) {
+            if *name != call.name {
+                let _ = call.reply.send(ToolReply::error(NO_MATCH));
+                return;
+            }
+        }
+        if let Some(reply) = self.waiting.remove(&call.tool_use_id) {
+            let _ = call.reply.send(reply);
+            return;
+        }
+        if self.held.len() >= held_calls(self.limits.max_calls) {
+            let _ = call.reply.send(ToolReply::error("too many calls are waiting"));
+            return;
+        }
+        // Possibly before its tool_use block was read from the CLI's output: kept until the
+        // client's results come.
+        self.held.insert(call.tool_use_id, call.reply);
+    }
+
+    /// A `tools/call` of a Codex run: the model's tool use itself. It is held like any other,
+    /// and handed to the client with the calls that come within [`GATHER`] of the first.
+    fn on_model_call(&mut self, call: McpCall) {
+        let Asked::Call(arguments) = call.asked else { return };
+        let refuse = |reply: oneshot::Sender<ToolReply>, why: &str| {
+            let _ = reply.send(ToolReply::error(why));
+        };
+        if self.parked_until.is_some() {
+            // The client has this turn's calls and has not answered them: another cannot join.
+            return refuse(call.reply, ONE_AT_A_TIME);
+        }
+        if !self.tool_names.contains_key(&call.name) {
+            return refuse(call.reply, NOT_OFFERED);
+        }
+        if self.held.contains_key(&call.tool_use_id) {
+            return refuse(call.reply, NO_MATCH);
+        }
+        if self.held.len() >= held_calls(self.limits.max_calls) {
+            return refuse(call.reply, "too many calls are waiting");
+        }
+        self.held.insert(call.tool_use_id.clone(), call.reply);
+        self.gathered.push(ToolUse { id: call.tool_use_id, name: call.name, arguments });
+        self.gather_until.get_or_insert(Instant::now() + GATHER);
+    }
+
+    /// Codex only, when a follow-up was attached: its output has no start of a model turn to
+    /// tell the new response of, and what it wrote while the turn was parked is the response's
+    /// first text.
+    async fn after_follow(&mut self) -> Option<End> {
+        self.codex.as_ref()?;
+        self.announced = true;
+        if !self.emit(Event::Started(Usage::default())).await {
+            return Some(End::ClientGone);
+        }
+        if self.unsent.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.unsent);
+        self.streamed = true;
+        self.on_text(&text).await
+    }
+
+    fn on_follow(&mut self, follow: FollowUp) {
+        self.parked_until = None;
+        self.sink = Some(follow.sink);
+        self.streamed = false;
+        self.usage = Usage::default();
+        self.announced = false;
+        self.visible_left = self.visible_limit;
+        for (id, reply) in follow.results {
+            match self.held.remove(&id) {
+                Some(held) => {
+                    let _ = held.send(reply);
+                }
+                None => {
+                    self.waiting.insert(id, reply);
+                }
+            }
+        }
+    }
+
+    async fn finish(mut self, end: End) {
+        // A send that gave up says why better than "the client went away".
+        let end = match (end, self.emit_end) {
+            (End::ClientGone, Some(why)) => why,
+            (end, _) => end,
+        };
+        // An abort is a follow-up that did not match, unless the operator asked for it.
+        let end = match end {
+            End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
+            end => end,
+        };
+        self.state.registry.remove_run(&self.handle);
+        let message = match end {
+            End::RunTimeout => Some(TOO_LONG),
+            End::Shutdown => Some(SHUTTING_DOWN),
+            End::CliGone => Some(self.backend().ended()),
+            End::Cancelled => Some(CANCELLED),
+            _ => None,
+        };
+        if let (Some(message), Some(sink)) = (message, &self.sink) {
+            if self.image_work.is_some() {
+                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message))).await;
+            } else {
+                let _ = sink.try_send(Event::Error(message));
+            }
+        }
+        self.sink = None;
+        // What the run used and no response carried (the client had gone, the run was ended).
+        let unheard = self.take_usage();
+        self.account(&unheard);
+        // Held MCP calls get an error answer as their senders drop.
+        self.held.clear();
+        // The whole process group on Unix: anything the CLI started goes with it. The group is
+        // signalled while its leader, the CLI, is not yet waited for: until then the kernel
+        // keeps the leader's id (running or as a zombie), so the group's id cannot have been
+        // given to anything else, and the signal cannot reach a stranger.
+        #[cfg(unix)]
+        {
+            if end == End::Finished {
+                // The answer is complete and the CLI is leaving by itself: give it a moment, by
+                // waiting for its output to end rather than for the process.
+                let lines = &mut self.lines;
+                let _ = timeout(Duration::from_secs(2), async { while let Line::Text(_) = lines.next_line().await {} })
+                    .await;
+            }
+            if let Some(pid) = self.pid {
+                if let Err(errno) = kill_group(pid) {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        log::line(format_args!(
+                            "WARNING: a run's process group could not be ended (errno {errno}); \
+                             only the CLI itself is killed, so anything it started may stay"
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.pid;
+            if end == End::Finished {
+                let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
+            }
+        }
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(10), self.child.wait()).await;
+        if let Some(dir) = self.dir.take() {
+            dir.remove().await;
+        }
+        // Images of a Codex run that no answer carried (the run failed or was ended).
+        if let Some(dir) = self.generated_dir().filter(|_| self.private_codex_home.is_none()) {
+            codex::remove_generated(&dir);
+        }
+        self.state.stats.run_ended(end.describe());
+        let meta = &self.handle.meta;
+        log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
+        // The slot is given back when `self` (with its permit) drops here.
+    }
+}
+
+/// Kills the process group `pid` leads (the CLI was started as the leader of its own group).
+/// A group that is already gone is fine. Called only while the leader has not been waited for,
+/// so the id still belongs to it. The error is the system's error number.
+#[cfg(unix)]
+pub(crate) fn kill_group(pid: u32) -> Result<(), i32> {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    // Never 0 (the gateway's own group) and never 1 (every process).
+    let Some(group) = i32::try_from(pid).ok().filter(|p| *p > 1).and_then(Pid::from_raw) else {
+        return Ok(());
+    };
+    match kill_process_group(group, Signal::KILL) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::SRCH => Ok(()),
+        Err(e) => Err(e.raw_os_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether a process is gone (or only a zombie waiting for its parent). Linux looks in
+    /// `/proc`, where a zombie can be told from a live process; elsewhere a signal 0 is tried.
+    #[cfg(unix)]
+    fn process_gone(pid: u32) -> bool {
+        if std::path::Path::new("/proc/self/stat").exists() {
+            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // "pid (name) S ...": the state follows the last ')'.
+                Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+                Err(_) => true,
+            };
+        }
+        let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return true };
+        rustix::process::test_kill_process(pid).is_err()
+    }
+
+    /// The group kill, as `finish` uses it: a shell that is the leader of its own group starts
+    /// a child in the background; killing the group before the leader is waited for ends both.
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_process_group_is_killed_before_the_leader_is_reaped() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh");
+        let mut first = String::new();
+        BufReader::new(leader.stdout.take().expect("stdout")).read_line(&mut first).expect("the child's pid");
+        let grandchild: u32 = first.trim().parse().expect("a pid");
+        assert!(!process_gone(grandchild) && !process_gone(leader.id()));
+        // The leader is not waited for yet: its id, the group's id, is still its own.
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        let status = leader.wait().expect("wait");
+        assert!(!status.success(), "the leader was killed");
+        let start = std::time::Instant::now();
+        while !process_gone(grandchild) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the background child survived");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A group that is gone, and the ids that must never be signalled, are all fine.
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        assert_eq!(kill_group(0), Ok(()));
+        assert_eq!(kill_group(1), Ok(()));
+        assert_eq!(kill_group(u32::MAX), Ok(()));
+    }
+
+    /// A leader that has exited but is not yet waited for (a zombie) still holds the group: the
+    /// kill reaches what it left behind. This is the order `finish` relies on.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_whose_leader_has_exited_is_still_killed() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 >/dev/null 2>&1 & echo $!"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh");
+        let mut first = String::new();
+        let mut out = BufReader::new(leader.stdout.take().expect("stdout"));
+        out.read_line(&mut first).expect("the child's pid");
+        let grandchild: u32 = first.trim().parse().expect("a pid");
+        // The shell has exited (its output ended); it is a zombie until `wait`.
+        let mut rest = String::new();
+        let _ = out.read_line(&mut rest);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!process_gone(grandchild));
+        assert_eq!(kill_group(leader.id()), Ok(()));
+        let _ = leader.wait();
+        let start = std::time::Instant::now();
+        while !process_gone(grandchild) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the background child survived");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn parked() -> Vec<CallMap> {
+        vec![
+            CallMap { gateway_id: "call_a".into(), tool_use_id: "toolu_1".into(), name: "search_mail".into() },
+            CallMap { gateway_id: "call_b".into(), tool_use_id: "toolu_2".into(), name: "list_folders".into() },
+        ]
+    }
+
+    fn results(list: &[(&str, &str)]) -> Vec<ToolOut> {
+        list.iter()
+            .map(|(a, b)| ToolOut { id: a.to_string(), text: b.to_string(), is_error: false, images: vec![] })
+            .collect()
+    }
+
+    fn replies(list: &[(&str, &str, bool)]) -> Vec<(String, ToolReply)> {
+        list.iter()
+            .map(|(a, b, e)| (a.to_string(), ToolReply { text: b.to_string(), is_error: *e, images: vec![] }))
+            .collect()
+    }
+
+    #[test]
+    fn maps_results_in_any_order_and_keeps_errors() {
+        let mut given = results(&[("call_b", "B"), ("call_a", "A")]);
+        given[0].is_error = true;
+        assert_eq!(map_results(&parked(), &given), Some(replies(&[("toolu_1", "A", false), ("toolu_2", "B", true)])));
+    }
+
+    #[test]
+    fn answers_left_out_calls_and_refuses_extra_duplicate_or_unknown_ids() {
+        assert_eq!(
+            map_results(&parked(), &results(&[("call_a", "A")])),
+            Some(replies(&[("toolu_1", "A", false), ("toolu_2", NO_RESULT, true)]))
+        );
+        assert_eq!(map_results(&parked(), &[]), None);
+        assert_eq!(map_results(&parked(), &results(&[("call_a", "A"), ("call_b", "B"), ("call_c", "C")])), None);
+        assert_eq!(map_results(&parked(), &results(&[("call_a", "A"), ("call_a", "B")])), None);
+        assert_eq!(map_results(&parked(), &results(&[("call_a", "A"), ("call_x", "B")])), None);
+    }
+
+    fn handle(model: &str, key: Option<&str>) -> Arc<RunHandle> {
+        let (mcp_tx, _) = mpsc::channel(1);
+        let (follow_tx, _) = mpsc::channel(1);
+        Arc::new(RunHandle {
+            run_id: format!("r-{}", random_hex(8).unwrap()),
+            secret: Secret::new("s".into()),
+            model: model.into(),
+            key: key.map(|k| Secret::new(k.into())),
+            tools: vec![],
+            mcp_tx,
+            follow_tx,
+            parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            abort: Notify::new(),
+            evict: Notify::new(),
+            evicted: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            meta: RunMeta {
+                route: "chat",
+                protocol: "openai",
+                label: "phone".into(),
+                key_id: Some("k1".into()),
+                public: false,
+                shape: openai::Shape::default(),
+            },
+            started: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn the_status_names_runs_without_content_and_controls_them() {
+        let registry = Registry::default();
+        let a = handle("haiku", None);
+        registry.insert_run(&a, None);
+        let b = handle("sonnet", None);
+        *b.parked() = None;
+        registry.insert_run(&b, None);
+        let list = registry.snapshot();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].model, "haiku");
+        assert!(list[0].parked_secs.is_some() && list[1].parked_secs.is_none());
+        assert_eq!(list[0].id.len(), 8);
+        assert_eq!(registry.count_for_key("k1"), 2);
+        assert!(!registry.cancel("ab"), "too short a name");
+        assert!(registry.cancel(&b.run_id[..8]));
+        assert_eq!(registry.evict_parked(None), 1);
+        assert_eq!(registry.evict_parked(None), 0);
+        assert!(a.evicted.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn lines_are_read_with_a_bound() {
+        let input: &[u8] = b"short\r\nexactly10!\nthis one is far too long\nok\nlast";
+        let mut reader = LineReader::new(input, 11);
+        let mut seen = Vec::new();
+        loop {
+            match reader.next_line().await {
+                Line::Text(t) => seen.push(t),
+                Line::TooLong => {
+                    seen.push("(too long)".into());
+                    break;
+                }
+                Line::End => break,
+            }
+        }
+        assert_eq!(seen, ["short", "exactly10!", "(too long)"]);
+        let input: &[u8] = b"a\nb";
+        let mut reader = LineReader::new(input, 100);
+        assert!(matches!(reader.next_line().await, Line::Text(t) if t == "a"));
+        assert!(matches!(reader.next_line().await, Line::Text(t) if t == "b"));
+        assert!(matches!(reader.next_line().await, Line::End));
+    }
+
+    #[test]
+    fn an_evicted_run_is_evicted_once_and_its_follow_up_starts_afresh() {
+        let registry = Registry::default();
+        let older = handle("haiku", None);
+        registry.insert_run(&older, None);
+        std::thread::sleep(Duration::from_millis(5));
+        let newer = handle("haiku", None);
+        *newer.parked() = Some(Parked { calls: vec![], since: Instant::now() });
+        registry.insert_run(&newer, None);
+        // The first eviction takes the longest parked run, the second the other one, the third
+        // finds nothing: never the same run twice.
+        assert!(registry.evict_longest_parked(None));
+        assert!(older.evicted.load(Ordering::SeqCst) && older.parked().is_none());
+        assert!(!newer.evicted.load(Ordering::SeqCst));
+        assert!(registry.evict_longest_parked(None));
+        assert!(newer.evicted.load(Ordering::SeqCst));
+        assert!(!registry.evict_longest_parked(None));
+        // The eviction gave up the run's call ids: its follow-up starts a fresh run.
+        let ok = results(&[("call_a", "A"), ("call_b", "B")]);
+        let evicted = handle("haiku", None);
+        registry.insert_run(&evicted, None);
+        registry.add_calls(&parked(), &evicted);
+        assert!(registry.evict_longest_parked(None));
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
+        // A follow-up that found the run just before the eviction took its parked turn (the ids
+        // still known, the turn gone) is not refused either.
+        let raced = handle("haiku", None);
+        registry.add_calls(&parked(), &raced);
+        raced.parked().take();
+        raced.evicted.store(true, Ordering::SeqCst);
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
+        // Without an eviction, the loser of two follow-ups is refused as before.
+        let twice = handle("haiku", None);
+        registry.add_calls(&parked(), &twice);
+        twice.parked().take();
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Refuse));
+    }
+
+    #[test]
+    fn continuation_rules() {
+        let registry = Registry::default();
+        let ok = results(&[("call_a", "A"), ("call_b", "B")]);
+        // Nothing known: a fresh run.
+        assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
+        assert!(matches!(continuation(&registry, &[], "haiku", None), Continuation::Fresh));
+
+        let h = handle("haiku", Some("k"));
+        registry.insert_run(&h, None);
+        registry.add_calls(&parked(), &h);
+        let key = Secret::new("k".into());
+        match continuation(&registry, &ok, "haiku", Some(&key)) {
+            Continuation::Continue(_, r) => assert_eq!(r, replies(&[("toolu_1", "A", false), ("toolu_2", "B", false)])),
+            _ => panic!("expected continue"),
+        }
+        // The ids are single-use.
+        assert!(registry.by_call("call_a").is_none());
+
+        // Wrong model: refused.
+        let h = handle("haiku", Some("k"));
+        registry.add_calls(&parked(), &h);
+        assert!(matches!(continuation(&registry, &ok, "opus", Some(&key)), Continuation::Refuse));
+
+        // Another key (or none) with this run's call ids: they name nothing to it. Its request
+        // starts a fresh run, and the run is neither ended nor taken: it still waits, with its
+        // ids, and its own key continues it.
+        let h = handle("haiku", Some("k"));
+        registry.add_calls(&parked(), &h);
+        let other = Secret::new("other".into());
+        let mixed = results(&[("call_a", "A"), ("call_zzz", "B")]);
+        for theirs in [Some(&other), None] {
+            assert!(matches!(continuation(&registry, &ok, "haiku", theirs), Continuation::Fresh));
+            assert!(matches!(continuation(&registry, &ok, "opus", theirs), Continuation::Fresh));
+            assert!(matches!(continuation(&registry, &mixed, "haiku", theirs), Continuation::Fresh));
+            assert!(!abandon(&registry, &ok, theirs));
+            assert!(registry.waiting("call_a", theirs).is_none());
+        }
+        assert!(h.parked().is_some() && !h.evicted.load(Ordering::SeqCst));
+        assert!(registry.waiting("call_a", Some(&key)).is_some());
+        assert!(matches!(continuation(&registry, &ok, "haiku", Some(&key)), Continuation::Continue(..)));
+
+        // One id missing, one unknown: refused.
+        let h = handle("haiku", None);
+        registry.add_calls(&parked(), &h);
+        let partial = results(&[("call_a", "A"), ("call_zzz", "B")]);
+        assert!(matches!(continuation(&registry, &partial, "haiku", None), Continuation::Refuse));
+    }
+
+    #[test]
+    fn evicts_the_longest_parked_run_of_the_same_key() {
+        let registry = Registry::default();
+        let mine = handle("haiku", Some("k"));
+        let theirs = handle("haiku", Some("other"));
+        registry.insert_run(&mine, None);
+        registry.insert_run(&theirs, None);
+        let key = Secret::new("k".into());
+        assert!(registry.evict_longest_parked(Some(&key)));
+        let stranger = Secret::new("nobody".into());
+        assert!(!registry.evict_longest_parked(Some(&stranger)));
+        // A run that is not waiting for results is never evicted.
+        mine.parked().take();
+        theirs.parked().take();
+        assert!(!registry.evict_longest_parked(Some(&key)));
+    }
+
+    #[test]
+    fn a_keys_places_are_counted_with_the_runs_being_started() {
+        let registry = Registry::default();
+        let run = handle("haiku", Some("k"));
+        registry.insert_run(&run, None);
+        // The key `k1` (see `handle`) has one run: with a cap of 2 there is one more place, and
+        // it is gone as soon as it is taken, before any run is registered for it.
+        assert!(registry.take_place("k1", 2));
+        assert!(!registry.take_place("k1", 2), "a start in progress counts");
+        assert!(registry.take_place("other", 1), "another key has its own places");
+        registry.inner().give_back("k1");
+        assert!(registry.take_place("k1", 2), "a failed start gives its place back");
+        registry.inner().give_back("k1");
+        registry.inner().give_back("other");
+        assert!(registry.inner().starting.is_empty());
+        // Only this key's own waiting run is ended for it, never another key's.
+        let theirs = handle("haiku", Some("x"));
+        let mut meta = theirs.meta.clone();
+        meta.key_id = Some("k2".into());
+        let theirs = Arc::new(RunHandle {
+            run_id: "r-theirs".into(),
+            secret: Secret::new("s".into()),
+            model: "haiku".into(),
+            key: None,
+            tools: vec![],
+            mcp_tx: mpsc::channel(1).0,
+            follow_tx: mpsc::channel(1).0,
+            parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            abort: Notify::new(),
+            evict: Notify::new(),
+            evicted: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            meta,
+            started: Instant::now(),
+        });
+        registry.insert_run(&theirs, None);
+        assert!(registry.evict_longest_parked_of("nobody").is_none());
+        let ended = registry.evict_longest_parked_of("k1").expect("its own waiting run");
+        assert!(Arc::ptr_eq(&ended, &run));
+        assert!(theirs.parked().is_some() && !theirs.evicted.load(Ordering::SeqCst));
+        assert!(registry.evict_longest_parked_of("k1").is_none(), "nothing of k1 waits any more");
+        assert_eq!(registry.parked_count(), 1);
+    }
+
+    #[test]
+    fn only_public_runs_are_cancelled_with_the_switch() {
+        let registry = Registry::default();
+        let direct = handle("haiku", None);
+        registry.insert_run(&direct, None);
+        let public = |id: &str| {
+            let h = handle("haiku", None);
+            let meta = RunMeta { public: true, ..h.meta.clone() };
+            let run = Arc::new(RunHandle {
+                run_id: id.into(),
+                secret: Secret::new("s".into()),
+                model: "haiku".into(),
+                key: None,
+                tools: vec![],
+                mcp_tx: mpsc::channel(1).0,
+                follow_tx: mpsc::channel(1).0,
+                parked: Mutex::new(None),
+                abort: Notify::new(),
+                evict: Notify::new(),
+                evicted: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                meta,
+                started: Instant::now(),
+            });
+            registry.insert_run(&run, None);
+            run
+        };
+        let (a, b) = (public("public-a"), public("public-b"));
+        assert_eq!(registry.public_count(), 2);
+        assert_eq!(registry.cancel_public(), 2);
+        // The two public runs were told to end (the notice is waiting for them); the direct one was not.
+        let told = |h: &Arc<RunHandle>| {
+            use std::future::Future;
+            let mut notified = std::pin::pin!(h.abort.notified());
+            let waker = std::task::Waker::noop();
+            notified.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_ready()
+        };
+        assert!(told(&a) && told(&b));
+        assert!(!told(&direct));
+        let empty = Registry::default();
+        assert_eq!((empty.public_count(), empty.cancel_public()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_run_it_ended() {
+        let registry = Arc::new(Registry::default());
+        let run = handle("haiku", None);
+        registry.insert_run(&run, None);
+        let soon = Instant::now() + Duration::from_millis(50);
+        assert!(!registry.gone(&run.run_id, soon).await, "still there at the deadline");
+        let (r, h) = (registry.clone(), run.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            r.remove_run(&h);
+        });
+        assert!(registry.gone(&run.run_id, Instant::now() + Duration::from_secs(5)).await);
+        assert!(registry.gone("never-there", Instant::now()).await);
+    }
+
+    #[test]
+    fn the_stop_filter_cuts_at_the_first_stop_and_holds_back_only_what_could_start_one() {
+        let mut f = StopFilter::new(vec!["END".into(), "\n\n".into()]);
+        assert_eq!(f.push("Hello E"), ("Hello ".to_string(), None));
+        assert_eq!(f.push("x"), ("Ex".to_string(), None));
+        assert_eq!(f.push("tra EN"), ("tra ".to_string(), None));
+        assert_eq!(f.push("D and more"), (String::new(), Some("END".to_string())));
+        let mut f = StopFilter::new(vec!["END".into()]);
+        assert_eq!(f.push("ok E"), ("ok ".to_string(), None));
+        assert_eq!(f.flush(), "E");
+        // Several in one piece: the earliest wins; text that is not a stop passes at once.
+        let mut f = StopFilter::new(vec!["b".into(), "a".into()]);
+        assert_eq!(f.push("xxaxb"), ("xx".to_string(), Some("a".to_string())));
+        let mut f = StopFilter::new(vec!["ü!".into()]);
+        assert_eq!(f.push("grün ü"), ("grün ".to_string(), None));
+        assert_eq!(f.push("x"), ("üx".to_string(), None));
+        let mut none = StopFilter::new(vec![]);
+        assert_eq!(none.push("END"), ("END".to_string(), None));
+    }
+
+    #[test]
+    fn handle_debug_shows_no_secret() {
+        let h = handle("haiku", Some("the-key"));
+        let shown = format!("{h:?}");
+        assert!(!shown.contains("the-key"));
+        assert!(h.authorizes(b"Bearer s"));
+        assert!(!h.authorizes(b"Bearer x"));
+    }
+}

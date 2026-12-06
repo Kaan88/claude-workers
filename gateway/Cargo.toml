@@ -1,0 +1,77 @@
+[package]
+name = "model-gateway"
+description = "A gateway that serves the Claude Code CLI and the Codex CLI behind the OpenAI and Anthropic protocols"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "model-gateway"
+path = "src/main.rs"
+
+# A stand-in for the Claude CLI that the integration tests start instead of the real one.
+# It speaks the same stream-json and makes the same MCP calls; it is never used in production.
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake_claude.rs"
+test = false
+
+# The same for the Codex CLI: it speaks `codex exec --json` and makes Codex's MCP calls.
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake_codex.rs"
+test = false
+
+# The same for the ssh client that `--remote` starts: it runs the far side's command on this machine.
+[[bin]]
+name = "fake-ssh"
+path = "src/bin/fake_ssh.rs"
+test = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# Multipart image uploads use the existing HTTP and byte-search parsers.
+httparse = "1"
+memchr = "2"
+mime = "0.3"
+# Keep the image pipeline pure Rust for the static Linux build. GIF is also a supported Codex input format.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+fast_image_resize = { version = "6.2.0", features = ["only_u8x4"] }
+# image's WebP encoder is lossless-only. This encoder supports lossy quality and alpha without libwebp.
+webp-rust = "0.3.2"
+bytes = "1"
+serde_json = "1"
+# The panel's plain data types (see `panel`) are serialized for the web panel's JSON.
+serde = { version = "1", features = ["derive"] }
+# The web panel's password, kept as an Argon2id hash (memory-hard, salted; see `web::auth`).
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+getrandom = "0.3"
+subtle = "2.6"
+# Hashes of the named keys (salted SHA-256, compared in constant time).
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+# The tests of the admin channel's deadlines run on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
+
+# Unix only: ending a run's whole process group and reading the user id without unsafe code (the
+# crate forbids it).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+# A password is hashed in the tests too: unoptimized, Argon2 would take seconds each time.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

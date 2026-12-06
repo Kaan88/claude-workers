@@ -1,0 +1,1802 @@
+//! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::{
+    HeaderMap, HeaderValue, ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
+};
+use hyper::{Method, Request, Response};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+
+use crate::anthropic;
+use crate::auth::{self, Lockout};
+use crate::cli;
+use crate::codex::ModerationStage;
+use crate::codex_rollout::{Failure as ImageToolFailure, Report as Rollout};
+use crate::completions;
+use crate::config::Config;
+use crate::http::{self, Body};
+use crate::image::Image;
+use crate::image_work;
+use crate::images;
+use crate::keys::{Auth, Identity, KeyStore};
+use crate::log;
+use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
+use crate::responses;
+use crate::run::{self, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
+use crate::secret::{random_alnum, random_hex, Secret};
+use crate::state::{Parts, State};
+use crate::stream::Usage;
+use crate::usage::History;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `/`, `/v1` and `/api/hello`: answered without a key, as a connectivity check (Claude
+    /// Code sends `HEAD /api/hello` before it starts).
+    Root,
+    Health,
+    Healthz,
+    Models,
+    Model,
+    Chat,
+    Responses,
+    Completions,
+    Messages,
+    CountTokens,
+    Complete,
+    Images(images::Operation),
+    Unavailable(&'static str, Option<&'static str>),
+    Other,
+}
+
+impl Route {
+    /// The API routes also answer without the `/v1` prefix, for clients set to the bare address.
+    fn of(path: &str) -> Route {
+        let path = path.trim_end_matches('/');
+        match path {
+            "" | "/api/hello" => return Route::Root,
+            "/health" => return Route::Health,
+            "/healthz" => return Route::Healthz,
+            _ => {}
+        }
+        let api = path.strip_prefix("/v1").filter(|p| p.is_empty() || p.starts_with('/')).unwrap_or(path);
+        match api {
+            // `/v1` as well as `/`.
+            "" => Route::Root,
+            "/models" => Route::Models,
+            "/chat/completions" => Route::Chat,
+            "/responses" => Route::Responses,
+            "/completions" => Route::Completions,
+            "/messages" => Route::Messages,
+            "/messages/count_tokens" => Route::CountTokens,
+            "/complete" => Route::Complete,
+            "/images/generations" => Route::Images(images::Operation::Generate),
+            "/images/edits" => Route::Images(images::Operation::Edit),
+            "/images/variations" => Route::Images(images::Operation::Vary),
+            "/embeddings" => Route::Unavailable("/v1/embeddings", Some("embeddings are")),
+            "/audio/transcriptions" => Route::Unavailable("/v1/audio/transcriptions", Some("audio transcriptions are")),
+            "/audio/translations" => Route::Unavailable("/v1/audio/translations", Some("audio translations are")),
+            "/audio/speech" => Route::Unavailable("/v1/audio/speech", Some("speech synthesis is")),
+            "/moderations" => Route::Unavailable("/v1/moderations", Some("moderations are")),
+            p if p == "/realtime" || p.starts_with("/realtime/") => {
+                Route::Unavailable("/v1/realtime", Some("realtime sessions are"))
+            }
+            "/files" => Route::Unavailable("/v1/files", None),
+            "/batches" => Route::Unavailable("/v1/batches", None),
+            "/messages/batches" => Route::Unavailable("/v1/messages/batches", None),
+            p if p.strip_prefix("/models/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => Route::Model,
+            _ => Route::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Route::Root => "/",
+            Route::Health => "/health",
+            Route::Healthz => "/healthz",
+            Route::Models => "/v1/models",
+            Route::Model => "/v1/models/(id)",
+            Route::Chat => "/v1/chat/completions",
+            Route::Responses => "/v1/responses",
+            Route::Completions => "/v1/completions",
+            Route::Messages => "/v1/messages",
+            Route::CountTokens => "/v1/messages/count_tokens",
+            Route::Complete => "/v1/complete",
+            Route::Images(images::Operation::Generate) => "/v1/images/generations",
+            Route::Images(images::Operation::Edit) => "/v1/images/edits",
+            Route::Images(images::Operation::Vary) => "/v1/images/variations",
+            Route::Unavailable(path, _) => path,
+            Route::Other => "(other)",
+        }
+    }
+
+    /// The Messages and legacy Text Completions routes speak Anthropic's form; the models routes, and the answer to a path
+    /// the gateway does not serve, do when the request comes from an Anthropic client (it sends
+    /// `anthropic-version` or `x-api-key`); all others OpenAI's.
+    fn protocol(self, headers: &HeaderMap) -> Protocol {
+        let anthropic = match self {
+            Route::Messages | Route::CountTokens | Route::Complete => true,
+            Route::Models | Route::Model | Route::Other => {
+                headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")
+            }
+            _ => false,
+        };
+        if anthropic {
+            Protocol::Anthropic(RequestId::new(true))
+        } else {
+            Protocol::OpenAi(RequestId::new(false))
+        }
+    }
+
+    /// The route's short name for usage and activity, and for a refusal of the wrong shape.
+    fn name(self) -> &'static str {
+        match self {
+            Route::Messages | Route::CountTokens => "messages",
+            Route::Responses => "responses",
+            Route::Completions => "completions",
+            Route::Complete => "complete",
+            Route::Images(_) => "images",
+            _ => "chat",
+        }
+    }
+
+    fn key_scope(self) -> &'static str {
+        match self {
+            // Chat can already generate images using the same Codex models and tool.
+            Route::Images(_) => "chat",
+            Route::Complete => "messages",
+            _ => self.name(),
+        }
+    }
+
+    /// One of the API's own routes (not a health or connectivity check, nor an unknown path).
+    fn is_api(self) -> bool {
+        !matches!(self, Route::Root | Route::Health | Route::Healthz | Route::Other)
+    }
+
+    fn methods(self) -> &'static str {
+        match self {
+            Route::Chat
+            | Route::Responses
+            | Route::Completions
+            | Route::Messages
+            | Route::CountTokens
+            | Route::Complete
+            | Route::Images(_) => "POST, OPTIONS",
+            Route::Unavailable(..) => "GET, POST, OPTIONS",
+            _ => "GET, HEAD, OPTIONS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    /// With the id the answer carries in its `x-request-id` header.
+    OpenAi(RequestId),
+    /// With the id the answer carries in its `request-id` header and its error bodies.
+    Anthropic(RequestId),
+}
+
+/// A request's id as the two services write theirs: `req_01` and 22 letters and digits
+/// (Anthropic's), or `req_` and 32 hex digits (OpenAI's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestId {
+    text: [u8; 36],
+    len: usize,
+}
+
+impl RequestId {
+    fn new(anthropic: bool) -> Self {
+        let mut text = *b"req_00000000000000000000000000000000";
+        let (from, len, random) = match anthropic {
+            true => (6, 28, random_alnum(22)),
+            false => (4, 36, random_hex(16)),
+        };
+        if anthropic {
+            text[5] = b'1';
+        }
+        if let Ok(random) = random {
+            text[from..len].copy_from_slice(&random.as_bytes()[..len - from]);
+        }
+        RequestId { text, len }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.text[..self.len]).unwrap_or("req_")
+    }
+}
+
+fn error_response(
+    protocol: Protocol,
+    status: u16,
+    message: &str,
+    kind: &str,
+    code: &str,
+    param: Option<&str>,
+    retryable: bool,
+) -> Response<Body> {
+    let body = match protocol {
+        Protocol::OpenAi(_) => openai::error_body(message, kind, code, param),
+        Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str()),
+    };
+    json_error(status, body, retryable)
+}
+
+fn json_error(status: u16, body: impl Into<Bytes>, retryable: bool) -> Response<Body> {
+    let mut resp = http::json(status, body);
+    // The OpenAI and Anthropic SDKs follow this header over their own guess from the status.
+    let retry = HeaderValue::from_static(if retryable { "true" } else { "false" });
+    resp.headers_mut().insert("x-should-retry", retry);
+    if status == 429 {
+        resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
+    let kind = match protocol {
+        Protocol::OpenAi(_) => refusal.openai_kind(),
+        Protocol::Anthropic(_) => refusal.kind(),
+    };
+    let (status, message, retry) = (refusal.status(), refusal.text(), refusal.retryable());
+    if refusal.is_limit() {
+        // Which limit, and by how much: numbers and the option's name, nothing of the request.
+        log::line(format_args!("refused: {message}"));
+    }
+    let mut resp = error_response(protocol, status, &message, kind, refusal.code(), refusal.param(), retry);
+    resp.extensions_mut().insert(ErrorKind(refusal.code()));
+    if refusal == Refusal::Unauthorized {
+        resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    resp
+}
+
+/// The kind of an error answer, for the live figures (a fixed word).
+#[derive(Debug, Clone, Copy)]
+struct ErrorKind(&'static str);
+
+/// The key label a request was let in with, for its log line.
+#[derive(Debug, Clone)]
+struct KeyLabel(String);
+
+/// A 405 with the methods the route takes.
+fn not_allowed(protocol: Protocol, route: Route) -> Response<Body> {
+    let mut resp = refuse(protocol, Refusal::MethodNotAllowed);
+    resp.headers_mut().insert(ALLOW, HeaderValue::from_static(route.methods()));
+    resp
+}
+
+/// The headers a browser may read from an answer, besides the plain ones.
+const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry";
+
+/// The `Access-Control-Allow-Origin` value for a request's origin: the origin itself when it is
+/// listed, `*` when `*` is listed; none otherwise (an unlisted origin is never reflected).
+fn allowed_origin(listed: &[String], headers: &HeaderMap) -> Option<HeaderValue> {
+    if listed.is_empty() {
+        return None;
+    }
+    let origin = headers.get(ORIGIN)?.to_str().ok()?;
+    if listed.iter().any(|o| o == origin) {
+        return HeaderValue::from_str(origin).ok();
+    }
+    listed.iter().any(|o| o == "*").then(|| HeaderValue::from_static("*"))
+}
+
+/// Whether a request names this machine as its host: `localhost`, a loopback address or the
+/// address the gateway listens on, with or without a port. A web page that reaches the gateway
+/// through a name of its own that it pointed at this machine (DNS rebinding) names that name.
+fn host_is_ours(headers: &HeaderMap, uri: &hyper::Uri, listening: IpAddr) -> bool {
+    let host = match headers.get(HOST) {
+        Some(value) => value.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else { return false };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _port)| name),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<IpAddr>().map(auth::canonical).is_ok_and(|ip| ip.is_loopback() || ip == auth::canonical(listening))
+}
+
+/// The request headers a preflight asks for, when they are plain header names.
+fn requested_headers(headers: &HeaderMap) -> HeaderValue {
+    const DEFAULT: &str = "authorization, x-api-key, content-type, anthropic-version, anthropic-beta";
+    let asked = headers.get("access-control-request-headers").and_then(|v| v.to_str().ok());
+    let plain =
+        asked.filter(|a| a.len() <= 2048 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_, ".contains(&b)));
+    plain.and_then(|a| HeaderValue::from_str(a).ok()).unwrap_or(HeaderValue::from_static(DEFAULT))
+}
+
+pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
+    let start = Instant::now();
+    let method = http::method_name(req.method());
+    let route = Route::of(req.uri().path());
+    let protocol = route.protocol(req.headers());
+    // A public request is one whose peer is a trusted proxy (the tunnel). With public access
+    // switched off it ends here, whatever it asks for: before the health routes, before a
+    // preflight, before the path, the key and the body are looked at, and without touching the
+    // lockout, the usage or any key. A direct request (the LAN, this machine) goes on.
+    let public = auth::is_trusted(peer.ip(), &state.config.trusted_proxies);
+    // Who a public request comes from, for the operator's table of recent addresses: what the
+    // proxy names, as the lockout reads it, and nothing else of the request.
+    let came = public.then(|| Came::of(&state, peer.ip(), req.headers())).flatten();
+    if public && !state.public.is_on() {
+        state.public.count_refusal();
+        if let Some(came) = &came {
+            state.recent.record(came.client, crate::keys::now(), crate::recent::OFF, true, came.proxy);
+        }
+        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None, None);
+    }
+    let cors = allowed_origin(&state.config.cors_origins, req.headers());
+    let mut resp = if let (Some(origin), &Method::OPTIONS, false) = (&cors, req.method(), route == Route::Other) {
+        // A preflight of a listed origin: the browser sends no key with it.
+        let mut r = http::response(204, None, Body::empty());
+        let h = r.headers_mut();
+        h.insert("access-control-allow-origin", origin.clone());
+        h.insert("access-control-allow-methods", HeaderValue::from_static(route.methods()));
+        h.insert("access-control-allow-headers", requested_headers(req.headers()));
+        h.insert("access-control-max-age", HeaderValue::from_static("600"));
+        r
+    } else {
+        let mut r = dispatch(&state, peer.ip(), public, route, protocol, req).await;
+        if let Some(origin) = &cors {
+            r.headers_mut().insert("access-control-allow-origin", origin.clone());
+            r.headers_mut().insert("access-control-expose-headers", HeaderValue::from_static(EXPOSED));
+        }
+        r
+    };
+    if !state.config.cors_origins.is_empty() {
+        resp.headers_mut().append(VARY, HeaderValue::from_static("Origin"));
+    }
+    let (name, id) = match protocol {
+        Protocol::OpenAi(id) => ("x-request-id", id),
+        Protocol::Anthropic(id) => ("request-id", id),
+    };
+    if let Ok(value) = HeaderValue::from_str(id.as_str()) {
+        resp.headers_mut().insert(name, value);
+    }
+    if matches!(protocol, Protocol::OpenAi(_)) && route.is_api() {
+        // What OpenAI's answers say of themselves, and its SDKs and proxies log: the API's
+        // version (it has had one, of 2020), and how long the answer took to make (of a stream:
+        // until its start).
+        let took = HeaderValue::from(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+        resp.headers_mut().insert("openai-processing-ms", took);
+        resp.headers_mut().insert("openai-version", HeaderValue::from_static("2020-10-01"));
+    }
+    state.stats.request();
+    if let Some(ErrorKind(kind)) = resp.extensions().get::<ErrorKind>() {
+        state.stats.error(kind);
+    } else if resp.status().is_server_error() {
+        state.stats.error("server_error");
+    }
+    let label = resp.extensions().get::<KeyLabel>().map(|k| k.0.clone());
+    if let Some(came) = &came {
+        let key = came.key_word(label.as_deref(), resp.status().as_u16());
+        // Not let in: refused for its key (or the lack of one). What a key may not do is the
+        // key's business and is in the usage.
+        let denied = label.is_none() && resp.status().as_u16() == 401;
+        state.recent.record(came.client, crate::keys::now(), key, denied, came.proxy);
+    }
+    // Numbers and flags of a request that was read (see `openai::Shape`): never its content.
+    let facts = resp.extensions().get::<openai::Shape>().map(|shape| shape.to_string());
+    http::logged(resp, "api", method, route.label(), start, label, facts)
+}
+
+/// A public request as the table of recent addresses sees it, taken before the request is
+/// handed on: the client the proxy names, and what was there to see of a key.
+struct Came {
+    client: IpAddr,
+    /// The proxy named no client: the address is the proxy's own.
+    proxy: bool,
+    /// No key was sent at all.
+    no_key: bool,
+    /// The address was locked out when the request came.
+    locked: bool,
+}
+
+impl Came {
+    fn of(state: &State, peer: IpAddr, headers: &HeaderMap) -> Option<Came> {
+        let config = &state.config;
+        let client = auth::client_ip(peer, headers, &config.trusted_proxies, config.client_ip_header)?;
+        Some(Came {
+            client,
+            proxy: client == auth::canonical(peer),
+            no_key: auth::presented(headers).is_empty(),
+            locked: state.lockout.is_locked(client) || state.proxy_ceiling.is_locked(peer),
+        })
+    }
+
+    /// What the request showed for a key: the label it was let in with, or a fixed word.
+    fn key_word<'a>(&self, label: Option<&'a str>, status: u16) -> &'a str {
+        match (label, status) {
+            // A gateway that asks for no key lets every request in as `none`.
+            (Some("none"), _) => crate::recent::NO_KEY,
+            (Some(label), _) => label,
+            (None, 401) if self.locked => crate::recent::LOCKED,
+            (None, 401) if self.no_key => crate::recent::NO_KEY,
+            (None, 401) => crate::recent::WRONG_KEY,
+            (None, _) => crate::recent::NOT_ASKED,
+        }
+    }
+}
+
+/// What a public request gets while public access is switched off: a 503 that says only that,
+/// in the form of the route's protocol for the API routes and as plain text for everything else
+/// (the health routes and unknown paths alike, so nothing is told about what the gateway serves).
+/// Not to be tried again (`x-should-retry: false`, no `retry-after`).
+fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
+    let message = crate::public::OFF_MESSAGE;
+    match route {
+        Route::Root | Route::Health | Route::Healthz | Route::Other => {
+            let mut resp = http::response(503, Some("text/plain"), Body::full(message));
+            resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+            resp
+        }
+        _ => public_off_error(protocol),
+    }
+}
+
+fn public_off_error(protocol: Protocol) -> Response<Body> {
+    let kind = match protocol {
+        Protocol::OpenAi(_) => "server_error",
+        Protocol::Anthropic(_) => "api_error",
+    };
+    error_response(protocol, 503, crate::public::OFF_MESSAGE, kind, "public_access_off", None, false)
+}
+
+async fn dispatch(
+    state: &Arc<State>,
+    ip: IpAddr,
+    public: bool,
+    route: Route,
+    protocol: Protocol,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    // The health checks and `/` need no key and say nothing but that the gateway answers.
+    if matches!(route, Route::Health | Route::Healthz | Route::Root) {
+        return match (route, req.method()) {
+            (Route::Health, &Method::GET | &Method::HEAD) => http::response(204, None, Body::empty()),
+            (_, &Method::GET) => http::response(200, Some("text/plain"), Body::full("ok")),
+            (_, &Method::HEAD) => http::response(200, Some("text/plain"), Body::empty()),
+            _ => {
+                let mut r = http::response(405, None, Body::empty());
+                r.headers_mut().insert(ALLOW, HeaderValue::from_static(route.methods()));
+                r
+            }
+        };
+    }
+    // An unknown path is not a guess at the key: 404, before the key is looked at.
+    if route == Route::Other {
+        return refuse(protocol, Refusal::NotFound);
+    }
+    let mut key = None;
+    let mut identity = Identity::anonymous("none");
+    let config = &state.config;
+    if !state.keys.required() {
+        // Without a key the only thing between a web page and a run is that the page is not this
+        // machine's user. A browser says which page a request comes from (`Origin`, on every
+        // request a page makes to another site), and a page that reaches the gateway by a name
+        // of its own names that name in `Host`. Neither is let in.
+        if req.headers().contains_key(ORIGIN) && allowed_origin(&config.cors_origins, req.headers()).is_none() {
+            return refuse(protocol, Refusal::WebOrigin);
+        }
+        if !host_is_ours(req.headers(), req.uri(), state.public_addr.ip()) {
+            return refuse(protocol, Refusal::ForeignHost);
+        }
+    }
+    if auth::unnamed_proxy_seen(ip, req.headers(), &config.trusted_proxies) {
+        // A proxy on this machine that the gateway was not told about. Said once.
+        if !config.trusted_proxies.is_empty() {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
+                 CF-Connecting-IP), but this machine is not one of the --trusted-proxy addresses: the header is \
+                 ignored and the request is a direct one (not public, and never locked out for wrong keys). If a \
+                 proxy runs on this machine, name its address with --trusted-proxy too"
+            ));
+        } else if state.keys.required() {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header (X-Forwarded-For or \
+                 CF-Connecting-IP), but no --trusted-proxy is set: every client behind that proxy counts as this \
+                 machine and is never locked out for wrong keys. Start the gateway with --trusted-proxy 127.0.0.1 \
+                 (and --client-ip-header cf-connecting-ip behind cloudflared)"
+            ));
+        } else {
+            log::line(format_args!(
+                "WARNING: a request from this machine carries a proxy's client header, and the gateway runs \
+                 without a key: whoever reaches that proxy can use the gateway. Give it a key (--key-file or --keys) \
+                 and name the proxy with --trusted-proxy"
+            ));
+        }
+    }
+    if state.keys.required() {
+        let client = auth::client_ip(ip, req.headers(), &config.trusted_proxies, config.client_ip_header);
+        let presented = auth::presented(req.headers());
+        // The proxy the request came through, by the connection's own address: the client it
+        // names is whatever it says, so the wrong keys of one proxy have a ceiling of their own.
+        let proxy = public.then_some(ip);
+        let locked = client.is_some_and(|c| state.lockout.is_locked(c))
+            || proxy.is_some_and(|p| state.proxy_ceiling.is_locked(p));
+        // Any presented key that is right lets the request in (a client may send a placeholder
+        // in the other header).
+        let verdict = state.keys.check(&presented);
+        match verdict {
+            Auth::Ok(who, at) if !locked => {
+                if let Some(c) = client {
+                    state.lockout.success(c);
+                }
+                // The key as sent, for matching follow-ups to their run: the very one that let the
+                // request in (named by the check itself, so a reload of the keys in between
+                // cannot leave the run without its key).
+                key = presented.get(at).map(|k| Secret::new(String::from_utf8_lossy(k).into_owned()));
+                identity = who;
+            }
+            other => {
+                // Only a wrong key that was sent counts toward the lockout: not a missing one, and
+                // nothing while the address is locked (that would only lengthen it).
+                if let (Some(c), false, false) = (client, locked, presented.is_empty()) {
+                    if state.lockout.failure(c) {
+                        let named = match &other {
+                            Auth::Wrong(Some(label)) => format!(" (the last try named key {label})"),
+                            _ => String::new(),
+                        };
+                        log::line(format_args!("an address was locked out after too many wrong keys{named}"));
+                    }
+                    if proxy.is_some_and(|p| state.proxy_ceiling.failure(p)) {
+                        log::line(format_args!(
+                            "WARNING: a trusted proxy was locked out: too many wrong keys came through it, whatever \
+                             client addresses it named. Every request through it is refused until the lockout ends"
+                        ));
+                    }
+                }
+                tokio::time::sleep(auth::REFUSAL_DELAY).await;
+                return refuse(protocol, Refusal::Unauthorized);
+            }
+        }
+    }
+    let mut resp = authorized(state, req, key, identity.clone(), public, route, protocol).await;
+    resp.extensions_mut().insert(KeyLabel(identity.label));
+    resp
+}
+
+async fn authorized(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    identity: Identity,
+    public: bool,
+    route: Route,
+    protocol: Protocol,
+) -> Response<Body> {
+    match (route, req.method()) {
+        (Route::Unavailable(_, feature), _) => {
+            let message = match feature {
+                Some(feature) => format!("{feature} not available: this gateway runs the Claude and Codex CLIs"),
+                None => "not available yet".to_owned(),
+            };
+            let mut response = error_response(protocol, 501, &message, "server_error", "not_supported", None, false);
+            response.extensions_mut().insert(ErrorKind("not_supported"));
+            response
+        }
+        (Route::Models, &Method::GET | &Method::HEAD) => {
+            // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
+            let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
+            match openai::models_page(&state.config.models, req.uri().query(), default_limit) {
+                Ok(page) => http::json(200, page),
+                Err(refusal) => refuse(protocol, refusal),
+            }
+        }
+        (Route::Model, &Method::GET | &Method::HEAD) => {
+            // The id as sent: `sonnet%5B1m%5D` is `sonnet[1m]`.
+            let raw = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            let id = openai::percent_decode(raw).unwrap_or_default();
+            match state.config.models.iter().find(|m| **m == id) {
+                Some(model) => http::json(200, openai::model_body(model)),
+                None => refuse(protocol, Refusal::NotFound),
+            }
+        }
+        (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
+        (
+            Route::Chat | Route::Responses | Route::Completions | Route::Messages | Route::Complete | Route::Images(_),
+            &Method::POST,
+        ) => run_request(state, req, key, identity, public, route, protocol).await,
+        (Route::Root | Route::Health | Route::Healthz | Route::Other, _) => refuse(protocol, Refusal::NotFound),
+        _ => not_allowed(protocol, route),
+    }
+}
+
+/// How long a request body may send nothing before it is given up.
+const BODY_IDLE: Duration = Duration::from_secs(30);
+
+/// The slowest a whole body may arrive, in bytes a second (256 kbit/s).
+const BODY_RATE: usize = 32 * 1024;
+
+/// How long a body that reserved `bytes` may take in all: `BODY_IDLE`, and the time those bytes
+/// take at `BODY_RATE`. A sender that keeps a connection alive with a byte now and then holds
+/// its part of the budget this long and no longer.
+fn body_time(bytes: usize) -> Duration {
+    BODY_IDLE + Duration::from_secs((bytes / BODY_RATE) as u64)
+}
+
+/// A request body, with its share of the bytes all bodies may hold at once.
+struct Read {
+    bytes: Bytes,
+    _budget: OwnedSemaphorePermit,
+    _share: Option<KeyShare>,
+}
+
+/// What one body of a named key holds of the body budget; given back when dropped.
+struct KeyShare {
+    shares: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    key_id: String,
+    kib: usize,
+}
+
+impl KeyShare {
+    /// Takes `kib` for the key if it then holds at most `most`.
+    fn take(state: &State, key_id: &str, kib: usize, most: usize) -> Option<KeyShare> {
+        let mut shares = state.body_shares.lock().unwrap_or_else(|e| e.into_inner());
+        let held = shares.get(key_id).copied().unwrap_or(0);
+        if held.saturating_add(kib) > most {
+            return None;
+        }
+        shares.insert(key_id.to_string(), held + kib);
+        Some(KeyShare { shares: state.body_shares.clone(), key_id: key_id.to_string(), kib })
+    }
+}
+
+impl Drop for KeyShare {
+    fn drop(&mut self) {
+        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        match shares.get_mut(&self.key_id) {
+            Some(held) if *held > self.kib => *held -= self.kib,
+            _ => {
+                shares.remove(&self.key_id);
+            }
+        }
+    }
+}
+
+/// The most a named key's bodies may hold of the body budget at once, in KiB: one largest body
+/// for each run the key may have and one more, as the gateway's own budget is made, but never
+/// the whole of it: one largest body always stays for the other keys.
+fn key_share_kib(identity: &Identity, limits: &crate::config::Limits) -> usize {
+    let runs = identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(limits.max_runs));
+    let bodies = runs.saturating_add(1).min(limits.max_runs.max(1));
+    limits.max_body.div_ceil(1024).saturating_mul(bodies)
+}
+
+/// Reads a request body of at most `--max-body` bytes. Its declared length (or the most, when
+/// it declares none) is reserved from the gateway's budget first, so that many large bodies at
+/// once cannot exhaust memory (429 when the budget is spent, or when a named key holds as much
+/// of it as one key may). A slow sender is given up after `BODY_IDLE` without a byte, and after
+/// `body_time` in all, which grows with the size, so a large body on a slow line still arrives.
+async fn read_body(
+    state: &State,
+    req: Request<Incoming>,
+    limits: &crate::config::Limits,
+    identity: &Identity,
+) -> Result<Read, Refusal> {
+    let max = limits.max_body;
+    let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max as u64) {
+        return Err(Refusal::TooLarge);
+    }
+    let reserve = declared.map_or(max, |n| n as usize);
+    let kib = reserve.div_ceil(1024).max(1);
+    let share = match &identity.id {
+        Some(id) => Some(KeyShare::take(state, id, kib, key_share_kib(identity, limits)).ok_or(Refusal::Busy)?),
+        None => None,
+    };
+    let permits = u32::try_from(kib).unwrap_or(u32::MAX);
+    let budget = state.body_budget.clone().try_acquire_many_owned(permits).map_err(|_| Refusal::Busy)?;
+    let mut body = req.into_body();
+    let mut out = Vec::with_capacity(reserve.min(1 << 20));
+    let give_up = tokio::time::Instant::now() + body_time(reserve);
+    loop {
+        let wait = BODY_IDLE.min(give_up.saturating_duration_since(tokio::time::Instant::now()));
+        match tokio::time::timeout(wait, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if out.len() + data.len() > max {
+                        return Err(Refusal::TooLarge);
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+            Ok(None) => break,
+            _ => return Err(Refusal::Unreadable),
+        }
+    }
+    if declared.is_some_and(|n| n != out.len() as u64) {
+        return Err(Refusal::Unreadable);
+    }
+    Ok(Read { bytes: Bytes::from(out), _budget: budget, _share: share })
+}
+
+/// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
+/// answer is the gateway's estimate (marked so in a header).
+async fn count_tokens(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    identity: &Identity,
+    protocol: Protocol,
+) -> Response<Body> {
+    // A part of the Messages route: a key that may not use that route may not use this either.
+    if !identity.allows_route(Route::CountTokens.key_scope()) {
+        return refuse(protocol, Refusal::KeyRoute);
+    }
+    let limits = state.limits();
+    let body = match read_body(state, req, &limits, identity).await {
+        Ok(body) => body,
+        Err(refusal) => return refuse(protocol, refusal),
+    };
+    match anthropic::parse_request(&body.bytes, &limits, &state.config.models) {
+        Ok(chat) => {
+            let tokens = anthropic::estimate_tokens(&chat);
+            let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
+            resp.headers_mut().insert("model-gateway-token-count", HeaderValue::from_static("estimate"));
+            resp
+        }
+        Err(refusal) => refuse(protocol, refusal.on_route("messages")),
+    }
+}
+
+/// The model of a request that was refused before its model was known, in the usage history.
+const NO_MODEL: &str = "-";
+
+/// A request to one of the run routes. Every such request that came with a good key is counted
+/// in the usage history, whatever becomes of it: an answer, a refusal (counted as an error, with
+/// the model `-` when it was refused before its model was read), or a client that went away.
+async fn run_request(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    identity: Identity,
+    public: bool,
+    route: Route,
+    protocol: Protocol,
+) -> Response<Body> {
+    let mut meter = Some(Meter::new(state, &identity.label, NO_MODEL, route.name()));
+    match answer(state, req, key, (&identity, public), route, protocol, &mut meter).await {
+        Ok(response) => response,
+        Err(refusal) => {
+            // A request refused after it was read still has its numbers in the log.
+            let shape = meter.as_ref().and_then(|m| m.shape);
+            if let Some(meter) = meter.as_mut() {
+                meter.failed();
+            }
+            let mut response = refuse(protocol, refusal);
+            if let Some(shape) = shape {
+                response.extensions_mut().insert(shape);
+            }
+            response
+        }
+    }
+}
+
+/// The tool results a request ends with, for finding the run that waits for them, and whether
+/// a waiting run was ended instead of continued.
+///
+/// When something follows the results it is one of two things (`openai::AfterResults`). Notes
+/// of the client itself (Claude Code's `<system-reminder>` blocks) go with the results into the
+/// run that waits for exactly these results. The user's own words are a new turn: the waiting
+/// run is ended and the request starts a fresh run from the whole conversation, where they are
+/// the user's message and not part of a tool's output. When no run waits, nothing is changed
+/// either way: the request starts a fresh run as it was sent.
+///
+/// A request that offers other tools than the waiting run was started with is not continued in
+/// it either: a CLI process keeps the tools it began with, and each request says anew which
+/// tools the model may call (Claude Code adds the tools its tool search found; a client may take
+/// them all away for a last answer). The waiting run is ended and the request starts a fresh
+/// run with its own tools.
+fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -> (Vec<openai::ToolOut>, bool) {
+    let plain = chat.trailing_results();
+    let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
+        results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
+    };
+    // A gateway that is draining or shutting down starts no fresh run: the request would be
+    // refused, so a waiting run is not ended for it (its results alone can still continue it).
+    let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
+    let other_tools = |runs: &[Arc<run::RunHandle>]| runs.iter().any(|run| run.tools != chat.tools);
+    if !plain.is_empty() {
+        let ended = fresh_allowed && other_tools(&waiting(&plain)) && run::abandon(&state.registry, &plain, key);
+        return (plain, ended);
+    }
+    match chat.after_results() {
+        Some(openai::AfterResults::Reminders(with)) => match waiting(&with) {
+            runs if runs.is_empty() => (plain, false),
+            runs if fresh_allowed && other_tools(&runs) => (plain, run::abandon(&state.registry, &with, key)),
+            _ => (with, false),
+        },
+        Some(openai::AfterResults::UserTurn(results)) if fresh_allowed && !waiting(&results).is_empty() => {
+            (plain, run::abandon(&state.registry, &results, key))
+        }
+        _ => (plain, false),
+    }
+}
+
+async fn answer(
+    state: &Arc<State>,
+    req: Request<Incoming>,
+    key: Option<Secret>,
+    (identity, public): (&Identity, bool),
+    route: Route,
+    protocol: Protocol,
+    meter: &mut Option<Meter>,
+) -> Result<Response<Body>, Refusal> {
+    let route_name = route.name();
+    if !identity.allows_route(route.key_scope()) {
+        return Err(Refusal::KeyRoute);
+    }
+    let limits = state.limits();
+    let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    let body = read_body(state, req, &limits, identity).await?;
+    let mut echo = None;
+    let mut image_reply = None;
+    let chat = if let Route::Images(operation) = route {
+        let request =
+            state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
+        let parsing = request.clone();
+        let config_state = state.clone();
+        let parse_limits = limits.clone();
+        let (chat, reply) = image_work::blocking(move || {
+            let _reservation = parsing;
+            let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
+            // Keep the body and its read permits in the worker if the client disconnects.
+            let body = body;
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.config)
+        })
+        .await??;
+        image_reply = Some((reply, request));
+        chat
+    } else {
+        let bytes = &body.bytes;
+        let models = &state.config.models;
+        let parsed = match route {
+            Route::Messages => anthropic::parse_request(bytes, &limits, models),
+            Route::Complete => anthropic::parse_completion(bytes, &limits, models),
+            Route::Completions => completions::parse_request(bytes, &limits, models),
+            Route::Responses => responses::parse_request(bytes, &limits, models).map(|(chat, e)| {
+                echo = Some(e);
+                chat
+            }),
+            _ => openai::parse_request(bytes, &limits, models),
+        };
+        drop(body);
+        parsed.map_err(|refusal| refusal.on_route(route_name))?
+    };
+    let shape = chat.shape();
+    if let Some(meter) = meter.as_mut() {
+        meter.model = chat.model.clone();
+        meter.shape = Some(shape);
+    }
+    if !identity.allows_model(&chat.model) {
+        return Err(Refusal::KeyModel);
+    }
+    let meta = RunMeta {
+        route: route_name,
+        protocol: match protocol {
+            Protocol::OpenAi(_) => "openai",
+            Protocol::Anthropic(_) => "anthropic",
+        },
+        label: identity.label.clone(),
+        key_id: identity.id.clone(),
+        public,
+        shape,
+    };
+    if let Some((reply, request)) = image_reply {
+        let meter = meter.as_mut().ok_or(Refusal::Internal)?;
+        let lease = state.image_budget.finish_admission(request, reply.count, limits.max_image_bytes)?;
+        let mut response =
+            image_answer(state, &chat, key, &meta, (identity, protocol), meter, (reply, lease.clone())).await?;
+        response.body_mut().hold_image(lease);
+        response.extensions_mut().insert(shape);
+        return Ok(response);
+    }
+    let (sink, events) = mpsc::channel(64);
+    let mut started = false;
+    let (results, room_coming) = results_of(state, &chat, key.as_ref());
+    match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
+        Continuation::Fresh => {
+            let options = run::StartOptions { room_coming, image: None };
+            drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
+            started = true;
+        }
+        Continuation::Continue(handle, results) => {
+            if !run::resume(&handle, results, sink).await {
+                return Err(Refusal::RunEnded);
+            }
+        }
+        Continuation::Refuse => return Err(Refusal::Mismatch),
+    }
+    // From here the answer has its run; the count goes with the answer.
+    let Some(mut meter) = meter.take() else { return Err(Refusal::Internal) };
+    if started {
+        meter.counts.runs = 1;
+    }
+    let created = crate::keys::now();
+    // What a run that went away without a last word is called: by the CLI that ran it.
+    let ended = run::Backend::of(&state.config, &chat.model).ended();
+    let json = chat.format.is_some();
+    // The answer's id, as the route's own service writes one.
+    let alnum = |len: usize| random_alnum(len).unwrap_or_default();
+    let model = chat.model.clone();
+    let writer = match route {
+        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
+        Route::Complete => {
+            Writer::AnthropicCompletion(anthropic::Completion { id: format!("compl_01{}", alnum(22)), model })
+        }
+        Route::Responses => Writer::Responses(responses::Writer::new(
+            format!("resp_{}", random_hex(24).unwrap_or_default()),
+            model,
+            created,
+            echo.unwrap_or_default(),
+        )),
+        Route::Completions => Writer::Completions {
+            chunks: completions::Chunks { id: format!("cmpl-{}", alnum(29)), model, created },
+            usage: chat.include_usage,
+        },
+        _ => Writer::OpenAi {
+            chunks: Chunks { id: format!("chatcmpl-{}", alnum(29)), model, created, with_usage: chat.include_usage },
+            usage: chat.include_usage,
+        },
+    };
+    let mut response = if chat.stream {
+        // Twice the run's own wait: the run notices a client that stopped reading first, and
+        // this is only the backstop.
+        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
+    } else {
+        whole(writer, events, json, (protocol, ended), meter).await
+    };
+    response.extensions_mut().insert(shape);
+    Ok(response)
+}
+
+async fn start_run(
+    state: &Arc<State>,
+    chat: &openai::ChatRequest,
+    key: Option<Secret>,
+    sink: mpsc::Sender<Event>,
+    meta: RunMeta,
+    identity: &Identity,
+    options: run::StartOptions,
+) -> Result<tokio::task::JoinHandle<()>, Refusal> {
+    if state.is_draining() {
+        return Err(Refusal::Draining);
+    }
+    // A named key's own limit, or half the gateway's when it has none (at least one).
+    let key_cap = identity
+        .id
+        .as_ref()
+        .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)));
+    run::start(state, chat, key, sink, meta, key_cap, options).await.map_err(|error| match error {
+        StartError::Busy => Refusal::Busy,
+        StartError::KeyBusy => Refusal::KeyBusy,
+        StartError::Cli => match run::Backend::of(&state.config, &chat.model) {
+            run::Backend::Claude => Refusal::CliStart,
+            run::Backend::Codex => Refusal::CodexStart,
+        },
+        StartError::Internal => Refusal::Internal,
+    })
+}
+
+async fn image_answer(
+    state: &Arc<State>,
+    chat: &openai::ChatRequest,
+    key: Option<Secret>,
+    meta: &RunMeta,
+    (identity, protocol): (&Identity, Protocol),
+    meter: &mut Meter,
+    (reply, lease): (images::Reply, Arc<image_work::Lease>),
+) -> Result<Response<Body>, Refusal> {
+    let created = crate::keys::now();
+    let mut images = Vec::with_capacity(reply.count);
+    for index in 0..reply.count {
+        if meta.public && !state.public.is_on() {
+            meter.failed();
+            return Ok(public_off_error(protocol));
+        }
+        let (sink, events) = mpsc::channel(1);
+        let options = run::StartOptions { room_coming: false, image: Some(lease.clone()) };
+        let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, options).await?;
+        meter.counts.runs += 1;
+        match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
+            Ok(answer) if answer.finish.is_none() => {
+                meter.failed();
+                return Ok(whole_error(protocol, run::CODEX_ERROR));
+            }
+            Ok(answer) => match answer.images.into_iter().next() {
+                Some(image) => match reply.output.render(image, lease.clone(), state.limits().max_image_bytes).await {
+                    Ok(rendered) => images.push(rendered),
+                    Err(error) => {
+                        meter.failed();
+                        let mut response =
+                            error_response(protocol, 502, error.message(), "server_error", error.code(), None, false);
+                        response.extensions_mut().insert(ErrorKind(error.code()));
+                        return Ok(response);
+                    }
+                },
+                None => {
+                    meter.failed();
+                    return Ok(no_image(protocol, &answer.text, answer.image_report));
+                }
+            },
+            Err((message, text, report)) => {
+                meter.failed();
+                return Ok(image_run_error(protocol, message, &text, report));
+            }
+        }
+        if index + 1 < reply.count {
+            // A completed answer arrives before cleanup releases the process slot.
+            run.await.map_err(|_| Refusal::Internal)?;
+        }
+    }
+    let body = image_work::blocking(move || {
+        let _lease = lease;
+        reply.body(created, images)
+    })
+    .await??;
+    Ok(http::json(200, body))
+}
+
+/// Counts one answer into the usage history when it is done (or dropped): requests, a run when
+/// it started one, tokens, errors, time. Nothing of the content.
+struct Meter {
+    state: Arc<State>,
+    label: String,
+    model: String,
+    route: &'static str,
+    start: Instant,
+    counts: crate::usage::Counts,
+    /// The request in numbers and flags, once it was read (for the log line of a refusal).
+    shape: Option<openai::Shape>,
+}
+
+impl Meter {
+    fn new(state: &Arc<State>, label: &str, model: &str, route: &'static str) -> Meter {
+        let counts = crate::usage::Counts { requests: 1, ..Default::default() };
+        Meter {
+            state: state.clone(),
+            label: label.into(),
+            model: model.into(),
+            route,
+            start: Instant::now(),
+            counts,
+            shape: None,
+        }
+    }
+
+    fn usage(&mut self, usage: &Usage) {
+        self.counts.tokens(usage);
+    }
+
+    fn failed(&mut self) {
+        self.counts.errors = 1;
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.counts.millis = self.start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &self.label, &self.model, self.route, &self.counts);
+    }
+}
+
+/// Writes one answer in its protocol's form.
+enum Writer {
+    OpenAi { chunks: Chunks, usage: bool },
+    Completions { chunks: completions::Chunks, usage: bool },
+    Responses(responses::Writer),
+    Anthropic(anthropic::Events),
+    AnthropicCompletion(anthropic::Completion),
+}
+
+impl Writer {
+    /// The opening of a stream. Anthropic's `message_start` carries the input usage, so it waits
+    /// for the CLI's own start of the turn (`usage`), or for anything else to send.
+    fn start(&mut self, usage: Option<&Usage>) -> Bytes {
+        match self {
+            Writer::OpenAi { chunks, .. } => chunks.role(),
+            // A completion stream has no opening chunk.
+            Writer::Completions { .. } => Bytes::from_static(openai::HEARTBEAT),
+            Writer::Responses(w) => w.start(),
+            Writer::Anthropic(events) => events.start(usage.unwrap_or(&Usage::default())),
+            Writer::AnthropicCompletion(_) => anthropic::ping(),
+        }
+    }
+
+    fn waits_for_start(&self) -> bool {
+        matches!(self, Writer::Anthropic(_))
+    }
+
+    fn heartbeat(&self) -> Bytes {
+        match self {
+            Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => anthropic::ping(),
+            _ => Bytes::from_static(openai::HEARTBEAT),
+        }
+    }
+
+    fn text(&mut self, text: &str) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
+            Writer::Completions { chunks, .. } => vec![chunks.text(text)],
+            Writer::Responses(w) => w.text(text),
+            Writer::Anthropic(events) => events.text(text),
+            Writer::AnthropicCompletion(completion) => vec![completion.event(text, None)],
+        }
+    }
+
+    /// The last pieces of a stream: the calls (if any), the end and the usage.
+    fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { chunks, usage: with_usage } => {
+                let mut out: Vec<Bytes> = calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)).collect();
+                out.push(chunks.finish(if calls.is_empty() { finish.openai() } else { "tool_calls" }));
+                if *with_usage {
+                    out.push(chunks.usage(usage));
+                }
+                out.push(Bytes::from_static(openai::DONE));
+                out
+            }
+            Writer::Completions { chunks, usage: with_usage } => {
+                let mut out = vec![chunks.finish(finish)];
+                if *with_usage {
+                    out.push(chunks.usage(usage));
+                }
+                out.push(Bytes::from_static(openai::DONE));
+                out
+            }
+            Writer::Responses(w) => w.end(calls, usage, finish),
+            Writer::Anthropic(events) if calls.is_empty() => events.done(usage, finish),
+            Writer::Anthropic(events) => events.tool_calls(calls, usage),
+            Writer::AnthropicCompletion(completion) => vec![completion.event("", Some(finish))],
+        }
+    }
+
+    /// The text routes carry generated images as markdown. Responses also has an output item for each.
+    fn images(&mut self, images: &[Image]) {
+        if let Writer::Responses(w) = self {
+            w.images(images);
+        }
+    }
+
+    fn error(&mut self, message: &str) -> Vec<Bytes> {
+        let failure = run::failure(message);
+        match self {
+            Writer::OpenAi { .. } | Writer::Completions { .. } => {
+                vec![openai::error_event(message, &failure), Bytes::from_static(openai::DONE)]
+            }
+            Writer::Responses(w) => w.error(message, failure.code),
+            Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => {
+                vec![anthropic::error_event(message, failure.anthropic)]
+            }
+        }
+    }
+
+    fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
+        let value = match self {
+            Writer::OpenAi { chunks, .. } => {
+                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
+            }
+            Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
+            Writer::Responses(w) => w.whole(text, calls, usage, finish),
+            Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
+            Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
+        };
+        http::json(200, value.to_string())
+    }
+}
+
+/// Generated images as the text that ends an answer: markdown with a `data:` URL, one image a
+/// paragraph, after a blank line when text came before. Neither chat protocol has an image in
+/// an answer, and this is what chat clients show as one.
+fn images_markdown(after_text: bool, images: &[Image]) -> String {
+    let mut out = String::new();
+    for image in images {
+        if after_text || !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&image.markdown());
+    }
+    out
+}
+
+/// The answer to a run that failed after it started (a whole answer).
+fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
+    let failure = run::failure(message);
+    let kind = match protocol {
+        Protocol::OpenAi(_) => failure.openai,
+        Protocol::Anthropic(_) => failure.anthropic,
+    };
+    let retry = run::retryable(message);
+    let mut resp = error_response(protocol, failure.status, message, kind, failure.code, failure.param, retry);
+    if !retry {
+        // A limit of the login's is not over in a second.
+        resp.headers_mut().remove(RETRY_AFTER);
+    }
+    resp
+}
+
+fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Body> {
+    let text = text.trim();
+    match report.rollout {
+        Rollout::Failed(failure) => return image_tool_error(failure),
+        Rollout::Unavailable => {
+            if let Some(stage) = report.stdout.moderation(text) {
+                return image_policy_error(text, stage);
+            }
+        }
+        Rollout::Available => {}
+    }
+    let message = if text.is_empty() { "the Codex model ended its turn without generating an image" } else { text };
+    let mut response = error_response(protocol, 502, message, "server_error", "no_image_generated", None, false);
+    response.extensions_mut().insert(ErrorKind("no_image_generated"));
+    response
+}
+
+fn image_run_error(protocol: Protocol, message: &str, text: &str, report: ImageReport) -> Response<Body> {
+    match report.rollout {
+        Rollout::Failed(failure) => image_tool_error(failure),
+        Rollout::Unavailable if message == run::IMAGE_CONTENT_POLICY => {
+            image_policy_error(text, report.stdout.moderation(text).unwrap_or(ModerationStage::Unknown))
+        }
+        _ => whole_error(protocol, if message == run::IMAGE_CONTENT_POLICY { run::CODEX_ERROR } else { message }),
+    }
+}
+
+fn image_tool_error(failure: ImageToolFailure) -> Response<Body> {
+    let (mut response, kind) = match failure {
+        ImageToolFailure::Upstream { status, error } => {
+            let kind = if error["code"] == "moderation_blocked" { "moderation_blocked" } else { "image_tool_failed" };
+            (json_error(status, serde_json::json!({"error": error}).to_string(), status == 429), kind)
+        }
+        ImageToolFailure::Tool(message) => {
+            let kind = "image_tool_failed";
+            let body = openai::error_body(&message, "server_error", kind, None);
+            (json_error(502, body, true), kind)
+        }
+    };
+    response.extensions_mut().insert(ErrorKind(kind));
+    response
+}
+
+fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
+    let text = text.trim();
+    let mut message = run::IMAGE_CONTENT_POLICY.to_owned();
+    if !text.is_empty() && text.chars().take(241).count() <= 240 {
+        message.push(' ');
+        message.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let code = "moderation_blocked";
+    let mut body = serde_json::json!({"error": {
+        "type": "invalid_request_error", "code": code, "param": null, "message": message
+    }});
+    let stage = match stage {
+        ModerationStage::Input => Some("input"),
+        ModerationStage::Output => Some("output"),
+        ModerationStage::Unknown => None,
+    };
+    if let Some(stage) = stage {
+        body["error"]["moderation_details"] = serde_json::json!({"moderation_stage": stage});
+    }
+    let mut response = json_error(400, body.to_string(), false);
+    response.extensions_mut().insert(ErrorKind(code));
+    response
+}
+
+struct WholeAnswer {
+    text: String,
+    images: Vec<Image>,
+    image_report: ImageReport,
+    calls: Vec<OutCall>,
+    usage: Usage,
+    finish: Option<Finish>,
+}
+
+/// If the client goes away, hyper drops this future with `events` and the run ends.
+async fn collect_whole(
+    mut events: mpsc::Receiver<Event>,
+    ended: &'static str,
+    meter: &mut Meter,
+    max_text: usize,
+) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
+    let mut text = String::new();
+    let mut images = Vec::new();
+    let mut image_report = ImageReport::default();
+    let (calls, usage, finish) = loop {
+        match events.recv().await {
+            Some(Event::Started(_)) => {}
+            Some(Event::Text(t)) => {
+                let end = t.floor_char_boundary((max_text - text.len()).min(t.len()));
+                text.push_str(&t[..end]);
+            }
+            Some(Event::Images(list)) => images = list,
+            Some(Event::ImageReport(report)) => image_report = report,
+            Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
+            Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
+            Some(Event::Error(message)) => return Err((message, text, image_report)),
+            None => return Err((ended, text, image_report)),
+        }
+    };
+    meter.usage(&usage);
+    Ok(WholeAnswer { text, images, image_report, calls, usage, finish })
+}
+
+async fn whole(
+    mut writer: Writer,
+    events: mpsc::Receiver<Event>,
+    json: bool,
+    (protocol, ended): (Protocol, &'static str),
+    mut meter: Meter,
+) -> Response<Body> {
+    let WholeAnswer { text, images, calls, usage, finish, .. } =
+        match collect_whole(events, ended, &mut meter, usize::MAX).await {
+            Ok(answer) => answer,
+            Err((message, ..)) => {
+                meter.failed();
+                return whole_error(protocol, message);
+            }
+        };
+    let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
+    let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
+    answer.push_str(&images_markdown(!answer.is_empty(), &images));
+    writer.images(&images);
+    writer.whole(&answer, &calls, &usage, &finish)
+}
+
+/// Streams a run's events as server-sent events. When the client goes away, the body's channel
+/// closes, this task ends and drops `events`, and the run sees that and ends too. A client that
+/// stops reading for `stall` is treated as gone (the run must not keep its slot for it). `json`:
+/// a code fence around the answer is taken off as it streams.
+fn stream(
+    mut writer: Writer,
+    mut events: mpsc::Receiver<Event>,
+    (heartbeat, stall): (Duration, Duration),
+    json: bool,
+    ended: &'static str,
+    mut meter: Meter,
+) -> Response<Body> {
+    let (tx, rx) = mpsc::channel::<Bytes>(32);
+    tokio::spawn(async move {
+        let send = |bytes: Bytes| {
+            let tx = tx.clone();
+            async move { matches!(tokio::time::timeout(stall, tx.send(bytes)).await, Ok(Ok(()))) }
+        };
+        let mut started = !writer.waits_for_start();
+        if started && !send(writer.start(None)).await {
+            return;
+        }
+        let mut fence = json.then(FenceFilter::default);
+        // Whether the answer has text so far (generated images follow it after a blank line).
+        let mut any_text = false;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
+        loop {
+            let mut out = Vec::new();
+            let event = tokio::select! {
+                event = events.recv() => Some(event),
+                _ = tick.tick() => None,
+                _ = tx.closed() => return,
+            };
+            let Some(event) = event else {
+                // Before Anthropic's message_start, a comment line: no event may come first.
+                let beat = if started { writer.heartbeat() } else { Bytes::from_static(openai::HEARTBEAT) };
+                if !send(beat).await {
+                    return;
+                }
+                continue;
+            };
+            if let Some(Event::Started(usage)) = &event {
+                if !started {
+                    started = true;
+                    out.push(writer.start(Some(usage)));
+                }
+            } else if !started {
+                started = true;
+                out.push(writer.start(None));
+            }
+            let last = match event {
+                Some(Event::Started(_) | Event::ImageReport(_)) => false,
+                Some(Event::Text(t)) => {
+                    let t = match fence.as_mut() {
+                        Some(f) => f.push(&t),
+                        None => t,
+                    };
+                    if !t.is_empty() {
+                        any_text = true;
+                        out.extend(writer.text(&t));
+                    }
+                    false
+                }
+                Some(Event::Images(images)) => {
+                    // They end the text: what the fence filter held back goes first.
+                    let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
+                    if !rest.is_empty() {
+                        any_text = true;
+                        out.extend(writer.text(&rest));
+                    }
+                    out.extend(writer.text(&images_markdown(any_text, &images)));
+                    writer.images(&images);
+                    false
+                }
+                end => {
+                    let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
+                    if !rest.is_empty() {
+                        out.extend(writer.text(&rest));
+                    }
+                    out.extend(match end {
+                        Some(Event::ToolCalls(calls, usage)) => {
+                            meter.usage(&usage);
+                            writer.end(&calls, &usage, &Finish::Stop)
+                        }
+                        Some(Event::Done(usage, finish)) => {
+                            meter.usage(&usage);
+                            writer.end(&[], &usage, &finish)
+                        }
+                        Some(Event::Error(message)) => {
+                            meter.failed();
+                            writer.error(message)
+                        }
+                        _ => {
+                            meter.failed();
+                            writer.error(ended)
+                        }
+                    });
+                    true
+                }
+            };
+            for bytes in out {
+                if !send(bytes).await {
+                    return;
+                }
+            }
+            if last {
+                return;
+            }
+        }
+    });
+    let mut resp = http::response(200, Some("text/event-stream; charset=utf-8"), Body::stream(rx));
+    resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+/// The request bytes all bodies may hold at once, in KiB: one largest body per run and one more.
+pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
+    (max_body.div_ceil(1024)).saturating_mul(max_runs.saturating_add(1)).min(Semaphore::MAX_PERMITS)
+}
+
+/// The connections one address may have open on the client-facing listener at once: half of the
+/// places there are. A connection that says nothing keeps its place for the 10 s a request's
+/// head may take, so without a share one address that keeps opening them holds every place and
+/// nobody else gets in. This machine and the trusted proxies, through which everyone else's
+/// connections come, may have them all.
+fn address_share(ip: IpAddr, trusted: &[IpAddr]) -> usize {
+    if auth::canonical(ip).is_loopback() || auth::is_trusted(ip, trusted) {
+        http::MAX_CONNECTIONS
+    } else {
+        http::MAX_CONNECTIONS / 2
+    }
+}
+
+/// The connections the tool endpoint takes at once. Every `tools/call` a run holds while it
+/// waits for the client keeps its connection, so each run that may exist needs room for all the
+/// calls it may hold, and a few more for the CLI's start (`initialize`, `tools/list`); on top,
+/// some for connections that have not yet shown a run's secret. With fewer places the waiting
+/// calls of some runs would keep the CLI of another from reaching the endpoint at all.
+pub fn mcp_places(limits: &crate::config::Limits) -> usize {
+    const START: usize = 4;
+    const STRANGERS: usize = 64;
+    run::held_calls(limits.max_calls).saturating_add(START).saturating_mul(limits.max_runs).saturating_add(STRANGERS)
+}
+
+/// Runs the gateway until Ctrl+C or SIGTERM.
+pub async fn run(config: Config) -> Result<(), String> {
+    let public = TcpListener::bind(SocketAddr::new(config.host, config.port))
+        .await
+        .map_err(|_| format!("cannot listen on {}:{}", config.host, config.port))?;
+    let mcp = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.mcp_port))
+        .await
+        .map_err(|_| format!("cannot listen on 127.0.0.1:{} for the tool endpoint", config.mcp_port))?;
+    let public_addr = public.local_addr().map_err(|_| "cannot read the listening address".to_string())?;
+    let mcp_addr = mcp.local_addr().map_err(|_| "cannot read the tool endpoint address".to_string())?;
+
+    let limits = &config.limits;
+    // Another gateway of the same user may be running: its runs' directories are locked and are
+    // left alone whatever their age. The age is for directories without a lock (an older version's).
+    let stale = cli::sweep_stale((limits.run_timeout * 2).max(Duration::from_secs(3600)));
+    if stale > 0 {
+        log::line(format_args!("removed {stale} run directories left by an earlier gateway"));
+    }
+    // As the limit is at the start; each run sets it again from the limit as it is then.
+    let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
+    let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
+    let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
+    // The state directory is this gateway's alone: private (on Unix: its owner's, mode 700), and
+    // held by one gateway at a time, so that two cannot take each other's admin channel or write
+    // over each other's usage file. The lock goes when the process ends, however it ends.
+    let dir_note = crate::keys::private_dir(&config.state_dir)?;
+    let _instance = crate::keys::lock_file(&config.state_dir.join("gateway.lock"), None)
+        .map_err(|_| "cannot make the lock file in the state directory (see --state-dir)".to_string())?
+        .ok_or("another gateway is running with this state directory; give each gateway its own --state-dir")?;
+    if let Some(note) = dir_note {
+        log::line(format_args!("{note}"));
+    }
+    #[cfg(windows)]
+    if !crate::admin::inside_profile(&config.state_dir, &|name| std::env::var_os(name)) {
+        log::line(format_args!(
+            "WARNING: the state directory is outside your user profile, so other users of this machine may be \
+             able to read it. The admin file is restricted to your account when it is written; the usage file is \
+             not. Prefer a --state-dir under your own profile"
+        ));
+    }
+    // On Unix a key file or keys file that others can read is refused when it is read. Windows
+    // has no mode to look at: the keys file, the gateway's own, is given to this account alone
+    // here (as each time it is written), and of a key file outside the profile, which is the
+    // user's own file, the gateway only says what it cannot know.
+    #[cfg(windows)]
+    {
+        let env = |name: &str| std::env::var_os(name);
+        if config.key_file.as_deref().is_some_and(|file| !crate::admin::inside_profile(file, &env)) {
+            log::line(format_args!(
+                "WARNING: the key file is outside your user profile, so other users of this machine may be able to \
+                 read the key in it. Keep it under your own profile, or give it to your account alone (icacls <file> \
+                 /inheritance:r /grant:r <your account>:F)"
+            ));
+        }
+        if let Some(file) = config.keys_path.clone().filter(|file| file.is_file()) {
+            let outside = !crate::admin::inside_profile(&file, &env);
+            let restrict = tokio::task::spawn_blocking(move || crate::keys::restrict_to_me(&file, false));
+            let restricted = matches!(tokio::time::timeout(Duration::from_secs(15), restrict).await, Ok(Ok(true)));
+            if !restricted && outside {
+                log::line(format_args!(
+                    "WARNING: the keys file is outside your user profile and could not be restricted to your account \
+                     (icacls), so other users of this machine may be able to read or change it. Prefer a --keys file \
+                     under your own profile"
+                ));
+            }
+        }
+    }
+    let usage_path = config.state_dir.join("usage.json");
+    let (history, note) = History::load(&usage_path);
+    if let Some(note) = note {
+        log::line(format_args!("{note}"));
+    }
+    let lockout = Lockout::new(limits.auth_failures, limits.lockout);
+    // The public-access switch as it was left; a file that cannot be read leaves it off.
+    let (switch, public_broken) = crate::public::Switch::open(&config.state_dir);
+    if public_broken {
+        log::line(format_args!(
+            "WARNING: the public-access file in the state directory cannot be read; public access is OFF until it \
+             is switched on again (model-gateway public on)"
+        ));
+    }
+    let parts = Parts {
+        public_addr,
+        mcp_port: mcp_addr.port(),
+        lockout,
+        child_env,
+        codex_env,
+        shutdown: stop_rx.clone(),
+        keys,
+        history,
+        public: switch,
+    };
+    let state = Arc::new(State::new(config, parts));
+
+    let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
+        (0, false) => "no key (loopback only)".to_string(),
+        (0, true) => "named keys".to_string(),
+        (1, false) => "key required".to_string(),
+        (n, false) => format!("key required, {n} keys"),
+        (n, true) => format!("key required, {n} unnamed keys and named keys"),
+    };
+    // The admin channel first: whoever waits for the "listening" line (a script, a test) can
+    // ask for the status as soon as it has read it.
+    match crate::admin::listen(&state).await {
+        Ok((where_, admin)) => {
+            log::line(format_args!("admin channel at {where_}"));
+            tokio::spawn(admin);
+        }
+        Err(message) => log::line(format_args!("no admin channel: {message}")),
+    }
+    log::line(format_args!("tool endpoint on {mcp_addr} (loopback only)"));
+    if state.config.trusted_proxies.is_empty() {
+        if !state.public.is_on() {
+            log::line(format_args!("public access is switched off, but {}", crate::public::NOT_CONFIGURED));
+        }
+    } else {
+        let now = if state.public.is_on() { "ON" } else { "OFF: requests through the trusted proxy are refused" };
+        log::line(format_args!("public access (requests through a trusted proxy) is {now}"));
+    }
+    log::line(format_args!(
+        "model-gateway {} listening on http://{public_addr}/v1 ({key_note})",
+        env!("CARGO_PKG_VERSION")
+    ));
+    tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
+
+    let s = state.clone();
+    let api = tokio::spawn(http::serve(
+        public,
+        stop_rx.clone(),
+        {
+            let trusted = state.config.trusted_proxies.clone();
+            move |ip| (http::MAX_CONNECTIONS, address_share(ip, &trusted))
+        },
+        move |peer, req| handle(s.clone(), peer, req),
+    ));
+    let s = state.clone();
+    // The limits as they are now, and never fewer places than there were: a run keeps the limits
+    // it started with, so the calls it holds are not counted by a limit that was lowered since.
+    let (limits_of, most) = (state.clone(), std::sync::atomic::AtomicUsize::new(0));
+    // Every peer of the tool endpoint is this machine: there is no share of one address.
+    let mcp_room = move |_| {
+        let now = mcp_places(&limits_of.limits());
+        let all = most.fetch_max(now, std::sync::atomic::Ordering::Relaxed).max(now);
+        (all, all)
+    };
+    let tools =
+        tokio::spawn(http::serve(mcp, stop_rx, mcp_room, move |peer, req| crate::mcp::handle(s.clone(), peer, req)));
+
+    wait_for_signal().await;
+    log::line(format_args!("shutting down"));
+    let _ = stop_tx.send(true);
+    // Every run holds a slot until its process is gone; taking them all means all are gone. All
+    // is `max-runs` as it is now: slots of a higher number it once was are not given back when
+    // their runs end (see `State::resize_slots`), so waiting for those would wait out the time.
+    let all = u32::try_from(state.limits().max_runs).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(Duration::from_secs(15), state.slots.acquire_many(all)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = api.await;
+        let _ = tools.await;
+    })
+    .await;
+    save_usage(&state, &usage_path);
+    crate::admin::remove(&state.config.state_dir);
+    log::line(format_args!("stopped"));
+    Ok(())
+}
+
+/// Writes the usage history (atomically, mode 600).
+fn save_usage(state: &State, path: &std::path::Path) {
+    let history = state.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if history.save(path).is_err() {
+        log::line(format_args!("the usage file cannot be written"));
+    }
+}
+
+/// Every few seconds: reads the keys file again when it changed; every minute: writes the usage.
+async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(crate::keys::RELOAD_EVERY);
+    let mut last_save = Instant::now();
+    let mut reported = false;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => return,
+        }
+        match state.keys.reload(false) {
+            Ok(true) => {
+                reported = false;
+                log::line(format_args!("the keys file was read again"));
+            }
+            Ok(false) => {}
+            Err(message) if !reported => {
+                reported = true;
+                log::line(format_args!("{message}; the keys stay as they were"));
+            }
+            Err(_) => {}
+        }
+        if last_save.elapsed() >= Duration::from_secs(60) {
+            last_save = Instant::now();
+            let state = state.clone();
+            let path = usage_path.clone();
+            let _ = tokio::task::spawn_blocking(move || save_usage(&state, &path)).await;
+        }
+    }
+}
+
+pub(crate) async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_image_run_interrupted_by_shutdown_uses_the_shared_503() {
+        let protocol = Protocol::OpenAi(RequestId::new(false));
+        let response =
+            image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.", Default::default());
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["x-should-retry"], "true");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "server_error");
+        assert_eq!(error["error"]["message"], run::SHUTTING_DOWN);
+    }
+
+    #[test]
+    fn a_body_has_a_time_that_grows_with_its_size_and_a_key_a_share_of_the_budget() {
+        assert_eq!(body_time(0), Duration::from_secs(30));
+        assert_eq!(body_time(1 << 20), Duration::from_secs(30 + 32));
+        assert_eq!(body_time(24 << 20), Duration::from_secs(30 + 768));
+        // A named key: a body for each run it may have and one more, and never every body.
+        let limits = crate::config::Limits::default();
+        let per_body = (24 << 20) / 1024;
+        let mut key = Identity { id: Some("abc".into()), ..Identity::anonymous("phone") };
+        assert_eq!(key_share_kib(&key, &limits), 5 * per_body, "half of 8 runs, and one more");
+        key.max_runs = Some(1);
+        assert_eq!(key_share_kib(&key, &limits), 2 * per_body);
+        key.max_runs = Some(100);
+        assert_eq!(key_share_kib(&key, &limits), 8 * per_body, "of the 9 there are");
+        // What a key holds is counted and given back.
+        let state = crate::state::tests::state();
+        let first = KeyShare::take(&state, "abc", 600, 1000).expect("room");
+        assert!(KeyShare::take(&state, "abc", 401, 1000).is_none());
+        let second = KeyShare::take(&state, "abc", 400, 1000).expect("room");
+        assert!(KeyShare::take(&state, "abc", 1, 1000).is_none());
+        assert!(KeyShare::take(&state, "other", 1000, 1000).is_some(), "another key has its own (dropped at once)");
+        drop(first);
+        assert!(KeyShare::take(&state, "abc", 600, 1000).is_some());
+        drop(second);
+        assert!(state.body_shares.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_address_has_a_share_of_the_connections_unless_it_carries_everyones() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let trusted = [ip("172.21.0.2")];
+        for one in ["192.168.1.20", "203.0.113.9", "2001:db8::1", "172.21.0.3"] {
+            assert_eq!(address_share(ip(one), &trusted), 32, "{one}");
+        }
+        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.21.0.2", "::ffff:172.21.0.2"] {
+            assert_eq!(address_share(ip(all), &trusted), 64, "{all}");
+        }
+    }
+
+    #[test]
+    fn the_tool_endpoint_has_room_for_every_run() {
+        let mut limits = crate::state::tests::config().limits;
+        // 8 runs that each hold up to 128 calls (twice the 64 of a turn) and start up, and strangers.
+        assert_eq!((limits.max_runs, limits.max_calls), (8, 64));
+        assert_eq!(mcp_places(&limits), 8 * (128 + 4) + 64);
+        limits.max_calls = 8;
+        assert_eq!(mcp_places(&limits), 8 * (32 + 4) + 64, "a run may always hold 32");
+        limits.max_runs = 1024;
+        limits.max_calls = 64;
+        assert_eq!(mcp_places(&limits), 1024 * 132 + 64);
+        limits.max_runs = usize::MAX;
+        assert_eq!(mcp_places(&limits), usize::MAX, "no overflow");
+    }
+}
