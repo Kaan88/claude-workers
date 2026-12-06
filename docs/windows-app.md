@@ -1,0 +1,64 @@
+# Claude Workers for Windows
+
+Install the app and its bridge with `claude-workers-setup-<version>.exe`. The setup is per user. The app opens to **Bridge**, where you can see the bridge version, location, Claude Code registration, and available runtimes.
+
+- **Run bundled setup** copies the bundled files for a fresh installation or a newer bundled bridge version. It uses the bridge’s regular registration and migration logic. If Claude Code is missing, the app shows how to complete registration once you install it.
+- **Update from GitHub** downloads the bridge files at the current `main` commit and updates the installed bridge. Use `git pull --ff-only` for an existing Git checkout, as shown on the Bridge page.
+- Setup can install Node.js through winget when Claude Code is present and Node is missing. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
+- The app stores the bundle beside its executable. The bridge’s default installation is `~/.claude/mcp-servers/workers`. You can remove the app through Windows Settings and keep using the installed bridge independently.
+
+The app grew out of Workers Studio, the Tauri app previously in `studio/`, and the Model Gateway desktop app. Gateway credentials and operator settings retain their existing paths. The [design notes](MERGED-DESIGN.md) and [desktop backlog](TODO.md) preserve that work.
+
+## Pages
+
+| Group | Pages |
+|---|---|
+| Monitor | Overview, Activity (gateway runs and worker jobs), Log |
+| Gateway (optional) | Keys, Usage, Limits, Access, Set up the gateway |
+| OpenCode | Models & providers, Agents, Configuration (Context, All settings, Raw JSON) |
+| Claude Workers | Workers (with worker sign-ins), Bridge |
+| Application | Settings |
+
+Find (Ctrl+K) jumps to any page or item.
+
+**OpenCode and Claude Workers pages** edit `~/.config/opencode/opencode.json` (or `.jsonc`;
+`OPENCODE_GUI_CONFIG` overrides it) and `~/.config/claude-workers/workers.json`. Edits are staged:
+nothing is written until **Save**, which shows what changes in each file, keeps comments and
+formatting, backs up the old file, and refuses when the file changed on disk meanwhile (the
+change is shown field by field). Secrets are masked in Raw JSON.
+
+## Have a model-gateway server? Connect it
+
+Install the [gateway](https://github.com/Kaan88/model-gateway) on a Linux machine. In Claude Workers, set the server, user, port, and key file in **Settings**. See [gateway remote configuration](https://github.com/Kaan88/model-gateway/blob/main/docs/gateway.md#a-gateway-on-another-machine---remote).
+
+**Set up the gateway** walks through installing
+it on a Linux server: every command can be copied, and with SSH set up each one has a Run button
+that runs it on the server, with its output underneath and Stop. Commands that change the server
+show exactly what they will run (for a service file that differs from the installed one, the
+diff) and ask first. Sign-ins that need typing (`claude`, `codex login`, the web panel's
+password) open a terminal with `ssh -t` instead. A key created there is shown once, masked until
+Reveal.
+
+- **Connect to OpenCode** adds the gateway's models to OpenCode as a provider, with each model's
+  context and output limits. It creates (or reuses) one key named `opencode`, used by both your
+  own OpenCode and Claude Workers, keeps it in a file only your Windows account can read
+  (`%LOCALAPPDATA%\ModelGateway\credentials`), and puts only a `{file:…}` reference in
+  `opencode.json`. A provider that already points at the gateway is updated in place, keeping
+  its ID. **Undo connection** removes what it added and revokes the key it created.
+- **Create agent** on a gateway model makes an OpenCode agent on it and, optionally, offers it to
+  Claude as a worker.
+- **Test route** checks the gateway API, an OpenCode subagent and a Claude worker stage by stage.
+  A test sends a real request and so uses the model's quota; the app says so before it runs.
+
+## Build the installer
+
+With Rust and Inno Setup installed, run from the repository root:
+
+```powershell
+$env:CARGO_TARGET_DIR = 'D:\cw-target'
+pwsh -File packaging\inno\build.ps1
+```
+
+The script builds the desktop crate in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the desktop crate independently, use `cargo build --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path desktop/Cargo.toml`. The app uses the gateway’s library from a pinned Git revision. The gateway’s Linux executable is installed separately on the server.
+
+The former `model-gateway-setup-<version>.exe` packaged the Windows app and gateway command line together. It was built in the gateway repository with `packaging\inno\build.ps1` using Inno Setup 6 or 7 and installed per user. The Claude Workers setup has a new app identity, so Windows can manage it separately from that package.
