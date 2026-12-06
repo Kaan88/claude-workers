@@ -6,7 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ancestors, birth } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -145,7 +145,6 @@ await test("a queued job's line gives its place among those waiting for the same
   const q = (id, started, waitPool) => ({ id, status: "queued", owner: process.pid, model: "fake/model", started, waitPool });
   const queued = [q("job_a_1", 1000, "all"), q("job_b_1", 2000, "local-x"), q("job_a_2", 3000, "all")];
   assert.match(bridge.listLine(queued[2], queued, 13000), /^job_a_2 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s, place 2\/2 waiting for the machine$/);
-  assert.match(bridge.listLine({ ...queued[0], owner: 0 }, queued, 13000), /GONE/);
   const run = { id: "job_a_3", status: "running", owner: process.pid, model: "m", started: 0, running: 1000, lastEvent: 9000, lastTool: "shell", session: "ses_1", inFlight: { label: 'shell "x"', since: 4000 } };
   assert.match(bridge.listLine(run, [], 13000), /running 12s · last tool shell · last output 4s ago · in flight: shell "x" for 9s · session ses_1$/);
 });
@@ -179,15 +178,6 @@ await test("a job's server counts as alive only while it keeps its own file fres
   } finally {
     other.kill();
   }
-});
-
-await test("a process created after a job started is not that job's process", () => {
-  const ticks = (ms) => String(BigInt(ms) * 10000n + 621355968000000000n);
-  const started = Date.UTC(2026, 11, 2, 10, 0, 0);
-  assert.equal(bridge.bornAfter(ticks(started - 500), started), false, "the job's own process is a little older than the record");
-  assert.equal(bridge.bornAfter("~" + ticks(started + 2000), started), false, "within the margin");
-  assert.equal(bridge.bornAfter(ticks(started + 3600e3), started), true, "an hour younger: another program with the same id");
-  assert.equal(bridge.bornAfter("boot-id:12345", started), false, "a stamp of another system is not compared");
 });
 
 await test("the line of parent processes is read, nearest first", async () => {
@@ -418,7 +408,7 @@ await test("cancel stops a running job, interrupts its session, and the result i
   const pid = await until("the tool's process", () => existsSync(join(fakeDir, "active", ses)) && toolPid(ses));
   strays.push(pid);
   const c = await one.call("cancel", { job });
-  assert.match(c.text, new RegExp(`^${job} stopped \\(process tree \\d+ killed\\)\\. Edits it made stay on disk; session ${ses}\\.\\nresume: OpenCode reports the session idle \\(its run was interrupted\\)`));
+  assert.match(c.text, new RegExp(`^${job} stopped \\(process tree \\d+ stop requested\\)\\. Edits it made stay on disk; session ${ses}\\.\\nresume: OpenCode reports the session idle \\(its run was interrupted\\)`));
   await until("the tool's process to be gone", () => !alive(pid), 5000);
   const r = await one.result(job);
   assert.match(r.text, /^status: cancelled \(stopped by `cancel`\)\nstats: 0 tool calls · total \d+s · peak idle \d+s · last tool \(none\)\nsession: /);
@@ -479,18 +469,103 @@ await test("list shows every session's jobs, and any of them can be cancelled fr
   assert.match((await a.call("list")).text, /^No job is queued or running\.\n\nPlaces:\nthe machine: 0\/1 places held\n\nSessions still busy without a job: none\.\n\nWorkers: any OpenCode agent or model \(WORKERS_ALLOW_ANY\)\n\nThis server: client "test" 0, protocol 2025-06-18, MCP tasks not offered; one `result` call waits up to 50 s\.$/);
 });
 
-await test("a job whose server died is listed as gone, and cancelling it frees its place", async () => {
+await test("list persists a lost job and drops its slot when its server exits", async () => {
   const job = await b.run({ prompt: "FAKE:hang:60000" });
-  await until("it to run", async () => new RegExp(`${job} running`).test((await a.call("list")).text));
-  b.child.kill("SIGKILL"); // no shutdown code runs: its slot file and its `run` process stay behind
-  await until("the server to be gone", () => !alive(b.child.pid));
-  assert.match((await a.call("list")).text, new RegExp(`${job} running · fake/model · owner pid ${b.child.pid} GONE`));
-  const c = await a.call("cancel", { job });
-  // the reply says what was done: the process is killed when it is still there (and still that process)
-  assert.match(c.text, new RegExp(`^${job} stopped \\(its server is gone; (process tree \\d+ killed|its process had ended already)\\)`));
-  assert.match((await a.result(await a.run({ prompt: "FAKE:quick" }))).text, /^PONG/);
+  const file = join(a.env.WORKERS_STATE_DIR, `${job}.json`);
+  const state = () => JSON.parse(readFileSync(file, "utf8"));
+  const childPid = await until("the running child's birth to be recorded", () => existsSync(file) && state().childBirth && state().childPid);
+  try {
+    b.child.kill("SIGKILL"); // no shutdown code runs: its slot file and its `run` process stay behind
+    await until("the server to be gone", () => !alive(b.child.pid));
+    const list = (await a.call("list")).text;
+    assert.match(list, new RegExp(`^No job is queued or running\\.\\n\\nLost jobs \\(owner exited\\):\\n${job} lost · fake/model · owner pid ${b.child.pid}`));
+    assert.match(list, /^the machine: 0\/1 places held/m);
+    assert.equal(state().status, "lost");
+    assert.match((await a.result(job)).text, /^status: lost/);
+    const c = await a.call("cancel", { job });
+    assert.match(c.text, new RegExp(`process tree ${childPid} stop requested|no verified process tree to stop`));
+    await until("the orphan to exit", async () => !await birth(childPid));
+    assert.match((await a.result(await a.run({ prompt: "FAKE:quick" }))).text, /^PONG/);
+  } finally {
+    if (await birth(childPid) === state().childBirth) process.kill(childPid);
+  }
 });
 a.stop();
+
+const lost = new Server("state-lost", { WORKERS_MAX_CONCURRENT: "1", WORKERS_KEEP_DAYS: "1" });
+const lostDir = lost.env.WORKERS_STATE_DIR;
+const writeJob = (id, attrs) => {
+  const file = join(lostDir, `${id}.json`);
+  writeFileSync(file, JSON.stringify({ id, owner: lost.child.pid, started: Date.now(), status: "running", ...attrs }, null, 2));
+  return file;
+};
+
+await test("lost jobs are excluded from queue positions, pool holders and waits even with a reused owner PID", async () => {
+  await lost.start();
+  const stale = { owner: process.pid, instance: "old-instance", started: Date.now() - 60000 };
+  writeJob("job_orphan_1", { ...stale });
+  writeJob("job_orphan_2", { ...stale, status: "queued", waitPool: "all" });
+  writeJob("job_queue_1", { status: "queued", waitPool: "all", waiting: "job_orphan_1 (running)" });
+  writeJob("job_queue_2", { status: "queued", waitPool: "local-test" });
+  for (const slot of ["all.0", "local-test.0"]) {
+    writeFileSync(join(lostDir, "slots", slot), JSON.stringify({ pid: process.pid, job: "job_orphan_1" }));
+  }
+  const wait = (await lost.call("result", { job: "job_queue_1", wait_seconds: 0 })).text;
+  assert.match(wait, /waiting for a place on the machine/);
+  assert.doesNotMatch(wait, /job_orphan_1/);
+  const list = (await lost.call("list")).text;
+  assert.match(list, /^job_queue_1 queued .*place 1\/1 waiting for the machine/m);
+  assert.match(list, /^job_orphan_1 lost .*/m);
+  assert.match(list, /^job_orphan_2 lost .*/m);
+  assert.match(list, /^the machine: 0\/1 places held/m);
+  assert.match(list, /^local model local-test: 0\/\d+ places held/m);
+});
+
+await test("the startup sweep prunes old lost records and preserves live records across a stale heartbeat", async () => {
+  const old = new Date(Date.now() - 25 * 3600e3);
+  const veryOld = new Date(Date.now() - 5 * 24 * 3600e3);
+  const token = "bridge-paused";
+  const marker = join(lostDir, "instances", String(process.pid));
+  writeFileSync(marker, token);
+  utimesSync(marker, veryOld, veryOld);
+  const paused = writeJob("job_paused_1", { owner: process.pid, instance: token });
+  const live = writeJob("job_live_1", { owner: lost.child.pid });
+  for (const file of [paused, live]) utimesSync(file, veryOld, veryOld);
+  const before = [paused, live].map((f) => [readFileSync(f, "utf8"), statSync(f).mtimeMs]);
+  const oldPending = writeJob("job_expired_1", { owner: process.pid, instance: "old-instance" });
+  utimesSync(oldPending, old, old);
+  const oldLost = writeJob("job_expired_2", { owner: process.pid, instance: "old-instance", status: "lost", finished: old.getTime() });
+  const sweeper = new Server("state-lost", { WORKERS_KEEP_DAYS: "1" });
+  try {
+    await until("startup pruning without a tool call", () => !existsSync(oldPending) && !existsSync(oldLost));
+  } finally {
+    sweeper.stop();
+  }
+  const list = (await lost.call("list")).text;
+  assert.match(list, /^job_paused_1 running/m);
+  assert.match(list, /^job_live_1 running/m);
+  assert.deepEqual([paused, live].map((f) => [readFileSync(f, "utf8"), statSync(f).mtimeMs]), before);
+});
+
+await test("cancel stops a lost job's verified child and leaves reused or unrecorded PIDs untouched", async () => {
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { stdio: "ignore", env: { ...process.env, NODE_OPTIONS: "" } });
+  try {
+    const childBirth = await until("the unrelated process birth", () => birth(child.pid));
+    for (const [id, stamp] of [["job_reused_1", "different-birth"], ["job_reused_2", undefined]]) {
+      const file = writeJob(id, { owner: process.pid, instance: "old-instance", childPid: child.pid, childBirth: stamp });
+      const cancelled = await lost.call("cancel", { job: id });
+      assert.match(cancelled.text, /no verified process tree to stop/);
+      assert.equal(await birth(child.pid), childBirth);
+      assert.equal(JSON.parse(readFileSync(file, "utf8")).status, "lost");
+    }
+    writeJob("job_child_1", { owner: process.pid, instance: "old-instance", childPid: child.pid, childBirth });
+    assert.match((await lost.call("cancel", { job: "job_child_1" })).text, new RegExp(`process tree ${child.pid} stop requested`));
+    await until("the verified child to exit", async () => !await birth(child.pid));
+  } finally {
+    child.kill();
+  }
+});
+lost.stop();
 
 const hidden = new Server("state-hidden", { WORKERS_OPENCODE_MODEL_EXCLUDE: "^lan/" });
 await test("a model switched off by WORKERS_OPENCODE_MODEL_EXCLUDE is hidden and refused, by name, with or without an effort, and others still run", async () => {
@@ -921,7 +996,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.1.1");
+  assert.equal((await t.start()).serverInfo.version, "4.1.2");
   t.stop();
 });
 

@@ -14,7 +14,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
-import { alive, ancestors, birth, instanceAlive, ownsPort, sameBirth } from "./process-identity.mjs";
+import { alive, ancestors, birth, instanceAlive, matches, ownsPort } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
 import { CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
@@ -259,6 +259,7 @@ const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT"
 const MAX_REPLY = Math.max(2000, envNumber("WORKERS_MAX_REPLY_CHARS", 20000, 1));
 const LAST_TEXT = 2000;
 const KEEP_MS = 24 * 60 * MIN;
+const LOST_KEEP_MS = 24 * 60 * MIN;
 // The state folder holds what jobs were asked and what they answered. Where the temp folder is one for all users
 // (Linux's /tmp) it is made for this user alone, and a folder of that name that belongs to someone else is not
 // used: this user's own, with the user id in its name, is.
@@ -280,7 +281,7 @@ function stateDir() {
   return dir;
 }
 const STATE_DIR = stateDir();
-// Job files (state, raw event log) older than this many days are deleted when a server starts; 0 keeps them all.
+// Other job files use this retention period at startup. Lost state records expire separately.
 const KEEP_DAYS = Number(process.env.WORKERS_KEEP_DAYS ?? 3);
 function pruneFiles(now = Date.now()) {
   if (!(KEEP_DAYS > 0)) return 0;
@@ -294,10 +295,14 @@ function pruneFiles(now = Date.now()) {
   }
   try {
     for (const f of readdirSync(STATE_DIR)) {
-      if (!/^job_[a-z0-9]+_\d+(?:-[a-z0-9-]+)?\.(json|jsonl|cancel)$/.test(f)) continue;
+      const id = f.replace(/\.(json|jsonl|cancel)$/, "");
+      if (id === f || !validId(id)) continue;
       const p = join(STATE_DIR, f);
       try {
         if (now - statSync(p).mtimeMs > KEEP_DAYS * 24 * 60 * MIN) {
+          const s = readState(id);
+          if (jobs.has(id) && isPending(jobs.get(id).state)) continue;
+          if (s && (!ownerGone(s) || isPending(s) || s.status === "lost")) continue;
           unlinkSync(p);
           n++;
         }
@@ -367,7 +372,8 @@ function slotStale(path) {
     return false;
   }
   const state = info.job ? jobs.get(info.job)?.state || readState(info.job) : null;
-  return slotIsStale({ ageMs, ownerAlive: alive(info.pid), jobStatus: state?.status || "" });
+  const ownerStillThere = state ? !ownerGone(state) : alive(info.pid);
+  return slotIsStale({ ageMs, ownerAlive: ownerStillThere, jobStatus: state?.status || "" });
 }
 setInterval(() => {
   const now = new Date();
@@ -395,13 +401,19 @@ function holders(pool) {
     return [];
   }
 }
+function waitReason(pool) {
+  const who = holders(pool);
+  if (!who.length) return `waiting for a place on ${poolName(pool)}`;
+  const where = pool === "all" ? "jobs already running on this machine" : "job(s) already on this local model";
+  return `waiting: ${who.length} ${where}: ${who.join(", ")}. \`cancel\` on one of these ids frees its place`;
+}
 // Frees the slots a job holds (`cancel` on a holder that cannot release them itself).
 function freeSlots(jobId) {
   let n = 0;
   try {
     for (const f of readdirSync(SLOT_DIR)) {
       const p = join(SLOT_DIR, f);
-      if (slotInfo(p)?.job === jobId && !held.has(p)) {
+      if (slotInfo(p)?.job === jobId && !held.has(p) && slotStale(p)) {
         try {
           unlinkSync(p);
           n++;
@@ -482,23 +494,19 @@ async function limited(job, local, fn) {
         break;
       }
       own = local ? tryTake(local, LOCAL_CONCURRENT, job.state.id) : null;
+      const waitPool = local && !own ? local : "all";
       if (!local || own) {
         all = tryTake("all", MAX_CONCURRENT, job.state.id);
         if (all) break;
         release(own);
         own = null;
       }
-      const who = holders(local && !own ? local : "all");
-      const why = (local && !own ? `waiting: ${LOCAL_CONCURRENT} job(s) already on this local model` : `waiting: ${MAX_CONCURRENT} jobs already running on this machine`) +
-        (who.length ? `: ${who.join(", ")}. \`cancel\` on one of these ids frees its place` : "");
-      if (job.state.waiting !== why) {
-        job.state.waiting = why;
-        job.state.waitPool = local && !own ? local : "all";
+      if (job.state.waitPool !== waitPool) {
+        job.state.waitPool = waitPool;
         saveState(job.state);
       }
       await sleep(1000);
     }
-    job.state.waiting = "";
     job.state.waitPool = "";
     return await fn();
   } finally {
@@ -1259,7 +1267,7 @@ const resultTool = () => ({
 const CANCEL_TOOL = {
   name: "cancel",
   description:
-    "Stop a queued or running job from any session (any id `list` shows): kills its process tree and interrupts its OpenCode session, builds and tests it started included. " +
+    "Stop a job from any session (any id `list` shows): kills its verified process tree and interrupts its OpenCode session, builds and tests it started included. " +
     "The reply's `resume:` line says whether the session is idle or still busy. On a job that already timed out or failed it interrupts a session that is still busy. Edits already made stay on disk.",
   inputSchema: {
     type: "object",
@@ -1271,8 +1279,8 @@ const CANCEL_TOOL = {
 const LIST_TOOL = {
   name: "list",
   description:
-    "Lists every queued and running job on this machine, from all sessions: id, owner process (alive or gone), model, state, start time, running time, last tool, " +
-    "tool call in flight, queue place, which jobs hold the places of each pool, and sessions an ended job left busy in OpenCode. Any listed id can be passed to `cancel`.",
+    "Lists queued and running jobs from all sessions: id, owner, model, state, start time, running time, last tool, " +
+    "tool call in flight, queue place, pool holders and sessions an ended job left busy in OpenCode. Jobs whose owner exited are listed separately as lost. Any listed id can be passed to `cancel`.",
   inputSchema: { type: "object", properties: {} },
 };
 
@@ -1309,19 +1317,28 @@ function beatInstance() {
   }
 }
 export function ownerAlive(s, now = Date.now()) {
-  return s?.owner === process.pid || instanceAlive(STATE_DIR, s, SLOT_STALE_MS, now);
+  if (s?.owner === process.pid) return !s.instance || s.instance === INSTANCE;
+  return instanceAlive(STATE_DIR, s, SLOT_STALE_MS, now);
 }
-// The process a job of another instance left behind, killed with its tree only while it is still that process:
-// a job file can be days old, and its process id may be another program's by now. The job recorded when its
-// process was created; one that did not (an older server) is judged by whether the process is older than the job.
-async function killLeft(s) {
-  if (!s.childPid || !alive(s.childPid)) return false;
+// Sleep can stale a heartbeat even though its bridge will resume. A live PID with the same
+// token still owns the record. An empty token file may be in the middle of a heartbeat write.
+function ownerGone(s, now = Date.now()) {
+  if (ownerAlive(s, now)) return false;
+  if (s.owner === process.pid || !alive(s.owner)) return true;
   try {
-    const born = await birth(s.childPid);
-    if (!born) return false;
-    if (s.childBirth ? !sameBirth(born, s.childBirth) : bornAfter(born, s.running || s.started)) return false;
+    const token = readFileSync(instancePath(s.owner), "utf8");
+    return !!token && token !== s.instance;
+  } catch (e) {
+    return e.code === "ENOENT";
+  }
+}
+// A saved PID can name another program by now. An unreadable or missing birth stamp
+// (including legacy jobs) gives no authority to kill a process tree by PID.
+async function killJobTree(s, stillRunning = () => true) {
+  try {
+    if (!await matches({ pid: s.childPid, birth: s.childBirth }) || !stillRunning()) return false;
   } catch {
-    return false; // nobody can say whose process it is: leave it
+    return false;
   }
   killPidTree(s.childPid);
   return true;
@@ -1335,11 +1352,6 @@ process.on("exit", () => {
     // never written
   }
 });
-// Windows gives a creation time as ticks (100 ns since year 1); other systems' stamps are not compared.
-export function bornAfter(stamp, ms) {
-  if (!/^~?\d{17,19}$/.test(String(stamp)) || !ms) return false;
-  return Number((BigInt(String(stamp).replace("~", "")) - 621355968000000000n) / 10000n) > ms + 10000;
-}
 const jobs = new Map(); // this instance's jobs: id -> { state, promise, child, cancel }
 const delivered = new Set(); // jobs whose reply a multi-job result call already returned
 const collected = new Set(); // jobs whose reply reached the caller in any way: the list names the others
@@ -1974,7 +1986,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     const rememberBirth = (c) =>
       birth(c.pid).then(
         (born) => {
-          if (born && job.child === c && isPending(s)) {
+          if (born && job.child === c && c.exitCode === null && c.signalCode === null) {
             s.childBirth = born;
             saveState(s);
           }
@@ -2011,7 +2023,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     s.lastEvent = Date.now();
     rememberOwner();
     saveState(s);
-    rememberBirth(child);
+    let recordingBirth = rememberBirth(child);
 
     // continuing a session whose earlier run never stopped would wait behind it without a word: say so
     if (!claude && session)
@@ -2033,12 +2045,17 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       } catch { /* preserve the worker session for recovery */ }
       lease?.abandon();
     };
-    const end = (status, reason, fast = false) => {
+    const end = async (status, reason, fast = false) => {
       if (ended) return fast ? interruptOnClose() : undefined;
       ended = true;
       clearTimeout(wallTimer);
       clearInterval(idleTimer);
-      if (child.exitCode === null && child.signalCode === null) killPidTree(child.pid);
+      const childRunning = () => child.exitCode === null && child.signalCode === null;
+      if (childRunning()) {
+        await recordingBirth;
+        job.treeKillRequested = await killJobTree(s, childRunning);
+        if (!job.treeKillRequested && childRunning()) child.kill();
+      }
       log.end();
       s.inFlight = null;
       const done =(note) => resolve(finish(job, status, summary(job, acc, status, reason, note)));
@@ -2152,7 +2169,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       s.childPid = child.pid;
       delete s.childBirth;
       saveState(s);
-      rememberBirth(child);
+      recordingBirth = rememberBirth(child);
       wire(child, stdinFor(RESUME_PROMPT));
     };
 
@@ -2251,25 +2268,49 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
 function current(id) {
   const mine = jobs.get(id);
   if (mine) return { state: mine.state, job: mine };
-  const state = readState(id);
-  if (!state) return null;
-  // a job whose server is gone can no longer finish: say so instead of "running" forever
-  if ((state.status === "running" || state.status === "queued") && !ownerAlive(state)) {
-    state.status = "lost";
-    state.reply = [
-      `status: lost (the server that ran it exited; its process ${alive(state.childPid) ? `${state.childPid} may still be running` : "is gone"})`,
-      `session: ${state.session || "(none)"}`,
-      `last tool: ${state.lastTool || "(none)"}`,
-      `files edited: ${state.files?.length ? state.files.join(", ") : "(none reported)"}`,
-      `log: ${state.log}`,
-    ].join("\n");
+  const state = sharedState(id, Date.now());
+  return state ? { state, job: null } : null;
+}
+
+function sharedState(id, now) {
+  let s = readState(id);
+  if (!s || (!isPending(s) && s.status !== "lost") || !ownerGone(s, now)) return s;
+  try {
+    const { mtimeMs } = statSync(statePath(id));
+    // Read again in case the owner finished or another bridge already reconciled the record.
+    s = readState(id);
+    if (!s || (!isPending(s) && s.status !== "lost") || !ownerGone(s, now)) return s;
+    const pending = isPending(s);
+    const updated = pending ? mtimeMs : s.finished ?? mtimeMs;
+    if (pending) s = {
+      ...s,
+      id,
+      status: "lost",
+      ok: false,
+      finished: updated,
+      reply: [
+        "status: lost (the bridge that ran it exited)",
+        `session: ${s.session || "(none)"}`,
+        `last tool: ${s.lastTool || "(none)"}`,
+        `files edited: ${s.files?.length ? s.files.join(", ") : "(none reported)"}`,
+        `log: ${s.log}`,
+      ].join("\n"),
+    };
+    if (now - updated >= LOST_KEEP_MS) {
+      unlinkSync(statePath(id));
+      return null;
+    }
+    if (pending) saveState(s);
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    // The folder is best effort. A later sweep can retry a failed cleanup.
   }
-  return { state, job: null };
+  return s;
 }
 
 function progress(s) {
   const now = Date.now();
-  const since = s.status === "queued" ? `queued${s.waiting ? ` (${s.waiting})` : ""}` : `running ${Math.round((now - (s.running || s.started)) / 1000)}s`;
+  const since = s.status === "queued" ? `queued${s.waitPool ? ` (${waitReason(s.waitPool)})` : ""}` : `running ${Math.round((now - (s.running || s.started)) / 1000)}s`;
   const quiet = s.lastEvent ? `, last output ${Math.round((now - s.lastEvent) / 1000)}s ago` : "";
   const tool = s.lastTool ? `, last tool ${s.lastTool}` : "";
   const flight = s.inFlight ? `, in flight: ${s.inFlight.label} for ${secs(now - s.inFlight.since)}` : "";
@@ -2290,8 +2331,7 @@ function progressOne(s) {
 
 const clock = (ms) => new Date(ms).toTimeString().slice(0, 8);
 
-function pendingStates() {
-  const out = new Map();
+function* sharedStates(now = Date.now()) {
   let names = [];
   try {
     names = readdirSync(STATE_DIR);
@@ -2299,18 +2339,19 @@ function pendingStates() {
     // no state folder: only this instance's jobs
   }
   for (const f of names) {
-    if (!/^job_[a-z0-9]+_\d+(?:-[a-z0-9-]+)?\.json$/.test(f) || jobs.has(f.slice(0, -5))) continue;
-    try {
-      const raw = readFileSync(join(STATE_DIR, f), "utf8");
-      if (!/"status":"(running|queued)"/.test(raw)) continue; // finished jobs are most of the folder
-      const s = JSON.parse(raw);
-      if (isPending(s)) out.set(s.id, s);
-    } catch {
-      // being rewritten
-    }
+    const id = f.slice(0, -5);
+    if (!f.endsWith(".json") || !validId(id) || jobs.has(id)) continue;
+    const s = sharedState(id, now);
+    if (s) yield s;
   }
-  for (const j of jobs.values()) if (isPending(j.state)) out.set(j.state.id, j.state);
-  return [...out.values()].sort((a, b) => a.started - b.started);
+}
+
+function pendingStates(shared = sharedStates()) {
+  return [...shared, ...[...jobs.values()].map((j) => j.state)].filter(isPending).sort((a, b) => a.started - b.started);
+}
+
+function sweepLost() {
+  for (const _ of sharedStates()) { /* reading reconciles lost records */ }
 }
 
 const poolName = (pool) => (pool === "all" ? "the machine" : `local model ${allModels().find((m) => m.local && localPool(m.ref) === pool)?.ref || pool}`);
@@ -2318,7 +2359,8 @@ const poolSize = (pool) => (pool === "all" ? MAX_CONCURRENT : LOCAL_CONCURRENT);
 
 // One line per job. `queued` is every queued job, oldest first: a job's place is its rank among those waiting for the same pool.
 export function listLine(s, queued, now = Date.now()) {
-  const owner = `owner pid ${s.owner} ${ownerAlive(s) ? "alive" : "GONE (`cancel` frees its place)"}`;
+  if (s.status === "lost") return `${s.id} lost · ${s.model || "model?"} · owner pid ${s.owner}`;
+  const owner = `owner pid ${s.owner} alive`;
   const head = `${s.id} ${s.status} · ${s.model || "model?"} · ${owner} · started ${clock(s.started)}`;
   if (s.status === "queued") {
     if (!s.waitPool) return `${head} · queued ${secs(now - s.started)}, about to start`;
@@ -2356,26 +2398,17 @@ function poolLines() {
 }
 
 // Sessions OpenCode is still executing although no listed job runs them: what a stopped job may have left behind.
-async function busyLines(states) {
+async function busyLines(states, shared) {
   if (!existsSync(OPENCODE_EXE) && isAbsolute(OPENCODE_EXE)) return [];
   const active = await activeSessions();
   if (!active) return ["Sessions still busy: OpenCode could not be asked."];
   const running = new Set(states.map((s) => s.session).filter(Boolean));
-  const left = active.filter((id) => !running.has(id));
-  if (!left.length) return ["Sessions still busy without a job: none."];
+  const left = new Set(active.filter((id) => !running.has(id)));
   // which ended job each belongs to (sessions this bridge never ran, such as the user's own, are not listed)
   const owners = new Map();
-  try {
-    for (const f of readdirSync(STATE_DIR)) {
-      if (!/^job_[a-z0-9]+_\d+(?:-[a-z0-9-]+)?\.json$/.test(f)) continue;
-      const raw = readFileSync(join(STATE_DIR, f), "utf8");
-      const ses = /"session":"([^"]+)"/.exec(raw)?.[1];
-      if (!ses || !left.includes(ses)) continue;
-      const s = JSON.parse(raw);
-      if (!owners.has(ses) || s.started > owners.get(ses).started) owners.set(ses, s);
-    }
-  } catch {
-    // a file being rewritten: the next call sees it
+  for (const s of [...shared, ...[...jobs.values()].map((j) => j.state)]) {
+    if (!left.has(s.session) || isPending(s)) continue;
+    if (!owners.has(s.session) || s.started > owners.get(s.session).started) owners.set(s.session, s);
   }
   if (!owners.size) return ["Sessions still busy without a job: none."];
   return [
@@ -2385,9 +2418,11 @@ async function busyLines(states) {
 }
 
 async function listText() {
-  const states = pendingStates();
+  const shared = [...sharedStates()];
+  const states = pendingStates(shared);
   const queued = states.filter((s) => s.status === "queued");
   const lines = states.length ? states.map((s) => listLine(s, queued)) : ["No job is queued or running."];
+  const lost = shared.filter((s) => s.status === "lost");
   const who = ALLOW_ANY ? ["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)"] : ["Workers:", ...workerLines()];
   // this session's own jobs that ended while nobody was waiting: without tasks nothing else tells the caller
   const ended = [...jobs.values()].map((j) => j.state).filter((st) => !isPending(st) && !collected.has(st.id));
@@ -2398,12 +2433,13 @@ async function listText() {
   return [
     ...(old ? [`NOT MIGRATED: ${old}`, ""] : []),
     ...lines,
+    ...(lost.length ? ["", "Lost jobs (owner exited):", ...lost.map((s) => listLine(s, queued))] : []),
     ...uncollected,
     "",
     "Places:",
     ...poolLines(),
     "",
-    ...(await busyLines(states)),
+    ...(await busyLines(states, shared)),
     "",
     ...who,
     "",
@@ -2431,6 +2467,12 @@ async function cancelJob(id) {
   }
   const s = found.state;
   const session = s.session ? `; session ${s.session}` : "";
+  const childUnverified = "no verified process tree to stop";
+  const stopLost = async (state) => {
+    const killed = await killJobTree(state);
+    const left = await stopLeftover(state);
+    return [`${id} stopped (its server is gone; ${killed ? `process tree ${state.childPid} stop requested` : childUnverified})${session}.\n${left}`.trim()];
+  };
   if (found.job) {
     if (s.status === "queued") {
       found.job.cancelled = true;
@@ -2440,28 +2482,25 @@ async function cancelJob(id) {
     if (s.status === "running") {
       found.job.cancel?.();
       await Promise.race([found.job.promise, sleep(25000)]);
-      return [`${id} stopped (process tree ${s.childPid} killed). Edits it made stay on disk${session}.\n${resumeLine(s.reply)}`.trim()];
+      return [`${id} stopped (${found.job.treeKillRequested ? `process tree ${s.childPid} stop requested` : childUnverified}). Edits it made stay on disk${session}.\n${resumeLine(s.reply)}`.trim()];
     }
   } else if (s.status === "lost") {
-    // its server is gone: stop what is left of it and free its places
-    const killed = await killLeft(s);
-    const freed = freeSlots(id);
-    const left = await stopLeftover(s);
-    return [`${id} stopped (its server is gone; ${killed ? `process tree ${s.childPid} killed` : "its process had ended already"})${freed ? `; ${freed} held place(s) in the queue freed` : ""}${session}.\n${left}`.trim()];
+    return stopLost(s);
   } else if (isPending(s)) {
     // owned by another live instance: ask it, so the job ends the same way as with its own cancel
     askCancel(id);
     let now = s;
     for (const until = Date.now() + (s.status === "running" ? 25000 : 5000); Date.now() < until && isPending(now); ) {
       await sleep(250);
-      now = readState(id) || now;
+      now = current(id)?.state || now;
     }
+    if (now.status === "lost") return stopLost(now);
     if (!isPending(now)) return [`${id} ${now.status} by its own server (pid ${s.owner}). Edits it made stay on disk${session}.\n${resumeLine(now.reply)}`.trim()];
     // no answer: a server from before cancel requests, or one that is stuck
     if (s.status === "running") {
-      const killed = await killLeft(s);
+      const killed = await killJobTree(now);
       const left = await stopLeftover(s);
-      return [`${id}: its server (pid ${s.owner}) did not answer the cancel request${killed ? `, so process tree ${s.childPid} was killed directly` : "; its process had ended already"}${session}.\n${left}`.trim()];
+      return [`${id}: its server (pid ${s.owner}) did not answer the cancel request; ${killed ? `process tree ${now.childPid} stop requested directly` : childUnverified}${session}.\n${left}`.trim()];
     }
     return [`${id} is queued in server pid ${s.owner}, which did not answer the cancel request within 5 s (an older version of the server?). The request stays in place and is honoured when that server next looks.`, true];
   }
@@ -2492,7 +2531,7 @@ const send = (msg) => {
 // What this client offers, kept for `list` and in clients.jsonl: whether a client can take a long job as an
 // MCP task (the io.modelcontextprotocol/tasks extension) is known only from what it sends.
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
-const VERSION = "4.1.1";
+const VERSION = "4.1.2";
 
 // ---- MCP tasks (WORKERS_TASKS=1) ----
 // With protocol 2026-07-28 and the tasks extension a client takes a long job as a task: `run` returns at
@@ -2632,7 +2671,7 @@ async function handle(msg) {
       const f = current(fullId(String(params?.taskId ?? "")));
       if (!f) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown task ${params?.taskId}` } });
       if (method === "tasks/cancel") {
-        if (isPending(f.state)) await cancelJob(f.state.id);
+        if (isPending(f.state) || f.state.status === "lost") await cancelJob(f.state.id);
         return out({ jsonrpc: "2.0", id, result: {} });
       }
       if (!isPending(f.state)) {
@@ -2730,7 +2769,8 @@ async function handle(msg) {
       }
       if (cancelledCalls.delete(id)) return;
       if (ids.length === 1) {
-        const s = found.get(ids[0]).state;
+        const s = found.get(ids[0])?.state;
+        if (!s) return reply(`unknown job ${ids[0]} (no state in ${STATE_DIR}; any edits made are still on disk)`, true);
         if (pending(s)) return reply(asTask ? `${progressOne(s)}
 ${TASK_WAIT}` : progressOne(s));
         collected.add(ids[0]);
@@ -2801,7 +2841,11 @@ if (process.env.WORKERS_NO_MAIN !== "1") {
       }
     });
 
-  setTimeout(pruneFiles, 5000).unref();
+  setTimeout(() => {
+    sweepLost();
+    pruneFiles();
+  }, 5000).unref();
+  setInterval(sweepLost, MIN).unref();
   // the worker list is the tool's description: tell the client when the user changes it
   for (const file of [WORKERS_FILE, LEGACY_WORKERS_FILE])
     watchFile(file, { interval: 3000, persistent: false }, () => {
