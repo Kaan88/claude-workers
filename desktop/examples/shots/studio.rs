@@ -100,14 +100,14 @@ pub(super) fn render(dir: &Path, work: &Path) {
         dir: home.join(".claude/mcp-servers/workers"),
         installed: true,
         version: Some("4.0.0".into()),
-        latest: Some("4.0.0".into()),
+        bundled_version: Some("4.0.0".into()),
+        git_checkout: false,
         claude_code: true,
         claude_desktop: true,
         node: true,
         claude: true,
         opencode: true,
         codex: true,
-        command: local::bridge_setup_command(),
         unmigrated: None,
     });
     let sign_ins = || WorkerAuthStatus {

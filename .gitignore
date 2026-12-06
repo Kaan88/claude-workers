@@ -1,2 +1,5 @@
 *.bak*
 node_modules/
+
+/desktop/target/
+/dist/

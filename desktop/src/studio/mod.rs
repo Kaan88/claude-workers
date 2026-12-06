@@ -113,6 +113,7 @@ pub enum Action {
     CheckSignIns,
     CheckBridge,
     BridgeSetup,
+    BridgeUpdate,
     ViewManagedKey,
     AuthTerminal(String, bool),
     AuthKey(String),
@@ -216,7 +217,8 @@ enum Edit {
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
-    BridgeSetup,
+    BridgeSetup(bool),
+
     ExitPrompt,
     RawPrompt,
 }
@@ -278,7 +280,7 @@ impl Form {
                 | Edit::SchemaRemove(_)
                 | Edit::Restart
                 | Edit::AuthTerminal(_, true)
-                | Edit::BridgeSetup
+                | Edit::BridgeSetup(_)
                 | Edit::Twin(..)
                 | Edit::ExitPrompt
                 | Edit::RawPrompt
@@ -790,7 +792,7 @@ impl App {
             | Action::ViewManagedKey
             | Action::AuthTerminal(..)
             | Action::AuthKey(_)) => self.workers_action(action),
-            action @ (Action::CheckBridge | Action::BridgeSetup) => self.bridge_action(action),
+            action @ (Action::CheckBridge | Action::BridgeSetup | Action::BridgeUpdate) => self.bridge_action(action),
             action @ (Action::TestRoute(_)
             | Action::TestPath(_)
             | Action::CancelRoute
@@ -881,7 +883,7 @@ impl App {
             Edit::Worker(_) | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
-            Edit::BridgeSetup => self.submit_bridge_form(),
+            Edit::BridgeSetup(update) => self.submit_bridge_form(update),
             _ => self.submit_model_form(&form),
         };
         match result {
@@ -1100,7 +1102,7 @@ mod review_regressions {
     fn local_confirmations_focus_cancel_and_ignore_enter_even_after_focus_moves() {
         let (_dir, mut app) = app();
         for edit in [
-            Edit::BridgeSetup,
+            Edit::BridgeSetup(false),
             Edit::Restart,
             Edit::AuthTerminal("fixture".into(), true),
             Edit::UndoConnect,

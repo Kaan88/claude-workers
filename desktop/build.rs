@@ -39,10 +39,10 @@ fn embed() {
         "1 ICON \"{}\"\n\
          1 VERSIONINFO\nFILEVERSION {numeric}\nPRODUCTVERSION {numeric}\nFILEOS 0x40004\nFILETYPE 0x1\n{{\n\
          BLOCK \"StringFileInfo\" {{ BLOCK \"040904B0\" {{\n\
-         VALUE \"CompanyName\", \"Kaan88\"\nVALUE \"FileDescription\", \"Model Gateway\"\n\
+         VALUE \"CompanyName\", \"Kaan88\"\nVALUE \"FileDescription\", \"Claude Workers\"\n\
          VALUE \"FileVersion\", \"{version}\"\nVALUE \"ProductVersion\", \"{version}\"\n\
          VALUE \"InternalName\", \"model-gateway-desktop\"\nVALUE \"OriginalFilename\", \"model-gateway-desktop.exe\"\n\
-         VALUE \"ProductName\", \"Model Gateway\"\n\
+         VALUE \"ProductName\", \"Claude Workers\"\n\
          }} }}\nBLOCK \"VarFileInfo\" {{ VALUE \"Translation\", 0x0409, 0x04B0 }}\n}}\n",
         icon.display().to_string().replace('\\', "/")
     );

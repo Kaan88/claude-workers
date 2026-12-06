@@ -1,7 +1,7 @@
 //! Screenshots of every page and dialog, painted without a window, against a live test setup:
 //! the real gateway (`model-gateway.exe` with `fake-claude.exe` as its CLI, as the server's
 //! integration tests run it) and Cloudflare played by the tests' own zone
-//! (`tests/support/cf.rs`, served on 127.0.0.1). The setup checks use this example itself as
+//! (`examples/shots/cf.rs`, served on 127.0.0.1). The setup checks use this example itself as
 //! the SSH process. No live SSH server or Cloudflare account is contacted. APPDATA and
 //! LOCALAPPDATA point into the work folder before the app starts.
 //!
@@ -32,7 +32,7 @@ use model_gateway_desktop::setup::{Check, CommandId, Outcome as RunOutcome, RunE
 use model_gateway_desktop::work::{self, Done};
 
 #[allow(dead_code)]
-#[path = "../../tests/support/cf.rs"]
+#[path = "shots/cf.rs"]
 mod cf;
 #[path = "shots/studio.rs"]
 mod studio_shots;

@@ -73,11 +73,11 @@ impl Page {
     ];
 
     pub const GROUPS: [(&str, &[Page]); 5] = [
-        ("Monitor", &[Self::Overview, Self::Activity, Self::Log]),
-        ("Gateway", &[Self::Keys, Self::Usage, Self::Limits, Self::Access]),
-        ("OpenCode", &[Self::Models, Self::Agents, Self::Configuration]),
         ("Claude Workers", &[Self::Workers, Self::Bridge]),
-        ("Application", &[Self::Setup, Self::Settings]),
+        ("OpenCode", &[Self::Models, Self::Agents, Self::Configuration]),
+        ("Monitor", &[Self::Overview, Self::Activity, Self::Log]),
+        ("Gateway (optional)", &[Self::Keys, Self::Usage, Self::Limits, Self::Access, Self::Setup]),
+        ("Application", &[Self::Settings]),
     ];
 
     pub fn label(self) -> &'static str {

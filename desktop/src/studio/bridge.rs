@@ -42,11 +42,7 @@ impl App {
         }
         let pal = v.ui.pal;
         v.heading("Installation");
-        let latest = match (&b.version, &b.latest) {
-            (Some(version), Some(latest)) if version == latest => format!("{latest} · up to date"),
-            (_, Some(latest)) => format!("{latest} · available"),
-            _ => "Latest version unknown".into(),
-        };
+        let bundled = b.bundled_version.as_deref().unwrap_or("Unknown");
         let path =
             self.studio.draft.as_ref().map_or_else(|| b.dir.display().to_string(), |d| d.paths().display_path(&b.dir));
         v.y += ui::pairs_with_faces(
@@ -59,7 +55,7 @@ impl App {
                     b.version.as_deref().unwrap_or(if b.installed { "Unknown" } else { "Not installed" }),
                     Face::Ui,
                 ),
-                ("Latest version", latest.as_str(), Face::Ui),
+                ("Bundled version", bundled, Face::Ui),
                 ("Folder", path.as_str(), Face::Mono),
             ]
             .into_iter(),
@@ -78,33 +74,21 @@ impl App {
             "Found",
             "Missing",
         );
-        v.heading("Setup");
-        let height = if v.w < 740.0 { 120.0 } else { 96.0 };
-        ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, height));
-        let narrow = v.w < 740.0;
         let label = b.setup_label();
-        let y = v.y + 14.0;
-        let x = v.right_buttons(
-            y + if narrow { 35.0 } else { 0.0 },
-            &[(
-                &label,
-                if b.installed { Kind::Secondary } else { Kind::Primary },
-                (!self.studio.bridge_started).then_some(Action::BridgeSetup),
-            )],
-        );
-        v.p.text(
-            Face::Mono,
-            12.5,
-            v.x + 16.0,
-            y + 16.0,
-            local::bridge_setup_source(),
-            pal.text,
-            if narrow { v.w - 32.0 } else { x - v.x - 26.0 },
-        );
-        let text =
-            "Setup opens in a terminal. After it finishes, restart Claude Desktop and start a new Claude Code session.";
-        v.p.paragraph(Face::Ui, 13.0, v.x + 16.0, v.y + if narrow { 87.0 } else { 58.0 }, v.w - 32.0, text, pal.muted);
-        v.y += height + 18.0;
+        let ready = !self.studio.bridge_started;
+        v.heading("Setup");
+        if !b.claude {
+            v.notice("Install Claude Code, then run Bridge setup to register workers.", Level::Warn, None);
+        }
+        if b.git_checkout {
+            v.notice("This bridge is a Git checkout. Update it with git pull --ff-only in its folder.", Level::Plain, None);
+        }
+        let mut buttons = vec![(label, Kind::Primary, ready.then_some(Action::BridgeSetup))];
+        if b.installed && !b.git_checkout {
+            buttons.push(("Update from GitHub", Kind::Secondary, ready.then_some(Action::BridgeUpdate)));
+        }
+        v.right_buttons(v.y, &buttons);
+        v.y += 48.0;
         self.runtime_buttons(v);
     }
 
@@ -135,25 +119,29 @@ impl App {
             return;
         }
         self.studio.bridge_busy = true;
-        self.studio.tasks.push(Box::new(|| Reply::Bridge(local::bridge_status(&LocalPaths::resolve(), true))));
+        self.studio.tasks.push(Box::new(|| Reply::Bridge(local::bridge_status(&LocalPaths::resolve()))));
     }
 
     pub(super) fn bridge_action(&mut self, a: Action) -> Result<(), String> {
         match a {
             Action::CheckBridge => self.check_bridge(),
-            Action::BridgeSetup => {
+            Action::BridgeSetup | Action::BridgeUpdate => {
                 self.can_setup_bridge()?;
                 let b = self.studio.bridge.as_ref().ok_or("Check the bridge installation first.")?;
-                let mut rows=vec![Row::Text(format!("Setup source · {}",local::bridge_setup_source())),
-                    Row::Text(format!("Installation folder · {}",b.dir.display())),
-                    Row::Text("Setup edits ~/.config/opencode/opencode.json. It backs up the file and adds or updates the deepseek-flash agent. It may run one short DeepSeek test request.".into()),
-                    Row::Text("After setup finishes, restart Claude Desktop and start a new Claude Code session.".into())];
+                let update = a == Action::BridgeUpdate;
+                let source = if update { "Claude Workers on GitHub" } else { "Bundled bridge files" };
+                let mut rows = vec![
+                    Row::Text(source.into()),
+                    Row::Text(format!("Installation folder · {}", b.dir.display())),
+                    Row::Text("Setup registers workers when Claude Code is installed and updates the DeepSeek Flash agent in OpenCode's configuration.".into()),
+                    Row::Text("After setup finishes, start a new Claude Code session.".into()),
+                ];
                 if let Some(path) = &b.unmigrated {
                     rows.push(Row::Text(format!("Setup migrates {} when earlier jobs have finished.", path.display())));
                 }
-                let label = b.setup_label();
+                let label = if update { "Update from GitHub" } else { b.setup_label() };
                 self.begin_form();
-                self.open_form(Form::new(label, Edit::BridgeSetup, "Open setup terminal", rows));
+                self.open_form(Form::new(label, Edit::BridgeSetup(update), "Open setup terminal", rows));
             }
             _ => unreachable!(),
         }
@@ -167,12 +155,12 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn submit_bridge_form(&mut self) -> Result<(), String> {
+    pub(super) fn submit_bridge_form(&mut self, update: bool) -> Result<(), String> {
         self.can_setup_bridge()?;
         let stamp = self.studio.draft.as_ref().ok_or("Load the local configuration first.")?.disk_stamp();
         self.studio.bridge_started = true;
         self.studio.save_busy = true;
-        self.studio.tasks.push(Box::new(move || bridge_setup_with(stamp, local::bridge_install)));
+        self.studio.tasks.push(Box::new(move || bridge_setup_with(stamp, || local::bridge_install(update))));
         Ok(())
     }
 
@@ -230,7 +218,7 @@ mod tests {
         let stamp = draft.disk_stamp();
         app.studio.draft = Some(draft);
         app.studio.draft.as_mut().unwrap().opencode_mut()["compaction"] = json!({"auto":false});
-        assert!(app.submit_bridge_form().is_err());
+        assert!(app.submit_bridge_form(false).is_err());
         assert!(app.take_local_jobs().is_empty());
         let result = bridge_setup_with(stamp, || {
             fs::write(&paths.opencode, r#"{"agents":{"deepseek-flash":{"mode":"all"}}}"#).unwrap();

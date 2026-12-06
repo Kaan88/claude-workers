@@ -338,7 +338,7 @@ impl App {
                 "",
                 vec![
                     Row::Text(if running {
-                        "Close Model Gateway after the test has cancelled its jobs and sessions.".into()
+                        "Close Claude Workers after the test has cancelled its jobs and sessions.".into()
                     } else {
                         "Apply the open form before closing to keep its edits.".into()
                     }),
@@ -354,7 +354,7 @@ impl App {
         if !self.local_dirty() {
             return true;
         }
-        let mut rows = self.draft_file_rows("Review or discard the draft before closing Model Gateway.");
+        let mut rows = self.draft_file_rows("Review or discard the draft before closing Claude Workers.");
         rows.push(Row::Buttons(vec![("Discard draft", Action::ExitDiscard), ("Review & save", Action::ExitSave)]));
         self.begin_form();
         self.open_form(Form::new("Unsaved local changes", Edit::ExitPrompt, "", rows));

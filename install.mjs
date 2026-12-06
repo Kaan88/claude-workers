@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 // Sets up the bridge on this PC: the OpenCode agent, Claude Code (every account), Claude Desktop.
 // Run from this folder after copying it to ~/.claude/mcp-servers/workers:  node install.mjs
-// An installation from before 4.0.0 is moved to the new names first (migrate.mjs, "Renamed in 4.0.0" in the
-// README); while that installation is in use nothing is changed, unless WORKERS_MIGRATE_FORCE=1.
+// An installation from before 4.0.0 is moved to the new names first (migrate.mjs, "Renamed in 4.0.0" in
+// docs/bridge.md); while that installation is in use nothing is changed, unless WORKERS_MIGRATE_FORCE=1.
 import { execFileSync, execSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { claudeJsonOf, migrate, SERVER } from "./migrate.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
+const bridgeDirFlag = process.argv.indexOf("--bridge-dir", 2);
+const bridgeDir = bridgeDirFlag === -1 ? "" : process.argv[bridgeDirFlag + 1];
+if (bridgeDirFlag !== -1 && (!bridgeDir || !isAbsolute(bridgeDir) || !existsSync(join(bridgeDir, "server.mjs")))) {
+  throw new Error("--bridge-dir must name an absolute directory containing server.mjs");
+}
+const here = bridgeDir || dirname(fileURLToPath(import.meta.url));
 const node = process.execPath;
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const ok = (m) => console.log(`ok    ${m}`);
@@ -125,6 +130,7 @@ if (!done.registered.includes(claudeJsonOf(join(homedir(), ".claude"), join(home
     ok(`Claude Code: ${SERVER} registered (user scope)`);
   } catch {
     warn(`Claude Code CLI not found or failed; run: claude mcp add --scope user ${SERVER} -- node ${server}`);
+    if (bridgeDir) process.exit(1);
   }
 }
 
@@ -167,28 +173,30 @@ editJson(settings, (c) => {
 });
 
 // 4. Sign-in and smoke test in the same profile that actually runs workers.
-try {
-  if (!opencode) throw new Error("OpenCode executable not found");
-  process.env.OPENCODE_EXE = opencode;
-  const profile = await import("./job-service.mjs");
-  const personal = existsSync(profile.workerFile) && JSON.parse(readFileSync(profile.workerFile, "utf8")).magicContextInJobs === true;
-  const smoke = async svc => {
-    const target = personal ? [] : profile.targetArgs(svc);
-    const cwd = personal ? homedir() : dirname(profile.paths.OPENCODE_DB);
-    const opts = { env: personal ? process.env : profile.environment(svc, cwd), cwd };
-    const signed = () => JSON.parse(execFileSync(opencode, ["auth","list","--format","json",...target], { ...opts, timeout:20000, encoding:"utf8" }))
-      .some(row => row.id === "deepseek" && row.connections?.length) ||
-      execFileSync(opencode, ["models",...target], { ...opts, timeout:20000, encoding:"utf8" }).split(/\r?\n/).includes("deepseek/deepseek-flash");
-    if (!signed() && process.argv.includes("--signin"))
-      execFileSync(opencode, ["auth","login","deepseek",...target], { ...opts, stdio:"inherit" });
-    if (!signed()) return warn(personal ? "Sign in with opencode auth login deepseek." : "Sign in for DeepSeek in Model Gateway › Workers, or run node bridge-auth.mjs login deepseek.");
-    const out = execFileSync(opencode, ["run","--agent","deepseek-flash","--archived",...target,"Reply with exactly: PONG"],
-      { ...opts, input:"", encoding:"utf8", timeout:120000 });
-    out.includes("PONG") ? ok("OpenCode + DeepSeek reply: PONG") : warn("OpenCode did not reply PONG.");
-  };
-  if (personal) await smoke(null); else await profile.using(smoke);
-} catch {
-  warn("OpenCode smoke test failed. Check the worker's DeepSeek sign-in.");
+if (!process.argv.includes("--skip-smoke")) {
+  try {
+    if (!opencode) throw new Error("OpenCode executable not found");
+    process.env.OPENCODE_EXE = opencode;
+    const profile = await import("./job-service.mjs");
+    const personal = existsSync(profile.workerFile) && JSON.parse(readFileSync(profile.workerFile, "utf8")).magicContextInJobs === true;
+    const smoke = async svc => {
+      const target = personal ? [] : profile.targetArgs(svc);
+      const cwd = personal ? homedir() : dirname(profile.paths.OPENCODE_DB);
+      const opts = { env: personal ? process.env : profile.environment(svc, cwd), cwd };
+      const signed = () => JSON.parse(execFileSync(opencode, ["auth","list","--format","json",...target], { ...opts, timeout:20000, encoding:"utf8" }))
+        .some(row => row.id === "deepseek" && row.connections?.length) ||
+        execFileSync(opencode, ["models",...target], { ...opts, timeout:20000, encoding:"utf8" }).split(/\r?\n/).includes("deepseek/deepseek-flash");
+      if (!signed() && process.argv.includes("--signin"))
+        execFileSync(opencode, ["auth","login","deepseek",...target], { ...opts, stdio:"inherit" });
+      if (!signed()) return warn(personal ? "Sign in with opencode auth login deepseek." : "Sign in for DeepSeek in Claude Workers › Workers, or run node bridge-auth.mjs login deepseek.");
+      const out = execFileSync(opencode, ["run","--agent","deepseek-flash","--archived",...target,"Reply with exactly: PONG"],
+        { ...opts, input:"", encoding:"utf8", timeout:120000 });
+      out.includes("PONG") ? ok("OpenCode + DeepSeek reply: PONG") : warn("OpenCode did not reply PONG.");
+    };
+    if (personal) await smoke(null); else await profile.using(smoke);
+  } catch {
+    warn("OpenCode smoke test failed. Check the worker's DeepSeek sign-in.");
+  }
 }
 if (done.summary.length) console.log(`\n${done.summary.join("\n")}`);
 console.log("\nDone. Fully quit Claude Desktop (tray icon too) and reopen; start a new Claude Code session.");

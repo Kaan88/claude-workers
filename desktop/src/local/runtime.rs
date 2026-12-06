@@ -1,11 +1,7 @@
-use super::{
-    http_get,
-    paths::{registered_server, LocalPaths},
-};
+use super::paths::{registered_server, LocalPaths};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsStr,
     fs,
@@ -164,45 +160,30 @@ pub fn open_url(url: &str) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
-const SERVER_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-workers/main/server.mjs";
-const SETUP_PS1_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.ps1";
-const SETUP_SH_URL: &str = "https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh";
-
-pub fn bridge_setup_source() -> &'static str {
-    if cfg!(windows) {
-        SETUP_PS1_URL
-    } else {
-        SETUP_SH_URL
-    }
-}
-
 #[derive(Debug)]
 pub struct BridgeStatus {
     pub dir: PathBuf,
     pub installed: bool,
     pub version: Option<String>,
-    pub latest: Option<String>,
+    pub bundled_version: Option<String>,
+    pub git_checkout: bool,
     pub claude_code: bool,
     pub claude_desktop: bool,
     pub node: bool,
     pub claude: bool,
     pub opencode: bool,
     pub codex: bool,
-    pub command: String,
     pub unmigrated: Option<PathBuf>,
 }
 
 impl BridgeStatus {
-    pub fn setup_label(&self) -> String {
+    pub fn setup_label(&self) -> &'static str {
         if self.unmigrated.is_some() {
-            return "Migrate earlier installation".into();
-        }
-        if !self.installed {
-            return "Install bridge".into();
-        }
-        match (&self.version, &self.latest) {
-            (Some(version), Some(latest)) if version != latest => format!("Update to {latest}"),
-            _ => "Run setup again".into(),
+            "Migrate earlier installation"
+        } else if !self.installed {
+            "Install bridge"
+        } else {
+            "Run bundled setup"
         }
     }
 }
@@ -231,69 +212,89 @@ fn codex_install(paths: &LocalPaths) -> PathBuf {
     paths.local_appdata().join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")
 }
 
-// The one-step setup of the bridge's README: installs what is missing, updates the bridge, registers it.
-pub fn bridge_setup_command() -> String {
-    if cfg!(windows) {
-        format!("irm {SETUP_PS1_URL} | iex")
-    } else {
-        format!("curl -fsSL {SETUP_SH_URL} | bash")
-    }
+fn claude_program_found(paths: &LocalPaths) -> bool {
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
+    on_path("claude")
+        || [".local/bin", ".claude/local"].iter().any(|dir| paths.home().join(dir).join(name).is_file())
 }
 
-// Where the setup installs the bridge when it is registered nowhere.
+fn node_program() -> Option<PathBuf> {
+    if on_path("node") {
+        return Some(PathBuf::from("node"));
+    }
+    // A running copy of the app can still have the PATH from before Node was installed.
+    #[cfg(windows)]
+    for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(path) = env::var_os(key).map(|dir| PathBuf::from(dir).join("nodejs/node.exe")) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
 
-/// Reads bridge registration and dependency status. The network check is optional.
-pub fn bridge_status(paths: &LocalPaths, check_latest: bool) -> BridgeStatus {
-    let code = registered_server(&paths.claude_code_config);
-    let desktop = registered_server(&paths.claude_desktop_config);
-    // Use the current registrations even if setup ran after the path snapshot was resolved.
+/// Reads the installed bridge and registrations from disk.
+pub fn bridge_status(paths: &LocalPaths) -> BridgeStatus {
     let default = paths.home().join(".claude/mcp-servers/workers/server.mjs");
+    let code = registered_server(&paths.claude_code_config).filter(|path| path.is_file());
+    let desktop = registered_server(&paths.claude_desktop_config).filter(|path| path.is_file());
     let server = code.as_ref().or(desktop.as_ref()).unwrap_or(&default);
     let text = fs::read_to_string(server).ok();
-    let latest = check_latest
-        .then(|| {
-            http_get(SERVER_URL, &BTreeMap::new(), Some(6000))
-                .ok()
-                .filter(|r| r.status == 200)
-                .and_then(|r| server_version(&r.body))
-        })
-        .flatten();
-    let claude_exe = if cfg!(windows) { "claude.exe" } else { "claude" };
+    let dir = server.parent().unwrap_or_else(|| Path::new("")).to_owned();
     BridgeStatus {
-        dir: server.parent().unwrap_or_else(|| Path::new("")).to_owned(),
+        git_checkout: dir.join(".git").exists(),
+        dir,
         installed: text.is_some(),
         version: text.as_deref().and_then(server_version),
-        latest,
+        bundled_version: server_version(include_str!("../../../server.mjs")),
         claude_code: code.is_some(),
         claude_desktop: desktop.is_some(),
-        node: on_path("node"),
-        claude: on_path("claude") || paths.home().join(".local/bin").join(claude_exe).is_file(),
+        node: node_program().is_some(),
+        claude: claude_program_found(paths),
         opencode: opencode_program(paths).is_some(),
         codex: on_path("codex") || codex_install(paths).is_file(),
-        command: bridge_setup_command(),
         unmigrated: paths.unmigrated(),
     }
 }
 
-pub fn bridge_install() -> Result<String, String> {
+pub fn bridge_install(update: bool) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let command = format!("$ErrorActionPreference='Stop'; {}", bridge_setup_command());
-        let status = Command::new("powershell.exe")
+        let app = env::current_exe().map_err(|e| format!("Could not locate the bridge bundle: {e}"))?;
+        let script = app.with_file_name("bridge").join("setup.ps1");
+        #[cfg(debug_assertions)]
+        let script = if script.is_file() { script } else { Path::new(env!("CARGO_MANIFEST_DIR")).join("../setup.ps1") };
+        if !script.is_file() {
+            return Err("Run the Claude Workers installer to get the bundled bridge files.".into());
+        }
+        let mut command = Command::new("powershell.exe");
+        command
             .creation_flags(0x10)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command.as_str()])
-            .status()
-            .map_err(|e| format!("Could not run bridge setup: {e}"))?;
-        if status.success() {
-            Ok("Bridge setup finished. Restart Claude Desktop and start a new Claude Code session.".into())
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .arg("-Bundled");
+        if update {
+            command.arg("-UpdateBridge");
+        }
+        let status = command.status().map_err(|e| format!("Could not run bridge setup: {e}"))?;
+        if !status.success() {
+            return Err(format!("Bridge setup ended with {status}."));
+        }
+        let paths = LocalPaths::resolve();
+        if registered_server(&paths.claude_code_config).is_some_and(|path| path.is_file()) {
+            Ok("Bridge registered. Start a new Claude Code session.".into())
+        } else if !claude_program_found(&paths) {
+            Ok("Bridge files installed. Install Claude Code, then run Bridge setup to register them.".into())
         } else {
-            Err(format!("Bridge setup ended with {status}."))
+            Err("Bridge files are installed, but Claude Code registration could not be confirmed.".into())
         }
     }
     #[cfg(not(windows))]
     {
-        Err(format!("Run this in a terminal: {}", bridge_setup_command()))
+        let _ = update;
+        Err("Run setup.sh from the Claude Workers repository in a terminal.".into())
     }
 }
 
@@ -331,7 +332,7 @@ fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
     if !script.is_absolute() || !script.is_file() {
         return Err("Install bridge 3.4.0 or newer to manage worker sign-ins.".into());
     }
-    let mut cmd = Command::new("node");
+    let mut cmd = Command::new(node_program().ok_or("Install Node.js to manage worker sign-ins.")?);
     cmd.arg(script);
     cmd.env("OPENCODE_EXE", opencode_executable(paths)?);
     match fs::read(paths.settings_dir.join("job-service.json")) {

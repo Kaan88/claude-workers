@@ -52,7 +52,7 @@ pub fn title_bar(ui: &mut Ui, p: &mut Painter, w: f32, maximized: bool, chips: &
     let mark = Rect::new(14.0, 10.0, 20.0, 20.0);
     p.rbox(mark, 5.0, pal.accent);
     p.icon(MARK, 14.0, mark.cx(), mark.cy(), pal.on_accent);
-    p.text(Face::Semibold, 13.0, 44.0, TITLE_H / 2.0, "Model Gateway", pal.text, 150.0);
+    p.text(Face::Semibold, 13.0, 44.0, TITLE_H / 2.0, "Claude Workers", pal.text, 150.0);
     let room = chrome::win_button_rect(w, 2).x - chrome::DRAG_MIN;
     let mut x = 162.0;
     for (text, level) in chips {

@@ -1,6 +1,6 @@
 [package]
 name = "model-gateway-desktop"
-description = "The operator's panel of model-gateway as a native Windows app"
+description = "The Windows app for Claude Workers"
 # The installer takes its version from here (packaging/inno/build.ps1).
 version = "0.2.0"
 edition = "2021"
@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The panel's core (src/panel of the server's crate): every screen's data and every change.
-model-gateway = { path = ".." }
+model-gateway = { git = "https://github.com/Kaan88/model-gateway", rev = "fe053ef53b71be59d69b15daf824344a276ec7ec" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"

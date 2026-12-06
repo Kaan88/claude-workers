@@ -23,7 +23,7 @@ pub(super) fn worker_job(
     let deadline = start + timeout;
     let mut mcp = Mcp::open(paths, workspace)?;
     let cancelled = || progress.cancelled();
-    mcp.call("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Model Gateway","version":"0.1.0"}}),deadline,cancelled)?;
+    mcp.call("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Claude Workers","version":"0.1.0"}}),deadline,cancelled)?;
     mcp.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
     mcp.tool_until("list", json!({}), deadline, cancelled)?;
     progress.stage(start, "Bridge list", true);
@@ -190,7 +190,7 @@ fn run_named_subagent(
     let program = super::opencode_program(paths).ok_or("OpenCode is not installed.")?;
     let rule = json!({"action":"subagent","resource":name,"effect":"allow"});
     let deny = json!({"action":"*","resource":"*","effect":"deny"});
-    let setup = json!({"agents":{"model-gateway-route-check":{"mode":"primary","description":"Model Gateway route test","permissions":[deny,rule]}}});
+    let setup = json!({"agents":{"model-gateway-route-check":{"mode":"primary","description":"Claude Workers route test","permissions":[deny,rule]}}});
     let config = workspace.join("opencode.json");
     fs::write(&config, setup.to_string()).map_err(|_| "Could not prepare the controlled parent session.")?;
     let mut child = Command::new(program);

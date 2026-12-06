@@ -6,8 +6,7 @@
 //! files atomically. Backups and staged content are private before any bytes are written.
 //!
 //! OpenCode uses Studio's lookup order with absolute executable paths and fixed CLI argument lists. Restart and
-//! reload deadlines leave an in-progress CLI alone. Bridge setup launches only its fixed
-//! upstream command. The system opener accepts only plain HTTPS links.
+//! reload deadlines leave an in-progress CLI alone. Bridge setup uses the script shipped with the app. The system opener accepts only plain HTTPS links.
 //!
 //! Sign-in uses Node and an absolute installed helper next to the registered/default
 //! server (or a launch-time override). The service contract provides only absolute
