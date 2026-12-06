@@ -247,7 +247,8 @@ begin
 
   SetupProgress.SetText('Checking prerequisites...', '');
   SetupProgress.SetProgress(0, LastPrerequisite + 2);
-  SetupProgress.Show;
+  if not WizardSilent then
+    SetupProgress.Show;
   try
     Detail := '';
     ExitCode := 0;
@@ -266,9 +267,10 @@ begin
       SetupFailureCode := ExitCode
     else if (Detail <> '') or (ProgressLogIssue <> '') then
       SetupFailureCode := 1;
-    if WizardSilent and (SetupFailureCode <> 0) then
+    if WizardSilent then
     begin
-      Log('Stopping silent setup after a failed prerequisite or registration.');
+      if SetupFailureCode <> 0 then
+        Log('Stopping silent setup after a failed prerequisite or registration.');
       Exit;
     end;
     if ProgressLogIssue <> '' then
@@ -284,7 +286,8 @@ begin
       SetupLinks.Visible := True;
     end;
   finally
-    SetupProgress.Hide;
+    if not WizardSilent then
+      SetupProgress.Hide;
   end;
 end;
 

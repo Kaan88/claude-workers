@@ -39,4 +39,5 @@ curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh
 - [Bridge reference](docs/bridge.md) for worker configuration, tools, sign-ins, terminal setup, and [migration from earlier versions](docs/bridge.md#renamed-in-400).
 - [Windows app guide](docs/windows-app.md) for setup, updates, and the optional gateway pages.
 - [Working-mode prompt](WORKING-MODE.md) for choosing when Claude should delegate.
+- [Windows release process](docs/release.md) for building and publishing the installer and Hub assets.
 - [Security policy](SECURITY.md) for vulnerability reporting.

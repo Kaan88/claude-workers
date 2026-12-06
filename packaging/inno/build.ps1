@@ -1,9 +1,10 @@
 # Build the Claude Workers Windows app and package it with the bridge from the repo root.
-#   powershell -File packaging\inno\build.ps1 [-OutDir <folder>] [-SkipBuild] [-Iscc <ISCC.exe>]
+#   powershell -File packaging\inno\build.ps1 [-OutDir <folder>] [-SkipBuild] [-VerifyVersion] [-Iscc <ISCC.exe>]
 [CmdletBinding()]
 param(
     [string]$OutDir = "",
     [switch]$SkipBuild,
+    [switch]$VerifyVersion,
     [string]$Iscc = ""
 )
 
@@ -29,6 +30,10 @@ if (!$SkipBuild) {
 }
 $appExe = Join-Path $target 'release\model-gateway-desktop.exe'
 if (!(Test-Path -LiteralPath $appExe -PathType Leaf)) { throw "Missing $appExe." }
+if ($VerifyVersion) {
+    $fileVersion = (Get-Item -LiteralPath $appExe).VersionInfo.FileVersion
+    if ($fileVersion -cne $version) { throw "Desktop exe version is '$fileVersion'; expected '$version'." }
+}
 
 if (!$Iscc) {
     $Iscc = @(
