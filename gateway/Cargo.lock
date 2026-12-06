@@ -40,9 +40,9 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bin-rs"
-version = "0.0.10"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23f756521115a60a84bc45722261eaf03aa6a59d886c9c3b41d08ac1c39e3e24"
+checksum = "76470098509d8c31d514e231dfd885a2477a8f6a0e500ec30e0b54f125d0ea49"
 
 [[package]]
 name = "bitflags"
@@ -712,9 +712,9 @@ dependencies = [
 
 [[package]]
 name = "webp-rust"
-version = "0.3.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50c858a3ae7a705e41370c569e3317b5e85b167700dc77b3c14e71a9ed077f71"
+checksum = "6f3d550cc6c1263fe13dab53172d0cbb8251dabb90199c14ab4db6102d94f2f5"
 dependencies = [
  "bin-rs",
 ]

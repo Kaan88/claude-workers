@@ -42,7 +42,7 @@ mime = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 fast_image_resize = { version = "6.2.0", features = ["only_u8x4"] }
 # image's WebP encoder is lossless-only. This encoder supports lossy quality and alpha without libwebp.
-webp-rust = "0.3.2"
+webp-rust = "0.5.0"
 bytes = "1"
 serde_json = "1"
 # The panel's plain data types (see `panel`) are serialized for the web panel's JSON.
