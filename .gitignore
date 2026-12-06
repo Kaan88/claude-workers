@@ -3,3 +3,5 @@ node_modules/
 
 /desktop/target/
 /dist/
+.claude-workers-setup.lock
+.claude-workers-setup-*/
