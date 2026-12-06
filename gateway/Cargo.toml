@@ -52,7 +52,7 @@ argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 subtle = "2.6"
 # Hashes of the named keys (salted SHA-256, compared in constant time).
-sha2 = "=0.10.9"
+sha2 = "=0.11.3"
 
 [dev-dependencies]
 # The tests of the admin channel's deadlines run on a paused clock.
