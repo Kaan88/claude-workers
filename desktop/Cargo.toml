@@ -2,7 +2,7 @@
 name = "model-gateway-desktop"
 description = "The Windows app for Claude Workers"
 # The installer takes its version from here (packaging/inno/build.ps1).
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 publish = false
