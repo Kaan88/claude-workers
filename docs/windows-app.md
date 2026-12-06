@@ -4,7 +4,8 @@ Install the app and its bridge with `claude-workers-setup-<version>.exe`. The se
 
 - **Run bundled setup** copies the bundled files for a fresh installation or a newer bundled bridge version. It uses the bridge’s regular registration and migration logic. If Claude Code is missing, the app shows how to complete registration once you install it.
 - **Update from GitHub** downloads the bridge files at the current `main` commit and updates the installed bridge. Use `git pull --ff-only` for an existing Git checkout, as shown on the Bridge page.
-- Setup can install Node.js through winget when Claude Code is present and Node is missing. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
+- The installer shows Node.js and Claude Code as required, with OpenCode, Codex CLI, and Git as optional choices. Watch setup progress and review the results page for versions, failure details, and download links.
+- The Bridge page checks versions and lets you install or retry one tool at a time. Run Bridge setup once Node.js and Claude Code are ready. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
 - The app stores the bundle beside its executable. The bridge’s default installation is `~/.claude/mcp-servers/workers`. You can remove the app through Windows Settings and keep using the installed bridge independently.
 
 The app grew out of Workers Studio, the Tauri app previously in `studio/`, and the Model Gateway desktop app. Gateway credentials and operator settings retain their existing paths. The [design notes](MERGED-DESIGN.md) and [desktop backlog](TODO.md) preserve that work.

@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [Files]
+Source: "..\..\setup.ps1"; DestName: "probe-prerequisites.ps1"; Flags: dontcopy
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 Source: "..\..\desktop\LICENSE"; DestDir: "{app}"; DestName: "desktop-LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\*.mjs"; DestDir: "{app}\bridge"; Flags: ignoreversion
@@ -56,21 +57,4 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
-begin
-  if CurStep <> ssPostInstall then
-    Exit;
-  WizardForm.StatusLabel.Caption := 'Setting up the Claude Workers bridge...';
-  ResultCode := 0;
-  if not ExecAndLogOutput(
-    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\bridge\setup.ps1') + '" -Bundled',
-    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) or (ResultCode <> 0) then
-  begin
-    Log(Format('Bridge setup exited with status %d.', [ResultCode]));
-    SuppressibleMsgBox('The app was installed. Open Claude Workers and use the Bridge page to finish setup.',
-      mbInformation, MB_OK, IDOK);
-  end;
-end;
+#include "prerequisites.iss"

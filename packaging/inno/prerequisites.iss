@@ -1,0 +1,279 @@
+const
+  LastPrerequisite = 4;
+
+var
+  PrerequisitePage: TWizardPage;
+  SetupProgress: TOutputProgressWizardPage;
+  SetupSummary: TOutputMsgMemoWizardPage;
+  SetupLog: TNewMemo;
+  SetupLinks: TNewLinkLabel;
+  PrerequisiteChoice: array[0..LastPrerequisite] of TNewCheckBox;
+  PrerequisiteState: array[0..LastPrerequisite] of TNewStaticText;
+  PrerequisiteId, PrerequisiteName, PrerequisiteUse, PrerequisiteFlag: array[0..LastPrerequisite] of String;
+  ProbeComplete: Boolean;
+  SummaryText, FailedLinks: String;
+  ResultsReceived: Integer;
+  ProgressLogIssue: String;
+
+procedure SetPrerequisite(Index: Integer; Id, Name, Purpose, Flag: String);
+begin
+  PrerequisiteId[Index] := Id;
+  PrerequisiteName[Index] := Name;
+  PrerequisiteUse[Index] := Purpose;
+  PrerequisiteFlag[Index] := Flag;
+end;
+
+procedure OpenOfficialDownload(Sender: TObject; const Link: String; LinkType: TSysLinkType);
+var
+  ExitCode: Integer;
+begin
+  if (LinkType = sltURL) and (Copy(Link, 1, 8) = 'https://') then
+    if not ShellExec('open', Link, '', '', SW_SHOWNORMAL, ewNoWait, ExitCode) then
+      SuppressibleMsgBox('Could not open the official download. Copy its URL from the results.',
+        mbInformation, MB_OK, IDOK);
+end;
+
+procedure InitializeWizard;
+var
+  I, Y: Integer;
+  Purpose: TNewStaticText;
+begin
+  SetPrerequisite(0, 'node', 'Node.js', 'Runs the workers bridge (18 or newer).', '-InstallNode');
+  SetPrerequisite(1, 'claude', 'Claude Code', 'Hosts the workers bridge and runs Claude workers.', '-InstallClaude');
+  SetPrerequisite(2, 'opencode', 'OpenCode', 'Runs workers that use OpenCode agents.', '-InstallOpenCode');
+  SetPrerequisite(3, 'codex', 'Codex CLI', 'Runs GPT workers through Codex.', '-InstallCodex');
+  SetPrerequisite(4, 'git', 'Git', 'Enables Git updates and Claude Code Bash tools on Windows.', '-InstallGit');
+
+  PrerequisitePage := CreateCustomPage(wpSelectDir, 'What to install',
+    'Choose the tools to install with Claude Workers.');
+  for I := 0 to LastPrerequisite do
+  begin
+    Y := ScaleY(4 + I * 37);
+    PrerequisiteChoice[I] := TNewCheckBox.Create(PrerequisitePage);
+    PrerequisiteChoice[I].Parent := PrerequisitePage.Surface;
+    PrerequisiteChoice[I].SetBounds(0, Y, ScaleX(205), ScaleY(18));
+    PrerequisiteChoice[I].Caption := PrerequisiteName[I];
+    PrerequisiteChoice[I].Checked := I <= 1;
+    PrerequisiteChoice[I].Enabled := I > 1;
+    if I <= 1 then
+      PrerequisiteChoice[I].Caption := PrerequisiteChoice[I].Caption + ' (required)';
+
+    PrerequisiteState[I] := TNewStaticText.Create(PrerequisitePage);
+    PrerequisiteState[I].Parent := PrerequisitePage.Surface;
+    PrerequisiteState[I].SetBounds(ScaleX(207), Y + ScaleY(2), ScaleX(190), ScaleY(17));
+    PrerequisiteState[I].Caption := 'Checking...';
+
+    Purpose := TNewStaticText.Create(PrerequisitePage);
+    Purpose.Parent := PrerequisitePage.Surface;
+    Purpose.SetBounds(ScaleX(20), Y + ScaleY(20), PrerequisitePage.SurfaceWidth - ScaleX(20), ScaleY(15));
+    Purpose.Caption := PrerequisiteUse[I];
+  end;
+  SetupProgress := CreateOutputProgressPage('Setting up Claude Workers',
+    'Installing selected tools and registering the workers bridge.');
+  SetupLog := TNewMemo.Create(SetupProgress);
+  SetupLog.Parent := SetupProgress.Surface;
+  SetupLog.SetBounds(0, ScaleY(62), SetupProgress.SurfaceWidth, SetupProgress.SurfaceHeight - ScaleY(62));
+  SetupLog.ReadOnly := True;
+  SetupLog.ScrollBars := ssVertical;
+
+  SetupSummary := CreateOutputMsgMemoPage(wpInstalling, 'Setup results',
+    'Review the tools and bridge registration.',
+    'Next, open Claude Workers and add a worker, or run node workers.mjs add from the bridge folder.', '');
+  SetupLinks := TNewLinkLabel.Create(SetupSummary);
+  SetupLinks.Parent := SetupSummary.Surface;
+  SetupLinks.SetBounds(0, SetupSummary.SurfaceHeight - ScaleY(18), SetupSummary.SurfaceWidth, ScaleY(18));
+  SetupLinks.OnLinkClick := @OpenOfficialDownload;
+  SetupLinks.Visible := False;
+end;
+
+function TakeResultField(var Line: String): String;
+var
+  Stop: Integer;
+begin
+  Stop := Pos('|', Line);
+  if Stop = 0 then
+  begin
+    Result := Line;
+    Line := '';
+  end
+  else
+  begin
+    Result := Copy(Line, 1, Stop - 1);
+    Delete(Line, 1, Stop);
+  end;
+end;
+
+function PrerequisiteIndex(const Id: String): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to LastPrerequisite do
+    if PrerequisiteId[I] = Id then
+    begin
+      Result := I;
+      Exit;
+    end;
+end;
+
+function VersionLabel(const Version: String): String;
+begin
+  Result := '';
+  if Version <> '' then
+    Result := ' (' + Version + ')';
+end;
+
+procedure ProbeOutput(const S: String; const Error, FirstLine: Boolean);
+var
+  Line, Id, State, Version: String;
+  I: Integer;
+begin
+  if Error or (Copy(S, 1, 3) <> 'CW|') then
+  begin
+    Log(S);
+    Exit;
+  end;
+  Line := Copy(S, 4, Length(S));
+  Id := TakeResultField(Line);
+  State := TakeResultField(Line);
+  Version := TakeResultField(Line);
+  I := PrerequisiteIndex(Id);
+  if I < 0 then
+    Exit;
+  if State = 'found' then
+    PrerequisiteState[I].Caption := 'Already installed' + VersionLabel(Version)
+  else if TakeResultField(Line) <> '' then
+    PrerequisiteState[I].Caption := 'Needs an update'
+  else
+    PrerequisiteState[I].Caption := 'Missing';
+end;
+
+function PowerShellParameters(const Script: String): String;
+begin
+  Result := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" ';
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  I, ExitCode: Integer;
+begin
+  if (CurPageID <> PrerequisitePage.ID) or ProbeComplete then
+    Exit;
+  ProbeComplete := True;
+  try
+    ExtractTemporaryFile('probe-prerequisites.ps1');
+    if not ExecAndLogOutput(
+      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      PowerShellParameters(ExpandConstant('{tmp}\probe-prerequisites.ps1')) + '-ProbePrerequisites',
+      ExpandConstant('{tmp}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode, @ProbeOutput) then
+      Log('Cannot launch PowerShell for prerequisite detection: ' + SysErrorMessage(ExitCode));
+  except
+    Log(GetExceptionMessage);
+  end;
+  for I := 0 to LastPrerequisite do
+    if PrerequisiteState[I].Caption = 'Checking...' then
+      PrerequisiteState[I].Caption := 'Could not check';
+end;
+
+procedure SetupOutput(const S: String; const Error, FirstLine: Boolean);
+var
+  Line, Id, Name, State, Version, Detail, Url, Description: String;
+  I: Integer;
+begin
+  Log(S);
+  if Error then
+  begin
+    ProgressLogIssue := S;
+    Exit;
+  end;
+  if Copy(S, 1, 3) = 'CW|' then
+  begin
+    Line := Copy(S, 4, Length(S));
+    Id := TakeResultField(Line);
+    State := TakeResultField(Line);
+    Version := TakeResultField(Line);
+    Detail := TakeResultField(Line);
+    Url := Line;
+    I := PrerequisiteIndex(Id);
+    if Id = 'bridge' then Name := 'Bridge'
+    else if I >= 0 then Name := PrerequisiteName[I]
+    else Exit;
+    if State = 'installed' then Description := 'Installed'
+    else if State = 'already' then Description := 'Already installed'
+    else if State = 'failed' then Description := 'Failed'
+    else if Id = 'bridge' then Description := 'Registration skipped'
+    else Description := 'Not selected';
+
+    Line := Name + ': ' + Description + VersionLabel(Version);
+    SummaryText := SummaryText + Line + #13#10;
+    if Detail <> '' then
+      SummaryText := SummaryText + '  ' + Detail + #13#10;
+    if (State = 'failed') and (Copy(Url, 1, 8) = 'https://') then
+    begin
+      SummaryText := SummaryText + '  ' + Url + #13#10;
+      FailedLinks := FailedLinks + '  <a href="' + Url + '">' + Name + '</a>';
+    end;
+    if (Detail <> '') or (State = 'failed') then
+      SummaryText := SummaryText + #13#10;
+    ResultsReceived := ResultsReceived + 1;
+    SetupProgress.SetProgress(ResultsReceived, LastPrerequisite + 2);
+  end else
+  begin
+    Line := Trim(S);
+    if Line = '' then
+      Exit;
+    if Copy(Line, 1, 4) = '==> ' then
+      SetupProgress.SetText(Copy(Line, 5, Length(Line)), '');
+  end;
+  SetupLog.Lines.Add(Line);
+  if SetupLog.Lines.Count > 150 then
+    SetupLog.Lines.Delete(0);
+  SetupLog.SelStart := Length(SetupLog.Text);
+  SendMessage(SetupLog.Handle, $00B7, 0, 0); { EM_SCROLLCARET }
+  SetupLog.Update;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  I, ExitCode: Integer;
+  Flags, Detail: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  Flags := '-Bundled -SelectPrerequisites';
+  for I := 0 to LastPrerequisite do
+    if PrerequisiteChoice[I].Checked then
+      Flags := Flags + ' ' + PrerequisiteFlag[I];
+
+  SetupProgress.SetText('Checking prerequisites...', '');
+  SetupProgress.SetProgress(0, LastPrerequisite + 2);
+  SetupProgress.Show;
+  try
+    Detail := '';
+    try
+      if not ExecAndLogOutput(
+        ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        PowerShellParameters(ExpandConstant('{app}\bridge\setup.ps1')) + Flags,
+        ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode, @SetupOutput) then
+        Detail := 'PowerShell could not start. Windows reported ' + SysErrorMessage(ExitCode) + '.'
+      else if ResultsReceived < LastPrerequisite + 2 then
+        Detail := Format('Setup stopped before reporting every result (PowerShell exit code %d).', [ExitCode]);
+    except
+      Detail := GetExceptionMessage;
+    end;
+    if ProgressLogIssue <> '' then
+      Detail := Detail + ' ' + ProgressLogIssue;
+    if Detail <> '' then
+      SummaryText := SummaryText + #13#10 + Trim(Detail) + #13#10 +
+        'Open the Bridge page to check each tool and retry.';
+    SetupSummary.RichEditViewer.Lines.Text := SummaryText;
+    if FailedLinks <> '' then
+    begin
+      SetupSummary.RichEditViewer.Height := SetupLinks.Top - SetupSummary.RichEditViewer.Top - ScaleY(5);
+      SetupLinks.Caption := 'Official downloads:' + FailedLinks;
+      SetupLinks.Visible := True;
+    end;
+  finally
+    SetupProgress.Hide;
+  end;
+end;

@@ -120,7 +120,12 @@ for (const file of done.registered) ok(`"${SERVER}" is registered in ${file}`);
 // a choice: a folder name with a quote, a dollar sign or a backtick in it would otherwise be read by the shell.
 // On Windows `claude` may be a .cmd, which only a shell starts; a path there can hold no quote.
 if (!done.registered.includes(claudeJsonOf(join(homedir(), ".claude"), join(homedir(), ".claude")))) {
+  const nativeClaude = process.env.CLAUDE_EXE;
   const claudeCli = (args, stdio) =>
+    nativeClaude && (process.platform !== "win32" || /.exe$/i.test(nativeClaude))
+      ? execFileSync(nativeClaude, args, { stdio })
+      : claudeOnPath(args, stdio);
+  const claudeOnPath = (args, stdio) =>
     process.platform === "win32"
       ? execSync(`claude ${args.map((a) => (/^[\w./:=@-]+$/.test(a) ? a : `"${a}"`)).join(" ")}`, { stdio })
       : execFileSync("claude", args, { stdio });

@@ -35,6 +35,7 @@ pub enum Reply {
     Auth(Result<local::WorkerAuthStatus, String>),
     AuthChanged(Result<(), String>, bool),
     Bridge(local::BridgeStatus),
+    Prerequisite(local::Prerequisite, Result<local::PrerequisiteStatus, String>),
     SetupBridge(Result<String, String>, Result<LocalDraft, String>),
     Disk(u64, Result<Option<LocalDraft>, String>),
     Preflight(u64, Result<(), local::SaveError>),
@@ -112,6 +113,8 @@ pub enum Action {
     ToggleSignIns,
     CheckSignIns,
     CheckBridge,
+    InstallPrerequisite(local::Prerequisite),
+    PrerequisiteDownload(local::Prerequisite),
     BridgeSetup,
     BridgeUpdate,
     ViewManagedKey,
@@ -322,6 +325,8 @@ pub struct Studio {
     pub auth: Option<local::WorkerAuthStatus>,
     pub bridge: Option<local::BridgeStatus>,
     bridge_busy: bool,
+    prerequisite_installing: Option<local::Prerequisite>,
+    prerequisite_failures: BTreeMap<local::Prerequisite, String>,
     bridge_started: bool,
     auth_error: Option<String>,
     auth_busy: bool,
@@ -488,6 +493,7 @@ impl App {
                 }
             }
             Reply::Bridge(status) => self.bridge_done(status),
+            Reply::Prerequisite(item, result) => self.prerequisite_done(item, result),
             Reply::Disk(generation, result) => self.disk_done(generation, result),
             Reply::Preflight(generation, result) => self.preflight_done(generation, result),
             Reply::Saved(draft, result) => self.save_done(draft, result),
@@ -792,7 +798,7 @@ impl App {
             | Action::ViewManagedKey
             | Action::AuthTerminal(..)
             | Action::AuthKey(_)) => self.workers_action(action),
-            action @ (Action::CheckBridge | Action::BridgeSetup | Action::BridgeUpdate) => self.bridge_action(action),
+            action @ (Action::CheckBridge | Action::BridgeSetup | Action::BridgeUpdate | Action::InstallPrerequisite(_) | Action::PrerequisiteDownload(_)) => self.bridge_action(action),
             action @ (Action::TestRoute(_)
             | Action::TestPath(_)
             | Action::CancelRoute

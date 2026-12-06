@@ -99,15 +99,22 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.studio.bridge = Some(BridgeStatus {
         dir: home.join(".claude/mcp-servers/workers"),
         installed: true,
-        version: Some("4.0.0".into()),
-        bundled_version: Some("4.0.0".into()),
+        version: Some("4.1.0".into()),
+        bundled_version: Some("4.1.0".into()),
         git_checkout: false,
         claude_code: true,
         claude_desktop: true,
-        node: true,
-        claude: true,
-        opencode: true,
-        codex: true,
+        prerequisites: Ok(local::Prerequisite::ALL.into_iter().map(|item| {
+            let version = match item {
+                local::Prerequisite::Node => "22.15.0",
+                local::Prerequisite::Claude => "2.1.333",
+                local::Prerequisite::Git => "2.52.0",
+                _ => "",
+            };
+            local::PrerequisiteStatus {
+                item, found: !version.is_empty(), version: version.into(), detail: String::new(), url: String::new(),
+            }
+        }).collect()),
         unmigrated: None,
     });
     let sign_ins = || WorkerAuthStatus {

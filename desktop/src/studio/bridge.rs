@@ -1,7 +1,7 @@
 use super::view::View;
 use super::{Action, Edit, Form, Reply, Row};
 use crate::app::App;
-use crate::local::{self, BridgeStatus, LocalPaths};
+use crate::local::{self, BridgeStatus, LocalPaths, Prerequisite};
 use crate::ui::{self, Level};
 use mdshared_ui::{
     controls::button::Kind,
@@ -10,10 +10,10 @@ use mdshared_ui::{
 
 impl App {
     pub(super) fn paint_bridge(&self, v: &mut View) {
-        let check = (!self.studio.bridge_busy).then_some(Action::CheckBridge);
+        let check = (!self.studio.bridge_busy && self.studio.prerequisite_installing.is_none()).then_some(Action::CheckBridge);
         let state = self.studio.bridge.as_ref();
         let subtitle = if self.studio.bridge_started {
-            "Setup is running in a terminal"
+            "Bridge setup is running"
         } else {
             match state {
                 Some(b) if b.installed => "Installed · workers",
@@ -40,12 +40,10 @@ impl App {
                 None,
             );
         }
+        self.paint_prerequisites(v, b);
         let label = b.setup_label();
-        let ready = !self.studio.bridge_started;
+        let ready = !self.studio.bridge_started && self.studio.prerequisite_installing.is_none();
         v.heading("Setup");
-        if !b.claude {
-            v.notice("Install Claude Code, then run Bridge setup to register workers.", Level::Warn, None);
-        }
         if b.git_checkout {
             v.notice("This bridge is a Git checkout. Update it with git pull --ff-only in its folder.", Level::Plain, None);
         }
@@ -82,14 +80,58 @@ impl App {
             "Registered",
             "Unregistered",
         );
-        v.heading("Dependencies");
-        self.bridge_facts(
-            v,
-            &[("Node.js", b.node), ("Claude Code CLI", b.claude), ("OpenCode", b.opencode), ("Codex CLI", b.codex)],
-            "Found",
-            "Missing",
-        );
         self.runtime_buttons(v);
+    }
+
+    fn paint_prerequisites(&self, v: &mut View, b: &BridgeStatus) {
+        v.heading("Prerequisites");
+        let checks = match &b.prerequisites {
+            Ok(checks) => checks,
+            Err(error) => {
+                v.notice(error, Level::Bad, None);
+                return;
+            }
+        };
+        let pal = v.ui.pal;
+        let available = !self.studio.bridge_busy && !self.studio.bridge_started && self.studio.prerequisite_installing.is_none();
+        for row in checks {
+            let item = row.item;
+            let running = self.studio.prerequisite_installing == Some(item);
+            let failure = self.studio.prerequisite_failures.get(&item);
+            let y = v.y;
+            let state = if running {
+                "Installing…".into()
+            } else if row.found {
+                if row.version.is_empty() { "Found".into() } else { format!("Found · {}", row.version) }
+            } else if failure.is_some() {
+                "Failed".into()
+            } else {
+                "Missing".into()
+            };
+            ui::card(v.p, &pal, Rect::new(v.x, y, v.w, 58.0));
+            let button_x = if row.found {
+                v.x + v.w
+            } else {
+                let label = if running { "Installing…" } else if failure.is_some() { "Retry" } else { "Install" };
+                v.right_buttons(
+                    y + 12.0,
+                    &[(label, Kind::Secondary, available.then_some(Action::InstallPrerequisite(item)))],
+                )
+            };
+            let status_x = v.x + v.w * 0.51;
+            let level = if row.found { Level::Good } else if failure.is_some() { Level::Bad } else { Level::Warn };
+            v.p.text(Face::Semibold, 14.0, v.x + 16.0, y + 18.0, item.name(), pal.text, status_x - v.x - 28.0);
+            v.p.text(Face::Ui, 13.0, status_x, y + 18.0, &state, ui::ink(&pal, level), button_x - status_x - 16.0);
+            v.p.text(Face::Ui, 12.0, v.x + 16.0, y + 42.0, item.purpose(), pal.muted, button_x - v.x - 26.0);
+            v.y += 66.0;
+            if let Some(failure) = failure.filter(|_| !row.found) {
+                let download = (!row.url.is_empty()).then_some(("Official download", Action::PrerequisiteDownload(item)));
+                v.notice(failure, Level::Bad, download);
+            } else if !row.detail.is_empty() && !row.found {
+                v.notice(&row.detail, Level::Warn, None);
+            }
+        }
+        v.y += 6.0;
     }
 
     fn bridge_facts(&self, v: &mut View, facts: &[(&str, bool)], yes: &str, no: &str) {
@@ -115,7 +157,7 @@ impl App {
     }
 
     pub(super) fn check_bridge(&mut self) {
-        if self.studio.bridge_busy {
+        if self.studio.bridge_busy || self.studio.prerequisite_installing.is_some() {
             return;
         }
         self.studio.bridge_busy = true;
@@ -125,6 +167,13 @@ impl App {
     pub(super) fn bridge_action(&mut self, a: Action) -> Result<(), String> {
         match a {
             Action::CheckBridge => self.check_bridge(),
+            Action::InstallPrerequisite(item) => self.start_prerequisite(item)?,
+            Action::PrerequisiteDownload(item) => {
+                let url = self.studio.bridge.as_ref().and_then(|b| b.prerequisites.as_ref().ok())
+                    .and_then(|rows| rows.iter().find(|row| row.item == item))
+                    .map(|row| row.url.as_str()).ok_or("Check the prerequisites first.")?;
+                local::open_url(url)?;
+            }
             Action::BridgeSetup | Action::BridgeUpdate => {
                 self.can_setup_bridge()?;
                 let b = self.studio.bridge.as_ref().ok_or("Check the bridge installation first.")?;
@@ -133,7 +182,7 @@ impl App {
                 let mut rows = vec![
                     Row::Text(source.into()),
                     Row::Text(format!("Installation folder · {}", b.dir.display())),
-                    Row::Text("Setup registers workers when Claude Code is installed and updates the DeepSeek Flash agent in OpenCode's configuration.".into()),
+                    Row::Text("Setup registers workers once Node.js and Claude Code are ready. Use the checklist to install tools.".into()),
                     Row::Text("After setup finishes, start a new Claude Code session.".into()),
                 ];
                 if let Some(path) = &b.unmigrated {
@@ -141,14 +190,50 @@ impl App {
                 }
                 let label = if update { "Update from GitHub" } else { b.setup_label() };
                 self.begin_form();
-                self.open_form(Form::new(label, Edit::BridgeSetup(update), "Open setup terminal", rows));
+                self.open_form(Form::new(label, Edit::BridgeSetup(update), "Run setup", rows));
             }
             _ => unreachable!(),
         }
         Ok(())
     }
 
+    fn start_prerequisite(&mut self, item: Prerequisite) -> Result<(), String> {
+        if self.studio.bridge_busy || self.studio.bridge_started || self.studio.prerequisite_installing.is_some() {
+            return Err("Wait for the current setup or check to finish.".into());
+        }
+        let rows = self.studio.bridge.as_ref().and_then(|b| b.prerequisites.as_ref().ok())
+            .ok_or("Check the prerequisites before installing one.")?;
+        if !rows.iter().any(|row| row.item == item && !row.found) {
+            return Ok(());
+        }
+        self.studio.prerequisite_installing = Some(item);
+        self.studio.tasks.push(Box::new(move || Reply::Prerequisite(item, local::install_prerequisite(item))));
+        Ok(())
+    }
+
+    pub(super) fn prerequisite_done(&mut self, item: Prerequisite, result: Result<local::PrerequisiteStatus, String>) {
+        self.studio.prerequisite_installing = None;
+        match result {
+            Ok(row) if row.found => {
+                self.studio.prerequisite_failures.remove(&item);
+                self.toast(format!("{} is ready.", item.name()), Level::Good);
+            }
+            failure => {
+                let detail = match failure {
+                    Ok(row) => row.detail,
+                    Err(error) => error,
+                };
+                self.studio.prerequisite_failures.insert(item, detail);
+                self.toast(format!("{} setup failed. See the prerequisite for the fix.", item.name()), Level::Bad);
+            }
+        }
+        self.check_bridge();
+    }
+
     fn can_setup_bridge(&self) -> Result<(), String> {
+        if self.studio.prerequisite_installing.is_some() {
+            return Err("Wait for prerequisite setup to finish.".into());
+        }
         if self.local_dirty() || self.studio.save_busy || self.studio.bridge_started {
             return Err("Save or discard local changes before starting bridge setup.".into());
         }
@@ -185,6 +270,11 @@ impl App {
 
     pub(super) fn bridge_done(&mut self, b: BridgeStatus) {
         self.studio.bridge_busy = false;
+        if let Ok(rows) = &b.prerequisites {
+            for row in rows.iter().filter(|row| row.found) {
+                self.studio.prerequisite_failures.remove(&row.item);
+            }
+        }
         self.studio.unmigrated = b.unmigrated.clone();
         self.studio.bridge = Some(b);
     }
@@ -204,6 +294,33 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn prerequisite_failure_is_kept_for_retry_and_cleared_by_a_successful_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, std::time::Instant::now());
+        let missing = local::PrerequisiteStatus {
+            item: Prerequisite::Node, found: false, version: String::new(), detail: String::new(),
+            url: "https://nodejs.org/en/download".into(),
+        };
+        let status = |row| BridgeStatus {
+            dir: dir.path().into(), installed: true, version: Some("4.1.0".into()), bundled_version: Some("4.1.0".into()),
+            git_checkout: false, claude_code: false, claude_desktop: false, prerequisites: Ok(vec![row]), unmigrated: None,
+        };
+        app.bridge_done(status(missing.clone()));
+        app.start_prerequisite(Prerequisite::Node).unwrap();
+        assert_eq!(app.studio.prerequisite_installing, Some(Prerequisite::Node));
+        assert!(app.start_prerequisite(Prerequisite::Git).is_err());
+        app.take_local_jobs();
+        app.prerequisite_done(Prerequisite::Node, Err("WinGet was not found. Use the official download.".into()));
+        app.take_local_jobs();
+        app.bridge_done(status(missing.clone()));
+        assert!(app.studio.prerequisite_failures[&Prerequisite::Node].contains("WinGet was not found"));
+        app.start_prerequisite(Prerequisite::Node).unwrap();
+        app.take_local_jobs();
+        app.bridge_done(status(local::PrerequisiteStatus { found: true, version: "22.15.0".into(), ..missing }));
+        assert!(!app.studio.prerequisite_failures.contains_key(&Prerequisite::Node));
+    }
 
     #[test]
     fn bridge_setup_refuses_dirty_draft_and_reloads_both_files_after_installer_error() {

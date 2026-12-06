@@ -169,10 +169,7 @@ pub struct BridgeStatus {
     pub git_checkout: bool,
     pub claude_code: bool,
     pub claude_desktop: bool,
-    pub node: bool,
-    pub claude: bool,
-    pub opencode: bool,
-    pub codex: bool,
+    pub prerequisites: Result<Vec<super::PrerequisiteStatus>, String>,
     pub unmigrated: Option<PathBuf>,
 }
 
@@ -207,17 +204,6 @@ fn on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-// Where OpenAI's installer puts the Codex CLI on Windows when it is not on PATH.
-fn codex_install(paths: &LocalPaths) -> PathBuf {
-    paths.local_appdata().join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")
-}
-
-fn claude_program_found(paths: &LocalPaths) -> bool {
-    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
-    on_path("claude")
-        || [".local/bin", ".claude/local"].iter().any(|dir| paths.home().join(dir).join(name).is_file())
-}
-
 fn node_program() -> Option<PathBuf> {
     if on_path("node") {
         return Some(PathBuf::from("node"));
@@ -250,51 +236,8 @@ pub fn bridge_status(paths: &LocalPaths) -> BridgeStatus {
         bundled_version: server_version(include_str!("../../../server.mjs")),
         claude_code: code.is_some(),
         claude_desktop: desktop.is_some(),
-        node: node_program().is_some(),
-        claude: claude_program_found(paths),
-        opencode: opencode_program(paths).is_some(),
-        codex: on_path("codex") || codex_install(paths).is_file(),
+        prerequisites: super::prerequisites::prerequisite_status(),
         unmigrated: paths.unmigrated(),
-    }
-}
-
-pub fn bridge_install(update: bool) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let app = env::current_exe().map_err(|e| format!("Could not locate the bridge bundle: {e}"))?;
-        let script = app.with_file_name("bridge").join("setup.ps1");
-        #[cfg(debug_assertions)]
-        let script = if script.is_file() { script } else { Path::new(env!("CARGO_MANIFEST_DIR")).join("../setup.ps1") };
-        if !script.is_file() {
-            return Err("Run the Claude Workers installer to get the bundled bridge files.".into());
-        }
-        let mut command = Command::new("powershell.exe");
-        command
-            .creation_flags(0x10)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script)
-            .arg("-Bundled");
-        if update {
-            command.arg("-UpdateBridge");
-        }
-        let status = command.status().map_err(|e| format!("Could not run bridge setup: {e}"))?;
-        if !status.success() {
-            return Err(format!("Bridge setup ended with {status}."));
-        }
-        let paths = LocalPaths::resolve();
-        if registered_server(&paths.claude_code_config).is_some_and(|path| path.is_file()) {
-            Ok("Bridge registered. Start a new Claude Code session.".into())
-        } else if !claude_program_found(&paths) {
-            Ok("Bridge files installed. Install Claude Code, then run Bridge setup to register them.".into())
-        } else {
-            Err("Bridge files are installed, but Claude Code registration could not be confirmed.".into())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = update;
-        Err("Run setup.sh from the Claude Workers repository in a terminal.".into())
     }
 }
 

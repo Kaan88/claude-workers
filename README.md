@@ -5,9 +5,17 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 - **Workers bridge** is the MCP server named `workers` inside Claude Code. It starts jobs and returns their results.
 - **Claude Workers app** is the Windows interface for adding workers, managing sign-ins, and setting up the bridge.
 
+## What you need
+
+- **Claude Code and Node.js 18 or newer** run the bridge.
+- **OpenCode** runs workers that use OpenCode agents.
+- **Codex CLI** runs GPT workers using your Codex sign-in.
+- **Claude Code accounts** supply the logins or subscriptions for Claude workers. Use your existing login or configure another account.
+- **model-gateway** is optional. Connect it if you want workers to use models served by your gateway.
+
 ## Install
 
-**Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). Run it, then open Claude Workers. The installer copies the bridge and registers it with Claude Code if it finds the CLI. If you install Claude Code later, open **Bridge → Run bundled setup** to register it.
+**Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). On **What to install**, select the optional tools you want. Setup checks versions and reports any fixes. Open **Bridge** in the app to install or retry a tool and register the bridge.
 
 **macOS and Linux.** Run this in a terminal to install or update the bridge. The bridge works on its own, with a guided terminal setup for adding workers.
 

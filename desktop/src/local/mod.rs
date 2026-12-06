@@ -6,7 +6,7 @@
 //! files atomically. Backups and staged content are private before any bytes are written.
 //!
 //! OpenCode uses Studio's lookup order with absolute executable paths and fixed CLI argument lists. Restart and
-//! reload deadlines leave an in-progress CLI alone. Bridge setup uses the script shipped with the app. The system opener accepts only plain HTTPS links.
+//! reload deadlines leave an in-progress CLI alone. Bridge setup and prerequisite checks use the script shipped with the app. The system opener accepts only plain HTTPS links.
 //!
 //! Sign-in uses Node and an absolute installed helper next to the registered/default
 //! server (or a launch-time override). The service contract provides only absolute
@@ -30,6 +30,7 @@ mod gateway;
 mod jsonc;
 mod model_edits;
 mod paths;
+mod prerequisites;
 mod runtime;
 mod schema;
 mod schema_edits;
@@ -48,6 +49,7 @@ pub use gateway::*;
 pub use jsonc::{decode_jsonc, patch_jsonc};
 pub use model_edits::*;
 pub use paths::LocalPaths;
+pub use prerequisites::{bridge_install, install_prerequisite, Prerequisite, PrerequisiteStatus};
 pub use runtime::*;
 pub use schema::*;
 pub use schema_edits::field_pointer;
