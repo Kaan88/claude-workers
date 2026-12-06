@@ -14,7 +14,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now model-gateway
 ```
 
-The installer builds from source, puts the binary in `~/.local/bin`, and generates a systemd user unit. The default endpoint is local to this machine. Running the installer again upgrades the binary and keeps an existing unit unless you pass new service options.
+The installer builds from source, puts the binary in `~/.local/bin`, and generates a systemd user unit. The default endpoint is local to this machine. Running the installer again upgrades the binary and keeps an existing unit unless you pass new service options. When it replaces a unit, it saves the previous one as `model-gateway.service.bak`.
 
 ## Try it
 
@@ -22,7 +22,7 @@ The installer builds from source, puts the binary in `~/.local/bin`, and generat
 curl http://127.0.0.1:18090/v1/models
 ```
 
-Use `http://127.0.0.1:18090/v1` as the base URL for an OpenAI-compatible client or `http://127.0.0.1:18090` for an Anthropic client. Choose a model from the listing. For a foreground run, stop the service first and run `~/.local/bin/model-gateway serve`.
+Use `http://127.0.0.1:18090/v1` as the base URL for an OpenAI-compatible client or `http://127.0.0.1:18090` for an Anthropic client. Choose a model from the listing. For a foreground run, stop the service first and run `~/.local/bin/model-gateway`.
 
 To connect from another machine, configure an API key and a listen address before exposing the service. The guide covers [named keys](docs/gateway.md#named-keys), [remote clients](docs/gateway.md#from-another-machine), and [client examples](docs/gateway.md#client-examples).
 

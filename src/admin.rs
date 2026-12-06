@@ -529,7 +529,7 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
 }
 
 /// What a gateway started without `--config` says when asked to save its limits.
-pub const NO_CONFIG_FILE: &str = "the gateway was started without --config, so there is no file to save the limits      in: a change lasts until it stops (see README, \"Limits that outlast a restart\")";
+pub const NO_CONFIG_FILE: &str = "the gateway was started without --config, so there is no file to save the limits in: a change lasts until it stops (see https://github.com/Kaan88/model-gateway/blob/main/docs/gateway.md#limits-that-outlast-a-restart)";
 
 /// Writes the live limits as they are now into the gateway's config file (`--config`), every
 /// other line of it kept (see `limits::save`). The file's name.

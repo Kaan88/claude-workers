@@ -36,8 +36,8 @@ USAGE
     model-gateway gateway-conf [--write <file>] [OPTIONS]
                                            the limits among OPTIONS as config file lines; with
                                            --write merged into <file>, and the options to serve
-                                           with instead (see README, Limits that outlast a
-                                           restart)
+                                           with instead (see docs/gateway.md, Limits that
+                                           outlast a restart)
     model-gateway check [OPTIONS]          check the options and print the config they make
     model-gateway web --listen <address:port> [--listen-any] [--allow-host <name>]
                       [--session-idle <secs>] [--session-max <secs>]
