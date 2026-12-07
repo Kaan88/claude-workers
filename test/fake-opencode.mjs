@@ -18,15 +18,56 @@
 //                       waits <ms> in silence, then the build's result starts another turn, which answers and ends
 //   FAKE:drop:<n>       the service "restarts" under the run: a transport error and exit 1, for the first <n> runs
 //                       in the session; the run after those answers PONG
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+if (process.env.FAKE_CLAUDE_NODE && !/^claude(\.exe)?$/i.test(basename(process.execPath))) {
+  const spawn = childProcess.spawn;
+  childProcess.spawn = (file, args, options) => spawn(file, file === process.env.FAKE_CLAUDE_NODE ? ["--", ...args] : args, options);
+  syncBuiltinESMExports();
+}
 
 if (/^opencode(\.exe)?$/i.test(basename(process.execPath))) {
   await main();
   await new Promise((r) => process.stdout.write("", r)); // a pipe may still hold the last lines
+  process.exit(0);
+}
+
+if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
+  const argv = process.argv.slice(1);
+  const session = argv.includes("--resume") ? argv[argv.indexOf("--resume") + 1] : randomUUID();
+  const out = (event) => process.stdout.write(JSON.stringify({ ...event, session_id: session }) + "\n");
+  let initial;
+  let firstEnded = false;
+  const steering = [];
+  const result = (text, uuids) => {
+    out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+    out({ type: "result", result: text, user_message_uuids: uuids });
+  };
+  for await (const line of createInterface({ input: process.stdin })) {
+    const frame = JSON.parse(line);
+    appendFileSync(join(process.env.FAKE_DIR, "claude.log"), JSON.stringify({ argv, frame }) + "\n");
+    if (!initial) {
+      initial = frame;
+      out({ type: "system", subtype: "init" });
+      if (!frame.message.content.includes("FAKE:steer")) result("CLAUDE PONG", [frame.uuid]);
+      else out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", id: "sleep", input: { command: "sleep 30" } }] } });
+    } else {
+      steering.push(frame);
+      if (!firstEnded) {
+        firstEnded = true;
+        setTimeout(() => {
+          result("original turn complete", [initial.uuid]);
+          setTimeout(() => result(steering.map((entry) => entry.message.content).join("\n"), steering.map((entry) => entry.uuid)), 900);
+        }, 900);
+      }
+    }
+  }
   process.exit(0);
 }
 

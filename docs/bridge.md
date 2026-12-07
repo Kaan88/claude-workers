@@ -45,6 +45,10 @@ the job's verified service with `delivery: "steer"` and `resume: false`. `admitt
 in the session inbox. OpenCode normally reads it at the next model step after current tools finish. If the session
 goes idle before pickup, the message can remain pending for its next run. Private standalone jobs refuse messages.
 
+For Claude Code, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
+the current tool calls finish, or in the next turn if the current one ends first. `result` marks messages delivered
+when Claude reports their UUIDs, which can be several in one result.
+
 ### Workers
 
 Use the [configuration guide](configuration.md) to add, list, or test workers in a terminal and look up every field.

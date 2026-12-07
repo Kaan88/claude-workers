@@ -331,6 +331,43 @@ await test("OpenCode messages are admitted and tracked from either bridge withou
   }
 });
 
+await test("Claude keeps input open across results, correlates steering UUIDs, and resumes the session", async () => {
+  const exe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
+  try { linkSync(process.execPath, exe); } catch { copyFileSync(process.execPath, exe); }
+  const dir = join(root, "claude-steer-fake");
+  mkdirSync(dir, { recursive: true });
+  const file = join(root, "claude-steer-workers.json");
+  writeFileSync(file, JSON.stringify({ default: "cc", workers: { cc: { runs: "claude", model: "sonnet", effort: "low" } } }));
+  const env = { FAKE_DIR: dir, WORKERS_HOME: join(root, "claude-steer-profile"), WORKERS_ALLOW_ANY: "", WORKERS_FILE: file, WORKERS_CLAUDE: "1", CLAUDE_EXE: exe, FAKE_CLAUDE_NODE: exe };
+  const owner = new Server("claude-steer-state", env);
+  try {
+    const job = await owner.run({ prompt: "FAKE:steer" });
+    await until("Claude's tool call", async () => /last tool Bash/.test((await owner.call("result", { job, wait_seconds: 0 })).text));
+    for (const text of ["STEERED", "CONFIRMED"]) assert.deepEqual(await owner.call("message", { job, text }), { text: "written", isError: false });
+    assert.match((await owner.call("result", { job, wait_seconds: 0 })).text, /messages: 0 delivered, 2 pending/);
+    const final = await owner.result(job);
+    assert.equal(final.isError, false, final.text);
+    assert.match(final.text, /^STEERED\nCONFIRMED/);
+    assert.match(final.text, /messages: 2 delivered, 0 pending/);
+    const session = /^session: ([\da-f-]{36})\b/m.exec(final.text)[1];
+    const resumed = await owner.result(await owner.run({ session, prompt: "Continue" }));
+    assert.match(resumed.text, /^CLAUDE PONG/);
+    const records = readFileSync(join(dir, "claude.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(new Set(records.map(({ frame }) => frame.uuid)).size, 4);
+    for (const { argv, frame } of records) {
+      assert.equal(argv[argv.indexOf("--input-format") + 1], "stream-json");
+      assert.equal(frame.type, "user");
+      assert.equal(frame.message.role, "user");
+      assert.equal(frame.parent_tool_use_id, null);
+      assert.equal(frame.priority, "next");
+      assert.equal(frame.client_composed, true);
+    }
+    assert.equal(records[3].argv[records[3].argv.indexOf("--resume") + 1], session);
+  } finally {
+    owner.stop();
+  }
+});
+
 await test("a job runs, and its reply ends with session and one stats line", async () => {
   const job = await one.run({ prompt: "FAKE:quick" });
   const r = await one.result(job);
@@ -959,14 +996,14 @@ await test("a read-only Claude Code job is denied the tools that write, whatever
   const ro = bridge.claudeArgs({ model: "claude-code/sonnet", effort: "low", instructions: "Report bugs only." }).join(" ");
   assert.equal(
     ro,
-    "-p --output-format stream-json --verbose --strict-mcp-config --permission-mode dontAsk --model sonnet --effort low --append-system-prompt Report bugs only. " +
+    "-p --output-format stream-json --input-format stream-json --verbose --strict-mcp-config --permission-mode dontAsk --model sonnet --effort low --append-system-prompt Report bugs only. " +
       "--disallowedTools Edit Write MultiEdit NotebookEdit Bash(git diff*--output*) Bash(git log*--output*) Bash(git show*--output*) " +
       "--allowedTools Read Grep Glob WebFetch WebSearch Bash(git status*) Bash(git diff*) Bash(git log*) Bash(git show*)",
   );
   // an edit job: auto mode, nothing denied, and a session is resumed
   const edit = bridge.claudeArgs({ allow_edits: true, model: "claude-code/opus", session: "0b7e0000-0000-4000-8000-000000000000" });
-  assert.deepEqual(edit.slice(0, 11), ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto", "--model", "opus", "--resume", "0b7e0000-0000-4000-8000-000000000000"]);
-  assert.deepEqual(edit.slice(11), ["--append-system-prompt", bridge.CLAUDE_LONG_COMMANDS]);
+  assert.deepEqual(edit.slice(0, 13), ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto", "--model", "opus", "--resume", "0b7e0000-0000-4000-8000-000000000000"]);
+  assert.deepEqual(edit.slice(13), ["--append-system-prompt", bridge.CLAUDE_LONG_COMMANDS]);
 });
 
 await test("without WORKERS_TASKS the newer protocol is unknown, so a client falls back to initialize", async () => {
@@ -1396,7 +1433,7 @@ for (const pid of strays) {
 }
 await sleep(500);
 // Only the fakes with a registration created in this test's unique scratch root.
-for (const folder of ["workers","lean-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile"]) {
+for (const folder of ["workers","lean-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile"]) {
   const file = join(root,folder,"job-service","state","opencode","service.json");
   if (!existsSync(file)) continue;
   const svc = JSON.parse(readFileSync(file,"utf8"));

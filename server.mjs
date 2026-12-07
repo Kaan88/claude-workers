@@ -174,7 +174,7 @@ export const CLAUDE_WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit",
 // a worker never starts this bridge again); edit jobs in auto mode (Claude's own safety check approves actions),
 // read-only jobs in don't-ask mode with the two lists above.
 export function claudeArgs({ allow_edits = false, model = "", effort = "", session = "", instructions = "" } = {}) {
-  const args = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", allow_edits ? "auto" : "dontAsk"];
+  const args = ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", allow_edits ? "auto" : "dontAsk"];
   if (model) args.push("--model", String(model).slice(CLAUDE_PROVIDER.length + 1));
   if (effort) args.push("--effort", effort);
   if (session) args.push("--resume", session);
@@ -1798,9 +1798,64 @@ function absorbClaude(job, acc, ev) {
   else if (ev.type === "assistant") s.retry = "";
   if (ev.type === "result") {
     if (typeof ev.result === "string") acc.final = ev.result;
-    acc.cost += Number(ev.total_cost_usd) || 0;
-    if (ev.is_error) acc.errors.push(String(str(ev.result) || str(ev.subtype) || "error").slice(0, 1000));
+    acc.cost = Number(ev.total_cost_usd) || 0;
+    acc.claudeError = ev.is_error ? String(str(ev.result) || str(ev.subtype) || "error").slice(0, 1000) : "";
   }
+}
+
+function claudeInput(child, state, acc, ended) {
+  const initial = randomUUID();
+  const pending = new Map();
+  let hasResult = false;
+  let closing = false;
+  const closeWhenSettled = () => {
+    if (hasResult && !pending.size && !acc.background && !closing && !ended()) {
+      closing = true;
+      child.stdin.end();
+    }
+  };
+  const write = async (text, id) => {
+    if (closing || ended() || !child.stdin.writable || child.exitCode !== null || child.signalCode !== null)
+      throw Error("Claude Code has stopped accepting input for this job.");
+    const message = { id, delivered: false };
+    pending.set(id, message);
+    const frame = {
+      type: "user", uuid: id, message: { role: "user", content: text },
+      parent_tool_use_id: null, priority: "next", client_composed: true,
+    };
+    try {
+      await new Promise((resolve, reject) => child.stdin.write(JSON.stringify(frame) + "\n", (err) => err ? reject(err) : resolve()));
+    } catch (err) {
+      pending.delete(id);
+      closeWhenSettled();
+      throw err;
+    }
+    if (id !== initial) {
+      (state.messages ??= []).push(message);
+      saveState(state);
+    }
+    return "written";
+  };
+  return {
+    start: (text) => write(text, initial),
+    send: write,
+    onFrame(event) {
+      if (event.type === "result") {
+        const answered = Array.isArray(event.user_message_uuids) ? event.user_message_uuids : [event.user_message_uuid];
+        if (!hasResult && !answered.some(Boolean)) pending.delete(initial);
+        hasResult = true;
+        for (const id of answered) {
+          const message = pending.get(id);
+          if (message) message.delivered = true;
+          pending.delete(id);
+        }
+        saveState(state);
+      }
+      if (event.type === "result" || (event.type === "system" && event.subtype === "background_tasks_changed"))
+        setImmediate(closeWhenSettled);
+    },
+    unsettled: () => [...pending.keys()].some((id) => id !== initial),
+  };
 }
 
 // Reads one Codex event (`codex exec --json`) into the job's running summary:
@@ -2049,6 +2104,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       });
 
     let ended = false;
+    const claudeStream = kind === "claude" ? claudeInput(child, s, acc, () => ended) : null;
+    if (claudeStream) job.sendMessage = claudeStream.send;
     let ocSessionReady = false;
     let checkingMessages;
     const openCodeEndpoint = async () => lease?.svc || await rememberOwner();
@@ -2238,6 +2295,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
 
     const wire = (child, text) => {
     let pending = "";
+    child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d) => {
       // a process being stopped may still print: nothing is written to a log that is closed
       if (!log.writableEnded) log.write(d);
@@ -2250,6 +2308,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         try {
           const event = JSON.parse(line);
           take(job, acc, event);
+          claudeStream?.onFrame(event);
           if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
           if (s.session) rememberOwner();
           if (s.session) lease?.track(s.session);
@@ -2284,12 +2343,16 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     const closed = (code) => {
       if (pending.trim().startsWith("{")) {
         try {
-          take(job, acc, JSON.parse(pending));
+          const event = JSON.parse(pending);
+          take(job, acc, event);
+          claudeStream?.onFrame(event);
         } catch {
           // ignore
         }
       }
       const text = clean(acc.final ?? acc.texts.join("\n\n"));
+      if (acc.claudeError) acc.errors.push(acc.claudeError);
+      if (claudeStream?.unsettled()) acc.errors.push("Claude Code closed before reporting a result for all follow-up messages.");
       // Codex reports what stopped it (no sign-in, an unknown model) as an `error` event and exits
       if (codex && code !== 0 && !acc.errors.length && s.retry) acc.errors.push(s.retry);
       const ok = code === 0 && !!text && !acc.errors.length;
@@ -2319,6 +2382,13 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     // a CLI that exits before it has read its prompt (a bad option, no sign-in) closes the pipe under the write:
     // without a listener that error would end this server and every job it runs. The exit itself is reported.
     child.stdin.on("error", () => {});
+    if (claudeStream) {
+      void claudeStream.start(text).catch((e) => {
+        acc.errors.push(`could not send the prompt: ${e.message}`);
+        void end("failed", "could not send the prompt");
+      });
+      return;
+    }
     try {
       child.stdin.end(text);
     } catch (e) {
