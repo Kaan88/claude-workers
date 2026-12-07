@@ -1947,7 +1947,7 @@ function codexAppServer(child, job, acc, options, ended) {
         const item = params.item;
         if (!item || (params.turnId && turnId && params.turnId !== turnId)) return;
         if (method === "item/completed" && item.type === "userMessage") {
-          const message = steering.get(item.id);
+          const message = steering.get(item.clientId);
           if (message) { message.delivered = true; saveState(state); }
         }
         const types = { agentMessage: "agent_message", commandExecution: "command_execution", mcpToolCall: "mcp_tool_call", webSearch: "web_search", fileChange: "file_change" };

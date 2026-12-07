@@ -175,7 +175,7 @@ async function fakeCodex() {
       setTimeout(() => {
         if (cancelled) return;
         item("completed", shell);
-        item("completed", { id: params.clientUserMessageId, type: "userMessage", content: params.input });
+        item("completed", { id: randomUUID(), clientId: params.clientUserMessageId, type: "userMessage", content: params.input });
         answer(params.input[0].text);
       }, 800);
     }
