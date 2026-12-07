@@ -99,8 +99,8 @@ pub(super) fn render(dir: &Path, work: &Path) {
     app.studio.bridge = Some(BridgeStatus {
         dir: home.join(".claude/mcp-servers/workers"),
         installed: true,
-        version: Some("4.1.2".into()),
-        bundled_version: Some("4.1.2".into()),
+        version: Some("4.2.0".into()),
+        bundled_version: Some("4.2.0".into()),
         git_checkout: false,
         claude_code: true,
         claude_desktop: true,

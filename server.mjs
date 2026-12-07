@@ -44,7 +44,7 @@ const CLAUDE_MODELS = CLAUDE_EXE
 // of the two CLIs continues it (which of the two, the job that started it remembers).
 const CLAUDE_SESSION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// OpenAI's Codex CLI as a third kind of worker: `codex exec --json`, on the user's ChatGPT plan or API key.
+// OpenAI's Codex CLI as a third kind of worker: a local app-server on the user's ChatGPT plan or API key.
 function findCodex() {
   if (process.env.WORKERS_CODEX === "0") return "";
   if (process.env.CODEX_EXE) return process.env.CODEX_EXE;
@@ -1972,7 +1972,7 @@ function codexAppServer(child, job, acc, options, ended) {
   };
 }
 
-// Reads one Codex event (`codex exec --json`) into the job's running summary:
+// Reads one normalized Codex event into the job's running summary:
 // thread.started {thread_id}, item.started / item.completed {item: {id, type, …}}, turn.completed {usage},
 // turn.failed {error}, error {message}. The last agent_message is the reply. An item of type "error" is a notice
 // (a config key Codex ignores), not a failure. Generated images are not in the stream: see codexImages.
@@ -2896,7 +2896,7 @@ const send = (msg) => {
 // What this client offers, kept for `list` and in clients.jsonl: whether a client can take a long job as an
 // MCP task (the io.modelcontextprotocol/tasks extension) is known only from what it sends.
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
-const VERSION = "4.1.2";
+const VERSION = "4.2.0";
 
 // ---- MCP tasks (WORKERS_TASKS=1) ----
 // With protocol 2026-07-28 and the tasks extension a client takes a long job as a task: `run` returns at

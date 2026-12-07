@@ -1107,7 +1107,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.1.2");
+  assert.equal((await t.start()).serverInfo.version, "4.2.0");
   t.stop();
 });
 
@@ -1316,6 +1316,9 @@ await test("standalone runs overlap when the service cannot start; past the chai
   try {
     const a = await srv.run({ prompt: "FAKE:hang:6000" });
     await until("the first standalone run", () => runs() === 1, 30000);
+    const refused = await srv.call("message", { job: a, text: "follow up" });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /standalone OpenCode job/);
     const b = await srv.run({ prompt: "FAKE:hang:2000" });
     await until("both runs at once", () => readdirSync(join(dir, "active")).length === 2, 30000);
     const second = await srv.result(b);
