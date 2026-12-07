@@ -1276,6 +1276,19 @@ const CANCEL_TOOL = {
   },
 };
 
+const MESSAGE_TOOL = {
+  name: "message",
+  description: "Send a follow-up user message to a running job. Returns what the worker transport confirmed. Read the job's progress or final reply with `result`; `list` also shows pending and delivered message counts.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      job: { type: "string", description: "The job id returned by `run`." },
+      text: { type: "string", description: "The follow-up instruction for the worker." },
+    },
+    required: ["job", "text"],
+  },
+};
+
 const LIST_TOOL = {
   name: "list",
   description:
@@ -2272,6 +2285,28 @@ function current(id) {
   return state ? { state, job: null } : null;
 }
 
+async function messageJob(id, text) {
+  if (!validId(id) || typeof text !== "string" || !text.trim()) return ["Pass a valid `job` id and non-empty `text`.", true];
+  const target = current(fullId(id));
+  if (!target) return [`Unknown job ${id}.`, true];
+  const { state, job } = target;
+  if (state.status !== "running") return [`${state.id} is ${state.status}; only running jobs receive messages.`, true];
+  if (state.serviceMode === "standalone") return [`${state.id} is a standalone OpenCode job; it has no shared session endpoint.`, true];
+  if (!job) return [`${state.id} is owned by another bridge instance and cannot be messaged from this one.`, true];
+  if (!job.sendMessage) return [`${state.id} has no available message transport.`, true];
+  try {
+    return [await job.sendMessage(text)];
+  } catch (err) {
+    return [`${state.id}: ${err.message}`, true];
+  }
+}
+
+function messageProgress(s) {
+  if (!s.messages?.length) return "";
+  const delivered = s.messages.filter((message) => message.delivered).length;
+  return `messages: ${delivered} delivered, ${s.messages.length - delivered} pending`;
+}
+
 function sharedState(id, now) {
   let s = readState(id);
   if (!s || (!isPending(s) && s.status !== "lost") || !ownerGone(s, now)) return s;
@@ -2317,11 +2352,14 @@ function progress(s) {
   const files = s.files?.length ? `, ${s.files.length} file(s) edited` : "";
   const retry = s.retry ? `, provider retrying (${s.retry})` : "";
   const note = s.note ? `, NOTE: ${s.note}` : "";
-  return `${s.id} still ${since}${quiet}${tool}${flight}${files}${retry}${note} (limit ${s.timeoutMs / 1000}s, idle ${s.idleMs / 1000}s, ${(s.toolIdleMs || s.idleMs) / 1000}s with a tool in flight)`;
+  const messages = messageProgress(s);
+  return `${s.id} still ${since}${quiet}${tool}${flight}${files}${retry}${note}${messages ? `, ${messages}` : ""} (limit ${s.timeoutMs / 1000}s, idle ${s.idleMs / 1000}s, ${(s.toolIdleMs || s.idleMs) / 1000}s with a tool in flight)`;
 }
 // The same in a few words, for the progress message of a waiting call.
-const progressShort = (s) =>
-  `${s.id} ${s.status === "queued" ? "queued" : `running ${secs(Date.now() - (s.running || s.started))}`}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}`;
+const progressShort = (s) => {
+  const messages = messageProgress(s);
+  return `${s.id} ${s.status === "queued" ? "queued" : `running ${secs(Date.now() - (s.running || s.started))}`}${messages ? `, ${messages}` : ""}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}`;
+};
 const NO_NOTICE = "Call `result` again to keep waiting (one call, no status message in between).";
 function progressOne(s) {
   return `${progress(s)}. ${NO_NOTICE}`;
@@ -2368,9 +2406,10 @@ export function listLine(s, queued, now = Date.now()) {
     return `${head} · queued ${secs(now - s.started)}, place ${peers.indexOf(s) + 1}/${peers.length} waiting for ${poolName(s.waitPool)}`;
   }
   const flight = s.inFlight ? ` · in flight: ${s.inFlight.label} for ${secs(now - s.inFlight.since)}` : "";
+  const messages = messageProgress(s);
   return (
     `${head} · running ${secs(now - (s.running || s.started))} · last tool ${s.lastTool || "(none)"} · last output ${secs(now - (s.lastEvent || s.started))} ago` +
-    `${flight}${s.session ? ` · session ${s.session}` : ""}${s.profileNote ? ` · ${s.profileNote}` : ""}`
+    `${flight}${s.session ? ` · session ${s.session}` : ""}${s.profileNote ? ` · ${s.profileNote}` : ""}${messages ? ` · ${messages}` : ""}`
   );
 }
 
@@ -2709,7 +2748,7 @@ async function handle(msg) {
     // first run in this folder: wait (bounded) for the live list; otherwise the cache answers at once
     if (!catalog && refreshing) await Promise.race([refreshing, new Promise((r) => setTimeout(r, 10000))]);
     const run = buildTool();
-    return out({ jsonrpc: "2.0", id, result: { tools: [modern && offersTasks(params) ? { ...run, description: taskDescription(run.description) } : run, resultTool(), CANCEL_TOOL, LIST_TOOL] } });
+    return out({ jsonrpc: "2.0", id, result: { tools: [modern && offersTasks(params) ? { ...run, description: taskDescription(run.description) } : run, resultTool(), MESSAGE_TOOL, CANCEL_TOOL, LIST_TOOL] } });
   }
   if (method === "tools/call") {
     const reply = (text, isError = false) => out({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError } });
@@ -2793,6 +2832,7 @@ ${TASK_WAIT}` : progressOne(s));
       lines.push(left ? `${left} still running. ${asTask ? TASK_WAIT : NO_NOTICE}` : "All done.");
       return reply([...parts, lines.join("\n")].join("\n\n"));
     }
+    if (params?.name === MESSAGE_TOOL.name) return reply(...(await messageJob(a.job, a.text)));
     if (params?.name === CANCEL_TOOL.name) return reply(...(await cancelJob(fullId(a.job))));
     if (params?.name === LIST_TOOL.name) return reply(await listText());
     return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool ${params?.name}` } });

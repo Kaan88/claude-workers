@@ -28,12 +28,13 @@ and offer them as workers. See the [Windows app guide](windows-app.md) for setup
 
 ## Tools
 
-Claude sees them as `mcp__workers__run`, `mcp__workers__result`, `mcp__workers__cancel` and `mcp__workers__list`.
+Claude sees them as `mcp__workers__run`, `mcp__workers__result`, `mcp__workers__message`, `mcp__workers__cancel` and `mcp__workers__list`.
 
 | Tool | What it does |
 |---|---|
 | `run` | Starts a job on a worker and returns **at once** with a job id (`job_k3x_2`). Inputs: `prompt`, `label` (optional: a short name shown in the task list; it becomes the tail of the job id, `job_k3x_2-card-fixes`, and the job still answers to `job_k3x_2`), `worker` (one of the listed names; the default worker when left out), `directory`, `allow_edits`, `session`, `effort` (one of that worker's model's levels), `files`, `timeout_seconds`, `idle_seconds`, `tool_idle_seconds`. |
 | `result` | `{ job }` or `{ jobs: [...] }`, plus `wait_seconds?`. **One call waits** for the job, or for **any** of the jobs (50 seconds by default, see "Waiting"), then returns each finished reply (ending in `session: ses_…`) and one progress line per job still running (elapsed time, last output, last tool, the tool call in flight, files edited, why it is queued). With `jobs`, each reply is returned once; call again only while it says jobs are still running. |
+| `message` | `{ job, text }`. Sends a follow-up user instruction to a running job if its transport supports it. The call reports transport confirmation. Read the agent's reply with `result`. `result` progress and `list` show pending and delivered message counts. |
 | `cancel` | `{ job }`. Stops a queued or running job from **any** session. For a lost job, the bridge can still stop the child process tree if its PID and recorded creation time match. A lost job with a reused PID or missing creation time stays marked lost. Cancellation can also interrupt an OpenCode session that the job left busy. The reply's `resume:` line reports whether the session is idle or still busy. Edits stay on disk and the session can be continued. |
 | `list` | No input. Shows workers, the wait limit, queued and running jobs from all sessions, pool holders, and OpenCode sessions left busy by ended jobs. Each active job shows its id, state, model, owner, timing, last tool and output, in-flight tool call, or queue position as applicable. Jobs whose bridge exited appear under **Lost jobs** and use no queue or pool places. |
 

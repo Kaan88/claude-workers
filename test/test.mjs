@@ -279,17 +279,27 @@ const apiLog = () => (existsSync(join(fakeDir, "api.log")) ? readFileSync(join(f
 const strays = [];
 
 const one = new Server("state-one");
-await test("initialize and tools/list: four tools, each description under Claude Code's 2048-character cut", async () => {
+await test("initialize and tools/list: five tools, each description under Claude Code's 2048-character cut", async () => {
   const init = await one.start();
   assert.equal(init.serverInfo.name, "claude-workers");
   const tools = (await one.rpc("tools/list", {})).result.tools;
-  assert.deepEqual(tools.map((t) => t.name), ["run", "result", "cancel", "list"]);
+  assert.deepEqual(tools.map((t) => t.name), ["run", "result", "message", "cancel", "list"]);
+  assert.deepEqual(tools[2].inputSchema.required, ["job", "text"]);
   for (const t of tools) {
     assert.ok(t.description.length < 2048, `${t.name}: ${t.description.length} characters`);
     console.log(`     ${t.name}: description ${t.description.length} characters`);
   }
   assert.ok(tools[0].inputSchema.properties.tool_idle_seconds);
   assert.match(tools[0].inputSchema.properties.model.description, /fake: \[low,high\] model/);
+});
+
+await test("message rejects empty input and unknown jobs", async () => {
+  const empty = await one.call("message", { job: "job_unknown_1", text: "   " });
+  assert.equal(empty.isError, true);
+  assert.match(empty.text, /non-empty/);
+  const unknown = await one.call("message", { job: "job_unknown_1", text: "follow up" });
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.text, /Unknown job/);
 });
 
 await test("a job runs, and its reply ends with session and one stats line", async () => {
