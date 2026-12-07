@@ -302,6 +302,35 @@ await test("message rejects empty input and unknown jobs", async () => {
   assert.match(unknown.text, /Unknown job/);
 });
 
+await test("OpenCode messages are admitted and tracked from either bridge without launching another run", async () => {
+  const dir = join(root, "steer-fake");
+  const env = { FAKE_DIR: dir, WORKERS_HOME: join(root, "steer-profile") };
+  const owner = new Server("steer-state", env);
+  const peer = new Server("steer-state", env);
+  try {
+    const job = await owner.run({ prompt: "FAKE:steer:4500" });
+    await until("the job session", () => {
+      const file = join(owner.env.WORKERS_STATE_DIR, `${job}.json`);
+      return existsSync(file) && JSON.parse(readFileSync(file, "utf8")).session;
+    });
+    assert.deepEqual(await owner.call("message", { job, text: "ONE" }), { text: "admitted", isError: false });
+    assert.deepEqual(await peer.call("message", { job, text: "TWO" }), { text: "admitted", isError: false });
+    assert.match((await peer.call("result", { job, wait_seconds: 0 })).text, /messages: 0 delivered, 2 pending/);
+    assert.match((await owner.call("list")).text, /messages: 0 delivered, 2 pending/);
+    const result = await peer.result(job);
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /^ONE\nTWO/);
+    assert.match(result.text, /messages: 2 delivered, 0 pending/);
+    assert.equal(readFileSync(join(dir, "run.log"), "utf8").trim().split("\n").length, 1);
+    const ended = await owner.call("message", { job, text: "too late" });
+    assert.equal(ended.isError, true);
+    assert.match(ended.text, /only running jobs/);
+  } finally {
+    owner.stop();
+    peer.stop();
+  }
+});
+
 await test("a job runs, and its reply ends with session and one stats line", async () => {
   const job = await one.run({ prompt: "FAKE:quick" });
   const r = await one.result(job);

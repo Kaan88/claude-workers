@@ -11,7 +11,7 @@
 // server starts (`opencode api model.list` / `agent.list`), cached per project folder, and written compactly
 // into the tool description; Claude is told (tools/list_changed) when a refresh changes them.
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort } from "./process-identity.mjs";
@@ -1762,7 +1762,8 @@ function finish(job, status, reply, ok = false) {
   if (s.status !== "running" && s.status !== "queued") return s;
   s.status = status;
   s.ok = ok;
-  s.reply = cap(reply, MAX_REPLY, s.log);
+  const messages = messageProgress(s);
+  s.reply = cap(messages ? `${reply}\n${messages}` : reply, MAX_REPLY, s.log);
   s.finished = Date.now();
   // the end of a job is what other instances wait for: when the file can't be replaced this instant (Windows, while
   // another process reads it), try again shortly instead of leaving it "running" on disk
@@ -2048,6 +2049,48 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       });
 
     let ended = false;
+    let ocSessionReady = false;
+    let checkingMessages;
+    const openCodeEndpoint = async () => lease?.svc || await rememberOwner();
+    const sessionPath = () => `/api/session/${encodeURIComponent(s.session)}`;
+    const checkOpenCodeMessages = () => {
+      const pending = s.messages?.filter((message) => !message.delivered);
+      if (!ocSessionReady || !pending?.length) return;
+      checkingMessages ??= (async () => {
+        const svc = await openCodeEndpoint();
+        if (!svc) return;
+        await Promise.all(pending.map(async (message) => {
+          try {
+            const { data } = await profile.api(svc, `${sessionPath()}/message/${message.id}`, { timeout: 2000 });
+            if (data?.type === "user" && data.id === message.id) message.delivered = true;
+          } catch {
+            // An admitted message is pending until the session transcript contains it.
+          }
+        }));
+        if (pending.some((message) => message.delivered)) saveState(s);
+      })().finally(() => { checkingMessages = undefined; });
+      return checkingMessages;
+    };
+    if (cli === "opencode" && s.serviceMode !== "standalone") {
+      job.sendMessage = async (text, id) => {
+        if (ended || !ocSessionReady || child.exitCode !== null || child.signalCode !== null)
+          throw Error("OpenCode has no running session for this job yet or the run just ended.");
+        const svc = await openCodeEndpoint();
+        if (!svc) throw Error("The job's OpenCode service identity is unavailable.");
+        const { data } = await profile.api(svc, "/api/session/active", { timeout: 4000 });
+        const active = Array.isArray(data) ? data.some((entry) => (entry?.sessionID || entry?.id || entry) === s.session) : Object.hasOwn(data || {}, s.session);
+        if (ended || !ocSessionReady || !active || child.exitCode !== null || child.signalCode !== null)
+          throw Error("The job's OpenCode session is no longer active.");
+        const messageId = `msg_${id}`;
+        const { data: admitted } = await profile.api(svc, `${sessionPath()}/prompt`, {
+          method: "POST", timeout: 6000, body: { id: messageId, text, delivery: "steer", resume: false },
+        });
+        if (admitted?.id !== messageId) throw Error("OpenCode did not confirm admission of the message.");
+        (s.messages ??= []).push({ id: messageId, delivered: false });
+        saveState(s);
+        return "admitted";
+      };
+    }
     // On close, send exactly one direct interrupt without entering admission.
     const interruptOnClose=async()=>{
       if (claude) return;
@@ -2137,6 +2180,10 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         saveState(s);
       }
       if (cancelAsked(s.id)) return end("cancelled", "stopped by `cancel` from another session");
+      if (job.sendMessage && cli === "opencode") {
+        void receiveMessageRequests(job);
+        void checkOpenCodeMessages();
+      }
       const verdict = idleVerdict({ quietMs, idleMs: s.idleMs, toolIdleMs: s.toolIdleMs, flight });
       // the first answer about this silence is due within seconds: decide with it
       if (verdict.expired && !(probe.busy && probe.answered !== s.lastEvent)) end("timeout", idleReason({ limitMs: verdict.limitMs, flight, now }));
@@ -2145,6 +2192,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     // After the service dropped the job's connection: wait for it to be back, make sure the old run is not still
     // going there, then go on in the same session. The wall-clock limit keeps counting from the first start.
     const resume = async () => {
+      ocSessionReady = false;
       s.resumed = (s.resumed || 0) + 1;
       s.note = `OpenCode's service dropped this job's connection ${s.resumed === 1 ? "once" : `${s.resumed} times`}; it went on in the same session each time`;
       if (!log.writableEnded) log.write(`${JSON.stringify({ type: "bridge", note: "connection to the service lost; resuming the session", errors: acc.errors.slice(-2) })}\n`);
@@ -2173,7 +2221,9 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         if (busy===null || (busy && (await stopSession(s.session,target)).busy!==false))
           throw Error("Previous run could not be confirmed idle.");
         if (ended) return;
+        if (!lease) personal = undefined;
         child = start(ocArgs(s.session, []));
+        rememberOwner();
       } catch (e) {
         acc.errors.push(`spawn failed: ${e.message}`);
         return end("failed", "could not start opencode again after its service dropped the connection");
@@ -2198,7 +2248,9 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       for (const line of lines) {
         if (!line.trim().startsWith("{")) continue;
         try {
-          take(job, acc, JSON.parse(line));
+          const event = JSON.parse(line);
+          take(job, acc, event);
+          if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
           if (s.session) rememberOwner();
           if (s.session) lease?.track(s.session);
         } catch {
@@ -2215,9 +2267,11 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       acc.errors.push(`spawn failed: ${e.message}`);
       end("failed", `could not start ${cli} (${exe})`);
     });
-    child.on("close", (code) => {
+    child.on("close", async (code) => {
       if (ended) return;
       try {
+        if (cli === "opencode") await checkOpenCodeMessages();
+        if (ended) return;
         closed(code);
       } catch (e) {
         // nothing a CLI printed may end the server: the job fails, with what was read, and the log has the rest
@@ -2292,13 +2346,88 @@ async function messageJob(id, text) {
   const { state, job } = target;
   if (state.status !== "running") return [`${state.id} is ${state.status}; only running jobs receive messages.`, true];
   if (state.serviceMode === "standalone") return [`${state.id} is a standalone OpenCode job; it has no shared session endpoint.`, true];
-  if (!job) return [`${state.id} is owned by another bridge instance and cannot be messaged from this one.`, true];
+  const requestId = randomUUID();
+  if (!job) {
+    if (state.serviceMode === "owner" || state.serviceMode === "worker") return relayMessage(state, text, requestId);
+    return [`${state.id} is owned by another bridge instance and cannot be messaged from this one.`, true];
+  }
   if (!job.sendMessage) return [`${state.id} has no available message transport.`, true];
   try {
-    return [await job.sendMessage(text)];
+    return [await job.sendMessage(text, requestId)];
   } catch (err) {
     return [`${state.id}: ${err.message}`, true];
   }
+}
+
+// The bridge that launched an OpenCode job holds the verified service lease. Other bridges pass it a
+// short-lived request through the shared state directory, without copying the service credentials.
+const MESSAGE_RELAY_MS = 15000;
+const messageFile = (id, request) => join(STATE_DIR, `${id}.${request}.message`);
+function readMessageRequest(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+}
+
+async function relayMessage(state, text, requestId) {
+  const file = messageFile(state.id, requestId);
+  const deadline = Date.now() + MESSAGE_RELAY_MS;
+  try {
+    profile.atomic(file, { instance: state.instance, deadline, text });
+  } catch {
+    return [`${state.id}: could not reach its owner through the shared state directory.`, true];
+  }
+  try {
+    while (Date.now() < deadline) {
+      const reply = readMessageRequest(file)?.reply;
+      if (Array.isArray(reply)) return reply;
+      const now = current(state.id)?.state;
+      if (!now || now.status !== "running" || now.instance !== state.instance)
+        return [`${state.id} stopped running before its owner confirmed the message.`, true];
+      await sleep(100);
+    }
+    return [`${state.id}: its owner did not confirm the message before the deadline.`, true];
+  } finally {
+    try { unlinkSync(file); } catch { /* already removed */ }
+  }
+}
+
+async function receiveMessageRequests(job) {
+  if (job.receivingMessages) return;
+  job.receivingMessages = true;
+  const { state } = job;
+  try {
+    for (const name of readdirSync(STATE_DIR)) {
+      if (!name.startsWith(`${state.id}.`) || !name.endsWith(".message")) continue;
+      const requestId = name.slice(state.id.length + 1, -8);
+      if (!/^[0-9a-f-]{36}$/.test(requestId)) continue;
+      const file = messageFile(state.id, requestId);
+      const request = readMessageRequest(file);
+      if (request?.instance !== INSTANCE || request.deadline <= Date.now() || typeof request.text !== "string" || !request.text.trim()) continue;
+      let reply;
+      try {
+        if (state.status !== "running") throw Error("The job has ended.");
+        reply = [await job.sendMessage(request.text, requestId)];
+      } catch (err) {
+        reply = [`${state.id}: ${err.message}`, true];
+      }
+      if (Date.now() < request.deadline && existsSync(file)) profile.atomic(file, { reply });
+    }
+  } catch {
+    // The shared directory is best effort; the caller will see a refusal if its owner cannot reply.
+  } finally {
+    job.receivingMessages = false;
+  }
+}
+
+function pruneMessageRequests() {
+  try {
+    for (const name of readdirSync(STATE_DIR)) {
+      if (!/^job_[a-z0-9]+_\d+(?:-[a-z0-9-]+)?\.[0-9a-f-]{36}\.message$/.test(name)) continue;
+      const file = join(STATE_DIR, name);
+      try {
+        if (Date.now() - statSync(file).mtimeMs > MESSAGE_RELAY_MS * 2) unlinkSync(file);
+      } catch { /* already removed */ }
+    }
+  } catch { /* no state directory */ }
 }
 
 function messageProgress(s) {
@@ -2885,7 +3014,7 @@ if (process.env.WORKERS_NO_MAIN !== "1") {
     sweepLost();
     pruneFiles();
   }, 5000).unref();
-  setInterval(sweepLost, MIN).unref();
+  setInterval(() => { sweepLost(); pruneMessageRequests(); }, MIN).unref();
   // the worker list is the tool's description: tell the client when the user changes it
   for (const file of [WORKERS_FILE, LEGACY_WORKERS_FILE])
     watchFile(file, { interval: 3000, persistent: false }, () => {

@@ -40,6 +40,11 @@ Claude sees them as `mcp__workers__run`, `mcp__workers__result`, `mcp__workers__
 
 Since bridge 4.1.2, lost status is saved for `result` and `cancel`. The bridge checks for lost jobs on startup, while running, and during job lookups. Lost state records expire 24 hours after their last update by the owner.
 
+For OpenCode, `message` works across bridge instances sharing the state directory. The owner sends the text to
+the job's verified service with `delivery: "steer"` and `resume: false`. `admitted` means the service stored it
+in the session inbox. OpenCode normally reads it at the next model step after current tools finish. If the session
+goes idle before pickup, the message can remain pending for its next run. Private standalone jobs refuse messages.
+
 ### Workers
 
 Use the [configuration guide](configuration.md) to add, list, or test workers in a terminal and look up every field.

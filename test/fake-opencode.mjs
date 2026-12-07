@@ -244,6 +244,23 @@ async function main() {
         }
         const one = path.match(/^\/api\/session\/(ses_fake\d+)$/);
         if (one && req.method === "GET") return operation("session.get", {sessionID:one[1]}, send);
+        const prompt = path.match(/^\/api\/session\/(ses_fake\d+)\/prompt$/);
+        if (prompt && req.method === "POST") {
+          let body = "";
+          for await (const chunk of req) body += chunk;
+          const data = JSON.parse(body);
+          if (data.delivery !== "steer" || data.resume !== false || !/^msg_[\da-f-]{36}$/.test(data.id) ||
+              !belongs(join(dir, "active", prompt[1]))) return res.writeHead(400).end();
+          const inbox = join(dir, "active", `${prompt[1]}.inbox`);
+          mkdirSync(inbox, { recursive: true });
+          if (!existsSync(join(inbox, data.id))) writeFileSync(join(inbox, data.id), JSON.stringify(data));
+          return send({ data });
+        }
+        const message = path.match(/^\/api\/session\/(ses_fake\d+)\/message\/(msg_[\da-f-]+)$/);
+        if (message && req.method === "GET") {
+          const file = join(dir, "known", `${message[1]}.${message[2]}`);
+          return existsSync(file) ? send({ data: readJson(file) }) : res.writeHead(404).end();
+        }
         if (existsSync(join(dir,"interrupt-hangs")) && path.endsWith("/interrupt")) return;
         const match = path.match(/^\/api\/session\/(ses_fake\d+)\/(interrupt|message)$/);
         if (match) return operation(match[2] === "interrupt" ? "session.interrupt" : "session.message.list", {sessionID:match[1]}, send);
@@ -325,6 +342,14 @@ async function main() {
   if (kind === "hang") {
     await sleep(Number(arg));
     return finishStep("woke up");
+  }
+  if (kind === "steer") {
+    await sleep(Number(arg));
+    const inbox = join(dir, "active", `${ses}.inbox`);
+    const messages = existsSync(inbox) ? readdirSync(inbox).map((id) => readJson(join(inbox, id))) : [];
+    for (const { id, text } of messages) writeFileSync(join(dir, "known", `${ses}.${id}`), JSON.stringify({ id, text, type: "user" }));
+    await sleep(1800);
+    return finishStep(messages.map(({ text }) => text).sort().join("\n") || "no steering");
   }
   if (kind === "tool" || kind === "unknown") {
     writeFileSync(toolFile, JSON.stringify({ name: "shell", input: { command }, created: Date.now(), fail: kind === "unknown" }));
