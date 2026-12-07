@@ -49,6 +49,10 @@ For Claude Code, `written` means the worker's streaming input pipe accepted the 
 the current tool calls finish, or in the next turn if the current one ends first. `result` marks messages delivered
 when Claude reports their UUIDs, which can be several in one result.
 
+For all three runtimes, a bridge that shares the state directory can relay messages to the running job's owner.
+The owner uses its own transport and returns that transport's confirmation. An older bridge or a job that is no
+longer reachable cannot confirm the message. A relay timeout does not establish whether the worker received it.
+
 ### Workers
 
 Use the [configuration guide](configuration.md) to add, list, or test workers in a terminal and look up every field.

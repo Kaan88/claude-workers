@@ -2259,6 +2259,10 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         return "admitted";
       };
     }
+    if (job.sendMessage) {
+      s.messageRelay = true;
+      saveState(s);
+    }
     // On close, send exactly one direct interrupt without entering admission.
     const interruptOnClose=async()=>{
       if (claude) return;
@@ -2349,10 +2353,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         saveState(s);
       }
       if (cancelAsked(s.id)) return end("cancelled", "stopped by `cancel` from another session");
-      if (job.sendMessage && cli === "opencode") {
-        void receiveMessageRequests(job);
-        void checkOpenCodeMessages();
-      }
+      if (job.sendMessage) void receiveMessageRequests(job);
+      if (cli === "opencode") void checkOpenCodeMessages();
       const verdict = idleVerdict({ quietMs, idleMs: s.idleMs, toolIdleMs: s.toolIdleMs, flight });
       // the first answer about this silence is due within seconds: decide with it
       if (verdict.expired && !(probe.busy && probe.answered !== s.lastEvent)) end("timeout", idleReason({ limitMs: verdict.limitMs, flight, now }));
@@ -2543,7 +2545,7 @@ async function messageJob(id, text) {
   if (state.serviceMode === "standalone") return [`${state.id} is a standalone OpenCode job; it has no shared session endpoint.`, true];
   const requestId = randomUUID();
   if (!job) {
-    if (state.serviceMode === "owner" || state.serviceMode === "worker") return relayMessage(state, text, requestId);
+    if (state.messageRelay) return relayMessage(state, text, requestId);
     return [`${state.id} is owned by another bridge instance and cannot be messaged from this one.`, true];
   }
   if (!job.sendMessage) return [`${state.id} has no available message transport.`, true];
@@ -2554,8 +2556,8 @@ async function messageJob(id, text) {
   }
 }
 
-// The bridge that launched an OpenCode job holds the verified service lease. Other bridges pass it a
-// short-lived request through the shared state directory, without copying the service credentials.
+// The owner holds the child's input pipe or the verified OpenCode service identity. Other bridges
+// pass the owner a short-lived request through the shared state directory.
 const MESSAGE_RELAY_MS = 15000;
 const messageFile = (id, request) => join(STATE_DIR, `${id}.${request}.message`);
 function readMessageRequest(file) {

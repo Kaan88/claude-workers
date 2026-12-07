@@ -340,10 +340,12 @@ await test("Claude keeps input open across results, correlates steering UUIDs, a
   writeFileSync(file, JSON.stringify({ default: "cc", workers: { cc: { runs: "claude", model: "sonnet", effort: "low" } } }));
   const env = { FAKE_DIR: dir, WORKERS_HOME: join(root, "claude-steer-profile"), WORKERS_ALLOW_ANY: "", WORKERS_FILE: file, WORKERS_CLAUDE: "1", CLAUDE_EXE: exe, FAKE_CLAUDE_NODE: exe };
   const owner = new Server("claude-steer-state", env);
+  const peer = new Server("claude-steer-state", env);
   try {
     const job = await owner.run({ prompt: "FAKE:steer" });
     await until("Claude's tool call", async () => /last tool Bash/.test((await owner.call("result", { job, wait_seconds: 0 })).text));
-    for (const text of ["STEERED", "CONFIRMED"]) assert.deepEqual(await owner.call("message", { job, text }), { text: "written", isError: false });
+    assert.deepEqual(await peer.call("message", { job, text: "STEERED" }), { text: "written", isError: false });
+    assert.deepEqual(await owner.call("message", { job, text: "CONFIRMED" }), { text: "written", isError: false });
     assert.match((await owner.call("result", { job, wait_seconds: 0 })).text, /messages: 0 delivered, 2 pending/);
     const final = await owner.result(job);
     assert.equal(final.isError, false, final.text);
@@ -365,6 +367,7 @@ await test("Claude keeps input open across results, correlates steering UUIDs, a
     assert.equal(records[3].argv[records[3].argv.indexOf("--resume") + 1], session);
   } finally {
     owner.stop();
+    peer.stop();
   }
 });
 
@@ -922,6 +925,18 @@ await test("Codex steers the active turn and refuses interactive approval reques
   assert.match(final.text, /messages: 1 delivered, 0 pending/);
   const approval = await cx.result(await cx.run({ prompt: "FAKE:approval", worker: "cx", allow_edits: true }));
   assert.match(approval.text, /^APPROVAL REFUSED\n/);
+});
+await test("a second bridge relays a Codex message to the process that owns the turn", async () => {
+  const peer = new Server("state-codex", { WORKERS_HOME: cx.env.WORKERS_HOME });
+  try {
+    const job = await cx.run({ prompt: "FAKE:steer", worker: "cx" });
+    await until("the live Codex command", async () => /last tool shell/.test((await cx.call("result", { job, wait_seconds: 0 })).text));
+    assert.deepEqual(await peer.call("message", { job, text: "RELAYED" }), { text: "accepted for turn", isError: false });
+    assert.match((await peer.result(job)).text, /^RELAYED\n/);
+    assert.equal(readdirSync(cx.env.WORKERS_STATE_DIR).some((name) => name.endsWith(".message")), false);
+  } finally {
+    peer.stop();
+  }
 });
 await test("a CLI that exits before it has read its prompt, or prints what is no event, fails its job and nothing else", async () => {
   // larger than a pipe holds: the write is still going when the process is gone
