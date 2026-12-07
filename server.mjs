@@ -3021,6 +3021,8 @@ async function cancelJob(id) {
   return [`${id} already ${s.status}${left ? `\n${left}` : ""}`];
 }
 
+const STEER_HINT = "To change or add to what a running job is doing, send it a follow-up with `message { job, text }` instead of cancelling it; the worker sees it after its current step, and its answer comes back in the job's result.";
+
 // Shown in the client's system prompt even while the tools are deferred. Claude Code's own background tasks
 // (run_in_background, background subagents) notify the session when they end; these jobs never do, and a session
 // that treats them that way waits for nothing or polls now and then with sleep, Monitor or wakeups.
@@ -3028,7 +3030,7 @@ const SERVER_INSTRUCTIONS =
   "`run` hands a task to one of the user's workers (listed in its `worker` parameter; nothing else can be run) and returns a job id at once. " +
   "Wait with `result`, one call that holds every job id: it waits as long as this client allows and returns when a job ends. " +
   "While it comes back with jobs still running, call it again right away, with no status message in between. Never wait any other way: " +
-  "no sleep, Monitor, ScheduleWakeup, cron, background shell loop or subagent, and do not end the turn while a job you need is running.";
+  "no sleep, Monitor, ScheduleWakeup, cron, background shell loop or subagent, and do not end the turn while a job you need is running. " + STEER_HINT;
 
 // A client that is gone (its pipe closed) must not end the server by an exception: the write fails, and stdin's
 // end, or the error on stdout, starts the shutdown that stops the jobs.
@@ -3043,7 +3045,7 @@ const send = (msg) => {
 // What this client offers, kept for `list` and in clients.jsonl: whether a client can take a long job as an
 // MCP task (the io.modelcontextprotocol/tasks extension) is known only from what it sends.
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
-const VERSION = "4.2.0";
+const VERSION = "4.2.1";
 
 // ---- MCP tasks (WORKERS_TASKS=1) ----
 // With protocol 2026-07-28 and the tasks extension a client takes a long job as a task: `run` returns at
@@ -3060,7 +3062,7 @@ const TASK_INSTRUCTIONS =
   "`run` hands a task to one of the user's workers (listed in its `worker` parameter; nothing else can be run). " +
   "It runs as a background task: the call returns at once and the job's reply is delivered to you when the job ends. " +
   "Start every job you need, then carry on with other work or end the turn. Do not wait for a job in any way: no `result` loop, " +
-  "sleep, Monitor, ScheduleWakeup or subagent. `result` with `wait_seconds: 0` only looks at what a job is doing.";
+  "sleep, Monitor, ScheduleWakeup or subagent. `result` with `wait_seconds: 0` only looks at what a job is doing. " + STEER_HINT;
 // The run tool's opening, which says how to wait, reworded for a client that takes the job as a task.
 // What a look at a running task job ends with, and how soon a second look gets only that.
 const TASK_WAIT = "Its reply is delivered to you when it ends. Do not look again: carry on with other work, or end the turn if nothing else is left.";
@@ -3236,7 +3238,7 @@ async function handle(msg) {
       const on = a._w ? ` on worker ${a._w.name} (${model})` : a.model || a.effort ? ` on ${model}` : "";
       if (modern && offersTasks(params))
         return out({ jsonrpc: "2.0", id, result: { resultType: "task", ...taskOf(s), statusMessage: `started ${job}${on}${waiting}; its reply is delivered when it ends` } });
-      return reply(`started ${job}${on}${waiting}, limit ${s.timeoutMs / 1000}s, idle ${s.idleMs / 1000}s. Wait for it with one call: result { job: "${job}" } (or several ids at once as \`jobs\`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply.`);
+      return reply(`started ${job}${on}${waiting}, limit ${s.timeoutMs / 1000}s, idle ${s.idleMs / 1000}s. Wait for it with one call: result { job: "${job}" } (or several ids at once as \`jobs\`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply. To steer it meanwhile: message { job: "${job}", text }.`);
     }
     if (params?.name === "result") {
       const ids = [...new Set([...(Array.isArray(a.jobs) ? a.jobs : []), ...(a.job ? [a.job] : [])].map((j) => fullId(String(j))))];

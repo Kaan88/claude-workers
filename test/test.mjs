@@ -837,7 +837,7 @@ await test("list names the workers and how long a wait may be", async () => {
 });
 await test("list names this session's ended jobs whose reply nobody collected", async () => {
   const started = (await listed.call("run", { prompt: "FAKE:quick" })).text;
-  assert.match(started, /Nothing wakes you when a job ends: do not end your turn before you have its reply\.$/);
+  assert.match(started, /Nothing wakes you when a job ends: do not end your turn before you have its reply\. To steer it meanwhile: message \{ job: "job_[a-z0-9_-]+", text \}\.$/);
   const job = /job_[a-z0-9]+_\d+(?:-[a-z0-9-]+)?/.exec(started)[0];
   let list = "";
   await until("the ended job is listed as not collected", async () => {
@@ -1191,7 +1191,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.2.0");
+  assert.equal((await t.start()).serverInfo.version, "4.2.1");
   t.stop();
 });
 
