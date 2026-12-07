@@ -31,6 +31,12 @@ if (process.env.FAKE_CLAUDE_NODE && !/^claude(\.exe)?$/i.test(basename(process.e
   childProcess.spawn = (file, args, options) => spawn(file, file === process.env.FAKE_CLAUDE_NODE ? ["--", ...args] : args, options);
   syncBuiltinESMExports();
 }
+if (process.env.FAKE_GH_TOKEN) {
+  const execFileSync = childProcess.execFileSync;
+  childProcess.execFileSync = (file, args, options) => file === "gh" && args.join(" ") === "auth token"
+    ? `${process.env.FAKE_GH_TOKEN}\n` : execFileSync(file, args, options);
+  syncBuiltinESMExports();
+}
 
 if (/^opencode(\.exe)?$/i.test(basename(process.execPath))) {
   await main();
@@ -71,109 +77,118 @@ if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
   process.exit(0);
 }
 
-// The same trick for the Codex CLI: a copy of Node named codex(.exe) answers `codex exec [resume <id>] - --json …`.
-//   FAKE:image   also "generates" an image: a file under CODEX_HOME/generated_images/<session>/
-//   FAKE:fail    the turn fails and the process exits 1
-//   FAKE:chatty  prints events without end, until it is killed
-//   FAKE:error   Codex's own `error` event (no sign-in) and exit 1, with no failed turn
-//   FAKE:nest    starts the bridge under itself, as an MCP entry of Codex's config would (with the few variables
-//                Codex hands an MCP server), asks it to run a job and gives that answer as its reply
-// and, told by the model's name since the prompt is not read then:
-//   -m exit-early   exits at once, before it has read its prompt
-//   -m garbage      prints events whose fields are not what they should be, and lines that are no events
-if (/^codex(\.exe)?$/i.test(basename(process.execPath))) {
-  const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+// Codex's fake implements the stdio app-server protocol for discovery and jobs.
+if (/^codex(\.exe)?$/i.test(basename(process.execPath))) await fakeCodex();
+
+async function fakeCodex() {
+  const out = (event) => process.stdout.write(JSON.stringify(event) + "\n");
   const argv = [basename(process.argv[1] || ""), ...process.argv.slice(2)];
-  if (argv[0] === "app-server") {
-    const { createInterface } = await import("node:readline");
-    for await (const line of createInterface({ input: process.stdin })) {
-      const { id, method, params } = JSON.parse(line);
-      if (method === "initialize") out({ id, result: {} });
-      if (method === "model/list") {
-        const model = params.cursor ? "gpt-page-two" : "gpt-test";
-        out({ id, result: {
-          data: [{ model, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
-          nextCursor: params.cursor ? null : "next",
-        } });
+  if (argv[0] !== "app-server" || argv.includes('model="exit-early"')) process.exit(1);
+  let threadId = randomUUID();
+  const turnId = randomUUID();
+  let threadSettings;
+  let resume = false;
+  let waitingForSteer = false;
+  let cancelled = false;
+  const item = (event, item) => out({ method: "item/" + event, params: { threadId, turnId, item } });
+  const turn = (event, status, error) => out({ method: "turn/" + event, params: { threadId, turn: { id: turnId, status, error } } });
+  const shell = { id: "item_2", type: "commandExecution", command: '"C:\\tools\\pwsh.exe" -Command \'git status\'' };
+  const answer = (text) => {
+    item("completed", { id: "item_4", type: "agentMessage", text });
+    out({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { last: { inputTokens: 100, outputTokens: 5, reasoningOutputTokens: 2 } } } });
+    turn("completed", "completed");
+  };
+  const nested = async () => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|WORKERS_STATE_DIR|WORKERS_FILE|WORKERS_HOME|OPENCODE_CONFIG_DIR)$/i.test(key)));
+    const srv = childProcess.spawn(process.env.FAKE_REAL_NODE, [process.env.FAKE_SERVER], { env, stdio: ["pipe", "pipe", "ignore"] });
+    const reader = createInterface({ input: srv.stdout });
+    srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex", version: "0" } } }) + "\n");
+    srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { prompt: "FAKE:quick" } } }) + "\n");
+    try {
+      for await (const line of reader) {
+        const message = JSON.parse(line);
+        if (message.id === 2) return message.result?.content?.[0]?.text || JSON.stringify(message);
       }
+      return "the nested server closed";
+    } finally { srv.stdin.end(); }
+  };
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params, error } = JSON.parse(line);
+    if (method === "initialize") {
+      if (argv.includes('model="garbage"')) {
+        process.stdout.write('{"thread":{"id":{"not":"an id"}}}\n{not json at all\n');
+        break;
+      }
+      out({ id, result: {} });
     }
-    process.exit(0);
-  }
-  if (argv.includes("exit-early")) process.exit(1);
-  let prompt = "";
-  for await (const d of process.stdin) prompt += d;
-  const id = argv[1] === "resume" ? argv[2] : randomUUID();
-  const secrets = Object.keys(process.env).filter((k) => /^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_)/i.test(k));
-  appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "" }) + "\n");
-  if (argv.includes("garbage")) {
-    process.stdout.write('{"type":"thread.started","thread_id":{"not":"an id"}}\n{not json at all\n\u0000\u0001binary\n');
-    out({ type: "item.completed", item: { id: 7, type: "agent_message", text: { nested: "object" } } });
-    out({ type: "item.started", item: { id: null, type: "mcp_tool_call", server: {}, tool: [] } });
-    out({ type: "item.completed", item: { type: "file_change", changes: "none" } });
-    out({ type: "item.completed", item: "a string" });
-    out({ type: "turn.completed", usage: "plenty" });
-    await new Promise((r) => process.stdout.write("", r));
-    process.exit(0);
-  }
-  if (prompt.includes("FAKE:chatty")) {
-    // never stops printing, also not while it is being killed
-    out({ type: "thread.started", thread_id: id });
-    for (let n = 0; ; n++) {
-      out({ type: "item.completed", item: { id: `item_${n}`, type: "command_execution", command: "echo " + "x".repeat(2000), exit_code: 0 } });
-      if (n % 20 === 0) await new Promise((r) => setImmediate(r));
+    if (method === "model/list") {
+      out({ id, result: {
+        data: [{ model: params.cursor ? "gpt-page-two" : "gpt-test", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+        nextCursor: params.cursor ? null : "next",
+      } });
     }
+    if (method === "thread/start" || method === "thread/resume") {
+      threadSettings = params;
+      resume = method === "thread/resume";
+      if (resume) threadId = params.threadId;
+      out({ id, result: { thread: { id: threadId } } });
+    }
+    if (method === "turn/start") {
+      const prompt = params.input[0].text;
+      const secrets = Object.keys(process.env).filter((key) => /^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_)/i.test(key));
+      const network = {
+        ghToken: !!process.env.FAKE_GH_TOKEN && process.env.GH_TOKEN === process.env.FAKE_GH_TOKEN,
+        git: [process.env.GIT_CONFIG_COUNT, process.env.GIT_CONFIG_KEY_0, process.env.GIT_CONFIG_VALUE_0, process.env.GIT_CONFIG_KEY_1, process.env.GIT_CONFIG_VALUE_1],
+      };
+      appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network }) + "\n");
+      out({ id, result: { turn: { id: turnId } } });
+      turn("started", "inProgress");
+      if (prompt.includes("FAKE:error")) {
+        out({ method: "error", params: { threadId, turnId, error: { message: "Not signed in. Run codex login." } } });
+        await new Promise((resolve) => process.stdout.write("", resolve));
+        process.exit(1);
+      }
+      if (prompt.includes("FAKE:nest")) { answer("NESTED SAID: " + await nested()); continue; }
+      item("completed", { id: "item_1", type: "agentMessage", text: "Looking." });
+      item("started", shell);
+      if (prompt.includes("FAKE:steer") || prompt.includes("FAKE:chatty")) { waitingForSteer = true; continue; }
+      item("completed", shell);
+      item("completed", { id: "item_3", type: "fileChange", changes: [{ path: "src/a.js", kind: "update" }] });
+      if (prompt.includes("FAKE:image")) {
+        const dir = join(process.env.CODEX_HOME, "generated_images", threadId);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "exec-1.png"), "png");
+      }
+      if (prompt.includes("FAKE:fail")) { turn("completed", "failed", { message: "model said no" }); continue; }
+      if (prompt.includes("FAKE:approval")) {
+        out({ id: "approval", method: "item/commandExecution/requestApproval", params: { threadId, turnId } });
+        continue;
+      }
+      answer(prompt.includes("Reply with exactly: PONG") ? "PONG" : "CODEX PONG");
+    }
+    if (method === "turn/steer") {
+      if (!waitingForSteer || params.threadId !== threadId || params.expectedTurnId !== turnId) {
+        out({ id, error: { message: "wrong turn" } });
+        continue;
+      }
+      out({ id, result: { turnId } });
+      setTimeout(() => {
+        if (cancelled) return;
+        item("completed", shell);
+        item("completed", { id: params.clientUserMessageId, type: "userMessage", content: params.input });
+        answer(params.input[0].text);
+      }, 800);
+    }
+    if (method === "turn/interrupt") {
+      if (params.threadId !== threadId || params.turnId !== turnId) throw Error("wrong interrupt target");
+      cancelled = true;
+      appendFileSync(join(process.env.FAKE_DIR, "codex.interrupt"), turnId + "\n");
+      out({ id, result: {} });
+      turn("completed", "interrupted");
+    }
+    if (id === "approval" && !method) answer(error ? "APPROVAL REFUSED" : "APPROVAL GRANTED");
   }
-  if (prompt.includes("FAKE:error")) {
-    out({ type: "error", message: "Not signed in. Run codex login." });
-    await new Promise((r) => process.stdout.write("", r));
-    process.exit(1);
-  }
-  if (prompt.includes("FAKE:nest")) {
-    const { spawn } = await import("node:child_process");
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|WORKERS_STATE_DIR|WORKERS_FILE|WORKERS_HOME|OPENCODE_CONFIG_DIR)$/i.test(k)));
-    const srv = spawn(process.env.FAKE_REAL_NODE, [process.env.FAKE_SERVER], { env, stdio: ["pipe", "pipe", "ignore"] });
-    const answer = await new Promise((done) => {
-      let buf = "";
-      srv.stdout.on("data", (d) => {
-        buf += d;
-        for (const line of buf.split("\n").slice(0, -1)) {
-          const m = JSON.parse(line);
-          if (m.id === 2) done(m.result?.content?.[0]?.text || JSON.stringify(m));
-        }
-        buf = buf.slice(buf.lastIndexOf("\n") + 1);
-      });
-      srv.on("close", () => done("the nested server closed"));
-      srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex", version: "0" } } }) + "\n");
-      srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { prompt: "FAKE:quick" } } }) + "\n");
-    });
-    srv.stdin.end();
-    out({ type: "thread.started", thread_id: id });
-    out({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: `NESTED SAID: ${answer}` } });
-    out({ type: "turn.completed", usage: {} });
-    await new Promise((r) => process.stdout.write("", r));
-    process.exit(0);
-  }
-  out({ type: "thread.started", thread_id: id });
-  out({ type: "item.completed", item: { id: "item_0", type: "error", message: "Codex is ignoring 1 unrecognized configuration setting." } });
-  out({ type: "turn.started" });
-  out({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: "Looking." } });
-  const command = '"C:\\\\tools\\\\pwsh.exe" -Command \'git status\'';
-  out({ type: "item.started", item: { id: "item_2", type: "command_execution", command, status: "in_progress" } });
-  out({ type: "item.completed", item: { id: "item_2", type: "command_execution", command, exit_code: 0, status: "completed" } });
-  out({ type: "item.completed", item: { id: "item_3", type: "file_change", changes: [{ path: "src/a.js", kind: "update" }], status: "completed" } });
-  if (prompt.includes("FAKE:image")) {
-    const dir = join(process.env.CODEX_HOME, "generated_images", id);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "exec-1.png"), "png");
-  }
-  if (prompt.includes("FAKE:fail")) {
-    out({ type: "turn.failed", error: { message: "model said no" } });
-    await new Promise((r) => process.stdout.write("", r));
-    process.exit(1);
-  }
-  out({ type: "item.completed", item: { id: "item_4", type: "agent_message", text: prompt.includes("Reply with exactly: PONG") ? "PONG" : "CODEX PONG" } });
-  out({ type: "turn.completed", usage: { input_tokens: 100, output_tokens: 5, reasoning_output_tokens: 2 } });
-  await new Promise((r) => process.stdout.write("", r));
+  await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(0);
 }
 

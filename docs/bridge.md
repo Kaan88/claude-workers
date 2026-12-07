@@ -289,8 +289,9 @@ A worker with `runs: "claude"` runs Claude Code's own CLI (`claude -p`) through 
 ## Codex workers
 
 Since **3.7.0** a worker with `runs: "codex"` runs OpenAI's [Codex CLI](https://developers.openai.com/codex/cli)
-(`codex exec --json`) through the same jobs: `result`, `cancel`, the shared limits, and `session`
-to continue (`codex exec resume`).
+(`codex app-server --listen stdio://`) through the same jobs: `result`, `cancel`, the shared limits, and `session`
+to continue (`thread/resume`). `message` sends `turn/steer` with the active turn id. `accepted for turn` means
+the server accepted the input for that turn. Delivery appears when Codex publishes the user message item.
 
 ```json
 "codex": { "runs": "codex", "model": "gpt-6.2-sol", "effort": "high", "description": "Second opinion; makes images." }

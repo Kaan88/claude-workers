@@ -168,7 +168,7 @@ test("the Codex picker follows model pages, and the test uses the named runtime"
   assert.match(await p.cli("test", "cx"), /cx answered PONG/);
   const entry = JSON.parse(readFileSync(join(p.fake, "codex.log"), "utf8").trim());
   assert.match(entry.argv.join(" "), /sandbox_mode="read-only"/);
-  assert.ok(entry.argv.includes("gpt-page-two"));
+  assert.equal(entry.threadSettings.model, "gpt-page-two");
   assert.match(entry.prompt, /Reply with exactly: PONG/);
   await p.cli("add", "broken", "--runs", "codex", "--model", "exit-early");
   await assert.rejects(p.cli("test", "broken"), { stderr: /codex exited 1/i });

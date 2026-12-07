@@ -1858,6 +1858,120 @@ function claudeInput(child, state, acc, ended) {
   };
 }
 
+function codexAppServer(child, job, acc, options, ended) {
+  const state = job.state;
+  const requests = new Map();
+  const steering = new Map();
+  let nextId = 0;
+  let threadId;
+  let turnId;
+  let completed = false;
+  let finishInterrupt;
+  const send = (frame) => new Promise((resolve, reject) =>
+    child.stdin.write(JSON.stringify(frame) + "\n", (err) => err ? reject(err) : resolve()));
+  const request = (method, params, timeout) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    const settle = (err, value) => {
+      clearTimeout(timer);
+      requests.delete(id);
+      if (err) reject(err); else resolve(value);
+    };
+    const timer = timeout && setTimeout(() => settle(Error(`Codex did not confirm ${method}.`)), timeout);
+    requests.set(id, settle);
+    void send({ id, method, params }).catch(settle);
+  });
+  const inputText = (text) => ({ type: "text", text, text_elements: [] });
+  return {
+    async start(text) {
+      await request("initialize", { clientInfo: { name: "claude-workers", version: VERSION } });
+      if (ended()) return;
+      await send({ method: "initialized" });
+      const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer } = options;
+      const settings = { cwd, model: model || undefined, sandbox, approvalPolicy, approvalsReviewer };
+      const { thread } = await request(session ? "thread/resume" : "thread/start", session ? { ...settings, threadId: session } : settings);
+      if (!str(thread?.id)) throw Error("Codex did not return a thread id.");
+      threadId = state.session = thread.id;
+      saveState(state);
+      if (ended()) return;
+      const { turn } = await request("turn/start", {
+        threadId, cwd, effort: effort || undefined,
+        input: [inputText(text), ...images.map((path) => ({ type: "localImage", path }))],
+      });
+      if (!str(turn?.id)) throw Error("Codex did not return a turn id.");
+      if (!completed) turnId = turn.id;
+    },
+    async steer(text, id) {
+      if (ended() || completed || !turnId) throw Error("Codex has no active turn for this job.");
+      const expectedTurnId = turnId;
+      const record = { id, delivered: false };
+      steering.set(id, record);
+      try {
+        const response = await request("turn/steer", { threadId, expectedTurnId, clientUserMessageId: id, input: [inputText(text)] }, 8000);
+        if (response?.turnId !== expectedTurnId) throw Error("Codex did not confirm the expected turn.");
+        (state.messages ??= []).push(record);
+        saveState(state);
+        return "accepted for turn";
+      } catch (err) {
+        steering.delete(id);
+        throw err;
+      }
+    },
+    async interrupt() {
+      if (!turnId || completed || !child.stdin.writable) return;
+      const stopped = new Promise((resolve) => { finishInterrupt = resolve; });
+      await Promise.race([request("turn/interrupt", { threadId, turnId }, 1500).then(() => stopped).catch(() => {}), sleep(1500)]);
+    },
+    close() {
+      for (const settle of requests.values()) settle(Error("Codex app-server closed the connection."));
+      finishInterrupt?.();
+    },
+    completed: () => completed,
+    onFrame(frame) {
+      const { id, method, params, result, error } = frame;
+      if (id !== undefined) {
+        if (method) {
+          // Match exec's headless behavior. Auto-review runs inside Codex before any client approval.
+          const response = method === "mcpServer/elicitation/request"
+            ? { id, result: { action: "cancel", content: null } }
+            : { id, error: { code: -32603, message: `${method} is unavailable in a headless worker.` } };
+          void send(response).catch(() => {});
+        } else requests.get(id)?.(error ? Error(str(error.message) || "Codex RPC failed.") : null, result);
+        return;
+      }
+      if (!params || (params.threadId && params.threadId !== threadId)) return;
+      if (method === "turn/started") {
+        turnId = str(params.turn?.id) || turnId;
+        absorbCodex(job, acc, { type: "turn.started" });
+      }
+      if (method === "item/started" || method === "item/completed") {
+        const item = params.item;
+        if (!item || (params.turnId && turnId && params.turnId !== turnId)) return;
+        if (method === "item/completed" && item.type === "userMessage") {
+          const message = steering.get(item.id);
+          if (message) { message.delivered = true; saveState(state); }
+        }
+        const types = { agentMessage: "agent_message", commandExecution: "command_execution", mcpToolCall: "mcp_tool_call", webSearch: "web_search", fileChange: "file_change" };
+        absorbCodex(job, acc, { type: method.replace("/", "."), item: { ...item, type: types[item.type] } });
+      }
+      if (method === "thread/tokenUsage/updated") {
+        const usage = params.tokenUsage?.last;
+        if (usage) {
+          acc.tokens = (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0);
+          acc.reasoning = Number(usage.reasoningOutputTokens) || 0;
+        }
+      }
+      if (method === "error") absorbCodex(job, acc, { type: "error", message: params.error?.message });
+      if (method === "turn/completed" && params.turn?.id && (!turnId || turnId === params.turn.id)) {
+        completed = true;
+        acc.flights.clear();
+        if (params.turn.status !== "completed") acc.errors.push(str(params.turn.error?.message) || `Codex turn ${params.turn.status}.`);
+        finishInterrupt?.();
+        child.stdin.end();
+      }
+    },
+  };
+}
+
 // Reads one Codex event (`codex exec --json`) into the job's running summary:
 // thread.started {thread_id}, item.started / item.completed {item: {id, type, …}}, turn.completed {usage},
 // turn.failed {error}, error {message}. The last agent_message is the reply. An item of type "error" is a notice
@@ -1970,27 +2084,21 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     let args;
     let netEnv = {};
     let ocArgs;
+    let codexOptions;
     if (codex) {
       exe = CODEX_EXE;
-      // headless, JSON events, the prompt on stdin. Settings go in as config overrides, which `exec resume` takes
-      // too: read-only jobs get the read-only sandbox; edit jobs may write in the working folder, and what needs
-      // more (the network, another folder) is put to Codex's automatic reviewer, since nobody is there to ask.
-      args = ["exec", ...(session ? ["resume", session] : []), "-", "--json", "--skip-git-repo-check"];
+      // Each job owns its stdio app-server. The app-server loads the same config and does not require a Git repo.
+      args = ["app-server", "--listen", "stdio://"];
       const set = (k, v) => args.push("-c", `${k}=${JSON.stringify(v)}`);
       // Codex's read-only sandbox has no network setting. A worker with "network": true runs its read-only jobs
       // in the write sandbox with network (the READ-ONLY prefix still tells it not to change files), so gh, git fetch and web lookups work.
       const net = allow_edits || worker?.network === true;
-      if (allow_edits) {
-        set("sandbox_mode", "workspace-write");
-        set("approval_policy", "on-request");
-        set("approvals_reviewer", "auto_review");
-      } else if (net) {
-        set("sandbox_mode", "workspace-write");
-        set("approval_policy", "never");
-      } else {
-        set("sandbox_mode", "read-only");
-        set("approval_policy", "never");
-      }
+      const sandbox = net ? "workspace-write" : "read-only";
+      const approvalPolicy = allow_edits ? "on-request" : "never";
+      const approvalsReviewer = allow_edits ? "auto_review" : undefined;
+      set("sandbox_mode", sandbox);
+      set("approval_policy", approvalPolicy);
+      if (approvalsReviewer) set("approvals_reviewer", approvalsReviewer);
       if (net) {
         set("sandbox_workspace_write.network_access", true);
         // Codex's Windows sandbox runs commands as its own user, which sees neither the gh sign-in nor Windows'
@@ -2001,13 +2109,14 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
           GIT_CONFIG_KEY_1: "credential.https://github.com.helper", GIT_CONFIG_VALUE_1: "!gh auth git-credential" };
         set("shell_environment_policy.ignore_default_excludes", true);
       }
-      if (codexModel(model)) args.push("-m", codexModel(model));
+      const selectedModel = codexModel(model);
+      if (selectedModel) set("model", selectedModel);
       if (effort) set("model_reasoning_effort", effort);
       const images = files.filter((f) => IMAGE_FILE.test(f));
       const others = files.filter((f) => !IMAGE_FILE.test(f));
       if (worker?.instructions && !session) prompt = `${worker.instructions}\n\n${prompt}`;
       if (others.length) prompt = `${prompt}\n\nFiles to read first:\n${others.join("\n")}`;
-      for (const f of images) args.push("-i", f); // variadic: keep them last
+      codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer };
     } else if (claude) {
       exe = CLAUDE_EXE;
       args = claudeArgs({ allow_edits, model, effort, session, instructions: worker?.instructions });
@@ -2106,6 +2215,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     let ended = false;
     const claudeStream = kind === "claude" ? claudeInput(child, s, acc, () => ended) : null;
     if (claudeStream) job.sendMessage = claudeStream.send;
+    const codexServer = codex ? codexAppServer(child, job, acc, { ...codexOptions, cwd }, () => ended) : null;
+    if (codexServer) job.sendMessage = codexServer.steer;
     let ocSessionReady = false;
     let checkingMessages;
     const openCodeEndpoint = async () => lease?.svc || await rememberOwner();
@@ -2163,6 +2274,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       ended = true;
       clearTimeout(wallTimer);
       clearInterval(idleTimer);
+      await codexServer?.interrupt();
       const childRunning = () => child.exitCode === null && child.signalCode === null;
       if (childRunning()) {
         await recordingBirth;
@@ -2307,7 +2419,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         if (!line.trim().startsWith("{")) continue;
         try {
           const event = JSON.parse(line);
-          take(job, acc, event);
+          if (codexServer) codexServer.onFrame(event);
+          else take(job, acc, event);
           claudeStream?.onFrame(event);
           if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
           if (s.session) rememberOwner();
@@ -2327,6 +2440,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       end("failed", `could not start ${cli} (${exe})`);
     });
     child.on("close", async (code) => {
+      codexServer?.close();
       if (ended) return;
       try {
         if (cli === "opencode") await checkOpenCodeMessages();
@@ -2344,7 +2458,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       if (pending.trim().startsWith("{")) {
         try {
           const event = JSON.parse(pending);
-          take(job, acc, event);
+          if (codexServer) codexServer.onFrame(event);
+          else take(job, acc, event);
           claudeStream?.onFrame(event);
         } catch {
           // ignore
@@ -2353,6 +2468,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       const text = clean(acc.final ?? acc.texts.join("\n\n"));
       if (acc.claudeError) acc.errors.push(acc.claudeError);
       if (claudeStream?.unsettled()) acc.errors.push("Claude Code closed before reporting a result for all follow-up messages.");
+      if (codexServer && !codexServer.completed() && !acc.errors.length)
+        acc.errors.push(s.retry || "Codex app-server closed before completing the turn.");
       // Codex reports what stopped it (no sign-in, an unknown model) as an `error` event and exits
       if (codex && code !== 0 && !acc.errors.length && s.retry) acc.errors.push(s.retry);
       const ok = code === 0 && !!text && !acc.errors.length;
@@ -2382,6 +2499,14 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     // a CLI that exits before it has read its prompt (a bad option, no sign-in) closes the pipe under the write:
     // without a listener that error would end this server and every job it runs. The exit itself is reported.
     child.stdin.on("error", () => {});
+    if (codexServer) {
+      void codexServer.start(text).catch((e) => {
+        if (ended || child.exitCode !== null) return;
+        acc.errors.push(`could not start the Codex turn: ${e.message}`);
+        void end("failed", "could not start the Codex turn");
+      });
+      return;
+    }
     if (claudeStream) {
       void claudeStream.start(text).catch((e) => {
         acc.errors.push(`could not send the prompt: ${e.message}`);

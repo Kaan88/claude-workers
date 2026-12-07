@@ -845,9 +845,9 @@ writeFileSync(
   }),
 );
 const codexHomeDir = join(root, "codex-home");
-const cx = new Server("state-codex", { WORKERS_ALLOW_ANY: "", WORKERS_FILE: codexFile, WORKERS_CODEX: "", CODEX_EXE: codexExe, CODEX_HOME: codexHomeDir, CLAUDE_CODE_SESSION_ID: "host", ANTHROPIC_API_KEY: "sk-ant-not-for-codex", WORKERS_PROVIDER_abc: "a provider key" });
+const cx = new Server("state-codex", { WORKERS_ALLOW_ANY: "", WORKERS_FILE: codexFile, WORKERS_CODEX: "", CODEX_EXE: codexExe, CODEX_HOME: codexHomeDir, CLAUDE_CODE_SESSION_ID: "host", ANTHROPIC_API_KEY: "sk-ant-not-for-codex", WORKERS_PROVIDER_abc: "a provider key", FAKE_GH_TOKEN: "fake-gh-token" });
 const codexCalls = () => readFileSync(join(fakeDir, "codex.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-await test("a Codex worker is listed, runs `codex exec` with its model and effort, and reports the images it generated", async () => {
+await test("a Codex worker is listed, uses app-server with its model and effort, and reports the images it generated", async () => {
   await cx.start("claude-code");
   const props = (await cx.rpc("tools/list", {})).result.tools[0].inputSchema.properties;
   assert.match(props.worker.description, /^cx \(Codex CLI on gpt-test, not the Claude plan, can generate images, effort high, can use the network and the user's GitHub sign-in \(push, post\) in edit jobs: say in the task when it must not\): Codex worker\.$/m);
@@ -862,9 +862,13 @@ await test("a Codex worker is listed, runs `codex exec` with its model and effor
   assert.match(r.text, /session: [0-9a-f-]{36} .* · 105 tok · reasoning 2 tok/);
   assert.match(r.text, /stats: 2 tool calls .* last tool apply_patch/);
   const call = codexCalls().at(-1);
-  assert.deepEqual(call.argv.slice(0, 4), ["exec", "-", "--json", "--skip-git-repo-check"]);
+  assert.deepEqual(call.argv.slice(0, 3), ["app-server", "--listen", "stdio://"]);
   const flags = call.argv.join(" ");
-  assert.ok(flags.endsWith(` -c sandbox_mode="workspace-write" -c approval_policy="on-request" -c approvals_reviewer="auto_review" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true -m gpt-test -c model_reasoning_effort="high" -i ${ref}`), flags);
+  assert.ok(flags.endsWith(' -c sandbox_mode="workspace-write" -c approval_policy="on-request" -c approvals_reviewer="auto_review" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true -c model="gpt-test" -c model_reasoning_effort="high"'), flags);
+  assert.deepEqual(call.threadSettings, { cwd: call.cwd, model: "gpt-test", sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" });
+  assert.equal(call.turn.cwd, call.cwd);
+  assert.equal(call.turn.effort, "high");
+  assert.deepEqual(call.turn.input[1], { type: "localImage", path: ref });
   assert.equal(call.prompt, `Be brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
   assert.deepEqual(call.claude, [], "the host session's CLAUDE_* variables and the keys of other providers are not passed on");
   assert.match(call.mark, /^job_[a-z0-9]+_\d+$/, "the worker's process carries the mark of its job");
@@ -872,21 +876,24 @@ await test("a Codex worker is listed, runs `codex exec` with its model and effor
 await test("a Codex worker with network: true runs its read-only jobs in the write sandbox with the network", async () => {
   await cx.result(await cx.run({ prompt: "look", worker: "cxnet" }));
   const call = codexCalls().at(-1);
-  assert.match(call.argv.join(" "), /^exec - --json --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true$/);
+  assert.match(call.argv.join(" "), /^app-server --listen stdio:\/\/ -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true$/);
   assert.match(call.prompt, /^READ-ONLY TASK: /);
+  assert.deepEqual(call.network, { ghToken: true, git: ["2", "http.sslBackend", "openssl", "credential.https://github.com.helper", "!gh auth git-credential"] });
 });
-await test("a read-only Codex job gets the read-only sandbox, and its session goes back to Codex with `exec resume`", async () => {
+await test("a read-only Codex job gets the read-only sandbox and resumes with the original thread id", async () => {
   const r = await cx.result(await cx.run({ prompt: "look", worker: "cxro" }));
   const ses = /session: ([0-9a-f-]{36})/.exec(r.text)[1];
   let call = codexCalls().at(-1);
-  assert.match(call.argv.join(" "), /^exec - --json --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never"$/);
+  assert.match(call.argv.join(" "), /^app-server --listen stdio:\/\/ -c sandbox_mode="read-only" -c approval_policy="never"$/);
+  assert.equal(call.network.ghToken, false);
   assert.match(call.prompt, /^READ-ONLY TASK: .*image tool is still allowed.*\n\nlook$/);
   assert.doesNotMatch(r.text, /images generated/);
   const again = await cx.call("run", { prompt: "more", session: ses });
   assert.match(again.text, /on worker cxro \(codex\/default\)/, again.text);
   await cx.result(started(again.text));
   call = codexCalls().at(-1);
-  assert.deepEqual(call.argv.slice(0, 4), ["exec", "resume", ses, "-"]);
+  assert.equal(call.resume, true);
+  assert.equal(call.threadSettings.threadId, ses);
   const refused = async (args, re) => {
     const x = await cx.call("run", { prompt: "x", ...args });
     assert.equal(x.isError, true, JSON.stringify(args));
@@ -900,16 +907,28 @@ await test("a read-only Codex job gets the read-only sandbox, and its session go
 });
 await test("a Codex turn that fails is a failed job with the error and the session", async () => {
   const r = await cx.result(await cx.run({ prompt: "FAKE:fail", worker: "cx" }));
-  assert.match(r.text, /^status: failed \(codex exited 1\)/);
+  assert.match(r.text, /^status: failed \(the agent reported errors\)/);
   assert.match(r.text, /errors: model said no/);
   assert.match(r.text, /resume: its process tree was killed/);
+});
+await test("Codex steers the active turn and refuses interactive approval requests", async () => {
+  const job = await cx.run({ prompt: "FAKE:steer", worker: "cx" });
+  await until("the live Codex command", async () => /last tool shell/.test((await cx.call("result", { job, wait_seconds: 0 })).text));
+  assert.deepEqual(await cx.call("message", { job, text: "STEERED" }), { text: "accepted for turn", isError: false });
+  assert.match((await cx.call("result", { job, wait_seconds: 0 })).text, /messages: 0 delivered, 1 pending/);
+  const final = await cx.result(job);
+  assert.equal(final.isError, false, final.text);
+  assert.match(final.text, /^STEERED\n/);
+  assert.match(final.text, /messages: 1 delivered, 0 pending/);
+  const approval = await cx.result(await cx.run({ prompt: "FAKE:approval", worker: "cx", allow_edits: true }));
+  assert.match(approval.text, /^APPROVAL REFUSED\n/);
 });
 await test("a CLI that exits before it has read its prompt, or prints what is no event, fails its job and nothing else", async () => {
   // larger than a pipe holds: the write is still going when the process is gone
   const early = await cx.result(await cx.run({ prompt: "x".repeat(3e6), worker: "early" }));
   assert.match(early.text, /^status: failed \(codex exited 1\)/);
   const garbage = await cx.result(await cx.run({ prompt: "anything", worker: "garbage" }));
-  assert.match(garbage.text, /^status: failed \(empty reply\)/, garbage.text);
+  assert.match(garbage.text, /^status: failed/, garbage.text);
   assert.match(garbage.text, /session: \(none\)/, "an id that is no text is no session");
   const signin = await cx.result(await cx.run({ prompt: "FAKE:error", worker: "cx" }));
   assert.match(signin.text, /^status: failed \(codex exited 1\)/);
@@ -918,6 +937,7 @@ await test("a CLI that exits before it has read its prompt, or prints what is no
   const chatty = await cx.run({ prompt: "FAKE:chatty", worker: "cx" });
   await until("it to print", async () => /last tool shell/.test((await cx.call("result", { job: chatty, wait_seconds: 0 })).text));
   assert.match((await cx.call("cancel", { job: chatty })).text, new RegExp(`^${chatty} stopped`));
+  assert.match(readFileSync(join(fakeDir, "codex.interrupt"), "utf8"), /^[0-9a-f-]{36}$/m);
   await sleep(300);
   // the server is still there, and so are lines that are JSON but no request
   for (const line of ["null", "[]", "5", '"text"', '{"jsonrpc":"2.0","id":4711}', "{ not json"]) cx.child.stdin.write(line + "\n");
@@ -946,10 +966,10 @@ await test("an argument that is not what its name says is refused before anythin
   mkdirSync(work, { recursive: true });
   await cx.result(await cx.run({ prompt: "look at it", worker: "cx", directory: work, files: ["--dangerously-bypass-approvals-and-sandbox.png"], allow_edits: "false", session: "" }));
   const call = codexCalls().at(-1);
-  assert.equal(call.argv.at(-1), join(work, "--dangerously-bypass-approvals-and-sandbox.png"));
-  assert.equal(call.argv.at(-2), "-i");
+  assert.deepEqual(call.turn.input[1], { type: "localImage", path: join(work, "--dangerously-bypass-approvals-and-sandbox.png") });
+  assert.equal(call.cwd, work);
   assert.match(call.argv.join(" "), /sandbox_mode="read-only"/, "the text false is not true");
-  assert.equal(call.argv[1], "-", "an empty session is none");
+  assert.equal(call.resume, false, "an empty session starts a new thread");
   // the rules themselves
   assert.equal(bridge.checkArgs({ prompt: "x" }), "");
   assert.equal(bridge.checkArgs({ prompt: " " }), "prompt is required (a string)");
