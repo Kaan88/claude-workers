@@ -43,11 +43,14 @@ Since bridge 4.1.2, lost status is saved for `result` and `cancel`. The bridge c
 For OpenCode, `message` works across bridge instances sharing the state directory. The owner sends the text to
 the job's verified service with `delivery: "steer"` and `resume: false`. `admitted` means the service stored it
 in the session inbox. OpenCode normally reads it at the next model step after current tools finish. If the session
-goes idle before pickup, the message can remain pending for its next run. Private standalone jobs refuse messages.
+goes idle before pickup, the bridge withdraws its pending messages. If cleanup cannot be verified, the bridge
+retries cleanup before starting another job on that session. Private standalone jobs refuse messages.
 
 For Claude Code, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
 the current tool calls finish, or in the next turn if the current one ends first. `result` marks messages delivered
-when Claude reports their UUIDs, which can be several in one result.
+when Claude reports their UUIDs, which can be several in one result. Separate turns produce separate answers in
+the job result. After a result, Claude gets a grace period for any queued turn to start. A follow-up with no
+receipt after that period is reported as unconfirmed.
 
 For all three runtimes, a bridge that shares the state directory can relay messages to the running job's owner.
 The owner uses its own transport and returns that transport's confirmation. An older bridge or a job that is no
@@ -293,7 +296,7 @@ A worker with `runs: "claude"` runs Claude Code's own CLI (`claude -p`) through 
 ## Codex workers
 
 Since **3.7.0** a worker with `runs: "codex"` runs OpenAI's [Codex CLI](https://developers.openai.com/codex/cli)
-(`codex app-server --listen stdio://`) through the same jobs: `result`, `cancel`, the shared limits, and `session`
+(`codex app-server` over stdio) through the same jobs: `result`, `cancel`, the shared limits, and `session`
 to continue (`thread/resume`). `message` sends `turn/steer` with the active turn id. `accepted for turn` means
 the server accepted the input for that turn. Delivery appears when Codex publishes the user message item.
 

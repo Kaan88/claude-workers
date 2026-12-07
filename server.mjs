@@ -14,7 +14,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
-import { alive, ancestors, birth, instanceAlive, matches, ownsPort } from "./process-identity.mjs";
+import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
 import { CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
@@ -302,7 +302,7 @@ function pruneFiles(now = Date.now()) {
         if (now - statSync(p).mtimeMs > KEEP_DAYS * 24 * 60 * MIN) {
           const s = readState(id);
           if (jobs.has(id) && isPending(jobs.get(id).state)) continue;
-          if (s && (!ownerGone(s) || isPending(s) || s.status === "lost")) continue;
+          if (s && (!ownerGone(s) || isPending(s) || s.status === "lost" || openCodePending(s).length)) continue;
           unlinkSync(p);
           n++;
         }
@@ -1780,7 +1780,10 @@ function absorbClaude(job, acc, ev) {
   if (ev.type === "assistant")
     for (const c of Array.isArray(ev.message?.content) ? ev.message.content : []) {
       if (!c || typeof c !== "object") continue;
-      if (c.type === "text" && str(c.text)) acc.texts.push(c.text);
+      if (c.type === "text" && str(c.text)) {
+        acc.texts.push(c.text);
+        (acc.claudeTurnTexts ??= []).push(c.text);
+      }
       if (c.type === "tool_use") {
         s.lastTool = String(c.name);
         acc.tools++;
@@ -1797,7 +1800,9 @@ function absorbClaude(job, acc, ev) {
   if (ev.type === "system" && ev.subtype === "api_retry") s.retry = `attempt ${ev.attempt}: ${String(ev.error || "").slice(0, 160)}`;
   else if (ev.type === "assistant") s.retry = "";
   if (ev.type === "result") {
-    if (typeof ev.result === "string") acc.final = ev.result;
+    const answer = str(ev.result) || acc.claudeTurnTexts?.join("\n\n");
+    if (answer) (acc.claudeAnswers ??= []).push(answer);
+    acc.claudeTurnTexts = [];
     acc.cost = Number(ev.total_cost_usd) || 0;
     acc.claudeError = ev.is_error ? String(str(ev.result) || str(ev.subtype) || "error").slice(0, 1000) : "";
   }
@@ -1808,10 +1813,22 @@ function claudeInput(child, state, acc, ended) {
   const pending = new Map();
   let hasResult = false;
   let closing = false;
+  let settleTimer;
   const closeWhenSettled = () => {
-    if (hasResult && !pending.size && !acc.background && !closing && !ended()) {
+    clearTimeout(settleTimer);
+    if (!hasResult || acc.background || acc.flights.size || closing || ended()) return;
+    if (!pending.size) {
       closing = true;
       child.stdin.end();
+    } else {
+      // An older CLI can omit UUIDs, and a hook can drop input without generating a result.
+      // Leave time for an already queued turn to start without treating a missing receipt as delivery.
+      settleTimer = setTimeout(() => {
+        for (const message of pending.values()) message.unconfirmed = true;
+        pending.clear();
+        saveState(state);
+        closeWhenSettled();
+      }, Math.min(15000, state.idleMs / 2)).unref();
     }
   };
   const write = async (text, id) => {
@@ -1834,6 +1851,7 @@ function claudeInput(child, state, acc, ended) {
       (state.messages ??= []).push(message);
       saveState(state);
     }
+    if (hasResult) closeWhenSettled();
     return "written";
   };
   return {
@@ -1842,23 +1860,28 @@ function claudeInput(child, state, acc, ended) {
     onFrame(event) {
       if (event.type === "result") {
         const answered = Array.isArray(event.user_message_uuids) ? event.user_message_uuids : [event.user_message_uuid];
-        if (!hasResult && !answered.some(Boolean)) pending.delete(initial);
+        if (!hasResult) pending.delete(initial);
         hasResult = true;
         for (const id of answered) {
-          const message = pending.get(id);
-          if (message) message.delivered = true;
+          const message = pending.get(id) ?? state.messages?.find((entry) => entry.id === id);
+          if (message) {
+            message.delivered = true;
+            delete message.unconfirmed;
+          }
           pending.delete(id);
         }
         saveState(state);
       }
-      if (event.type === "result" || (event.type === "system" && event.subtype === "background_tasks_changed"))
+      if (event.type === "result" || event.type === "assistant" || event.type === "user" || event.type === "stream_event" ||
+          (event.type === "system" && ["background_tasks_changed", "api_retry"].includes(event.subtype)))
         setImmediate(closeWhenSettled);
     },
+    close: () => clearTimeout(settleTimer),
     unsettled: () => [...pending.keys()].some((id) => id !== initial),
   };
 }
 
-function codexAppServer(child, job, acc, options, ended) {
+function codexAppServer(child, job, acc, options, ended, onCompleted) {
   const state = job.state;
   const requests = new Map();
   const steering = new Map();
@@ -1954,19 +1977,22 @@ function codexAppServer(child, job, acc, options, ended) {
         absorbCodex(job, acc, { type: method.replace("/", "."), item: { ...item, type: types[item.type] } });
       }
       if (method === "thread/tokenUsage/updated") {
-        const usage = params.tokenUsage?.last;
+        const usage = params.tokenUsage?.total ?? params.tokenUsage?.last;
         if (usage) {
           acc.tokens = (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0);
           acc.reasoning = Number(usage.reasoningOutputTokens) || 0;
         }
       }
       if (method === "error") absorbCodex(job, acc, { type: "error", message: params.error?.message });
-      if (method === "turn/completed" && params.turn?.id && (!turnId || turnId === params.turn.id)) {
+      if (method === "turn/completed" && !completed && params.turn?.id && (!turnId || turnId === params.turn.id)) {
         completed = true;
         acc.flights.clear();
         if (params.turn.status !== "completed") acc.errors.push(str(params.turn.error?.message) || `Codex turn ${params.turn.status}.`);
         finishInterrupt?.();
-        child.stdin.end();
+        if (!ended()) {
+          child.stdin.end();
+          onCompleted();
+        }
       }
     },
   };
@@ -2015,6 +2041,34 @@ export function absorbCodex(job, acc, ev) {
   if (ev.type === "turn.failed") acc.errors.push(String(ev.error?.message || "the turn failed").slice(0, 1000));
 }
 
+function openCodePending(state) {
+  return state.serviceMode && state.serviceMode !== "standalone"
+    ? (state.messages || []).filter((message) => !message.delivered && !message.withdrawn) : [];
+}
+
+async function withdrawOpenCodeMessages(state, svc) {
+  const pending = openCodePending(state);
+  if (!pending.length) return true;
+  if (!svc || !state.session) return false;
+  const path = `/api/session/${encodeURIComponent(state.session)}`;
+  await Promise.all(pending.map(async (message) => {
+    const id = encodeURIComponent(message.id);
+    try {
+      await profile.api(svc, `${path}/inbox/${id}`, { method: "DELETE", timeout: 3000 });
+      try {
+        const { data } = await profile.api(svc, `${path}/message/${id}`, { timeout: 2000 });
+        if (data?.type === "user" && data.id === message.id) message.delivered = true;
+      } catch (err) {
+        if (err.message === "Worker OpenCode API returned HTTP 404.") message.withdrawn = true;
+      }
+    } catch {
+      // Keep the record for a later cleanup before this session resumes.
+    }
+  }));
+  saveState(state);
+  return !openCodePending(state).length;
+}
+
 async function runAgent(job, args) {
   let lease;
   try {
@@ -2059,6 +2113,19 @@ async function runAgent(job, args) {
         if (entry?.id!==args.session) throw Error();
       } catch { return finish(job,"failed","Could not verify this session in the selected OpenCode database. Check the Workers Context setting or start a new session."); }
     }
+    if (viaOpencode && args.session) {
+      const previous = [...sharedStates(), ...[...jobs.values()].map((entry) => entry.state)]
+        .filter((state) => state.id !== job.state.id && state.session === args.session);
+      if (previous.some((state) => state.status === "running"))
+        return finish(job, "failed", "Another bridge job is already running this OpenCode session.");
+      const uncleared = previous.filter((state) => openCodePending(state).length);
+      if (uncleared.length) {
+        const svc = lease ? lease.svc : await ownerEndpoint();
+        const cleared = await Promise.all(uncleared.map((state) => withdrawOpenCodeMessages(state, svc)));
+        if (cleared.some((result) => !result))
+          return finish(job, "failed", "Could not clear an earlier job's undelivered OpenCode messages. This session was left idle.");
+      }
+    }
     if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
     return await runClient(job, args, lease);
   } catch (e) {
@@ -2088,7 +2155,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     if (codex) {
       exe = CODEX_EXE;
       // Each job owns its stdio app-server. The app-server loads the same config and does not require a Git repo.
-      args = ["app-server", "--listen", "stdio://"];
+      args = ["app-server"];
       const set = (k, v) => args.push("-c", `${k}=${JSON.stringify(v)}`);
       // Codex's read-only sandbox has no network setting. A worker with "network": true runs its read-only jobs
       // in the write sandbox with network (the READ-ONLY prefix still tells it not to change files), so gh, git fetch and web lookups work.
@@ -2213,17 +2280,41 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       });
 
     let ended = false;
+    let codexExitTimer;
+    let forceCodexCompletion;
+    const stopClient = async (interrupt = false) => {
+      const childRunning = () => child.exitCode === null && child.signalCode === null;
+      if (!childRunning()) return;
+      await recordingBirth;
+      const identity = { pid: s.childPid, birth: s.childBirth };
+      const descendants = interrupt && codexServer
+        ? await processDescendants(identity).catch(() => []) : [];
+      if (interrupt) await codexServer?.interrupt();
+      job.treeKillRequested = await killJobTree(s, childRunning);
+      if (!job.treeKillRequested && childRunning()) child.kill();
+      for (const record of descendants) {
+        if (await matches(record).catch(() => false)) {
+          killPidTree(record.pid);
+          job.treeKillRequested = true;
+        }
+      }
+    };
     const claudeStream = kind === "claude" ? claudeInput(child, s, acc, () => ended) : null;
     if (claudeStream) job.sendMessage = claudeStream.send;
-    const codexServer = codex ? codexAppServer(child, job, acc, { ...codexOptions, cwd }, () => ended) : null;
-    if (codexServer) job.sendMessage = codexServer.steer;
+    const codexServer = codex ? codexAppServer(child, job, acc, { ...codexOptions, cwd }, () => ended, () => {
+      clearTimeout(wallTimer);
+      clearInterval(idleTimer);
+      codexExitTimer = setTimeout(() => { void forceCodexCompletion(); }, 1500);
+    }) : null;
+    if (codexServer) job.sendMessage = (text, id) => codexServer.steer(stdinFor(text), id);
     let ocSessionReady = false;
     let checkingMessages;
+    const admissions = new Set();
     const openCodeEndpoint = async () => lease?.svc || await rememberOwner();
     const sessionPath = () => `/api/session/${encodeURIComponent(s.session)}`;
     const checkOpenCodeMessages = () => {
-      const pending = s.messages?.filter((message) => !message.delivered);
-      if (!ocSessionReady || !pending?.length) return;
+      const pending = openCodePending(s);
+      if (!ocSessionReady || !pending.length) return;
       checkingMessages ??= (async () => {
         const svc = await openCodeEndpoint();
         if (!svc) return;
@@ -2239,8 +2330,17 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       })().finally(() => { checkingMessages = undefined; });
       return checkingMessages;
     };
+    const clearOpenCodeMessages = async (svc) => {
+      ocSessionReady = false;
+      await Promise.allSettled(admissions);
+      await checkingMessages;
+      if (!openCodePending(s).length) return true;
+      const cleared = await withdrawOpenCodeMessages(s, svc ?? await openCodeEndpoint());
+      if (!cleared) s.note = "OpenCode could not verify removal of pending messages; the bridge will retry cleanup before resuming the session.";
+      return cleared;
+    };
     if (cli === "opencode" && s.serviceMode !== "standalone") {
-      job.sendMessage = async (text, id) => {
+      const admit = async (text, id) => {
         if (ended || !ocSessionReady || child.exitCode !== null || child.signalCode !== null)
           throw Error("OpenCode has no running session for this job yet or the run just ended.");
         const svc = await openCodeEndpoint();
@@ -2250,13 +2350,21 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         if (ended || !ocSessionReady || !active || child.exitCode !== null || child.signalCode !== null)
           throw Error("The job's OpenCode session is no longer active.");
         const messageId = `msg_${id}`;
+        (s.messages ??= []).push({ id: messageId, delivered: false });
+        if (!saveState(s)) {
+          s.messages.pop();
+          throw Error("Could not record the OpenCode message for cleanup.");
+        }
         const { data: admitted } = await profile.api(svc, `${sessionPath()}/prompt`, {
           method: "POST", timeout: 6000, body: { id: messageId, text, delivery: "steer", resume: false },
         });
         if (admitted?.id !== messageId) throw Error("OpenCode did not confirm admission of the message.");
-        (s.messages ??= []).push({ id: messageId, delivered: false });
-        saveState(s);
         return "admitted";
+      };
+      job.sendMessage = (text, id) => {
+        const admission = admit(text, id).finally(() => admissions.delete(admission));
+        admissions.add(admission);
+        return admission;
       };
     }
     if (job.sendMessage) {
@@ -2278,26 +2386,26 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       ended = true;
       clearTimeout(wallTimer);
       clearInterval(idleTimer);
-      await codexServer?.interrupt();
-      const childRunning = () => child.exitCode === null && child.signalCode === null;
-      if (childRunning()) {
-        await recordingBirth;
-        job.treeKillRequested = await killJobTree(s, childRunning);
-        if (!job.treeKillRequested && childRunning()) child.kill();
-      }
+      clearTimeout(codexExitTimer);
+      claudeStream?.close();
+      await stopClient(true);
       log.end();
       s.inFlight = null;
       const done =(note) => resolve(finish(job, status, summary(job, acc, status, reason, note)));
       // `opencode run` is a client of OpenCode's background service: the session and its tools (a build) run
       // there, so killing the client is not enough. Ask the service to interrupt the session, and report the outcome.
       if (fast) {
-        return interruptOnClose().then(()=>done(resumeNote({session:s.session,interrupted:null,busy:null})));
+        await interruptOnClose();
+        if (!claude) await clearOpenCodeMessages();
+        return done(resumeNote({session:s.session,interrupted:null,busy:null}));
       }
       if (claude || !s.session) {
         if (lease?.svc) lease.abandon();
         return done(resumeNote({ claude, session: s.session }));
       }
-      return stopSession(s.session, lease?.svc || s.serviceMode).then((r) => done(resumeNote({ session: s.session, ...r })));
+      const stopped = await stopSession(s.session, lease?.svc || s.serviceMode);
+      await clearOpenCodeMessages();
+      return done(resumeNote({ session: s.session, ...stopped }));
     };
     job.cancel = (fast = false) => end("cancelled", fast ? "its Claude session closed" : "stopped by `cancel`", fast);
     job.abandon = () => lease?.svc && lease.abandon();
@@ -2393,6 +2501,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
           throw Error("Previous run could not be confirmed idle.");
         if (ended) return;
         if (!lease) personal = undefined;
+        if (!await clearOpenCodeMessages(lease?.svc)) throw Error("Could not clear this run's pending messages before reconnecting.");
+        if (ended) return;
         child = start(ocArgs(s.session, []));
         rememberOwner();
       } catch (e) {
@@ -2442,12 +2552,12 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       end("failed", `could not start ${cli} (${exe})`);
     });
     child.on("close", async (code) => {
+      clearTimeout(codexExitTimer);
+      claudeStream?.close();
       codexServer?.close();
       if (ended) return;
       try {
-        if (cli === "opencode") await checkOpenCodeMessages();
-        if (ended) return;
-        closed(code);
+        await closed(code);
       } catch (e) {
         // nothing a CLI printed may end the server: the job fails, with what was read, and the log has the rest
         acc.errors.push(`could not read the reply: ${e.message}`);
@@ -2456,7 +2566,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         resolve(finish(job, "failed", `status: failed (${why})\nsession: ${s.session || "(none)"}\nlog: ${s.log}`));
       }
     });
-    const closed = (code) => {
+    const closed = async (code) => {
       if (pending.trim().startsWith("{")) {
         try {
           const event = JSON.parse(pending);
@@ -2467,14 +2577,14 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
           // ignore
         }
       }
-      const text = clean(acc.final ?? acc.texts.join("\n\n"));
+      const text = clean(acc.claudeAnswers?.join("\n\n## Follow-up answer\n\n") ?? acc.final ?? acc.texts.join("\n\n"));
       if (acc.claudeError) acc.errors.push(acc.claudeError);
       if (claudeStream?.unsettled()) acc.errors.push("Claude Code closed before reporting a result for all follow-up messages.");
       if (codexServer && !codexServer.completed() && !acc.errors.length)
         acc.errors.push(s.retry || "Codex app-server closed before completing the turn.");
       // Codex reports what stopped it (no sign-in, an unknown model) as an `error` event and exits
       if (codex && code !== 0 && !acc.errors.length && s.retry) acc.errors.push(s.retry);
-      const ok = code === 0 && !!text && !acc.errors.length;
+      const ok = (codexServer?.completed() || code === 0) && !!text && !acc.errors.length;
       const left = s.timeoutMs - (Date.now() - s.running);
       if (!ok && !claude && s.session && (s.resumed || 0) < RESUMES && left > RESUME_WAIT_MS + 30000 && serviceDropped([...acc.errors, acc.stderr])) return void resume();
       if (!ok) return end("failed", code === 0 ? (text ? "the agent reported errors" : "empty reply") : `${cli} exited ${code}`);
@@ -2483,7 +2593,9 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       if (images.length) s.images = images;
       ended = true;
       clearTimeout(wallTimer);
+      clearTimeout(codexExitTimer);
       clearInterval(idleTimer);
+      if (cli === "opencode") await clearOpenCodeMessages();
       log.end();
       s.inFlight = null;
       const footer =
@@ -2497,6 +2609,15 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         (s.resumed ? `\nnote: ${s.note}` : "") + (s.profileNote ? `\nworker service: ${s.profileNote}` : "");
       // the cap keeps the footer: cut the body, then append it
       resolve(finish(job, "done", cap(text, MAX_REPLY - footer.length, s.log) + footer, true));
+    };
+    if (codexServer) forceCodexCompletion = async () => {
+      if (ended) return;
+      await stopClient();
+      if (ended) return;
+      codexServer.close();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      await closed(child.exitCode);
     };
     // a CLI that exits before it has read its prompt (a bad option, no sign-in) closes the pipe under the write:
     // without a listener that error would end this server and every job it runs. The exit itself is reported.
@@ -2578,7 +2699,7 @@ async function relayMessage(state, text, requestId) {
       if (Array.isArray(reply)) return reply;
       const now = current(state.id)?.state;
       if (!now || now.status !== "running" || now.instance !== state.instance)
-        return [`${state.id} stopped running before its owner confirmed the message.`, true];
+        return [`${state.id}: delivery was not confirmed before the job stopped running.`, true];
       await sleep(100);
     }
     return [`${state.id}: its owner did not confirm the message before the deadline.`, true];
@@ -2587,10 +2708,33 @@ async function relayMessage(state, text, requestId) {
   }
 }
 
-async function receiveMessageRequests(job) {
-  if (job.receivingMessages) return;
-  job.receivingMessages = true;
+// Cache the transport result, including refusals, before publishing to the relay file. A failed
+// reply write can be retried without asking the worker transport to send the text again.
+export async function relayMessageOnce(receipts, id, request, send, write, minimumTime, now = Date.now) {
+  if (request.deadline <= now()) return;
+  let receipt = receipts.get(id);
+  if (receipt?.writing) return;
+  if (!receipt) {
+    const reply = request.deadline - now() < minimumTime
+      ? Promise.resolve(["The message was not sent because its relay deadline was too close.", true])
+      : Promise.resolve().then(send);
+    receipt = { deadline: request.deadline, reply };
+    receipts.set(id, receipt);
+  }
+  receipt.writing = true;
+  try {
+    const reply = await receipt.reply;
+    if (request.deadline > now()) write(reply);
+  } finally {
+    receipt.writing = false;
+  }
+}
+
+function receiveMessageRequests(job) {
   const { state } = job;
+  const receipts = job.messageReceipts ??= new Map();
+  for (const [id, receipt] of receipts) if (receipt.deadline <= Date.now()) receipts.delete(id);
+  const minimumTime = state.serviceMode ? 10500 : state.model?.startsWith(`${CODEX_PROVIDER}/`) ? 8500 : 1000;
   try {
     for (const name of readdirSync(STATE_DIR)) {
       if (!name.startsWith(`${state.id}.`) || !name.endsWith(".message")) continue;
@@ -2599,19 +2743,19 @@ async function receiveMessageRequests(job) {
       const file = messageFile(state.id, requestId);
       const request = readMessageRequest(file);
       if (request?.instance !== INSTANCE || request.deadline <= Date.now() || typeof request.text !== "string" || !request.text.trim()) continue;
-      let reply;
-      try {
-        if (state.status !== "running") throw Error("The job has ended.");
-        reply = [await job.sendMessage(request.text, requestId)];
-      } catch (err) {
-        reply = [`${state.id}: ${err.message}`, true];
-      }
-      if (Date.now() < request.deadline && existsSync(file)) profile.atomic(file, { reply });
+      void relayMessageOnce(receipts, requestId, request, async () => {
+        try {
+          if (state.status !== "running" || !existsSync(file)) throw Error("The job or message request has ended.");
+          return [await job.sendMessage(request.text, requestId)];
+        } catch (err) {
+          return [`${state.id}: ${err.message}`, true];
+        }
+      }, (reply) => {
+        if (existsSync(file)) profile.atomic(file, { reply });
+      }, minimumTime).catch(() => {});
     }
   } catch {
     // The shared directory is best effort; the caller will see a refusal if its owner cannot reply.
-  } finally {
-    job.receivingMessages = false;
   }
 }
 
@@ -2630,7 +2774,10 @@ function pruneMessageRequests() {
 function messageProgress(s) {
   if (!s.messages?.length) return "";
   const delivered = s.messages.filter((message) => message.delivered).length;
-  return `messages: ${delivered} delivered, ${s.messages.length - delivered} pending`;
+  const withdrawn = s.messages.filter((message) => message.withdrawn).length;
+  const unconfirmed = s.messages.filter((message) => message.unconfirmed).length;
+  return `messages: ${delivered} delivered, ${s.messages.length - delivered - withdrawn - unconfirmed} pending` +
+    (withdrawn ? `, ${withdrawn} withdrawn` : "") + (unconfirmed ? `, ${unconfirmed} unconfirmed` : "");
 }
 
 function sharedState(id, now) {
@@ -2657,7 +2804,7 @@ function sharedState(id, now) {
         `log: ${s.log}`,
       ].join("\n"),
     };
-    if (now - updated >= LOST_KEEP_MS) {
+    if (now - updated >= LOST_KEEP_MS && !openCodePending(s).length) {
       unlinkSync(statePath(id));
       return null;
     }

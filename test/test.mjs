@@ -302,6 +302,27 @@ await test("message rejects empty input and unknown jobs", async () => {
   assert.match(unknown.text, /Unknown job/);
 });
 
+await test("message relay retries the reply write without resending, skips late requests and dispatches peers independently", async () => {
+  const receipts = new Map();
+  const request = { deadline: 15000 };
+  let sent = 0;
+  let result;
+  const send = () => { sent++; return ["written"]; };
+  await assert.rejects(bridge.relayMessageOnce(receipts, "one", request, send, () => { throw Error("file busy"); }, 8500, () => 1000), /file busy/);
+  await bridge.relayMessageOnce(receipts, "one", request, send, (reply) => { result = reply; }, 8500, () => 3000);
+  assert.equal(sent, 1);
+  assert.deepEqual(result, ["written"]);
+  await bridge.relayMessageOnce(receipts, "late", request, send, (reply) => { result = reply; }, 8500, () => 7000);
+  assert.equal(sent, 1);
+  assert.match(result[0], /not sent.*deadline/);
+  let release;
+  const blocked = bridge.relayMessageOnce(receipts, "slow", request, () => new Promise((resolve) => { release = resolve; }), () => {}, 8500, () => 1000);
+  await bridge.relayMessageOnce(receipts, "fast", request, send, (reply) => { result = reply; }, 8500, () => 1000);
+  assert.deepEqual(result, ["written"]);
+  release(["written"]);
+  await blocked;
+});
+
 await test("OpenCode messages are admitted and tracked from either bridge without launching another run", async () => {
   const dir = join(root, "steer-fake");
   const env = { FAKE_DIR: dir, WORKERS_HOME: join(root, "steer-profile") };
@@ -325,6 +346,28 @@ await test("OpenCode messages are admitted and tracked from either bridge withou
     const ended = await owner.call("message", { job, text: "too late" });
     assert.equal(ended.isError, true);
     assert.match(ended.text, /only running jobs/);
+    const late = await owner.run({ prompt: "FAKE:hang:4000" });
+    const session = await until("the next OpenCode session", () => {
+      const file = join(owner.env.WORKERS_STATE_DIR, `${late}.json`);
+      return existsSync(file) && JSON.parse(readFileSync(file, "utf8")).session;
+    });
+    assert.equal((await owner.call("message", { job: late, text: "END OF TURN" })).text, "admitted");
+    const lateResult = await owner.result(late);
+    assert.match(lateResult.text, /0 delivered, 0 pending, 1 withdrawn/);
+    const cancelled = await owner.run({ session, prompt: "FAKE:hang:15000" });
+    await until("the resumed job to reach its turn", async () => {
+      const r = await owner.call("message", { job: cancelled, text: "AFTER CANCEL" });
+      return r.text === "admitted";
+    });
+    writeFileSync(join(dir, "withdraw-unavailable"), "");
+    await owner.call("cancel", { job: cancelled });
+    assert.match((await owner.result(cancelled)).text, /could not verify removal.*pending messages/i);
+    const refused = await owner.result(await owner.run({ session, prompt: "FAKE:steer:10" }));
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /Could not clear.*undelivered OpenCode messages/);
+    rmSync(join(dir, "withdraw-unavailable"));
+    const cleanResume = await owner.result(await owner.run({ session, prompt: "FAKE:steer:10" }));
+    assert.match(cleanResume.text, /^no steering/);
   } finally {
     owner.stop();
     peer.stop();
@@ -349,7 +392,7 @@ await test("Claude keeps input open across results, correlates steering UUIDs, a
     assert.match((await owner.call("result", { job, wait_seconds: 0 })).text, /messages: 0 delivered, 2 pending/);
     const final = await owner.result(job);
     assert.equal(final.isError, false, final.text);
-    assert.match(final.text, /^STEERED\nCONFIRMED/);
+    assert.match(final.text, /^original turn complete\n\n## Follow-up answer\n\nSTEERED\nCONFIRMED/);
     assert.match(final.text, /messages: 2 delivered, 0 pending/);
     const session = /^session: ([\da-f-]{36})\b/m.exec(final.text)[1];
     const resumed = await owner.result(await owner.run({ session, prompt: "Continue" }));
@@ -365,6 +408,15 @@ await test("Claude keeps input open across results, correlates steering UUIDs, a
       assert.equal(frame.client_composed, true);
     }
     assert.equal(records[3].argv[records[3].argv.indexOf("--resume") + 1], session);
+    for (const [marker, hasReply] of [["FAKE:no-uuids", true], ["FAKE:drop-follow-up", false]]) {
+      const job = await owner.run({ prompt: `FAKE:steer ${marker}`, idle_seconds: 5 });
+      await until("Claude's tool call", async () => /last tool Bash/.test((await owner.call("result", { job, wait_seconds: 0 })).text));
+      assert.equal((await owner.call("message", { job, text: "OLDER CLI FOLLOW-UP" })).text, "written");
+      const completed = await owner.result(job);
+      assert.equal(completed.isError, false, completed.text);
+      assert.equal(completed.text.includes("OLDER CLI FOLLOW-UP"), hasReply);
+      assert.match(completed.text, /0 delivered, 0 pending, 1 unconfirmed/);
+    }
   } finally {
     owner.stop();
     peer.stop();
@@ -865,7 +917,8 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
   assert.match(r.text, /session: [0-9a-f-]{36} .* · 105 tok · reasoning 2 tok/);
   assert.match(r.text, /stats: 2 tool calls .* last tool apply_patch/);
   const call = codexCalls().at(-1);
-  assert.deepEqual(call.argv.slice(0, 3), ["app-server", "--listen", "stdio://"]);
+  assert.deepEqual(call.argv.slice(0, 2), ["app-server", "-c"]);
+  assert.ok(!call.argv.includes("--listen"));
   const flags = call.argv.join(" ");
   assert.ok(flags.endsWith(' -c sandbox_mode="workspace-write" -c approval_policy="on-request" -c approvals_reviewer="auto_review" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true -c model="gpt-test" -c model_reasoning_effort="high"'), flags);
   assert.deepEqual(call.threadSettings, { cwd: call.cwd, model: "gpt-test", sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" });
@@ -879,15 +932,21 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
 await test("a Codex worker with network: true runs its read-only jobs in the write sandbox with the network", async () => {
   await cx.result(await cx.run({ prompt: "look", worker: "cxnet" }));
   const call = codexCalls().at(-1);
-  assert.match(call.argv.join(" "), /^app-server --listen stdio:\/\/ -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true$/);
+  assert.match(call.argv.join(" "), /^app-server -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=true -c shell_environment_policy.ignore_default_excludes=true$/);
   assert.match(call.prompt, /^READ-ONLY TASK: /);
   assert.deepEqual(call.network, { ghToken: true, git: ["2", "http.sslBackend", "openssl", "credential.https://github.com.helper", "!gh auth git-credential"] });
+  const job = await cx.run({ prompt: "FAKE:steer", worker: "cxnet" });
+  await until("Codex's network worker tool call", async () => /last tool shell/.test((await cx.call("result", { job, wait_seconds: 0 })).text));
+  assert.equal((await cx.call("message", { job, text: "NETWORK FOLLOW-UP" })).text, "accepted for turn");
+  assert.match((await cx.result(job)).text, /^NETWORK FOLLOW-UP/);
+  const sent = readFileSync(join(fakeDir, "codex.steer"), "utf8").trim().split("\n").map(JSON.parse).at(-1);
+  assert.equal(sent, call.prompt.replace(/\n\nlook$/, "\n\nNETWORK FOLLOW-UP"));
 });
 await test("a read-only Codex job gets the read-only sandbox and resumes with the original thread id", async () => {
   const r = await cx.result(await cx.run({ prompt: "look", worker: "cxro" }));
   const ses = /session: ([0-9a-f-]{36})/.exec(r.text)[1];
   let call = codexCalls().at(-1);
-  assert.match(call.argv.join(" "), /^app-server --listen stdio:\/\/ -c sandbox_mode="read-only" -c approval_policy="never"$/);
+  assert.match(call.argv.join(" "), /^app-server -c sandbox_mode="read-only" -c approval_policy="never"$/);
   assert.equal(call.network.ghToken, false);
   assert.match(call.prompt, /^READ-ONLY TASK: .*image tool is still allowed.*\n\nlook$/);
   assert.doesNotMatch(r.text, /images generated/);
@@ -925,6 +984,31 @@ await test("Codex steers the active turn and refuses interactive approval reques
   assert.match(final.text, /messages: 1 delivered, 0 pending/);
   const approval = await cx.result(await cx.run({ prompt: "FAKE:approval", worker: "cx", allow_edits: true }));
   assert.match(approval.text, /^APPROVAL REFUSED\n/);
+});
+await test("Codex returns a completed turn when its app-server ignores stdin closure", async () => {
+  const job = await cx.run({ prompt: "FAKE:stay-open", worker: "cx", timeout_seconds: 1, idle_seconds: 1 });
+  const result = await cx.result(job);
+  assert.equal(result.isError, false, result.text);
+  assert.match(result.text, /^CODEX PONG/);
+  const state = JSON.parse(readFileSync(join(cx.env.WORKERS_STATE_DIR, `${job}.json`), "utf8"));
+  await until("the app-server to stop after grace", async () => !await birth(state.childPid));
+});
+await test("Codex cancel and timeout clean up descendants even when the app-server exits on interrupt", async () => {
+  const file = join(fakeDir, "codex.orphan");
+  for (const cancel of [true, false]) {
+    rmSync(file, { force: true });
+    const job = await cx.run({ prompt: "FAKE:orphan", worker: "cx", timeout_seconds: cancel ? 20 : 2 });
+    const pid = await until("a mocked Codex descendant", () => existsSync(file) && Number(readFileSync(file, "utf8")));
+    const started = await birth(pid);
+    try {
+      assert.ok(started);
+      if (cancel) await cx.call("cancel", { job });
+      assert.match((await cx.result(job)).text, new RegExp(`^status: ${cancel ? "cancelled" : "timeout"}`));
+      await until("the captured Codex descendant to exit", async () => await birth(pid) !== started);
+    } finally {
+      if (started && await birth(pid) === started) process.kill(pid);
+    }
+  }
 });
 await test("a second bridge relays a Codex message to the process that owns the turn", async () => {
   const peer = new Server("state-codex", { WORKERS_HOME: cx.env.WORKERS_HOME });
@@ -1471,7 +1555,7 @@ for (const pid of strays) {
 }
 await sleep(500);
 // Only the fakes with a registration created in this test's unique scratch root.
-for (const folder of ["workers","lean-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile"]) {
+for (const folder of ["workers","lean-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
   const file = join(root,folder,"job-service","state","opencode","service.json");
   if (!existsSync(file)) continue;
   const svc = JSON.parse(readFileSync(file,"utf8"));

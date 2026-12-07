@@ -85,6 +85,45 @@ export const sameBirth = (a, b) => !!a && !!b && (a === b ||
 export async function matches(record) {
   return !!record?.birth && sameBirth(await birth(record.pid), record.birth);
 }
+
+// Capture the process tree before an interrupt lets its root exit. Each PID is checked again before use.
+export async function processDescendants(root) {
+  if (!root.birth) return [];
+  const listOpts = { ...opts, timeout: 3000, maxBuffer: 16 * 1024 * 1024 };
+  let entries;
+  if (process.platform === "linux") {
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    entries = readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((id) => {
+      try {
+        const stat = readFileSync(`/proc/${id}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        return [{ pid: Number(id), parent: Number(fields[1]), date: Number(fields[19]), birth: `${boot}:${fields[19]}` }];
+      } catch { return []; }
+    });
+  } else {
+    const { stdout } = win
+      ? await run(ps, ["-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object { if ($_.CreationDate) { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,$_.CreationDate.ToUniversalTime().Ticks } }"], listOpts)
+      : await run("ps", ["-axo", "pid=,ppid=,lstart="], listOpts);
+    entries = stdout.trim().split(/\r?\n/).flatMap((line) => {
+      const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(line.trim());
+      return match ? [{ pid: Number(match[1]), parent: Number(match[2]),
+        date: win ? BigInt(match[3]) : new Date(match[3]).getTime(), birth: win ? `~${match[3]}` : match[3] }] : [];
+    });
+  }
+  const parent = entries.find((entry) => entry.pid === root.pid);
+  if (!parent || !sameBirth(parent.birth, root.birth)) return [];
+  const tree = [parent];
+  const seen = new Set([parent.pid]);
+  for (const node of tree) {
+    for (const entry of entries) {
+      if (entry.parent !== node.pid || seen.has(entry.pid) || !(entry.date >= node.date)) continue;
+      seen.add(entry.pid);
+      tree.push(entry);
+    }
+  }
+  return tree.slice(1);
+}
 async function commandLine(pid) {
   if (win) return (await run(ps,["-NoProfile","-NonInteractive","-Command",
     `(Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}').CommandLine`],opts)).stdout;

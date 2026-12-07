@@ -69,7 +69,9 @@ if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
         firstEnded = true;
         setTimeout(() => {
           result("original turn complete", [initial.uuid]);
-          setTimeout(() => result(steering.map((entry) => entry.message.content).join("\n"), steering.map((entry) => entry.uuid)), 900);
+          if (initial.message.content.includes("FAKE:drop-follow-up")) return;
+          const uuids = initial.message.content.includes("FAKE:no-uuids") ? undefined : steering.map((entry) => entry.uuid);
+          setTimeout(() => result(steering.map((entry) => entry.message.content).join("\n"), uuids), 900);
         }, 900);
       }
     }
@@ -90,12 +92,18 @@ async function fakeCodex() {
   let resume = false;
   let waitingForSteer = false;
   let cancelled = false;
+  let holdOpen = false;
+  let orphan;
+  const approvalReplies = new Map();
   const item = (event, item) => out({ method: "item/" + event, params: { threadId, turnId, item } });
   const turn = (event, status, error) => out({ method: "turn/" + event, params: { threadId, turn: { id: turnId, status, error } } });
   const shell = { id: "item_2", type: "commandExecution", command: '"C:\\tools\\pwsh.exe" -Command \'git status\'' };
   const answer = (text) => {
     item("completed", { id: "item_4", type: "agentMessage", text });
-    out({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { last: { inputTokens: 100, outputTokens: 5, reasoningOutputTokens: 2 } } } });
+    out({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: {
+      total: { inputTokens: 100, outputTokens: 5, reasoningOutputTokens: 2 },
+      last: { inputTokens: 20, outputTokens: 3, reasoningOutputTokens: 1 },
+    } } });
     turn("completed", "completed");
   };
   const nested = async () => {
@@ -151,6 +159,14 @@ async function fakeCodex() {
       if (prompt.includes("FAKE:nest")) { answer("NESTED SAID: " + await nested()); continue; }
       item("completed", { id: "item_1", type: "agentMessage", text: "Looking." });
       item("started", shell);
+      if (prompt.includes("FAKE:orphan")) {
+        orphan = childProcess.spawn(process.env.FAKE_REAL_NODE, ["-e", "setInterval(() => {}, 1000)"],
+          { env: { ...process.env, NODE_OPTIONS: "" }, stdio: "ignore", detached: true, windowsHide: true });
+        orphan.unref();
+        writeFileSync(join(process.env.FAKE_DIR, "codex.orphan"), String(orphan.pid));
+        continue;
+      }
+      holdOpen = prompt.includes("FAKE:stay-open");
       if (prompt.includes("FAKE:steer") || prompt.includes("FAKE:chatty")) { waitingForSteer = true; continue; }
       item("completed", shell);
       item("completed", { id: "item_3", type: "fileChange", changes: [{ path: "src/a.js", kind: "update" }] });
@@ -162,6 +178,7 @@ async function fakeCodex() {
       if (prompt.includes("FAKE:fail")) { turn("completed", "failed", { message: "model said no" }); continue; }
       if (prompt.includes("FAKE:approval")) {
         out({ id: "approval", method: "item/commandExecution/requestApproval", params: { threadId, turnId } });
+        out({ id: "file-approval", method: "item/fileChange/requestApproval", params: { threadId, turnId } });
         continue;
       }
       answer(prompt.includes("Reply with exactly: PONG") ? "PONG" : "CODEX PONG");
@@ -171,12 +188,13 @@ async function fakeCodex() {
         out({ id, error: { message: "wrong turn" } });
         continue;
       }
+      appendFileSync(join(process.env.FAKE_DIR, "codex.steer"), JSON.stringify(params.input[0].text) + "\n");
       out({ id, result: { turnId } });
       setTimeout(() => {
         if (cancelled) return;
         item("completed", shell);
         item("completed", { id: randomUUID(), clientId: params.clientUserMessageId, type: "userMessage", content: params.input });
-        answer(params.input[0].text);
+        answer(params.input[0].text.replace(/^READ-ONLY TASK: [^\n]+\n\n/, ""));
       }, 800);
     }
     if (method === "turn/interrupt") {
@@ -185,9 +203,17 @@ async function fakeCodex() {
       appendFileSync(join(process.env.FAKE_DIR, "codex.interrupt"), turnId + "\n");
       out({ id, result: {} });
       turn("completed", "interrupted");
+      if (orphan) {
+        await new Promise((resolve) => process.stdout.write("", resolve));
+        process.exit(0);
+      }
     }
-    if (id === "approval" && !method) answer(error ? "APPROVAL REFUSED" : "APPROVAL GRANTED");
+    if (["approval", "file-approval"].includes(id) && !method) {
+      approvalReplies.set(id, !!error);
+      if (approvalReplies.size === 2) answer([...approvalReplies.values()].every(Boolean) ? "APPROVAL REFUSED" : "APPROVAL GRANTED");
+    }
   }
+  if (holdOpen) await new Promise((resolve) => setTimeout(resolve, 30000));
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(0);
 }
@@ -293,6 +319,12 @@ async function main() {
         if (path === "/api/session") {
           const all = existsSync(history) ? readJson(history) : [];
           return send({data:all.filter(s => url.searchParams.has("parentID") ? s.parentID === url.searchParams.get("parentID") : s.time.archived)});
+        }
+        const withdraw = path.match(/^\/api\/session\/(ses_fake\d+)\/inbox\/(msg_[\da-f-]+)$/);
+        if (req.method === "DELETE" && withdraw) {
+          if (existsSync(join(dir, "withdraw-unavailable"))) return res.writeHead(503).end();
+          rmSync(join(dir, "active", `${withdraw[1]}.inbox`, withdraw[2]), { force: true });
+          return res.writeHead(204).end();
         }
         if (req.method === "DELETE" && path.startsWith("/api/session/")) {
           writeFileSync(history,JSON.stringify(readJson(history).filter(s => s.id !== path.split("/").at(-1))));
@@ -403,7 +435,10 @@ async function main() {
     await sleep(Number(arg));
     const inbox = join(dir, "active", `${ses}.inbox`);
     const messages = existsSync(inbox) ? readdirSync(inbox).map((id) => readJson(join(inbox, id))) : [];
-    for (const { id, text } of messages) writeFileSync(join(dir, "known", `${ses}.${id}`), JSON.stringify({ id, text, type: "user" }));
+    for (const { id, text } of messages) {
+      writeFileSync(join(dir, "known", `${ses}.${id}`), JSON.stringify({ id, text, type: "user" }));
+      rmSync(join(inbox, id), { force: true });
+    }
     await sleep(1800);
     return finishStep(messages.map(({ text }) => text).sort().join("\n") || "no steering");
   }
