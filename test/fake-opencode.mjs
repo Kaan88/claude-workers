@@ -172,7 +172,7 @@ async function fakeCodex() {
         ghToken: !!process.env.FAKE_GH_TOKEN && process.env.GH_TOKEN === process.env.FAKE_GH_TOKEN,
         git: [process.env.GIT_CONFIG_COUNT, process.env.GIT_CONFIG_KEY_0, process.env.GIT_CONFIG_VALUE_0, process.env.GIT_CONFIG_KEY_1, process.env.GIT_CONFIG_VALUE_1],
       };
-      appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network }) + "\n");
+      appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network, temp: [process.env.TEMP, process.env.TMP, process.env.TMPDIR], tempExists: existsSync(process.env.TEMP || "") }) + "\n");
       out({ id, result: { turn: { id: turnId } } });
       turn("started", "inProgress");
       if (prompt.includes("FAKE:error")) {
@@ -183,11 +183,12 @@ async function fakeCodex() {
       if (prompt.includes("FAKE:nest")) { answer("NESTED SAID: " + await nested()); continue; }
       item("completed", { id: "item_1", type: "agentMessage", text: "Looking." });
       item("started", shell);
-      if (prompt.includes("FAKE:orphan")) {
+      if (prompt.includes("FAKE:orphan") || prompt.includes("FAKE:crash-orphan")) {
         orphan = childProcess.spawn(process.env.FAKE_REAL_NODE, ["-e", "setInterval(() => {}, 1000)"],
           { env: { ...process.env, NODE_OPTIONS: "" }, stdio: "ignore", detached: true, windowsHide: true });
         orphan.unref();
         writeFileSync(join(process.env.FAKE_DIR, "codex.orphan"), String(orphan.pid));
+        if (prompt.includes("FAKE:crash-orphan")) process.exit(1);
         continue;
       }
       holdOpen = prompt.includes("FAKE:stay-open");

@@ -8,7 +8,7 @@ import { ancestors, birth } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -927,6 +927,12 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
   assert.deepEqual(call.turn.input[1], { type: "localImage", path: ref });
   assert.equal(call.prompt, `Be brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
   assert.deepEqual(call.claude, [], "the host session's CLAUDE_* variables and the keys of other providers are not passed on");
+  const temp = call.temp[0];
+  assert.deepEqual(call.temp, [temp, temp, temp]);
+  assert.equal(dirname(temp), join(cx.env.WORKERS_STATE_DIR, "codex-tmp"));
+  assert.ok(basename(temp).startsWith(call.mark + "-"));
+  assert.ok(call.tempExists, "the temp directory exists before the Codex turn");
+  assert.ok(!existsSync(temp), "the job removes its Codex temp directory");
   assert.match(call.mark, /^job_[a-z0-9]+_\d+$/, "the worker's process carries the mark of its job");
 });
 await test("a Codex worker with network: true runs its read-only jobs in the write sandbox with the network", async () => {
@@ -1017,12 +1023,30 @@ await test("Codex cancel and timeout clean up descendants even when the app-serv
     const started = await birth(pid);
     try {
       assert.ok(started);
+      const temp = codexCalls().at(-1).temp[0];
+      assert.ok(existsSync(temp));
       if (cancel) await cx.call("cancel", { job });
       assert.match((await cx.result(job)).text, new RegExp(`^status: ${cancel ? "cancelled" : "timeout"}`));
-      await until("the captured Codex descendant to exit", async () => await birth(pid) !== started);
+      assert.notEqual(await birth(pid), started, "the descendant stops before the temp directory is removed");
+      assert.ok(!existsSync(temp));
     } finally {
       if (started && await birth(pid) === started) process.kill(pid);
     }
+  }
+});
+await test("an unexpected Codex app-server exit keeps temp while a descendant could use it", async () => {
+  const file = join(fakeDir, "codex.orphan");
+  rmSync(file, { force: true });
+  const job = await cx.run({ prompt: "FAKE:crash-orphan", worker: "cx" });
+  const pid = await until("a mocked Codex descendant", () => existsSync(file) && Number(readFileSync(file, "utf8")));
+  const started = await birth(pid);
+  try {
+    assert.ok(started);
+    assert.match((await cx.result(job)).text, /^status: failed/);
+    assert.equal(await birth(pid), started);
+    assert.ok(existsSync(codexCalls().at(-1).temp[0]));
+  } finally {
+    if (started && await birth(pid) === started) process.kill(pid);
   }
 });
 await test("a second bridge relays a Codex message to the process that owns the turn", async () => {
