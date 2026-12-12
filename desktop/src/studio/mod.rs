@@ -77,6 +77,7 @@ pub enum Action {
     DefaultAgent,
     Agent(Option<String>, Option<String>),
     SelectAgent(String),
+    AgentOnly,
     ToggleAgent(String),
     DeleteAgent(String),
     AgentMenu(String),
@@ -188,6 +189,8 @@ enum Row {
     ConnectModels(Vec<String>),
     SelectionCount(&'static str),
     Facts(Vec<(&'static str, String)>),
+    PermissionPreview(Vec<(&'static str, String)>),
+    Link(String, Action),
     RoutePaths(usize, Option<local::RouteReport>),
     RouteIdentity(String, String),
     RouteStages(Vec<local::RouteStage>),
@@ -761,6 +764,7 @@ impl App {
             }
             action @ (Action::DefaultAgent
             | Action::Agent(..)
+            | Action::AgentOnly
             | Action::SelectAgent(_)
             | Action::ToggleAgent(_)
             | Action::DeleteAgent(_)
@@ -855,7 +859,7 @@ impl App {
                 self.local_field_edited(FieldId::Studio(n));
                 self.model_form_choice(n, &choice.value);
                 self.worker_form_choice(n);
-                self.agent_form_choice(n, &choice.value);
+                self.agent_form_choice(n);
                 self.route_form_choice(n, &choice.value);
             }
         }
@@ -986,6 +990,9 @@ impl App {
     }
 
     pub fn local_field_edited(&mut self, id: FieldId) {
+        if let FieldId::Studio(n) = id {
+            self.agent_field_edited(n);
+        }
         if matches!(id, FieldId::Studio(n) if n >= FIRST_FORM_FIELD) {
             if let Some(form) = &mut self.studio.form {
                 form.modified = true;
@@ -1101,7 +1108,7 @@ mod review_regressions {
     };
     use std::time::Instant;
 
-    fn app() -> (tempfile::TempDir, App) {
+    pub(super) fn app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         let paths = LocalPaths::for_home(dir.path(), dir.path());
         let mut app = App::new(dir.path().join("operator.conf"), LIGHT, Instant::now());
@@ -1109,6 +1116,21 @@ mod review_regressions {
         app.studio.schema = Some(Arc::new(ConfigSchema::bundled().unwrap()));
         app.studio.draft = Some(LocalDraft::open(paths).unwrap());
         (dir, app)
+    }
+
+    #[test]
+    fn context_worker_service_stages_only_workers_json() {
+        let (_dir, mut app) = app();
+        let original = app.config().clone();
+        app.studio_action(Action::WorkerService(true));
+        let draft = app.studio.draft.as_ref().unwrap();
+        assert_eq!(draft.workers()["magicContextInJobs"], true);
+        assert_eq!(draft.opencode(), &original);
+        assert!(draft.is_changed(local::LocalFile::Workers));
+        app.studio_action(Action::WorkerService(false));
+        let draft = app.studio.draft.as_ref().unwrap();
+        assert!(draft.workers().get("magicContextInJobs").is_none());
+        assert_eq!(draft.opencode(), &original);
     }
 
     #[test]

@@ -33,13 +33,17 @@ enum Context {
 fn outcome(effect: &str, context: Context) -> &'static str {
     match (effect, context) {
         ("allow", _) | ("ask", Context::Edit) => "runs automatically",
-        ("deny", _) | ("ask", Context::ReadOnly) => "blocked",
+        ("deny", _) => "blocked",
+        ("ask", Context::ReadOnly) => "blocked (approval unavailable)",
         ("ask", Context::OpenCode) => "asks first",
         _ => "depends on project",
     }
 }
 
 fn wildcard(pattern: &str, value: &str) -> bool {
+    if matches!(pattern, "*" | "**") {
+        return true;
+    }
     if !pattern.contains(['*', '?']) {
         return pattern == value;
     }

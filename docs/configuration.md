@@ -50,7 +50,7 @@ The app and CLI use a lock beside the actual workers file, including when openin
 | `default` | Name to use when a new job does not select one. When omitted or when the named worker is unavailable in the list, the bridge picks the first enabled OpenCode worker, then the first enabled worker of any kind. |
 | `claudeAccounts` | Ordered list of Claude Code configuration folders. Use full paths and put your standard `~/.claude` folder first. This is used for Claude Code account selection. |
 | `claudeWorkersUse` | `"same"` uses the calling Claude session’s account, `"other"` picks the first listed account different from it, or supply one of the listed folder paths to use that account. The bridge falls back to the calling account if there is no match or no other account. From an ordinary terminal this starts with its `CLAUDE_CONFIG_DIR`, or the standard login if unset. |
-| `magicContextInJobs` | `true` switches OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured. By default the bridge uses its isolated worker service and disables that plugin there. |
+| `magicContextInJobs` | `true` switches OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured. By default the bridge uses its isolated worker service and disables that plugin there. In Studio, change this setting under Configuration → Context → Worker service. It applies to all OpenCode workers. |
 
 ## Worker fields
 

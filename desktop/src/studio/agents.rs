@@ -1,7 +1,7 @@
 use super::view::View;
 use super::{act, matches_filter, optional, options, string, Action, Choice, Edit, Form, PickTarget, Row};
 use crate::app::{App, Page};
-use crate::local::{self, AgentMode, EditPolicy, ModelRef};
+use crate::local::{self, AgentMode, AgentPreset, EditPolicy, ModelRef};
 use crate::ui::{self, Cell, Col, Level, ROW_H};
 use mdshared_ui::{controls::button::Kind, gfx::Rect};
 use serde_json::{json, Value};
@@ -24,6 +24,10 @@ const PRESET: u16 = 44;
 const RULE_ACTION: u16 = 45;
 const RESOURCE: u16 = 46;
 const EFFECT: u16 = 47;
+const BEFORE: u16 = 48;
+const NAME_EDITED: u16 = 49;
+const WORKER_NAME_EDITED: u16 = 50;
+const AGENT_ONLY: u16 = 51;
 const IMPORT_NAME: u16 = 100;
 
 impl App {
@@ -33,6 +37,7 @@ impl App {
             "Named OpenCode agents and the workers that use them",
             &[
                 ("New agent", Kind::Primary, Some(Action::Agent(None, None))),
+                ("OpenCode agent only", Kind::Secondary, Some(Action::AgentOnly)),
                 ("Import from OpenCode", Kind::Secondary, Some(Action::ImportAgents)),
             ],
         );
@@ -82,7 +87,7 @@ impl App {
                     [name] => (name.to_string(), Some(Action::OpenAgentWorker(name.to_string()))),
                     _ => (format!("{} workers", linked.len()), Some(Action::SelectAgent(a.name.into()))),
                 };
-                cells.push(Cell::Buttons(vec![(label, Kind::Subtle, action.map(act))]));
+                cells.push(Cell::Link(label, action.map(act)));
                 cells.extend([
                     Cell::Switch(a.enabled, Some(act(Action::ToggleAgent(a.name.into())))),
                     Cell::Buttons(vec![
@@ -106,12 +111,16 @@ impl App {
             let offers = local::workers_of_agent(d.workers(), a.name);
             v.heading(&format!("Selected agent · {}", a.name));
             let model = a.model.format();
-            let policy = local::edit_policy(&d.opencode()["agents"][a.name]);
-            let permission = match policy {
-                EditPolicy::Deny => "Edits, shell and further delegation blocked",
-                EditPolicy::Ask => "Ask before edits and shell commands",
-                EditPolicy::Allow => "Allowed with the configured permission rules",
-            };
+            for worker in offers {
+                let access = if local::worker_declines_edits(&d.workers()["workers"][worker], true) {
+                    "Read-only jobs"
+                } else {
+                    "Read-only and edit jobs"
+                };
+                let label = format!("{worker} · {access}");
+                v.draw_buttons(v.x, v.y, &[(&label, Kind::Secondary, Some(Action::OpenAgentWorker(worker.into())))]);
+                v.y += 38.0;
+            }
             v.y += ui::pairs(
                 v.p,
                 &v.ui.pal,
@@ -125,24 +134,10 @@ impl App {
                         "Effort",
                         if a.model.variant.is_empty() { "Model default".into() } else { a.model.variant.clone() },
                     ),
-                    ("Permissions", permission.into()),
                     ("Overrides", if a.builtin { "Built-in agent".into() } else { String::new() }),
                     ("Model", if narrow { model } else { String::new() }),
                 ],
             ) + 12.0;
-            if !offers.is_empty() {
-                v.heading("Used by");
-            }
-            for worker in offers {
-                let access = if d.workers()["workers"][worker]["readOnly"] == true {
-                    "Read-only jobs"
-                } else {
-                    "Read-only and edit jobs"
-                };
-                v.text(access, Level::Plain);
-                v.draw_buttons(v.x, v.y, &[(worker, Kind::Subtle, Some(Action::OpenAgentWorker(worker.into())))]);
-                v.y += 38.0;
-            }
             v.draw_buttons(
                 v.x,
                 v.y,
@@ -190,7 +185,8 @@ impl App {
                 }));
                 self.open_picker("OpenCode default agent", choices, PickTarget::DefaultAgent);
             }
-            Action::Agent(previous, model) => self.agent_form(previous, model),
+            Action::Agent(previous, model) => self.agent_form(previous, model, false),
+            Action::AgentOnly => self.agent_form(None, None, true),
             Action::OfferAgent(name) => self.offer_agent(&name)?,
             Action::ToggleAgent(name) => {
                 let a = &mut self.draft_mut()?.opencode_mut()["agents"][&name];
@@ -236,6 +232,9 @@ impl App {
                 ));
             }
             Action::OpenAgentWorker(name) => {
+                if self.studio.form.as_ref().is_some_and(|form| matches!(form.edit, Edit::Agent(..)) && form.modified) {
+                    return Err("Apply or cancel your agent changes before opening a linked worker.".into());
+                }
                 self.studio.worker = Some(name);
                 self.close_studio_dialog();
                 self.show(Page::Workers);
@@ -248,7 +247,7 @@ impl App {
                 }
                 let mut rules = self.edited_agent_rules()?.unwrap_or_default();
                 rules.push(json!({"action":action,"resource":resource,"effect":effect}));
-                self.form_area(RULES, &serde_json::to_string_pretty(&rules).unwrap());
+                self.form_area(RULES, &permission_text(Some(&Value::Array(rules))));
                 self.mark_custom_agent_rules();
             }
             _ => unreachable!(),
@@ -270,6 +269,9 @@ impl App {
             return Ok(());
         }
         let mut worker = json!({ "runs": "opencode", "agent": name });
+        if AgentPreset::matching(agent[rules_key(agent)].as_array().map(Vec::as_slice)).read_only() {
+            worker["readOnly"] = json!(true);
+        }
         if let Some(description) = agent["description"].as_str() {
             worker["description"] = json!(description);
         }
@@ -283,7 +285,7 @@ impl App {
         }
     }
 
-    fn agent_form(&mut self, previous: Option<String>, model: Option<String>) {
+    fn agent_form(&mut self, previous: Option<String>, model: Option<String>, agent_only: bool) {
         let a = previous.as_ref().map_or(Value::Null, |id| self.config()["agents"][id].clone());
         let from_model = model.is_some();
         let selected = model.unwrap_or_else(|| ModelRef::parse(&a["model"]).format());
@@ -296,70 +298,94 @@ impl App {
             }
         });
         let mode = if previous.is_none() { "subagent" } else { AgentMode::of(&a).as_str() };
-        let rules = if previous.is_some() { a.get(rules_key(&a)).cloned() } else { Some(implementer_permissions()) };
-        let preset = if rules.as_ref() == Some(&implementer_permissions()) { "implementer" } else { "custom" };
+        let (preset, rules) = if previous.is_some() {
+            let rules = a.get(rules_key(&a)).cloned();
+            (AgentPreset::matching(rules.as_ref().and_then(Value::as_array).map(Vec::as_slice)), rules)
+        } else {
+            let preset = if agent_only { AgentPreset::Custom } else { AgentPreset::Implementer };
+            (preset, preset.rules().map(Value::Array))
+        };
+        let (description, instructions) =
+            if previous.is_some() { (string(&a["description"]), string(&a["system"])) } else { preset.copy() };
         self.begin_form();
         for (id, value) in [
             (NAME, initial.as_str()),
             (MODEL, selected.as_str()),
             (MODE, mode),
-            (PRESET, preset),
+            (PRESET, preset.label()),
             (RULE_ACTION, "shell"),
             (RESOURCE, ""),
             (EFFECT, "ask"),
-            (DESC, if from_model { "Implement and verify changes." } else { string(&a["description"]) }),
+            (DESC, description),
             (WORKER, initial.as_str()),
         ] {
             self.form_input(id, value, false);
         }
-        self.form_area(
-            SYSTEM,
-            if from_model { "Make the requested change and verify it." } else { string(&a["system"]) },
-        );
+        self.form_area(SYSTEM, instructions);
         self.form_area(RULES, &permission_text(rules.as_ref()));
         let rows = vec![
-            Row::Choice("Job preset", PRESET, options(&[("implementer", "Implementer"), ("custom", "Custom")])),
+            Row::Choice(
+                "Start from",
+                PRESET,
+                AgentPreset::ALL.into_iter().map(|preset| Choice::new(preset.label(), preset.label())).collect(),
+            ),
             Row::Input("Name", NAME),
             Row::Choice("Model and effort", MODEL, model_choices),
         ];
+        let new_agent = previous.is_none();
         let mut form = Form::new(
-            if previous.is_some() { "Edit agent" } else { "New agent" },
+            if new_agent { "New agent" } else { "Edit agent" },
             Edit::Agent(previous, from_model),
             "Apply to draft",
             rows,
         );
         form.required = vec![NAME];
-        form.flags = [(HIDDEN, a["hidden"] == true), (ENABLED, a["disabled"] != true), (OFFER, from_model)]
-            .into_iter()
-            .filter_map(|(n, on)| on.then_some(n))
-            .collect();
+        form.flags = [
+            (HIDDEN, a["hidden"] == true),
+            (ENABLED, a["disabled"] != true),
+            (OFFER, new_agent && !agent_only),
+            (AGENT_ONLY, agent_only),
+        ]
+        .into_iter()
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect();
         self.open_form(form);
         self.refresh_agent_form();
     }
 
     pub(super) fn refresh_agent_form(&mut self) {
         let Some(form) = self.studio.form.as_ref() else { return };
-        let (linked, all_read_only) = match &form.edit {
-            Edit::Agent(previous, _) => {
-                let workers = self.workers_document();
-                let names = previous.as_ref().map(|name| local::workers_of_agent(workers, name)).unwrap_or_default();
-                let read_only = !names.is_empty()
-                    && names.iter().all(|name| local::worker_declines_edits(&workers["workers"][name], true));
-                (names.join(", "), read_only)
-            }
-            _ => return,
-        };
-        let read_only = if form.flag(OFFER) { form.flag(READ_ONLY) } else { all_read_only };
+        let Edit::Agent(previous, _) = &form.edit else { return };
+        let saved = previous.as_ref().map(|id| &self.config()["agents"][id]);
+        let workers = self.workers_document();
+        let linked = previous.as_ref().map(|id| local::workers_of_agent(workers, id)).unwrap_or_default();
+        let read_only_count =
+            linked.iter().filter(|name| local::worker_declines_edits(&workers["workers"][**name], true)).count();
+        let all_read_only = !linked.is_empty() && read_only_count == linked.len();
+        let mixed = read_only_count > 0 && !all_read_only;
+        let linked: Vec<String> = linked.into_iter().map(str::to_owned).collect();
+        let worker = json!({"readOnly": if form.flag(OFFER) { form.flag(READ_ONLY) } else { all_read_only }});
+        let inherited = local::ordered_permissions(self.config());
+        let inherited_restrictions = inherited.iter().any(|rule| matches!(string(&rule["effect"]), "ask" | "deny"));
         let exact = form.flag(EXACT);
-        if self.input(PRESET) == "implementer"
-            && self.edited_agent_rules().ok().flatten().as_ref() != implementer_permissions().as_array()
-        {
+        let show_before = form.flag(BEFORE);
+        let rules = self.edited_agent_rules();
+        let preset = self.agent_preset();
+        let rules_changed = saved.is_some_and(|a| permission_text(a.get(rules_key(a))) != self.area_text(RULES));
+        let before = saved
+            .filter(|_| rules_changed)
+            .map(|a| local::permission_preview(self.config(), a, &worker))
+            .or_else(|| {
+                (saved.is_none() && inherited_restrictions && preset != AgentPreset::Custom)
+                    .then(|| local::permission_preview(self.config(), &Value::Null, &worker))
+            });
+        let preview = rules
+            .as_ref()
+            .map(|rules| local::permission_preview(self.config(), &json!({"permissions": rules}), &worker));
+        let proposed = preview.map_err(|e| e.to_string());
+        if preset != AgentPreset::Custom && rules.ok().flatten() != preset.rules() {
             self.mark_custom_agent_rules();
         }
-        let preview = self.edited_agent_rules().map(|rules| {
-            let a = json!({"permissions": rules});
-            local::permission_preview(self.config(), &a, &json!({"readOnly":read_only}))
-        });
         let form = self.studio.form.as_mut().unwrap();
         form.rows.truncate(3);
         form.rows.push(Row::Heading("What this agent can do".into()));
@@ -367,9 +393,29 @@ impl App {
             "Global configuration · Project overrides, saved approvals and tool availability can affect these results."
                 .into(),
         ));
-        match preview {
-            Ok(rows) => form.rows.push(Row::Facts(rows)),
+        if before.is_some() {
+            form.rows.push(Row::Text("Proposed permissions".into()));
+        }
+        match proposed {
+            Ok(rows) => form.rows.push(Row::PermissionPreview(rows)),
             Err(message) => form.rows.push(Row::Text(message)),
+        }
+        if mixed {
+            form.rows.push(Row::Text("Some linked workers accept only read-only jobs. See Used by on the Agents page for each worker’s access.".into()));
+        }
+        if preset == AgentPreset::Researcher {
+            form.rows.push(Row::Text(
+                "Web search availability depends on the OpenCode tools installed for this project.".into(),
+            ));
+        }
+        if let Some(before) = before {
+            form.rows.push(Row::Disclosure(
+                if rules_changed { "Before this change" } else { "Before applying this preset" },
+                BEFORE,
+            ));
+            if show_before {
+                form.rows.push(Row::PermissionPreview(before));
+            }
         }
         form.rows.push(Row::Disclosure("Exact permission rules", EXACT));
         if exact {
@@ -384,18 +430,21 @@ impl App {
             ]);
         }
         form.rows.extend([Row::Input("Description", DESC), Row::Area("Instructions", SYSTEM, 106.0)]);
-        form.required.truncate(1);
-        form.rows.extend([
-            Row::Toggle("Make available to Claude as a worker", OFFER),
-            Row::Text("Claude can call this name.".into()),
-        ]);
+        if linked.is_empty() {
+            form.rows.extend([
+                Row::Toggle("Make available to Claude as a worker", OFFER),
+                Row::Text("Claude can call this name.".into()),
+            ]);
+        } else {
+            form.rows.push(Row::Heading("Used by".into()));
+            form.rows.extend(linked.iter().map(|name| Row::Link(name.clone(), Action::OpenAgentWorker(name.clone()))));
+        }
         if form.flag(OFFER) {
             form.rows.extend([
                 Row::Input("Worker name", WORKER),
                 Row::Toggle("Accept only read-only jobs", READ_ONLY),
                 Row::Text("Claude’s edit requests will be declined before this worker starts.".into()),
             ]);
-            form.required.push(WORKER);
         }
         form.rows.push(Row::Disclosure("Where this agent appears", APPEARANCE));
         if form.flag(APPEARANCE) {
@@ -408,7 +457,7 @@ impl App {
                 Row::Text(if linked.is_empty() {
                     "Workers that depend on a disabled agent cannot use it.".into()
                 } else {
-                    format!("Workers that depend on a disabled agent cannot use it. Used by {linked}.")
+                    format!("Workers that depend on a disabled agent cannot use it. Used by {}.", linked.join(", "))
                 }),
             ]);
         }
@@ -436,18 +485,76 @@ impl App {
     }
 
     fn mark_custom_agent_rules(&mut self) {
-        self.form_input(PRESET, "custom", false);
+        self.form_input(PRESET, AgentPreset::Custom.label(), false);
         if let Some(form) = &mut self.studio.form {
             form.modified = true;
         }
     }
 
-    pub(super) fn agent_form_choice(&mut self, n: u16, value: &str) {
-        if n == PRESET
-            && value == "implementer"
-            && matches!(self.studio.form.as_ref().map(|f| &f.edit), Some(Edit::Agent(..)))
-        {
-            self.form_area(RULES, &serde_json::to_string_pretty(&implementer_permissions()).unwrap());
+    fn agent_preset(&self) -> AgentPreset {
+        let label = self.input(PRESET);
+        AgentPreset::ALL.into_iter().find(|preset| preset.label() == label).unwrap_or(AgentPreset::Custom)
+    }
+
+    pub(super) fn agent_field_edited(&mut self, n: u16) {
+        let Some(form) = &mut self.studio.form else { return };
+        if !matches!(form.edit, Edit::Agent(None, _)) {
+            return;
+        }
+        match n {
+            NAME => {
+                form.flags.insert(NAME_EDITED);
+                self.sync_worker_name();
+            }
+            WORKER => {
+                form.flags.insert(WORKER_NAME_EDITED);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_worker_name(&mut self) {
+        if self.studio.form.as_ref().is_some_and(|form| !form.flag(WORKER_NAME_EDITED)) {
+            self.form_input(WORKER, &self.input(NAME), false);
+        }
+    }
+
+    pub(super) fn agent_form_choice(&mut self, n: u16) {
+        let Some(form) = self.studio.form.as_ref() else { return };
+        let Edit::Agent(previous, from_model) = &form.edit else { return };
+        let new_agent = previous.is_none();
+        let keep_model_name = *from_model;
+        let auto_name = new_agent && !form.flag(NAME_EDITED);
+        let agent_only = form.flag(AGENT_ONLY);
+        let preset = self.agent_preset();
+        if n == PRESET {
+            let Some(rules) = preset.rules() else { return };
+            self.form_area(RULES, &permission_text(Some(&Value::Array(rules))));
+            let (description, instructions) = preset.copy();
+            self.form_input(DESC, description, false);
+            self.form_area(SYSTEM, instructions);
+            if new_agent {
+                let form = self.studio.form.as_mut().unwrap();
+                if !agent_only {
+                    form.flags.insert(OFFER);
+                }
+                if preset.read_only() {
+                    form.flags.insert(READ_ONLY);
+                } else {
+                    form.flags.remove(&READ_ONLY);
+                }
+            }
+        }
+        if auto_name && preset != AgentPreset::Custom && matches!(n, PRESET | MODEL) {
+            let model = ModelRef::parse(&json!(self.input(MODEL)));
+            let name = if model.model.is_empty() {
+                String::new()
+            } else {
+                let suffix = if keep_model_name && preset == AgentPreset::Implementer { "" } else { preset.suffix() };
+                format!("{}{suffix}", local::agent_name_for(&model.model))
+            };
+            self.form_input(NAME, &name, false);
+            self.sync_worker_name();
         }
     }
 
@@ -515,14 +622,15 @@ impl App {
                 if previous.is_none() || permission_text(agent.get(key)) != self.area_text(RULES) {
                     local::set_path(&mut agent, &[key], self.edited_agent_rules()?.map(Value::Array));
                 }
-                let worker = self.input(WORKER);
                 let name = self.input(NAME);
+                let worker = self.input(WORKER);
+                let worker = if worker.is_empty() { name.as_str() } else { worker.as_str() };
                 local::put_agent(
                     self.draft_mut()?,
                     previous.as_deref(),
                     &name,
                     agent,
-                    form.flag(OFFER).then_some((worker.as_str(), form.flag(READ_ONLY))),
+                    form.flag(OFFER).then_some((worker, form.flag(READ_ONLY))),
                 )?;
                 self.studio.agent = Some(name);
             }
@@ -571,7 +679,14 @@ fn parse_policy(id: &str) -> EditPolicy {
 }
 
 fn permission_text(value: Option<&Value>) -> String {
-    value.map(|r| serde_json::to_string_pretty(r).unwrap()).unwrap_or_default()
+    match value {
+        Some(Value::Array(rules)) if rules.is_empty() => "[]".into(),
+        Some(Value::Array(rules)) => {
+            format!("[\n  {}\n]", rules.iter().map(Value::to_string).collect::<Vec<_>>().join(",\n  "))
+        }
+        Some(value) => serde_json::to_string_pretty(value).unwrap(),
+        None => String::new(),
+    }
 }
 
 fn rules_key(agent: &Value) -> &'static str {
@@ -582,12 +697,72 @@ fn rules_key(agent: &Value) -> &'static str {
     }
 }
 
-fn implementer_permissions() -> Value {
-    json!([
-        {"action":"edit","resource":"*","effect":"ask"},
-        {"action":"shell","resource":"*","effect":"ask"},
-        {"action":"subagent","resource":"*","effect":"deny"},
-        {"action":"shell","resource":"git status --short","effect":"allow"},
-        {"action":"shell","resource":"git diff --stat","effect":"allow"}
-    ])
+#[cfg(test)]
+mod tests {
+    use super::super::review_regressions::app;
+    use super::*;
+    use crate::app::FieldId;
+
+    fn choose(app: &mut App, preset: AgentPreset) {
+        app.studio_action(Action::PickField(PRESET));
+        let index = AgentPreset::ALL.iter().position(|p| *p == preset).unwrap();
+        app.studio_action(Action::Pick(index));
+    }
+
+    #[test]
+    fn named_roles_stage_permissions_and_reopen_with_the_same_preset() {
+        for preset in AgentPreset::ALL.into_iter().filter(|p| *p != AgentPreset::Custom) {
+            let (_dir, mut app) = app();
+            app.agent_action(Action::Agent(None, None)).unwrap();
+            app.set_field_text(FieldId::Studio(NAME), "my-agent");
+            app.local_field_edited(FieldId::Studio(NAME));
+            choose(&mut app, preset);
+            app.submit_studio().unwrap();
+            let agent = &app.config()["agents"]["my-agent"];
+            let (description, instructions) = preset.copy();
+            assert_eq!(agent["mode"], "subagent");
+            assert_eq!(agent["description"], description);
+            assert_eq!(agent["system"], instructions);
+            assert_eq!(agent["permissions"].as_array(), preset.rules().as_ref());
+            let worker = &app.workers_document()["workers"]["my-agent"];
+            assert_eq!(worker["agent"], "my-agent");
+            assert_eq!(local::worker_declines_edits(worker, true), preset.read_only());
+            app.agent_action(Action::Agent(Some("my-agent".into()), None)).unwrap();
+            assert_eq!(app.agent_preset(), preset);
+            assert!(!app.studio.form.as_ref().unwrap().flag(OFFER));
+        }
+    }
+
+    #[test]
+    fn fresh_custom_omits_rules_and_editing_custom_preserves_rule_order() {
+        let (_dir, mut app) = app();
+        app.agent_action(Action::AgentOnly).unwrap();
+        assert_eq!(app.agent_preset(), AgentPreset::Custom);
+        assert!(app.input(DESC).is_empty() && app.area_text(SYSTEM).is_empty());
+        app.set_field_text(FieldId::Studio(NAME), "custom-agent");
+        app.submit_studio().unwrap();
+        assert!(app.config()["agents"]["custom-agent"].get("permissions").is_none());
+        assert!(app.workers_document()["workers"]["custom-agent"].is_null());
+
+        let mut rules = AgentPreset::Reviewer.rules().unwrap();
+        rules.swap(0, 1);
+        app.draft_mut().unwrap().opencode_mut()["agents"]["custom-agent"]["permissions"] = json!(rules);
+        app.agent_action(Action::Agent(Some("custom-agent".into()), None)).unwrap();
+        assert_eq!(app.agent_preset(), AgentPreset::Custom);
+        choose(&mut app, AgentPreset::TestRunner);
+        app.refresh_agent_form();
+        assert!(app
+            .studio
+            .form
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| matches!(r, Row::Disclosure("Before this change", _))));
+        choose(&mut app, AgentPreset::Custom);
+        assert_eq!(app.edited_agent_rules().unwrap(), AgentPreset::TestRunner.rules());
+        app.form_area(RULES, &permission_text(Some(&json!(rules))));
+        app.submit_studio().unwrap();
+        assert_eq!(app.config()["agents"]["custom-agent"]["permissions"], json!(rules));
+    }
 }

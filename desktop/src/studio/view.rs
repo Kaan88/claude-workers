@@ -448,18 +448,20 @@ impl App {
                     view.w,
                 );
             }
-            Row::Facts(facts) => {
-                let h = facts_height(view.p, view.w, facts);
+            Row::Link(label, action) => view.draw_buttons(view.x, y, &[(label, Kind::Secondary, Some(action.clone()))]),
+            Row::Facts(facts) | Row::PermissionPreview(facts) => {
+                let face = if matches!(row, Row::PermissionPreview(_)) { Face::Ui } else { Face::Mono };
+                let h = facts_height(view.p, face, view.w, facts);
                 ui::card(view.p, &pal, Rect::new(view.x, y, view.w, h));
                 let label_w = 170.0_f32.min(view.w * 0.35);
                 let available = view.w - label_w - 32.0;
                 let mut top = y + 6.0;
                 for (title, value) in facts.iter().filter(|(_, text)| !text.is_empty()) {
-                    let h = measured_fact(view.p, available, value);
+                    let h = measured_fact(view.p, face, available, value);
                     view.p.text(Face::Ui, 13.0, view.x + 16.0, top + 15.0, title, pal.muted, label_w - 8.0);
-                    let text_h = view.p.paragraph_height_wrapped(Face::Mono, 12.5, available, value, Wrap::Anywhere);
+                    let text_h = view.p.paragraph_height_wrapped(face, 12.5, available, value, Wrap::Anywhere);
                     view.p.paragraph_wrapped(
-                        Face::Mono,
+                        face,
                         12.5,
                         view.x + 16.0 + label_w,
                         top + (h - text_h) / 2.0,
@@ -574,7 +576,8 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
             }
         }
         Row::SelectionCount(_) => 25.0,
-        Row::Facts(facts) => facts_height(p, w, facts) + 10.0,
+        Row::Facts(facts) => facts_height(p, Face::Mono, w, facts) + 10.0,
+        Row::PermissionPreview(facts) => facts_height(p, Face::Ui, w, facts) + 10.0,
         Row::RoutePaths(..) => 42.0,
         Row::RouteIdentity(..) => 42.0,
         Row::RouteStages(stages) => {
@@ -607,11 +610,15 @@ fn changes_height(p: &mut Painter, width: f32, changes: &[crate::local::FieldDif
     32.0 + changes.iter().map(|change| change_height(p, widths, change)).sum::<f32>()
 }
 
-fn measured_fact(p: &mut Painter, width: f32, value: &str) -> f32 {
-    (p.paragraph_height_wrapped(Face::Mono, 12.5, width, value, Wrap::Anywhere) + 12.0).max(30.0)
+fn measured_fact(p: &mut Painter, face: Face, width: f32, value: &str) -> f32 {
+    (p.paragraph_height_wrapped(face, 12.5, width, value, Wrap::Anywhere) + 12.0).max(30.0)
 }
 
-fn facts_height(p: &mut Painter, width: f32, facts: &[(&str, String)]) -> f32 {
+fn facts_height(p: &mut Painter, face: Face, width: f32, facts: &[(&str, String)]) -> f32 {
     let available = width - 170.0_f32.min(width * 0.35) - 32.0;
-    12.0 + facts.iter().filter(|(_, text)| !text.is_empty()).map(|(_, v)| measured_fact(p, available, v)).sum::<f32>()
+    12.0 + facts
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(_, v)| measured_fact(p, face, available, v))
+        .sum::<f32>()
 }

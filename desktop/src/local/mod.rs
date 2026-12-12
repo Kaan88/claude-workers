@@ -22,6 +22,7 @@
 
 mod agent_edits;
 mod agent_permissions;
+mod agent_presets;
 mod catalog;
 mod config;
 mod connection;
@@ -45,6 +46,7 @@ pub(crate) use document::SAVE_TEST;
 
 pub use agent_edits::*;
 pub use agent_permissions::*;
+pub use agent_presets::*;
 pub use catalog::*;
 pub use config::*;
 pub use connection::*;

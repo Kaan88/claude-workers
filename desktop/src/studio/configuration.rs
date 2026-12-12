@@ -80,6 +80,7 @@ impl App {
         let Some(d) = &self.studio.draft else { return };
         let state = local::context_state(d.opencode());
         v.heading("Context management");
+        let personal = local::worker_service(d.workers()) == WorkerService::Personal;
         let pal = v.ui.pal;
         let height = if matches!(state.mode, ContextMode::Both | ContextMode::None) { 147.0 } else { 120.0 };
         ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, height));
@@ -122,9 +123,19 @@ impl App {
                 v.w - 32.0,
             );
         }
-        v.y += height + 22.0;
+        v.y += height + 12.0;
+        v.text(
+            if personal {
+                "Worker jobs: use the personal OpenCode context settings."
+            } else if !state.native && !state.magic {
+                "Worker jobs: Magic Context is absent. Automatic native compaction is disabled in OpenCode."
+            } else {
+                "Worker jobs: always native compaction, without Magic Context (set by the bridge)"
+            },
+            Level::Plain,
+        );
         v.heading("Worker service");
-        let personal = local::worker_service(d.workers()) == WorkerService::Personal;
+        v.text("magicContextInJobs in workers.json moves all OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured.", Level::Plain);
         let path_line = if v.w < 740.0 { 26.0 } else { 0.0 };
         let extra = if path_line > 0.0 { 12.0 } else { 0.0 };
         ui::card(v.p, &pal, Rect::new(v.x, v.y, v.w, 112.0 + extra));
