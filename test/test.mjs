@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { ancestors, birth } from "../process-identity.mjs";
+import { ancestors, birth, processDescendants } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -661,7 +661,7 @@ await test("lost jobs are excluded from queue positions, pool holders and waits 
   assert.match(list, /^local model local-test: 0\/\d+ places held/m);
 });
 
-await test("the startup sweep prunes old lost records and preserves live records across a stale heartbeat", async () => {
+await test("the startup sweep prunes old lost records and Codex temps while preserving live jobs", async () => {
   const old = new Date(Date.now() - 25 * 3600e3);
   const veryOld = new Date(Date.now() - 5 * 24 * 3600e3);
   const token = "bridge-paused";
@@ -675,9 +675,22 @@ await test("the startup sweep prunes old lost records and preserves live records
   const oldPending = writeJob("job_expired_1", { owner: process.pid, instance: "old-instance" });
   utimesSync(oldPending, old, old);
   const oldLost = writeJob("job_expired_2", { owner: process.pid, instance: "old-instance", status: "lost", finished: old.getTime() });
+  const temp = (id, stamp) => {
+    const dir = join(lostDir, "codex-tmp", id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "scratch"), "temporary data");
+    utimesSync(dir, stamp, stamp);
+    return dir;
+  };
+  const endedTemp = temp("job_expired_2-Abc123", veryOld);
+  const orphanTemp = temp("job_orphaned_1-labelled-job-aBC123", veryOld);
+  const liveTemp = temp("job_live_1-def456", veryOld);
+  const recentTemp = temp("job_recent_1-uvw987", new Date());
+  const unrelated = temp("unrelated-old-directory-Abc123", veryOld);
   const sweeper = new Server("state-lost", { WORKERS_KEEP_DAYS: "1" });
   try {
-    await until("startup pruning without a tool call", () => !existsSync(oldPending) && !existsSync(oldLost));
+    await until("startup pruning without a tool call", () => ![oldPending, oldLost, endedTemp, orphanTemp].some(p => existsSync(p)));
+    assert.ok([liveTemp, recentTemp, unrelated].every(p => existsSync(p)));
   } finally {
     sweeper.stop();
   }
@@ -995,6 +1008,34 @@ await test("Codex unarchives a resumed thread via RPC or the CLI and retries onl
     }
     const actions = readFileSync(join(fakeDir, "codex-thread-" + session), "utf8").trim().split("\n");
     assert.deepEqual(actions, ["thread/resume", "thread/unarchive", ...(mode === "cli" ? ["cli unarchive"] : []), "thread/resume"]);
+    if (mode === "cli") {
+      const launch = JSON.parse(readFileSync(join(fakeDir, "codex-unarchive-" + session), "utf8"));
+      assert.deepEqual(launch, { temp: codexCalls().at(-1).temp, exists: true });
+    }
+  }
+});
+await test("Codex temp survives cancellation until the CLI unarchive finishes", async () => {
+  const first = await cx.result(await cx.run({ prompt: "start", worker: "cxro" }));
+  const session = /session: ([0-9a-f-]{36})/.exec(first.text)[1];
+  const release = join(fakeDir, "release-unarchive-" + session);
+  writeFileSync(join(fakeDir, "codex-archived-" + session), "slow-cli");
+  const job = await cx.run({ prompt: "resume", session });
+  let cancelled;
+  try {
+    const receipt = join(fakeDir, "codex-unarchive-" + session);
+    const { temp: [temp] } = await until("the CLI unarchive to start", () => existsSync(receipt) && JSON.parse(readFileSync(receipt, "utf8")));
+    const { childPid } = JSON.parse(readFileSync(join(cx.env.WORKERS_STATE_DIR, job + ".json"), "utf8"));
+    assert.ok(await birth(childPid));
+    cancelled = cx.call("cancel", { job });
+    await until("the app-server to stop", async () => !await birth(childPid));
+    assert.ok(existsSync(temp), "the separate CLI still owns the temp directory");
+    writeFileSync(release, "");
+    await cancelled;
+    assert.match((await cx.result(job)).text, /^status: cancelled/);
+    assert.ok(!existsSync(temp));
+  } finally {
+    writeFileSync(release, "");
+    await cancelled;
   }
 });
 await test("a Codex turn that fails is a failed job with the error and the session", async () => {
@@ -1056,6 +1097,24 @@ await test("an unexpected Codex app-server exit keeps temp while a descendant co
     assert.ok(existsSync(codexCalls().at(-1).temp[0]));
   } finally {
     if (started && await birth(pid) === started) process.kill(pid);
+  }
+});
+await test("a recorded Codex root that disappears before its snapshot keeps its temp directory", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  const dir = mkdtempSync(join(root, "codex-capture-"));
+  try {
+    const record = { pid: child.pid, birth: await until("app-server identity", () => birth(child.pid)) };
+    assert.deepEqual(await processDescendants(record), [], "a verified root can have no descendants");
+    assert.equal(await processDescendants({ ...record, birth: "reused" }), null);
+    child.kill();
+    await exited;
+    const snapshot = await processDescendants(record);
+    assert.equal(snapshot, null, "the recorded root has vanished from the process table");
+    await bridge.cleanupCodexTemp(dir, snapshot, () => true, true);
+    assert.ok(existsSync(dir), "a missing root does not prove there were no descendants");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
   }
 });
 await test("a second bridge relays a Codex message to the process that owns the turn", async () => {

@@ -86,9 +86,10 @@ export async function matches(record) {
   return !!record?.birth && sameBirth(await birth(record.pid), record.birth);
 }
 
-// Capture the process tree before an interrupt lets its root exit. Each PID is checked again before use.
+// Capture the process tree before an interrupt lets its root exit. A missing or replaced root yields null.
+// An empty array confirms that the root was present without descendants.
 export async function processDescendants(root) {
-  if (!root.birth) return [];
+  if (!root.birth) return null;
   const listOpts = { ...opts, timeout: 3000, maxBuffer: 16 * 1024 * 1024 };
   let entries;
   if (process.platform === "linux") {
@@ -97,6 +98,7 @@ export async function processDescendants(root) {
       try {
         const stat = readFileSync(`/proc/${id}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (fields[0] === "Z" || fields[0] === "X") return [];
         return [{ pid: Number(id), parent: Number(fields[1]), date: Number(fields[19]), birth: `${boot}:${fields[19]}` }];
       } catch { return []; }
     });
@@ -112,7 +114,7 @@ export async function processDescendants(root) {
     });
   }
   const parent = entries.find((entry) => entry.pid === root.pid);
-  if (!parent || !sameBirth(parent.birth, root.birth)) return [];
+  if (!parent || !sameBirth(parent.birth, root.birth)) return null;
   const tree = [parent];
   const seen = new Set([parent.pid]);
   for (const node of tree) {

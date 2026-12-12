@@ -89,6 +89,11 @@ async function fakeCodex() {
   const recordThread = (id, action) => appendFileSync(join(process.env.FAKE_DIR, "codex-thread-" + id), action + "\n");
   if (argv[0] === "unarchive") {
     recordThread(argv[1], "cli unarchive");
+    writeFileSync(join(process.env.FAKE_DIR, "codex-unarchive-" + argv[1]), JSON.stringify({ temp: [process.env.TEMP, process.env.TMP, process.env.TMPDIR], exists: existsSync(process.env.TEMP || "") }));
+    if (readFileSync(archive(argv[1]), "utf8") === "slow-cli") {
+      const release = join(process.env.FAKE_DIR, "release-unarchive-" + argv[1]);
+      while (!existsSync(release)) await new Promise(resolve => setTimeout(resolve, 50));
+    }
     rmSync(archive(argv[1]));
     process.exit(0);
   }
@@ -159,7 +164,7 @@ async function fakeCodex() {
       const marker = archive(params.threadId);
       recordThread(params.threadId, method);
       const mode = readFileSync(marker, "utf8");
-      if (mode === "cli") out({ id, error: { code: -32601, message: "Method not found" } });
+      if (mode === "cli" || mode === "slow-cli") out({ id, error: { code: -32601, message: "Method not found" } });
       else {
         if (mode !== "still archived") rmSync(marker);
         out({ id, result: {} });

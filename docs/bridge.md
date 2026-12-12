@@ -321,7 +321,7 @@ the server accepted the input for that turn. Delivery appears when Codex publish
   needs approval is refused there (seen with codex-cli 0.170.0). Edit jobs may write in the working folder
   (`workspace-write`); what needs more, such as the network, goes to Codex's automatic reviewer, since nobody is
   there to ask.
-- Each Codex job uses a fresh temp directory under the bridge state directory. This keeps Windows sandbox setup off the shared user Temp tree, and the bridge removes the directory after job teardown. If the app-server crashes during a turn and the bridge cannot verify which processes remain, it leaves the directory in place.
+- Each Codex job uses a fresh temp directory under the bridge state directory. This keeps Windows sandbox setup off the shared user Temp tree, and the bridge removes the directory after job teardown. If the app-server crashes during a turn and the bridge cannot verify which processes remain, it leaves the directory in place. Startup cleanup removes old job temp directories after the configured retention period when the job is no longer active.
 - **Images:** Codex can generate images with its built-in image tool, on read-only jobs too. It saves them under
   `~/.codex/generated_images/<session>/`, and the job's reply lists the files generated during that job under
   `images generated`. Ask for a copy in the project on an edit job. Image files passed in `files` are attached to
