@@ -1145,7 +1145,7 @@ mod review_regressions {
         app.submit_studio().unwrap();
         let agent = &app.config()["agents"]["local-coder"];
         assert_eq!(agent["description"], "Implement and verify changes.");
-        assert_eq!(agent["permissions"][3]["resource"], "git status --short");
+        assert_eq!(agent["permissions"][3]["resource"], "git status *");
         let worker = &app.workers_document()["workers"]["local-coder"];
         assert_eq!(worker["agent"], "local-coder");
         assert!(worker.get("readOnly").is_none());

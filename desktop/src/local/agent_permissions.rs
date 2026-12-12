@@ -190,7 +190,8 @@ pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<
                     && matches!(super::config::text(&r["resource"]), "*" | "**")
             });
             let baseline = global.map_or("", |r| super::config::text(&r["effect"]));
-            append(outcome(baseline, context), label.into());
+            let baseline_state = outcome(baseline, context);
+            append(baseline_state, label.into());
             for (index, rule) in rules.iter().enumerate() {
                 let resource = super::config::text(&rule["resource"]);
                 if resource.is_empty()
@@ -205,7 +206,16 @@ pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<
                         && (matches!(later_resource, "*" | "**") || later_resource == resource)
                 });
                 let state = outcome(super::config::text(&rule["effect"]), context);
-                if !shadowed && state != outcome(baseline, context) {
+                // A scoped shell deny can carve an exception out of an earlier scoped allow,
+                // even when the default for other shell commands is already deny.
+                let denies_after_allow = action == "shell"
+                    && rule["effect"] == "deny"
+                    && rules[..index].iter().any(|earlier| {
+                        earlier["effect"] == "allow"
+                            && wildcard(super::config::text(&earlier["action"]), action)
+                            && !matches!(super::config::text(&earlier["resource"]), "*" | "**")
+                    });
+                if !shadowed && (state != baseline_state || denies_after_allow) {
                     let label = if action == "shell" { resource.into() } else { format!("{label} {resource}") };
                     append(state, label);
                 }
@@ -248,7 +258,9 @@ pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard;
+    use super::*;
+    use crate::local::config::text;
+    use crate::local::AgentPreset;
 
     #[test]
     fn matcher_conforms_to_opencode_2_5_1() {
@@ -270,5 +282,35 @@ mod tests {
         ] {
             assert_eq!(wildcard(pattern, value), expected, "{pattern:?} / {value:?}");
         }
+    }
+
+    #[test]
+    fn reviewer_preview_allows_inspection_and_blocks_output_flags_and_other_commands() {
+        let agent = json!({"permissions": AgentPreset::Reviewer.rules()});
+        assert!(bridge_guarded_agent(&agent));
+        let rules = ordered_permissions(&agent).unwrap();
+        for (command, expected) in [
+            ("git log -5", "runs automatically"),
+            ("cargo test", "runs automatically"),
+            ("git diff --output=x", "blocked"),
+            ("rm -rf x", "blocked"),
+            ("rg pattern --pre=program", "blocked"),
+            ("git status > out.txt", "blocked"),
+            ("cargo test --target-dir other", "blocked"),
+        ] {
+            let rule = rules
+                .iter()
+                .rfind(|rule| wildcard(text(&rule["action"]), "shell") && wildcard(text(&rule["resource"]), command))
+                .unwrap();
+            assert_eq!(outcome(text(&rule["effect"]), Context::ReadOnly), expected, "{command}");
+        }
+
+        let preview = permission_preview(&Value::Null, &agent, &json!({"readOnly": true}));
+        let (label, read_only) = &preview[0];
+        assert_eq!(*label, "Read-only worker job");
+        let (allowed, blocked) = read_only.split_once(" — runs automatically. ").unwrap();
+        assert!(allowed.contains("git log *") && allowed.contains("cargo test *"));
+        assert!(blocked.contains("Shell") && blocked.contains("git diff *--output*") && blocked.contains("*>*"));
+        assert!(blocked.ends_with(" — blocked"));
     }
 }

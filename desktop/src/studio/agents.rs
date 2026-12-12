@@ -605,11 +605,7 @@ impl App {
         let preset = self.agent_preset();
         match n {
             PRESET => {
-                if preset == AgentPreset::Custom {
-                    self.studio.form.as_mut().unwrap().agent_preset_edits.as_mut().unwrap().pending = None;
-                } else {
-                    self.apply_agent_preset(preset);
-                }
+                self.apply_agent_preset(preset);
                 self.refresh_agent_form();
             }
             MODEL => self.suggest_agent_name(preset),
@@ -632,11 +628,19 @@ impl App {
 
     fn apply_agent_preset(&mut self, preset: AgentPreset) {
         let next = preset_fields(preset);
-        let held = self.preset_conflicts(&next);
-        self.set_preset_fields(&next, held.map(|held| !held));
+        let named = preset != AgentPreset::Custom;
+        let [rules, description, instructions] = self.preset_conflicts(&next);
+        let held = [rules, named && description, named && instructions];
+        self.set_preset_fields(&next, [!held[0], named && !held[1], named && !held[2]]);
         let pending = held.into_iter().any(|held| held).then_some(PendingPreset { preset, held });
         let form = self.studio.form.as_mut().unwrap();
-        form.agent_preset_edits = Some(PresetEdits { baseline: next, pending });
+        let edits = form.agent_preset_edits.as_mut().unwrap();
+        edits.pending = pending;
+        if !named {
+            edits.baseline[0].clear();
+            return;
+        }
+        edits.baseline = next;
         if matches!(form.edit, Edit::Agent(None, _)) {
             if !form.flag(AGENT_ONLY) {
                 form.flags.insert(OFFER);
@@ -728,12 +732,21 @@ impl App {
                 local::set_path(&mut agent, &["hidden"], form.flag(HIDDEN).then(|| json!(true)));
                 local::set_path(&mut agent, &["disabled"], (!form.flag(ENABLED)).then(|| json!(true)));
                 if previous.is_none() || agent_permission_text(&agent) != self.area_text(RULES) {
-                    let mut key = rules_key(&agent);
-                    if key == "permission" && !agent[key].is_array() {
-                        local::set_path(&mut agent, &[key], None);
-                        key = "permissions";
+                    if let Some(rules) = self.edited_agent_rules()? {
+                        let mut key = rules_key(&agent);
+                        if key == "permission" && !agent[key].is_array() {
+                            local::set_path(&mut agent, &[key], None);
+                            key = "permissions";
+                        }
+                        local::set_path(&mut agent, &[key], Some(Value::Array(rules)));
+                    } else {
+                        local::set_path(&mut agent, &["permissions"], None);
+                        local::set_path(&mut agent, &["permission"], None);
+                        // Legacy boolean tool switches are also local permission rules.
+                        if agent["tools"].as_object().is_some_and(|tools| tools.values().all(Value::is_boolean)) {
+                            local::set_path(&mut agent, &["tools"], None);
+                        }
                     }
-                    local::set_path(&mut agent, &[key], self.edited_agent_rules()?.map(Value::Array));
                 }
                 let name = self.input(NAME);
                 let worker = self.input(WORKER);
@@ -991,9 +1004,43 @@ mod tests {
             .iter()
             .any(|r| matches!(r, Row::Disclosure("Before this change", _))));
         choose(&mut app, AgentPreset::Custom);
-        assert_eq!(app.edited_agent_rules().unwrap(), AgentPreset::TestRunner.rules());
+        assert!(app.pending_agent_preset().is_none());
+        assert!(app.edited_agent_rules().unwrap().is_none());
+        let (description, instructions) = AgentPreset::TestRunner.copy();
+        assert_eq!(app.input(DESC), description);
+        assert_eq!(app.area_text(SYSTEM), instructions);
         app.form_area(RULES, &permission_text(Some(&json!(rules))));
         app.submit_studio().unwrap();
         assert_eq!(app.config()["agents"]["custom-agent"]["permissions"], json!(rules));
+    }
+
+    #[test]
+    fn custom_confirms_edited_rules_and_saves_an_inherited_policy_without_losing_prose() {
+        for replace in [false, true] {
+            let (_dir, mut app) = app();
+            app.agent_action(Action::AgentOnly).unwrap();
+            app.set_field_text(FieldId::Studio(NAME), "custom-agent");
+            app.local_field_edited(FieldId::Studio(NAME));
+            let rules = json!([{"action":"shell","resource":"pwd","effect":"allow"}]);
+            app.form_area(RULES, &permission_text(Some(&rules)));
+            app.set_field_text(FieldId::Studio(DESC), "My description");
+            app.form_area(SYSTEM, "My instructions");
+            choose(&mut app, AgentPreset::Custom);
+            let form = app.studio.form.as_ref().unwrap();
+            assert!(!form.allowed);
+            assert!(form.rows.iter().any(|row| matches!(row, Row::Text(text)
+                if text == "Replace your edited rules with the Custom preset?")));
+            app.submit_studio().unwrap();
+            assert!(app.config()["agents"]["custom-agent"].is_null());
+            app.studio_action(Action::ResolveAgentPreset(replace));
+            assert!(app.pending_agent_preset().is_none());
+            app.submit_studio().unwrap();
+            let saved = &app.config()["agents"]["custom-agent"];
+            assert_eq!(saved.get("permissions"), (!replace).then_some(&rules));
+            assert_eq!(saved["description"], "My description");
+            assert_eq!(saved["system"], "My instructions");
+            app.agent_action(Action::Agent(Some("custom-agent".into()), None)).unwrap();
+            assert_eq!(app.agent_preset(), AgentPreset::Custom);
+        }
     }
 }

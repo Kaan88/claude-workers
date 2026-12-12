@@ -1,5 +1,40 @@
 use serde_json::{json, Value};
 
+// The OpenCode shell scanner retains redirection in each command resource. Keep
+// the scoped denies below the inspection allows so the last match wins.
+const INSPECTION_SHELL: &[(&str, &str, &str)] = &[
+    ("shell", "git status *", "allow"),
+    ("shell", "git diff *", "allow"),
+    ("shell", "git log *", "allow"),
+    ("shell", "git show *", "allow"),
+    ("shell", "git blame *", "allow"),
+    ("shell", "git grep *", "allow"),
+    ("shell", "git ls-files *", "allow"),
+    ("shell", "git rev-parse *", "allow"),
+    ("shell", "git branch --show-current", "allow"),
+    ("shell", "rg *", "allow"),
+    ("shell", "grep *", "allow"),
+    ("shell", "ls *", "allow"),
+    ("shell", "cat *", "allow"),
+    ("shell", "head *", "allow"),
+    ("shell", "tail *", "allow"),
+    ("shell", "wc *", "allow"),
+    ("shell", "pwd", "allow"),
+    ("shell", "cargo check *", "allow"),
+    ("shell", "cargo test *", "allow"),
+    ("shell", "cargo tree *", "allow"),
+    ("shell", "cargo metadata *", "allow"),
+    ("shell", "npm test *", "allow"),
+    ("shell", "node --test *", "allow"),
+    ("shell", "git diff *--output*", "deny"),
+    ("shell", "git log *--output*", "deny"),
+    ("shell", "git show *--output*", "deny"),
+    ("shell", "rg *--pre*", "deny"),
+    ("shell", "*>*", "deny"),
+    ("shell", "cargo test *--target-dir*", "deny"),
+    ("shell", "cargo check *--target-dir*", "deny"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentPreset {
     Implementer,
@@ -54,8 +89,6 @@ impl AgentPreset {
     }
 
     pub fn rules(self) -> Option<Vec<Value>> {
-        const GIT: &[(&str, &str, &str)] =
-            &[("shell", "git status --short", "allow"), ("shell", "git diff --stat", "allow")];
         const RESTRICTED: &[(&str, &str, &str)] = &[
             ("*", "*", "deny"),
             ("read", "*", "allow"),
@@ -67,19 +100,25 @@ impl AgentPreset {
             ("shell", "*", "deny"),
             ("subagent", "*", "deny"),
         ];
-        let (base, extra): (&[_], &[_]) = match self {
-            Self::Implementer => (&[("edit", "*", "ask"), ("shell", "*", "ask"), ("subagent", "*", "deny")], GIT),
-            Self::Reviewer => (RESTRICTED, GIT),
-            Self::Researcher => (RESTRICTED, &[("webfetch", "https://*", "allow"), ("websearch", "*", "allow")]),
+        let (base, extra, inspection): (&[_], &[_], &[_]) = match self {
+            Self::Implementer => {
+                (&[("edit", "*", "ask"), ("shell", "*", "ask"), ("subagent", "*", "deny")], &[], INSPECTION_SHELL)
+            }
+            Self::Reviewer => (RESTRICTED, &[], INSPECTION_SHELL),
+            Self::Researcher => {
+                (RESTRICTED, &[("webfetch", "https://*", "allow"), ("websearch", "*", "allow")], INSPECTION_SHELL)
+            }
             Self::TestRunner => (
                 RESTRICTED,
                 &[("shell", "cargo check", "ask"), ("shell", "cargo test", "ask"), ("shell", "cargo build", "ask")],
+                &[],
             ),
             Self::Custom => return None,
         };
         Some(
             base.iter()
                 .chain(extra)
+                .chain(inspection)
                 .map(|(action, resource, effect)| json!({"action":action,"resource":resource,"effect":effect}))
                 .collect(),
         )
@@ -96,7 +135,38 @@ mod tests {
 
     #[test]
     fn presets_write_the_proposed_rules_in_order() {
-        let git = ["shell|git status --short|allow", "shell|git diff --stat|allow"];
+        let inspection = [
+            "shell|git status *|allow",
+            "shell|git diff *|allow",
+            "shell|git log *|allow",
+            "shell|git show *|allow",
+            "shell|git blame *|allow",
+            "shell|git grep *|allow",
+            "shell|git ls-files *|allow",
+            "shell|git rev-parse *|allow",
+            "shell|git branch --show-current|allow",
+            "shell|rg *|allow",
+            "shell|grep *|allow",
+            "shell|ls *|allow",
+            "shell|cat *|allow",
+            "shell|head *|allow",
+            "shell|tail *|allow",
+            "shell|wc *|allow",
+            "shell|pwd|allow",
+            "shell|cargo check *|allow",
+            "shell|cargo test *|allow",
+            "shell|cargo tree *|allow",
+            "shell|cargo metadata *|allow",
+            "shell|npm test *|allow",
+            "shell|node --test *|allow",
+            "shell|git diff *--output*|deny",
+            "shell|git log *--output*|deny",
+            "shell|git show *--output*|deny",
+            "shell|rg *--pre*|deny",
+            "shell|*>*|deny",
+            "shell|cargo test *--target-dir*|deny",
+            "shell|cargo check *--target-dir*|deny",
+        ];
         let restricted = [
             "*|*|deny",
             "read|*|allow",
@@ -109,9 +179,12 @@ mod tests {
             "subagent|*|deny",
         ];
         for (preset, expected) in [
-            (AgentPreset::Implementer, [&["edit|*|ask", "shell|*|ask", "subagent|*|deny"][..], &git].concat()),
-            (AgentPreset::Reviewer, [&restricted[..], &git].concat()),
-            (AgentPreset::Researcher, [&restricted[..], &["webfetch|https://*|allow", "websearch|*|allow"]].concat()),
+            (AgentPreset::Implementer, [&["edit|*|ask", "shell|*|ask", "subagent|*|deny"][..], &inspection].concat()),
+            (AgentPreset::Reviewer, [&restricted[..], &inspection].concat()),
+            (
+                AgentPreset::Researcher,
+                [&restricted[..], &["webfetch|https://*|allow", "websearch|*|allow"], &inspection].concat(),
+            ),
             (
                 AgentPreset::TestRunner,
                 [&restricted[..], &["shell|cargo check|ask", "shell|cargo test|ask", "shell|cargo build|ask"]].concat(),
