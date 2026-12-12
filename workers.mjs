@@ -279,7 +279,8 @@ async function main([command, ...args]) {
     const state = await (await loadServer()).testWorker(name);
     if (!state.ok) throw Error(state.reply || state.status);
     const answer = state.reply.split("\n\n---\n", 1)[0].trim();
-    if (answer !== "PONG") throw Error(name + " answered, but did not return PONG: " + answer.slice(0, 200) + "\nLog: " + state.log);
+    if (!/^[\s\p{P}]*pong[\s\p{P}]*$/iu.test(answer))
+      throw Error(name + " answered, but did not return PONG: " + answer.slice(0, 200) + "\nLog: " + state.log);
     return console.log(name + " answered PONG.");
   }
   await edit(raw => {

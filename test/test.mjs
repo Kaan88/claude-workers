@@ -1257,11 +1257,14 @@ await test("the job's config leaves Magic Context out and turns OpenCode's own c
   assert.deepEqual(bridge.withoutMagic({ plugin: [["@cortexkit/opencode-magic-context", {}]] }), { compaction: { auto: true } }, "the older key, an entry with options, an emptied list dropped");
 });
 
-await test("two bridges share one worker service, defer config changes until idle, and keep personal mode separate", async () => {
+await test("config refresh drains the shared service before admitting new models or agents", async () => {
   const ocDir = join(root, "oc-config");
   const jobs = join(root, "oc-jobs");
   mkdirSync(ocDir, { recursive: true });
-  writeFileSync(join(ocDir, "opencode.json"), JSON.stringify({ plugins: ["@cortexkit/opencode-magic-context@latest"], compaction: { auto: false } }));
+  const source = join(ocDir, "opencode.json");
+  const provider = { settings: { baseURL: "http://localhost:9/v1" }, models: {} };
+  const oldConfig = { plugins: ["@cortexkit/opencode-magic-context@latest"], compaction: { auto: false }, providers: { qwen4: provider } };
+  writeFileSync(source, JSON.stringify(oldConfig));
   writeFileSync(join(ocDir, "cli.json"), "{}");
   writeFileSync(join(ocDir, "service.json"), "{}");
   const definitions=join(root,"linked-definitions"); mkdirSync(definitions);
@@ -1270,27 +1273,55 @@ await test("two bridges share one worker service, defer config changes until idl
   writeFileSync(join(definitions,"SKILL.md"),"linked skill");
   const dir = join(root,"lean-fake");
   const runLog = () => readFileSync(join(dir, "run.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const env = { FAKE_DIR:dir, OPENCODE_CONFIG_DIR: ocDir, WORKERS_OPENCODE_CONFIG_DIR: jobs, WORKERS_HOME:join(root,"lean-profile") };
+  const env = { FAKE_DIR:dir, FAKE_CONFIG_CATALOG:"1", OPENCODE_CONFIG_DIR: ocDir, WORKERS_OPENCODE_CONFIG_DIR: jobs, WORKERS_HOME:join(root,"lean-profile") };
   const lean = new Server("state-lean", env), peer = new Server("state-peer", env);
-  const ids = await Promise.all([lean.run({prompt:"FAKE:hang:3000"}), peer.run({prompt:"FAKE:quick"})]);
-  assert.match((await peer.result(ids[1])).text,/PONG/);
-  const count = () => readFileSync(join(dir,"services.log"),"utf8").split("\n").filter(l => l.includes("lean-profile")).length;
-  const contract = JSON.parse(readFileSync(join(env.WORKERS_HOME,"job-service.json")));
-  assert.ok(contract.address && contract.env.OPENCODE_DB.startsWith(env.WORKERS_HOME));
-  assert.ok(!/password|token/i.test(JSON.stringify(contract)));
-  writeFileSync(join(ocDir,"cli.json"), '{"new":true}');
-  assert.match((await peer.result(await peer.run({prompt:"FAKE:quick"}))).text,/PONG/);
-  assert.equal(count(),1);
-  assert.equal(readFileSync(join(jobs,"cli.json"),"utf8"),"{}");
-  await lean.result(ids[0]);
-  await lean.result(await lean.run({prompt:"FAKE:quick"}));
-  assert.equal(count(),2);
-  assert.equal(readFileSync(join(jobs,"cli.json"),"utf8"),'{"new":true}');
-  lean.stop(); peer.stop();
+  const freshConfig = {
+    ...oldConfig,
+    providers: { qwen4: { ...provider, models: { local: {} } } },
+    agents: { "local-review": { model: { providerID: "qwen4", id: "local" } } },
+  };
+  const services = () => readFileSync(join(dir,"services.log"), "utf8").trim().split("\n").map(JSON.parse);
+  try {
+    const ids = await Promise.all([lean.run({prompt:"FAKE:gate"}), peer.run({prompt:"FAKE:quick"})]);
+    assert.match((await peer.result(ids[1])).text,/PONG/);
+    await until("the old worker is active", () => readdirSync(join(dir, "active")).some(name => /^ses_fake\d+$/.test(name)));
+    const missing = await peer.call("run", {prompt:"FAKE:quick", model:"qwen4/local"});
+    assert.equal(missing.isError, true);
+    assert.match(missing.text, /missing from the OpenCode worker catalog.*config copy may be stale.*workers finish/);
+    assert.doesNotMatch(missing.text, /sign.in/i);
+
+    const contract = JSON.parse(readFileSync(join(env.WORKERS_HOME,"job-service.json")));
+    assert.ok(contract.address && contract.env.OPENCODE_DB.startsWith(env.WORKERS_HOME));
+    assert.ok(!/password|token/i.test(JSON.stringify(contract)));
+    writeFileSync(source, JSON.stringify(freshConfig));
+    writeFileSync(join(ocDir,"cli.json"), '{"new":true}');
+    const waiting = await peer.run({prompt:"FAKE:quick", agent:"local-review", model:"qwen4/local"});
+    const newcomer = await lean.run({prompt:"FAKE:quick"});
+    await until("both bridges to see the drain", () => [["state-peer", waiting], ["state-lean", newcomer]].every(([state, id]) =>
+      /updated config/.test(readFileSync(join(root, state, id + ".json"), "utf8"))));
+    assert.equal(services().length, 1);
+    assert.equal(runLog().length, 2, "neither new job reached the old generation");
+    assert.equal(readFileSync(join(jobs,"cli.json"),"utf8"),"{}");
+
+    writeFileSync(join(dir, "release-worker"), "");
+    assert.match((await lean.result(ids[0])).text, /^finished existing work/);
+    assert.match((await peer.result(waiting)).text, /^PONG/, "keyless localhost model and new agent are usable");
+    assert.match((await lean.result(newcomer)).text, /^PONG/);
+    const [before, after] = services();
+    assert.equal(services().length, 2);
+    assert.equal(before.db, after.db);
+    assert.equal(alive(before.pid), false);
+    assert.deepEqual(runLog().map(r => r.scope), [before.pid, before.pid, after.pid, after.pid]);
+    assert.equal(readFileSync(join(jobs,"cli.json"),"utf8"),'{"new":true}');
+  } finally {
+    writeFileSync(join(dir, "release-worker"), "");
+    lean.stop(); peer.stop();
+  }
   const last = runLog().at(-1);
   assert.ok(last.args.includes("--server") && !last.args.includes("--standalone"), last.args.join(" "));
   assert.equal(last.configDir, jobs);
-  assert.deepEqual(JSON.parse(readFileSync(join(jobs, "opencode.json"), "utf8")), { compaction: { auto: true } });
+  const { plugins, ...installed } = freshConfig;
+  assert.deepEqual(JSON.parse(readFileSync(join(jobs, "opencode.json"), "utf8")), { ...installed, compaction: { auto: true } });
   assert.ok(existsSync(join(jobs, "cli.json")), "the other config files come along");
   assert.ok(!existsSync(join(jobs, "service.json")), "the service's password does not");
   assert.equal(readFileSync(join(jobs,"skills","SKILL.md"),"utf8"),"linked skill");

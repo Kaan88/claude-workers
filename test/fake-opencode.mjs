@@ -255,8 +255,12 @@ async function main() {
   const missing = db && `${db}.missing`;
   const scope = cmd === "serve" ? process.pid : rest.includes("--server") ? readJson(regFile).pid : rest.includes("--standalone") ? process.pid : "personal";
   const belongs = file => { try { return readJson(file).scope === scope; } catch { return false; } };
+  const configFile = join(process.env.OPENCODE_CONFIG_DIR || dir, "opencode.json");
+  const config = process.env.FAKE_CONFIG_CATALOG && existsSync(configFile) ? readJson(configFile) : {};
+  const guarded = ["edit", "shell"].map(action => ({ action, resource: "*", effect: "ask" }));
   const rows = () => ["fake", "deepseek", "openai"].map(id => ({ id, methods: [{ type: "key" }],
-    connections: existsSync(missing) && readFileSync(missing, "utf8") === id ? [] : [{ type: "credential" }] }));
+    connections: existsSync(missing) && readFileSync(missing, "utf8") === id ? [] : [{ type: "credential" }] }))
+    .concat(Object.keys(config.providers ?? {}).map(id => ({ id, methods: [{ type: "key" }], connections: [] })));
   function operation(op, params, out) {
     appendFileSync(join(dir, "api.log"), `${op} ${params.sessionID || ""}\n`);
     const ses = params.sessionID;
@@ -266,10 +270,15 @@ async function main() {
         data: [
           { providerID: "fake", id: "model", type: "chat", status: "active", variants: [{ id: "low" }, { id: "high" }], cost: [{ input: 1, output: 1 }], settings: {} },
           { providerID: "lan", id: "local", type: "chat", status: "active", variants: [], cost: [], settings: { baseURL: "http://127.0.0.1:9/v1" } },
-        ].filter(m => !existsSync(missing) || m.providerID !== readFileSync(missing,"utf8")),
+          ...Object.entries(config.providers ?? {}).flatMap(([providerID, provider]) =>
+            Object.keys(provider.models ?? {}).map(id => ({ providerID, id, type: "chat", status: "active" }))),
+        ],
       });
     if (op === "agent.list")
-      return out({ data: [{ id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: [{ action: "edit", resource: "*", effect: "ask" }, { action: "shell", resource: "*", effect: "ask" }] }] });
+      return out({ data: [
+        { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: guarded },
+        ...Object.entries(config.agents ?? {}).map(([id, a]) => ({ id, model: a.model, permissions: guarded })),
+      ] });
     if (op === "model.default") return out({ data: { providerID: "fake", id: "model" } });
     if (op === "session.active") return out({ data: Object.fromEntries(readdirSync(join(dir, "active")).filter(s => belongs(join(dir,"active",s))).map((s) => [s, { type: "running" }])) });
     if (op === "session.get") {
@@ -414,7 +423,7 @@ async function main() {
     process.stderr.write(`fake opencode: unknown command ${cmd}\n`);
     process.exit(1);
   }
-  appendFileSync(join(dir, "run.log"), JSON.stringify({ args: rest, db, configDir: process.env.OPENCODE_CONFIG_DIR || "" }) + "\n");
+  appendFileSync(join(dir, "run.log"), JSON.stringify({ args: rest, db, scope, configDir: process.env.OPENCODE_CONFIG_DIR || "" }) + "\n");
   let prompt = "";
   for await (const chunk of process.stdin) prompt += chunk;
   const [, kind = "quick", arg = "0"] = /FAKE:([a-z]+)(?::(\d+))?/.exec(prompt) || [];
@@ -449,7 +458,12 @@ async function main() {
   if (kind === "drop") return finishStep("PONG");
   if (kind === "quick") {
     toolDone();
-    return finishStep("PONG");
+    return finishStep(prompt.includes("Reply with exactly: PONG") ? process.env.FAKE_TEST_REPLY ?? "PONG" : "PONG");
+  }
+  if (kind === "gate") {
+    const until = Date.now() + 30000;
+    while (!existsSync(join(dir, "release-worker")) && Date.now() < until) await sleep(50);
+    return finishStep(existsSync(join(dir, "release-worker")) ? "finished existing work" : "worker gate timed out");
   }
   if (kind === "hang") {
     await sleep(Number(arg));

@@ -96,7 +96,7 @@ function parseConfig(text) {
   return JSON.parse(text.replace(/^\uFEFF/, "").replace(strings, s => s[0] === '"' ? s : " ")
     .replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, s => s === "," ? "" : s));
 }
-const skip = /^(auth\.json|service(?:-[\w-]+)?\.json|node_modules|\.git)$|\.(bak|backup)|\.lock$|\.(db|sqlite)(-wal|-shm)?$/i;
+const skip = /^(auth\.json|service(?:-[\w-]+)?\.json|node_modules|\.git)$|\.(bak|backup)|\.lock(?:$|\.(?:guard|claim)-)|\.(db|sqlite)(-wal|-shm)?$/i;
 function canonical(file) {
   if (existsSync(file)) return realpathSync.native(file);
   const parent = dirname(file);
@@ -269,7 +269,8 @@ async function readers(svc) {
     const file = join(leases,f);
     let rec, text;
     // A lease that cannot be read this instant is its owner's to keep: never delete on a failed read.
-    try { text = readFileSync(file,"utf8"); } catch { continue; }
+    try { text = readFileSync(file,"utf8"); }
+    catch (error) { if (error.code !== "ENOENT") clients.push(f); continue; }
     try { rec = JSON.parse(text); } catch { /* not one of this version's */ }
     // 3.4.0 wrote empty leases and knows nothing of this coordinator: it would stop, replace or
     // bypass the supervised service. Its lease cannot be honoured, so do not run beside it.
@@ -296,7 +297,7 @@ async function readers(svc) {
         // An interrupt is accepted at once and takes effect a moment later.
         for (const end=Date.now()+5000; Object.hasOwn((await api(svc,"/api/session/active")).data,session); await delay(150))
           if (Date.now()>end) throw Error("Worker service is blocked by a previous session still stopping.");
-      } else if (await matches(rec.child)) continue;
+      } else if (await matches(rec.child)) { clients.push(basename(file)); continue; }
     }
     rmSync(file,{force:true});
   }
@@ -390,7 +391,7 @@ export async function supervise(token) {
 }
 
 // `cancelled()` ends a wait; `waiting(text)` says why a job is held back.
-export async function acquire({cancelled, waiting}={}) {
+export async function acquire({cancelled, waiting, waitForConfig=true, continuing=false}={}) {
   let attempted=false, waited=0, stops=0, queued=false;
   // Longer than the supervisor takes to end a server that stopped answering.
   const deadline=Date.now()+150000;
@@ -398,6 +399,13 @@ export async function acquire({cancelled, waiting}={}) {
   // before the admission lock, which makes the folder
   const old=unmigrated();
   if (old) throw Error(old);
+  const waitForDrain = () => {
+    const message = "Waiting for OpenCode workers to finish so the worker service can load the updated config.";
+    if (!waitForConfig) throw Object.assign(Error(message), {code:"WORKER_CONFIG_DRAINING"});
+    if (!queued) waiting?.(message);
+    queued=true;
+    return null;
+  };
   const admit=async () => {
     for (const source of [src, join(homedir(), ".config", "opencode")].map(canonical)) {
       const dest = canonical(dst);
@@ -432,17 +440,26 @@ export async function acquire({cancelled, waiting}={}) {
     }
     const clients=await readers(svc);
     let snap;
-    try { if (!gen || !clients.length) snap=snapshot(); }
+    try { snap=snapshot(); }
     catch (e) { if (!gen) throw e; note="Worker config could not be refreshed; using its last installed copy."; }
-    if (svc && snap && gen.hash !== snap.hash) {
-      if (stops>=2) note="Worker service did not stop for a config refresh; refresh deferred.";
-      else try {
-        if (await stopIdle(svc,gen)) svc=null;
-        else if (gen.stopping) { stops++; return null; } // asked and not gone yet: never hand it out
-        else note="Worker config refresh deferred while the service is busy.";
-      } catch {
-        if (gen.stopping) { delete gen.stopping; atomic(manifest,gen); }
-        note="Worker service did not confirm an idle stop; config refresh deferred."; if (!await healthy(svc)) return null;
+    if (snap && gen?.hash !== snap.hash && !(svc && continuing)) {
+      // A second service could recover jobs still owned by this one from jobs.db.
+      // Drain leases on a live service. After it has exited, only standalone
+      // clients can still be using the database.
+      if (svc ? clients.length : clients.some(f=>f.endsWith("-private"))) return waitForDrain();
+      if (svc) {
+        if (stops>=2) throw Error("The idle worker service did not stop for a config refresh. Retry once it has stopped.");
+        let stopped;
+        try { stopped=await stopIdle(svc,gen); }
+        catch (error) {
+          // The stop may have taken effect despite a failed acknowledgement.
+          if (!gen.stopping) throw Error("Could not verify that the OpenCode worker service is idle for a config refresh.", {cause:error});
+        }
+        if (!stopped) {
+          if (gen.stopping) stops++;
+          return waitForDrain();
+        }
+        svc=null;
       }
     }
     if (!svc) {
@@ -493,8 +510,8 @@ export async function acquire({cancelled, waiting}={}) {
     await delay(queued ? 1000 : 200);
   }
 }
-export async function using(fn) {
-  const lease = await acquire();
+export async function using(fn, options) {
+  const lease = await acquire(options);
   try { return await fn(lease.svc,lease); } finally { lease.release(); }
 }
 // Use the integration list, NOT credential.list/auth export (those can return secret values).
@@ -532,25 +549,38 @@ export function configSignIn(entry, env=process.env) {
   });
   return typeof (entry?.options?.baseURL ?? entry?.api)==="string" ? true : undefined;
 }
-// `auth list` excludes providers supplied solely by config, and the model catalog (v2.4.1)
-// lists a provider as soon as a config mentions it, with or without a key. So a provider counts
-// as configured only when it is in the catalog and a config (the worker's, or the project's)
-// carries its sign-in. The answer maps a provider to true (ready) or false (its key is missing).
-export async function availableProviders(svc,cwd) {
-  let listed;
-  if (svc) listed=new Set((await api(svc,`/api/model?directory=${encodeURIComponent(cwd)}`)).data.map(m=>m.providerID));
-  else {
-    const {stdout}=await promisify(execFile)(exe,["models","--standalone"],{cwd,env:environment(null,cwd),timeout:20000,windowsHide:true,maxBuffer:8e6});
-    listed=new Set(stdout.split(/\r?\n/).filter(l=>l.includes("/")).map(l=>l.split("/")[0]));
-  }
-  const found=new Map();
+function* providerConfigs(cwd) {
   for (const dir of [dst,cwd,join(cwd,".opencode")]) for (const name of ["opencode.json","opencode.jsonc"]) {
     let cfg;
     try { cfg=parseConfig(readFileSync(join(dir,name),"utf8")); } catch { continue; }
-    for (const [id,entry] of Object.entries({...cfg?.providers,...cfg?.provider})) {
-      const state=configSignIn(entry);
-      if (state!==undefined && listed.has(id)) found.set(id,state);
-    }
+    yield* Object.entries({...cfg?.providers,...cfg?.provider});
+  }
+}
+
+export function providerBaseURLs(cwd) {
+  const bases=new Map();
+  for (const [id,entry] of providerConfigs(cwd)) {
+    const base=entry?.settings?.baseURL ?? entry?.options?.baseURL ?? entry?.baseURL ?? entry?.api;
+    if (typeof base === "string" && base) bases.set(id,base);
+  }
+  return bases;
+}
+
+export async function listedModels(svc,cwd) {
+  if (svc) return (await api(svc,`/api/model?directory=${encodeURIComponent(cwd)}`)).data;
+  const {stdout}=await promisify(execFile)(exe,["models","--standalone"],{cwd,env:environment(null,cwd),timeout:20000,windowsHide:true,maxBuffer:8e6});
+  return stdout.split(/\r?\n/).map(line => /^([^/\s]+)\/(\S+)$/.exec(line.trim())).filter(Boolean)
+    .map(([,providerID,id]) => ({providerID,id}));
+}
+
+// `auth list` excludes providers supplied solely by config. Count configured sign-in
+// only when the provider is also listed by the selected OpenCode runtime.
+export async function availableProviders(svc,cwd,models) {
+  const listed=new Set((models ?? await listedModels(svc,cwd)).map(m=>m.providerID));
+  const found=new Map();
+  for (const [id,entry] of providerConfigs(cwd)) {
+    const state=configSignIn(entry);
+    if (state!==undefined && listed.has(id)) found.set(id,state);
   }
   return found;
 }

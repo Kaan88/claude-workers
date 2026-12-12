@@ -37,8 +37,10 @@ try {
   assert.equal(lease.svc,null); assert.match(lease.note,/standalone/);
   assert.equal(readFileSync(join(paths.OPENCODE_CONFIG_DIR,"agents","agent.md"),"utf8"),"linked agent");
   assert.ok(!existsSync(join(leases,"reused-private")));
-  lease.release();
   writeFileSync(join(linked,"agent.md"),"new config");
+  await assert.rejects(acquire({waitForConfig:false}), {code:"WORKER_CONFIG_DRAINING"});
+  assert.equal(readFileSync(join(paths.OPENCODE_CONFIG_DIR,"agents","agent.md"),"utf8"),"linked agent");
+  lease.release();
   lease=await acquire(); assert.equal(lease.svc,null); lease.release();
   assert.equal(readFileSync(join(paths.OPENCODE_CONFIG_DIR,"agents","agent.md"),"utf8"),"new config");
   delete process.env.FAKE_NO_SERVICE;
@@ -63,12 +65,23 @@ try {
 
   writeFileSync(join(src,"opencode.json"),"{");
   lease=await acquire(); assert.equal(lease.svc.pid,svc.pid); assert.match(lease.note,/last installed/); lease.release();
+  lease=await acquire();
   put(join(src,"opencode.json"),{});
-  for (const fault of ["active-unavailable","stop-unavailable"]) {
-    writeFileSync(join(fake,fault),"");
-    lease=await acquire(); assert.equal(lease.svc.pid,svc.pid); assert.match(lease.note,/deferred/); lease.release();
-    rmSync(join(fake,fault));
-  }
+  await assert.rejects(acquire({waitForConfig:false}), {code:"WORKER_CONFIG_DRAINING"});
+  const continuing=await acquire({continuing:true,waitForConfig:false});
+  assert.equal(continuing.svc.pid,svc.pid, "a reconnect belongs to existing work");
+  continuing.release(); lease.release();
+  writeFileSync(join(fake,"active-unavailable"),"");
+  await assert.rejects(acquire(), /verify that the OpenCode worker service is idle/);
+  assert.equal(json(manifest).stopping,undefined);
+  rmSync(join(fake,"active-unavailable"));
+  writeFileSync(join(fake,"stop-unavailable"),"");
+  await assert.rejects(acquire({waitForConfig:false}), {code:"WORKER_CONFIG_DRAINING"});
+  assert.ok(json(manifest).stopping && await birth(svc.pid), "an uncertain stop reserves jobs.db");
+  assert.ok(!existsSync(join(paths.OPENCODE_CONFIG_DIR,"opencode.json")));
+  rmSync(join(fake,"stop-unavailable"));
+  put(manifest,{...json(manifest),stopping:Date.now()-15000});
+  lease=await acquire(); assert.notEqual(lease.svc.pid,svc.pid); svc=lease.svc; lease.release();
   const ses="ses_fake123";
   put(join(fake,"active",ses),{scope:svc.pid});
   put(join(leases,"lost-service"),{pid:process.pid,birth:"dead incarnation",session:ses});
@@ -143,10 +156,13 @@ try {
   assert.deepEqual(readdirSync(leases).filter(f=>f.includes("legacy")),[],"a dead or unrelated process's empty lease is dropped");
 
   // A server that stops answering is ended by its supervisor, and its identity forgotten.
+  lease=await acquire();
   await api(svc,"/test/stop");
   await until("a service that exited by itself to be forgotten",()=>json(manifest).pid===null);
+  put(join(src,"opencode.json"),{});
   Object.assign(process.env,{WORKERS_OPENCODE_SERVICE_IDLE_MS:"700",WORKERS_OPENCODE_SERVICE_HUNG_MS:"1500"}); // read by the next supervisor
-  lease=await acquire(); svc=lease.svc; assert.ok(svc);
+  const recovered=await acquire({waitForConfig:false});
+  lease.release(); lease=recovered; svc=lease.svc; assert.ok(svc);
   await delay(2500); assert.ok(await birth(svc.pid),"a leased service is not idle");
   writeFileSync(join(fake,"hung"),"");
   await until("the supervisor to end the silent service",async()=>!await birth(svc.pid) && json(manifest).pid===null);

@@ -176,6 +176,17 @@ test("the Codex picker follows model pages, and the test uses the named runtime"
   await assert.rejects(p.cli("test", "missing"), { stderr: /unknown worker "missing"/ });
 });
 
+test("the worker smoke test accepts punctuation and case around PONG but rejects extra words", async () => {
+  const p = profile();
+  p.write({ magicContextInJobs: true, workers: { review: { runs: "opencode", agent: "deepseek-flash" } } });
+  for (const reply of ["PONG.", "  «pOnG!»  "]) {
+    p.env.FAKE_TEST_REPLY = reply;
+    assert.match(await p.cli("test", "review"), /review answered PONG/);
+  }
+  p.env.FAKE_TEST_REPLY = "PONG and done.";
+  await assert.rejects(p.cli("test", "review"), { stderr: /did not return PONG/ });
+});
+
 test("the Claude picker offers the bridge's aliases", async () => {
   const p = profile();
   p.env.WORKERS_CLAUDE = "";

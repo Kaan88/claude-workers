@@ -570,7 +570,7 @@ function offReason(ref) {
   return "";
 }
 const catalogFile = (personal) => join(STATE_DIR, `catalog-${createHash("sha1").update(JSON.stringify([process.cwd().toLowerCase(), personal ? "personal" : profile.paths.OPENCODE_DB])).digest("hex").slice(0, 10)}.json`);
-const LOCAL_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$|[^.]+$|.*\.local$)/i;
+const LOCAL_HOST = /^(?:localhost\.?$|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$|[^.]+$|.*\.local$)/i;
 
 // OpenCode's background service, asked directly where its address is known. `opencode api` starts a CLI for every
 // question, and a CLI that gets no answer within a few seconds restarts the service, which cuts every job running
@@ -648,9 +648,10 @@ function ocCli(op, params = [], timeout = 20000, svc) {
 
 const refOf = (m) => `${m.providerID}/${m.id}`;
 const isFree = (m) => m.providerID === "opencode" && (/-free$/i.test(m.id) || (m.cost || []).every((c) => !c.input && !c.output));
-function isLocal(m) {
+const baseURL = (m, configured) => m.settings?.baseURL || configured.get(m.providerID);
+function isLocal(m, configured) {
   try {
-    return LOCAL_HOST.test(new URL(m.settings?.baseURL || "").hostname);
+    return LOCAL_HOST.test(new URL(baseURL(m, configured) || "").hostname);
   } catch {
     return false;
   }
@@ -662,8 +663,9 @@ function guardedAgent(a) {
   return [last("edit"), last("shell")].every((r) => r && r.effect !== "allow");
 }
 
-async function fetchCatalog() {
-  const [models, agents, def] = workerSet().magic
+async function fetchCatalog({ waitForConfig = true } = {}) {
+  const personal = workerSet().magic;
+  const [models, agents, def, configured = new Map()] = personal
     ? await Promise.all([ocApi("model.list"), ocApi("agent.list"), ocApi("model.default").catch(() => null)])
     : await profile.using(async svc => {
       const endpoints = [["model.list","/api/model"],["agent.list","/api/agent"],["model.default","/api/model/default"]];
@@ -671,16 +673,20 @@ async function fetchCatalog() {
       const ask = ([op, path]) => svc
         ? profile.api(svc, `${path}?directory=${encodeURIComponent(process.cwd())}`, {timeout:20000}).then(r => r.data ?? r)
         : ocCli(op, [`directory=${process.cwd()}`], 20000, null);
-      return Promise.all(endpoints.map((entry, i) => i === 2 ? ask(entry).catch(() => null) : ask(entry)));
-    });
+      const catalog = await Promise.all(endpoints.map((entry, i) => i === 2 ? ask(entry).catch(() => null) : ask(entry)));
+      return [...catalog, profile.providerBaseURLs(process.cwd())];
+    }, { waitForConfig });
   const all = new Map();
   for (const m of models) {
     if (m.enabled === false || (m.type && m.type !== "chat") || (m.status && !/^(active|beta)$/.test(m.status))) continue;
-    all.set(refOf(m), { ref: refOf(m), provider: m.providerID, id: m.id, efforts: (m.variants || []).map((v) => v.id), free: isFree(m), local: isLocal(m) });
+    all.set(refOf(m), { ref: refOf(m), provider: m.providerID, id: m.id, efforts: (m.variants || []).map((v) => v.id), free: isFree(m), local: isLocal(m, configured) });
   }
   // local servers come and go: probe each one (any HTTP answer = up), in parallel, 1.5 s at most
   const bases = new Map();
-  for (const m of models) if (all.get(refOf(m))?.local && m.settings?.baseURL) bases.set(refOf(m), m.settings.baseURL.replace(/\/+$/, ""));
+  for (const m of models) {
+    const base = baseURL(m, configured);
+    if (all.get(refOf(m))?.local && base) bases.set(refOf(m), base.replace(/\/+$/, ""));
+  }
   const up = new Map();
   await Promise.all(
     [...new Set(bases.values())].map((b) =>
@@ -730,7 +736,7 @@ let clientReady = false;
 // Refreshes the catalog; when it changed after Claude already listed the tools, tells it to list them again.
 function refreshCatalog() {
   const personal = workerSet().magic;
-  refreshing ??= fetchCatalog()
+  refreshing ??= fetchCatalog({ waitForConfig: false })
     .then((fresh) => {
       if (workerSet().magic !== personal) { catalogMode = undefined; return; }
       catalogError = "";
@@ -745,6 +751,7 @@ function refreshCatalog() {
     })
     .catch((e) => {
       catalogError = e.message.split("\n")[0].slice(0, 200);
+      return e.code === "WORKER_CONFIG_DRAINING";
     })
     .finally(() => {
       refreshing = null;
@@ -937,15 +944,19 @@ async function validate(args) {
     return "";
   };
   let err = check();
-  if (err && (Date.now() - catalog.at > 10000 || (!workerSet().magic && err.startsWith("unknown model")))) {
-    await refreshCatalog();
+  if (err && (Date.now() - catalog.at > 10000 || !workerSet().magic)) {
+    if (await refreshCatalog()) return ""; // validate against the new generation after admission
     err = check();
   }
   if (err?.startsWith("unknown model") && !workerSet().magic) {
     try {
-      const fix = await profile.using(svc => missingSignIn(svc, resolveModel(args), resolve(args.directory || ".")));
+      const fix = await profile.using(svc => missingSignIn(svc, resolveModel(args), resolve(args.directory || ".")),
+        { waitForConfig: false });
       if (fix) return fix;
-    } catch { /* keep the original validation error */ }
+    } catch (error) {
+      if (error.code === "WORKER_CONFIG_DRAINING") return "";
+      // Keep the original validation error when the catalog cannot be verified.
+    }
   }
   return err;
 }
@@ -1663,11 +1674,24 @@ const RESUME_PROMPT =
   "A command that was running at that moment did not finish: check what it left behind before relying on it. " +
   "Then carry on with the task from where you stopped, and reply as the task asked.";
 
-async function missingSignIn(svc, model, cwd) {
-  const provider = model.split("/")[0];
-  if (!provider || findModel(model)?.local || findModel(model)?.free) return "";
+async function missingSignIn(svc, model, cwd, effort) {
+  if (!model.includes("/")) return "";
+  const models = await profile.listedModels(svc, cwd);
+  const current = models.find(entry => refOf(entry).toLowerCase() === model.toLowerCase());
+  if (!current)
+    return `Model "${model}" is missing from the OpenCode worker catalog. The worker config copy may be stale. It refreshes for new jobs as soon as the current OpenCode workers finish.`;
+  if (current.enabled === false || (current.type && current.type !== "chat") || (current.status && !/^(active|beta)$/.test(current.status)))
+    return `Model "${model}" is unavailable for OpenCode workers.`;
+  if (effort && svc) {
+    const levels = (current.variants || []).map(v => v.id);
+    if (!levels.includes(effort))
+      return levels.length ? `${model} has effort levels ${levels.join(", ")}; "${effort}" is not one of them` : `${model} has no effort levels; leave \`effort\` out`;
+  }
+  const provider = current.providerID;
+  const free = svc ? isFree(current) : findModel(model)?.free;
+  if (isLocal(current, profile.providerBaseURLs(cwd)) || free) return "";
   const rows = await profile.integrations(svc, cwd);
-  const available = await profile.availableProviders(svc,cwd);
+  const available = await profile.availableProviders(svc,cwd,models);
   const status = profile.signInStatus(rows, provider, available);
   // The standalone auth list contains only connected integrations. A remote worker
   // still needs an actionable error when its provider is absent from that list.
@@ -2123,7 +2147,7 @@ async function runAgent(job, args) {
       }
       ref ||= profile.configModel(args.agent || pickAgent(args)) || resolveModel(args);
       if (offReason(ref)) return finish(job, "failed", switchedOff(ref));
-      const missing = await missingSignIn(lease.svc, ref, cwd);
+      const missing = await missingSignIn(lease.svc, ref, cwd, args.effort);
       if (missing) return finish(job, "failed", missing);
       if (args.effort && !args.model) args.model = ref; // use the same project model that we checked
     }
@@ -2509,7 +2533,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       mark();
       try {
         if (lease?.svc) {
-          const replacement = await profile.acquire({ cancelled: () => ended });
+          const replacement = await profile.acquire({ cancelled: () => ended, continuing: true });
           if (!replacement.svc) { replacement.release(); throw Error("No worker session service to verify the earlier run."); }
           lease.release();
           Object.assign(lease, replacement);

@@ -133,6 +133,11 @@ jobs have overlapped for ten minutes, a new job waits (it can be cancelled) unti
 gets a chance to start again. A live but unresponsive service reserves the database; jobs wait for it instead
 of opening it standalone. Closing a Claude session does not stop the shared service.
 
+Every worker admission checks the source OpenCode config for changes, even with other bridge clients attached.
+When it changes, new jobs wait while existing jobs finish. The bridge then stops the idle service, installs the
+new copy and starts a fresh service on the same `jobs.db`. Standalone jobs also finish before the copy changes.
+An unreadable config edit leaves the last installed copy in use until the source can be read again.
+
 An independent supervisor (`supervisor.mjs`, started by the first bridge that needs the service) owns the
 service process. It retires the service after ten minutes without leases or active sessions, and ends one that
 stops answering (after 90 seconds; a first start gets 270), so the next job starts a fresh one. On Windows it
