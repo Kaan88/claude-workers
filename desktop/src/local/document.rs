@@ -21,6 +21,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "worker_lock.rs"]
+mod worker_lock;
+use worker_lock::WorkerFileLock;
+
 const MISSING_CONFIG: &str = "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
 const MISSING_WORKERS: &str = "{\n  \"workers\": {}\n}\n";
 static SAVING: Mutex<()> = Mutex::new(());
@@ -151,6 +155,7 @@ pub struct SaveReport {
 #[derive(Debug)]
 pub enum SaveIssue {
     Busy,
+    WorkerBusy { writer: String, pid: u32 },
     Conflict,
     Invalid(String),
     Schema(Vec<ValidationIssue>),
@@ -161,6 +166,7 @@ impl std::fmt::Display for SaveIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => f.write_str("A save is already in progress."),
+            Self::WorkerBusy { writer, pid } => write!(f, "Being saved by {writer}, pid {pid}."),
             Self::Conflict => f.write_str("The file changed outside this editor. Reload it before saving."),
             Self::Invalid(s) => f.write_str(s),
             Self::Schema(issues) => {
@@ -679,7 +685,7 @@ impl DraftFile {
         } else {
             logical.clone()
         };
-        let _worker_lock = (file == LocalFile::Workers).then(|| WorkerFileLock::acquire(&target)).transpose()?;
+        let worker_lock = (file == LocalFile::Workers).then(|| WorkerFileLock::acquire(&target)).transpose()?;
         let current = self.snapshot.checked_bytes()?;
         let path = &target;
         fs::create_dir_all(parent(path)).map_err(SaveIssue::Io)?;
@@ -695,13 +701,17 @@ impl DraftFile {
         }
         self.snapshot.checked_bytes()?;
         // An external editor can still change the destination between this check and replacement.
-        staged.replace(path, current.is_some()).map_err(|e| {
+        let replace = || staged.replace(path, current.is_some()).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 SaveIssue::Conflict
             } else {
                 SaveIssue::Io(e)
             }
-        })?;
+        });
+        match &worker_lock {
+            Some(lock) => lock.commit(replace)?,
+            None => replace()?,
+        }
         let backup = backup.map(StagedFile::keep);
         self.snapshot.revision = revision(Some(raw.as_bytes()));
         self.snapshot.raw = raw;
@@ -745,26 +755,6 @@ fn worker_target(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many symlinks in the workers path."))
-}
-
-struct WorkerFileLock(PathBuf);
-
-impl WorkerFileLock {
-    fn acquire(target: &Path) -> Result<Self, SaveIssue> {
-        let mut lock = target.as_os_str().to_os_string();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        drop(private_create(&lock).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists { SaveIssue::Busy } else { SaveIssue::Io(error) }
-        })?);
-        Ok(Self(lock))
-    }
-}
-
-impl Drop for WorkerFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 struct StagedFile(Option<PathBuf>);
@@ -1116,11 +1106,12 @@ mod tests {
         draft.value["default"] = "review".into();
         let next = draft.render(false).unwrap();
 
-        // Create the exact exclusive file used by workers.mjs.
+        // Write the shared owner record as workers.mjs would.
         let mut lock_path = target.as_os_str().to_os_string();
         lock_path.push(".lock");
-        fs::write(&lock_path, "").unwrap();
-        assert!(matches!(draft.commit(next.clone(), LocalFile::Workers), Err(SaveIssue::Busy)));
+        worker_lock::write_test_owner(Path::new(&lock_path), "workers.mjs");
+        let error = draft.commit(next.clone(), LocalFile::Workers).unwrap_err();
+        assert_eq!(error.to_string(), format!("Being saved by workers.mjs, pid {}.", std::process::id()));
         let other = r#"{"workers":{"from-cli":{"runs":"codex"}}}"#;
         fs::write(&path, other).unwrap();
         fs::remove_file(&lock_path).unwrap();

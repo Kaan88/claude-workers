@@ -104,7 +104,7 @@ async function edit(action) {
   const migration = unmigrated();
   if (migration) throw Error(migration);
   const target = workerTarget(workerFile);
-  await lockWorkers(target, () => {
+  await lockWorkers(target, commit => {
     const saved = configuration(target);
     const outer = memberText(saved?.text || "{}");
     const { raw, fields } = saved
@@ -115,10 +115,10 @@ async function edit(action) {
     action(raw, !!saved);
     const changed = patchMembers(outer, before, raw);
     changed.set("workers", renderMembers(patchMembers(fields, beforeWorkers, raw.workers), 2));
-    atomicText(target, renderMembers(changed) + "\n", () => {
+    return commit(() => atomicText(target, renderMembers(changed) + "\n", () => {
       if (workerTarget(workerFile) !== target || workerText(target) !== (saved?.text ?? null))
         throw Error("The workers file changed on disk. Retry with the current file.");
-    });
+    }));
   });
 }
 

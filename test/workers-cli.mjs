@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { birth } from "../process-identity.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "workers-cli-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -218,12 +219,49 @@ test("edits preserve an implicit default and untouched JSON numbers", async () =
 test("CLI honors the desktop lock and sees edits made before it acquires the lock", async () => {
   const p = profile();
   p.write({ workers: {} });
-  writeFileSync(p.file + ".lock", "");
-  await assert.rejects(p.cli("add", "cli", "--runs", "claude"), { stderr: /Workers file is locked/ });
+  const owner = { pid: process.pid, birth: await birth(process.pid), created: Date.now(), writer: "Claude Workers", token: "desktop" };
+  writeFileSync(p.file + ".lock", JSON.stringify(owner));
+  await assert.rejects(p.cli("add", "cli", "--runs", "claude"), {
+    stderr: new RegExp(`Workers file is locked\\. Being saved by Claude Workers, pid ${process.pid}`),
+  });
   p.write({ workers: { desktop: { runs: "codex" } } });
   rmSync(p.file + ".lock");
   await p.cli("add", "cli", "--runs", "claude");
   assert.deepEqual(Object.keys(p.read().workers), ["desktop", "cli"]);
+  assert.ok(!existsSync(p.file + ".lock"));
+});
+
+test("CLI reclaims an old empty lock with two simultaneous takers", async () => {
+  const p = profile();
+  p.write({ workers: {} });
+  const lock = p.file + ".lock";
+  writeFileSync(lock, "");
+  const old = new Date(Date.now() - 10_000);
+  utimesSync(lock, old, old);
+  await Promise.all([
+    p.cli("add", "first", "--runs", "claude"),
+    p.cli("add", "second", "--runs", "codex"),
+  ]);
+  assert.deepEqual(Object.keys(p.read().workers).sort(), ["first", "second"]);
+  assert.ok(!existsSync(lock));
+});
+
+test("CLI replaces dead and reused owners and a live owner's expired lease", async () => {
+  const p = profile();
+  p.write({ workers: {} });
+  const child = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve, reject) => child.once("close", resolve).once("error", reject));
+  const live = await birth(process.pid);
+  const records = [
+    { pid: child.pid, birth: live, created: Date.now() },
+    { pid: process.pid, birth: "reused", created: Date.now() },
+    { pid: process.pid, birth: live, created: Date.now() - 60_001 },
+  ];
+  for (const [index, record] of records.entries()) {
+    writeFileSync(p.file + ".lock", JSON.stringify({ ...record, writer: "Claude Workers", token: "desktop" }));
+    await p.cli("add", "worker-" + index, "--runs", "claude");
+  }
+  assert.equal(Object.keys(p.read().workers).length, 3);
   assert.ok(!existsSync(p.file + ".lock"));
 });
 
