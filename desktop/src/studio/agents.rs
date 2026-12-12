@@ -33,7 +33,13 @@ const IMPORT_NAME: u16 = 100;
 #[derive(Default)]
 pub(super) struct PresetEdits {
     baseline: [String; 3],
-    pending: Option<AgentPreset>,
+    pending: Option<PendingPreset>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingPreset {
+    preset: AgentPreset,
+    held: [bool; 3],
 }
 
 impl App {
@@ -248,7 +254,10 @@ impl App {
             Action::ImportAgents => self.import_agent_form(),
             Action::ResolveAgentPreset(replace) => {
                 if let Some(preset) = self.pending_agent_preset() {
-                    self.apply_agent_preset(preset, replace);
+                    if replace {
+                        self.set_preset_fields(&preset_fields(preset.preset), preset.held);
+                    }
+                    self.studio.form.as_mut().unwrap().agent_preset_edits.as_mut().unwrap().pending = None;
                     self.refresh_agent_form();
                 }
             }
@@ -398,20 +407,19 @@ impl App {
         };
         let proposed = proposed.map_err(str::to_owned);
         let pending = self.pending_agent_preset();
-        let prompt = pending.map(|preset| {
+        let prompt = pending.map(|pending| {
             let names = ["rules", "description", "instructions"];
-            let fields = self.preset_conflicts(&preset_fields(preset));
             let edited =
-                names.into_iter().zip(fields).filter_map(|(name, edited)| edited.then_some(name)).collect::<Vec<_>>();
+                names.into_iter().zip(pending.held).filter_map(|(name, held)| held.then_some(name)).collect::<Vec<_>>();
             match edited.split_last() {
-                None => format!("Use the {} preset?", preset.label()),
+                None => format!("Use the {} preset?", pending.preset.label()),
                 Some((last, preceding)) => {
                     let fields = if preceding.is_empty() {
                         last.to_string()
                     } else {
                         format!("{} and {last}", preceding.join(", "))
                     };
-                    format!("Replace your edited {fields} with the {} preset?", preset.label())
+                    format!("Replace your edited {fields} with the {} preset?", pending.preset.label())
                 }
             }
         });
@@ -441,6 +449,9 @@ impl App {
         ));
         if before.is_some() {
             form.rows.push(Row::Text("Proposed permissions".into()));
+        }
+        if pending.is_some_and(|pending| pending.held[0]) {
+            form.rows.push(Row::Text("Showing your current rules until you choose Replace or Keep mine".into()));
         }
         match proposed {
             Ok(rows) => form.rows.push(Row::PermissionPreview(rows)),
@@ -571,7 +582,7 @@ impl App {
         }
     }
 
-    fn pending_agent_preset(&self) -> Option<AgentPreset> {
+    fn pending_agent_preset(&self) -> Option<PendingPreset> {
         self.studio.form.as_ref()?.agent_preset_edits.as_ref()?.pending
     }
 
@@ -594,36 +605,38 @@ impl App {
         let preset = self.agent_preset();
         match n {
             PRESET => {
-                let pending = preset != AgentPreset::Custom
-                    && self.preset_conflicts(&preset_fields(preset)).into_iter().any(|edited| edited);
-                self.studio.form.as_mut().unwrap().agent_preset_edits.as_mut().unwrap().pending =
-                    pending.then_some(preset);
-                if !pending && preset != AgentPreset::Custom {
-                    self.apply_agent_preset(preset, false);
+                if preset == AgentPreset::Custom {
+                    self.studio.form.as_mut().unwrap().agent_preset_edits.as_mut().unwrap().pending = None;
+                } else {
+                    self.apply_agent_preset(preset);
                 }
                 self.refresh_agent_form();
             }
-            MODEL if self.pending_agent_preset().is_none() => self.suggest_agent_name(preset),
+            MODEL => self.suggest_agent_name(preset),
             _ => {}
         }
     }
 
-    fn apply_agent_preset(&mut self, preset: AgentPreset, replace: bool) {
-        let next = preset_fields(preset);
+    fn set_preset_fields(&mut self, next: &[String; 3], update: [bool; 3]) {
         let current = self.current_preset_fields();
-        let edited = self.preset_conflicts(&next);
-        let update = |i: usize| current[i] != next[i] && (replace || !edited[i]);
-        if update(0) {
+        if update[0] && current[0] != next[0] {
             self.form_area(RULES, &next[0]);
         }
-        if update(1) {
+        if update[1] && current[1] != next[1] {
             self.form_input(DESC, &next[1], false);
         }
-        if update(2) {
+        if update[2] && current[2] != next[2] {
             self.form_area(SYSTEM, &next[2]);
         }
+    }
+
+    fn apply_agent_preset(&mut self, preset: AgentPreset) {
+        let next = preset_fields(preset);
+        let held = self.preset_conflicts(&next);
+        self.set_preset_fields(&next, held.map(|held| !held));
+        let pending = held.into_iter().any(|held| held).then_some(PendingPreset { preset, held });
         let form = self.studio.form.as_mut().unwrap();
-        form.agent_preset_edits = Some(PresetEdits { baseline: next, pending: None });
+        form.agent_preset_edits = Some(PresetEdits { baseline: next, pending });
         if matches!(form.edit, Edit::Agent(None, _)) {
             if !form.flag(AGENT_ONLY) {
                 form.flags.insert(OFFER);
@@ -865,20 +878,29 @@ mod tests {
             let (_dir, mut app) = app();
             app.agent_action(Action::Agent(None, None)).unwrap();
             app.set_field_text(FieldId::Studio(NAME), "my-worker");
+            app.local_field_edited(FieldId::Studio(NAME));
             let rules = json!([{"action":"read","resource":"docs/*","effect":"allow"}]);
             app.form_area(RULES, &permission_text(Some(&rules)));
             app.form_area(SYSTEM, "My instructions.");
             let prior = app.current_preset_fields();
+            let target = preset_fields(AgentPreset::Reviewer);
             choose(&mut app, AgentPreset::Reviewer);
-            assert_eq!(app.pending_agent_preset(), Some(AgentPreset::Reviewer));
-            assert_eq!(app.current_preset_fields(), prior);
-            assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Text(text) if
+            assert_eq!(app.pending_agent_preset().map(|pending| pending.preset), Some(AgentPreset::Reviewer));
+            assert_eq!(app.current_preset_fields(), [prior[0].clone(), target[1].clone(), prior[2].clone()]);
+            let form = app.studio.form.as_ref().unwrap();
+            assert!(!form.allowed);
+            assert!(form.flag(OFFER) && form.flag(READ_ONLY));
+            assert!(form.rows.iter().any(|row| matches!(row, Row::Text(text) if
                 text == "Replace your edited rules and instructions with the Read-only reviewer preset?")));
+            assert!(form.rows.windows(2).any(|rows| matches!(rows,
+                [Row::Text(note), Row::PermissionPreview(preview)]
+                if note == "Showing your current rules until you choose Replace or Keep mine"
+                    && preview[0].1.contains("Bridge declines before launch"))));
             app.submit_studio().unwrap();
             assert!(app.config()["agents"]["my-worker"].is_null());
             app.studio_action(Action::ResolveAgentPreset(replace));
             assert!(app.pending_agent_preset().is_none());
-            let target = preset_fields(AgentPreset::Reviewer);
+            assert!(app.studio.form.as_ref().unwrap().allowed);
             assert_eq!(app.input(DESC), target[1]);
             assert_eq!(app.area_text(RULES), if replace { &target[0] } else { &prior[0] });
             assert_eq!(app.area_text(SYSTEM), if replace { &target[2] } else { &prior[2] });
@@ -893,12 +915,33 @@ mod tests {
         app.agent_action(Action::Agent(None, None)).unwrap();
         app.set_field_text(FieldId::Studio(DESC), "My description.");
         choose(&mut app, AgentPreset::Reviewer);
-        assert_eq!(app.pending_agent_preset(), Some(AgentPreset::Reviewer));
-        app.studio_action(Action::ResolveAgentPreset(false));
+        assert_eq!(app.pending_agent_preset().map(|pending| pending.preset), Some(AgentPreset::Reviewer));
         let values = preset_fields(AgentPreset::Reviewer);
-        assert_eq!(app.input(DESC), "My description.");
-        assert_eq!(app.area_text(RULES), values[0]);
-        assert_eq!(app.area_text(SYSTEM), values[2]);
+        let expected = [values[0].clone(), "My description.".into(), values[2].clone()];
+        assert_eq!(app.current_preset_fields(), expected);
+        app.studio_action(Action::ResolveAgentPreset(false));
+        assert_eq!(app.current_preset_fields(), expected);
+    }
+
+    #[test]
+    fn preset_preview_shows_reviewer_rules_while_only_description_waits() {
+        let (_dir, mut app) = app();
+        app.agent_action(Action::Agent(None, None)).unwrap();
+        app.set_field_text(FieldId::Studio(DESC), "My description.");
+        choose(&mut app, AgentPreset::Reviewer);
+        let form = app.studio.form.as_ref().unwrap();
+        assert!(!form.allowed);
+        assert!(form.flag(OFFER) && form.flag(READ_ONLY));
+        assert!(form.rows.iter().any(|row| matches!(row, Row::Text(text) if
+            text == "Replace your edited description with the Read-only reviewer preset?")));
+        assert!(!form.rows.iter().any(|row| matches!(row, Row::Text(text) if
+            text.starts_with("Showing your current rules"))));
+        let expected = local::permission_preview(
+            app.config(),
+            &json!({"permissions": AgentPreset::Reviewer.rules()}),
+            &json!({"readOnly": true}),
+        );
+        assert!(form.rows.iter().any(|row| matches!(row, Row::PermissionPreview(rows) if *rows == expected)));
     }
 
     #[test]
