@@ -112,8 +112,9 @@ impl App {
         let pal = view.ui.pal;
         let x = view.x;
         let y = view.y;
-        view.p.text(Face::Ui, 13.0, x, y + 16.0, label, pal.text, 94.0);
-        view.select(Rect::new(x + 96.0, y, 241.0, 32.0), value, action);
+        let label_w = view.p.measure(Face::Ui, 13.0, label) + 14.0;
+        view.p.text(Face::Ui, 13.0, x, y + 16.0, label, pal.text, label_w);
+        view.select(Rect::new(x + label_w, y, 241.0_f32.min(view.w - label_w - 242.0), 32.0), value, action);
         let right = x + view.w;
         view.p.text(Face::Ui, 13.0, right - 228.0, y + 16.0, "Filter", pal.text, 44.0);
         self.paint_field(
@@ -317,14 +318,19 @@ impl App {
                 self.paint_studio_area(view, *n, Rect::new(view.x + label_w, y, view.w - label_w, *height));
             }
             Row::Choice(name, n, choices) => {
-                label(view.p, name);
+                let label_w = label_w.max(view.p.measure(Face::Ui, 13.0, name) + 14.0);
+                view.p.text(Face::Ui, 13.0, view.x, y + 16.0, name, pal.text, label_w - 8.0);
                 let current = self.input(*n);
                 let value = choices.iter().find(|c| c.value == current).map_or(current.as_str(), |c| &c.label);
                 view.select(Rect::new(view.x + label_w, y, view.w - label_w, 32.0), value, Action::PickField(*n));
             }
             Row::Toggle(name, n) => {
-                label(view.p, name);
-                view.ui.switch(view.p, view.x + label_w, y + 16.0, form.flag(*n), Some(act(Action::Toggle(*n))));
+                let switch = view.ui.switch(view.p, view.x, y + 16.0, form.flag(*n), Some(act(Action::Toggle(*n))));
+                view.p.text(Face::Ui, 13.0, switch.right() + 10.0, y + 16.0, name, pal.text, view.w - switch.w - 10.0);
+            }
+            Row::Disclosure(name, n) => {
+                let label = format!("{} {name}", if form.flag(*n) { "▾" } else { "▸" });
+                view.draw_buttons(view.x, y, &[(&label, Kind::Secondary, Some(Action::Toggle(*n)))]);
             }
             Row::Check(name, i) => {
                 let hit = view.ui.checkbox(view.p, view.x, y, "", form.marked.contains(i), Some(act(Action::Mark(*i))));

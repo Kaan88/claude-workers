@@ -17,6 +17,7 @@ const ENABLED: u16 = 37;
 const OFFER: u16 = 38;
 const WORKER: u16 = 39;
 const READ_ONLY: u16 = 40;
+const APPEARANCE: u16 = 41;
 const IMPORT_NAME: u16 = 100;
 
 impl App {
@@ -30,7 +31,7 @@ impl App {
             ],
         );
         let default = local::default_agent(self.config()).unwrap_or("OpenCode default (build)").to_owned();
-        let filter = self.studio_toolbar(v, "Default agent", &default, Action::DefaultAgent);
+        let filter = self.studio_toolbar(v, "OpenCode default agent", &default, Action::DefaultAgent);
         let Some(d) = &self.studio.draft else {
             return;
         };
@@ -45,11 +46,11 @@ impl App {
         let selected =
             list.iter().position(|a| Some(a.name) == self.studio.agent.as_deref()).or((!list.is_empty()).then_some(0));
         let narrow = v.w < 730.0;
-        let mut cols = vec![Col::new("Agent", 1.05), Col::new("Model", 2.1), Col::new("Mode", 0.65)];
+        let mut cols = vec![Col::new("Agent", 1.05), Col::new("Model", 1.6)];
         if !narrow {
-            cols.extend([Col::new("Edits", 0.65), Col::new("Worker", 1.0)]);
+            cols.push(Col::new("OpenCode use", 1.0));
         }
-        cols.extend([Col::fixed("Enabled", 74.0), Col::fixed("Actions", 104.0)]);
+        cols.extend([Col::fixed("Used by", 146.0), Col::fixed("Enabled", 74.0), Col::fixed("Actions", 104.0)]);
         let rows = list
             .iter()
             .enumerate()
@@ -62,17 +63,20 @@ impl App {
                 let mut cells = vec![
                     Cell::Mono(a.name.into()),
                     Cell::Mono(if model.is_empty() { "OpenCode default".into() } else { model }),
-                    Cell::Text(mode_label(a.mode).into()),
                 ];
                 if !narrow {
-                    cells.push(Cell::Text(policy_label(local::edit_policy(&d.opencode()["agents"][a.name])).into()));
-                    let workers = local::workers_of_agent(d.workers(), a.name);
-                    cells.push(if workers.is_empty() {
-                        Cell::Muted("Not a worker".into())
-                    } else {
-                        Cell::Text(workers.join(", "))
-                    });
+                    cells.push(Cell::Text(mode_label(a.mode).into()));
                 }
+                let linked = local::workers_of_agent(d.workers(), a.name);
+                let (label, action) = match linked.as_slice() {
+                    [] => (
+                        "Add to workers".into(),
+                        (a.enabled && !self.studio.save_busy).then(|| Action::OfferAgent(a.name.into())),
+                    ),
+                    [name] => (name.to_string(), Some(Action::OpenAgentWorker(name.to_string()))),
+                    _ => (format!("{} workers", linked.len()), Some(Action::SelectAgent(a.name.into()))),
+                };
+                cells.push(Cell::Buttons(vec![(label, Kind::Subtle, action.map(act))]));
                 cells.extend([
                     Cell::Switch(a.enabled, Some(act(Action::ToggleAgent(a.name.into())))),
                     Cell::Buttons(vec![
@@ -102,7 +106,6 @@ impl App {
                 EditPolicy::Ask => "Ask before edits and shell commands",
                 EditPolicy::Allow => "Allowed with the configured permission rules",
             };
-            let workers = if offers.is_empty() { "Not a worker".into() } else { offers.join(", ") };
             v.y += ui::pairs(
                 v.p,
                 &v.ui.pal,
@@ -117,16 +120,23 @@ impl App {
                         if a.model.variant.is_empty() { "Model default".into() } else { a.model.variant.clone() },
                     ),
                     ("Permissions", permission.into()),
-                    ("Worker", workers),
                     ("Overrides", if a.builtin { "Built-in agent".into() } else { String::new() }),
                     ("Model", if narrow { model } else { String::new() }),
                 ],
             ) + 12.0;
-            let offer = if offers.is_empty() {
-                ("Offer as worker", Action::OfferAgent(a.name.into()))
-            } else {
-                ("Open worker", Action::OpenAgentWorker(a.name.into()))
-            };
+            if !offers.is_empty() {
+                v.heading("Used by");
+            }
+            for worker in offers {
+                let access = if d.workers()["workers"][worker]["readOnly"] == true {
+                    "Read-only jobs"
+                } else {
+                    "Read-only and edit jobs"
+                };
+                v.text(access, Level::Plain);
+                v.draw_buttons(v.x, v.y, &[(worker, Kind::Subtle, Some(Action::OpenAgentWorker(worker.into())))]);
+                v.y += 38.0;
+            }
             v.draw_buttons(
                 v.x,
                 v.y,
@@ -138,7 +148,6 @@ impl App {
                         (a.enabled && a.mode != AgentMode::Primary && !self.local_dirty())
                             .then(|| Action::TestRoute(Some(local::RouteTarget::Agent(a.name.into())))),
                     ),
-                    (offer.0, Kind::Subtle, (a.enabled && !self.studio.save_busy).then_some(offer.1)),
                 ],
             );
             v.y += 40.0;
@@ -173,7 +182,7 @@ impl App {
                     choice.enabled = agent["disabled"] != true;
                     choice
                 }));
-                self.open_picker("Default agent", choices, PickTarget::DefaultAgent);
+                self.open_picker("OpenCode default agent", choices, PickTarget::DefaultAgent);
             }
             Action::Agent(previous, model) => self.agent_form(previous, model),
             Action::OfferAgent(name) => self.offer_agent(&name)?,
@@ -184,10 +193,10 @@ impl App {
             Action::AgentMenu(name) => {
                 let draft = self.draft_mut()?;
                 let mut buttons = vec![("Edit", Action::Agent(Some(name.clone()), None))];
-                if draft.opencode()["agents"][&name]["disabled"] != true &&
-                    local::workers_of_agent(draft.workers(), &name).is_empty()
+                if draft.opencode()["agents"][&name]["disabled"] != true
+                    && local::workers_of_agent(draft.workers(), &name).is_empty()
                 {
-                    buttons.push(("Offer as worker", Action::OfferAgent(name.clone())));
+                    buttons.push(("Add to workers", Action::OfferAgent(name.clone())));
                 }
                 buttons.extend([
                     ("Permissions & all fields", Action::SchemaOpen(super::SchemaScope::Agent(name.clone()))),
@@ -221,20 +230,9 @@ impl App {
                 ));
             }
             Action::OpenAgentWorker(name) => {
-                let offers: Vec<_> = local::workers_of_agent(self.draft_mut()?.workers(), &name)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-                if offers.len() == 1 {
-                    self.studio.worker = offers.into_iter().next();
-                    self.show(Page::Workers);
-                } else if !offers.is_empty() {
-                    self.open_picker(
-                        "Open worker",
-                        offers.into_iter().map(|n| Choice::new(n.clone(), n)).collect(),
-                        PickTarget::OpenWorker,
-                    );
-                }
+                self.studio.worker = Some(name);
+                self.close_studio_dialog();
+                self.show(Page::Workers);
             }
             Action::ImportAgents => self.import_agent_form(),
             _ => unreachable!(),
@@ -271,68 +269,92 @@ impl App {
 
     fn agent_form(&mut self, previous: Option<String>, model: Option<String>) {
         let a = previous.as_ref().map_or(Value::Null, |id| self.config()["agents"][id].clone());
-        let review = model.is_some();
+        let from_model = model.is_some();
         let selected = model.unwrap_or_else(|| ModelRef::parse(&a["model"]).format());
         let model_choices = self.model_picker(&selected, "OpenCode default model");
-        let initial = previous.clone().unwrap_or_else(|| if review { "review-sol".into() } else { String::new() });
+        let initial = previous.clone().unwrap_or_else(|| {
+            if from_model {
+                local::agent_name_for(&ModelRef::parse(&json!(selected)).model)
+            } else {
+                String::new()
+            }
+        });
         let mode = if previous.is_none() { "subagent" } else { AgentMode::of(&a).as_str() };
-        let policy = if previous.is_some() {
-            policy_id(local::edit_policy(&a))
-        } else if review {
-            "deny"
-        } else {
-            "ask"
-        };
+        let policy = if previous.is_some() { policy_id(local::edit_policy(&a)) } else { "ask" };
         self.begin_form();
         for (id, value) in [
             (NAME, initial.as_str()),
             (MODEL, selected.as_str()),
             (MODE, mode),
             (POLICY, policy),
-            (DESC, string(&a["description"])),
-            (WORKER, if review { "gateway-reviewer" } else { initial.as_str() }),
+            (DESC, if from_model { "Implement and verify changes." } else { string(&a["description"]) }),
+            (WORKER, initial.as_str()),
         ] {
             self.form_input(id, value, false);
         }
-        self.form_area(SYSTEM, string(&a["system"]));
+        self.form_area(
+            SYSTEM,
+            if from_model { "Make the requested change and verify it." } else { string(&a["system"]) },
+        );
         let rows = vec![
             Row::Input("Name", NAME),
             Row::Choice("Model and effort", MODEL, model_choices),
-            Row::Choice("Mode", MODE, mode_choices()),
             Row::Input("Description", DESC),
             Row::Choice("Edits & shell", POLICY, policy_choices()),
-            Row::Toggle("Hidden", HIDDEN),
-            Row::Toggle("Enabled", ENABLED),
             Row::Area("Instructions", SYSTEM, 106.0),
-            Row::Toggle("Offer as worker", OFFER),
         ];
         let mut form = Form::new(
             if previous.is_some() { "Edit agent" } else { "New agent" },
-            Edit::Agent(previous, review),
+            Edit::Agent(previous, from_model),
             "Apply to draft",
             rows,
         );
         form.required = vec![NAME];
-        form.flags = [
-            (HIDDEN, a["hidden"] == true),
-            (ENABLED, a["disabled"] != true),
-            (OFFER, review),
-            (READ_ONLY, review),
-        ]
-        .into_iter()
-        .filter_map(|(n, on)| on.then_some(n))
-        .collect();
+        form.flags = [(HIDDEN, a["hidden"] == true), (ENABLED, a["disabled"] != true), (OFFER, from_model)]
+            .into_iter()
+            .filter_map(|(n, on)| on.then_some(n))
+            .collect();
         self.open_form(form);
         self.refresh_agent_form();
     }
 
     pub(super) fn refresh_agent_form(&mut self) {
-        let Some(form) = self.studio.form.as_mut().filter(|f| matches!(f.edit, Edit::Agent(..))) else { return };
-        form.rows.truncate(9);
+        let linked = match self.studio.form.as_ref().map(|f| &f.edit) {
+            Some(Edit::Agent(previous, _)) => previous
+                .as_ref()
+                .map(|n| local::workers_of_agent(self.workers_document(), n).join(", "))
+                .unwrap_or_default(),
+            _ => return,
+        };
+        let form = self.studio.form.as_mut().unwrap();
+        form.rows.truncate(5);
         form.required.truncate(1);
+        form.rows.extend([
+            Row::Toggle("Make available to Claude as a worker", OFFER),
+            Row::Text("Claude can call this name.".into()),
+        ]);
         if form.flag(OFFER) {
-            form.rows.extend([Row::Input("Worker name", WORKER), Row::Toggle("Read-only worker", READ_ONLY)]);
+            form.rows.extend([
+                Row::Input("Worker name", WORKER),
+                Row::Toggle("Accept only read-only jobs", READ_ONLY),
+                Row::Text("Claude’s edit requests will be declined before this worker starts.".into()),
+            ]);
             form.required.push(WORKER);
+        }
+        form.rows.push(Row::Disclosure("Where this agent appears", APPEARANCE));
+        if form.flag(APPEARANCE) {
+            form.rows.extend([
+                Row::Choice("Where can I use this in OpenCode?", MODE, mode_choices()),
+                Row::Text("Claude worker access is controlled above.".into()),
+                Row::Toggle("Hide from OpenCode’s agent picker", HIDDEN),
+                Row::Text("A configured worker can still call this agent by name.".into()),
+                Row::Toggle("Enable this agent", ENABLED),
+                Row::Text(if linked.is_empty() {
+                    "Workers that depend on a disabled agent cannot use it.".into()
+                } else {
+                    format!("Workers that depend on a disabled agent cannot use it. Used by {linked}.")
+                }),
+            ]);
         }
     }
 
@@ -381,13 +403,13 @@ impl App {
     pub(super) fn submit_agent_form(&mut self, form: &Form) -> Result<(), String> {
         match &form.edit {
             Edit::DeleteAgent(name) => local::remove_agent_and_offers(self.draft_mut()?, name),
-            Edit::Agent(previous, review) => {
+            Edit::Agent(previous, from_model) => {
                 let mut agent = previous.as_ref().map_or(json!({}), |id| self.config()["agents"][id].clone());
                 let old_policy = local::edit_policy(&agent);
                 let mode = self.input(MODE);
                 agent["mode"] = json!(mode);
                 let model = self.input(MODEL);
-                if *review {
+                if *from_model {
                     local::check_gateway_agent_target(self.config(), &ModelRef::parse(&json!(model)))?;
                 }
                 if ModelRef::parse(&agent["model"]).format() != model {
@@ -398,7 +420,9 @@ impl App {
                 local::set_path(&mut agent, &["hidden"], form.flag(HIDDEN).then(|| json!(true)));
                 local::set_path(&mut agent, &["disabled"], (!form.flag(ENABLED)).then(|| json!(true)));
                 let policy = parse_policy(&self.input(POLICY));
-                if previous.is_none() || policy != old_policy {
+                if *from_model && policy == EditPolicy::Ask {
+                    agent["permissions"] = implementer_permissions();
+                } else if previous.is_none() || policy != old_policy {
                     local::set_edit_policy(&mut agent, policy);
                 }
                 let worker = self.input(WORKER);
@@ -436,23 +460,16 @@ impl App {
 }
 
 fn mode_choices() -> Vec<Choice> {
-    options(&[("subagent", "Subagent"), ("primary", "Primary"), ("all", "Both")])
+    options(&[("subagent", "Delegated tasks"), ("primary", "Main conversation"), ("all", "Both")])
 }
 fn policy_choices() -> Vec<Choice> {
     options(&[("ask", "Ask first"), ("deny", "Blocked"), ("allow", "Allowed")])
 }
 fn mode_label(mode: AgentMode) -> &'static str {
     match mode {
-        AgentMode::Subagent => "Subagent",
-        AgentMode::Primary => "Primary",
+        AgentMode::Subagent => "Delegated tasks",
+        AgentMode::Primary => "Main conversation",
         AgentMode::All => "Both",
-    }
-}
-fn policy_label(policy: EditPolicy) -> &'static str {
-    match policy {
-        EditPolicy::Ask => "Ask first",
-        EditPolicy::Deny => "Blocked",
-        EditPolicy::Allow => "Allowed",
     }
 }
 fn policy_id(policy: EditPolicy) -> &'static str {
@@ -468,4 +485,14 @@ fn parse_policy(id: &str) -> EditPolicy {
         "allow" => EditPolicy::Allow,
         _ => EditPolicy::Ask,
     }
+}
+
+fn implementer_permissions() -> Value {
+    json!([
+        {"action":"edit","resource":"*","effect":"ask"},
+        {"action":"shell","resource":"*","effect":"ask"},
+        {"action":"subagent","resource":"*","effect":"deny"},
+        {"action":"shell","resource":"git status --short","effect":"allow"},
+        {"action":"shell","resource":"git diff --stat","effect":"allow"}
+    ])
 }
