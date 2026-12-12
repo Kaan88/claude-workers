@@ -50,6 +50,16 @@ impl SchemaScope {
     }
 }
 
+fn worker_context_summary(personal: bool, mode: ContextMode) -> &'static str {
+    if personal {
+        "Worker jobs: use the personal OpenCode context settings."
+    } else if mode == ContextMode::None {
+        "Worker jobs: Magic Context and automatic compaction are off in the copied global config. Project settings can change both."
+    } else {
+        "Worker jobs: native compaction without Magic Context in the copied global config. Project settings can change both."
+    }
+}
+
 impl App {
     pub(super) fn paint_configuration(&mut self, v: &mut View) {
         if self.studio.config_tab == 1 {
@@ -124,16 +134,7 @@ impl App {
             );
         }
         v.y += height + 12.0;
-        v.text(
-            if personal {
-                "Worker jobs: use the personal OpenCode context settings."
-            } else if !state.native && !state.magic {
-                "Worker jobs: Magic Context is absent. Automatic native compaction is disabled in OpenCode."
-            } else {
-                "Worker jobs: always native compaction, without Magic Context (set by the bridge)"
-            },
-            Level::Plain,
-        );
+        v.text(worker_context_summary(personal, state.mode), Level::Plain);
         v.heading("Worker service");
         v.text("magicContextInJobs in workers.json moves all OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured.", Level::Plain);
         let path_line = if v.w < 740.0 { 26.0 } else { 0.0 };
@@ -701,6 +702,15 @@ fn parse_json(text: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn worker_context_copy_explains_project_overrides_to_the_global_copy() {
+        let summary = worker_context_summary(false, ContextMode::Magic);
+        assert!(summary.contains("native compaction without Magic Context in the copied global config"));
+        assert!(summary.contains("Project settings can change both"));
+        assert!(worker_context_summary(false, ContextMode::None).contains("automatic compaction are off"));
+        assert!(worker_context_summary(true, ContextMode::Magic).contains("personal OpenCode"));
+    }
 
     #[test]
     fn schema_tree_is_cached_only_for_the_current_revision_and_schema() {

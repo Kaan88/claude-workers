@@ -85,6 +85,7 @@ pub enum Action {
     OpenAgentWorker(String),
     ImportAgents,
     AppendAgentRule,
+    ResolveAgentPreset(bool),
     ConfigTab(usize),
     Context(bool),
     WorkerService(bool),
@@ -243,6 +244,7 @@ struct Form {
     error: Option<String>,
     scroll: f32,
     modified: bool,
+    agent_preset_edits: Option<agents::PresetEdits>,
 }
 
 impl Form {
@@ -260,6 +262,7 @@ impl Form {
             error: None,
             scroll: 0.0,
             modified: false,
+            agent_preset_edits: None,
         }
     }
 
@@ -772,7 +775,8 @@ impl App {
             | Action::OfferAgent(_)
             | Action::OpenAgentWorker(_)
             | Action::ImportAgents
-            | Action::AppendAgentRule) => self.agent_action(action),
+            | Action::AppendAgentRule
+            | Action::ResolveAgentPreset(_)) => self.agent_action(action),
             action @ (Action::ConfigTab(_)
             | Action::Context(_)
             | Action::WorkerService(_)
@@ -1174,6 +1178,20 @@ mod review_regressions {
         );
         app.agent_action(Action::OfferAgent("review".into())).unwrap();
         assert!(app.take_local_jobs().is_empty());
+    }
+
+    #[test]
+    fn adding_an_agent_to_workers_uses_a_free_name_without_overwriting() {
+        let (_dir, mut app) = app();
+        let draft = app.draft_mut().unwrap();
+        draft.opencode_mut()["agents"] = json!({"review":{"permissions":local::AgentPreset::Reviewer.rules()}});
+        let other = json!({"runs":"claude","model":"opus"});
+        draft.workers_mut()["workers"] = json!({"review":other});
+        app.agent_action(Action::OfferAgent("review".into())).unwrap();
+        let workers = &app.studio.draft.as_ref().unwrap().workers()["workers"];
+        assert_eq!(workers["review"], other);
+        assert_eq!(workers["review-2"]["agent"], "review");
+        assert_eq!(workers["review-2"]["readOnly"], true);
     }
 
     #[test]

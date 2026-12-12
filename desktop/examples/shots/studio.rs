@@ -1,7 +1,7 @@
 use mdshared_ui::theme::{DARK, LIGHT};
 use model_gateway::panel::{Conn, GatewayConfig, KeyCounts, KeyList, MadeKey, Public, Running, Slots, Status};
 use model_gateway_desktop::{
-    app::{Act, App, Dialog, Page},
+    app::{Act, App, Dialog, FieldId, Page},
     local::{
         self, BackendKind, BackendListing, BridgeStatus, CatalogModel, ConfigSchema, LocalDraft, LocalPaths,
         RouteReport, RouteStage, RouteTarget, ServedModel, WorkerAuthStatus, WorkerProviderAuth,
@@ -425,6 +425,7 @@ fn write_shot_index(dir: &Path) {
 }
 
 fn render_agent_ux(app: &mut App, dir: &Path) {
+    const DESC: u16 = 34;
     const PRESET: u16 = 44;
     const EXACT_RULES: u16 = 42;
     const APPEARANCE: u16 = 41;
@@ -435,6 +436,19 @@ fn render_agent_ux(app: &mut App, dir: &Path) {
         assert!(app.hits.iter().any(|(_, hit)| hit == &Act::Studio(action.clone())), "Missing narrow hit {action:?}");
     }
     modal(app, dir, "new-agent", Action::Agent(None, None));
+    emit(app, Action::Agent(None, None));
+    app.set_field_text(FieldId::Studio(DESC), "Summarize risks in the next release.");
+    app.local_field_edited(FieldId::Studio(DESC));
+    emit(app, Action::PickField(PRESET));
+    emit(app, Action::Pick(1));
+    pair(app, dir, "new-agent-preset-confirm");
+    for choice in [true, false] {
+        assert!(
+            app.hits.iter().any(|(_, hit)| *hit == Act::Studio(Action::ResolveAgentPreset(choice))),
+            "The preset confirmation must fit at minimum window size"
+        );
+    }
+    app.close_dialog();
     modal(app, dir, "edit-custom-agent", Action::Agent(Some("review-sol".into()), None));
     app.show(Page::Models);
     pair(app, dir, "models-providers");

@@ -155,16 +155,83 @@ fn permission_preview_updates_scoped_rules_and_distinguishes_the_three_contexts(
     ]});
     let before = permission_preview(&json!({}), &a, &json!({}));
     assert!(before[0].1.contains("Edits, Shell — blocked"));
-    assert!(before[1].1.contains("Edits, Shell — runs automatically"));
+    assert!(before[1].1.contains("Edits, Shell — can run with automatic approval"));
     assert!(before[2].1.contains("Edits, Shell — asks first"));
-    a["permissions"].as_array_mut().unwrap().push(json!({"action":"shell","resource":"git status --short","effect":"allow"}));
+    a["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action":"shell","resource":"git status --short","effect":"allow"}));
     let after = permission_preview(&json!({}), &a, &json!({"readOnly": true}));
     assert!(after[0].1.contains("git status --short — runs automatically"));
     assert!(after[0].1.contains("Edits, Shell — blocked"));
     assert!(after[1].1.contains("declines before launch"));
     assert!(after[2].1.contains("git status --short — runs automatically"));
-    a["permissions"].as_array_mut().unwrap().push(json!({"action":"shell","resource":"git *","effect":"deny"}));
-    assert!(!permission_preview(&json!({}), &a, &json!({}))[0].1.contains("git status --short"));
+    a["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action":"shell","resource":"git status --short","effect":"deny"}));
+    let latest = permission_preview(&json!({}), &a, &json!({}));
+    assert!(latest[0].1.contains("git status --short — blocked"));
+    assert!(!latest[0].1.contains("git status --short — runs automatically"));
+}
+
+#[test]
+fn a_narrower_later_pattern_does_not_hide_a_scoped_allow() {
+    let agent = json!({"permissions":[
+        {"action":"read","resource":"*","effect":"ask"},
+        {"action":"read","resource":"docs/*","effect":"allow"},
+        {"action":"read","resource":"docs/?","effect":"deny"}
+    ]});
+    let preview = permission_preview(&Value::Null, &agent, &Value::Null);
+    assert!(preview[2].1.contains("Read docs/* — runs automatically"));
+    assert!(preview[2].1.contains("Read docs/? — blocked"));
+}
+
+#[test]
+fn legacy_permissions_follow_opencode_order_and_admit_guarded_workers() {
+    let agent = json!({"permission":{
+        "edit":"ask", "bash":{"*":"ask", "git status *":"allow"}, "task":"deny",
+        "apply_patch":{"*.lock":"deny"}, "experimental_image_generate":"allow",
+        "experimental_video_generate":"ask", "read":{"z*":"allow","2":"deny","1":"ask","a*":"deny"}
+    }});
+    assert_eq!(
+        ordered_permissions(&agent).unwrap().as_ref(),
+        json!([
+            {"action":"edit","resource":"*","effect":"ask"},
+            {"action":"shell","resource":"*","effect":"ask"},
+            {"action":"shell","resource":"git status *","effect":"allow"},
+            {"action":"subagent","resource":"*","effect":"deny"},
+            {"action":"edit","resource":"*.lock","effect":"deny"},
+            {"action":"generate_image","resource":"*","effect":"allow"},
+            {"action":"generate_video","resource":"*","effect":"ask"},
+            {"action":"read","resource":"1","effect":"ask"},
+            {"action":"read","resource":"2","effect":"deny"},
+            {"action":"read","resource":"z*","effect":"allow"},
+            {"action":"read","resource":"a*","effect":"deny"}
+        ])
+        .as_array()
+        .unwrap()
+    );
+    assert_eq!(
+        ordered_permissions(&json!({"tools":{"write":false,"bash":true},"permission":{"edit":"ask","bash":"deny"}}))
+            .unwrap()
+            .as_ref(),
+        json!([
+            {"action":"edit","resource":"*","effect":"ask"}, {"action":"shell","resource":"*","effect":"deny"}
+        ])
+        .as_array()
+        .unwrap()
+    );
+    assert!(permission_preview(&Value::Null, &agent, &Value::Null)[0].1.contains("git status * — runs automatically"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut draft = LocalDraft::open(LocalPaths::for_home(dir.path(), dir.path())).unwrap();
+    put_agent(&mut draft, None, "legacy", agent.clone(), Some(("legacy", true))).unwrap();
+    assert_eq!(draft.opencode()["agents"]["legacy"], agent);
+    assert!(bridge_guarded_agent(&json!({"permission":"ask"})));
+    assert!(put_agent(&mut draft, None, "allow", json!({"permission":"allow"}), Some(("allow", true))).is_err());
+    assert!(permission_preview(&Value::Null, &json!({"permission":{"edit":true}}), &Value::Null)[0]
+        .1
+        .contains(LEGACY_PERMISSIONS_UNAVAILABLE));
 }
 
 #[test]

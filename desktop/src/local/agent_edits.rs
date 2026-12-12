@@ -39,7 +39,9 @@ pub fn put_agent(
         if agent["disabled"] == true {
             return Err("Enable the agent before making it available as a worker.".into());
         }
-        if read_only && !bridge_guarded_agent(&effective_agent_permissions(&config, &agent)) {
+        if read_only
+            && effective_agent_permissions(&config, &agent).is_some_and(|effective| !bridge_guarded_agent(&effective))
+        {
             return Err("Read-only workers need approval or denial rules for both edits and shell commands.".into());
         }
         write_agent_worker(&mut workers, worker, name, read_only)?;

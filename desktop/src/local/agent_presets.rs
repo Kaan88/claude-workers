@@ -125,7 +125,7 @@ mod tests {
         let cargo = json!({"permissions":AgentPreset::TestRunner.rules()});
         let preview = super::super::permission_preview(&json!({}), &cargo, &json!({}));
         assert!(preview[0].1.contains("cargo check, cargo test, cargo build — blocked (approval unavailable)"));
-        assert!(preview[1].1.contains("cargo check, cargo test, cargo build — runs automatically"));
+        assert!(preview[1].1.contains("cargo check, cargo test, cargo build — can run with automatic approval"));
         assert!(preview[2].1.contains("cargo check, cargo test, cargo build — asks first"));
         assert!(AgentPreset::Custom.rules().is_none());
     }
