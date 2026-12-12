@@ -139,7 +139,12 @@ impl App {
             self.refresh_route_form();
         }
         self.refresh_agent_form();
-        let cw = 752.0_f32.min(w - 36.0);
+        let form_width = if matches!(self.studio.form.as_ref().map(|form| &form.edit), Some(super::Edit::Agent(..))) {
+            (w - 140.0).clamp(752.0, 1100.0)
+        } else {
+            752.0
+        };
+        let cw = form_width.min(w - 36.0);
         let pad = overlay::DIALOG_PAD;
         let inner = cw - 2.0 * pad;
         let field_filter = self.input(PICK_FILTER).to_lowercase();

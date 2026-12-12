@@ -1,3 +1,5 @@
+use super::agent_presets::{INSPECTION_SHELL, INSPECTION_WRITE_VARIANTS};
+use super::config::text;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
@@ -161,11 +163,39 @@ pub(super) fn effective_agent_permissions(config: &Value, agent: &Value) -> Opti
     Some(json!({"permissions":rules}))
 }
 
+struct InspectionSummary {
+    write_effect: Option<&'static str>,
+}
+
+fn inspection_summary(rules: &[Value]) -> Option<InspectionSummary> {
+    let shell_rule = |pattern: &str| {
+        rules
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, rule)| {
+                let resource = text(&rule["resource"]);
+                (resource == pattern || matches!(resource, "*" | "**")) && wildcard(text(&rule["action"]), "shell")
+            })
+            .filter(|(_, rule)| rule["resource"] == pattern)
+    };
+    let last_allow = INSPECTION_SHELL.iter().try_fold(0, |last, pattern| {
+        shell_rule(pattern).filter(|(_, rule)| rule["effect"] == "allow").map(|(index, _)| last.max(index))
+    })?;
+    let write_effect = ["ask", "deny"].into_iter().find(|effect| {
+        INSPECTION_WRITE_VARIANTS.iter().all(|pattern| {
+            shell_rule(pattern).is_some_and(|(index, rule)| index > last_allow && rule["effect"] == *effect)
+        })
+    });
+    Some(InspectionSummary { write_effect })
+}
+
 pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<(&'static str, String)> {
     let Some(effective) = effective_agent_permissions(config, agent) else {
         return vec![("Permissions unavailable", LEGACY_PERMISSIONS_UNAVAILABLE.into())];
     };
     let rules = effective["permissions"].as_array().unwrap();
+    let inspection = inspection_summary(rules);
     let describe = |context| {
         let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
         let mut append = |state, label| {
@@ -185,44 +215,51 @@ pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<
             ("webfetch", "Web fetch"),
             ("websearch", "Web search"),
         ] {
-            let global = rules.iter().rfind(|r| {
-                wildcard(super::config::text(&r["action"]), action)
-                    && matches!(super::config::text(&r["resource"]), "*" | "**")
-            });
-            let baseline = global.map_or("", |r| super::config::text(&r["effect"]));
-            let baseline_state = outcome(baseline, context);
-            append(baseline_state, label.into());
+            let shell_summary = inspection.as_ref().filter(|_| action == "shell");
+            let global = rules
+                .iter()
+                .rfind(|r| wildcard(text(&r["action"]), action) && matches!(text(&r["resource"]), "*" | "**"));
+            let baseline_state = outcome(global.map_or("", |r| text(&r["effect"])), context);
+            if let Some(summary) = shell_summary {
+                append(
+                    outcome("allow", context),
+                    "Common inspection commands (git status/diff/log/show, rg, cat, ls, cargo check/test, npm test…)"
+                        .into(),
+                );
+                if let Some(effect) = summary.write_effect {
+                    append(outcome(effect, context), "their write variants (--output, --pre, >, --target-dir)".into());
+                }
+                append(baseline_state, "Other shell commands".into());
+            } else {
+                append(baseline_state, label.into());
+            }
             for (index, rule) in rules.iter().enumerate() {
-                let resource = super::config::text(&rule["resource"]);
+                let resource = text(&rule["resource"]);
                 if resource.is_empty()
                     || matches!(resource, "*" | "**")
-                    || !wildcard(super::config::text(&rule["action"]), action)
+                    || !wildcard(text(&rule["action"]), action)
+                    || shell_summary.is_some_and(|summary| {
+                        INSPECTION_SHELL.contains(&resource)
+                            || (summary.write_effect.is_some() && INSPECTION_WRITE_VARIANTS.contains(&resource))
+                    })
                 {
                     continue;
                 }
                 let shadowed = rules[index + 1..].iter().any(|later| {
-                    let later_resource = super::config::text(&later["resource"]);
-                    wildcard(super::config::text(&later["action"]), action)
+                    let later_resource = text(&later["resource"]);
+                    wildcard(text(&later["action"]), action)
                         && (matches!(later_resource, "*" | "**") || later_resource == resource)
                 });
-                let state = outcome(super::config::text(&rule["effect"]), context);
-                // A scoped shell deny can carve an exception out of an earlier scoped allow,
-                // even when the default for other shell commands is already deny.
-                let denies_after_allow = action == "shell"
-                    && rule["effect"] == "deny"
-                    && rules[..index].iter().any(|earlier| {
-                        earlier["effect"] == "allow"
-                            && wildcard(super::config::text(&earlier["action"]), action)
-                            && !matches!(super::config::text(&earlier["resource"]), "*" | "**")
-                    });
-                if !shadowed && (state != baseline_state || denies_after_allow) {
+                let state = outcome(text(&rule["effect"]), context);
+                // Keep individual shell overrides visible even if they restore the default effect.
+                if !shadowed && (state != baseline_state || action == "shell") {
                     let label = if action == "shell" { resource.into() } else { format!("{label} {resource}") };
                     append(state, label);
                 }
             }
         }
         let unfamiliar = rules.iter().any(|rule| {
-            let action = super::config::text(&rule["action"]);
+            let action = text(&rule["action"]);
             !matches!(action, "*" | "read" | "glob" | "grep" | "edit" | "shell" | "subagent" | "webfetch" | "websearch")
         });
         if unfamiliar {
@@ -259,7 +296,6 @@ pub fn permission_preview(config: &Value, agent: &Value, worker: &Value) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::config::text;
     use crate::local::AgentPreset;
 
     #[test]
@@ -309,8 +345,55 @@ mod tests {
         let (label, read_only) = &preview[0];
         assert_eq!(*label, "Read-only worker job");
         let (allowed, blocked) = read_only.split_once(" — runs automatically. ").unwrap();
-        assert!(allowed.contains("git log *") && allowed.contains("cargo test *"));
-        assert!(blocked.contains("Shell") && blocked.contains("git diff *--output*") && blocked.contains("*>*"));
+        assert!(allowed.contains(
+            "Common inspection commands (git status/diff/log/show, rg, cat, ls, cargo check/test, npm test…)"
+        ));
+        assert!(blocked.contains("Other shell commands"));
+        assert!(blocked.contains("their write variants (--output, --pre, >, --target-dir)"));
         assert!(blocked.ends_with(" — blocked"));
+        assert!(!read_only.contains("git log *") && !read_only.contains("git diff *--output*"));
+    }
+
+    #[test]
+    fn implementer_redirects_follow_each_contexts_shell_approval() {
+        let agent = json!({"permissions": AgentPreset::Implementer.rules()});
+        let rules = ordered_permissions(&agent).unwrap();
+        let rule = rules
+            .iter()
+            .rfind(|rule| {
+                wildcard(text(&rule["action"]), "shell") && wildcard(text(&rule["resource"]), "cargo build 2>&1")
+            })
+            .unwrap();
+        assert_eq!(rule["resource"], "*>*");
+        assert_eq!(outcome(text(&rule["effect"]), Context::ReadOnly), "blocked (approval unavailable)");
+        assert_eq!(outcome(text(&rule["effect"]), Context::Edit), "can run with automatic approval");
+        assert_eq!(outcome(text(&rule["effect"]), Context::OpenCode), "asks first");
+        let preview = permission_preview(&Value::Null, &agent, &Value::Null);
+        let variants = "their write variants (--output, --pre, >, --target-dir), Other shell commands";
+        for (i, effect) in
+            ["blocked (approval unavailable)", "can run with automatic approval", "asks first"].into_iter().enumerate()
+        {
+            assert!(preview[i].1.contains(&format!("{variants} — {effect}")));
+        }
+    }
+
+    #[test]
+    fn inspection_summary_preserves_extra_rules_and_expands_incomplete_groups() {
+        let mut rules = AgentPreset::Reviewer.rules().unwrap();
+        rules.push(json!({"action":"shell","resource":"git version","effect":"deny"}));
+        let preview = |rules: &[Value]| {
+            permission_preview(&Value::Null, &json!({"permissions": rules}), &Value::Null)[0].1.clone()
+        };
+        let extra = preview(&rules);
+        assert!(extra.contains("Common inspection commands") && extra.contains("git version"));
+        rules.retain(|rule| rule["resource"] != "git diff *--output*");
+        let incomplete_writes = preview(&rules);
+        assert!(incomplete_writes.contains("Common inspection commands"));
+        assert!(!incomplete_writes.contains("their write variants"));
+        assert!(incomplete_writes.contains("git log *--output*"));
+        rules.push(json!({"action":"shell","resource":"git status *","effect":"deny"}));
+        let incomplete_allows = preview(&rules);
+        assert!(!incomplete_allows.contains("Common inspection commands"));
+        assert!(incomplete_allows.contains("git diff *") && incomplete_allows.contains("git status *"));
     }
 }
