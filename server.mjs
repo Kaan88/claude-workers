@@ -159,6 +159,16 @@ const READ_ONLY_NOTE = "READ-ONLY TASK: do not create, modify or delete any file
 const CODEX_READ_ONLY_NOTE =
   "READ-ONLY TASK: do not create, modify or delete any files in the working directory and do not run state-changing commands. " +
   "Generating an image with your built-in image tool is still allowed when the task asks for one: leave it where the tool saved it and give its full path.";
+// Told to a Codex worker on an edit job. Its sandbox writes only inside the working folder and the job's temp folder,
+// so a build whose output goes elsewhere (Cargo's shared build-dir from ~/.cargo/config.toml, package caches) fails
+// with "Access is denied". A worker that asks for escalation gets it from the auto reviewer; one that does not gives up
+// (2026-12-12: cargo test in a purge worktree). Adding such folders as writable roots is no fix: the sandbox
+// re-grants access on every writable root before each command, which hung on a large Temp the same day.
+export const CODEX_SANDBOX_NOTE =
+  "SANDBOX: your commands can write only inside the working folder and your temp folder. " +
+  "A build or tool that writes elsewhere (for example Cargo's shared build folder set in ~/.cargo/config.toml, or a package cache) fails in the sandbox with \"Access is denied\" or \"Operation not permitted\". " +
+  "Run such commands with escalated permissions (outside the sandbox) and a one-line justification; the reviewer approves them. " +
+  "Do not move or redirect build folders to get around this.";
 // Told to a Claude Code worker on an edit job. Its Bash tool stops a foreground call after 10 minutes and moves it to
 // the background, where it is stopped again later (a cold build was lost that way twice in one job, 2026-11-27); a
 // command started in the background with its own timeout runs on, and this job stays open while it runs.
@@ -2287,6 +2297,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       const images = files.filter((f) => IMAGE_FILE.test(f));
       const others = files.filter((f) => !IMAGE_FILE.test(f));
       if (worker?.instructions && !session) prompt = `${worker.instructions}\n\n${prompt}`;
+      if (allow_edits) prompt = `${CODEX_SANDBOX_NOTE}\n\n${prompt}`;
       if (others.length) prompt = `${prompt}\n\nFiles to read first:\n${others.join("\n")}`;
       codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer };
     } else if (claude) {

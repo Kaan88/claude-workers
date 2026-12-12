@@ -947,7 +947,8 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
   assert.equal(call.turn.cwd, call.cwd);
   assert.equal(call.turn.effort, "high");
   assert.deepEqual(call.turn.input[1], { type: "localImage", path: ref });
-  assert.equal(call.prompt, `Be brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
+  assert.equal(call.prompt, `${bridge.CODEX_SANDBOX_NOTE}\n\nBe brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
+  assert.match(bridge.CODEX_SANDBOX_NOTE, /escalated permissions/, "an edit job is told how to build outside its sandbox");
   assert.deepEqual(call.claude, [], "the host session's CLAUDE_* variables and the keys of other providers are not passed on");
   const temp = call.temp[0];
   assert.deepEqual(call.temp, [temp, temp, temp]);
