@@ -434,23 +434,6 @@ pub fn set_read_only(agent: &mut Value, on: bool) {
     set_edit_policy(agent, if on { EditPolicy::Deny } else { EditPolicy::Allow });
 }
 
-/// Checks the global rules and later exceptions. The bridge reevaluates project overrides at run time.
-pub fn bridge_guarded_agent(agent: &Value) -> bool {
-    let Some(rules) = agent["permissions"].as_array().or_else(|| agent["permission"].as_array()) else {
-        return false;
-    };
-    [("edit", "write"), ("shell", "bash")].into_iter().all(|(action, alias)| {
-        let global = |action: &str| {
-            rules.iter().rposition(|r| (r["action"] == action || r["action"] == "*") && r["resource"] == "*")
-        };
-        let Some(index) = global(action).or_else(|| global(alias)) else { return false };
-        matches!(text(&rules[index]["effect"]), "ask" | "deny")
-            && !rules[index + 1..]
-                .iter()
-                .any(|r| r["effect"] == "allow" && [action, alias, "*"].contains(&text(&r["action"])))
-    })
-}
-
 /// Adds a provider draft using Studio's preset name and free-ID rules.
 pub fn add_backend(
     config: &mut Value,

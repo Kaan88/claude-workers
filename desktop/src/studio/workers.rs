@@ -19,6 +19,7 @@ const INSTR: u16 = 66;
 const EDITS: u16 = 67;
 const ENABLED: u16 = 68;
 const KEY: u16 = 69;
+const OVERRIDES: u16 = 70;
 
 impl App {
     pub(super) fn paint_workers(&mut self, v: &mut View) {
@@ -34,7 +35,7 @@ impl App {
             ],
         );
         let default = local::default_worker(self.workers_document()).unwrap_or("First OpenCode worker").to_owned();
-        let filter = self.studio_toolbar(v, "Default worker", &default, Action::DefaultWorker);
+        let filter = self.studio_toolbar(v, "Default worker for Claude", &default, Action::DefaultWorker);
         let Some(d) = &self.studio.draft else { return };
         if d.workers_imported() && !d.is_changed(local::LocalFile::Workers) {
             v.notice(
@@ -265,7 +266,7 @@ impl App {
         v.y += ui::table(v.ui, v.p, v.x, v.y, v.w, &cols, rows, "No saved OpenCode workers.") + 12.0;
     }
 
-    fn workers_document(&self) -> &Value {
+    pub(super) fn workers_document(&self) -> &Value {
         self.studio.draft.as_ref().map_or(&Value::Null, LocalDraft::workers)
     }
 
@@ -280,7 +281,7 @@ impl App {
                         .filter(|w| w.enabled)
                         .map(|w| Choice::new(w.name, w.name)),
                 );
-                self.open_picker("Default worker", choices, PickTarget::DefaultWorker);
+                self.open_picker("Default worker for Claude", choices, PickTarget::DefaultWorker);
             }
             Action::Worker(name) => self.worker_form(name),
             Action::WorkerMenu(name) => {
@@ -390,6 +391,9 @@ impl App {
         if w["disabled"] != true {
             form.flags.insert(ENABLED);
         }
+        if WorkerRuns::of(&w) == Some(WorkerRuns::OpenCode) && (w["model"].is_string() || w["effort"].is_string()) {
+            form.flags.insert(OVERRIDES);
+        }
         self.open_form(form);
         self.refresh_worker_form();
     }
@@ -413,7 +417,7 @@ impl App {
         self.refresh_worker_form();
     }
 
-    fn refresh_worker_form(&mut self) {
+    pub(super) fn refresh_worker_form(&mut self) {
         let Some(form) = &self.studio.form else {
             return;
         };
@@ -438,11 +442,6 @@ impl App {
                     names.insert(0, Choice::new(&selected, format!("{selected} · Missing")));
                 }
                 rows.push(Row::Choice("OpenCode agent", AGENT, names));
-                rows.push(Row::Choice(
-                    "Model override",
-                    MODEL,
-                    self.model_picker(&self.input(MODEL), "Agent’s own model"),
-                ));
             }
             WorkerRuns::Claude => rows.push(Row::Choice(
                 "Model",
@@ -456,9 +455,29 @@ impl App {
         }
         let mut efforts = vec![Choice::new("", "Default")];
         efforts.extend(runs.efforts().iter().map(|e| Choice::new(*e, *e)));
+        if runs == WorkerRuns::OpenCode {
+            let name = self.input(AGENT);
+            let model = local::ModelRef::parse(&self.config()["agents"][&name]["model"]);
+            let inherited = if model.base().is_empty() { "OpenCode default model".into() } else { model.base() };
+            let inherited_effort = if model.variant.is_empty() { "Model default".into() } else { model.variant };
+            rows.push(Row::Disclosure("Advanced · Override this worker’s model or effort", OVERRIDES));
+            if form.flag(OVERRIDES) {
+                rows.push(Row::Choice("Model", MODEL, self.model_picker(&self.input(MODEL), &inherited)));
+                efforts[0] = Choice::new("", inherited_effort);
+                rows.push(Row::Choice("Effort", EFFORT, efforts));
+            }
+        } else {
+            rows.push(Row::Choice("Effort", EFFORT, efforts));
+        }
         rows.extend([
-            Row::Choice("Effort override", EFFORT, efforts),
-            Row::Choice("File edits", EDITS, options(&[("follow", "When Claude allows"), ("never", "Never")])),
+            Row::Choice(
+                "Worker job access",
+                EDITS,
+                options(&[("follow", "Read-only and edit jobs"), ("never", "Accept only read-only jobs")]),
+            ),
+            Row::Text(
+                "With read-only access, Claude’s edit requests will be declined before this worker starts.".into(),
+            ),
             Row::Input("Description", DESC),
             Row::Toggle("Enabled", ENABLED),
         ]);

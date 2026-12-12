@@ -50,7 +50,7 @@ The app and CLI use a lock beside the actual workers file, including when openin
 | `default` | Name to use when a new job does not select one. When omitted or when the named worker is unavailable in the list, the bridge picks the first enabled OpenCode worker, then the first enabled worker of any kind. |
 | `claudeAccounts` | Ordered list of Claude Code configuration folders. Use full paths and put your standard `~/.claude` folder first. This is used for Claude Code account selection. |
 | `claudeWorkersUse` | `"same"` uses the calling Claude session’s account, `"other"` picks the first listed account different from it, or supply one of the listed folder paths to use that account. The bridge falls back to the calling account if there is no match or no other account. From an ordinary terminal this starts with its `CLAUDE_CONFIG_DIR`, or the standard login if unset. |
-| `magicContextInJobs` | `true` switches OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured. By default the bridge uses its isolated worker service and disables that plugin there. |
+| `magicContextInJobs` | `true` switches OpenCode workers to the personal OpenCode service and its sign-ins, including Magic Context if configured. By default the bridge uses its isolated worker service and disables that plugin there. In Studio, change this setting under Configuration → Context → Worker service. It applies to all OpenCode workers. |
 
 ## Worker fields
 
@@ -60,7 +60,7 @@ The app and CLI use a lock beside the actual workers file, including when openin
 | `agent` | Required for OpenCode. The exact OpenCode agent ID, including a hidden agent if configured. The agent supplies the prompt and permissions. |
 | `model` | For OpenCode, an optional `provider/id` overriding the agent’s model. The loader strips a `#` suffix here. Set `effort` separately. For Claude Code, `fable`, `opus`, `sonnet`, or `haiku`. Missing or unrecognized aliases become `sonnet`. For Codex, use the bare model ID, or omit it to use the configured Codex model. |
 | `effort` | Default reasoning level. OpenCode accepts the selected model’s advertised variants. Claude Code recognizes `low`, `medium`, `high`, `xhigh`, and `max`. Codex also recognizes `ultra`. The selected CLI and model must support the level. Omit it to use the backend’s default. A supported per-job effort can override it. |
-| `readOnly` | `true` makes the bridge refuse edit jobs for this worker. Leave it out to allow both read-only and edit jobs as requested by the caller. An OpenCode agent needs edit and shell permissions that ask or deny for the bridge to run it on a read-only job. |
+| `readOnly` | `true` makes the bridge refuse edit jobs for this worker. Leave it out to allow both read-only and edit jobs as requested by the caller. An OpenCode agent needs global edit and shell rules that ask or deny for the bridge to run it on a read-only job. The inspection presets allow common shell commands and block others in read-only jobs, and allowed tests and checks can still write build output. |
 | `disabled` | `true` keeps the entry in the file and excludes it from the bridge’s active list. |
 | `description` | Text to help Claude choose the worker. The bridge reads up to 200 characters. |
 | `instructions` | Claude Code appends this text to its system prompt. Codex puts it before the task prompt when starting a new session. OpenCode uses the agent’s own instructions. |

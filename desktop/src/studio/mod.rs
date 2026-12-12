@@ -77,12 +77,15 @@ pub enum Action {
     DefaultAgent,
     Agent(Option<String>, Option<String>),
     SelectAgent(String),
+    AgentOnly,
     ToggleAgent(String),
     DeleteAgent(String),
     AgentMenu(String),
     OfferAgent(String),
     OpenAgentWorker(String),
     ImportAgents,
+    AppendAgentRule,
+    ResolveAgentPreset(bool),
     ConfigTab(usize),
     Context(bool),
     WorkerService(bool),
@@ -168,7 +171,6 @@ enum PickTarget {
     DefaultModel,
     DefaultAgent,
     DefaultWorker,
-    OpenWorker,
     Field(u16),
 }
 
@@ -180,6 +182,7 @@ enum Row {
     Area(&'static str, u16, f32),
     Choice(&'static str, u16, Vec<Choice>),
     Toggle(&'static str, u16),
+    Disclosure(&'static str, u16),
     Check(String, usize),
     Buttons(Vec<(&'static str, Action)>),
     Changes(Vec<local::FieldDifference>),
@@ -187,6 +190,8 @@ enum Row {
     ConnectModels(Vec<String>),
     SelectionCount(&'static str),
     Facts(Vec<(&'static str, String)>),
+    PermissionPreview(Vec<(&'static str, String)>),
+    Link(String, Action),
     RoutePaths(usize, Option<local::RouteReport>),
     RouteIdentity(String, String),
     RouteStages(Vec<local::RouteStage>),
@@ -239,6 +244,7 @@ struct Form {
     error: Option<String>,
     scroll: f32,
     modified: bool,
+    agent_preset_edits: Option<agents::PresetEdits>,
 }
 
 impl Form {
@@ -256,6 +262,7 @@ impl Form {
             error: None,
             scroll: 0.0,
             modified: false,
+            agent_preset_edits: None,
         }
     }
 
@@ -703,7 +710,7 @@ impl App {
             Action::DefaultModel => {
                 let current = local::default_model(self.config()).format();
                 self.open_picker(
-                    "Default model",
+                    "OpenCode default model",
                     self.model_picker(&current, "Let OpenCode choose"),
                     PickTarget::DefaultModel,
                 );
@@ -731,6 +738,7 @@ impl App {
                 }
                 self.refresh_model_form();
                 self.refresh_agent_form();
+                self.refresh_worker_form();
                 Ok(())
             }
             Action::Mark(i) => {
@@ -759,13 +767,16 @@ impl App {
             }
             action @ (Action::DefaultAgent
             | Action::Agent(..)
+            | Action::AgentOnly
             | Action::SelectAgent(_)
             | Action::ToggleAgent(_)
             | Action::DeleteAgent(_)
             | Action::AgentMenu(_)
             | Action::OfferAgent(_)
             | Action::OpenAgentWorker(_)
-            | Action::ImportAgents) => self.agent_action(action),
+            | Action::ImportAgents
+            | Action::AppendAgentRule
+            | Action::ResolveAgentPreset(_)) => self.agent_action(action),
             action @ (Action::ConfigTab(_)
             | Action::Context(_)
             | Action::WorkerService(_)
@@ -798,7 +809,11 @@ impl App {
             | Action::ViewManagedKey
             | Action::AuthTerminal(..)
             | Action::AuthKey(_)) => self.workers_action(action),
-            action @ (Action::CheckBridge | Action::BridgeSetup | Action::BridgeUpdate | Action::InstallPrerequisite(_) | Action::PrerequisiteDownload(_)) => self.bridge_action(action),
+            action @ (Action::CheckBridge
+            | Action::BridgeSetup
+            | Action::BridgeUpdate
+            | Action::InstallPrerequisite(_)
+            | Action::PrerequisiteDownload(_)) => self.bridge_action(action),
             action @ (Action::TestRoute(_)
             | Action::TestPath(_)
             | Action::CancelRoute
@@ -817,7 +832,9 @@ impl App {
     }
 
     fn pick_studio(&mut self, i: usize) -> Result<(), String> {
-        let Some(picker) = self.studio.picker.take() else { return Ok(()) };
+        let Some(picker) = self.studio.picker.take() else {
+            return Ok(());
+        };
         let Some(choice) = picker.choices.get(i).filter(|c| c.enabled) else {
             self.studio.picker = Some(picker);
             return Ok(());
@@ -836,11 +853,6 @@ impl App {
                 local::set_default_agent(d.opencode_mut(), (!choice.value.is_empty()).then_some(&choice.value));
                 self.close_studio_dialog();
             }
-            PickTarget::OpenWorker => {
-                self.studio.worker = Some(choice.value.clone());
-                self.close_studio_dialog();
-                self.show(Page::Workers);
-            }
             PickTarget::DefaultModel => {
                 let draft = self.studio.draft.as_mut().ok_or("Load OpenCode configuration first.")?;
                 local::set_default_model(draft.opencode_mut(), &local::ModelRef::parse(&json!(choice.value)));
@@ -851,6 +863,7 @@ impl App {
                 self.local_field_edited(FieldId::Studio(n));
                 self.model_form_choice(n, &choice.value);
                 self.worker_form_choice(n);
+                self.agent_form_choice(n);
                 self.route_form_choice(n, &choice.value);
             }
         }
@@ -861,7 +874,9 @@ impl App {
         if self.studio.picker.is_some() {
             return Ok(());
         }
-        let Some(form) = self.studio.form.take() else { return Ok(()) };
+        let Some(form) = self.studio.form.take() else {
+            return Ok(());
+        };
         if form.yes.is_empty() || !form.ready(|field| !self.input(field).is_empty()) {
             self.studio.form = Some(form);
             return Ok(());
@@ -979,6 +994,9 @@ impl App {
     }
 
     pub fn local_field_edited(&mut self, id: FieldId) {
+        if let FieldId::Studio(n) = id {
+            self.agent_field_edited(n);
+        }
         if matches!(id, FieldId::Studio(n) if n >= FIRST_FORM_FIELD) {
             if let Some(form) = &mut self.studio.form {
                 form.modified = true;
@@ -1094,7 +1112,7 @@ mod review_regressions {
     };
     use std::time::Instant;
 
-    fn app() -> (tempfile::TempDir, App) {
+    pub(super) fn app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         let paths = LocalPaths::for_home(dir.path(), dir.path());
         let mut app = App::new(dir.path().join("operator.conf"), LIGHT, Instant::now());
@@ -1102,6 +1120,35 @@ mod review_regressions {
         app.studio.schema = Some(Arc::new(ConfigSchema::bundled().unwrap()));
         app.studio.draft = Some(LocalDraft::open(paths).unwrap());
         (dir, app)
+    }
+
+    #[test]
+    fn context_worker_service_stages_only_workers_json() {
+        let (_dir, mut app) = app();
+        let original = app.config().clone();
+        app.studio_action(Action::WorkerService(true));
+        let draft = app.studio.draft.as_ref().unwrap();
+        assert_eq!(draft.workers()["magicContextInJobs"], true);
+        assert_eq!(draft.opencode(), &original);
+        assert!(draft.is_changed(local::LocalFile::Workers));
+        app.studio_action(Action::WorkerService(false));
+        let draft = app.studio.draft.as_ref().unwrap();
+        assert!(draft.workers().get("magicContextInJobs").is_none());
+        assert_eq!(draft.opencode(), &original);
+    }
+
+    #[test]
+    fn creating_an_agent_from_a_model_stages_an_implementer_with_the_model_name() {
+        let (_dir, mut app) = app();
+        app.draft_mut().unwrap().opencode_mut()["providers"] = json!({"strata":{"models":{"local-coder":{}}}});
+        app.agent_action(Action::Agent(None, Some("strata/local-coder".into()))).unwrap();
+        app.submit_studio().unwrap();
+        let agent = &app.config()["agents"]["local-coder"];
+        assert_eq!(agent["description"], "Implement and verify changes.");
+        assert_eq!(agent["permissions"][3]["resource"], "git status *");
+        let worker = &app.workers_document()["workers"]["local-coder"];
+        assert_eq!(worker["agent"], "local-coder");
+        assert!(worker.get("readOnly").is_none());
     }
 
     #[test]
@@ -1123,11 +1170,28 @@ mod review_regressions {
         assert!(!app.local_dirty());
         assert_eq!(std::fs::read_to_string(&paths.opencode).unwrap(), config);
         let workers: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
-        assert_eq!(workers["workers"]["review"], serde_json::json!({
-            "runs": "opencode", "agent": "review", "description": "Review changes"
-        }));
+        assert_eq!(
+            workers["workers"]["review"],
+            serde_json::json!({
+                "runs": "opencode", "agent": "review", "description": "Review changes"
+            })
+        );
         app.agent_action(Action::OfferAgent("review".into())).unwrap();
         assert!(app.take_local_jobs().is_empty());
+    }
+
+    #[test]
+    fn adding_an_agent_to_workers_uses_a_free_name_without_overwriting() {
+        let (_dir, mut app) = app();
+        let draft = app.draft_mut().unwrap();
+        draft.opencode_mut()["agents"] = json!({"review":{"permissions":local::AgentPreset::Reviewer.rules()}});
+        let other = json!({"runs":"claude","model":"opus"});
+        draft.workers_mut()["workers"] = json!({"review":other});
+        app.agent_action(Action::OfferAgent("review".into())).unwrap();
+        let workers = &app.studio.draft.as_ref().unwrap().workers()["workers"];
+        assert_eq!(workers["review"], other);
+        assert_eq!(workers["review-2"]["agent"], "review");
+        assert_eq!(workers["review-2"]["readOnly"], true);
     }
 
     #[test]

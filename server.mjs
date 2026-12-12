@@ -12,7 +12,7 @@
 // into the tool description; Claude is told (tools/list_changed) when a refresh changes them.
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
@@ -21,7 +21,7 @@ import { CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGE
 export { readWorker } from "./worker-config.mjs";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 const OPENCODE_EXE = profile.findOpencode();
 
@@ -139,11 +139,15 @@ export function codexImages(session, since = 0, home = codexHome()) {
 // Codex needs none of the host session's CLAUDE_* variables, the worker service's password, or the keys of other
 // providers that the session happens to hold (Anthropic's, the ones the bridge keeps for OpenCode's providers):
 // its own sign-in is in its own folder, and OPENAI_API_KEY, which it may use, stays.
-function codexEnv(cwd) {
+function codexEnv(cwd, temp) {
   const env = { ...process.env, PWD: cwd };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
   for (const k of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_)/i.test(k)) delete env[k];
+  if (temp) {
+    for (const key of Object.keys(env)) if (/^(TEMP|TMP|TMPDIR)$/i.test(key)) delete env[key];
+    Object.assign(env, { TEMP: temp, TMP: temp, TMPDIR: temp });
+  }
   return env;
 }
 // gh's token for Codex jobs that may use the network ("" when gh is missing or signed out).
@@ -155,6 +159,16 @@ const READ_ONLY_NOTE = "READ-ONLY TASK: do not create, modify or delete any file
 const CODEX_READ_ONLY_NOTE =
   "READ-ONLY TASK: do not create, modify or delete any files in the working directory and do not run state-changing commands. " +
   "Generating an image with your built-in image tool is still allowed when the task asks for one: leave it where the tool saved it and give its full path.";
+// Told to a Codex worker on an edit job. Its sandbox writes only inside the working folder and the job's temp folder,
+// so a build whose output goes elsewhere (Cargo's shared build-dir from ~/.cargo/config.toml, package caches) fails
+// with "Access is denied". A worker that asks for escalation gets it from the auto reviewer; one that does not gives up
+// (2026-12-12: cargo test in a purge worktree). Adding such folders as writable roots is no fix: the sandbox
+// re-grants access on every writable root before each command, which hung on a large Temp the same day.
+export const CODEX_SANDBOX_NOTE =
+  "SANDBOX: your commands can write only inside the working folder and your temp folder. " +
+  "A build or tool that writes elsewhere (for example Cargo's shared build folder set in ~/.cargo/config.toml, or a package cache) fails in the sandbox with \"Access is denied\" or \"Operation not permitted\". " +
+  "Run such commands with escalated permissions (outside the sandbox) and a one-line justification; the reviewer approves them. " +
+  "Do not move or redirect build folders to get around this.";
 // Told to a Claude Code worker on an edit job. Its Bash tool stops a foreground call after 10 minutes and moves it to
 // the background, where it is stopped again later (a cold build was lost that way twice in one job, 2026-11-27); a
 // command started in the background with its own timeout runs on, and this job stays open while it runs.
@@ -281,6 +295,7 @@ function stateDir() {
   return dir;
 }
 const STATE_DIR = stateDir();
+const CODEX_TEMP_DIR = resolve(STATE_DIR, "codex-tmp");
 // Other job files use this retention period at startup. Lost state records expire separately.
 const KEEP_DAYS = Number(process.env.WORKERS_KEEP_DAYS ?? 3);
 function pruneFiles(now = Date.now()) {
@@ -314,6 +329,44 @@ function pruneFiles(now = Date.now()) {
     // no state folder
   }
   return n;
+}
+
+function removeCodexTemp(temp) {
+  if (!temp) return;
+  try { rmSync(temp, { recursive: true, force: true }); } catch { /* job status is independent of temp cleanup */ }
+}
+
+export async function cleanupCodexTemp(temp, tree, closed, turnRequested) {
+  if (!temp || tree === null || (!tree && turnRequested)) return;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const active = !closed() || (await Promise.all((tree || []).map(record => matches(record).catch(() => true)))).some(Boolean);
+    if (!active) return removeCodexTemp(temp);
+    await sleep(100);
+  }
+}
+
+async function pruneCodexTemps(now = Date.now()) {
+  if (!(KEEP_DAYS > 0)) return;
+  let parent, entries;
+  try {
+    parent = join(realpathSync(STATE_DIR), "codex-tmp");
+    if (realpathSync(CODEX_TEMP_DIR) !== parent) return;
+    entries = readdirSync(parent, { withFileTypes: true });
+  } catch { return; }
+  for (const entry of entries) {
+    // mkdtemp adds six random characters after the last dash, even for labelled job IDs.
+    const id = /^(.*)-[A-Za-z0-9]{6}$/.exec(entry.name)?.[1];
+    if (!entry.isDirectory() || !validId(id)) continue;
+    const path = join(parent, entry.name);
+    try {
+      if (now - statSync(path).mtimeMs <= KEEP_DAYS * 24 * 60 * MIN) continue;
+      const s = jobs.get(id)?.state ?? readState(id);
+      if (s && (isPending(s) || await matches({ pid: s.childPid, birth: s.childBirth }).catch(() => true))) continue;
+      if (dirname(realpathSync(path)) === parent) rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Another bridge may have cleaned it up, or the directory may still be in use.
+    }
+  }
 }
 
 // ---- how long one result call may wait ----
@@ -657,11 +710,14 @@ function isLocal(m, configured) {
   }
 }
 
-function guardedAgent(a) {
+export function guardedAgent(a) {
   // Both edits and shell commands must need approval for a read-only job (last matching rule wins).
-  const last = (action) => (a.permissions || a.permission || []).filter((r) => (r.action === action || r.action === "*") && r.resource === "*").at(-1);
+  const rules = a.permissions ?? a.permission;
+  const last = (action) => (Array.isArray(rules) ? rules : []).findLast((r) => (r?.action === action || r?.action === "*") && r.resource === "*");
   return [last("edit"), last("shell")].every((r) => r && r.effect !== "allow");
 }
+
+export const workerDeclinesEdits = (worker, allowEdits) => worker?.readOnly === true && !!allowEdits;
 
 async function fetchCatalog({ waitForConfig = true } = {}) {
   const personal = workerSet().magic;
@@ -901,7 +957,7 @@ async function validate(args) {
   if (kind === "codex") {
     if (!CODEX_EXE) return "the Codex CLI (codex) was not found; set CODEX_EXE";
     const w = args._w || (args.agent ? codexWorkers()[args.agent] : null);
-    if (w?.readOnly && args.allow_edits) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
+    if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
     if (args.model && codexModel(args.model) && !CODEX_MODEL.test(codexModel(args.model))) return `"${args.model}" is not a Codex model name; pass codex/<model>, e.g. codex/gpt-6.2-sol`;
     if (args.effort && !CODEX_EFFORTS.includes(args.effort)) return `Codex effort levels are ${CODEX_EFFORTS.join(", ")}`;
     if (args.session && !CLAUDE_SESSION.test(args.session)) return "that session is an OpenCode one; continue it with the worker that started it";
@@ -911,7 +967,7 @@ async function validate(args) {
     if (!CLAUDE_EXE) return "Claude Code's CLI (claude) was not found; set CLAUDE_EXE";
     const w = args.agent ? workers()[args.agent] : null;
     if (args.agent && !w) return `"${args.agent}" is an OpenCode agent; a claude-code/* job runs Claude Code itself. Claude workers: ${Object.keys(workers()).join(", ") || "(none defined)"}`;
-    if (w?.readOnly && args.allow_edits) return `worker "${args.agent}" is read-only; run it without allow_edits, or pick another worker`;
+    if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${args.agent}" is read-only; run it without allow_edits, or pick another worker`;
     if (args.model && !findModel(args.model)) return `unknown model "${args.model}". Claude Code models: ${CLAUDE_MODELS.map((m) => m.ref).join(", ")}`;
     if (args.effort && !CLAUDE_EFFORTS.includes(args.effort)) return `Claude Code effort levels are ${CLAUDE_EFFORTS.join(", ")}`;
     if (args.session && !CLAUDE_SESSION.test(args.session)) return "that session is an OpenCode one; continue it without a claude-code model";
@@ -1102,7 +1158,7 @@ function useWorker(a) {
     if (was !== w.runs)
       return `session ${a.session} is ${was === "opencode" ? "an" : "a"} ${kinds[was]} session and worker "${name}" runs ${kinds[w.runs]}; pass the worker that started it as \`worker\`. ${offer}`;
   }
-  if (w.readOnly && a.allow_edits) return `worker "${name}" is read-only; run it without allow_edits, or pick another worker. ${offer}`;
+  if (workerDeclinesEdits(w, a.allow_edits)) return `worker "${name}" is read-only; run it without allow_edits, or pick another worker. ${offer}`;
   a._w = w;
   a.agent = w.runs === "opencode" ? w.agent : undefined;
   a.model = w.runs === "claude" ? `${CLAUDE_PROVIDER}/${w.model}` : w.runs === "codex" ? codexRef(w) : w.model || undefined;
@@ -1916,6 +1972,8 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
   let threadId;
   let turnId;
   let completed = false;
+  let turnRequested = false;
+  let unarchive;
   let finishInterrupt;
   const send = (frame) => new Promise((resolve, reject) =>
     child.stdin.write(JSON.stringify(frame) + "\n", (err) => err ? reject(err) : resolve()));
@@ -1936,7 +1994,7 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
       await request("initialize", { clientInfo: { name: "claude-workers", version: VERSION } });
       if (ended()) return;
       await send({ method: "initialized" });
-      const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer } = options;
+      const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer, temp } = options;
       const settings = { cwd, model: model || undefined, sandbox, approvalPolicy, approvalsReviewer };
       const openThread = () => session
         ? request("thread/resume", { ...settings, threadId: session })
@@ -1951,10 +2009,11 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
           const unsupported = unarchiveError.code === -32601 ||
             /(?:unknown|unrecognized|unsupported) (?:method|variant).*thread\/unarchive/i.test(unarchiveError.message);
           if (!unsupported || ended()) throw unarchiveError;
-          await new Promise((resolve, reject) => {
-            execFile(CODEX_EXE, ["unarchive", session], { cwd, env: codexEnv(cwd), windowsHide: true, timeout: 10000 },
+          unarchive = new Promise((resolve, reject) => {
+            execFile(CODEX_EXE, ["unarchive", session], { cwd, env: codexEnv(cwd, temp), windowsHide: true, timeout: 10000 },
               err => err ? reject(Error(`Codex could not unarchive session ${session} using its CLI.`)) : resolve());
           });
+          await unarchive;
         }
         if (ended()) return;
         opened = await openThread();
@@ -1964,6 +2023,7 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
       threadId = state.session = thread.id;
       saveState(state);
       if (ended()) return;
+      turnRequested = true;
       const { turn } = await request("turn/start", {
         threadId, cwd, effort: effort || undefined,
         input: [inputText(text), ...images.map((path) => ({ type: "localImage", path }))],
@@ -1997,6 +2057,8 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
       finishInterrupt?.();
     },
     completed: () => completed,
+    turnRequested: () => turnRequested,
+    waitForUnarchive: () => unarchive?.catch(() => {}),
     onFrame(frame) {
       const { id, method, params, result, error } = frame;
       if (id !== undefined) {
@@ -2038,7 +2100,6 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
         if (params.turn.status !== "completed") acc.errors.push(str(params.turn.error?.message) || `Codex turn ${params.turn.status}.`);
         finishInterrupt?.();
         if (!ended()) {
-          child.stdin.end();
           onCompleted();
         }
       }
@@ -2236,6 +2297,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       const images = files.filter((f) => IMAGE_FILE.test(f));
       const others = files.filter((f) => !IMAGE_FILE.test(f));
       if (worker?.instructions && !session) prompt = `${worker.instructions}\n\n${prompt}`;
+      if (allow_edits) prompt = `${CODEX_SANDBOX_NOTE}\n\n${prompt}`;
       if (others.length) prompt = `${prompt}\n\nFiles to read first:\n${others.join("\n")}`;
       codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer };
     } else if (claude) {
@@ -2298,22 +2360,31 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         personal=ownerEndpoint().catch(()=>null).then(svc=>{ if (!svc) personal=null; return svc; });
       return personal;
     };
+    let codexTemp;
     const start = (withArgs) =>
       spawn(exe, withArgs, {
         cwd,
         // OpenCode takes its working folder from PWD when set, and an inherited PWD is this server's folder.
         // The mark tells a copy of this bridge started under the worker what it is (see `workerAbove`).
-        env: { ...(codex ? { ...codexEnv(cwd), ...netEnv } : claude ? claudeEnv(cwd) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
+        env: { ...(codex ? { ...codexEnv(cwd, codexTemp), ...netEnv } : claude ? claudeEnv(cwd) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",
       });
     try {
+      if (codex) {
+        // Windows sandbox setup grants write access to the temp root. Give it a small, fresh tree.
+        mkdirSync(CODEX_TEMP_DIR, { recursive: true });
+        codexTemp = mkdtempSync(join(CODEX_TEMP_DIR, s.id + "-"));
+      }
       child = start(args);
     } catch (e) {
+      removeCodexTemp(codexTemp);
       log.end();
       return resolve(finish(job, "failed", `spawn failed: ${e.message}`));
     }
+    let codexClosed = false;
+    if (codex) child.once("close", () => { codexClosed = true; });
     job.child = child;
     lease?.bindClient(child.pid).catch(()=>child.kill());
     s.status = "running";
@@ -2336,13 +2407,24 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     let ended = false;
     let codexExitTimer;
     let forceCodexCompletion;
+    let codexTree;
+    const captureCodexTree = async () => {
+      await recordingBirth;
+      return s.childBirth ? processDescendants({ pid: s.childPid, birth: s.childBirth }).catch(() => null) : null;
+    };
+    let codexCleanup;
+    const cleanupTemp = () => codexCleanup ??= (async () => {
+      if (!codexTemp) return;
+      // The CLI fallback is a sibling of the app-server and shares this directory.
+      await codexServer?.waitForUnarchive();
+      await cleanupCodexTemp(codexTemp, await codexTree, () => codexClosed, codexServer?.turnRequested());
+    })();
     const stopClient = async (interrupt = false) => {
       const childRunning = () => child.exitCode === null && child.signalCode === null;
-      if (!childRunning()) return;
+      if (codex && child.pid && childRunning()) codexTree ??= captureCodexTree();
+      if (!childRunning() && !codexTree) return;
+      const descendants = (await codexTree) || [];
       await recordingBirth;
-      const identity = { pid: s.childPid, birth: s.childBirth };
-      const descendants = interrupt && codexServer
-        ? await processDescendants(identity).catch(() => []) : [];
       if (interrupt) await codexServer?.interrupt();
       job.treeKillRequested = await killJobTree(s, childRunning);
       if (!job.treeKillRequested && childRunning()) child.kill();
@@ -2355,10 +2437,16 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     };
     const claudeStream = kind === "claude" ? claudeInput(child, s, acc, () => ended) : null;
     if (claudeStream) job.sendMessage = claudeStream.send;
-    const codexServer = codex ? codexAppServer(child, job, acc, { ...codexOptions, cwd }, () => ended, () => {
+    const codexServer = codex ? codexAppServer(child, job, acc, { ...codexOptions, cwd, temp: codexTemp }, () => ended, () => {
       clearTimeout(wallTimer);
       clearInterval(idleTimer);
-      codexExitTimer = setTimeout(() => { void forceCodexCompletion(); }, 1500);
+      // Capture descendants before normal stdin shutdown can orphan them.
+      codexTree ??= captureCodexTree();
+      void codexTree.then(() => {
+        if (ended || codexClosed) return;
+        codexExitTimer = setTimeout(() => { void forceCodexCompletion(); }, 1500);
+        if (child.stdin.writable) child.stdin.end();
+      });
     }) : null;
     if (codexServer) job.sendMessage = (text, id) => codexServer.steer(stdinFor(text), id);
     let ocSessionReady = false;
@@ -2443,6 +2531,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       clearTimeout(codexExitTimer);
       claudeStream?.close();
       await stopClient(true);
+      await cleanupTemp();
       log.end();
       s.inFlight = null;
       const done =(note) => resolve(finish(job, status, summary(job, acc, status, reason, note)));
@@ -2650,6 +2739,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       clearTimeout(codexExitTimer);
       clearInterval(idleTimer);
       if (cli === "opencode") await clearOpenCodeMessages();
+      await cleanupTemp();
       log.end();
       s.inFlight = null;
       const footer =
@@ -2667,6 +2757,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     if (codexServer) forceCodexCompletion = async () => {
       if (ended) return;
       await stopClient();
+      await cleanupTemp();
       if (ended) return;
       codexServer.close();
       child.stdout.destroy();
@@ -3100,7 +3191,7 @@ const send = (msg) => {
 // What this client offers, kept for `list` and in clients.jsonl: whether a client can take a long job as an
 // MCP task (the io.modelcontextprotocol/tasks extension) is known only from what it sends.
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
-const VERSION = "4.3.0";
+const VERSION = "4.4.0";
 
 // ---- MCP tasks (WORKERS_TASKS=1) ----
 // With protocol 2026-07-28 and the tasks extension a client takes a long job as a task: `run` returns at
@@ -3414,6 +3505,7 @@ if (process.env.WORKERS_NO_MAIN !== "1") {
   setTimeout(() => {
     sweepLost();
     pruneFiles();
+    void pruneCodexTemps();
   }, 5000).unref();
   setInterval(() => { sweepLost(); pruneMessageRequests(); }, MIN).unref();
   // the worker list is the tool's description: tell the client when the user changes it

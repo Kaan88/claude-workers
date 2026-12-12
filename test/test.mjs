@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { ancestors, birth } from "../process-identity.mjs";
+import { ancestors, birth, processDescendants } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -55,6 +55,15 @@ delete process.env.WORKERS_OPENCODE_CONFIG_DIR;
 delete process.env.WORKERS_INSIDE_WORKER;
 delete process.env.WORKERS_ALLOW_NESTED;
 const bridge = await import(pathToFileURL(serverFile).href);
+
+const permissionCases = JSON.parse(readFileSync(join(here, "agent-permission-fixtures.json"), "utf8"));
+await test("desktop and bridge share agent admission and read-only worker fixtures", () => {
+  for (const item of permissionCases) {
+    assert.equal(bridge.guardedAgent(item.agent), item.guarded, item.name);
+    assert.equal(bridge.workerDeclinesEdits(item.worker, true), item.declinesEditJob, item.name);
+    assert.equal(bridge.workerDeclinesEdits(item.worker, false), false, item.name);
+  }
+});
 
 await test("a queue place is free when its heartbeat stopped, its server died or its job ended", () => {
   const live = { ageMs: 1000, ownerAlive: true, jobStatus: "running" };
@@ -652,7 +661,7 @@ await test("lost jobs are excluded from queue positions, pool holders and waits 
   assert.match(list, /^local model local-test: 0\/\d+ places held/m);
 });
 
-await test("the startup sweep prunes old lost records and preserves live records across a stale heartbeat", async () => {
+await test("the startup sweep prunes old lost records and Codex temps while preserving live jobs", async () => {
   const old = new Date(Date.now() - 25 * 3600e3);
   const veryOld = new Date(Date.now() - 5 * 24 * 3600e3);
   const token = "bridge-paused";
@@ -666,9 +675,22 @@ await test("the startup sweep prunes old lost records and preserves live records
   const oldPending = writeJob("job_expired_1", { owner: process.pid, instance: "old-instance" });
   utimesSync(oldPending, old, old);
   const oldLost = writeJob("job_expired_2", { owner: process.pid, instance: "old-instance", status: "lost", finished: old.getTime() });
+  const temp = (id, stamp) => {
+    const dir = join(lostDir, "codex-tmp", id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "scratch"), "temporary data");
+    utimesSync(dir, stamp, stamp);
+    return dir;
+  };
+  const endedTemp = temp("job_expired_2-Abc123", veryOld);
+  const orphanTemp = temp("job_orphaned_1-labelled-job-aBC123", veryOld);
+  const liveTemp = temp("job_live_1-def456", veryOld);
+  const recentTemp = temp("job_recent_1-uvw987", new Date());
+  const unrelated = temp("unrelated-old-directory-Abc123", veryOld);
   const sweeper = new Server("state-lost", { WORKERS_KEEP_DAYS: "1" });
   try {
-    await until("startup pruning without a tool call", () => !existsSync(oldPending) && !existsSync(oldLost));
+    await until("startup pruning without a tool call", () => ![oldPending, oldLost, endedTemp, orphanTemp].some(p => existsSync(p)));
+    assert.ok([liveTemp, recentTemp, unrelated].every(p => existsSync(p)));
   } finally {
     sweeper.stop();
   }
@@ -925,8 +947,15 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
   assert.equal(call.turn.cwd, call.cwd);
   assert.equal(call.turn.effort, "high");
   assert.deepEqual(call.turn.input[1], { type: "localImage", path: ref });
-  assert.equal(call.prompt, `Be brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
+  assert.equal(call.prompt, `${bridge.CODEX_SANDBOX_NOTE}\n\nBe brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
+  assert.match(bridge.CODEX_SANDBOX_NOTE, /escalated permissions/, "an edit job is told how to build outside its sandbox");
   assert.deepEqual(call.claude, [], "the host session's CLAUDE_* variables and the keys of other providers are not passed on");
+  const temp = call.temp[0];
+  assert.deepEqual(call.temp, [temp, temp, temp]);
+  assert.equal(dirname(temp), join(cx.env.WORKERS_STATE_DIR, "codex-tmp"));
+  assert.ok(basename(temp).startsWith(call.mark + "-"));
+  assert.ok(call.tempExists, "the temp directory exists before the Codex turn");
+  assert.ok(!existsSync(temp), "the job removes its Codex temp directory");
   assert.match(call.mark, /^job_[a-z0-9]+_\d+$/, "the worker's process carries the mark of its job");
 });
 await test("a Codex worker with network: true runs its read-only jobs in the write sandbox with the network", async () => {
@@ -980,6 +1009,34 @@ await test("Codex unarchives a resumed thread via RPC or the CLI and retries onl
     }
     const actions = readFileSync(join(fakeDir, "codex-thread-" + session), "utf8").trim().split("\n");
     assert.deepEqual(actions, ["thread/resume", "thread/unarchive", ...(mode === "cli" ? ["cli unarchive"] : []), "thread/resume"]);
+    if (mode === "cli") {
+      const launch = JSON.parse(readFileSync(join(fakeDir, "codex-unarchive-" + session), "utf8"));
+      assert.deepEqual(launch, { temp: codexCalls().at(-1).temp, exists: true });
+    }
+  }
+});
+await test("Codex temp survives cancellation until the CLI unarchive finishes", async () => {
+  const first = await cx.result(await cx.run({ prompt: "start", worker: "cxro" }));
+  const session = /session: ([0-9a-f-]{36})/.exec(first.text)[1];
+  const release = join(fakeDir, "release-unarchive-" + session);
+  writeFileSync(join(fakeDir, "codex-archived-" + session), "slow-cli");
+  const job = await cx.run({ prompt: "resume", session });
+  let cancelled;
+  try {
+    const receipt = join(fakeDir, "codex-unarchive-" + session);
+    const { temp: [temp] } = await until("the CLI unarchive to start", () => existsSync(receipt) && JSON.parse(readFileSync(receipt, "utf8")));
+    const { childPid } = JSON.parse(readFileSync(join(cx.env.WORKERS_STATE_DIR, job + ".json"), "utf8"));
+    assert.ok(await birth(childPid));
+    cancelled = cx.call("cancel", { job });
+    await until("the app-server to stop", async () => !await birth(childPid));
+    assert.ok(existsSync(temp), "the separate CLI still owns the temp directory");
+    writeFileSync(release, "");
+    await cancelled;
+    assert.match((await cx.result(job)).text, /^status: cancelled/);
+    assert.ok(!existsSync(temp));
+  } finally {
+    writeFileSync(release, "");
+    await cancelled;
   }
 });
 await test("a Codex turn that fails is a failed job with the error and the session", async () => {
@@ -1017,12 +1074,48 @@ await test("Codex cancel and timeout clean up descendants even when the app-serv
     const started = await birth(pid);
     try {
       assert.ok(started);
+      const temp = codexCalls().at(-1).temp[0];
+      assert.ok(existsSync(temp));
       if (cancel) await cx.call("cancel", { job });
       assert.match((await cx.result(job)).text, new RegExp(`^status: ${cancel ? "cancelled" : "timeout"}`));
-      await until("the captured Codex descendant to exit", async () => await birth(pid) !== started);
+      assert.notEqual(await birth(pid), started, "the descendant stops before the temp directory is removed");
+      assert.ok(!existsSync(temp));
     } finally {
       if (started && await birth(pid) === started) process.kill(pid);
     }
+  }
+});
+await test("an unexpected Codex app-server exit keeps temp while a descendant could use it", async () => {
+  const file = join(fakeDir, "codex.orphan");
+  rmSync(file, { force: true });
+  const job = await cx.run({ prompt: "FAKE:crash-orphan", worker: "cx" });
+  const pid = await until("a mocked Codex descendant", () => existsSync(file) && Number(readFileSync(file, "utf8")));
+  const started = await birth(pid);
+  try {
+    assert.ok(started);
+    assert.match((await cx.result(job)).text, /^status: failed/);
+    assert.equal(await birth(pid), started);
+    assert.ok(existsSync(codexCalls().at(-1).temp[0]));
+  } finally {
+    if (started && await birth(pid) === started) process.kill(pid);
+  }
+});
+await test("a recorded Codex root that disappears before its snapshot keeps its temp directory", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  const dir = mkdtempSync(join(root, "codex-capture-"));
+  try {
+    const record = { pid: child.pid, birth: await until("app-server identity", () => birth(child.pid)) };
+    assert.deepEqual(await processDescendants(record), [], "a verified root can have no descendants");
+    assert.equal(await processDescendants({ ...record, birth: "reused" }), null);
+    child.kill();
+    await exited;
+    const snapshot = await processDescendants(record);
+    assert.equal(snapshot, null, "the recorded root has vanished from the process table");
+    await bridge.cleanupCodexTemp(dir, snapshot, () => true, true);
+    assert.ok(existsSync(dir), "a missing root does not prove there were no descendants");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
   }
 });
 await test("a second bridge relays a Codex message to the process that owns the turn", async () => {
@@ -1206,7 +1299,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.3.0");
+  assert.equal((await t.start()).serverInfo.version, "4.4.0");
   t.stop();
 });
 
@@ -1255,6 +1348,28 @@ await test("the job's config leaves Magic Context out and turns OpenCode's own c
   const lean = bridge.withoutMagic({ model: "m", plugins: [magic, "other"], compaction: { auto: false, prune: false, keep: 3 } });
   assert.deepEqual(lean, { model: "m", plugins: ["other"], compaction: { auto: true, keep: 3 } });
   assert.deepEqual(bridge.withoutMagic({ plugin: [["@cortexkit/opencode-magic-context", {}]] }), { compaction: { auto: true } }, "the older key, an entry with options, an emptied list dropped");
+});
+
+await test("worker jobs check the project-effective rules and pass --auto only for edits", async () => {
+  const directory = join(root, "permission-project");
+  mkdirSync(directory);
+  const projectRules = join(root, "effective-agent-rules.json");
+  const dir = join(root, "permission-fake");
+  const fixture = (prefix) => permissionCases.find(item => item.name.startsWith(prefix)).agent.permissions;
+  writeFileSync(projectRules, JSON.stringify({ [directory]: fixture("exact Git exception") }));
+  const worker = new Server("state-permission-project", {
+    FAKE_DIR: dir, FAKE_PROJECT_AGENT_RULES: projectRules, WORKERS_HOME: join(root, "permission-profile"),
+    WORKERS_OPENCODE_CONFIG_DIR: join(root, "permission-worker-config"),
+  });
+  const flags = () => JSON.parse(readFileSync(join(dir, "run.log"), "utf8").trim().split("\n").at(-1)).args;
+  try {
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory }))).text, /^PONG/);
+    assert.ok(!flags().includes("--auto"));
+    writeFileSync(projectRules, JSON.stringify({ [directory]: fixture("project-effective") }));
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory }))).text, /cannot run a read-only job/);
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory, allow_edits: true }))).text, /^PONG/);
+    assert.ok(flags().includes("--auto"));
+  } finally { worker.stop(); }
 });
 
 await test("config refresh drains the shared service before admitting new models or agents", async () => {

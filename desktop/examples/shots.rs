@@ -560,8 +560,8 @@ fn setup_shots(dir: &Path, work_dir: &Path, bins: &Path) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "--pages") {
-        studio_shots::render(Path::new(&args[1]), Path::new(&args[2]));
+    if args.first().is_some_and(|arg| matches!(arg.as_str(), "--pages" | "--ux-steps")) {
+        studio_shots::render(Path::new(&args[1]), Path::new(&args[2]), args[0] == "--ux-steps");
         return;
     }
     if args.first().is_some_and(|arg| arg == "-T") {

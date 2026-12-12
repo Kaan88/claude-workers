@@ -140,7 +140,11 @@ pub fn offer_agent(file: &mut Value, agent_name: &str, agent: &Value) -> Result<
         return Err("Use letters, numbers, dots, dashes or underscores for the worker name.".into());
     }
     let name = super::free_id(agent_name, required_object(file, "workers")?);
-    insert_worker(file, &name, agent_worker(agent_name, agent))?;
+    let mut worker = agent_worker(agent_name, agent);
+    if super::AgentPreset::matching(super::ordered_permissions(agent).as_deref()).read_only() {
+        worker["readOnly"] = json!(true);
+    }
+    insert_worker(file, &name, worker)?;
     Ok(name)
 }
 

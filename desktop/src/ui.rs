@@ -109,6 +109,7 @@ pub enum Cell {
     Strong(String),
     Muted(String),
     Mono(String),
+    Link(String, Option<Act>),
     Chips(Vec<(String, Level)>),
     /// Buttons, each with its action (none: disabled).
     Buttons(Vec<(String, Kind, Option<Act>)>),
@@ -395,6 +396,13 @@ pub fn table_with_selection(
                 }
                 Cell::Mono(t) => {
                     p.text(Face::Mono, 12.5, cx, cy, &t, pal.text, room);
+                }
+                Cell::Link(label, action) => {
+                    p.text(Face::Ui, 13.0, cx, cy, &label, if action.is_some() { pal.accent } else { pal.muted }, room);
+                    if let Some(action) = action {
+                        let width = p.measure(Face::Ui, 13.0, &label).min(room);
+                        ui.hit(Rect::new(cx - 4.0, ry + 3.0, width + 8.0, ROW_H - 6.0), action);
+                    }
                 }
                 Cell::Chips(chips) => {
                     let mut at = cx;
