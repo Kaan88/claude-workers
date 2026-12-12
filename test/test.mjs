@@ -1305,7 +1305,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
   writeFileSync(`${db}.missing`,"fake");
   const before = readFileSync(join(fakeDir,"run.log"),"utf8");
   const result = await srv.result(await srv.run({prompt:"FAKE:quick"}));
-  assert.match(result.text,/provider "fake".*Model Gateway › Workers.*bridge-auth.mjs" login fake/);
+  assert.match(result.text,/provider "fake".*Claude Workers › Workers.*bridge-auth.mjs" login fake/);
   assert.equal(readFileSync(join(fakeDir,"run.log"),"utf8"),before);
   assert.deepEqual(JSON.parse((await auth("status")).stdout).providers,[{id:"fake",status:"Missing",key:true,stored:false}]);
   const key = randomBytes(32);

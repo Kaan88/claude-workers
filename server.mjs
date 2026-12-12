@@ -1673,7 +1673,7 @@ async function missingSignIn(svc, model, cwd) {
   // still needs an actionable error when its provider is absent from that list.
   if (status !== "Missing" && status !== "Sign in again" && (svc || available.get(provider) === true || rows.some(r => r.id === provider))) return "";
   const helper = fileURLToPath(new URL("./bridge-auth.mjs", import.meta.url));
-  return `Worker provider "${provider}" ${status === "Sign in again" ? "needs a fresh sign-in" : "has no sign-in"}. Sign in for workers in Model Gateway › Workers, or run: node "${helper}" login ${provider}`;
+  return `Worker provider "${provider}" ${status === "Sign in again" ? "needs a fresh sign-in" : "has no sign-in"}. Sign in for workers in Claude Workers › Workers, or run: node "${helper}" login ${provider}`;
 }
 
 // Asks the service to interrupt the session's run (`session.interrupt`), then looks whether it went idle.

@@ -1,4 +1,4 @@
-// Worker sign-in entry point, also called by the Model Gateway app. The only input for a key is
+// Worker sign-in entry point, also called by the Claude Workers app. The only input for a key is
 // stdin; never put it in argv, the contract, diagnostics, an environment variable or a log.
 import { spawn } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";

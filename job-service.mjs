@@ -1,4 +1,4 @@
-// The worker OpenCode profile. All callers (including the Model Gateway app's sign-in helper) use the same
+// The worker OpenCode profile. All callers (including the Claude Workers app's sign-in helper) use the same
 // coordinator. Never let automatic CLI discovery start, replace or stop a managed service.
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";

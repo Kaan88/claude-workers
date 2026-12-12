@@ -1,4 +1,4 @@
-//! Blocking, UI-independent Workers Studio backend for the native desktop app.
+//! Blocking, UI-independent backend for the Claude Workers desktop app.
 //!
 //! Config destinations are resolved from Studio's fixed paths and launch environment.
 //! Legacy settings are read-only and the pre-4.0 migration guard defers to bridge setup.

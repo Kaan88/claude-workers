@@ -18,7 +18,7 @@ Claude plans and reviews; the workers do the hands-on work.
 The **Claude Workers** desktop app for Windows edits OpenCode's models and agents, the worker list, and
 worker sign-ins. It installs and updates the bridge. Its optional gateway pages operate a
 [model-gateway](../gateway/README.md) server on Linux and can add the gateway's models to OpenCode
-and offer them as workers. See the [Windows app guide](windows-app.md) for setup and the move from Workers Studio.
+and offer them as workers. See the [Windows app guide](windows-app.md) for setup.
 
 ## What is where
 
