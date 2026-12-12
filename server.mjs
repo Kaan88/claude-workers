@@ -1911,7 +1911,28 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
       await send({ method: "initialized" });
       const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer } = options;
       const settings = { cwd, model: model || undefined, sandbox, approvalPolicy, approvalsReviewer };
-      const { thread } = await request(session ? "thread/resume" : "thread/start", session ? { ...settings, threadId: session } : settings);
+      const openThread = () => session
+        ? request("thread/resume", { ...settings, threadId: session })
+        : request("thread/start", settings);
+      let opened;
+      try { opened = await openThread(); }
+      catch (error) {
+        const archived = /\bsession\s+[`'"]?([\da-f-]+)[`'"]?\s+is archived\b/i.exec(error.message);
+        if (!session || archived?.[1]?.toLowerCase() !== session.toLowerCase() || ended()) throw error;
+        try { await request("thread/unarchive", { threadId: session }, 10000); }
+        catch (unarchiveError) {
+          const unsupported = unarchiveError.code === -32601 ||
+            /(?:unknown|unrecognized|unsupported) (?:method|variant).*thread\/unarchive/i.test(unarchiveError.message);
+          if (!unsupported || ended()) throw unarchiveError;
+          await new Promise((resolve, reject) => {
+            execFile(CODEX_EXE, ["unarchive", session], { cwd, env: codexEnv(cwd), windowsHide: true, timeout: 10000 },
+              err => err ? reject(Error(`Codex could not unarchive session ${session} using its CLI.`)) : resolve());
+          });
+        }
+        if (ended()) return;
+        opened = await openThread();
+      }
+      const { thread } = opened;
       if (!str(thread?.id)) throw Error("Codex did not return a thread id.");
       threadId = state.session = thread.id;
       saveState(state);
@@ -1958,7 +1979,7 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
             ? { id, result: { action: "cancel", content: null } }
             : { id, error: { code: -32603, message: `${method} is unavailable in a headless worker.` } };
           void send(response).catch(() => {});
-        } else requests.get(id)?.(error ? Error(str(error.message) || "Codex RPC failed.") : null, result);
+        } else requests.get(id)?.(error ? Object.assign(Error(str(error.message) || "Codex RPC failed."), { code: error.code }) : null, result);
         return;
       }
       if (!params || (params.threadId && params.threadId !== threadId)) return;

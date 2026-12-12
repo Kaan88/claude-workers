@@ -967,6 +967,21 @@ await test("a read-only Codex job gets the read-only sandbox and resumes with th
   await refused({ worker: "cxro", allow_edits: true }, /^worker "cxro" is read-only/);
   await refused({ worker: "cx", effort: "none" }, /^worker "cx": Codex effort levels are low, medium, high, xhigh, max, ultra$/);
 });
+await test("Codex unarchives a resumed thread via RPC or the CLI and retries only once", async () => {
+  for (const mode of ["rpc", "cli", "still archived"]) {
+    const first = await cx.result(await cx.run({ prompt: "start", worker: "cxro" }));
+    const session = /session: ([0-9a-f-]{36})/.exec(first.text)[1];
+    writeFileSync(join(fakeDir, "codex-archived-" + session), mode);
+    const result = await cx.result(await cx.run({ prompt: "resume", session }));
+    if (mode === "still archived") assert.match(result.text, /session .* is archived/);
+    else {
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, new RegExp("session: " + session));
+    }
+    const actions = readFileSync(join(fakeDir, "codex-thread-" + session), "utf8").trim().split("\n");
+    assert.deepEqual(actions, ["thread/resume", "thread/unarchive", ...(mode === "cli" ? ["cli unarchive"] : []), "thread/resume"]);
+  }
+});
 await test("a Codex turn that fails is a failed job with the error and the session", async () => {
   const r = await cx.result(await cx.run({ prompt: "FAKE:fail", worker: "cx" }));
   assert.match(r.text, /^status: failed \(the agent reported errors\)/);

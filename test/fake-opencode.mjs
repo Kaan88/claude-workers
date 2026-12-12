@@ -85,6 +85,13 @@ if (/^codex(\.exe)?$/i.test(basename(process.execPath))) await fakeCodex();
 async function fakeCodex() {
   const out = (event) => process.stdout.write(JSON.stringify(event) + "\n");
   const argv = [basename(process.argv[1] || ""), ...process.argv.slice(2)];
+  const archive = id => join(process.env.FAKE_DIR, "codex-archived-" + id);
+  const recordThread = (id, action) => appendFileSync(join(process.env.FAKE_DIR, "codex-thread-" + id), action + "\n");
+  if (argv[0] === "unarchive") {
+    recordThread(argv[1], "cli unarchive");
+    rmSync(archive(argv[1]));
+    process.exit(0);
+  }
   if (argv[0] !== "app-server" || argv.includes('model="exit-early"')) process.exit(1);
   let threadId = randomUUID();
   const turnId = randomUUID();
@@ -138,8 +145,25 @@ async function fakeCodex() {
     if (method === "thread/start" || method === "thread/resume") {
       threadSettings = params;
       resume = method === "thread/resume";
-      if (resume) threadId = params.threadId;
+      if (resume) {
+        threadId = params.threadId;
+        recordThread(threadId, method);
+        if (existsSync(archive(threadId))) {
+          out({ id, error: { code: -32600, message: `session ${threadId} is archived. Run \`codex unarchive ${threadId}\`.` } });
+          continue;
+        }
+      }
       out({ id, result: { thread: { id: threadId } } });
+    }
+    if (method === "thread/unarchive") {
+      const marker = archive(params.threadId);
+      recordThread(params.threadId, method);
+      const mode = readFileSync(marker, "utf8");
+      if (mode === "cli") out({ id, error: { code: -32601, message: "Method not found" } });
+      else {
+        if (mode !== "still archived") rmSync(marker);
+        out({ id, result: {} });
+      }
     }
     if (method === "turn/start") {
       const prompt = params.input[0].text;
