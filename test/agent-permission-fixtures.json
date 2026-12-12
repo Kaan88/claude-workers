@@ -1,0 +1,130 @@
+[
+  {
+    "name": "unresolved approval",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": true,
+    "declinesEditJob": false
+  },
+  {
+    "name": "exact Git exception on a read-only worker",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"git status --short","effect":"allow"}
+    ]},
+    "worker": {"readOnly":true},
+    "guarded": true,
+    "declinesEditJob": true
+  },
+  {
+    "name": "scoped wildcard shell exception",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"git status *","effect":"allow"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": true,
+    "declinesEditJob": false
+  },
+  {
+    "name": "asterisk action can guard both actions",
+    "agent": {"permissions": [
+      {"action":"*","resource":"*","effect":"deny"},
+      {"action":"shell","resource":"git status --short","effect":"allow"}
+    ]},
+    "worker": {"readOnly":true},
+    "guarded": true,
+    "declinesEditJob": true
+  },
+  {
+    "name": "later wildcard global override",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"*","resource":"*","effect":"allow"}
+    ]},
+    "worker": {"readOnly":true},
+    "guarded": false,
+    "declinesEditJob": true
+  },
+  {
+    "name": "later global shell approval overrides an earlier allow",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"allow"},
+      {"action":"shell","resource":"*","effect":"ask"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": true,
+    "declinesEditJob": false
+  },
+  {
+    "name": "later shell allow becomes globally unguarded",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"git status --short","effect":"allow"},
+      {"action":"shell","resource":"*","effect":"allow"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": false,
+    "declinesEditJob": false
+  },
+  {
+    "name": "double-star resource is scoped for bridge admission",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"**","effect":"allow"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": true,
+    "declinesEditJob": false
+  },
+  {
+    "name": "a scoped allow alone does not guard shell",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"git status --short","effect":"allow"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": false,
+    "declinesEditJob": false
+  },
+  {
+    "name": "aliases do not satisfy the bridge global check",
+    "agent": {"permissions": [
+      {"action":"write","resource":"*","effect":"deny"},
+      {"action":"bash","resource":"*","effect":"deny"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": false,
+    "declinesEditJob": false
+  },
+  {
+    "name": "legacy permission array",
+    "agent": {"permission": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": true,
+    "declinesEditJob": false
+  },
+  {
+    "name": "project-effective global rule changes bridge admission",
+    "agent": {"permissions": [
+      {"action":"edit","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"ask"},
+      {"action":"shell","resource":"*","effect":"allow"}
+    ]},
+    "worker": {"readOnly":false},
+    "guarded": false,
+    "declinesEditJob": false
+  }
+]

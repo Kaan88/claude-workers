@@ -662,11 +662,14 @@ function isLocal(m, configured) {
   }
 }
 
-function guardedAgent(a) {
+export function guardedAgent(a) {
   // Both edits and shell commands must need approval for a read-only job (last matching rule wins).
-  const last = (action) => (a.permissions || a.permission || []).filter((r) => (r.action === action || r.action === "*") && r.resource === "*").at(-1);
+  const rules = a.permissions ?? a.permission;
+  const last = (action) => (Array.isArray(rules) ? rules : []).findLast((r) => (r?.action === action || r?.action === "*") && r.resource === "*");
   return [last("edit"), last("shell")].every((r) => r && r.effect !== "allow");
 }
+
+export const workerDeclinesEdits = (worker, allowEdits) => worker?.readOnly === true && !!allowEdits;
 
 async function fetchCatalog({ waitForConfig = true } = {}) {
   const personal = workerSet().magic;
@@ -906,7 +909,7 @@ async function validate(args) {
   if (kind === "codex") {
     if (!CODEX_EXE) return "the Codex CLI (codex) was not found; set CODEX_EXE";
     const w = args._w || (args.agent ? codexWorkers()[args.agent] : null);
-    if (w?.readOnly && args.allow_edits) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
+    if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
     if (args.model && codexModel(args.model) && !CODEX_MODEL.test(codexModel(args.model))) return `"${args.model}" is not a Codex model name; pass codex/<model>, e.g. codex/gpt-6.2-sol`;
     if (args.effort && !CODEX_EFFORTS.includes(args.effort)) return `Codex effort levels are ${CODEX_EFFORTS.join(", ")}`;
     if (args.session && !CLAUDE_SESSION.test(args.session)) return "that session is an OpenCode one; continue it with the worker that started it";
@@ -916,7 +919,7 @@ async function validate(args) {
     if (!CLAUDE_EXE) return "Claude Code's CLI (claude) was not found; set CLAUDE_EXE";
     const w = args.agent ? workers()[args.agent] : null;
     if (args.agent && !w) return `"${args.agent}" is an OpenCode agent; a claude-code/* job runs Claude Code itself. Claude workers: ${Object.keys(workers()).join(", ") || "(none defined)"}`;
-    if (w?.readOnly && args.allow_edits) return `worker "${args.agent}" is read-only; run it without allow_edits, or pick another worker`;
+    if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${args.agent}" is read-only; run it without allow_edits, or pick another worker`;
     if (args.model && !findModel(args.model)) return `unknown model "${args.model}". Claude Code models: ${CLAUDE_MODELS.map((m) => m.ref).join(", ")}`;
     if (args.effort && !CLAUDE_EFFORTS.includes(args.effort)) return `Claude Code effort levels are ${CLAUDE_EFFORTS.join(", ")}`;
     if (args.session && !CLAUDE_SESSION.test(args.session)) return "that session is an OpenCode one; continue it without a claude-code model";
@@ -1107,7 +1110,7 @@ function useWorker(a) {
     if (was !== w.runs)
       return `session ${a.session} is ${was === "opencode" ? "an" : "a"} ${kinds[was]} session and worker "${name}" runs ${kinds[w.runs]}; pass the worker that started it as \`worker\`. ${offer}`;
   }
-  if (w.readOnly && a.allow_edits) return `worker "${name}" is read-only; run it without allow_edits, or pick another worker. ${offer}`;
+  if (workerDeclinesEdits(w, a.allow_edits)) return `worker "${name}" is read-only; run it without allow_edits, or pick another worker. ${offer}`;
   a._w = w;
   a.agent = w.runs === "opencode" ? w.agent : undefined;
   a.model = w.runs === "claude" ? `${CLAUDE_PROVIDER}/${w.model}` : w.runs === "codex" ? codexRef(w) : w.model || undefined;

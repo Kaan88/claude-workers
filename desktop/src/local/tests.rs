@@ -137,23 +137,34 @@ fn raw_editor_rejects_stale_draft_revisions() {
 }
 
 #[test]
-fn read_only_guard_rejects_later_scoped_write_and_shell_allows() {
-    let denied = json!({"permissions":[
-        {"action":"edit","resource":"*","effect":"deny"},
-        {"action":"bash","resource":"*","effect":"deny"}
-    ]});
-    assert!(bridge_guarded_agent(&denied));
-    for (action, resource) in
-        [("edit", "docs/**"), ("write", "readme.md"), ("bash", "git status *"), ("shell", "git status *")]
-    {
-        let mut agent = denied.clone();
-        let rule = json!({"action":action,"resource":resource,"effect":"allow"});
-        agent["permissions"].as_array_mut().unwrap().push(rule.clone());
-        assert!(!bridge_guarded_agent(&agent), "later rule for {action}");
-        let mut agent = denied.clone();
-        agent["permissions"].as_array_mut().unwrap().insert(0, rule);
-        assert!(bridge_guarded_agent(&agent), "earlier rule for {action}");
+fn desktop_and_bridge_share_agent_admission_and_read_only_worker_fixtures() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../test/agent-permission-fixtures.json")).unwrap();
+    for case in cases {
+        let name = &case["name"];
+        assert_eq!(bridge_guarded_agent(&case["agent"]), case["guarded"] == true, "{name}");
+        assert_eq!(worker_declines_edits(&case["worker"], true), case["declinesEditJob"] == true, "{name}");
+        assert!(!worker_declines_edits(&case["worker"], false), "{name}");
     }
+}
+
+#[test]
+fn permission_preview_updates_scoped_rules_and_distinguishes_the_three_contexts() {
+    let mut a = json!({"permissions":[
+        {"action":"edit","resource":"*","effect":"ask"},
+        {"action":"shell","resource":"*","effect":"ask"}
+    ]});
+    let before = permission_preview(&json!({}), &a, &json!({}));
+    assert!(before[0].1.contains("Edits, Shell — blocked"));
+    assert!(before[1].1.contains("Edits, Shell — runs automatically"));
+    assert!(before[2].1.contains("Edits, Shell — asks first"));
+    a["permissions"].as_array_mut().unwrap().push(json!({"action":"shell","resource":"git status --short","effect":"allow"}));
+    let after = permission_preview(&json!({}), &a, &json!({"readOnly": true}));
+    assert!(after[0].1.contains("git status --short — runs automatically"));
+    assert!(after[0].1.contains("Edits, Shell — blocked"));
+    assert!(after[1].1.contains("declines before launch"));
+    assert!(after[2].1.contains("git status --short — runs automatically"));
+    a["permissions"].as_array_mut().unwrap().push(json!({"action":"shell","resource":"git *","effect":"deny"}));
+    assert!(!permission_preview(&json!({}), &a, &json!({}))[0].1.contains("git status --short"));
 }
 
 #[test]

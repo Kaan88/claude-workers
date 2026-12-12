@@ -56,6 +56,15 @@ delete process.env.WORKERS_INSIDE_WORKER;
 delete process.env.WORKERS_ALLOW_NESTED;
 const bridge = await import(pathToFileURL(serverFile).href);
 
+const permissionCases = JSON.parse(readFileSync(join(here, "agent-permission-fixtures.json"), "utf8"));
+await test("desktop and bridge share agent admission and read-only worker fixtures", () => {
+  for (const item of permissionCases) {
+    assert.equal(bridge.guardedAgent(item.agent), item.guarded, item.name);
+    assert.equal(bridge.workerDeclinesEdits(item.worker, true), item.declinesEditJob, item.name);
+    assert.equal(bridge.workerDeclinesEdits(item.worker, false), false, item.name);
+  }
+});
+
 await test("a queue place is free when its heartbeat stopped, its server died or its job ended", () => {
   const live = { ageMs: 1000, ownerAlive: true, jobStatus: "running" };
   assert.equal(bridge.slotIsStale(live), false);
@@ -1279,6 +1288,28 @@ await test("the job's config leaves Magic Context out and turns OpenCode's own c
   const lean = bridge.withoutMagic({ model: "m", plugins: [magic, "other"], compaction: { auto: false, prune: false, keep: 3 } });
   assert.deepEqual(lean, { model: "m", plugins: ["other"], compaction: { auto: true, keep: 3 } });
   assert.deepEqual(bridge.withoutMagic({ plugin: [["@cortexkit/opencode-magic-context", {}]] }), { compaction: { auto: true } }, "the older key, an entry with options, an emptied list dropped");
+});
+
+await test("worker jobs check the project-effective rules and pass --auto only for edits", async () => {
+  const directory = join(root, "permission-project");
+  mkdirSync(directory);
+  const projectRules = join(root, "effective-agent-rules.json");
+  const dir = join(root, "permission-fake");
+  const fixture = (prefix) => permissionCases.find(item => item.name.startsWith(prefix)).agent.permissions;
+  writeFileSync(projectRules, JSON.stringify({ [directory]: fixture("exact Git exception") }));
+  const worker = new Server("state-permission-project", {
+    FAKE_DIR: dir, FAKE_PROJECT_AGENT_RULES: projectRules, WORKERS_HOME: join(root, "permission-profile"),
+    WORKERS_OPENCODE_CONFIG_DIR: join(root, "permission-worker-config"),
+  });
+  const flags = () => JSON.parse(readFileSync(join(dir, "run.log"), "utf8").trim().split("\n").at(-1)).args;
+  try {
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory }))).text, /^PONG/);
+    assert.ok(!flags().includes("--auto"));
+    writeFileSync(projectRules, JSON.stringify({ [directory]: fixture("project-effective") }));
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory }))).text, /cannot run a read-only job/);
+    assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory, allow_edits: true }))).text, /^PONG/);
+    assert.ok(flags().includes("--auto"));
+  } finally { worker.stop(); }
 });
 
 await test("config refresh drains the shared service before admitting new models or agents", async () => {

@@ -83,6 +83,7 @@ pub enum Action {
     OfferAgent(String),
     OpenAgentWorker(String),
     ImportAgents,
+    AppendAgentRule,
     ConfigTab(usize),
     Context(bool),
     WorkerService(bool),
@@ -766,7 +767,8 @@ impl App {
             | Action::AgentMenu(_)
             | Action::OfferAgent(_)
             | Action::OpenAgentWorker(_)
-            | Action::ImportAgents) => self.agent_action(action),
+            | Action::ImportAgents
+            | Action::AppendAgentRule) => self.agent_action(action),
             action @ (Action::ConfigTab(_)
             | Action::Context(_)
             | Action::WorkerService(_)
@@ -853,6 +855,7 @@ impl App {
                 self.local_field_edited(FieldId::Studio(n));
                 self.model_form_choice(n, &choice.value);
                 self.worker_form_choice(n);
+                self.agent_form_choice(n, &choice.value);
                 self.route_form_choice(n, &choice.value);
             }
         }

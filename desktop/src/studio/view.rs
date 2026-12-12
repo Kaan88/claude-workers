@@ -138,6 +138,7 @@ impl App {
         {
             self.refresh_route_form();
         }
+        self.refresh_agent_form();
         let cw = 752.0_f32.min(w - 36.0);
         let pad = overlay::DIALOG_PAD;
         let inner = cw - 2.0 * pad;

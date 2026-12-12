@@ -277,7 +277,7 @@ async function main() {
       });
     if (op === "agent.list")
       return out({ data: [
-        { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: guarded },
+        { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: (process.env.FAKE_PROJECT_AGENT_RULES ? readJson(process.env.FAKE_PROJECT_AGENT_RULES)[params.directory] : null) ?? guarded },
         ...Object.entries(config.agents ?? {}).map(([id, a]) => ({ id, model: a.model, permissions: guarded })),
       ] });
     if (op === "model.default") return out({ data: { providerID: "fake", id: "model" } });
@@ -334,7 +334,7 @@ async function main() {
         }
         if (path === "/api/plugin") return send({data:[{id:"fake"}]});
         if (path === "/api/integration") return send({data:rows()});
-        if (path === "/api/agent") return operation("agent.list", {}, send);
+        if (path === "/api/agent") return operation("agent.list", {directory: url.searchParams.get("directory")}, send);
         if (path === "/api/model") return operation("model.list", {}, send);
         if (path === "/api/model/default") return operation("model.default", {}, send);
         if (/^\/api\/integration\/[\w.-]+\/connect\/key$/.test(path)) {
