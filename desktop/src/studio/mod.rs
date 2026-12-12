@@ -1105,6 +1105,42 @@ mod review_regressions {
     }
 
     #[test]
+    fn offering_a_saved_agent_saves_only_the_worker_and_refreshes_the_draft() {
+        let _guard = local::SAVE_TEST.lock().unwrap();
+        let (_dir, mut app) = app();
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let config = r#"{"agents":{"review":{"description":"Review changes"}}}"#;
+        std::fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        std::fs::write(&paths.opencode, config).unwrap();
+        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
+
+        app.agent_action(Action::OfferAgent("review".into())).unwrap();
+        let mut jobs = app.take_local_jobs();
+        assert_eq!(jobs.len(), 1);
+        let Reply::Saved(draft, report) = jobs.pop().unwrap()() else { panic!("expected a worker save") };
+        assert!(report.as_ref().unwrap().opencode.is_none());
+        app.save_done(draft, report);
+        assert!(!app.local_dirty());
+        assert_eq!(std::fs::read_to_string(&paths.opencode).unwrap(), config);
+        let workers: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
+        assert_eq!(workers["workers"]["review"], serde_json::json!({
+            "runs": "opencode", "agent": "review", "description": "Review changes"
+        }));
+        app.agent_action(Action::OfferAgent("review".into())).unwrap();
+        assert!(app.take_local_jobs().is_empty());
+    }
+
+    #[test]
+    fn offering_an_unsaved_agent_uses_the_standard_save_review() {
+        let (_dir, mut app) = app();
+        app.draft_mut().unwrap().opencode_mut()["agents"] = serde_json::json!({ "review": {} });
+        app.agent_action(Action::OfferAgent("review".into())).unwrap();
+        assert!(matches!(app.studio.form.as_ref().unwrap().edit, Edit::ReviewSave));
+        assert!(!app.studio.save_busy);
+        assert_eq!(local::workers_of_agent(app.studio.draft.as_ref().unwrap().workers(), "review"), ["review"]);
+    }
+
+    #[test]
     fn local_confirmations_focus_cancel_and_ignore_enter_even_after_focus_moves() {
         let (_dir, mut app) = app();
         for edit in [

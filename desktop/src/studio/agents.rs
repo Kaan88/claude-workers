@@ -47,7 +47,7 @@ impl App {
         let narrow = v.w < 730.0;
         let mut cols = vec![Col::new("Agent", 1.05), Col::new("Model", 2.1), Col::new("Mode", 0.65)];
         if !narrow {
-            cols.extend([Col::new("Edits", 0.65), Col::new("Offered as", 1.0)]);
+            cols.extend([Col::new("Edits", 0.65), Col::new("Worker", 1.0)]);
         }
         cols.extend([Col::fixed("Enabled", 74.0), Col::fixed("Actions", 104.0)]);
         let rows = list
@@ -67,7 +67,11 @@ impl App {
                 if !narrow {
                     cells.push(Cell::Text(policy_label(local::edit_policy(&d.opencode()["agents"][a.name])).into()));
                     let workers = local::workers_of_agent(d.workers(), a.name);
-                    cells.push(Cell::Text(if workers.is_empty() { "—".into() } else { workers.join(", ") }));
+                    cells.push(if workers.is_empty() {
+                        Cell::Muted("Not a worker".into())
+                    } else {
+                        Cell::Text(workers.join(", "))
+                    });
                 }
                 cells.extend([
                     Cell::Switch(a.enabled, Some(act(Action::ToggleAgent(a.name.into())))),
@@ -98,7 +102,7 @@ impl App {
                 EditPolicy::Ask => "Ask before edits and shell commands",
                 EditPolicy::Allow => "Allowed with the configured permission rules",
             };
-            let workers = if offers.is_empty() { "—".into() } else { offers.join(", ") };
+            let workers = if offers.is_empty() { "Not a worker".into() } else { offers.join(", ") };
             v.y += ui::pairs(
                 v.p,
                 &v.ui.pal,
@@ -134,7 +138,7 @@ impl App {
                         (a.enabled && a.mode != AgentMode::Primary && !self.local_dirty())
                             .then(|| Action::TestRoute(Some(local::RouteTarget::Agent(a.name.into())))),
                     ),
-                    (offer.0, Kind::Subtle, a.enabled.then_some(offer.1)),
+                    (offer.0, Kind::Subtle, (a.enabled && !self.studio.save_busy).then_some(offer.1)),
                 ],
             );
             v.y += 40.0;
@@ -171,24 +175,30 @@ impl App {
                 }));
                 self.open_picker("Default agent", choices, PickTarget::DefaultAgent);
             }
-            Action::Agent(previous, model) => self.agent_form(previous, model, false),
-            Action::OfferAgent(name) => self.agent_form(Some(name), None, true),
+            Action::Agent(previous, model) => self.agent_form(previous, model),
+            Action::OfferAgent(name) => self.offer_agent(&name)?,
             Action::ToggleAgent(name) => {
                 let a = &mut self.draft_mut()?.opencode_mut()["agents"][&name];
                 local::set_path(a, &["disabled"], (a["disabled"] != true).then(|| json!(true)));
             }
             Action::AgentMenu(name) => {
+                let draft = self.draft_mut()?;
+                let mut buttons = vec![("Edit", Action::Agent(Some(name.clone()), None))];
+                if draft.opencode()["agents"][&name]["disabled"] != true &&
+                    local::workers_of_agent(draft.workers(), &name).is_empty()
+                {
+                    buttons.push(("Offer as worker", Action::OfferAgent(name.clone())));
+                }
+                buttons.extend([
+                    ("Permissions & all fields", Action::SchemaOpen(super::SchemaScope::Agent(name.clone()))),
+                    ("Delete", Action::DeleteAgent(name.clone())),
+                ]);
                 self.begin_form();
                 self.open_form(Form::new(
                     format!("Agent · {name}"),
                     Edit::ProviderMenu,
                     "",
-                    vec![Row::Buttons(vec![
-                        ("Edit", Action::Agent(Some(name.clone()), None)),
-                        ("Offer as worker", Action::OfferAgent(name.clone())),
-                        ("Permissions & all fields", Action::SchemaOpen(super::SchemaScope::Agent(name.clone()))),
-                        ("Delete", Action::DeleteAgent(name)),
-                    ])],
+                    vec![Row::Buttons(buttons)],
                 ));
             }
             Action::DeleteAgent(name) => {
@@ -232,7 +242,34 @@ impl App {
         Ok(())
     }
 
-    fn agent_form(&mut self, previous: Option<String>, model: Option<String>, offer: bool) {
+    fn offer_agent(&mut self, name: &str) -> Result<(), String> {
+        if self.studio.save_busy {
+            return Ok(());
+        }
+        let review = self.local_dirty() || self.studio.external.is_some() || self.studio.external_error.is_some();
+        let draft = self.draft_mut()?;
+        let agent = &draft.opencode()["agents"][name];
+        if !agent.is_object() || agent["disabled"] == true {
+            return Err(format!("Agent \"{name}\" is unavailable."));
+        }
+        if !local::workers_of_agent(draft.workers(), name).is_empty() {
+            return Ok(());
+        }
+        let mut worker = json!({ "runs": "opencode", "agent": name });
+        if let Some(description) = agent["description"].as_str() {
+            worker["description"] = json!(description);
+        }
+        local::put_worker(draft.workers_mut(), None, name, worker)?;
+        self.studio.agent = Some(name.into());
+        if review {
+            self.save_action(Action::ReviewSave)
+        } else {
+            self.close_studio_dialog();
+            self.queue_local_save(self.studio.draft.clone().ok_or("Load configuration first.")?)
+        }
+    }
+
+    fn agent_form(&mut self, previous: Option<String>, model: Option<String>) {
         let a = previous.as_ref().map_or(Value::Null, |id| self.config()["agents"][id].clone());
         let review = model.is_some();
         let selected = model.unwrap_or_else(|| ModelRef::parse(&a["model"]).format());
@@ -279,7 +316,7 @@ impl App {
         form.flags = [
             (HIDDEN, a["hidden"] == true),
             (ENABLED, a["disabled"] != true),
-            (OFFER, offer || review),
+            (OFFER, review),
             (READ_ONLY, review),
         ]
         .into_iter()

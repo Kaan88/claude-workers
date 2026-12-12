@@ -39,6 +39,9 @@ mod test_runtime;
 mod worker_routes;
 mod workers;
 
+#[cfg(test)]
+pub(crate) use document::SAVE_TEST;
+
 pub use agent_edits::*;
 pub use catalog::*;
 pub use config::*;

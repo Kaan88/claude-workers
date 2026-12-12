@@ -31,7 +31,7 @@ static SAVING: Mutex<()> = Mutex::new(());
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static DRAFT_REVISION: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static SAVE_TEST: Mutex<()> = Mutex::new(());
+pub(crate) static SAVE_TEST: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalFile {

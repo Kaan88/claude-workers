@@ -200,18 +200,13 @@ impl App {
                 if !form.allowed || self.studio.save_busy {
                     return Ok(());
                 }
-                let mut d = (if matches!(form.edit, Edit::UndoPartialSave) {
+                let d = (if matches!(form.edit, Edit::UndoPartialSave) {
                     self.studio.undo_save.clone()
                 } else {
                     self.studio.draft.clone()
                 })
                 .ok_or("Load configuration first.")?;
-                let schema = self.studio.schema.clone().ok_or("The schema is unavailable.")?;
-                self.studio.save_busy = true;
-                self.studio.tasks.push(Box::new(move || {
-                    let result = d.save(&schema);
-                    Reply::Saved(d, result)
-                }));
+                self.queue_local_save(d)?;
             }
             Edit::DiscardDraft => {
                 if self.studio.save_busy {
@@ -229,6 +224,16 @@ impl App {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    pub(super) fn queue_local_save(&mut self, mut draft: LocalDraft) -> Result<(), String> {
+        let schema = self.studio.schema.clone().ok_or("The schema is unavailable.")?;
+        self.studio.save_busy = true;
+        self.studio.tasks.push(Box::new(move || {
+            let result = draft.save(&schema);
+            Reply::Saved(draft, result)
+        }));
         Ok(())
     }
 
