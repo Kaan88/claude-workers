@@ -172,7 +172,7 @@ async function fakeCodex() {
         ghToken: !!process.env.FAKE_GH_TOKEN && process.env.GH_TOKEN === process.env.FAKE_GH_TOKEN,
         git: [process.env.GIT_CONFIG_COUNT, process.env.GIT_CONFIG_KEY_0, process.env.GIT_CONFIG_VALUE_0, process.env.GIT_CONFIG_KEY_1, process.env.GIT_CONFIG_VALUE_1],
       };
-      appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network }) + "\n");
+      appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network, temp: [process.env.TEMP, process.env.TMP, process.env.TMPDIR], tempExists: existsSync(process.env.TEMP || "") }) + "\n");
       out({ id, result: { turn: { id: turnId } } });
       turn("started", "inProgress");
       if (prompt.includes("FAKE:error")) {
@@ -183,11 +183,12 @@ async function fakeCodex() {
       if (prompt.includes("FAKE:nest")) { answer("NESTED SAID: " + await nested()); continue; }
       item("completed", { id: "item_1", type: "agentMessage", text: "Looking." });
       item("started", shell);
-      if (prompt.includes("FAKE:orphan")) {
+      if (prompt.includes("FAKE:orphan") || prompt.includes("FAKE:crash-orphan")) {
         orphan = childProcess.spawn(process.env.FAKE_REAL_NODE, ["-e", "setInterval(() => {}, 1000)"],
           { env: { ...process.env, NODE_OPTIONS: "" }, stdio: "ignore", detached: true, windowsHide: true });
         orphan.unref();
         writeFileSync(join(process.env.FAKE_DIR, "codex.orphan"), String(orphan.pid));
+        if (prompt.includes("FAKE:crash-orphan")) process.exit(1);
         continue;
       }
       holdOpen = prompt.includes("FAKE:stay-open");
@@ -276,7 +277,7 @@ async function main() {
       });
     if (op === "agent.list")
       return out({ data: [
-        { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: guarded },
+        { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: (process.env.FAKE_PROJECT_AGENT_RULES ? readJson(process.env.FAKE_PROJECT_AGENT_RULES)[params.directory] : null) ?? guarded },
         ...Object.entries(config.agents ?? {}).map(([id, a]) => ({ id, model: a.model, permissions: guarded })),
       ] });
     if (op === "model.default") return out({ data: { providerID: "fake", id: "model" } });
@@ -333,7 +334,7 @@ async function main() {
         }
         if (path === "/api/plugin") return send({data:[{id:"fake"}]});
         if (path === "/api/integration") return send({data:rows()});
-        if (path === "/api/agent") return operation("agent.list", {}, send);
+        if (path === "/api/agent") return operation("agent.list", {directory: url.searchParams.get("directory")}, send);
         if (path === "/api/model") return operation("model.list", {}, send);
         if (path === "/api/model/default") return operation("model.default", {}, send);
         if (/^\/api\/integration\/[\w.-]+\/connect\/key$/.test(path)) {

@@ -37,7 +37,7 @@ impl App {
         let value = default.format();
         let filter = self.studio_toolbar(
             v,
-            "Default model",
+            "OpenCode default model",
             if value.is_empty() { "Let OpenCode choose" } else { &value },
             Action::DefaultModel,
         );
@@ -445,8 +445,12 @@ impl App {
 
     pub(super) fn refresh_model_form(&mut self) {
         let mode = self.input(REASON);
-        let Some(form) = &mut self.studio.form else { return };
-        let Edit::Model(pid, mid) = &form.edit else { return };
+        let Some(form) = &mut self.studio.form else {
+            return;
+        };
+        let Edit::Model(pid, mid) = &form.edit else {
+            return;
+        };
         let mut rows = vec![
             Row::Input("Model ID", ID),
             Row::Input("Display name", NAME),
@@ -650,8 +654,12 @@ impl App {
         if self.studio.fixture_no_probes {
             return;
         }
-        let Some(draft) = &self.studio.draft else { return };
-        let Some(providers) = draft.opencode()["providers"].as_object() else { return };
+        let Some(draft) = &self.studio.draft else {
+            return;
+        };
+        let Some(providers) = draft.opencode()["providers"].as_object() else {
+            return;
+        };
         for (id, provider) in providers {
             if self
                 .studio

@@ -21,6 +21,8 @@ The app grew out of Workers Studio, the Tauri app previously in `studio/`, and t
 | Claude Workers | Workers (with worker sign-ins), Bridge |
 | Application | Settings |
 
+Use **Agents → New agent** to start from Implementer, Read-only reviewer, Researcher, or Test runner (Rust/Cargo). **OpenCode agent only** starts a blank Custom agent. The live permission preview shows what the same ordered rules do in read-only worker jobs, edit worker jobs, and interactive OpenCode. Open **Exact permission rules** to inspect or edit the ordered list. Changes use **Apply to draft → Review & save**.
+
 Find (Ctrl+K) jumps to any page or item.
 
 **OpenCode and Claude Workers pages** edit `~/.config/opencode/opencode.json` (or `.jsonc`;

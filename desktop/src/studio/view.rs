@@ -112,8 +112,9 @@ impl App {
         let pal = view.ui.pal;
         let x = view.x;
         let y = view.y;
-        view.p.text(Face::Ui, 13.0, x, y + 16.0, label, pal.text, 94.0);
-        view.select(Rect::new(x + 96.0, y, 241.0, 32.0), value, action);
+        let label_w = view.p.measure(Face::Ui, 13.0, label) + 14.0;
+        view.p.text(Face::Ui, 13.0, x, y + 16.0, label, pal.text, label_w);
+        view.select(Rect::new(x + label_w, y, 241.0_f32.min(view.w - label_w - 242.0), 32.0), value, action);
         let right = x + view.w;
         view.p.text(Face::Ui, 13.0, right - 228.0, y + 16.0, "Filter", pal.text, 44.0);
         self.paint_field(
@@ -137,6 +138,7 @@ impl App {
         {
             self.refresh_route_form();
         }
+        self.refresh_agent_form();
         let cw = 752.0_f32.min(w - 36.0);
         let pad = overlay::DIALOG_PAD;
         let inner = cw - 2.0 * pad;
@@ -317,14 +319,19 @@ impl App {
                 self.paint_studio_area(view, *n, Rect::new(view.x + label_w, y, view.w - label_w, *height));
             }
             Row::Choice(name, n, choices) => {
-                label(view.p, name);
+                let label_w = label_w.max(view.p.measure(Face::Ui, 13.0, name) + 14.0);
+                view.p.text(Face::Ui, 13.0, view.x, y + 16.0, name, pal.text, label_w - 8.0);
                 let current = self.input(*n);
                 let value = choices.iter().find(|c| c.value == current).map_or(current.as_str(), |c| &c.label);
                 view.select(Rect::new(view.x + label_w, y, view.w - label_w, 32.0), value, Action::PickField(*n));
             }
             Row::Toggle(name, n) => {
-                label(view.p, name);
-                view.ui.switch(view.p, view.x + label_w, y + 16.0, form.flag(*n), Some(act(Action::Toggle(*n))));
+                let switch = view.ui.switch(view.p, view.x, y + 16.0, form.flag(*n), Some(act(Action::Toggle(*n))));
+                view.p.text(Face::Ui, 13.0, switch.right() + 10.0, y + 16.0, name, pal.text, view.w - switch.w - 10.0);
+            }
+            Row::Disclosure(name, n) => {
+                let label = format!("{} {name}", if form.flag(*n) { "▾" } else { "▸" });
+                view.draw_buttons(view.x, y, &[(&label, Kind::Secondary, Some(Action::Toggle(*n)))]);
             }
             Row::Check(name, i) => {
                 let hit = view.ui.checkbox(view.p, view.x, y, "", form.marked.contains(i), Some(act(Action::Mark(*i))));
@@ -441,18 +448,20 @@ impl App {
                     view.w,
                 );
             }
-            Row::Facts(facts) => {
-                let h = facts_height(view.p, view.w, facts);
+            Row::Link(label, action) => view.draw_buttons(view.x, y, &[(label, Kind::Secondary, Some(action.clone()))]),
+            Row::Facts(facts) | Row::PermissionPreview(facts) => {
+                let face = if matches!(row, Row::PermissionPreview(_)) { Face::Ui } else { Face::Mono };
+                let h = facts_height(view.p, face, view.w, facts);
                 ui::card(view.p, &pal, Rect::new(view.x, y, view.w, h));
                 let label_w = 170.0_f32.min(view.w * 0.35);
                 let available = view.w - label_w - 32.0;
                 let mut top = y + 6.0;
                 for (title, value) in facts.iter().filter(|(_, text)| !text.is_empty()) {
-                    let h = measured_fact(view.p, available, value);
+                    let h = measured_fact(view.p, face, available, value);
                     view.p.text(Face::Ui, 13.0, view.x + 16.0, top + 15.0, title, pal.muted, label_w - 8.0);
-                    let text_h = view.p.paragraph_height_wrapped(Face::Mono, 12.5, available, value, Wrap::Anywhere);
+                    let text_h = view.p.paragraph_height_wrapped(face, 12.5, available, value, Wrap::Anywhere);
                     view.p.paragraph_wrapped(
-                        Face::Mono,
+                        face,
                         12.5,
                         view.x + 16.0 + label_w,
                         top + (h - text_h) / 2.0,
@@ -567,7 +576,8 @@ fn row_height(p: &mut Painter, w: f32, row: &Row) -> f32 {
             }
         }
         Row::SelectionCount(_) => 25.0,
-        Row::Facts(facts) => facts_height(p, w, facts) + 10.0,
+        Row::Facts(facts) => facts_height(p, Face::Mono, w, facts) + 10.0,
+        Row::PermissionPreview(facts) => facts_height(p, Face::Ui, w, facts) + 10.0,
         Row::RoutePaths(..) => 42.0,
         Row::RouteIdentity(..) => 42.0,
         Row::RouteStages(stages) => {
@@ -600,11 +610,15 @@ fn changes_height(p: &mut Painter, width: f32, changes: &[crate::local::FieldDif
     32.0 + changes.iter().map(|change| change_height(p, widths, change)).sum::<f32>()
 }
 
-fn measured_fact(p: &mut Painter, width: f32, value: &str) -> f32 {
-    (p.paragraph_height_wrapped(Face::Mono, 12.5, width, value, Wrap::Anywhere) + 12.0).max(30.0)
+fn measured_fact(p: &mut Painter, face: Face, width: f32, value: &str) -> f32 {
+    (p.paragraph_height_wrapped(face, 12.5, width, value, Wrap::Anywhere) + 12.0).max(30.0)
 }
 
-fn facts_height(p: &mut Painter, width: f32, facts: &[(&str, String)]) -> f32 {
+fn facts_height(p: &mut Painter, face: Face, width: f32, facts: &[(&str, String)]) -> f32 {
     let available = width - 170.0_f32.min(width * 0.35) - 32.0;
-    12.0 + facts.iter().filter(|(_, text)| !text.is_empty()).map(|(_, v)| measured_fact(p, available, v)).sum::<f32>()
+    12.0 + facts
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(_, v)| measured_fact(p, face, available, v))
+        .sum::<f32>()
 }

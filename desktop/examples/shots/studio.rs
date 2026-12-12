@@ -15,7 +15,7 @@ const ENDPOINT: &str = "http://192.168.1.3:18090/v1";
 const MODELS: [&str; 9] =
     ["default", "haiku", "sonnet", "opus", "fable", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6-luna"];
 
-pub(super) fn render(dir: &Path, work: &Path) {
+pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     assert!(work.is_absolute(), "Use an absolute directory for the isolated fixture");
     fs::create_dir_all(dir).unwrap();
     fs::create_dir_all(work).unwrap();
@@ -125,6 +125,11 @@ pub(super) fn render(dir: &Path, work: &Path) {
         ],
     };
     app.studio.auth = Some(sign_ins());
+    if ux_steps {
+        render_agent_ux(&mut app, dir);
+        write_shot_index(dir);
+        return;
+    }
     let discovery = || {
         Ok(BackendListing {
             kind: BackendKind::LmStudio,
@@ -399,6 +404,10 @@ pub(super) fn render(dir: &Path, work: &Path) {
         revealed: false,
     });
     pair(&mut app, dir, "rotated-key-masked");
+    write_shot_index(dir);
+}
+
+fn write_shot_index(dir: &Path) {
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -413,6 +422,63 @@ pub(super) fn render(dir: &Path, work: &Path) {
         .join("\n");
     fs::write(dir.join("screenshots.txt"), list + "\n").unwrap();
     println!("Rendered isolated local pages and dialogs to {}", dir.display());
+}
+
+fn render_agent_ux(app: &mut App, dir: &Path) {
+    const PRESET: u16 = 44;
+    const EXACT_RULES: u16 = 42;
+    const APPEARANCE: u16 = 41;
+    const WORKER_OVERRIDES: u16 = 70;
+    app.show(Page::Agents);
+    pair(app, dir, "agents");
+    for action in [Action::OfferAgent("gpt-6.2-astra".into()), Action::OpenAgentWorker("gateway-reviewer".into())] {
+        assert!(app.hits.iter().any(|(_, hit)| hit == &Act::Studio(action.clone())), "Missing narrow hit {action:?}");
+    }
+    modal(app, dir, "new-agent", Action::Agent(None, None));
+    modal(app, dir, "edit-custom-agent", Action::Agent(Some("review-sol".into()), None));
+    app.show(Page::Models);
+    pair(app, dir, "models-providers");
+    modal(app, dir, "create-from-model", Action::Agent(None, Some("local/gpt-6.2-sol".into())));
+    app.show(Page::Agents);
+    emit(app, Action::Agent(None, Some("local/gpt-6.2-sol".into())));
+    emit(app, Action::PickField(PRESET));
+    pair(app, dir, "start-from-presets");
+    emit(app, Action::Pick(1));
+    pair(app, dir, "read-only-reviewer");
+    app.scroll_studio_dialog(f32::NEG_INFINITY);
+    super::shot_sized(app, dir, "reviewer-worker-settings-min", 880.0, 560.0);
+    super::shot_sized(app, dir, "reviewer-worker-settings", 1240.0, 820.0);
+    app.scroll_studio_dialog(f32::INFINITY);
+    emit(app, Action::Toggle(EXACT_RULES));
+    app.scroll_studio_dialog(-320.0);
+    pair(app, dir, "exact-permission-rules");
+    app.scroll_studio_dialog(-210.0);
+    pair(app, dir, "exact-rule-effect");
+    app.close_dialog();
+    for (index, name) in [(2, "researcher"), (3, "cargo-test-runner")] {
+        emit(app, Action::Agent(None, Some("local/gpt-6.2-sol".into())));
+        emit(app, Action::PickField(PRESET));
+        emit(app, Action::Pick(index));
+        pair(app, dir, name);
+        app.close_dialog();
+    }
+    emit(app, Action::Agent(Some("review-sol".into()), None));
+    emit(app, Action::Toggle(APPEARANCE));
+    pair(app, dir, "edit-agent-appearance-top");
+    app.scroll_studio_dialog(f32::NEG_INFINITY);
+    super::shot_sized(app, dir, "edit-agent-appearance-min", 880.0, 560.0);
+    super::shot_sized(app, dir, "edit-agent-appearance", 1240.0, 820.0);
+    app.close_dialog();
+    app.show(Page::Workers);
+    pair(app, dir, "workers");
+    emit(app, Action::Worker(Some("gateway-reviewer".into())));
+    emit(app, Action::Toggle(WORKER_OVERRIDES));
+    pair(app, dir, "worker-model-and-effort");
+    app.close_dialog();
+    app.show(Page::Configuration);
+    pair(app, dir, "context");
+    emit(app, Action::WorkerService(true));
+    pair(app, dir, "context-personal-worker-service");
 }
 
 fn status() -> Status {
