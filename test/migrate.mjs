@@ -127,6 +127,9 @@ await test("the name table: tools with and without the server, other servers lef
 await test("the server's files hold no old name, and the bridge reference table is the migration's table", () => {
   const root = new URL("../", import.meta.url);
   const text = (name) => readFileSync(new URL(name, root), "utf8");
+  const guide = text("docs/bridge.md");
+  // Settings added after the migration are documented under their current names.
+  const currentOnly = ["WORKERS_CONFIG_DRAIN_WAIT_MS"];
   const old = new RegExp(`\\b(${[...Object.keys(VARIABLES), ...Object.keys(TOOLS)].join("|")})\\b|mcp__opencode|BRIDGE_|opencode-agent|claude-flash-bridge`);
   for (const file of ["server.mjs", "job-service.mjs", "process-identity.mjs", "bridge-auth.mjs", "supervisor.mjs", "worker-config.mjs"]) {
     const lines = text(file).split("\n");
@@ -136,9 +139,10 @@ await test("the server's files hold no old name, and the bridge reference table 
     assert.equal(folder, file === "job-service.mjs" ? 2 : 0, `${file} names the old settings folder ${folder} times`);
     // every variable of the bridge that these files read has a row in the table
     for (const [name] of text(file).matchAll(/\bWORKERS_[A-Z_]+\b/g))
-      assert.ok(Object.values(VARIABLES).includes(name) || name === "WORKERS_PROVIDER_", `${file}: ${name} is not in the table`);
+      assert.ok(Object.values(VARIABLES).includes(name) || currentOnly.includes(name) || name === "WORKERS_PROVIDER_",
+        `${file}: ${name} is missing from the migration table or the current settings list`);
   }
-  const guide = text("docs/bridge.md");
+  for (const name of currentOnly) assert.ok(guide.includes(`\`${name}\``), `docs/bridge.md: ${name}`);
   for (const [from, to] of Object.entries(VARIABLES)) assert.ok(guide.includes(`| \`${from}\` | \`${to}\` |`), `docs/bridge.md: ${from} -> ${to}`);
   for (const [from, to] of Object.entries(TOOLS)) assert.ok(guide.includes(`\`${from}\``) && guide.includes(`\`mcp__workers__${to}\``), `docs/bridge.md: ${from}`);
 });

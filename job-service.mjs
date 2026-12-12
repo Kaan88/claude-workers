@@ -168,6 +168,13 @@ function install(snap, previous) {
     writeFileSync(tmp, bytes, { mode: 0o600 }); replace(tmp, file);
   }
 }
+
+function installGeneration(snap, previous) {
+  install(snap, previous);
+  const gen = { hash: snap.hash, files: [...snap.files.keys()], pid: null };
+  atomic(manifest, gen);
+  return gen;
+}
 export function environment(svc, cwd, loadKeys=!svc) {
   const env = { ...process.env, ...paths, PWD: cwd };
   // Credentials for this connection only; don't inherit a calling OpenCode client's endpoint.
@@ -319,6 +326,54 @@ async function stopIdle(svc, gen) {
 function forget(gen) {
   gen.pid=null; gen.birth=null; delete gen.stopping; atomic(manifest,gen);
 }
+
+// A job can finish after the last waiter cancelled or took the old copy.
+// Refresh on release too, under admission and with the same idle checks.
+async function refreshAfterRelease(svc) {
+  if (!optional(manifest)?.configDrain) return;
+  await locked(async () => {
+    const gen = optional(manifest);
+    if (!gen?.configDrain || gen.stopping || gen.pid !== svc.pid || gen.birth !== svc.birth ||
+        !await matches(svc) || (await readers(svc)).length) return;
+    const snap = snapshot();
+    if (gen.hash !== snap.hash && await stopIdle(svc, gen)) {
+      publish(null);
+      installGeneration(snap, gen);
+    }
+  });
+}
+
+function definesInSnapshot(snap, kind, name) {
+  if (kind === "agent" && ["agent", "agents"].some(folder => snap.files.has(join(folder, name + ".md"))))
+    return true;
+  for (const file of ["opencode.json", "opencode.jsonc"]) {
+    if (!snap.files.has(file)) continue;
+    const config = parseConfig(snap.files.get(file).toString());
+    if (kind === "agent" && Object.hasOwn({ ...config.agent, ...config.agents }, name)) return true;
+    if (kind === "model") {
+      const slash = name.indexOf("/");
+      const provider = { ...config.provider, ...config.providers }[name.slice(0, slash)];
+      if (slash > 0 && Object.hasOwn(provider?.models ?? {}, name.slice(slash + 1))) return true;
+    }
+  }
+  return false;
+}
+
+async function configBlocker(svc, snap, { cwd, pickAgent, model, defaultModel }) {
+  await warm(svc, cwd);
+  const { data: agents } = await api(svc, `/api/agent?directory=${encodeURIComponent(cwd)}`);
+  const agent = pickAgent(agents);
+  const current = agents.find(entry => entry.id === agent);
+  const missing = (kind, name) => `Waiting for the updated config: ${kind} "${name}" ${definesInSnapshot(snap, kind, name)
+    ? "is defined in the updated source but is missing from the current OpenCode service"
+    : "is missing from the current OpenCode service"}.`;
+  if (!current) return missing("agent", agent);
+  const ref = model || (current.model?.providerID && current.model?.id && `${current.model.providerID}/${current.model.id}`) ||
+    configModel(agent) || defaultModel;
+  if (ref?.includes("/") && !(await listedModels(svc, cwd)).some(entry =>
+    `${entry.providerID}/${entry.id}`.toLowerCase() === ref.toLowerCase())) return missing("model", ref);
+  return "";
+}
 // True once the child is known not to run (it never started, or its exit was seen).
 async function ended(child, tree=false) {
   if (!child?.pid || child.exitCode!==null || child.signalCode!==null) return true;
@@ -379,6 +434,14 @@ export async function supervise(token) {
       deaf=null; answered=true;
       if ((await readers(svc)).length || Object.keys((await api(svc,"/api/session/active")).data).length) idleSince=null;
       else {
+        if (cur.configDrain && !cur.stopping) {
+          const snap = snapshot();
+          if (snap.hash !== cur.hash && await stopIdle(svc, cur)) {
+            publish(null);
+            installGeneration(snap, cur);
+            return;
+          }
+        }
         idleSince ??= Date.now();
         if (Date.now()-Math.max(idleSince,statSync(leases).mtimeMs)>=idleMs && await stopIdle(svc,cur)) publish(null);
       }
@@ -391,29 +454,45 @@ export async function supervise(token) {
 }
 
 // `cancelled()` ends a wait; `waiting(text)` says why a job is held back.
-export async function acquire({cancelled, waiting, waitForConfig=true, continuing=false}={}) {
+export async function acquire({cancelled, waiting, waitForConfig=true, continuing=false, configJob}={}) {
   let attempted=false, waited=0, stops=0, queued=false;
+  let drainStarted, checked, waitingMessage, waitDeadline;
+  const configuredWait = Number(process.env.WORKERS_CONFIG_DRAIN_WAIT_MS);
+  const drainWait = Number.isFinite(configuredWait) && configuredWait >= 0 ? configuredWait : 120000;
+  const fallbackLimit = 3;
   // Longer than the supervisor takes to end a server that stopped answering.
   const deadline=Date.now()+150000;
   const chainMs=Number(process.env.WORKERS_OPENCODE_STANDALONE_CHAIN_MS)||600000;
   // before the admission lock, which makes the folder
   const old=unmigrated();
   if (old) throw Error(old);
-  const waitForDrain = () => {
-    const message = "Waiting for OpenCode workers to finish so the worker service can load the updated config.";
+  const drainMessage = "Waiting for OpenCode workers to finish so the worker service can load the updated config.";
+  const previousConfigNote = "using the previous OpenCode config; the update loads once running OpenCode jobs finish";
+  const checkDrainTimeout = () => {
+    if (waitDeadline !== undefined && Date.now() >= waitDeadline)
+      throw Object.assign(Error(waitingMessage || drainMessage), {code:"WORKER_CONFIG_TIMEOUT"});
+  };
+  const waitForDrain = (message=drainMessage, canFallBack=false) => {
     if (!waitForConfig) throw Object.assign(Error(message), {code:"WORKER_CONFIG_DRAINING"});
-    if (!queued) waiting?.(message);
+    drainStarted ??= Date.now();
+    waitDeadline = canFallBack ? undefined : configJob?.deadline;
+    if (waitingMessage !== message) {
+      waitingMessage = message;
+      waiting?.(message);
+    }
+    checkDrainTimeout();
     queued=true;
     return null;
   };
   const admit=async () => {
+    checkDrainTimeout();
     for (const source of [src, join(homedir(), ".config", "opencode")].map(canonical)) {
       const dest = canonical(dst);
       if (inside(source, dest) || inside(dest, source) || inside(source, canonical(root)))
         throw Error("The worker profile and personal config directories must be separate.");
     }
     mkdirSync(leases, { recursive: true, mode: 0o700 });
-    let gen=optional(manifest), svc=null, note="";
+    let gen=optional(manifest), svc=null, note="", previousConfig=false;
     if (gen?.spawning) throw Error("Worker launch was interrupted before ownership was recorded. Verify the worker service is stopped before resetting its generation.");
     if (gen?.launch) {
       if (Date.now()-gen.requested<30000) return null;
@@ -446,8 +525,11 @@ export async function acquire({cancelled, waiting, waitForConfig=true, continuin
       // A second service could recover jobs still owned by this one from jobs.db.
       // Drain leases on a live service. After it has exited, only standalone
       // clients can still be using the database.
-      if (svc ? clients.length : clients.some(f=>f.endsWith("-private"))) return waitForDrain();
-      if (svc) {
+      if (svc && !gen.configDrain) {
+        gen.configDrain = { fallbacks: 0 };
+        atomic(manifest, gen);
+      }
+      if (svc && !clients.length) {
         if (stops>=2) throw Error("The idle worker service did not stop for a config refresh. Retry once it has stopped.");
         let stopped;
         try { stopped=await stopIdle(svc,gen); }
@@ -455,18 +537,32 @@ export async function acquire({cancelled, waiting, waitForConfig=true, continuin
           // The stop may have taken effect despite a failed acknowledgement.
           if (!gen.stopping) throw Error("Could not verify that the OpenCode worker service is idle for a config refresh.", {cause:error});
         }
-        if (!stopped) {
-          if (gen.stopping) stops++;
+        if (stopped) svc=null;
+        else if (gen.stopping) {
+          stops++;
           return waitForDrain();
         }
-        svc=null;
+      }
+      if (svc) {
+        if (!waitForConfig || !configJob) return waitForDrain();
+        drainStarted ??= Date.now();
+        if (checked?.pid !== svc.pid || checked.birth !== svc.birth || checked.hash !== snap.hash) {
+          try { checked = { pid: svc.pid, birth: svc.birth, hash: snap.hash, message: await configBlocker(svc, snap, configJob) }; }
+          catch { return waitForDrain("Waiting for the updated config; the current OpenCode catalog could not be verified."); }
+        }
+        if (checked.message) return waitForDrain(checked.message);
+        if (gen.configDrain.fallbacks >= fallbackLimit)
+          return waitForDrain("Waiting for OpenCode workers to finish; the previous config has reached its fallback limit.");
+        if (Date.now() - drainStarted < drainWait) return waitForDrain(drainMessage, true);
+        previousConfig=true;
+        note=previousConfigNote;
+      } else if (clients.some(f=>f.endsWith("-private"))) {
+        return waitForDrain();
       }
     }
     if (!svc) {
       if (snap && (!gen || gen.hash !== snap.hash)) {
-        install(snap, gen);
-        gen = { hash: snap.hash, files: [...snap.files.keys()], pid: null };
-        atomic(manifest, gen);
+        gen = installGeneration(snap, gen);
       }
       // Standalone runs open jobs.db themselves, as every job did before 3.4.0, and may overlap.
       // A service is never launched beside one, and a standalone run is only granted here, with
@@ -493,21 +589,33 @@ export async function acquire({cancelled, waiting, waitForConfig=true, continuin
     publish(svc);
     const file = join(leases, `${process.pid}-${randomUUID()}-${svc ? "service" : "private"}`);
     const rec={pid:process.pid,birth:await selfBirth()};
+    if (previousConfig) {
+      gen.configDrain.fallbacks++;
+      atomic(manifest, gen);
+    }
     atomic(file,rec);
     let abandoned=false, released=false;
-    return {svc,note, track(session) { if (svc && session!==rec.session) { rec.session=session; atomic(file,rec); } },
+    return {svc,note,previousConfig, track(session) { if (svc && session!==rec.session) { rec.session=session; atomic(file,rec); } },
       starting(title,session) { if (svc) { Object.assign(rec,{title,session}); atomic(file,rec); } },
       async bindClient(pid) {
         const stamp=await birth(pid); if (!released && !abandoned && stamp) { rec.child={pid,birth:stamp}; atomic(file,rec); }
       },
       abandon() { if (released || abandoned) return; abandoned=true; atomic(file,{...rec,pid:null}); },
-      release() { released=true; if (!abandoned) rmSync(file,{force:true}); }};
+      release() {
+        if (released) return;
+        released=true;
+        if (abandoned) return;
+        rmSync(file,{force:true});
+        if (svc) void refreshAfterRelease(svc).catch(() => {}); // another admission can retry a failed refresh
+      }};
   };
   for (;;) {
     if (cancelled?.()) throw Error("Cancelled while waiting for the worker service.");
     const result=await locked(admit);
     if (result) { if (queued) waiting?.(""); return result; }
-    await delay(queued ? 1000 : 200);
+    const untilFallback = configJob && drainStarted !== undefined ? drainWait - (Date.now() - drainStarted) : 0;
+    const untilTimeout = waitDeadline === undefined ? Infinity : Math.max(1, waitDeadline - Date.now());
+    await delay(queued ? Math.min(1000, untilFallback > 0 ? untilFallback : Infinity, untilTimeout) : 200);
   }
 }
 export async function using(fn, options) {

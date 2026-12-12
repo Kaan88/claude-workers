@@ -1336,6 +1336,64 @@ await test("config refresh drains the shared service before admitting new models
   assert.equal(plain.configDir, ocDir, "the user's own config, as before");
 });
 
+await test("a capped config drain admits three compatible jobs, keeps a missing model queued, and refreshes at idle", async () => {
+  const source = join(root, "capped-source");
+  const dir = join(root, "capped-fake");
+  const home = join(root, "capped-profile");
+  mkdirSync(source);
+  const file = join(source, "opencode.json");
+  const copied = join(home, "job-service", "config", "opencode.json");
+  const manifest = join(home, "job-service", "generation.json");
+  writeFileSync(file, "{}");
+  const waitMs = 600;
+  const env = { FAKE_DIR: dir, FAKE_CONFIG_CATALOG: "1", OPENCODE_CONFIG_DIR: source, WORKERS_HOME: home,
+    WORKERS_CONFIG_DRAIN_WAIT_MS: String(waitMs) };
+  const a = new Server("capped-a", env), b = new Server("capped-b", env);
+  const state = (client, id) => JSON.parse(readFileSync(join(client.env.WORKERS_STATE_DIR, id + ".json"), "utf8"));
+  const previous = /using the previous OpenCode config; the update loads once running OpenCode jobs finish/;
+  try {
+    const first = await a.run({ prompt: "FAKE:gate" });
+    await until("the original worker to start", () => state(a, first).session);
+    const oldPid = JSON.parse(readFileSync(manifest)).pid;
+    const sourceConfig = { providers: { qwen4: { settings: { baseURL: "http://localhost:9/v1" }, models: { local: {} } } } };
+    writeFileSync(file, JSON.stringify(sourceConfig));
+    const start = Date.now();
+    const usesOld = await b.run({ prompt: "FAKE:gate" });
+    const needsNew = await a.run({ prompt: "FAKE:quick", model: "qwen4/local", timeout_seconds: 6 });
+    await until("a compatible job to start on the old service", () => state(b, usesOld).session);
+    assert.ok(state(b, usesOld).running - start >= waitMs, "it waited through the cap");
+    assert.match((await b.call("result", { job: usesOld, wait_seconds: 0 })).text, previous);
+    assert.match((await a.call("result", { job: needsNew, wait_seconds: 0 })).text,
+      /still queued.*model "qwen4\/local" is defined in the updated source/);
+    for (const client of [a, b]) {
+      const reply = await client.result(await client.run({ prompt: "FAKE:quick" }));
+      assert.match(reply.text, /^PONG/);
+      assert.match(reply.text, previous);
+    }
+    // Another save changes the pending hash without reopening the old-copy quota.
+    writeFileSync(file, JSON.stringify(sourceConfig, null, 2));
+    const afterLimit = await b.run({ prompt: "FAKE:quick" });
+    await until("the fallback quota note", () => /reached its fallback limit/.test(state(b, afterLimit).profileNote));
+    assert.equal(state(b, afterLimit).status, "queued");
+    await b.call("cancel", { job: afterLimit });
+    assert.match((await a.result(needsNew)).text, /Timed out waiting.*model "qwen4\/local"/);
+    assert.deepEqual(JSON.parse(readFileSync(copied)), {});
+
+    writeFileSync(join(dir, "release-worker"), "");
+    assert.match((await a.result(first)).text, /^finished existing work/);
+    assert.match((await b.result(usesOld)).text, previous);
+    await until("the new copy to be installed without a waiting job", () =>
+      JSON.parse(readFileSync(copied)).providers?.qwen4 && !alive(oldPid));
+    const fresh = await a.result(await a.run({ prompt: "FAKE:quick", model: "qwen4/local" }));
+    assert.match(fresh.text, /^PONG/);
+    assert.doesNotMatch(fresh.text, previous);
+    assert.notEqual(JSON.parse(readFileSync(manifest)).pid, oldPid);
+  } finally {
+    if (existsSync(dir)) writeFileSync(join(dir, "release-worker"), "");
+    a.stop(); b.stop();
+  }
+});
+
 await test("unavailable service falls back to standalone with worker DB; sign-in commands and missing-key errors are scoped", async () => {
   const fallback = new Server("fallback", { WORKERS_HOME:join(root,"fallback-profile"), FAKE_NO_SERVICE:"1" });
   assert.match((await fallback.result(await fallback.run({prompt:"FAKE:quick"}))).text,/^PONG/);
@@ -1601,7 +1659,7 @@ for (const pid of strays) {
 }
 await sleep(500);
 // Only the fakes with a registration created in this test's unique scratch root.
-for (const folder of ["workers","lean-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
+for (const folder of ["workers","lean-profile","capped-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
   const file = join(root,folder,"job-service","state","opencode","service.json");
   if (!existsSync(file)) continue;
   const svc = JSON.parse(readFileSync(file,"utf8"));

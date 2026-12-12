@@ -134,9 +134,13 @@ gets a chance to start again. A live but unresponsive service reserves the datab
 of opening it standalone. Closing a Claude session does not stop the shared service.
 
 Every worker admission checks the source OpenCode config for changes, even with other bridge clients attached.
-When it changes, new jobs wait while existing jobs finish. The bridge then stops the idle service, installs the
-new copy and starts a fresh service on the same `jobs.db`. Standalone jobs also finish before the copy changes.
-An unreadable config edit leaves the last installed copy in use until the source can be read again.
+New jobs wait up to two minutes for the service to drain before they can use the previous config.
+`WORKERS_CONFIG_DRAIN_WAIT_MS` sets that wait in milliseconds. At most three jobs across all bridge clients
+can use that fallback per pending refresh. Further jobs wait so fresh work cannot indefinitely postpone the update.
+A job that needs a model or agent missing from the current service waits for the new copy, with the reason shown
+in its progress. Jobs waiting with no fallback stop at their wall-clock limit if the new copy is still unavailable.
+Once the service is idle, the bridge stops it and installs the new copy. The next worker uses a fresh service on
+the same `jobs.db`. Standalone jobs also finish before the copy changes. An unreadable edit leaves the last copy in use.
 
 An independent supervisor (`supervisor.mjs`, started by the first bridge that needs the service) owns the
 service process. It retires the service after ten minutes without leases or active sessions, and ends one that

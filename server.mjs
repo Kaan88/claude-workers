@@ -849,10 +849,12 @@ function agentsText() {
 }
 
 // The agent a job runs: the one asked for, else the default agent (its read-only twin, where one exists, for read-only jobs).
-function pickAgent(args) {
+function pickAgent(args, agents) {
   if (args.agent) return args.agent;
   if (args.allow_edits) return DEFAULT_AGENT;
-  return !catalog || catalog.agents.some((a) => a.name === READONLY_AGENT) ? READONLY_AGENT : DEFAULT_AGENT;
+  const readOnly = agents ? agents.some(a => a.id === READONLY_AGENT)
+    : !catalog || catalog.agents.some(a => a.name === READONLY_AGENT);
+  return readOnly ? READONLY_AGENT : DEFAULT_AGENT;
 }
 
 function workersText() {
@@ -1786,6 +1788,7 @@ function finish(job, status, reply, ok = false) {
   if (s.status !== "running" && s.status !== "queued") return s;
   s.status = status;
   s.ok = ok;
+  if (s.previousConfig) reply += `\nworker service: ${s.profileNote}`;
   const messages = messageProgress(s);
   s.reply = cap(messages ? `${reply}\n${messages}` : reply, MAX_REPLY, s.log);
   s.finished = Date.now();
@@ -2115,7 +2118,7 @@ async function withdrawOpenCodeMessages(state, svc) {
 }
 
 async function runAgent(job, args) {
-  let lease;
+  let lease, selectedAgent;
   try {
     let checkSession=false;
     const viaOpencode = kindOf(args) === "opencode";
@@ -2128,24 +2131,28 @@ async function runAgent(job, args) {
     }
     if (viaOpencode && !workerSet().magic) {
       // Waiting for the worker service must not outlive a cancel, and `list` says what is waited for.
+      const cwd = args.directory && existsSync(args.directory) ? resolve(args.directory) : process.cwd();
       lease = await profile.acquire({
         cancelled: () => job.cancelled || cancelAsked(job.state.id),
         waiting: (text) => { job.state.profileNote = text; saveState(job.state); },
+        configJob: { cwd, pickAgent: agents => pickAgent(args, agents), model: args.model, defaultModel: resolveModel(args),
+          deadline: job.state.started + job.state.timeoutMs },
       });
       job.state.profileNote=lease.note;
-      const cwd = args.directory && existsSync(args.directory) ? resolve(args.directory) : process.cwd();
+      job.state.previousConfig=lease.previousConfig;
       let ref = args.model;
       if (lease.svc) {
         // The job's directory can override a global agent's model and permissions.
         await profile.warm(lease.svc, cwd);
-        const name = args.agent || pickAgent(args);
         const agents = (await profile.api(lease.svc, `/api/agent?directory=${encodeURIComponent(cwd)}`)).data;
+        const name = pickAgent(args, agents);
         const agent = agents.find(a => a.id === name);
         if (!agent) return finish(job, "failed", `Unknown worker agent "${name}" in ${cwd}.`);
         if (!args.allow_edits && !guardedAgent(agent)) return finish(job, "failed", `Agent "${name}" can edit without asking in ${cwd}; it cannot run a read-only job.`);
+        selectedAgent = name;
         if (!ref && agent.model?.providerID && agent.model?.id) ref = refOf(agent.model);
       }
-      ref ||= profile.configModel(args.agent || pickAgent(args)) || resolveModel(args);
+      ref ||= profile.configModel(selectedAgent || pickAgent(args)) || resolveModel(args);
       if (offReason(ref)) return finish(job, "failed", switchedOff(ref));
       const missing = await missingSignIn(lease.svc, ref, cwd, args.effort);
       if (missing) return finish(job, "failed", missing);
@@ -2172,14 +2179,16 @@ async function runAgent(job, args) {
       }
     }
     if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
-    return await runClient(job, args, lease);
+    return await runClient(job, args, lease, selectedAgent);
   } catch (e) {
     if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
+    if (e.code === "WORKER_CONFIG_TIMEOUT")
+      return finish(job, "timeout", `Timed out waiting for the OpenCode config refresh. ${e.message}`);
     return finish(job, "failed", `Could not prepare OpenCode worker: ${e.message.split("\n")[0]}`);
   } finally { lease?.release(); }
 }
 
-function runClient(job, { prompt, directory, files = [], allow_edits = false, agent, session, effort, model, _w }, lease) {
+function runClient(job, { prompt, directory, files = [], allow_edits = false, agent, session, effort, model, _w }, lease, selectedAgent) {
   return new Promise((resolve) => {
     const s = job.state;
     const kind = kindOf({ model, session, agent, _w });
@@ -2237,7 +2246,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       if (isAbsolute(OPENCODE_EXE) && !existsSync(OPENCODE_EXE)) {
         return resolve(finish(job, "failed", `opencode executable not found: ${OPENCODE_EXE} (set OPENCODE_EXE)`));
       }
-      const chosen = pickAgent({ agent, allow_edits });
+      const chosen = selectedAgent || pickAgent({ agent, allow_edits });
       // effort alone applies to the agent's own model, not always to WORKERS_OPENCODE_MODEL
       const ref = model || (effort ? resolveModel({ agent, allow_edits }) : "");
       s.serviceMode = lease ? (lease.svc ? "worker" : "standalone") : "owner";
@@ -2651,7 +2660,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
             (codex ? `${acc.tokens || 0} tok · reasoning ${acc.reasoning} tok\n` : `cost $${acc.cost.toFixed(4)}${claude ? "" : ` · reasoning ${acc.reasoning} tok`}\n`)
           : "") +
         `stats: ${stats(job, acc)}` +
-        (s.resumed ? `\nnote: ${s.note}` : "") + (s.profileNote ? `\nworker service: ${s.profileNote}` : "");
+        (s.resumed ? `\nnote: ${s.note}` : "") + (s.profileNote && !s.previousConfig ? `\nworker service: ${s.profileNote}` : "");
       // the cap keeps the footer: cut the body, then append it
       resolve(finish(job, "done", cap(text, MAX_REPLY - footer.length, s.log) + footer, true));
     };
@@ -2869,14 +2878,14 @@ function progress(s) {
   const flight = s.inFlight ? `, in flight: ${s.inFlight.label} for ${secs(now - s.inFlight.since)}` : "";
   const files = s.files?.length ? `, ${s.files.length} file(s) edited` : "";
   const retry = s.retry ? `, provider retrying (${s.retry})` : "";
-  const note = s.note ? `, NOTE: ${s.note}` : "";
+  const note = [s.note, s.profileNote].filter(Boolean).map(text => `, NOTE: ${text}`).join("");
   const messages = messageProgress(s);
   return `${s.id} still ${since}${quiet}${tool}${flight}${files}${retry}${note}${messages ? `, ${messages}` : ""} (limit ${s.timeoutMs / 1000}s, idle ${s.idleMs / 1000}s, ${(s.toolIdleMs || s.idleMs) / 1000}s with a tool in flight)`;
 }
 // The same in a few words, for the progress message of a waiting call.
 const progressShort = (s) => {
   const messages = messageProgress(s);
-  return `${s.id} ${s.status === "queued" ? "queued" : `running ${secs(Date.now() - (s.running || s.started))}`}${messages ? `, ${messages}` : ""}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}`;
+  return `${s.id} ${s.status === "queued" ? "queued" : `running ${secs(Date.now() - (s.running || s.started))}`}${messages ? `, ${messages}` : ""}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}${s.profileNote ? `, ${s.profileNote}` : ""}`;
 };
 const NO_NOTICE = "Call `result` again to keep waiting (one call, no status message in between).";
 function progressOne(s) {
@@ -2919,6 +2928,7 @@ export function listLine(s, queued, now = Date.now()) {
   const owner = `owner pid ${s.owner} alive`;
   const head = `${s.id} ${s.status} · ${s.model || "model?"} · ${owner} · started ${clock(s.started)}`;
   if (s.status === "queued") {
+    if (s.profileNote) return `${head} · queued ${secs(now - s.started)} · ${s.profileNote}`;
     if (!s.waitPool) return `${head} · queued ${secs(now - s.started)}, about to start`;
     const peers = queued.filter((q) => q.waitPool === s.waitPool);
     return `${head} · queued ${secs(now - s.started)}, place ${peers.indexOf(s) + 1}/${peers.length} waiting for ${poolName(s.waitPool)}`;
