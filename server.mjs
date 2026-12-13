@@ -1187,10 +1187,10 @@ function workerLine(w, isDefault, readings) {
   if (isDefault) facts.push("the default");
   return `${w.name} (${facts.join(", ")})${w.description ? `: ${w.description}` : ""}`;
 }
-function workerLines() {
+function workerLines(include = () => true) {
   const { list, def } = workerSet();
   const readings = quotas.read();
-  return Object.values(list).map((w) => workerLine(w, w.name === def, readings));
+  return Object.values(list).filter(include).map(w => workerLine(w, w.name === def, readings));
 }
 // every effort level any worker's model has, in ladder order
 function workerEfforts() {
@@ -3402,7 +3402,8 @@ async function listText() {
   const queued = states.filter((s) => s.status === "queued");
   const lines = states.length ? states.map((s) => listLine(s, queued)) : ["No job is queued or running."];
   const lost = shared.filter((s) => s.status === "lost");
-  const who = [...(ALLOW_ANY ? ["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)"] : ["Workers:"]), ...workerLines()];
+  const who = ALLOW_ANY ? ["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)", ...workerLines(w => w.runs !== "opencode")]
+    : ["Workers:", ...workerLines()];
   // this session's own jobs that ended while nobody was waiting: without tasks nothing else tells the caller
   const ended = [...jobs.values()].map((j) => j.state).filter((st) => !isPending(st) && !collected.has(st.id));
   const uncollected = ended.length
