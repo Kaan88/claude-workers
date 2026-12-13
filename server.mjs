@@ -2899,8 +2899,9 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         dirty = true;
       }
       if (dirty) {
-        dirty = false;
-        saveState(s);
+        // A reader can briefly block the replacement on Windows. A silent job
+        // may never emit another event, so keep its progress pending until saved.
+        dirty = !saveState(s);
       }
       if (cancelAsked(s.id)) return end("cancelled", "stopped by `cancel` from another session");
       if (job.sendMessage) void receiveMessageRequests(job);

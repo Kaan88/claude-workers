@@ -20,11 +20,25 @@
 //                       in the session; the run after those answers PONG
 import childProcess, { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import fs, { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+
+if (process.env.FAKE_BUSY_PROGRESS && basename(process.argv[1] || "") === "server.mjs") {
+  const rename = fs.renameSync;
+  let blocked = false;
+  fs.renameSync = (from, to) => {
+    if (!blocked && /^job_.*_4\.json$/.test(basename(to)) && JSON.parse(readFileSync(from, "utf8")).session) {
+      blocked = true;
+      writeFileSync(join(process.env.FAKE_DIR, "blocked-progress"), basename(to));
+      throw Object.assign(Error("Simulated Windows sharing violation"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+}
 
 if (process.env.FAKE_CLAUDE_NODE && !/^claude(\.exe)?$/i.test(basename(process.execPath))) {
   const spawn = childProcess.spawn;
@@ -457,7 +471,9 @@ async function main() {
   for await (const chunk of process.stdin) prompt += chunk;
   const [, kind = "quick", arg = "0"] = /FAKE:([a-z]+)(?::(\d+))?/.exec(prompt) || [];
   const given = rest.indexOf("--session");
-  const ses = given >= 0 ? rest[given + 1] : `ses_fake${process.pid}`;
+  // PIDs can be reused during one suite. A new session must not pick up the
+  // old process's saved transport drops, tools, or conversation history.
+  const ses = given >= 0 ? rest[given + 1] : `ses_fake${randomBytes(8).readBigUInt64BE()}`;
   const ev = (type, part) => out({ type, timestamp: Date.now(), sessionID: ses, part: { id: `prt_${type}`, sessionID: ses, messageID: "msg_1", ...part } });
   const active = join(dir, "active", ses);
   const toolFile = join(dir, "tool", ses);

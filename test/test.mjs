@@ -288,6 +288,13 @@ const toolPid = (ses) => JSON.parse(readFileSync(join(fakeDir, "active", ses), "
 const apiLog = () => (existsSync(join(fakeDir, "api.log")) ? readFileSync(join(fakeDir, "api.log"), "utf8") : "");
 const strays = [];
 
+async function stopFakeService(home) {
+  const file = join(home, "job-service", "state", "opencode", "service.json");
+  if (!existsSync(file)) return;
+  const svc = JSON.parse(readFileSync(file, "utf8"));
+  await fetch(svc.url+"/test/stop",{signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+}
+
 const one = new Server("state-one");
 await test("initialize and tools/list: five tools, each description under Claude Code's 2048-character cut", async () => {
   const init = await one.start();
@@ -898,7 +905,13 @@ async function withAgy(name, env, run) {
   try {
     await srv.start();
     await run(srv, calls);
-  } finally { srv.stop(); }
+  } finally {
+    const exited = srv.child.exitCode === null && srv.child.signalCode === null
+      ? new Promise(resolve => srv.child.once("exit", resolve)) : null;
+    srv.stop();
+    await exited;
+    await stopFakeService(srv.env.WORKERS_HOME);
+  }
 }
 
 await test("Antigravity read-only rules match whole inspection commands and explicitly deny writes", () => {
@@ -1805,7 +1818,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
 
 await test("shutdown interrupts all held sessions even with coordinator admission blocked",async()=>{
   const dir=join(root,"close-fake"), home=join(root,"close-profile");
-  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home});
+  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home,FAKE_BUSY_PROGRESS:"1"});
   const lock=join(home,"job-service","admission","test-holder");
   try {
     const ids=await Promise.all(Array.from({length:5},()=>srv.run({prompt:"FAKE:hang:60000"})));
@@ -1813,6 +1826,7 @@ await test("shutdown interrupts all held sessions even with coordinator admissio
       const states=ids.map(id=>JSON.parse(readFileSync(join(root,"close-state",id+".json"))));
       return states.every(s=>s.status==="running" && s.session) && states.map(s=>s.session);
     });
+    assert.ok(ids.some(id => id + ".json" === readFileSync(join(dir,"blocked-progress"),"utf8")));
     writeFileSync(lock,JSON.stringify({pid:process.pid,birth:await birth(process.pid),ticket:1}));
     const exit=new Promise(ok=>srv.child.once("exit",ok));
     srv.stop(); await Promise.race([exit,sleep(10000)]);
@@ -2027,10 +2041,7 @@ for (const pid of strays) {
 await sleep(500);
 // Only the fakes with a registration created in this test's unique scratch root.
 for (const folder of ["workers","lean-profile","capped-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
-  const file = join(root,folder,"job-service","state","opencode","service.json");
-  if (!existsSync(file)) continue;
-  const svc = JSON.parse(readFileSync(file,"utf8"));
-  await fetch(svc.url+"/test/stop",{headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  await stopFakeService(join(root, folder));
 }
 try {
   rmSync(root, { recursive: true, force: true });
