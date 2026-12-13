@@ -305,6 +305,13 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     app.local_done(Reply::AntigravityModels(Ok(Some(["Low", "Medium", "High", "Xhigh"].into_iter()
         .map(|level| (format!("gemini-4-hydrogen-{}", level.to_ascii_lowercase()), format!("Gemini 4 Hydrogen ({level})")))
         .collect()))));
+    let quota_file = work.join("quota.json");
+    save_json(&quota_file, &json!({
+        "codex/pro": {"readAt": 1, "windows": [quota_window("weekly", 0.54)]},
+        "claude": {"readAt": 1, "windows": [quota_window("5-hour", 0.12)]},
+        "antigravity": {"readAt": 1, "windows": [quota_window("weekly", 0.836)]},
+    }));
+    app.local_done(Reply::WorkerQuota(quota_file.clone(), local::WorkerQuotas::read(quota_file)));
     pair(&mut app, dir, "workers");
     modal(&mut app, dir, "edit-antigravity-worker", Action::Worker(Some("agy-reviewer".into())));
     super::shot_sized(&mut app, dir, "worker-sign-ins", 1240.0, 820.0);
@@ -539,6 +546,11 @@ fn status() -> Status {
 fn save_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
 }
+fn quota_window(name: &str, remaining: f64) -> Value {
+    json!({"name": name, "remaining": remaining, "resetsAt": 4102444800u64, "rejected": false,
+        "resetLabel": if name == "5-hour" { "18:00" } else { "Dec 20" }})
+}
+
 fn emit(app: &mut App, a: Action) {
     app.activate(Act::Studio(a));
 }

@@ -24,6 +24,19 @@ const AGY_MANUAL_MODEL: u16 = 71;
 const NETWORK: u16 = 72;
 
 impl App {
+    pub(super) fn refresh_worker_quotas(&mut self) {
+        if self.studio.worker_quota_loading || self.studio.fixture_no_probes {
+            return;
+        }
+        self.studio.worker_quota_loading = true;
+        let file = self.studio.worker_quota_file.clone();
+        self.studio.tasks.push(Box::new(move || {
+            let file = file.unwrap_or_else(|| local::worker_quota_file(&local::LocalPaths::resolve()));
+            let quotas = local::WorkerQuotas::read(file.clone());
+            Reply::WorkerQuota(file, quotas)
+        }));
+    }
+
     pub(super) fn paint_workers(&mut self, v: &mut View) {
         let starters = local::starter_workers();
         let has_starters =
@@ -93,7 +106,11 @@ impl App {
                 if wide {
                     row.push(Cell::Text(runner(w.runs).into()));
                 }
-                row.push(Cell::Mono(r.model));
+                let target = match self.studio.worker_quotas.worker_label(w.runs) {
+                    Some(quota) => Cell::MonoDetail(r.model, quota),
+                    None => Cell::Mono(r.model),
+                };
+                row.push(target);
                 if wide {
                     row.push(Cell::Text(r.account));
                 }
@@ -161,6 +178,7 @@ impl App {
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),
+                    ("Plan limit", self.studio.worker_quotas.worker_label(w.runs).unwrap_or_default()),
                     (
                         "Capability",
                         if w.runs == Some(WorkerRuns::Codex) { "CLI image generation".into() } else { String::new() },

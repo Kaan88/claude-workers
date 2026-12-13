@@ -116,6 +116,9 @@ impl App {
     }
 
     pub fn local_tick(&mut self) {
+        if self.page == Page::Workers {
+            self.refresh_worker_quotas();
+        }
         if self.studio.draft.is_some() && (super::is_local_page(self.page) || self.local_dirty()) {
             self.check_local_files();
         }

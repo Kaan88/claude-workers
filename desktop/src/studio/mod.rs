@@ -28,6 +28,7 @@ pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
     AntigravityModels(Result<Option<Vec<(String, String)>>, String>),
+    WorkerQuota(std::path::PathBuf, local::WorkerQuotas),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
     ProviderProbe(String, Value, local::BackendProbe, std::time::SystemTime),
     Active(Option<usize>),
@@ -321,6 +322,9 @@ pub struct Studio {
     pub catalog: Vec<CatalogModel>,
     antigravity_models: Option<Result<Option<Vec<(String, String)>>, String>>,
     antigravity_loading: bool,
+    worker_quotas: local::WorkerQuotas,
+    worker_quota_file: Option<std::path::PathBuf>,
+    worker_quota_loading: bool,
     pub agent: Option<String>,
     pub worker: Option<String>,
     pub config_tab: usize,
@@ -401,6 +405,9 @@ impl App {
         if self.studio.draft.is_none() && !self.studio.opening && self.studio.error.is_none() {
             self.open_local();
         }
+        if self.page == Page::Workers {
+            self.refresh_worker_quotas();
+        }
         if self.page == Page::Bridge && self.studio.bridge.is_none() {
             self.check_bridge();
         }
@@ -456,6 +463,11 @@ impl App {
                 self.studio.antigravity_loading = false;
                 self.studio.antigravity_models = Some(result);
                 self.refresh_worker_form();
+            }
+            Reply::WorkerQuota(file, quotas) => {
+                self.studio.worker_quota_loading = false;
+                self.studio.worker_quota_file = Some(file);
+                self.studio.worker_quotas = quotas;
             }
             Reply::Discovery(id, provider, result, twin) => self.discovery_done(id, provider, result, twin),
             Reply::ProviderProbe(id, provider, status, at) => self.provider_probe_done(id, provider, status, at),
