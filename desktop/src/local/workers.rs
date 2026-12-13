@@ -5,6 +5,7 @@ pub const WORKER_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 pub(super) const DEFAULT_WORKER_AGENT: &str = "deepseek-flash";
 pub const WORKER_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const AGY_EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 pub const CODEX_MODELS: [&str; 7] =
     ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"];
 
@@ -12,6 +13,7 @@ pub const CODEX_MODELS: [&str; 7] =
 pub enum WorkerRuns {
     Claude,
     Codex,
+    Antigravity,
     OpenCode,
 }
 
@@ -20,6 +22,7 @@ impl WorkerRuns {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
         }
     }
@@ -28,6 +31,7 @@ impl WorkerRuns {
         match text(&worker["runs"]) {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
             _ => None,
         }
@@ -36,6 +40,7 @@ impl WorkerRuns {
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
             Self::Codex => &CODEX_EFFORTS,
+            Self::Antigravity => &AGY_EFFORTS,
             _ => &WORKER_EFFORTS,
         }
     }
@@ -43,6 +48,10 @@ impl WorkerRuns {
 
 pub fn valid_worker_name(name: &str) -> bool {
     valid_name(name, b"_.-")
+}
+
+pub(super) fn valid_cli_model(name: &str) -> bool {
+    valid_name(name, b"_.:-")
 }
 
 fn valid_name(name: &str, extra: &[u8]) -> bool {
@@ -77,13 +86,19 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
             return Err(error("use letters, numbers, dots, dashes or underscores for the name."));
         }
         let runs = WorkerRuns::of(worker)
-            .ok_or_else(|| error("choose what runs it: Claude Code, the Codex CLI or an OpenCode agent."))?;
+            .ok_or_else(|| error("choose what runs it: Claude Code, the Codex CLI, the Antigravity CLI or an OpenCode agent."))?;
         let model = text(&worker["model"]);
         let effort = text(&worker["effort"]);
         match runs {
             WorkerRuns::Claude if !model.is_empty() && !WORKER_MODELS.contains(&model) => return Err(error("pick a Claude model.")),
-            WorkerRuns::Codex if !model.is_empty() && !valid_name(model, b"_.:-") => {
+            WorkerRuns::Codex if !model.is_empty() && !valid_cli_model(model) => {
                 return Err(error("the Codex model is an id such as gpt-6.2-sol, or empty for Codex's own."))
+            }
+            WorkerRuns::Antigravity if !model.is_empty() && !valid_cli_model(model) => {
+                return Err(error("the Antigravity model must be a model ID or left empty."))
+            }
+            WorkerRuns::Antigravity if !text(&worker["agent"]).is_empty() && !valid_worker_name(text(&worker["agent"])) => {
+                return Err(error("enter an Antigravity agent name using letters, numbers, dots, dashes or underscores."))
             }
             WorkerRuns::OpenCode if text(&worker["agent"]).is_empty() => {
                 return Err(error("pick the OpenCode agent it runs."))
@@ -210,6 +225,7 @@ pub fn worker_bill(worker: &Value) -> &'static str {
     match WorkerRuns::of(worker) {
         Some(WorkerRuns::Claude) => "Uses your Claude plan",
         Some(WorkerRuns::Codex) => "Uses Codex's sign-in, not your Claude plan",
+        Some(WorkerRuns::Antigravity) => "Uses your Antigravity plan",
         _ => "Does not use your Claude plan",
     }
 }
@@ -219,6 +235,9 @@ pub fn worker_kind(worker: &Value) -> String {
         Some(WorkerRuns::Claude) => format!("Claude Code {}", text(&worker["model"])),
         Some(WorkerRuns::Codex) => {
             format!("Codex CLI {}", worker["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(its own model)"))
+        }
+        Some(WorkerRuns::Antigravity) => {
+            format!("Antigravity CLI {}", worker["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(its own model)"))
         }
         _ => format!("OpenCode agent {}", text(&worker["agent"])),
     }
@@ -239,7 +258,7 @@ pub fn switch_worker_runs(worker: &mut Value, runs: WorkerRuns, first_agent: &st
     match runs {
         WorkerRuns::Claude => next["model"] = "sonnet".into(),
         WorkerRuns::OpenCode => next["agent"] = first_agent.into(),
-        WorkerRuns::Codex => {}
+        WorkerRuns::Codex | WorkerRuns::Antigravity => {}
     }
     *worker = next;
 }

@@ -15,6 +15,7 @@ pub fn resolve_worker_route(config: &Value, worker: &Value, gateway: Option<&str
     let kinds = match WorkerRuns::of(worker) {
         Some(WorkerRuns::Claude) => Some(("Local Claude", "Claude Code default")),
         Some(WorkerRuns::Codex) => Some(("Local ChatGPT", "Codex CLI default")),
+        Some(WorkerRuns::Antigravity) => Some(("Local Antigravity", "Antigravity CLI default")),
         _ => None,
     };
     if let Some((account, default)) = kinds {

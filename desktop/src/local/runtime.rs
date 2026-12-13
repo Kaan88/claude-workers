@@ -50,6 +50,42 @@ fn select_opencode_program(
         .ok_or_else(|| "OpenCode executable not found. Set OPENCODE_EXE to its full path.".into())
 }
 
+/// The Antigravity model catalog, or None when the CLI is missing.
+pub fn antigravity_models(paths: &LocalPaths) -> Result<Option<Vec<(String, String)>>, String> {
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let path = env::var_os("PATH");
+    let directories = || path.iter().flat_map(env::split_paths);
+    let executable = if let Some(override_path) = env::var_os("AGY_EXE").filter(|p| !p.is_empty()) {
+        let explicit = PathBuf::from(override_path);
+        std::iter::once(explicit.clone()).chain(directories().map(|dir| dir.join(&explicit))).find(|p| p.is_file())
+    } else {
+        directories()
+            .map(|dir| dir.join(name))
+            .chain(cfg!(windows).then(|| paths.local_appdata().join("agy/bin").join(name)))
+            .find(|p| p.is_file())
+    };
+    let Some(executable) = executable else { return Ok(None) };
+    let executable = fs::canonicalize(executable).map_err(|_| "Antigravity CLI could not be opened.")?;
+    let output = opencode_cli::run(Command::new(executable), &["models"], Duration::from_secs(5))
+        .map_err(|_| "Antigravity could not list models. Enter a model ID or leave it blank.".to_owned())?;
+    Ok(Some(parse_antigravity_models(&output)))
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_models_parse_ids_and_labels() {
+    assert_eq!(parse_antigravity_models("warning\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\r\ninvalid/id\tNo\nmodel:preview\tPreview\n"),
+        vec![("gemini-4-hydrogen-high".into(), "Gemini 4 Hydrogen (High)".into()), ("model:preview".into(), "Preview".into())]);
+}
+
+fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
+    output.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(id, label)| super::workers::valid_cli_model(id) && !label.trim().is_empty())
+        .map(|(id, label)| (id.into(), label.trim().into()))
+        .collect()
+}
+
 fn studio_opencode(paths: &LocalPaths, args: &'static [&'static str], secs: u64) -> Result<String, String> {
     let exe = opencode_executable(paths)?;
     // Studio's deadline stops waiting but does not terminate the CLI (which may be reloading or restarting).

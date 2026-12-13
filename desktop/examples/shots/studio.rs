@@ -67,7 +67,9 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
       "gateway-reviewer":{"runs":"opencode","agent":"review-sol","readOnly":true,"description":"Reviews code through the review-sol OpenCode agent"},
       "cc-reviewer":{"runs":"claude","model":"opus","effort":"high"},
       "deepseek-flash":{"runs":"opencode","agent":"deepseek-flash"},
-      "gpt-6.2-astra":{"runs":"codex","model":"gpt-6.2-astra","effort":"high"}
+      "gpt-6.2-astra":{"runs":"codex","model":"gpt-6.2-astra","effort":"high"},
+      "agy-reviewer":{"runs":"antigravity","model":"gemini-4-hydrogen-high","effort":"high","agent":"reviewer",
+        "readOnly":true,"network":true,"description":"Reviews code on the Antigravity plan.","instructions":"Report findings with file and line numbers."}
     }});
     save_json(&config, &cfg);
     save_json(&worker_file, &workers);
@@ -300,7 +302,11 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
 
     app.show(Page::Workers);
     app.studio.auth = Some(sign_ins());
+    app.local_done(Reply::AntigravityModels(Ok(Some(["Low", "Medium", "High", "Xhigh"].into_iter()
+        .map(|level| (format!("gemini-4-hydrogen-{}", level.to_ascii_lowercase()), format!("Gemini 4 Hydrogen ({level})")))
+        .collect()))));
     pair(&mut app, dir, "workers");
+    modal(&mut app, dir, "edit-antigravity-worker", Action::Worker(Some("agy-reviewer".into())));
     super::shot_sized(&mut app, dir, "worker-sign-ins", 1240.0, 820.0);
     app.scroll[Page::Workers.index()] = 385.0;
     super::shot_sized(&mut app, dir, "worker-sign-ins-min", 880.0, 560.0);

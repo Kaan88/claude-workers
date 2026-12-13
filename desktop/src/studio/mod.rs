@@ -27,6 +27,7 @@ pub type Task = Box<dyn FnOnce() -> Reply + Send>;
 pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
+    AntigravityModels(Result<Option<Vec<(String, String)>>, String>),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
     ProviderProbe(String, Value, local::BackendProbe, std::time::SystemTime),
     Active(Option<usize>),
@@ -318,6 +319,8 @@ pub struct Studio {
     pub schema: Option<Arc<ConfigSchema>>,
     schema_busy: bool,
     pub catalog: Vec<CatalogModel>,
+    antigravity_models: Option<Result<Option<Vec<(String, String)>>, String>>,
+    antigravity_loading: bool,
     pub agent: Option<String>,
     pub worker: Option<String>,
     pub config_tab: usize,
@@ -449,6 +452,11 @@ impl App {
                 Ok(models) => self.studio.catalog = models,
                 Err(err) => self.studio.catalog_error = Some(err),
             },
+            Reply::AntigravityModels(result) => {
+                self.studio.antigravity_loading = false;
+                self.studio.antigravity_models = Some(result);
+                self.refresh_worker_form();
+            }
             Reply::Discovery(id, provider, result, twin) => self.discovery_done(id, provider, result, twin),
             Reply::ProviderProbe(id, provider, status, at) => self.provider_probe_done(id, provider, status, at),
             Reply::Active(active) => self.runtime_active(active),

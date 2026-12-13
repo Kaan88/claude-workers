@@ -75,6 +75,7 @@ pub(super) fn worker_job(
             m == expected
                 || direct && m.rsplit('/').next() == Some(expected)
                 || direct && expected == "Codex CLI default" && m == "codex/default"
+                || direct && expected == "Antigravity CLI default" && m == "antigravity/default"
         });
         if !matches {
             return Err("The bridge assigned a different worker or model.".into());
