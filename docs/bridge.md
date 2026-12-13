@@ -4,7 +4,7 @@ A small MCP server (Node, no dependencies) that lets Claude hand work to **worke
 their own. (Until 4.0.0 it was the "OpenCode bridge"; see [Renamed in 4.0.0](#renamed-in-400) if you have an
 older installation.) A worker runs an agent in [OpenCode](https://opencode.ai) (DeepSeek Flash by default, on DeepSeek's
 API, which doesn't count against your Claude usage limits), Claude Code itself in the background (which does), or
-OpenAI's Codex CLI (on your ChatGPT plan; it can also generate images).
+OpenAI's Codex CLI (on your ChatGPT plan, with image generation), or Google's Antigravity CLI (on your Antigravity plan).
 Claude plans and reviews; the workers do the hands-on work.
 
 ## What does what
@@ -12,7 +12,7 @@ Claude plans and reviews; the workers do the hands-on work.
 | Piece | What it is |
 |---|---|
 | **OpenCode** | A separate coding agent with its own models, agents and plugins. Its configuration is its own. |
-| **Workers** | The list of what Claude may run, in `~/.config/claude-workers/workers.json`. Each worker runs one OpenCode agent, Claude Code itself, or the Codex CLI. |
+| **Workers** | The list of what Claude may run, in `~/.config/claude-workers/workers.json`. Each worker runs one OpenCode agent, Claude Code itself, the Codex CLI, or the Antigravity CLI. |
 | **The bridge** | This server, registered in Claude as `workers`. Claude asks it for a worker by name. Anything that is not on the list is refused: no other OpenCode agent or model can be reached. |
 
 The **Claude Workers** desktop app for Windows edits OpenCode's models and agents, the worker list, and
@@ -52,7 +52,9 @@ when Claude reports their UUIDs, which can be several in one result. Separate tu
 the job result. After a result, Claude gets a grace period for any queued turn to start. A follow-up with no
 receipt after that period is reported as unconfirmed.
 
-For all three runtimes, a bridge that shares the state directory can relay messages to the running job's owner.
+For Antigravity, `message` writes a queued instruction. It runs as the next turn after the current turn's result, and the job includes each turn’s answer.
+
+For all runtimes, a bridge that shares the state directory can relay messages to the running job's owner.
 The owner uses its own transport and returns that transport's confirmation. An older bridge or a job that is no
 longer reachable cannot confirm the message. A relay timeout does not establish whether the worker received it.
 
@@ -77,7 +79,8 @@ Use the [configuration guide](configuration.md) to add, list, or test workers in
   to run that agent on, and a usual `effort`.
 - `runs: "claude"` runs Claude Code's own CLI: `model` is fable, opus, sonnet or haiku, `effort` the usual level,
   `instructions` are appended to its system prompt.
-- `runs: "codex"` runs OpenAI's Codex CLI: see "Codex workers".
+- `runs: "codex"` runs OpenAI's Codex CLI. See [Codex workers](#codex-workers).
+- `runs: "antigravity"` runs Google’s `agy` CLI. See [Antigravity workers](#antigravity-workers).
 - `network: true` on a Codex worker lets its read-only jobs use the network (`gh`, `git fetch`, the web). Codex's read-only sandbox has no network, so those jobs run in its write sandbox instead, told not to change files. Edit jobs always have the network.
 - `readOnly` workers are refused for edit jobs, `disabled: true` hides one, `description` is what Claude reads when
   it chooses. `default` runs when a call names no worker; without it, the first OpenCode worker does.
@@ -336,6 +339,25 @@ the server accepted the input for that turn. Delivery appears when Codex publish
 - Set `WORKERS_CODEX=0` to switch these workers off (it holds even where `CODEX_EXE` is set), or `CODEX_EXE` when
   `codex` isn't found (on Windows an npm install is a `.cmd` shim, which can't be started directly: name the real
   `codex.exe`).
+
+## Antigravity workers
+
+The bridge starts one `agy` process per job. It sends the task over stream-json and lists attachments
+by path. Pass the returned conversation UUID as `session` to continue it. Messages sent while a turn
+runs are queued for the next turn. In allow-any mode, use `antigravity/<model>` to select a model directly.
+
+Edit jobs use Antigravity’s auto mode. It requires a personal account and terminal sandbox support
+(Windows 11 24H2 with the August 2026 update or later, or supported macOS and Linux). The bridge fails
+the job if the CLI reports a fallback from auto mode.
+
+Read-only jobs use per-run inspection rules. Common source-reading commands, Git inspection, and test
+and check commands are allowed. Tests and checks can write their normal build output. The rules deny
+file edits, shell redirection, common mutating commands, output flags, and URL execution.
+Set `network: true` to permit URL reads. If an unlisted command ends the turn because headless mode
+cannot ask for permission, the bridge prompts the same conversation to continue, up to three times.
+
+The bridge checks `agy usage --json` before a job, caches the reading for 60 seconds, and shows the
+weekly percentage in the worker description when known. It refuses new jobs below 3% remaining.
 
 ## A worker does not hand work on
 

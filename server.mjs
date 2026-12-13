@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Minimal stdio MCP server: hands a task to one of the user's workers (an OpenCode agent, by running
-// `opencode run --agent <agent>`, the Claude Code CLI or the Codex CLI). No dependencies.
+// `opencode run --agent <agent>`, Claude Code, Codex or Antigravity). No dependencies.
 //
 // Jobs are shared between server instances through a state folder (WORKERS_STATE_DIR, default
 // <tmp>/claude-workers): every job writes <id>.json (status, session, progress, the capped reply) and
@@ -17,7 +17,7 @@ import * as profile from "./job-service.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
-import { CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
+import { AGY_EFFORTS, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
 export { readWorker } from "./worker-config.mjs";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
@@ -57,6 +57,23 @@ function findCodex() {
 }
 const CODEX_EXE = findCodex();
 const CODEX_PROVIDER = "codex";
+const AGY_PROVIDER = "antigravity";
+const AGY_MISSING = "the Antigravity CLI (agy) was not found; set AGY_EXE";
+const AGY_SIGN_IN = "Antigravity authentication required; run agy once in a terminal to sign in";
+function findAgy() {
+  const name = process.platform === "win32" ? "agy.exe" : "agy";
+  const dirs = (process.env.PATH || "").split(delimiter).filter(Boolean);
+  const candidates = process.env.AGY_EXE
+    ? [process.env.AGY_EXE, ...dirs.map(dir => join(dir, process.env.AGY_EXE))]
+    : dirs.map(dir => join(dir, name));
+  if (!process.env.AGY_EXE && process.platform === "win32" && process.env.LOCALAPPDATA)
+    candidates.push(join(process.env.LOCALAPPDATA, "agy", "bin", name));
+  const file = candidates.find(candidate => {
+    try { return statSync(candidate).isFile(); } catch { return false; }
+  });
+  return file && resolve(file);
+}
+const AGY_EXE = findAgy();
 // Where Codex keeps what it is signed in to, its sessions and the images it generates.
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
@@ -100,15 +117,26 @@ function workerSet() {
 const workers = () => (CLAUDE_EXE ? Object.fromEntries(Object.entries(workerSet().list).filter(([, w]) => w.runs === "claude")) : {});
 // `_w` is the worker a call was resolved to; without it (WORKERS_ALLOW_ANY) the arguments say what runs.
 const codexWorkers = () => (CODEX_EXE ? Object.fromEntries(Object.entries(workerSet().list).filter(([, w]) => w.runs === "codex")) : {});
-// What runs a call: "opencode", "claude" or "codex". A UUID session with nothing else to go by is Codex's when the
-// job that ran it was a Codex one, else Claude Code's.
+const agyWorker = (name) => workerSet().list[name]?.runs === AGY_PROVIDER ? workerSet().list[name] : undefined;
+const agyRef = (worker) => AGY_PROVIDER + "/" + (worker?.model || "default");
+const agyModel = (ref) => {
+  const model = String(ref || "").slice(AGY_PROVIDER.length + 1);
+  return model === "default" ? "" : model;
+};
+const runnerFromModel = (model) => {
+  const provider = String(model || "").split("/")[0];
+  return provider === AGY_PROVIDER ? AGY_PROVIDER : provider === CODEX_PROVIDER ? "codex" : provider === CLAUDE_PROVIDER ? "claude" : "opencode";
+};
+// An unrecorded UUID defaults to Claude Code unless the caller specifies a runner.
 function kindOf(a) {
   if (a._w) return a._w.runs;
-  const model = String(a.model || "");
-  if (model.startsWith(`${CODEX_PROVIDER}/`) || (a.agent && codexWorkers()[a.agent])) return "codex";
-  if (model.startsWith(`${CLAUDE_PROVIDER}/`) || (a.agent && workers()[a.agent])) return "claude";
+  const runner = runnerFromModel(a.model);
+  if (runner !== "opencode") return runner;
+  if (a.agent && agyWorker(a.agent)) return AGY_PROVIDER;
+  if (a.agent && codexWorkers()[a.agent]) return "codex";
+  if (a.agent && workers()[a.agent]) return "claude";
   if (!CLAUDE_SESSION.test(String(a.session || ""))) return "opencode";
-  return String(previousSession(a.session)?.model || "").startsWith(`${CODEX_PROVIDER}/`) ? "codex" : "claude";
+  return sessionRunner(a.session) || "claude";
 }
 const isClaudeJob = (a) => kindOf(a) === "claude";
 // The model a Codex worker or call names, without the "codex/" prefix; "" is the one Codex's config names.
@@ -143,7 +171,7 @@ function codexEnv(cwd, temp) {
   const env = { ...process.env, PWD: cwd };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
-  for (const k of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_)/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_|OPENCODE_(?:SERVER_)?PASSWORD$)/i.test(k)) delete env[k];
   if (temp) {
     for (const key of Object.keys(env)) if (/^(TEMP|TMP|TMPDIR)$/i.test(key)) delete env[key];
     Object.assign(env, { TEMP: temp, TMP: temp, TMPDIR: temp });
@@ -156,6 +184,66 @@ function ghToken() {
 }
 // What a read-only job is told. A Codex worker's image tool saves under Codex's own folder, which is not the task's.
 const READ_ONLY_NOTE = "READ-ONLY TASK: do not create, modify or delete any files and do not run state-changing commands.";
+const AGY_SANDBOX_NOTE = "SANDBOX: if a build needs to write outside the working folder or temp folder, request approval with a one-line justification. Never move or redirect build folders.";
+// Agy matches regex rules against the whole command. Exclude shell composition
+// from optional arguments so an allowed command cannot carry a second command.
+const AGY_INSPECTION_ARGS = String.raw`(?:[ \t]+[^\r\n;&|<>$\x60(){}]*)?`;
+const AGY_INSPECTION_COMMANDS = [
+  [String.raw`git[ \t]+(?:status|diff|log|show|blame|grep|ls-files|rev-parse)`, true],
+  [String.raw`git[ \t]+branch[ \t]+--show-current`, false],
+  ["(?:rg|grep|ls|cat|head|tail|wc|Get-Content|Get-ChildItem|Select-String|Get-Location|Test-Path|dir|type)", true],
+  ["pwd", false],
+  [String.raw`cargo[ \t]+(?:check|test|tree|metadata)`, true],
+  [String.raw`(?:npm[ \t]+test|node[ \t]+--test)`, true],
+];
+const AGY_DENIED_COMMANDS = [
+  ".*>.*",
+  "(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|mkdir|md|touch|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Set-Content|Add-Content|Out-File|Clear-Content|ni|sc|ac)(?:\\s.*)?",
+  "git\\s+(?:add|commit|push|pull|fetch|checkout|switch|reset|restore|rm|mv|stash|merge|rebase|cherry-pick|revert|tag|clean|apply|am|init|clone|config|worktree|submodule|gc|prune)(?:\\s.*)?",
+  "git\\s+branch(?:\\s+.*)?",
+  "(?:npm|pnpm|yarn)\\s+(?:install|i|add|remove|uninstall|update|publish|run)(?:\\s.*)?",
+  "cargo\\s+(?:build|run|install|uninstall|clean|fix|update|add|remove|publish|new|init|fmt)(?:\\s.*)?",
+  ".*\\s--(?:output|pre|target-dir)(?:[=\\s].*)?",
+];
+// RE2 has no lookahead. Cover branch arguments other than the inspection form
+// by matching every possible first differing character, or a proper prefix.
+const agyBranchOption = "--show-current";
+AGY_DENIED_COMMANDS[3] = "git\\s+branch\\s+(?:" + [...agyBranchOption].map((char, index) =>
+  agyBranchOption.slice(0, index) + (char === "-" ? "[^-]" : "[^" + char + "]") + ".*").join("|") +
+  "|" + [...agyBranchOption].map((_, index) => agyBranchOption.slice(0, index)).join("|") + "|" + agyBranchOption + "\\s+\\S.*)";
+const agyRule = (pattern) => "command(regex:(?i)^\\s*(?:" + pattern + ")\\s*$)";
+export function agyReadOnlySettings(network) {
+  const allow = AGY_INSPECTION_COMMANDS.map(([command, args]) => agyRule(command + (args ? AGY_INSPECTION_ARGS : "")));
+  const deny = ["write_file(*)", "execute_url(*)", ...AGY_DENIED_COMMANDS.map(agyRule)];
+  (network ? allow : deny).push("read_url(*)");
+  return { agentMode: "", toolPermission: "request-review", permissions: { allow, deny } };
+}
+
+let agyQuotaCache, agyQuotaRequest;
+const agyPercent = (quota) => Number((quota.remaining * 100).toFixed(2)) + "%";
+function cachedAgyQuota() {
+  return agyQuotaCache?.until > Date.now() ? agyQuotaCache.quota : null;
+}
+function agyExec(args) {
+  return new Promise((resolve, reject) => {
+    if (!AGY_EXE) return reject(Error(AGY_MISSING));
+    execFile(AGY_EXE, args, { env: codexEnv(process.cwd()), windowsHide: true, timeout: 5000 }, (error, stdout) =>
+      error ? reject(error) : resolve(stdout));
+  });
+}
+function agyQuota() {
+  if (agyQuotaCache?.until > Date.now()) return Promise.resolve(agyQuotaCache.quota);
+  return agyQuotaRequest ??= agyExec(["usage", "--json"]).then(stdout => {
+    const bucket = JSON.parse(stdout).command?.data?.groups?.flatMap(group => group.buckets || [])
+      .find(bucket => bucket.id === "gemini-weekly");
+    if (!Number.isFinite(bucket?.remaining_fraction)) return null;
+    return { remaining: bucket.remaining_fraction, reset: bucket.reset_time };
+  }).catch(() => null).then(quota => {
+    agyQuotaCache = { quota, until: Date.now() + 60000 };
+    if (quota && clientReady) send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    return quota;
+  }).finally(() => { agyQuotaRequest = undefined; });
+}
 const CODEX_READ_ONLY_NOTE =
   "READ-ONLY TASK: do not create, modify or delete any files in the working directory and do not run state-changing commands. " +
   "Generating an image with your built-in image tool is still allowed when the task asks for one: leave it where the tool saved it and give its full path.";
@@ -915,10 +1003,12 @@ function pickAgent(args, agents) {
 
 function workersText() {
   const list = [...Object.entries(workers()), ...Object.entries(codexWorkers())];
-  if (!list.length) return "";
+  const agy = Object.values(workerSet().list).filter(w => w.runs === AGY_PROVIDER).map(w => workerLine(w, false));
+
+  if (!list.length && !agy.length) return "";
   return (
-    "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They run Claude Code itself, or the Codex CLI where marked:\n" +
-    list.map(([n, w]) => `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`).join("\n") +
+    "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n" +
+    [...agy, ...list.map(([n, w]) => `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`)].join("\n") +
     "\n\n"
   );
 }
@@ -927,6 +1017,8 @@ function workersText() {
 function resolveModel(args) {
   if (args.model) return String(args.model).replace(/#.*$/, "");
   if (args._w?.runs === "codex") return codexRef(args._w);
+  if (args._w?.runs === AGY_PROVIDER || agyWorker(args.agent) || (args.session && sessionRunner(args.session) === AGY_PROVIDER))
+    return agyRef(args._w || agyWorker(args.agent));
   const cx = args.agent && codexWorkers()[args.agent];
   if (cx) return codexRef(cx);
   const w = args.agent && workers()[args.agent];
@@ -954,6 +1046,18 @@ async function validate(args) {
   // a model named in the call is checked before anything is read from OpenCode
   if (args.model && offReason(args.model)) return switchedOff(args.model);
   const kind = kindOf(args);
+  const recorded = args.session && sessionRunner(args.session);
+  if (recorded && recorded !== kind) return `that session belongs to ${recorded}; continue it with the worker that started it`;
+  if (kind === AGY_PROVIDER) {
+    if (!AGY_EXE) return AGY_MISSING;
+    const w = args._w || agyWorker(args.agent);
+    if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
+    if (args.model && args.model !== agyRef() && !CODEX_MODEL.test(agyModel(args.model)))
+      return `"${args.model}" is not an Antigravity model name; pass antigravity/<model>`;
+    if (args.effort && !AGY_EFFORTS.includes(args.effort)) return `Antigravity effort levels are ${AGY_EFFORTS.join(", ")}`;
+    if (args.session && !CLAUDE_SESSION.test(args.session)) return "Antigravity sessions use conversation UUIDs; continue this session with the worker that started it";
+    return "";
+  }
   if (kind === "codex") {
     if (!CODEX_EXE) return "the Codex CLI (codex) was not found; set CODEX_EXE";
     const w = args._w || (args.agent ? codexWorkers()[args.agent] : null);
@@ -1025,6 +1129,7 @@ async function validate(args) {
 function workerModel(w) {
   if (w.runs === "claude") return `${CLAUDE_PROVIDER}/${w.model}`;
   if (w.runs === "codex") return codexRef(w);
+  if (w.runs === AGY_PROVIDER) return agyRef(w);
   if (w.model) return w.model;
   const a = catalog?.agents.find((x) => x.name === w.agent);
   return a ? a.model.replace(/#.*$|\s.*$/, "") : "";
@@ -1038,6 +1143,13 @@ function workerLine(w, isDefault) {
   } else if (w.runs === "codex") {
     facts.push(`Codex CLI${w.model ? ` on ${w.model}` : ""}`, "not the Claude plan", "can generate images");
     if (w.effort) facts.push(`effort ${w.effort}`);
+  } else if (w.runs === AGY_PROVIDER) {
+    facts.push(`Antigravity CLI${w.model ? ` on ${w.model}` : ""}`, "uses the Antigravity plan");
+    if (w.agent) facts.push(`agent ${w.agent}`);
+    if (w.effort) facts.push(`effort ${w.effort}`);
+    if (w.network) facts.push("read-only URL access");
+    const quota = cachedAgyQuota();
+    if (quota) facts.push(`weekly limit ${agyPercent(quota)} left`);
   } else {
     const ref = workerModel(w);
     const levels = ref ? findModel(ref)?.efforts || [] : [];
@@ -1057,7 +1169,7 @@ function workerLines() {
 // every effort level any worker's model has, in ladder order
 function workerEfforts() {
   const used = new Set();
-  for (const w of Object.values(workerSet().list)) for (const e of w.runs === "claude" ? CLAUDE_EFFORTS : w.runs === "codex" ? CODEX_EFFORTS : findModel(workerModel(w))?.efforts || []) used.add(e);
+  for (const w of Object.values(workerSet().list)) for (const e of w.runs === "claude" ? CLAUDE_EFFORTS : w.runs === "codex" ? CODEX_EFFORTS : w.runs === AGY_PROVIDER ? AGY_EFFORTS : findModel(workerModel(w))?.efforts || []) used.add(e);
   const levels = EFFORT_LADDER.filter((l) => used.has(l));
   return levels.length ? levels : FALLBACK_EFFORTS;
 }
@@ -1133,6 +1245,10 @@ function previousSession(session, exclude) {
   }
   return best;
 }
+function sessionRunner(session) {
+  const previous = previousSession(session);
+  return previous?.model ? runnerFromModel(previous.model) : "";
+}
 // Resolves a call to one worker and rewrites its arguments to what that worker runs. Returns an error text or "".
 // `worker` names it; a call written for an older version may name a worker with `agent`; a continued session goes
 // back to the worker that ran it; otherwise the default worker. Any other `agent` or `model` is refused: the list
@@ -1151,17 +1267,17 @@ function useWorker(a) {
   const w = list[name];
   if (!w) return `no worker is set up. ${offer}`;
   if (a.session) {
-    // a UUID is a Claude Code or a Codex session; which of the two, only the job that ran it can say
-    const kinds = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
-    const started = list[previousSession(a.session)?.worker]?.runs;
-    const was = CLAUDE_SESSION.test(String(a.session)) ? (started && started !== "opencode" ? started : w.runs === "codex" ? "codex" : "claude") : "opencode";
+    // A UUID alone cannot distinguish these CLIs. Prefer the recorded runner.
+    const kinds = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode" };
+    const was = sessionRunner(a.session) || (CLAUDE_SESSION.test(String(a.session))
+      ? w.runs === "opencode" ? "claude" : w.runs : "opencode");
     if (was !== w.runs)
       return `session ${a.session} is ${was === "opencode" ? "an" : "a"} ${kinds[was]} session and worker "${name}" runs ${kinds[w.runs]}; pass the worker that started it as \`worker\`. ${offer}`;
   }
   if (workerDeclinesEdits(w, a.allow_edits)) return `worker "${name}" is read-only; run it without allow_edits, or pick another worker. ${offer}`;
   a._w = w;
   a.agent = w.runs === "opencode" ? w.agent : undefined;
-  a.model = w.runs === "claude" ? `${CLAUDE_PROVIDER}/${w.model}` : w.runs === "codex" ? codexRef(w) : w.model || undefined;
+  a.model = w.runs === "opencode" ? w.model || undefined : workerModel(w);
   a.effort ||= w.effort || undefined;
   return "";
 }
@@ -1252,7 +1368,7 @@ const buildOpenTool = () => ({
       model: {
         type: "string",
         description:
-          `provider/id. Default: the agent's own model (${MODEL}#high for ${DEFAULT_AGENT}). claude-code/fable, opus, sonnet or haiku run Claude Code itself (efforts low-max; edit jobs in its auto permission mode).${CODEX_EXE ? " codex/<model> (codex/default: the one Codex is set to) runs the Codex CLI, which can also generate images." : ""}` +
+          `provider/id. Default: the agent's own model (${MODEL}#high for ${DEFAULT_AGENT}). claude-code/fable, opus, sonnet or haiku run Claude Code itself (efforts low-max; edit jobs in its auto permission mode).${CODEX_EXE ? " codex/<model> (codex/default: the one Codex is set to) runs the Codex CLI, which can also generate images." : ""}${AGY_EXE ? " antigravity/<model> runs the Antigravity CLI." : ""}` +
           modelsText(),
       },
       effort: {
@@ -2178,11 +2294,145 @@ async function withdrawOpenCodeMessages(state, svc) {
   return !openCodePending(state).length;
 }
 
+function cleanAgy(text) {
+  return str(text).replace(/^.*Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed\.[^\S\r\n]*(?:\r?\n|$)/gm, "");
+}
+
+function agyAutoWarning(text) {
+  return cleanAgy(text).split(/\r?\n/).find(line =>
+    /\bauto(?:[- ](?:mode|approval)|\b)/i.test(line) &&
+    /unavailable|not (?:available|supported|enabled|eligible)|unsupported|fall(?:s|ing)? back|requires|disabled|cannot/i.test(line));
+}
+
+function agyInput(child, state, acc, { readOnly, ended, abort }) {
+  const pending = [];
+  let closing = false;
+  let results = 0;
+  let resumes = 0;
+  let turnText = "";
+  const closeWhenSettled = () => {
+    if (!closing && results && !pending.length) {
+      closing = true;
+      child.stdin.end();
+    }
+  };
+  const write = async (text, id) => {
+    if (closing || ended() || !child.stdin.writable || child.exitCode !== null || child.signalCode !== null)
+      throw Error("Antigravity has stopped accepting input for this job.");
+    const message = { id, delivered: false };
+    pending.push(message);
+    const frame = { event: "user", message: { content: text } };
+    try {
+      await new Promise((resolve, reject) => child.stdin.write(JSON.stringify(frame) + "\n", error => error ? reject(error) : resolve()));
+    } catch (error) {
+      const index = pending.indexOf(message);
+      if (index !== -1) pending.splice(index, 1);
+      closeWhenSettled();
+      throw error;
+    }
+    if (id) {
+      (state.messages ??= []).push(message);
+      saveState(state);
+    }
+    return "queued; runs after the current turn";
+  };
+  const rejectAutoFallback = (warning) => {
+    if (readOnly || !warning || ended()) return;
+    acc.errors.push("Antigravity's auto mode is unavailable on this machine: " + warning);
+    void abort("failed", "Antigravity could not start in auto mode");
+  };
+  const onStep = (step) => {
+    if (step.step_type === "agent_response") {
+      turnText += str(step.text_delta);
+      acc.texts = [turnText];
+    }
+    if (step.step_type !== "tool") return;
+    const name = str(step.tool_name || step.tool_info?.name) || "tool";
+    const params = step.tool_info?.parameters;
+    const file = str(params?.Path || params?.FilePath || params?.TargetFile || params?.AbsolutePath || params?.path || params?.file_path);
+    const label = name === "run_command"
+      ? toolLabel(name, { command: cleanAgy(params?.CommandLine) }) : file ? name + " " + cleanAgy(file) : name;
+    state.lastTool = label;
+    if (step.state === "ACTIVE") {
+      if (!acc.flights.has(step.step_index)) acc.flights.set(step.step_index, { label, since: Date.now() });
+    } else {
+      acc.flights.delete(step.step_index);
+      acc.tools++;
+      if (step.state === "DONE" && file && /^(?:write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit)$/.test(name) && !state.files.includes(file))
+        state.files.push(file);
+    }
+  };
+  const onResult = (result) => {
+    const denied = Array.isArray(result.denied_actions) ? result.denied_actions : [];
+    if (!denied.length && ["WAITING", "RUNNING"].includes(result.status)) return;
+    results++;
+    const message = pending.shift();
+    if (message) message.delivered = true;
+    acc.flights.clear();
+    const answer = cleanAgy(result.response).trim();
+    if (answer) (acc.agyAnswers ??= []).push(answer);
+    if (result.usage) {
+      // Agy reports cumulative counters for the session, including resumed turns.
+      acc.tokens = Number(result.usage.total_tokens) || 0;
+      acc.reasoning = Number(result.usage.thinking_tokens) || 0;
+    }
+    turnText = "";
+    if (denied.length && readOnly) {
+      if (resumes < 3) {
+        resumes++;
+        const display = denied.map(item => cleanAgy(item?.display_name || item?.action)).filter(Boolean).join(", ") || "a tool";
+        void write("The bridge refused " + display + ": this is a READ-ONLY job; only inspection commands run and files cannot be changed. Do not retry refused actions. Continue the task without it and give your report.")
+          .catch(error => {
+            if (!ended()) acc.errors.push("Could not continue after a refused command: " + error.message);
+          });
+      } else {
+        (acc.agyAnswers ??= []).push("Antigravity stopped on refused commands.");
+      }
+    } else if (result.status !== "SUCCESS" || denied.length) {
+      const error = cleanAgy(result.error?.message || result.error) || (denied.length ? "Antigravity refused a tool in auto mode." : "Antigravity returned " + result.status);
+      acc.errors.push(error);
+      if (pending.length) void abort("failed", "Antigravity reported an error");
+    }
+    saveState(state);
+    closeWhenSettled();
+  };
+  return {
+    start: write,
+    send: write,
+    onFrame(event) {
+      if (ended()) return;
+      const body = event[event.event] || event;
+      const session = body.conversation_id || event.conversation_id;
+      if (CLAUDE_SESSION.test(String(session || ""))) state.session = session;
+      if (event.event === "init") {
+        const warning = [body.warning, body.message, ...(Array.isArray(body.warnings) ? body.warnings : [])].map(str).join("\n");
+        rejectAutoFallback(agyAutoWarning(warning));
+      }
+      if (event.event === "step_update") onStep(body);
+      if (event.event === "result") onResult(body);
+    },
+    onStderr(text) { rejectAutoFallback(agyAutoWarning(text)); },
+    close(code) {
+      if (/authentication required/i.test([acc.stderr, ...acc.errors].join("\n"))) acc.errors.push(AGY_SIGN_IN);
+      if (code !== 0 && !acc.stderr.trim() && acc.errors.length === 0) acc.errors.push("Antigravity exited without an error message.");
+      if ((!results || pending.length) && !acc.errors.length)
+        acc.errors.push("Antigravity closed before reporting a result for all turns.");
+    },
+  };
+}
+
 async function runAgent(job, args) {
   let lease, selectedAgent;
   try {
     let checkSession=false;
-    const viaOpencode = kindOf(args) === "opencode";
+    const kind = kindOf(args);
+    const viaOpencode = kind === "opencode";
+    if (kind === AGY_PROVIDER) {
+      const quota = await agyQuota();
+      if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
+      if (quota?.remaining < 0.03) return finish(job, "failed",
+        `Antigravity's weekly limit is used up (${agyPercent(quota)} left, resets ${quota.reset || "at the next weekly reset"})`);
+    }
     if (args.session && viaOpencode) {
       const earlier = previousSession(args.session,job.state.id);
       // Before 3.4 even --standalone used the personal DB.
@@ -2254,11 +2504,12 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     const s = job.state;
     const kind = kindOf({ model, session, agent, _w });
     const codex = kind === "codex";
-    // `claude` below: the job is a CLI's own process (Claude Code or Codex), with no OpenCode service behind it
+    const agy = kind === AGY_PROVIDER;
+    // `claude` below means a CLI process without an OpenCode service.
     const claude = kind !== "opencode";
-    const worker = !claude ? null : _w || (agent ? (codex ? codexWorkers() : workers())[agent] : null);
+    const worker = !claude ? null : _w || (agy ? agyWorker(agent) : agent ? (codex ? codexWorkers() : workers())[agent] : null);
     if (worker) {
-      model ||= codex ? codexRef(worker) : `${CLAUDE_PROVIDER}/${worker.model}`;
+      model ||= agy ? agyRef(worker) : codex ? codexRef(worker) : `${CLAUDE_PROVIDER}/${worker.model}`;
       effort ||= worker.effort;
       allow_edits = allow_edits && !worker.readOnly;
     }
@@ -2300,6 +2551,20 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       if (allow_edits) prompt = `${CODEX_SANDBOX_NOTE}\n\n${prompt}`;
       if (others.length) prompt = `${prompt}\n\nFiles to read first:\n${others.join("\n")}`;
       codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer };
+    } else if (agy) {
+      exe = AGY_EXE;
+      args = ["--input-format", "stream-json", "--output-format", "stream-json"];
+      if (allow_edits) args.push("--mode", "auto");
+      else args.push("--settings", JSON.stringify(agyReadOnlySettings(worker?.network)));
+      const selectedModel = agyModel(model);
+      if (selectedModel) args.push("--model", selectedModel);
+      if (effort) args.push("--effort", effort);
+      if (worker?.agent) args.push("--agent", worker.agent);
+      if (session) args.push("--conversation", session);
+      args.push("--print=");
+      if (worker?.instructions) prompt = worker.instructions + "\n\n" + prompt;
+      if (allow_edits) prompt = AGY_SANDBOX_NOTE + "\n\n" + prompt;
+      if (files.length) prompt += "\n\nFiles to read first:\n" + files.join("\n");
     } else if (claude) {
       exe = CLAUDE_EXE;
       args = claudeArgs({ allow_edits, model, effort, session, instructions: worker?.instructions });
@@ -2327,7 +2592,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       };
       args = ocArgs(session, files);
     }
-    const cli = codex ? "codex" : kind === "claude" ? "claude" : "opencode";
+    const cli = agy ? "agy" : kind;
     const stdinFor = (text) => (allow_edits ? text : `${codex ? CODEX_READ_ONLY_NOTE : READ_ONLY_NOTE}\n\n${text}`);
     const take = codex ? absorbCodex : claude ? absorbClaude : absorb;
 
@@ -2366,7 +2631,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         cwd,
         // OpenCode takes its working folder from PWD when set, and an inherited PWD is this server's folder.
         // The mark tells a copy of this bridge started under the worker what it is (see `workerAbove`).
-        env: { ...(codex ? { ...codexEnv(cwd, codexTemp), ...netEnv } : claude ? claudeEnv(cwd) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
+        env: { ...(codex ? { ...codexEnv(cwd, codexTemp), ...netEnv } : agy ? codexEnv(cwd) : claude ? claudeEnv(cwd) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",
@@ -2449,6 +2714,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       });
     }) : null;
     if (codexServer) job.sendMessage = (text, id) => codexServer.steer(stdinFor(text), id);
+    const agyStream = agy ? agyInput(child, s, acc, { readOnly: !allow_edits, ended: () => ended, abort: (...args) => end(...args) }) : null;
+    if (agyStream) job.sendMessage = (text, id) => agyStream.send(stdinFor(text), id);
     let ocSessionReady = false;
     let checkingMessages;
     const admissions = new Set();
@@ -2534,6 +2801,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       await cleanupTemp();
       log.end();
       s.inFlight = null;
+      if (agy) acc.stderr = cleanAgy(acc.stderr);
       const done =(note) => resolve(finish(job, status, summary(job, acc, status, reason, note)));
       // `opencode run` is a client of OpenCode's background service: the session and its tools (a build) run
       // there, so killing the client is not enough. Ask the service to interrupt the session, and report the outcome.
@@ -2675,6 +2943,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         try {
           const event = JSON.parse(line);
           if (codexServer) codexServer.onFrame(event);
+          else if (agyStream) agyStream.onFrame(event);
           else take(job, acc, event);
           claudeStream?.onFrame(event);
           if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
@@ -2688,10 +2957,14 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     });
     child.stderr.on("data", (d) => {
       acc.stderr = (acc.stderr + d).slice(-4000);
+      if (agyStream) {
+        agyStream.onStderr(acc.stderr);
+        dirty = true;
+      }
       mark();
     });
     child.on("error", (e) => {
-      acc.errors.push(`spawn failed: ${e.message}`);
+      acc.errors.push(agy && e.code === "ENOENT" ? AGY_MISSING : `spawn failed: ${e.message}`);
       end("failed", `could not start ${cli} (${exe})`);
     });
     child.on("close", async (code) => {
@@ -2714,13 +2987,19 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         try {
           const event = JSON.parse(pending);
           if (codexServer) codexServer.onFrame(event);
+          else if (agyStream) agyStream.onFrame(event);
           else take(job, acc, event);
           claudeStream?.onFrame(event);
         } catch {
           // ignore
         }
       }
-      const text = clean(acc.claudeAnswers?.join("\n\n## Follow-up answer\n\n") ?? acc.final ?? acc.texts.join("\n\n"));
+      if (agyStream) {
+        acc.stderr = cleanAgy(acc.stderr);
+        agyStream.close(code);
+      }
+      const answers = agy ? acc.agyAnswers || [] : acc.claudeAnswers;
+      const text = clean(answers?.join("\n\n## Follow-up answer\n\n") ?? acc.final ?? acc.texts.join("\n\n"));
       if (acc.claudeError) acc.errors.push(acc.claudeError);
       if (claudeStream?.unsettled()) acc.errors.push("Claude Code closed before reporting a result for all follow-up messages.");
       if (codexServer && !codexServer.completed() && !acc.errors.length)
@@ -2747,7 +3026,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         (images.length ? `images generated (open one with the Read tool to see it):\n${images.join("\n")}\n` : "") +
         (s.session
           ? `session: ${s.session} (pass as \`session\` to continue this conversation) · ` +
-            (codex ? `${acc.tokens || 0} tok · reasoning ${acc.reasoning} tok\n` : `cost $${acc.cost.toFixed(4)}${claude ? "" : ` · reasoning ${acc.reasoning} tok`}\n`)
+            (codex || agy ? `${acc.tokens || 0} tok · reasoning ${acc.reasoning} tok\n` : `cost $${acc.cost.toFixed(4)}${claude ? "" : ` · reasoning ${acc.reasoning} tok`}\n`)
           : "") +
         `stats: ${stats(job, acc)}` +
         (s.resumed ? `\nnote: ${s.note}` : "") + (s.profileNote && !s.previousConfig ? `\nworker service: ${s.profileNote}` : "");
@@ -2772,6 +3051,13 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         if (ended || child.exitCode !== null) return;
         acc.errors.push(`could not start the Codex turn: ${e.message}`);
         void end("failed", "could not start the Codex turn");
+      });
+      return;
+    }
+    if (agyStream) {
+      void agyStream.start(text).catch(error => {
+        // Early exits often close stdin before the useful result and stderr arrive.
+        acc.errors.push("Could not send the Antigravity prompt: " + error.message);
       });
       return;
     }
@@ -3260,6 +3546,11 @@ function noteClient(method, params) {
 export async function workerChoices(kind) {
   if (kind === "claude") return { models: CLAUDE_MODELS.map((m) => ({ id: m.id, efforts: m.efforts })) };
   if (kind === "codex") return { exe: CODEX_EXE, env: codexEnv(process.cwd()) };
+  if (kind === AGY_PROVIDER) {
+    const stdout = await agyExec(["models"]);
+    return { models: stdout.split(/\r?\n/).map(line => line.split("\t")).filter(([id, label]) => CODEX_MODEL.test(id) && label)
+      .map(([id, note]) => ({ id, note, efforts: AGY_EFFORTS })) };
+  }
   const migration = profile.unmigrated();
   if (migration) throw Error(migration);
   const { agents, models } = await fetchCatalog();

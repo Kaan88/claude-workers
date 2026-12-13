@@ -2,6 +2,7 @@
 // Part 1 checks the rules that need no process (queue places, idle limits, the result line).
 // Part 2 drives the real server over MCP stdio against test/fake-opencode.mjs, so no model is called.
 import assert from "node:assert/strict";
+import { commandPermission } from "./fake-agy.mjs";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ancestors, birth, processDescendants } from "../process-identity.mjs";
@@ -871,6 +872,157 @@ await test("list names this session's ended jobs whose reply nobody collected", 
   assert.ok(!(await listed.call("list")).text.includes("NOT collected"));
 });
 listed.stop();
+
+// ---- Antigravity stream-json ----
+
+const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
+try { linkSync(process.execPath, agyExe); } catch { copyFileSync(process.execPath, agyExe); }
+
+async function withAgy(name, env, run) {
+  const dir = join(root, "agy-" + name);
+  mkdirSync(dir);
+  const file = join(dir, "workers.json");
+  writeFileSync(file, JSON.stringify({ default: "agy", workers: {
+    agy: { runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "none", agent: "reviewer", instructions: "Report findings first." },
+    agyro: { runs: "antigravity", readOnly: true, network: true },
+    cc: { runs: "claude" }, cx: { runs: "codex" }, flash: { runs: "opencode", agent: "deepseek-flash" },
+  } }));
+  const srv = new Server("agy-state-" + name, {
+    NODE_OPTIONS: "--import " + pathToFileURL(join(here, "fake-agy.mjs")).href,
+    FAKE_DIR: dir, WORKERS_FILE: file, WORKERS_ALLOW_ANY: "", WORKERS_HOME: dir,
+    AGY_EXE: agyExe, FAKE_AGY_NODE: agyExe, FAKE_KEEP: "kept",
+    CLAUDE_CODE_TEST_SECRET: "fake", ANTHROPIC_API_KEY: "fake", WORKERS_PROVIDER_TEST: "fake",
+    OPENCODE_SERVER_PASSWORD: "fake", OPENCODE_PASSWORD: "fake", ...env,
+  });
+  const calls = () => readFileSync(join(dir, "agy.log"), "utf8").trim().split("\n").map(JSON.parse);
+  try {
+    await srv.start();
+    await run(srv, calls);
+  } finally { srv.stop(); }
+}
+
+await test("Antigravity read-only rules match whole inspection commands and explicitly deny writes", () => {
+  const settings = bridge.agyReadOnlySettings(false);
+  for (const cmd of ["git log --oneline -5", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
+    assert.equal(commandPermission(settings, cmd), "allow", cmd);
+  for (const cmd of ["echo hi > a", "Remove-Item a", "git commit -m x", "git diff --output=x", "cargo build",
+    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x"])
+    assert.equal(commandPermission(settings, cmd), "deny", cmd);
+  for (const cmd of ["unlisted-tool", "rg foo; rm a", "git status\nrm a", "rg $(whoami)", "rg foo | cat"])
+    assert.equal(commandPermission(settings, cmd), "ask", cmd);
+});
+
+await test("Antigravity chooses CLI flags, reports usage and edits, cleans display text, and scrubs the environment", () => withAgy("settings", {}, async (srv, calls) => {
+  const job = await srv.run({ prompt: "FAKE:write FAKE:noise", worker: "agy", allow_edits: true, files: ["README.md"] });
+  const final = await srv.result(job);
+  assert.equal(final.isError, false, final.text);
+  assert.match(final.text, /^PONG\n/);
+  assert.match(final.text, /110 tok · reasoning 5 tok/);
+  assert.doesNotMatch(final.text, /InitializeDefaultDrives/);
+  const state = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, job + ".json"), "utf8"));
+  assert.deepEqual(state.files, ["test.txt"]);
+  assert.equal(state.lastTool, 'run_command "git status --short"');
+  assert.match(readFileSync(state.log, "utf8"), /InitializeDefaultDrives/);
+  const ro = await srv.run({ prompt: "FAKE:write", worker: "agyro" });
+  assert.match((await srv.result(ro)).text, /^PONG/);
+  const [usage, edit, editFrame, read, readFrame] = calls();
+  assert.deepEqual(usage.args, ["usage", "--json"]);
+  assert.deepEqual(edit.args, ["--input-format", "stream-json", "--output-format", "stream-json", "--mode", "auto",
+    "--model", "gemini-4-hydrogen-high", "--effort", "none", "--agent", "reviewer", "--print="]);
+  assert.match(editFrame.frame.message.content, /^SANDBOX:.*Never move or redirect build folders\.\n\nReport findings first\.[\s\S]*Files to read first:\n.*README.md$/);
+  assert.deepEqual(JSON.parse(read.args[read.args.indexOf("--settings") + 1]), bridge.agyReadOnlySettings(true));
+  assert.ok(!read.args.includes("--mode"));
+  assert.match(readFrame.frame.message.content, /^READ-ONLY TASK/);
+  const readState = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, ro + ".json"), "utf8"));
+  assert.deepEqual(readState.files, []);
+  assert.match(readFileSync(readState.log, "utf8"), /"state":"ERROR".*"tool_name":"write_file"/);
+  for (const call of [usage, edit, read]) assert.deepEqual(call.env, ["FAKE_KEEP"]);
+  assert.match((await srv.call("list")).text, /weekly limit 83\.6% left/);
+  const listed = await srv.rpc("tools/list");
+  assert.match(JSON.stringify(listed.result), /weekly limit 83\.6% left/);
+}));
+
+await test("Antigravity continues a read-only turn after soft denial up to three times", () => withAgy("deny", {}, async (srv, calls) => {
+  const first = await srv.result(await srv.run({ prompt: "FAKE:soft-deny", worker: "agy" }));
+  assert.equal(first.isError, false, first.text);
+  assert.match(first.text, /^Continued after refusal/);
+  const final = await srv.result(await srv.run({ prompt: "FAKE:repeat-deny", worker: "agy" }));
+  assert.equal(final.isError, false, final.text);
+  assert.match(final.text, /stopped on refused commands/);
+  const resumes = calls().filter(row => row.frame?.message.content.startsWith("The bridge refused Bash"));
+  assert.equal(resumes.length, 4);
+  assert.equal(new Set(resumes.map(row => row.session)).size, 2);
+}));
+
+await test("Antigravity queues steering and resumes the conversation UUID, rejecting another runner", () => withAgy("steer", {}, async (srv, calls) => {
+  const job = await srv.run({ prompt: "FAKE:steer FAKE:answer first", worker: "agy" });
+  await until("Antigravity tool call", async () => /run_command/.test((await srv.call("result", { job, wait_seconds: 0 })).text));
+  assert.match((await srv.call("message", { job, text: "FAKE:answer second" })).text, /queued; runs after the current turn/);
+  assert.match((await srv.call("message", { job, text: "FAKE:answer third" })).text, /queued; runs after the current turn/);
+  const final = await srv.result(job);
+  assert.match(final.text, /^first\n\n## Follow-up answer\n\nsecond\n\n## Follow-up answer\n\nthird/);
+  assert.match(final.text, /330 tok/);
+  const session = /session: ([\da-f-]{36})/.exec(final.text)[1];
+  const retired = await srv.result(await srv.run({ prompt: "FAKE:answer resumed", session }));
+  assert.match(retired.text, /^resumed/);
+  assert.match(retired.text, new RegExp(session));
+  assert.ok(calls().some(row => row.args?.includes("--conversation") && row.args.includes(session)));
+  for (const worker of ["cc", "cx", "flash"]) {
+    const refused = await srv.call("run", { prompt: "continue", worker, session });
+    assert.equal(refused.isError, true, refused.text);
+    assert.match(refused.text, /Antigravity session/);
+  }
+}));
+
+await test("Antigravity maps reported errors, nonzero exit, authentication, and auto fallback", async () => {
+  await withAgy("errors", {}, async srv => {
+    for (const [prompt, message] of [["FAKE:error", /unknown model in fake/], ["FAKE:exit", /fake Antigravity CLI error/]]) {
+      const result = await srv.result(await srv.run({ prompt }));
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, message);
+    }
+    for (const [args, message] of [
+      [{ worker: "agy", effort: "ultra" }, /Antigravity effort levels/],
+      [{ worker: "agy", session: "ses_fake1" }, /OpenCode session/],
+      [{ worker: "agyro", allow_edits: true }, /read-only/],
+    ]) {
+      const result = await srv.call("run", { prompt: "bad", ...args });
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, message);
+    }
+  });
+  await withAgy("auth", { FAKE_AGY_AUTH: "1" }, async srv => {
+    const result = await srv.result(await srv.run({ prompt: "sign in" }));
+    assert.match(result.text, /run agy once in a terminal to sign in/);
+  });
+  for (const source of ["stderr", "init"]) await withAgy("auto-" + source, { FAKE_AGY_AUTO: source }, async srv => {
+    const result = await srv.result(await srv.run({ prompt: "edit", allow_edits: true }));
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /Antigravity's auto mode is unavailable on this machine/);
+  });
+  await withAgy("missing", { AGY_EXE: join(root, "missing-agy") }, async srv => {
+    const result = await srv.call("run", { prompt: "missing" });
+    assert.match(result.text, /the Antigravity CLI \(agy\) was not found; set AGY_EXE/);
+  });
+});
+
+await test("Antigravity caches its weekly quota across jobs and refuses below 3%", () =>
+  withAgy("quota", { FAKE_AGY_REMAINING: "0.02" }, async (srv, calls) => {
+    for (let n = 0; n < 2; n++) {
+      const result = await srv.result(await srv.run({ prompt: "quota" }));
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, /Antigravity's weekly limit is used up \(2% left, resets 2099-12-20T22:14:19Z\)/);
+    }
+    assert.deepEqual(calls().map(row => row.args), [["usage", "--json"]]);
+  }));
+
+await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {
+  const bad = await srv.call("run", { prompt: "bad", model: "antigravity/bad/model" });
+  assert.match(bad.text, /is not an Antigravity model name/);
+  const result = await srv.result(await srv.run({ prompt: "model", model: "antigravity/gemini-4-hydrogen-high" }));
+  assert.match(result.text, /^PONG/);
+  assert.ok(calls().some(row => row.args?.includes("gemini-4-hydrogen-high")));
+}));
 
 // ---- a worker that runs the Codex CLI, against the fake codex ----
 

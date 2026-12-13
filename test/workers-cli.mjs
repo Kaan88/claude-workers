@@ -17,7 +17,7 @@ writeFileSync(tty, 'if (process.argv[1]?.endsWith("workers.mjs")) {\n' +
   '  Object.defineProperty(process.stdin, "isTTY", { value: true });\n' +
   '  Object.defineProperty(process.stdout, "isTTY", { value: true });\n}\n');
 const exe = {};
-for (const name of ["opencode", "codex"]) {
+for (const name of ["opencode", "codex", "agy"]) {
   exe[name] = join(root, name + (process.platform === "win32" ? ".exe" : ""));
   try { linkSync(process.execPath, exe[name]); } catch { copyFileSync(process.execPath, exe[name]); }
 }
@@ -37,7 +37,8 @@ function profile() {
     WORKERS_ALLOW_ANY: "", WORKERS_INSIDE_WORKER: "", WORKERS_CLAUDE: "0", WORKERS_CODEX: "",
     OPENCODE_EXE: exe.opencode, CODEX_EXE: exe.codex, OPENCODE_CONFIG_DIR: join(home, "opencode"),
     OPENCODE_SERVICE_FILE: join(home, "no-service.json"), WORKERS_ADD_WORKER: "",
-    NODE_OPTIONS: "--import " + fixture.href, FAKE_DIR: fake,
+    NODE_OPTIONS: "--import " + fixture.href + " --import " + new URL("./fake-agy.mjs", import.meta.url).href, FAKE_DIR: fake,
+    AGY_EXE: exe.agy, FAKE_AGY_NODE: exe.agy,
   };
   delete env.OPENCODE_DB;
   delete env.WORKERS_OPENCODE_CONFIG_DIR;
@@ -105,6 +106,20 @@ test("list, add, default and remove preserve caller-owned data and serialize con
   await p.cli("remove", "local-codex");
   assert.ok(!Object.hasOwn(p.read(), "default"));
   assert.match(await p.cli("list"), /model-gateway-review \(default\)/);
+});
+
+test("Antigravity add, list and read-only test use the selected worker", async () => {
+  const p = profile();
+  await p.cli("add", "agy-review", "--runs", "antigravity", "--model", "gemini-4-hydrogen-high", "--effort", "none",
+    "--agent", "reviewer", "--instructions", "Be brief.", "--network", "--read-only");
+  assert.deepEqual(p.read().workers["agy-review"], {
+    runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "none", agent: "reviewer",
+    instructions: "Be brief.", network: true, readOnly: true,
+  });
+  assert.match(await p.cli("list"), /agy-review.*Antigravity CLI.*gemini-4-hydrogen-high/);
+  assert.match(await p.cli("test", "agy-review"), /uses Antigravity plan quota\.[\s\S]*answered PONG/);
+  await assert.rejects(p.cli("add", "bad", "--runs", "antigravity", "--effort", "ultra"), { stderr: /Invalid effort/ });
+  await assert.rejects(p.cli("add", "bad", "--runs", "antigravity", "--agent=--auto"), { stderr: /Invalid agent/ });
 });
 
 test("invalid definitions and malformed files leave the saved configuration alone", async () => {

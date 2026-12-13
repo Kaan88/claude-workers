@@ -10,6 +10,7 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 - **Claude Code and Node.js 18 or newer** run the bridge.
 - **OpenCode** runs workers that use OpenCode agents.
 - **Codex CLI** runs GPT workers using your Codex sign-in.
+- **Antigravity CLI (`agy`)** runs Gemini workers using your Antigravity plan.
 - **Claude Code accounts** supply the logins or subscriptions for Claude workers. Use your existing login or configure another account.
 - **Gateway (optional, Linux server).** [Install model-gateway](gateway/README.md#install-on-linux) to serve Claude Code and Codex models to OpenCode and other clients.
 

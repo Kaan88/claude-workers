@@ -56,15 +56,15 @@ The app and CLI use a lock beside the actual workers file, including when openin
 
 | Field | What the bridge reads |
 |---|---|
-| `runs` | Required. `"opencode"`, `"claude"`, or `"codex"`. |
-| `agent` | Required for OpenCode. The exact OpenCode agent ID, including a hidden agent if configured. The agent supplies the prompt and permissions. |
-| `model` | For OpenCode, an optional `provider/id` overriding the agent’s model. The loader strips a `#` suffix here. Set `effort` separately. For Claude Code, `fable`, `opus`, `sonnet`, or `haiku`. Missing or unrecognized aliases become `sonnet`. For Codex, use the bare model ID, or omit it to use the configured Codex model. |
-| `effort` | Default reasoning level. OpenCode accepts the selected model’s advertised variants. Claude Code recognizes `low`, `medium`, `high`, `xhigh`, and `max`. Codex also recognizes `ultra`. The selected CLI and model must support the level. Omit it to use the backend’s default. A supported per-job effort can override it. |
+| `runs` | Required. `"opencode"`, `"claude"`, `"codex"`, or `"antigravity"`. |
+| `agent` | Required for OpenCode. The exact OpenCode agent ID, including a hidden agent if configured. The agent supplies the prompt and permissions. For Antigravity, optionally name an agent from the project’s `.agents/agents` or `~/.gemini/config/agents`. |
+| `model` | For OpenCode, an optional `provider/id` overriding the agent’s model. The loader strips a `#` suffix here. Set `effort` separately. For Claude Code, `fable`, `opus`, `sonnet`, or `haiku`. Missing or unrecognized aliases become `sonnet`. For Codex, use the bare model ID, or omit it to use the configured Codex model. For Antigravity, use an ID from `agy models` or omit it to use its default. |
+| `effort` | Default reasoning level. OpenCode accepts the selected model’s advertised variants. Claude Code recognizes `low`, `medium`, `high`, `xhigh`, and `max`. Codex also recognizes `ultra`. Antigravity recognizes `none`, `low`, `medium`, `high`, `xhigh`, and `max`. The selected CLI and model must support the level. Omit it to use the backend’s default. A supported per-job effort can override it. |
 | `readOnly` | `true` makes the bridge refuse edit jobs for this worker. Leave it out to allow both read-only and edit jobs as requested by the caller. An OpenCode agent needs global edit and shell rules that ask or deny for the bridge to run it on a read-only job. The inspection presets allow common shell commands and block others in read-only jobs, and allowed tests and checks can still write build output. |
 | `disabled` | `true` keeps the entry in the file and excludes it from the bridge’s active list. |
 | `description` | Text to help Claude choose the worker. The bridge reads up to 200 characters. |
-| `instructions` | Claude Code appends this text to its system prompt. Codex puts it before the task prompt when starting a new session. OpenCode uses the agent’s own instructions. |
-| `network` | Codex only. `true` enables network access for jobs requested as read-only. See the caveat below. |
+| `instructions` | Claude Code appends this text to its system prompt. Codex puts it before the task prompt when starting a new session. Antigravity adds it before the task. OpenCode uses the agent’s own instructions. |
+| `network` | For Codex, `true` enables network access in read-only jobs. See the caveat below. For Antigravity, `true` allows the read URL tool in read-only jobs. |
 
 ### Codex network and GitHub access
 
@@ -127,6 +127,19 @@ GPT model, use the model ID shown by the picker for your account.
   }
 }
 ```
+
+### Antigravity CLI
+
+Run `agy` in a terminal to sign in. The CLI shares sign-in with the Antigravity desktop app.
+On Windows, the installer makes `agy.exe` available on PATH. The bridge also checks
+`%LOCALAPPDATA%\agy\bin\agy.exe`. Set `AGY_EXE` to use a specific executable.
+
+```sh
+node workers.mjs add agy-review --runs antigravity --model gemini-4-hydrogen-high --effort high --agent reviewer --read-only
+node workers.mjs test agy-review
+```
+
+The test asks for `PONG` and uses Antigravity plan quota.
 
 ### A model-gateway model through OpenCode
 
