@@ -205,6 +205,8 @@ const AGY_DENIED_COMMANDS = [
   "(?:npm|pnpm|yarn)\\s+(?:install|i|add|remove|uninstall|update|publish|run)(?:\\s.*)?",
   "cargo\\s+(?:build|run|install|uninstall|clean|fix|update|add|remove|publish|new|init|fmt)(?:\\s.*)?",
   ".*\\s--(?:output|pre|target-dir)(?:[=\\s].*)?",
+  // git grep -O<cmd> / --open-files-in-pager runs a program. Rules are case-insensitive, so -o goes too.
+  "git\\s+grep(?:\\s.*)?\\s(?:-[A-Za-z0-9]*o|--op).*",
 ];
 // RE2 has no lookahead. Cover branch arguments other than the inspection form
 // by matching every possible first differing character, or a proper prefix.
@@ -224,7 +226,7 @@ let agyQuotaUntil = 0, agyQuotaRequest;
 function agyExec(args) {
   return new Promise((resolve, reject) => {
     if (!AGY_EXE) return reject(Error(AGY_MISSING));
-    execFile(AGY_EXE, args, { env: codexEnv(process.cwd()), windowsHide: true, timeout: 5000 }, (error, stdout) =>
+    execFile(AGY_EXE, args, { env: codexEnv(process.cwd()), windowsHide: true, timeout: 20000 }, (error, stdout) =>
       error ? reject(error) : resolve(stdout));
   });
 }

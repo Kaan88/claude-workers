@@ -903,10 +903,11 @@ async function withAgy(name, env, run) {
 
 await test("Antigravity read-only rules match whole inspection commands and explicitly deny writes", () => {
   const settings = bridge.agyReadOnlySettings(false);
-  for (const cmd of ["git log --oneline -5", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
+  for (const cmd of ["git log --oneline -5", "git grep -n foo", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
     assert.equal(commandPermission(settings, cmd), "allow", cmd);
   for (const cmd of ["echo hi > a", "Remove-Item a", "git commit -m x", "git diff --output=x", "cargo build",
-    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x"])
+    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x",
+    "git grep -Ocalc foo", "git grep -nO calc foo", "git grep --open-files-in-pager=calc foo", "git grep --open calc foo"])
     assert.equal(commandPermission(settings, cmd), "deny", cmd);
   for (const cmd of ["unlisted-tool", "rg foo; rm a", "git status\nrm a", "rg $(whoami)", "rg foo | cat"])
     assert.equal(commandPermission(settings, cmd), "ask", cmd);
