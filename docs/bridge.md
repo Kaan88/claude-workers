@@ -356,8 +356,20 @@ file edits, shell redirection, common mutating commands, output flags, and URL e
 Set `network: true` to permit URL reads. If an unlisted command ends the turn because headless mode
 cannot ask for permission, the bridge prompts the same conversation to continue, up to three times.
 
-The bridge checks `agy usage --json` before a job, caches the reading for 60 seconds, and shows the
-weekly percentage in the worker description when known. It refuses new jobs below 3% remaining.
+The bridge checks `agy usage --json` before a job and shares the reading among jobs for 60 seconds.
+
+## Plan quota
+
+Codex and Claude Code report quota in their job streams. The bridge stores the latest readings per
+plan in `quota.json` in its job state directory (`WORKERS_STATE_DIR`). Each reading has a timestamp
+and the remaining quota and reset time for each reported window. Worker descriptions in `list`
+and the Windows Workers page show the tightest current window. OpenCode workers have no quota
+reading. Claude Code may only emit readings near its limits, and expired readings are ignored.
+
+New jobs are refused when a known window is below the reserve or the plan reports a rejection.
+The default reserve is 5%. Set `"quotaReserve": 10` at the top level of `workers.json` to keep
+10% in reserve, or `"quotaReserve": 0` to turn refusals off. This check applies only when starting
+jobs. The bridge keeps quota figures and timestamps without account identifiers.
 
 ## A worker does not hand work on
 

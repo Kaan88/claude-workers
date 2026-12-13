@@ -14,6 +14,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
+import { antigravityQuota, claudeQuota, codexQuota, quotaStore, quotaText, tightestQuota } from "./quota.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
@@ -219,11 +220,7 @@ export function agyReadOnlySettings(network) {
   return { agentMode: "", toolPermission: "request-review", permissions: { allow, deny } };
 }
 
-let agyQuotaCache, agyQuotaRequest;
-const agyPercent = (quota) => Number((quota.remaining * 100).toFixed(2)) + "%";
-function cachedAgyQuota() {
-  return agyQuotaCache?.until > Date.now() ? agyQuotaCache.quota : null;
-}
+let agyQuotaUntil = 0, agyQuotaRequest;
 function agyExec(args) {
   return new Promise((resolve, reject) => {
     if (!AGY_EXE) return reject(Error(AGY_MISSING));
@@ -232,17 +229,17 @@ function agyExec(args) {
   });
 }
 function agyQuota() {
-  if (agyQuotaCache?.until > Date.now()) return Promise.resolve(agyQuotaCache.quota);
-  return agyQuotaRequest ??= agyExec(["usage", "--json"]).then(stdout => {
-    const bucket = JSON.parse(stdout).command?.data?.groups?.flatMap(group => group.buckets || [])
-      .find(bucket => bucket.id === "gemini-weekly");
-    if (!Number.isFinite(bucket?.remaining_fraction)) return null;
-    return { remaining: bucket.remaining_fraction, reset: bucket.reset_time };
-  }).catch(() => null).then(quota => {
-    agyQuotaCache = { quota, until: Date.now() + 60000 };
-    if (quota && clientReady) send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
-    return quota;
-  }).finally(() => { agyQuotaRequest = undefined; });
+  const now = Date.now();
+  if (agyQuotaUntil > now) return;
+  const readAt = quotas.read().antigravity?.readAt;
+  if (readAt <= now && now - readAt < 60000) return;
+  return agyQuotaRequest ??= agyExec(["usage", "--json"])
+    .then(stdout => quotas.record(antigravityQuota(JSON.parse(stdout))))
+    .catch(() => {})
+    .finally(() => {
+      agyQuotaUntil = Date.now() + 60000;
+      agyQuotaRequest = undefined;
+    });
 }
 const CODEX_READ_ONLY_NOTE =
   "READ-ONLY TASK: do not create, modify or delete any files in the working directory and do not run state-changing commands. " +
@@ -383,6 +380,8 @@ function stateDir() {
   return dir;
 }
 const STATE_DIR = stateDir();
+const QUOTA_FILE = join(STATE_DIR, "quota.json");
+const quotas = quotaStore(QUOTA_FILE);
 const CODEX_TEMP_DIR = resolve(STATE_DIR, "codex-tmp");
 // Other job files use this retention period at startup. Lost state records expire separately.
 const KEEP_DAYS = Number(process.env.WORKERS_KEEP_DAYS ?? 3);
@@ -1003,12 +1002,13 @@ function pickAgent(args, agents) {
 
 function workersText() {
   const list = [...Object.entries(workers()), ...Object.entries(codexWorkers())];
-  const agy = Object.values(workerSet().list).filter(w => w.runs === AGY_PROVIDER).map(w => workerLine(w, false));
+  const readings = quotas.read();
+  const agy = Object.values(workerSet().list).filter(w => w.runs === AGY_PROVIDER).map(w => workerLine(w, false, readings));
 
   if (!list.length && !agy.length) return "";
   return (
     "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n" +
-    [...agy, ...list.map(([n, w]) => `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`)].join("\n") +
+    [...agy, ...list.map(([n, w]) => `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""}${workerQuotaFact(readings, w.runs)})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`)].join("\n") +
     "\n\n"
   );
 }
@@ -1123,6 +1123,30 @@ async function validate(args) {
   return err;
 }
 
+function workerQuotaFact(readings, runner) {
+  const quota = tightestQuota(readings, runner);
+  return quota ? ", " + quotaText(quota) : "";
+}
+
+function quotaProblem(runner, allowEdits) {
+  const { list, quotaReserve } = workerSet();
+  if (!quotaReserve || runner === "opencode") return "";
+  const readings = quotas.read();
+  const blocked = (kind) => {
+    const quota = tightestQuota(readings, kind);
+    return quota && (quota.rejected || quota.remaining < quotaReserve / 100) ? quota : null;
+  };
+  const quota = blocked(runner);
+  if (!quota) return "";
+  const available = { opencode: OPENCODE_EXE, claude: CLAUDE_EXE, codex: CODEX_EXE, antigravity: AGY_EXE };
+  const alternatives = Object.values(list)
+    .filter(w => w.runs !== runner && available[w.runs] && !workerDeclinesEdits(w, allowEdits) && !blocked(w.runs))
+    .map(w => w.name);
+  const reason = quota.rejected ? "plan limit reached" : "below the " + quotaReserve + "% reserve";
+  return quotaText(quota, true) + " (" + reason + "). " +
+    (alternatives.length ? "Try a worker on another plan: " + alternatives.join(", ") + "." : "Choose a worker on another plan.");
+}
+
 // ---- picking the worker of a call ----
 
 // The model an OpenCode worker runs on: its own `model`, else its agent's.
@@ -1135,7 +1159,7 @@ function workerModel(w) {
   return a ? a.model.replace(/#.*$|\s.*$/, "") : "";
 }
 // One line per worker for the caller: what runs it, whose bill it is, its effort levels and what it is for.
-function workerLine(w, isDefault) {
+function workerLine(w, isDefault, readings) {
   const facts = [];
   if (w.runs === "claude") {
     facts.push(`Claude Code ${w.model}`, "uses the Claude plan");
@@ -1148,8 +1172,7 @@ function workerLine(w, isDefault) {
     if (w.agent) facts.push(`agent ${w.agent}`);
     if (w.effort) facts.push(`effort ${w.effort}`);
     if (w.network) facts.push("read-only URL access");
-    const quota = cachedAgyQuota();
-    if (quota) facts.push(`weekly limit ${agyPercent(quota)} left`);
+
   } else {
     const ref = workerModel(w);
     const levels = ref ? findModel(ref)?.efforts || [] : [];
@@ -1159,12 +1182,15 @@ function workerLine(w, isDefault) {
   }
   if (w.readOnly) facts.push("read-only");
   if (w.runs === "codex") facts.push(`can use the network and the user's GitHub sign-in (push, post) in ${w.network ? "every job, read-only ones too (read-only is then only an instruction)" : "edit jobs"}: say in the task when it must not`);
+  const quota = tightestQuota(readings, w.runs);
+  if (quota) facts.push(quotaText(quota));
   if (isDefault) facts.push("the default");
   return `${w.name} (${facts.join(", ")})${w.description ? `: ${w.description}` : ""}`;
 }
 function workerLines() {
   const { list, def } = workerSet();
-  return Object.values(list).map((w) => workerLine(w, w.name === def));
+  const readings = quotas.read();
+  return Object.values(list).map((w) => workerLine(w, w.name === def, readings));
 }
 // every effort level any worker's model has, in ladder order
 function workerEfforts() {
@@ -2427,11 +2453,12 @@ async function runAgent(job, args) {
     let checkSession=false;
     const kind = kindOf(args);
     const viaOpencode = kind === "opencode";
-    if (kind === AGY_PROVIDER) {
-      const quota = await agyQuota();
+    if (kind !== "opencode") {
+      if (kind === AGY_PROVIDER) await agyQuota();
+      await quotas.flushed();
       if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
-      if (quota?.remaining < 0.03) return finish(job, "failed",
-        `Antigravity's weekly limit is used up (${agyPercent(quota)} left, resets ${quota.reset || "at the next weekly reset"})`);
+      const blocked = quotaProblem(kind, args.allow_edits);
+      if (blocked) return finish(job, "failed", blocked);
     }
     if (args.session && viaOpencode) {
       const earlier = previousSession(args.session,job.state.id);
@@ -2799,6 +2826,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       claudeStream?.close();
       await stopClient(true);
       await cleanupTemp();
+      await quotaWrite;
       log.end();
       s.inFlight = null;
       if (agy) acc.stderr = cleanAgy(acc.stderr);
@@ -2857,6 +2885,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     };
 
     // once a second: write changed progress for other instances, honour a cancel request, check the idle limit
+    let quotaWrite;
     let dirty = false;
     const idleTimer = setInterval(() => {
       const now = Date.now();
@@ -2930,28 +2959,40 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
 
     const wire = (child, text) => {
     let pending = "";
+    const filterQuota = codex || kind === "claude";
+    const quotaMarker = codex ? "account/rateLimits/updated" : "rate_limit_event";
+    const processLine = (line, newline) => {
+      let event;
+      if (line.trim().startsWith("{")) {
+        try { event = JSON.parse(line); } catch { /* kept in the log unless it is a truncated quota event */ }
+      }
+      if (filterQuota) {
+        if (event?.method === quotaMarker || event?.type === quotaMarker) {
+          // Record normalized windows only. Rate-limit frames may include account details.
+          quotaWrite = quotas.record(codex ? codexQuota(event) : claudeQuota(event));
+          return;
+        }
+        if (!log.writableEnded && (event || !line.includes(quotaMarker))) log.write(line + newline);
+      }
+      if (!event) return;
+      if (codexServer) codexServer.onFrame(event);
+      else if (agyStream) agyStream.onFrame(event);
+      else take(job, acc, event);
+      claudeStream?.onFrame(event);
+      if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
+      if (s.session) rememberOwner();
+      if (s.session) lease?.track(s.session);
+    };
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d) => {
-      // a process being stopped may still print: nothing is written to a log that is closed
-      if (!log.writableEnded) log.write(d);
+      // Preserve the raw stream for OpenCode and Antigravity.
+      if (!filterQuota && !log.writableEnded) log.write(d);
       mark();
       pending += d;
-      const lines = pending.split(/\r?\n/);
+      const lines = pending.split("\n");
       pending = lines.pop();
       for (const line of lines) {
-        if (!line.trim().startsWith("{")) continue;
-        try {
-          const event = JSON.parse(line);
-          if (codexServer) codexServer.onFrame(event);
-          else if (agyStream) agyStream.onFrame(event);
-          else take(job, acc, event);
-          claudeStream?.onFrame(event);
-          if (cli === "opencode" && event.sessionID === s.session && s.session) ocSessionReady = true;
-          if (s.session) rememberOwner();
-          if (s.session) lease?.track(s.session);
-        } catch {
-          // a non-JSON line: kept in the log only
-        }
+        try { processLine(line, "\n"); } catch { /* an unrecognized event must not end the job */ }
       }
       dirty = true;
     });
@@ -2983,17 +3024,11 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       }
     });
     const closed = async (code) => {
-      if (pending.trim().startsWith("{")) {
-        try {
-          const event = JSON.parse(pending);
-          if (codexServer) codexServer.onFrame(event);
-          else if (agyStream) agyStream.onFrame(event);
-          else take(job, acc, event);
-          claudeStream?.onFrame(event);
-        } catch {
-          // ignore
-        }
+      if (pending) {
+        try { processLine(pending, ""); } catch { /* an incomplete last line */ }
       }
+      await quotaWrite;
+      if (ended) return;
       if (agyStream) {
         acc.stderr = cleanAgy(acc.stderr);
         agyStream.close(code);
@@ -3367,7 +3402,7 @@ async function listText() {
   const queued = states.filter((s) => s.status === "queued");
   const lines = states.length ? states.map((s) => listLine(s, queued)) : ["No job is queued or running."];
   const lost = shared.filter((s) => s.status === "lost");
-  const who = ALLOW_ANY ? ["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)"] : ["Workers:", ...workerLines()];
+  const who = [...(ALLOW_ANY ? ["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)"] : ["Workers:"]), ...workerLines()];
   // this session's own jobs that ended while nobody was waiting: without tasks nothing else tells the caller
   const ended = [...jobs.values()].map((j) => j.state).filter((st) => !isPending(st) && !collected.has(st.id));
   const uncollected = ended.length
@@ -3569,7 +3604,12 @@ async function runProblem(a, named = !ALLOW_ANY) {
     if (refused) return refused;
   }
   const bad = await validate(a);
-  return bad && a._w ? `worker "${a._w.name}": ${bad}` : bad;
+  if (bad) return a._w ? `worker "${a._w.name}": ${bad}` : bad;
+  const kind = kindOf(a);
+  // Agy refreshes after taking a place; the other plans only have streamed readings.
+  if (kind === AGY_PROVIDER || kind === "opencode") return "";
+  await quotas.flushed();
+  return quotaProblem(kind, a.allow_edits);
 }
 
 export async function testWorker(name) {
@@ -3800,7 +3840,7 @@ if (process.env.WORKERS_NO_MAIN !== "1") {
   }, 5000).unref();
   setInterval(() => { sweepLost(); pruneMessageRequests(); }, MIN).unref();
   // the worker list is the tool's description: tell the client when the user changes it
-  for (const file of [WORKERS_FILE, LEGACY_WORKERS_FILE])
+  for (const file of [WORKERS_FILE, LEGACY_WORKERS_FILE, QUOTA_FILE])
     watchFile(file, { interval: 3000, persistent: false }, () => {
       if (clientReady) send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
     });

@@ -54,5 +54,6 @@ export function workerSettings(raw) {
     accounts: Array.isArray(raw.claudeAccounts) ? raw.claudeAccounts.filter((d) => typeof d === "string" && d) : [],
     use: typeof raw.claudeWorkersUse === "string" && raw.claudeWorkersUse ? raw.claudeWorkersUse : "same",
     magic: raw.magicContextInJobs === true,
+    quotaReserve: Number.isFinite(raw.quotaReserve) && raw.quotaReserve >= 0 && raw.quotaReserve <= 100 ? raw.quotaReserve : 5,
   };
 }

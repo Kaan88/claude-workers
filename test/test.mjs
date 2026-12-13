@@ -937,7 +937,9 @@ await test("Antigravity chooses CLI flags, reports usage and edits, cleans displ
   assert.deepEqual(readState.files, []);
   assert.match(readFileSync(readState.log, "utf8"), /"state":"ERROR".*"tool_name":"write_file"/);
   for (const call of [usage, edit, read]) assert.deepEqual(call.env, ["FAKE_KEEP"]);
-  assert.match((await srv.call("list")).text, /weekly limit 83\.6% left/);
+  const stored = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, "quota.json"), "utf8"));
+  assert.equal(stored.antigravity.windows[0].remaining, 0.836);
+  assert.match((await srv.call("list")).text, /Antigravity weekly limit 83\.6% left, resets/);
   const listed = await srv.rpc("tools/list");
   assert.match(JSON.stringify(listed.result), /weekly limit 83\.6% left/);
 }));
@@ -1006,14 +1008,20 @@ await test("Antigravity maps reported errors, nonzero exit, authentication, and 
   });
 });
 
-await test("Antigravity caches its weekly quota across jobs and refuses below 3%", () =>
-  withAgy("quota", { FAKE_AGY_REMAINING: "0.02" }, async (srv, calls) => {
+await test("Antigravity caches its weekly quota across jobs and refuses below the 5% reserve", () =>
+  withAgy("quota", { FAKE_AGY_REMAINING: "0.04" }, async (srv, calls) => {
     for (let n = 0; n < 2; n++) {
       const result = await srv.result(await srv.run({ prompt: "quota" }));
       assert.equal(result.isError, true, result.text);
-      assert.match(result.text, /Antigravity's weekly limit is used up \(2% left, resets 2099-12-20T22:14:19Z\)/);
+      assert.match(result.text, /Antigravity weekly limit 4% left, resets .*below the 5% reserve.*another plan/);
     }
-    assert.deepEqual(calls().map(row => row.args), [["usage", "--json"]]);
+    const peer = new Server("agy-quota-peer", srv.env);
+    await peer.start();
+    try {
+      const result = await peer.result(await peer.run({ prompt: "cached in another bridge" }));
+      assert.match(result.text, /Antigravity weekly limit 4% left/);
+      assert.deepEqual(calls().map(row => row.args), [["usage", "--json"]]);
+    } finally { peer.stop(); }
   }));
 
 await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {
@@ -1025,6 +1033,97 @@ await test("Antigravity accepts a direct model reference in allow-any mode", () 
 }));
 
 // ---- a worker that runs the Codex CLI, against the fake codex ----
+
+await test("plan readings from concurrent Codex and Claude jobs are private and shared with other bridge instances", async () => {
+  const claude = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
+  if (!existsSync(claude)) {
+    try { linkSync(process.execPath, claude); } catch { copyFileSync(process.execPath, claude); }
+  }
+  const quotaBin = join(root, "quota-bin");
+  mkdirSync(quotaBin);
+  const codex = join(quotaBin, process.platform === "win32" ? "codex.exe" : "codex");
+  try { linkSync(process.execPath, codex); } catch { copyFileSync(process.execPath, codex); }
+  await withAgy("shared-quota", {
+    WORKERS_CLAUDE: "1", CLAUDE_EXE: claude, FAKE_CLAUDE_NODE: claude,
+    WORKERS_CODEX: "1", CODEX_EXE: codex,
+    NODE_OPTIONS: "--import " + pathToFileURL(join(here, "fake-opencode.mjs")).href +
+      " --import " + pathToFileURL(join(here, "fake-agy.mjs")).href,
+  }, async srv => {
+    const peer = new Server("quota-peer", srv.env);
+    await peer.start();
+    try {
+      const unknown = await srv.call("list");
+      assert.doesNotMatch(unknown.text, /% left, resets/);
+      const jobs = await Promise.all([
+        srv.run({ worker: "cx", prompt: "FAKE:codex-quota:97" }),
+        peer.run({ worker: "cc", prompt: "FAKE:claude-quota" }),
+      ]);
+      const results = await Promise.all([srv.result(jobs[0]), peer.result(jobs[1])]);
+      for (const [index, result] of results.entries()) {
+        assert.equal(result.isError, false, result.text);
+        const state = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, jobs[index] + ".json"), "utf8"));
+        assert.doesNotMatch(readFileSync(state.log, "utf8"), /fake-account-id|private@example/);
+      }
+      const file = join(srv.env.WORKERS_STATE_DIR, "quota.json");
+      const raw = readFileSync(file, "utf8");
+      assert.doesNotMatch(raw, /fake-account-id|private@example/);
+      const stored = JSON.parse(raw);
+      assert.deepEqual(Object.keys(stored).sort(), ["claude", "codex/pro"]);
+      assert.deepEqual(stored["codex/pro"].windows.map(w => [w.name, w.remaining]), [["weekly", 0.54], ["5-hour", 0.03]]);
+      assert.equal(stored.claude.windows.length, 3);
+      assert.ok(stored.claude.readAt <= Date.now() && stored.claude.readAt > Date.now() - 60000);
+      const listed = await peer.call("list");
+      assert.match(listed.text, /Codex 5-hour limit 3% left, resets/);
+      assert.match(listed.text, /Claude weekly with overage limit 3% left, resets/);
+      assert.match(JSON.stringify((await peer.rpc("tools/list")).result), /Codex 5-hour limit 3% left, resets/);
+      for (const worker of ["cx", "cc"]) {
+        const refused = await peer.call("run", { worker, prompt: "blocked" });
+        assert.equal(refused.isError, true, refused.text);
+        assert.match(refused.text, /3% left, resets .*below the 5% reserve.*Try a worker on another plan: agy/);
+      }
+
+      // Expire the tight Codex window and all Claude windows. The healthy Codex weekly
+      // window still displays, and a missing Claude event leaves its quota unknown.
+      stored["codex/pro"].windows[1].resetsAt = 1;
+      for (const w of stored.claude.windows) w.resetsAt = 1;
+      writeFileSync(file, JSON.stringify(stored));
+      const after = await peer.call("list");
+      assert.match(after.text, /Codex weekly limit 54% left, resets/);
+      assert.doesNotMatch(after.text, /^cc .*limit .*% left/m);
+      assert.match((await peer.result(await peer.run({ worker: "cx", prompt: "FAKE:codex-quota:95" }))).text, /^CODEX PONG/);
+      assert.match((await peer.result(await peer.run({ worker: "cx", prompt: "exactly at reserve" }))).text, /^CODEX PONG/);
+      assert.match((await peer.result(await peer.run({ worker: "cc", prompt: "FAKE:claude-quota rejected top-level" }))).text, /^CLAUDE PONG/);
+      const rejected = await peer.call("run", { worker: "cc", prompt: "rejection" });
+      assert.equal(rejected.isError, true, rejected.text);
+      assert.match(rejected.text, /Claude weekly with overage limit 0% left.*plan limit reached/);
+
+      const workerFile = srv.env.WORKERS_FILE;
+      writeFileSync(workerFile, JSON.stringify({ ...JSON.parse(readFileSync(workerFile, "utf8")), quotaReserve: 0 }));
+      const bypassed = await peer.result(await peer.run({ worker: "cc", prompt: "reserve disabled" }));
+      assert.equal(bypassed.isError, false, bypassed.text);
+      assert.match((await peer.call("list")).text, /Claude weekly with overage limit 0% left/);
+    } finally {
+      peer.stop();
+    }
+  });
+});
+
+await test("Antigravity ignores expired usage and honors a disabled or custom reserve", async () => {
+  await withAgy("expired-usage", { FAKE_AGY_REMAINING: "0", FAKE_AGY_RESET: "2000-01-01T00:00:00Z" }, async srv => {
+    assert.match((await srv.result(await srv.run({ prompt: "expired" }))).text, /^PONG/);
+    assert.doesNotMatch((await srv.call("list")).text, /Antigravity .*limit .*% left/);
+  });
+  await withAgy("reserve", { FAKE_AGY_REMAINING: "0.12" }, async (srv, calls) => {
+    const file = srv.env.WORKERS_FILE;
+    const workerConfig = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...workerConfig, quotaReserve: 20 }));
+    const blocked = await srv.result(await srv.run({ prompt: "custom reserve" }));
+    assert.match(blocked.text, /12% left, resets .*below the 20% reserve/);
+    writeFileSync(file, JSON.stringify({ ...workerConfig, quotaReserve: 0 }));
+    assert.match((await srv.result(await srv.run({ prompt: "no reserve" }))).text, /^PONG/);
+    assert.equal(calls().filter(r => r.args?.[0] === "usage").length, 1);
+  });
+});
 
 await test("Codex's events are read: the wrapped command, the last message as the reply, a notice is no error", () => {
   assert.equal(bridge.codexCommand('"C:\\\\Users\\\\me\\\\pwsh.exe" -Command \'git status\''), "git status");

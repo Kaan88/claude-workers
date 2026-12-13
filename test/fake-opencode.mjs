@@ -61,6 +61,18 @@ if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
     if (!initial) {
       initial = frame;
       out({ type: "system", subtype: "init" });
+      if (frame.message.content.includes("FAKE:claude-quota")) {
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        const rejected = frame.message.content.includes("rejected");
+        const top = { status: rejected ? "rejected" : "allowed_warning", resetsAt,
+          rateLimitType: "seven_day_overage_included", utilization: 0.97, surpassedThreshold: 0.75 };
+        if (!frame.message.content.includes("top-level")) top.unifiedWindows = {
+          five_hour: { utilization: 0.4, resetsAt, status: "allowed" },
+          seven_day: { utilization: 0.71, resetsAt, status: "allowed" },
+          seven_day_overage_included: { utilization: top.utilization, resetsAt, status: top.status },
+        };
+        out({ type: "rate_limit_event", rate_limit_info: top, accountId: "fake-account-id", email: "private@example.invalid" });
+      }
       if (!frame.message.content.includes("FAKE:steer")) result("CLAUDE PONG", [frame.uuid]);
       else out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", id: "sleep", input: { command: "sleep 30" } }] } });
     } else {
@@ -180,6 +192,17 @@ async function fakeCodex() {
       appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network, temp: [process.env.TEMP, process.env.TMP, process.env.TMPDIR], tempExists: existsSync(process.env.TEMP || "") }) + "\n");
       out({ id, result: { turn: { id: turnId } } });
       turn("started", "inProgress");
+      const quota = /FAKE:codex-quota:(\d+)/.exec(prompt);
+      if (quota) {
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        out({ method: "account/rateLimits/updated", params: {
+          rateLimits: { limitId: "codex", planType: "pro", rateLimitReachedType: null,
+            primary: { usedPercent: 46, windowDurationMins: 10080, resetsAt: resetsAt + 86400 },
+            secondary: { usedPercent: Number(quota[1]), windowDurationMins: 300, resetsAt },
+            credits: { hasCredits: false, unlimited: false, balance: "0" } },
+          accountId: "fake-account-id", email: "private@example.invalid",
+        } });
+      }
       if (prompt.includes("FAKE:error")) {
         out({ method: "error", params: { threadId, turnId, error: { message: "Not signed in. Run codex login." } } });
         await new Promise((resolve) => process.stdout.write("", resolve));
