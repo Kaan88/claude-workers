@@ -28,6 +28,13 @@ pub fn codex_args() -> [&'static str; 4] {
     ["--codex", env!("CARGO_BIN_EXE_fake-codex"), "--codex-model", CODEX_MODEL]
 }
 
+/// The model the tests' Antigravity CLI serves, and the options that offer it.
+pub const AGY_MODEL: &str = "gemini-4-neon";
+
+pub fn agy_args() -> [&'static str; 4] {
+    ["--agy", env!("CARGO_BIN_EXE_fake-agy"), "--agy-model", AGY_MODEL]
+}
+
 pub fn unique_dir() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);

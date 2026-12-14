@@ -1,10 +1,10 @@
 # model-gateway
 
-Run Claude Code and optionally Codex on a machine you control, then call their models from OpenCode, SDKs, or other clients over the Anthropic Messages and OpenAI-compatible APIs.
+Run Claude Code and optionally Codex or Antigravity (`agy`) on a machine you control, then call their models from OpenCode, SDKs, or other clients over the Anthropic Messages and OpenAI-compatible APIs.
 
 ## Install on Linux
 
-You’ll need Git, Rust with Cargo and a C linker, and Claude Code. Sign in with `claude` as the user who will run the gateway. To serve Codex models too, install Codex and run `codex login` as that user.
+You’ll need Git, Rust with Cargo and a C linker, and Claude Code. Sign in with `claude` as the user who will run the gateway. To serve Codex models too, install Codex and run `codex login` as that user. To serve Antigravity models too, install `agy` and run `agy login` (or `agy login --no-browser` on a headless server) as that user — see [Models served by the Antigravity CLI](docs/gateway.md#models-served-by-the-antigravity-cli) and [Google's terms analysis](../docs/research/antigravity-gateway-terms.md) first.
 
 ```sh
 git clone https://github.com/Kaan88/claude-workers.git

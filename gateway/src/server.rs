@@ -883,6 +883,12 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
+    if run::Backend::of(&state.config, &chat.model) == run::Backend::Agy
+        && (shape.images > 0
+            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
+    {
+        return Err(Refusal::AgyImages);
+    }
     let meta = RunMeta {
         route: route_name,
         protocol: match protocol {
@@ -985,6 +991,7 @@ async fn start_run(
         StartError::Cli => match run::Backend::of(&state.config, &chat.model) {
             run::Backend::Claude => Refusal::CliStart,
             run::Backend::Codex => Refusal::CodexStart,
+            run::Backend::Agy => Refusal::AgyStart,
         },
         StartError::Internal => Refusal::Internal,
     })
@@ -1521,6 +1528,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
+    let agy_env = crate::agy::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
     // The state directory is this gateway's alone: private (on Unix: its owner's, mode 700), and
@@ -1588,6 +1596,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         lockout,
         child_env,
         codex_env,
+        agy_env,
         shutdown: stop_rx.clone(),
         keys,
         history,

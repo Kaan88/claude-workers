@@ -111,6 +111,8 @@ pub struct GatewayConfig {
     pub credential: String,
     pub codex: Option<String>,
     pub codex_models: Vec<String>,
+    pub agy: Option<String>,
+    pub agy_models: Vec<String>,
 }
 
 /// One run in progress: never its content.
@@ -254,6 +256,8 @@ impl Running {
                 credential: s(&c["credential"]),
                 codex: c["codex"].as_str().map(str::to_string),
                 codex_models: strings(&c["codex_models"]),
+                agy: c["agy"].as_str().map(str::to_string),
+                agy_models: strings(&c["agy_models"]),
             },
         }
     }

@@ -153,13 +153,16 @@ pub fn unit_text(exe: &Path, given: &[OsString], config: &Config) -> Result<Stri
     if config.codex.as_ref().is_some_and(|codex| !codex.is_absolute()) {
         return Err("give --codex as an absolute path (a user unit's PATH does not reach ~/.local/bin)".into());
     }
+    if config.agy.as_ref().is_some_and(|agy| !agy.is_absolute()) {
+        return Err("give --agy as an absolute path (a user unit's PATH does not reach ~/.local/bin)".into());
+    }
     let exe = exe.to_str().ok_or("the path of model-gateway is not valid text")?;
     let mut exec = vec![quote(exe)?];
     let mut it = given.iter();
     while let Some(arg) = it.next() {
         let flag = arg.to_str().ok_or("an argument is not valid text")?;
         exec.push(quote(flag)?);
-        if matches!(flag, "--key-file" | "--config" | "--claude" | "--codex" | "--keys" | "--state-dir") {
+        if matches!(flag, "--key-file" | "--config" | "--claude" | "--codex" | "--agy" | "--keys" | "--state-dir") {
             let value = it.next().ok_or("an option has no value")?;
             exec.push(quote(&absolute(value)?)?);
         }

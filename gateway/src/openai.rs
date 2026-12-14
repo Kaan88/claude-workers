@@ -45,6 +45,10 @@ pub enum Refusal {
     CliStart,
     /// The same for the Codex CLI.
     CodexStart,
+    /// The same for the Antigravity CLI (`agy`).
+    AgyStart,
+    /// Image input is not supported by `agy --input-format stream-json`.
+    AgyImages,
     Internal,
     NotFound,
     MethodNotAllowed,
@@ -108,7 +112,7 @@ impl Refusal {
             Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => 403,
             Refusal::Draining => 503,
             Refusal::Internal => 500,
-            Refusal::CliStart | Refusal::CodexStart => 502,
+            Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart => 502,
             _ => 400,
         }
     }
@@ -175,6 +179,8 @@ impl Refusal {
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
             Refusal::CodexStart => "the Codex CLI could not be started",
+            Refusal::AgyStart => "the Antigravity CLI could not be started",
+            Refusal::AgyImages => "image input is not supported for Antigravity models",
             Refusal::Internal => "the gateway failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
@@ -231,16 +237,19 @@ impl Refusal {
             Refusal::Draining => "draining",
             Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => "permission_denied",
             Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
-            Refusal::CliStart | Refusal::CodexStart | Refusal::Internal => "server_error",
+            Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart | Refusal::Internal => "server_error",
             Refusal::NotFound => "unknown_url",
             Refusal::MethodNotAllowed => "method_not_allowed",
             Refusal::RemoteImage => "image_url_not_supported",
             Refusal::BadImage | Refusal::ImageType => "invalid_image",
             Refusal::ImageTooLarge => "image_too_large",
             Refusal::TooManyImages => "too_many_images",
-            Refusal::Audio | Refusal::AudioOut | Refusal::File | Refusal::ImageNotHere | Refusal::Logprobs => {
-                "unsupported_content"
-            }
+            Refusal::Audio
+            | Refusal::AudioOut
+            | Refusal::File
+            | Refusal::ImageNotHere
+            | Refusal::AgyImages
+            | Refusal::Logprobs => "unsupported_content",
             Refusal::OneAnswer
             | Refusal::ToolType
             | Refusal::OnePrompt
@@ -270,6 +279,7 @@ impl Refusal {
             | Refusal::ImageTooLarge
             | Refusal::TooManyImages
             | Refusal::ImageNotHere
+            | Refusal::AgyImages
             | Refusal::Audio
             | Refusal::File => Some("messages"),
             Refusal::BadEffort => Some("reasoning_effort"),
@@ -313,6 +323,7 @@ impl Refusal {
                 | Refusal::Draining
                 | Refusal::CliStart
                 | Refusal::CodexStart
+                | Refusal::AgyStart
                 | Refusal::Internal
                 | Refusal::Unreadable
         )

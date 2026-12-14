@@ -1,0 +1,361 @@
+//! fake-agy: a stand-in for Google's Antigravity CLI (`agy`), for model-gateway's integration
+//! tests only.
+//!
+//! It behaves like `agy --print= --output-format stream-json --input-format stream-json` as
+//! measured on agy 1.5.30: it reads stream-json user messages from standard input, writes NDJSON
+//! (`init`, `step_update`, `result`) to standard output, enforces the suffixed-model / `--effort`
+//! conflict check, and when `.agents/mcp_config.json` exists in its working directory it talks
+//! JSON-RPC to `mcpServers.app` (`server/discover`, `initialize`, `notifications/initialized`,
+//! `tools/list`, `tools/call`).
+//!
+//! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(fixtures) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) else {
+        return ExitCode::from(3);
+    };
+    let mut raw_stdin = String::new();
+    if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
+        return ExitCode::from(4);
+    }
+    let mut prompt = String::new();
+    let mut stdin_json = Vec::new();
+    for line in raw_stdin.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return ExitCode::from(6) };
+        if v["event"].as_str() != Some("user") {
+            return ExitCode::from(6);
+        }
+        match &v["message"]["content"] {
+            Value::String(s) => prompt.push_str(s),
+            Value::Array(arr) => {
+                for block in arr {
+                    if let Some(t) = block["text"].as_str() {
+                        prompt.push_str(t);
+                    }
+                }
+            }
+            _ => return ExitCode::from(6),
+        }
+        stdin_json.push(v);
+    }
+
+    let script: Value = std::fs::read_to_string(fixtures.join("script.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let scenarios = script["scenarios"].as_array().cloned().unwrap_or_default();
+    let scenario = scenarios
+        .iter()
+        .find(|s| s["when"].as_str().is_some_and(|w| prompt.contains(w)))
+        .cloned()
+        .unwrap_or(json!({"steps": [{"text": "no scenario matched"}]}));
+
+    let mut env: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+    env.sort();
+    let cwd = std::env::current_dir().ok();
+    let agent_file = cwd.as_ref().map(|c| c.join(".agents").join("agents").join("gateway.md"));
+    let agent_md = agent_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    let settings = arg_after(&args, "--settings")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let mcp_config = cwd
+        .as_ref()
+        .and_then(|c| std::fs::read_to_string(c.join(".agents").join("mcp_config.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let cwd_non_agents = cwd
+        .as_ref()
+        .and_then(|c| std::fs::read_dir(c).ok())
+        .map(|d| d.flatten().filter(|e| e.file_name() != ".agents").count())
+        .unwrap_or(999);
+
+    let mut record = json!({
+        "pid": std::process::id(),
+        "cli": "agy",
+        "args": args,
+        "env": env,
+        "prompt": prompt,
+        "stdin_json": stdin_json,
+        "cwd": cwd.as_ref().map(|c| c.to_string_lossy().into_owned()),
+        "cwd_non_agents": cwd_non_agents,
+        "agent_md": agent_md,
+        "settings": settings,
+        "mcp_config": mcp_config,
+        "calls": [],
+    });
+
+    let mcp = mcp_config.as_ref().and_then(|cfg| {
+        let app = &cfg["mcpServers"]["app"];
+        Some((app["serverUrl"].as_str()?.to_string(), app["headers"]["Authorization"].as_str()?.to_string()))
+    });
+    if let Some((url, auth)) = &mcp {
+        record["mcp_url"] = json!(url);
+        record["mcp_secret"] = json!(auth.strip_prefix("Bearer ").unwrap_or(auth));
+        record["handshake"] = json!(handshake(url, auth));
+        let listed = rpc(url, auth, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}));
+        let names: Vec<Value> = listed.1["result"]["tools"]
+            .as_array()
+            .map(|t| t.iter().map(|t| t["name"].clone()).collect())
+            .unwrap_or_default();
+        record["tools"] = json!(names);
+    }
+    save(&fixtures, &record);
+
+    let mut out = std::io::stdout().lock();
+    let conv_id = format!("agy-fake-{:08x}", std::process::id());
+    if scenario["ps_warning"].as_bool() == Some(true) {
+        let _ = writeln!(
+            out,
+            "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed."
+        );
+        let _ = out.flush();
+    }
+    let mut line = |v: Value| {
+        let _ = writeln!(out, "{v}");
+        let _ = out.flush();
+    };
+
+    // Real agy 1.5.30 rejects a suffixed --model paired with a DIFFERENT --effort.
+    if let (Some(model), Some(effort)) = (arg_after(&args, "--model"), arg_after(&args, "--effort")) {
+        if let Some((_, suffix)) = model.rsplit_once('-') {
+            if EFFORTS.contains(&suffix) && suffix != effort {
+                line(json!({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "",
+                        "status": "ERROR",
+                        "response": "",
+                        "error": format!("model {model} conflicts with --effort {effort}"),
+                        "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+                    }
+                }));
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    line(json!({
+        "event": "init",
+        "conversation_id": conv_id,
+        "init": {
+            "model": arg_after(&args, "--model").cloned().unwrap_or_default(),
+            "agent": arg_after(&args, "--agent").cloned().unwrap_or_default(),
+            "permission_mode": record["settings"]["toolPermission"].as_str().unwrap_or("request-review"),
+        }
+    }));
+    line(json!({
+        "event": "step_update",
+        "step_update": {"conversation_id": conv_id, "step_index": 0, "state": "DONE", "step_type": "user_input"}
+    }));
+
+    let mut answer = String::new();
+    let mut last_results: Vec<(String, String)> = Vec::new();
+    let mut next_id = 4u64;
+    let mut step_index = 1u64;
+    let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
+    for step in steps {
+        if let Some(text) = step["text"].as_str() {
+            if step["no_deltas"].as_bool() == Some(true) {
+                answer.push_str(text);
+            } else {
+                let mid = text.char_indices().nth(text.chars().count() / 2).map(|(i, _)| i).unwrap_or(0);
+                let (a, b) = text.split_at(mid);
+                if !a.is_empty() {
+                    line(json!({
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": conv_id,
+                            "step_index": step_index,
+                            "state": "ACTIVE",
+                            "step_type": "agent_response",
+                            "text_delta": a,
+                        }
+                    }));
+                }
+                line(json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": step_index,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": b,
+                    }
+                }));
+                step_index += 1;
+                answer.push_str(text);
+            }
+        } else if step["echo"].as_bool() == Some(true) {
+            let text: String = last_results.iter().map(|(n, r)| format!("{n}={r};")).collect();
+            line(json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv_id,
+                    "step_index": step_index,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": text,
+                }
+            }));
+            step_index += 1;
+            answer.push_str(&text);
+        } else if let Some(calls) = step["tools"].as_array() {
+            let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
+            last_results.clear();
+            for call in calls {
+                let name = call["name"].as_str().unwrap_or("").to_string();
+                let arguments = if call.get("arguments").is_some() { &call["arguments"] } else { &call["input"] };
+                let tool_name = format!("mcp_app_{name}");
+                line(json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": step_index,
+                        "state": "ACTIVE",
+                        "step_type": "tool",
+                        "tool_name": tool_name,
+                        "tool_info": {"name": tool_name, "parameters": arguments}
+                    }
+                }));
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "tools/call",
+                    "params": {
+                        "_meta": {
+                            "antigravity.google/conversation_id": conv_id,
+                            "progressToken": format!("{conv_id}:{step_index}"),
+                        },
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                });
+                next_id += 1;
+                let (status, reply) = rpc(url, auth, req);
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+                let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
+                line(json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": step_index,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": tool_name,
+                        "tool_info": {"name": tool_name, "parameters": arguments, "output": text}
+                    }
+                }));
+                step_index += 1;
+                if let Some(list) = record["calls"].as_array_mut() {
+                    list.push(json!({"name": name, "status": status, "text": text, "is_error": is_error}));
+                }
+                save(&fixtures, &record);
+                last_results.push((if is_error { format!("{name}!") } else { name }, text));
+            }
+        } else if let Some(words) = step["error"].as_str() {
+            line(json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "ERROR",
+                    "response": "",
+                    "error": words,
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+                }
+            }));
+            return ExitCode::from(1);
+        } else if let Some(code) = step["exit"].as_u64() {
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+    }
+
+    line(json!({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": answer,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 420,
+                "output_tokens": 110,
+                "thinking_tokens": 70,
+                "cache_read_tokens": 300,
+                "total_tokens": 530
+            }
+        }
+    }));
+    ExitCode::SUCCESS
+}
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1))
+}
+
+fn save(dir: &Path, record: &Value) {
+    let path = dir.join(format!("run-{}.json", std::process::id()));
+    let tmp = dir.join(format!("run-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, record.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn handshake(url: &str, auth: &str) -> Vec<u16> {
+    let discover = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}});
+    let init = json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "antigravity-client", "version": "v1.0.0"}}});
+    let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+    vec![rpc(url, auth, discover).0, rpc(url, auth, init).0, rpc(url, auth, notif).0]
+}
+
+fn rpc(url: &str, auth: &str, body: Value) -> (u16, Value) {
+    let (status, body) = http(url, auth, body.to_string());
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+fn http(url: &str, auth: &str, body: String) -> (u16, String) {
+    let Some(rest) = url.strip_prefix("http://") else { return (0, String::new()) };
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let Ok(mut stream) = TcpStream::connect(host) else { return (0, String::new()) };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\n\
+         Accept: text/event-stream, application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return (0, String::new());
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else { return (0, String::new()) };
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body =
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
+    (status, body)
+}
+
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        body = rest[n..].strip_prefix("\r\n").unwrap_or(&rest[n..]);
+    }
+    out
+}
