@@ -623,20 +623,47 @@ pub async fn run_agy(
         None
     };
 
-    // Transition job to running & enable message relay
-    {
+    // Transition job to running conditionally (never resurrect a cancelled job).
+    let transitioned = {
         let mut st = state.lock().await;
         let now = now_ms();
-        if let Some(job) = st.jobs.get_mut(&job_id) {
-            job.state.status = "running".into();
-            job.state.child_pid = (child_pid > 0).then_some(child_pid);
-            job.state.child_birth = child_birth.clone();
-            job.state.running = Some(now);
-            job.state.last_event = Some(now);
-            job.state.message_relay = Some(true);
-            let snapshot = job.state.clone();
-            st.store.save_state(&snapshot);
+        let can_run = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && !st.store.cancel_asked(&job_id)
+            && st.store.holds_slot_for(&job_id);
+        if can_run {
+            if let Some(job) = st.jobs.get_mut(&job_id) {
+                job.state.status = "running".into();
+                job.state.child_pid = (child_pid > 0).then_some(child_pid);
+                job.state.child_birth = child_birth.clone();
+                job.state.running = Some(now);
+                job.state.last_event = Some(now);
+                job.state.message_relay = Some(true);
+                let snapshot = job.state.clone();
+                st.store.save_state(&snapshot);
+            }
+            true
+        } else {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            false
         }
+    };
+    if !transitioned {
+        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+        if !job_killed {
+            let _ = child.start_kill();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        drop(log_file);
+        return;
     }
 
     let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);

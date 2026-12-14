@@ -779,19 +779,46 @@ pub async fn run_claude(
         None
     };
 
-    {
+    let transitioned = {
         let mut st = state.lock().await;
         let now = now_ms();
-        if let Some(job) = st.jobs.get_mut(&job_id) {
-            job.state.status = "running".into();
-            job.state.child_pid = (child_pid > 0).then_some(child_pid);
-            job.state.child_birth = child_birth.clone();
-            job.state.running = Some(now);
-            job.state.last_event = Some(now);
-            job.state.message_relay = Some(true);
-            let snap = job.state.clone();
-            st.store.save_state(&snap);
+        let can_run = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && !st.store.cancel_asked(&job_id)
+            && st.store.holds_slot_for(&job_id);
+        if can_run {
+            if let Some(job) = st.jobs.get_mut(&job_id) {
+                job.state.status = "running".into();
+                job.state.child_pid = (child_pid > 0).then_some(child_pid);
+                job.state.child_birth = child_birth.clone();
+                job.state.running = Some(now);
+                job.state.last_event = Some(now);
+                job.state.message_relay = Some(true);
+                let snap = job.state.clone();
+                st.store.save_state(&snap);
+            }
+            true
+        } else {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            false
         }
+    };
+    if !transitioned {
+        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+        if !job_killed {
+            let _ = child.start_kill();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        drop(log_file);
+        return;
     }
 
     let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
@@ -808,6 +835,7 @@ pub async fn run_claude(
     let mut acc = ClaudeAcc::new();
     let initial_uuid = random_uuid();
     let mut pending: HashSet<String> = HashSet::new();
+    let delivered_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut has_result = false;
     let mut stdin_closed = raw_stdin.is_none();
     let mut stdin_broken = false;
@@ -816,19 +844,43 @@ pub async fn run_claude(
     let mut stdout_done = false;
     let mut stderr_done = false;
     let mut exit_code: Option<i32> = None;
-    let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
+    let relay_receipts: Arc<Mutex<HashMap<String, (u64, (String, bool))>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let relay_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
-    // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines.
+    struct ClaudeStdinItem {
+        is_initial: bool,
+        bytes: Vec<u8>,
+        ack: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    }
+
+    // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines,
+    // while steering callers still await actual pipe write+flush before reporting "written".
     let (stdin_err_tx, mut stdin_err_rx) = mpsc::channel::<(bool, String)>(4);
     let (mut stdin_tx, stdin_task) = if let Some(mut stdin) = raw_stdin {
-        let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(32);
+        let (tx, mut rx) = mpsc::channel::<ClaudeStdinItem>(32);
         let handle = tokio::spawn(async move {
-            while let Some((is_initial, bytes)) = rx.recv().await {
-                if let Err(e) = stdin.write_all(&bytes).await {
-                    let _ = stdin_err_tx.send((is_initial, e.to_string())).await;
-                    return;
+            while let Some(item) = rx.recv().await {
+                match stdin.write_all(&item.bytes).await {
+                    Ok(()) => {
+                        let res = stdin.flush().await.map_err(|e| e.to_string());
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(res.clone());
+                        }
+                        if let Err(e) = res {
+                            let _ = stdin_err_tx.send((item.is_initial, e)).await;
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err(msg.clone()));
+                        }
+                        let _ = stdin_err_tx.send((item.is_initial, msg)).await;
+                        return;
+                    }
                 }
-                let _ = stdin.flush().await;
             }
             let _ = stdin.shutdown().await;
         });
@@ -841,7 +893,14 @@ pub async fn run_claude(
     if let Some(ref tx) = stdin_tx {
         let line = user_frame(&initial_uuid, &initial_text);
         pending.insert(initial_uuid.clone());
-        if tx.try_send((true, line.into_bytes())).is_err() {
+        if tx
+            .try_send(ClaudeStdinItem {
+                is_initial: true,
+                bytes: line.into_bytes(),
+                ack: None,
+            })
+            .is_err()
+        {
             pending.remove(&initial_uuid);
             stdin_closed = true;
             stdin_broken = true;
@@ -911,44 +970,77 @@ pub async fn run_claude(
             }
 
             Some(req) = steer_rx.recv() => {
-                let res = match stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
-                    None => Err("Claude Code has stopped accepting input for this job.".to_string()),
+                match stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
+                    None => {
+                        let _ = req.reply.send(Err(
+                            "Claude Code has stopped accepting input for this job.".to_string(),
+                        ));
+                    }
                     Some(tx) => {
                         let line = user_frame(&req.id, &req.text);
-                        match tx.try_send((false, line.into_bytes())) {
+                        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                        match tx.try_send(ClaudeStdinItem {
+                            is_initial: false,
+                            bytes: line.into_bytes(),
+                            ack: Some(ack_tx),
+                        }) {
                             Ok(()) => {
                                 pending.insert(req.id.clone());
-                                {
-                                    let mut st = state.lock().await;
-                                    if let Some(job) = st.jobs.get_mut(&job_id) {
-                                        job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
-                                            id: req.id,
-                                            delivered: false,
-                                            withdrawn: None,
-                                            unconfirmed: None,
-                                        });
-                                        let snap = job.state.clone();
-                                        st.store.save_state(&snap);
-                                    }
-                                }
                                 if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
                                     settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_grace_ms));
                                 }
-                                Ok("written".to_string())
+                                let state_s = state.clone();
+                                let job_id_s = job_id.clone();
+                                let delivered_s = delivered_ids.clone();
+                                tokio::spawn(async move {
+                                    match ack_rx.await {
+                                        Ok(Ok(())) => {
+                                            let already_delivered =
+                                                delivered_s.lock().await.contains(&req.id);
+                                            {
+                                                let mut st = state_s.lock().await;
+                                                if let Some(job) = st.jobs.get_mut(&job_id_s) {
+                                                    job.state
+                                                        .messages
+                                                        .get_or_insert_with(Vec::new)
+                                                        .push(JobMessage {
+                                                            id: req.id,
+                                                            delivered: already_delivered,
+                                                            withdrawn: None,
+                                                            unconfirmed: None,
+                                                        });
+                                                    let snap = job.state.clone();
+                                                    st.store.save_state(&snap);
+                                                }
+                                            }
+                                            let _ = req.reply.send(Ok("written".to_string()));
+                                        }
+                                        Ok(Err(_)) | Err(_) => {
+                                            let _ = req.reply.send(Err(
+                                                "Claude Code has stopped accepting input for this job."
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    }
+                                });
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                Err("Claude Code input queue is full.".to_string())
+                                let _ = req
+                                    .reply
+                                    .send(Err("Claude Code input queue is full.".to_string()));
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 stdin_closed = true;
                                 stdin_broken = true;
                                 stdin_tx = None;
-                                Err("Claude Code has stopped accepting input for this job.".to_string())
+                                let _ = req.reply.send(Err(
+                                    "Claude Code has stopped accepting input for this job."
+                                        .to_string(),
+                                ));
                             }
                         }
                     }
-                };
-                let _ = req.reply.send(res);
+                }
             }
 
             _ = tokio::time::sleep_until(wall_deadline) => {
@@ -1041,6 +1133,12 @@ pub async fn run_claude(
                                 }
                             } else if let Some(s) = event.get("user_message_uuid").and_then(Value::as_str) {
                                 answered.push(s.to_string());
+                            }
+                            {
+                                let mut del = delivered_ids.lock().await;
+                                for id in &answered {
+                                    del.insert(id.clone());
+                                }
                             }
                             let mut st = state.lock().await;
                             if let Some(job) = st.jobs.get_mut(&job_id) {
@@ -1153,67 +1251,134 @@ pub async fn run_claude(
                     break Some(("cancelled", "stopped by `cancel` from another session".to_string()));
                 }
 
-                // Process cross-instance `.message` relay files
-                relay_receipts.retain(|_, (dl, _)| *dl > now);
+                // Process cross-instance `.message` relay files without blocking the main loop
+                // and only writing "written" after the pipe write + flush actually complete.
+                relay_receipts.lock().await.retain(|_, (dl, _)| *dl > now);
                 for (req_id, path, deadline, req_text) in pending_relays {
-                    if let Some((_, (cached_text, cached_err))) = relay_receipts.get(&req_id) {
+                    if let Some((_, (cached_text, cached_err))) =
+                        relay_receipts.lock().await.get(&req_id).cloned()
+                    {
                         let st = state.lock().await;
-                        st.store.write_message_reply(&path, cached_text, *cached_err);
+                        st.store.write_message_reply(&path, &cached_text, cached_err);
                         continue;
                     }
-                    let (reply_text, reply_err) = if deadline.saturating_sub(now) < 1000 {
-                        (
+                    if relay_in_flight.lock().await.contains(&req_id) {
+                        continue;
+                    }
+                    if deadline.saturating_sub(now) < 1000 {
+                        let reply_text =
                             "The message was not sent because its relay deadline was too close."
-                                .to_string(),
-                            true,
-                        )
-                    } else if stdin_closed || stdin_broken || stdin_tx.is_none() || !path.exists() {
-                        (
-                            format!("{job_id}: The job or message request has ended."),
-                            true,
-                        )
-                    } else {
-                        let line = user_frame(&req_id, &req_text);
-                        let tx = stdin_tx.as_ref().unwrap();
-                        match tx.try_send((false, line.into_bytes())) {
-                            Ok(()) => {
-                                pending.insert(req_id.clone());
-                                {
-                                    let mut st = state.lock().await;
-                                    if let Some(job) = st.jobs.get_mut(&job_id) {
-                                        job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
-                                            id: req_id.clone(),
-                                            delivered: false,
-                                            withdrawn: None,
-                                            unconfirmed: None,
-                                        });
-                                        let snap = job.state.clone();
-                                        st.store.save_state(&snap);
+                                .to_string();
+                        relay_receipts
+                            .lock()
+                            .await
+                            .insert(req_id, (deadline, (reply_text.clone(), true)));
+                        if deadline > now_ms() {
+                            let st = state.lock().await;
+                            st.store.write_message_reply(&path, &reply_text, true);
+                        }
+                        continue;
+                    }
+                    if stdin_closed || stdin_broken || stdin_tx.is_none() || !path.exists() {
+                        let reply_text =
+                            format!("{job_id}: The job or message request has ended.");
+                        relay_receipts
+                            .lock()
+                            .await
+                            .insert(req_id, (deadline, (reply_text.clone(), true)));
+                        if deadline > now_ms() {
+                            let st = state.lock().await;
+                            st.store.write_message_reply(&path, &reply_text, true);
+                        }
+                        continue;
+                    }
+                    let line = user_frame(&req_id, &req_text);
+                    let tx = stdin_tx.as_ref().unwrap();
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    match tx.try_send(ClaudeStdinItem {
+                        is_initial: false,
+                        bytes: line.into_bytes(),
+                        ack: Some(ack_tx),
+                    }) {
+                        Ok(()) => {
+                            pending.insert(req_id.clone());
+                            if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
+                                settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_grace_ms));
+                            }
+                            relay_in_flight.lock().await.insert(req_id.clone());
+                            let state_s = state.clone();
+                            let job_id_s = job_id.clone();
+                            let delivered_s = delivered_ids.clone();
+                            let receipts_s = relay_receipts.clone();
+                            let inflight_s = relay_in_flight.clone();
+                            tokio::spawn(async move {
+                                let rem = deadline.saturating_sub(now_ms());
+                                let wait_res =
+                                    tokio::time::timeout(Duration::from_millis(rem), ack_rx).await;
+                                let (reply_text, reply_err) = match wait_res {
+                                    Ok(Ok(Ok(()))) => {
+                                        let already_delivered =
+                                            delivered_s.lock().await.contains(&req_id);
+                                        {
+                                            let mut st = state_s.lock().await;
+                                            if let Some(job) = st.jobs.get_mut(&job_id_s) {
+                                                job.state
+                                                    .messages
+                                                    .get_or_insert_with(Vec::new)
+                                                    .push(JobMessage {
+                                                        id: req_id.clone(),
+                                                        delivered: already_delivered,
+                                                        withdrawn: None,
+                                                        unconfirmed: None,
+                                                    });
+                                                let snap = job.state.clone();
+                                                st.store.save_state(&snap);
+                                            }
+                                        }
+                                        ("written".to_string(), false)
                                     }
+                                    _ => (
+                                        format!("{job_id_s}: The job or message request has ended."),
+                                        true,
+                                    ),
+                                };
+                                receipts_s
+                                    .lock()
+                                    .await
+                                    .insert(req_id.clone(), (deadline, (reply_text.clone(), reply_err)));
+                                inflight_s.lock().await.remove(&req_id);
+                                if deadline > now_ms() {
+                                    let st = state_s.lock().await;
+                                    st.store.write_message_reply(&path, &reply_text, reply_err);
                                 }
-                                if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
-                                    settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_grace_ms));
-                                }
-                                ("written".to_string(), false)
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                (format!("{job_id}: input queue is full"), true)
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                stdin_closed = true;
-                                stdin_broken = true;
-                                stdin_tx = None;
-                                (
-                                    format!("{job_id}: The job or message request has ended."),
-                                    true,
-                                )
+                            });
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            let reply_text = format!("{job_id}: input queue is full");
+                            relay_receipts
+                                .lock()
+                                .await
+                                .insert(req_id, (deadline, (reply_text.clone(), true)));
+                            if deadline > now_ms() {
+                                let st = state.lock().await;
+                                st.store.write_message_reply(&path, &reply_text, true);
                             }
                         }
-                    };
-                    relay_receipts.insert(req_id, (deadline, (reply_text.clone(), reply_err)));
-                    if deadline > now_ms() {
-                        let st = state.lock().await;
-                        st.store.write_message_reply(&path, &reply_text, reply_err);
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            stdin_closed = true;
+                            stdin_broken = true;
+                            stdin_tx = None;
+                            let reply_text =
+                                format!("{job_id}: The job or message request has ended.");
+                            relay_receipts
+                                .lock()
+                                .await
+                                .insert(req_id, (deadline, (reply_text.clone(), true)));
+                            if deadline > now_ms() {
+                                let st = state.lock().await;
+                                st.store.write_message_reply(&path, &reply_text, true);
+                            }
+                        }
                     }
                 }
 
