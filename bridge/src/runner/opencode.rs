@@ -19,7 +19,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fs::{self, OpenOptions},
     io::Write,
@@ -1329,22 +1329,50 @@ pub async fn run_opencode(
     };
 
     let can_steer = service_mode != "standalone";
-    {
+    let transitioned = {
         let mut st = state.lock().await;
-        if let Some(j) = st.jobs.get_mut(&job_id) {
-            j.state.status = "running".into();
-            j.state.child_pid = Some(child_pid);
-            j.state.child_birth = child_birth;
-            j.state.running = Some(now_ms());
-            j.state.last_event = Some(now_ms());
-            j.state.service_mode = Some(service_mode.into());
-            j.state.magic_context = Some(lease.is_none());
-            if can_steer {
-                j.state.message_relay = Some(true);
+        let can_run = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && !st.store.cancel_asked(&job_id)
+            && st.store.holds_slot_for(&job_id);
+        if can_run {
+            if let Some(j) = st.jobs.get_mut(&job_id) {
+                j.state.status = "running".into();
+                j.state.child_pid = Some(child_pid);
+                j.state.child_birth = child_birth.clone();
+                j.state.running = Some(now_ms());
+                j.state.last_event = Some(now_ms());
+                j.state.service_mode = Some(service_mode.into());
+                j.state.magic_context = Some(lease.is_none());
+                if can_steer {
+                    j.state.message_relay = Some(true);
+                }
+                let snap = j.state.clone();
+                st.store.save_state(&snap);
             }
-            let snap = j.state.clone();
-            st.store.save_state(&snap);
+            true
+        } else {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            false
         }
+    };
+    if !transitioned {
+        if let Some(ref b) = child_birth {
+            workers_core::identity::kill_verified_tree(child_pid, b);
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        drop(log_file);
+        release_lease(&mut lease);
+        return;
     }
 
     // Warn if resuming a session that is still busy in OpenCode.
@@ -1399,7 +1427,9 @@ pub async fn run_opencode(
     let mut msg_poll_busy = false;
     let (msg_poll_tx, mut msg_poll_rx) = mpsc::channel::<Vec<String>>(4);
 
-    let mut relay_receipts: HashMap<String, (u64, Result<String, String>)> = HashMap::new();
+    let relay_receipts: Arc<Mutex<HashMap<String, (u64, Result<String, String>)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let relay_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut next_prompt = stdin_for(&args.prompt);
 
     let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
@@ -1408,21 +1438,39 @@ pub async fn run_opencode(
 
     // Outer loop supports service-drop auto-resume (re-spawning child in the same session).
     'attempt: loop {
-        // Write prompt to stdin and close.
-        if let Some(mut stdin) = child.stdin.take() {
+        let attempt_ended = Arc::new(AtomicBool::new(false));
+        // Write prompt to stdin and close, tracking the task handle for explicit cleanup on abort.
+        let stdin_task = child.stdin.take().map(|mut stdin| {
             let text_bytes = next_prompt.as_bytes().to_vec();
+            let state_w = state.clone();
+            let job_id_w = job_id.clone();
+            let ended_w = attempt_ended.clone();
             tokio::spawn(async move {
+                // Guard the actual prompt write boundary against last-moment cancellation.
+                if ended_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                let still_active = {
+                    let st = state_w.lock().await;
+                    st.jobs
+                        .get(&job_id_w)
+                        .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+                        && !st.store.cancel_asked(&job_id_w)
+                };
+                if !still_active || ended_w.load(Ordering::SeqCst) {
+                    return;
+                }
                 let _ = stdin.write_all(&text_bytes).await;
                 let _ = stdin.shutdown().await;
-            });
-        }
+            })
+        });
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
         let (err_tx, mut err_rx) = mpsc::channel::<String>(32);
 
-        if let Some(out) = stdout {
+        let stdout_task = stdout.map(|out| {
             let ltx = line_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out);
@@ -1438,11 +1486,11 @@ pub async fn run_opencode(
                         }
                     }
                 }
-            });
-        }
+            })
+        });
         drop(line_tx);
 
-        if let Some(mut err_stream) = stderr {
+        let stderr_task = stderr.map(|mut err_stream| {
             let etx = err_tx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -1457,8 +1505,8 @@ pub async fn run_opencode(
                         }
                     }
                 }
-            });
-        }
+            })
+        });
         drop(err_tx);
 
         let mut stdout_done = false;
@@ -1611,15 +1659,27 @@ pub async fn run_opencode(
                     }
                 }
                 Some(req) = steer_rx.recv() => {
-                    let res = handle_opencode_steer(
-                        &state,
-                        &job_id,
-                        &req.id,
-                        &req.text,
-                        oc_session_ready && exit_code.is_none(),
-                        lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
-                    ).await;
-                    let _ = req.reply.send(res);
+                    let ready = oc_session_ready && exit_code.is_none();
+                    let ep = lease
+                        .as_ref()
+                        .and_then(|l| l.svc.clone())
+                        .or_else(|| owner_ep.clone());
+                    let state_s = state.clone();
+                    let job_id_s = job_id.clone();
+                    let ended_s = attempt_ended.clone();
+                    tokio::spawn(async move {
+                        let res = handle_opencode_steer(
+                            &state_s,
+                            &job_id_s,
+                            &req.id,
+                            &req.text,
+                            ready,
+                            ep.as_ref(),
+                            &ended_s,
+                        )
+                        .await;
+                        let _ = req.reply.send(res);
+                    });
                 }
                 _ = tick.tick() => {
                     let now = now_ms();
@@ -1661,15 +1721,18 @@ pub async fn run_opencode(
                         break;
                     }
 
-                    // Poll cross-instance message relays.
+                    // Poll cross-instance message relays off the main loop so slow HTTP
+                    // admission never stalls cancellation, stdout draining, or deadlines.
                     if can_steer {
                         let relayed = {
                             let st = state.lock().await;
                             scan_message_relays(&st, &job_id, now)
                         };
-                        relay_receipts.retain(|_, (dl, _)| *dl > now);
+                        relay_receipts.lock().await.retain(|_, (dl, _)| *dl > now);
                         for (req_id, relay_path, deadline, text) in relayed {
-                            if let Some((_, cached)) = relay_receipts.get(&req_id) {
+                            if let Some((_, cached)) =
+                                relay_receipts.lock().await.get(&req_id).cloned()
+                            {
                                 let reply_val = match cached {
                                     Ok(msg) => json!({ "reply": [msg] }),
                                     Err(err) => json!({ "reply": [format!("{job_id}: {err}"), true] }),
@@ -1682,30 +1745,62 @@ pub async fn run_opencode(
                                 }
                                 continue;
                             }
-                            let res = if deadline.saturating_sub(now_ms()) < 10_500 {
-                                Err("The message was not sent because its relay deadline was too close.".into())
-                            } else {
-                                handle_opencode_steer(
-                                    &state,
-                                    &job_id,
+                            if relay_in_flight.lock().await.contains(&req_id) {
+                                continue;
+                            }
+                            if deadline.saturating_sub(now_ms()) < 10_500 {
+                                let res: Result<String, String> = Err(
+                                    "The message was not sent because its relay deadline was too close."
+                                        .into(),
+                                );
+                                let reply_val =
+                                    json!({ "reply": [format!("{job_id}: {}", res.as_ref().unwrap_err()), true] });
+                                relay_receipts.lock().await.insert(req_id, (deadline, res));
+                                if now_ms() < deadline && relay_path.exists() {
+                                    let _ = workers_core::lock::atomic_write_retry(
+                                        &relay_path,
+                                        format!("{reply_val}\n").as_bytes(),
+                                    );
+                                }
+                                continue;
+                            }
+                            relay_in_flight.lock().await.insert(req_id.clone());
+                            let ready = oc_session_ready && exit_code.is_none();
+                            let ep = lease
+                                .as_ref()
+                                .and_then(|l| l.svc.clone())
+                                .or_else(|| owner_ep.clone());
+                            let state_s = state.clone();
+                            let job_id_s = job_id.clone();
+                            let ended_s = attempt_ended.clone();
+                            let receipts_s = relay_receipts.clone();
+                            let inflight_s = relay_in_flight.clone();
+                            tokio::spawn(async move {
+                                let res = handle_opencode_steer(
+                                    &state_s,
+                                    &job_id_s,
                                     &req_id,
                                     &text,
-                                    oc_session_ready && exit_code.is_none(),
-                                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                                    ready,
+                                    ep.as_ref(),
+                                    &ended_s,
                                 )
-                                .await
-                            };
-                            let reply_val = match &res {
-                                Ok(msg) => json!({ "reply": [msg] }),
-                                Err(err) => json!({ "reply": [format!("{job_id}: {err}"), true] }),
-                            };
-                            relay_receipts.insert(req_id, (deadline, res));
-                            if now_ms() < deadline && relay_path.exists() {
-                                let _ = workers_core::lock::atomic_write_retry(
-                                    &relay_path,
-                                    format!("{reply_val}\n").as_bytes(),
-                                );
-                            }
+                                .await;
+                                let reply_val = match &res {
+                                    Ok(msg) => json!({ "reply": [msg] }),
+                                    Err(err) => {
+                                        json!({ "reply": [format!("{job_id_s}: {err}"), true] })
+                                    }
+                                };
+                                receipts_s.lock().await.insert(req_id.clone(), (deadline, res));
+                                inflight_s.lock().await.remove(&req_id);
+                                if now_ms() < deadline && relay_path.exists() {
+                                    let _ = workers_core::lock::atomic_write_retry(
+                                        &relay_path,
+                                        format!("{reply_val}\n").as_bytes(),
+                                    );
+                                }
+                            });
                         }
                     }
 
@@ -1799,6 +1894,18 @@ pub async fn run_opencode(
                     }
                 }
             }
+        }
+
+        // Mark attempt ended and clean up spawned I/O tasks so nothing leaks across attempts or abort.
+        attempt_ended.store(true, Ordering::SeqCst);
+        if let Some(h) = stdin_task {
+            h.abort();
+        }
+        if let Some(h) = stdout_task {
+            h.abort();
+        }
+        if let Some(h) = stderr_task {
+            h.abort();
         }
 
         // Handle abort (cancel or timeout).
@@ -2034,12 +2141,35 @@ pub async fn run_opencode(
                 finish_job(&mut st, &job_id_str, status, reply, false);
             };
 
+            // Compute the active idle deadline so idle timeout remains enforced through every
+            // reconnect phase (matching Node where the idle timer stays armed during reconnect).
+            let (idle_deadline, idle_limit_ms, idle_flight_snap) = {
+                let now = now_ms();
+                let last_ev = {
+                    let st = state.lock().await;
+                    st.jobs
+                        .get(&job_id)
+                        .and_then(|j| j.state.last_event)
+                        .unwrap_or(now)
+                };
+                let flight = acc.flight_now(probe_flight.as_ref());
+                let quiet_ms = now.saturating_sub(last_ev);
+                let (limit_ms, _) = idle_verdict(quiet_ms, idle_ms, tool_idle_ms, flight.is_some());
+                let rem_ms = limit_ms.saturating_sub(quiet_ms);
+                (
+                    tokio::time::Instant::now() + Duration::from_millis(rem_ms),
+                    limit_ms,
+                    flight,
+                )
+            };
+
             let check_abort_now =
                 |cancel_rx: &mut mpsc::UnboundedReceiver<JobCancel>,
                  state: &Arc<tokio::sync::Mutex<ServerState>>| {
                     let job_id = job_id.clone();
                     let state = state.clone();
                     let rx_res = cancel_rx.try_recv().ok();
+                    let idle_flight = idle_flight_snap.clone();
                     async move {
                         if let Some(kind) = rx_res {
                             let (reason, fast) = match kind {
@@ -2057,9 +2187,18 @@ pub async fn run_opencode(
                                 false,
                             ));
                         }
+                        if tokio::time::Instant::now() >= idle_deadline {
+                            return Some((
+                                "timeout",
+                                idle_reason(idle_limit_ms, idle_flight.as_ref(), now_ms()),
+                                false,
+                            ));
+                        }
                         let peer_cancelled = {
                             let st = state.lock().await;
-                            st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                            st.jobs
+                                .get(&job_id)
+                                .is_none_or(|j| !j.state.is_pending() || j.cancelled)
                                 || st.store.cancel_asked(&job_id)
                         };
                         if peer_cancelled {
@@ -2069,7 +2208,7 @@ pub async fn run_opencode(
                     }
                 };
 
-            // Backoff wait: keep cancellation (local + peer) and wall-clock deadline observable.
+            // Backoff wait: keep cancellation (local + peer), idle deadline and wall-clock deadline observable.
             let backoff_end = tokio::time::Instant::now() + Duration::from_millis(resume_wait_ms);
             let mut backoff_abort: Option<(&'static str, String, bool)> = None;
             loop {
@@ -2087,6 +2226,14 @@ pub async fn run_opencode(
                         backoff_abort = Some((
                             "timeout",
                             format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                            false,
+                        ));
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(idle_deadline) => {
+                        backoff_abort = Some((
+                            "timeout",
+                            idle_reason(idle_limit_ms, idle_flight_snap.as_ref(), now_ms()),
                             false,
                         ));
                         break;
@@ -2138,7 +2285,10 @@ pub async fn run_opencode(
                 let acq_fut = profile.acquire(AcquireOptions {
                     continuing: true,
                     cancelled: Some(Box::new(move || {
-                        flag.load(Ordering::SeqCst) || tokio::time::Instant::now() >= wall_deadline
+                        let now_i = tokio::time::Instant::now();
+                        flag.load(Ordering::SeqCst)
+                            || now_i >= wall_deadline
+                            || now_i >= idle_deadline
                     })),
                     ..Default::default()
                 });
@@ -2160,6 +2310,15 @@ pub async fn run_opencode(
                             reconn_abort = Some((
                                 "timeout",
                                 format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                                false,
+                            ));
+                            break None;
+                        }
+                        _ = tokio::time::sleep_until(idle_deadline) => {
+                            reconn_cancelled.store(true, Ordering::SeqCst);
+                            reconn_abort = Some((
+                                "timeout",
+                                idle_reason(idle_limit_ms, idle_flight_snap.as_ref(), now_ms()),
                                 false,
                             ));
                             break None;
@@ -2270,6 +2429,14 @@ pub async fn run_opencode(
                             ));
                             break;
                         }
+                        _ = tokio::time::sleep_until(idle_deadline) => {
+                            reconn_abort = Some((
+                                "timeout",
+                                idle_reason(idle_limit_ms, idle_flight_snap.as_ref(), now_ms()),
+                                false,
+                            ));
+                            break;
+                        }
                         res = &mut check_idle_fut => {
                             if let Err(e) = res {
                                 reconn_err = Some(e);
@@ -2344,6 +2511,14 @@ pub async fn run_opencode(
                             ));
                             break;
                         }
+                        _ = tokio::time::sleep_until(idle_deadline) => {
+                            reconn_abort = Some((
+                                "timeout",
+                                idle_reason(idle_limit_ms, idle_flight_snap.as_ref(), now_ms()),
+                                false,
+                            ));
+                            break;
+                        }
                         cleared = &mut clear_fut => {
                             if !cleared {
                                 reconn_err = Some(
@@ -2405,7 +2580,7 @@ pub async fn run_opencode(
                     if let Some((st_kind, reason, fast)) =
                         check_abort_now(&mut cancel_rx, &state).await
                     {
-                        let _ = new_child.kill().await;
+                        let _ = new_child.start_kill();
                         let _ =
                             tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
                         drop(log_file);
@@ -2430,7 +2605,7 @@ pub async fn run_opencode(
                     child_pid = child.id().unwrap_or(0);
                     if let Some(ref l) = lease {
                         if let Err(e) = l.bind_client(child_pid) {
-                            let _ = child.kill().await;
+                            let _ = child.start_kill();
                             let _ =
                                 tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                             acc.errors.push(format!(
@@ -2465,11 +2640,38 @@ pub async fn run_opencode(
                         let mut st = state.lock().await;
                         if let Some(j) = st.jobs.get_mut(&job_id) {
                             j.state.child_pid = Some(child_pid);
-                            j.state.child_birth = new_birth;
+                            j.state.child_birth = new_birth.clone();
                             j.state.last_event = Some(now_ms());
                             let snap = j.state.clone();
                             st.store.save_state(&snap);
                         }
+                    }
+                    // Final handoff guard right before submitting RESUME_PROMPT to stdin.
+                    if let Some((st_kind, reason, fast)) =
+                        check_abort_now(&mut cancel_rx, &state).await
+                    {
+                        if let Some(ref b) = new_birth {
+                            workers_core::identity::kill_verified_tree(child_pid, b);
+                        }
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                        drop(log_file);
+                        reconnect_abort(
+                            st_kind,
+                            reason,
+                            fast,
+                            lease.take(),
+                            owner_ep.take(),
+                            cur_ses,
+                            acc,
+                            state,
+                            job_id,
+                            exe,
+                            service_mode,
+                            profile,
+                        )
+                        .await;
+                        return;
                     }
                     next_prompt = stdin_for(RESUME_PROMPT);
                     continue 'attempt;
@@ -2660,8 +2862,9 @@ async fn handle_opencode_steer(
     text: &str,
     ready: bool,
     svc: Option<&ServiceEndpoint>,
+    ended: &AtomicBool,
 ) -> Result<String, String> {
-    if !ready {
+    if !ready || ended.load(Ordering::SeqCst) {
         return Err(
             "OpenCode has no running session for this job yet or the run just ended.".into(),
         );
@@ -2673,10 +2876,11 @@ async fn handle_opencode_steer(
         let st = state.lock().await;
         st.jobs
             .get(job_id)
+            .filter(|j| j.state.is_pending() && !j.cancelled)
             .map(|j| j.state.session.clone())
             .unwrap_or_default()
     };
-    if session.is_empty() {
+    if session.is_empty() || ended.load(Ordering::SeqCst) {
         return Err(
             "OpenCode has no running session for this job yet or the run just ended.".into(),
         );
@@ -2689,6 +2893,11 @@ async fn handle_opencode_steer(
         Duration::from_secs(4),
     )
     .await?;
+    if ended.load(Ordering::SeqCst) {
+        return Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        );
+    }
     let data = active_resp.get("data");
     let is_active = match data {
         Some(Value::Array(arr)) => arr.iter().any(|e| {
@@ -2707,6 +2916,16 @@ async fn handle_opencode_steer(
     let message_id = format!("msg_{req_id}");
     {
         let mut st = state.lock().await;
+        if ended.load(Ordering::SeqCst)
+            || st
+                .jobs
+                .get(job_id)
+                .is_none_or(|j| !j.state.is_pending() || j.cancelled)
+        {
+            return Err(
+                "OpenCode has no running session for this job yet or the run just ended.".into(),
+            );
+        }
         let snap_opt = if let Some(j) = st.jobs.get_mut(job_id) {
             j.state
                 .messages
@@ -2739,6 +2958,20 @@ async fn handle_opencode_steer(
         if !saved {
             return Err("Could not record the OpenCode message for cleanup.".into());
         }
+    }
+
+    if ended.load(Ordering::SeqCst) {
+        let mut st = state.lock().await;
+        if let Some(j) = st.jobs.get_mut(job_id) {
+            if let Some(ref mut ms) = j.state.messages {
+                ms.retain(|m| m.id != message_id);
+            }
+            let snap = j.state.clone();
+            st.store.save_state(&snap);
+        }
+        return Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        );
     }
 
     let resp = service_api(
