@@ -1,5 +1,6 @@
 mod auth;
 mod catalog;
+mod cli;
 mod config;
 mod job;
 mod mcp;
@@ -37,6 +38,10 @@ async fn main() {
             }
             "auth" => {
                 let code = auth::run_auth_cli(&args[1..]).await;
+                std::process::exit(code);
+            }
+            "cli" => {
+                let code = cli::run_cli(&args[1..]).await;
                 std::process::exit(code);
             }
             _ => {}

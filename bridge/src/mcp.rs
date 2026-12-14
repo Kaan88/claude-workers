@@ -929,7 +929,7 @@ pub async fn handle_message(
 
             match tool_name {
                 "run" => {
-                    let prob = run_problem_async(state.clone(), tx.clone(), &mut args).await;
+                    let prob = run_problem_async(state.clone(), tx.clone(), &mut args, false).await;
                     let result = match prob {
                         Err(bad) => Err(bad),
                         Ok(worker) => {
@@ -1497,7 +1497,7 @@ async fn message_job(state: Arc<Mutex<ServerState>>, id: &str, text: &str) -> (S
     )
 }
 
-async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool) {
+pub(crate) async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool) {
     let (found, is_own) = {
         let st = state.lock().await;
         st.current_job_state(&id)
@@ -1815,10 +1815,11 @@ async fn demand_catalog(
     }
 }
 
-async fn run_problem_async(
+pub(crate) async fn run_problem_async(
     state: Arc<Mutex<ServerState>>,
     tx: mpsc::UnboundedSender<String>,
     args: &mut Map<String, Value>,
+    force_named: bool,
 ) -> Result<Option<WorkerEntry>, String> {
     let (resolved_worker, prev_runner_map, kind) = {
         let mut st = state.lock().await;
@@ -1836,7 +1837,7 @@ async fn run_problem_async(
                 "This copy of the bridge was started by a worker ({by}), and a worker does not hand work to other workers. Do the task yourself, and say in your reply what should be given to another worker."
             ));
         }
-        let named = !st.cfg.allow_any;
+        let named = force_named || !st.cfg.allow_any;
         let prev_worker_map: Option<String> = args
             .get("session")
             .and_then(Value::as_str)
