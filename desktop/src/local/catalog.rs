@@ -174,6 +174,7 @@ pub struct CatalogModel {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    pub context: Option<u64>,
     pub free: bool,
     pub local: bool,
 }
@@ -223,6 +224,7 @@ pub fn parse_catalog(json: &str) -> Result<Vec<CatalogModel>, String> {
                     .flatten()
                     .filter_map(|v| v["id"].as_str().map(str::to_owned))
                     .collect(),
+                context: m["limit"]["context"].as_u64().filter(|n| *n > 0),
                 free: is_free_model(m),
                 local: is_local_url(text(&m["settings"]["baseURL"])),
             })

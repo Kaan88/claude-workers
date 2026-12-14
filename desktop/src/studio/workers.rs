@@ -22,6 +22,8 @@ const KEY: u16 = 69;
 const OVERRIDES: u16 = 70;
 const AGY_MANUAL_MODEL: u16 = 71;
 const NETWORK: u16 = 72;
+const MAX_CONTEXT: u16 = 73;
+const DEFAULT_MAX_CONTEXT: u16 = 74;
 
 #[cfg(test)]
 mod editor_tests {
@@ -152,6 +154,70 @@ mod editor_tests {
         app.local_field_edited(FieldId::Studio(MODEL));
         assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
     }
+
+    #[test]
+    fn context_cap_validation_default_and_per_worker_overrides() {
+        assert!(local::check_workers(&json!({"maxContext": 400_000, "workers": {
+            "sol": {"runs": "codex", "model": "gpt-6.2-sol", "maxContext": 200_000},
+            "uncapped": {"runs": "codex", "maxContext": 0}
+        }})).is_ok());
+        assert!(local::check_workers(&json!({"maxContext": -1, "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"maxContext": "400k", "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"maxContext": 400.5, "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"workers": {"bad": {"runs": "codex", "maxContext": -5}}})).is_err());
+
+        let (_dir, mut app) = super::super::review_regressions::app();
+        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
+            "sol": {"runs": "codex", "model": "gpt-6.2-sol"},
+            "agy": {"runs": "antigravity", "model": "gemini-4-neon"},
+        });
+        app.local_done(Reply::CodexCatalog(local::CodexContextCatalog {
+            windows: std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 500_000)]),
+            default_model: None,
+        }));
+
+        // Set global default cap to 400k via the default context cap modal.
+        app.studio_action(Action::DefaultMaxContext);
+        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "400k");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
+
+        // Invalid input is rejected without modifying the draft.
+        app.studio_action(Action::DefaultMaxContext);
+        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "-50");
+        assert!(app.submit_studio().is_err());
+        app.close_studio_dialog();
+        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
+
+        // Edit worker to set a per-worker override (200k), then 0 (explicit no cap), then blank (inherit).
+        app.studio_action(Action::Worker(Some("sol".into())));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 400k")
+        )));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "200k");
+        app.local_field_edited(FieldId::Studio(MAX_CONTEXT));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 200k")
+        )));
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(200_000));
+
+        app.studio_action(Action::Worker(Some("sol".into())));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "0");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(0));
+
+        app.studio_action(Action::Worker(Some("sol".into())));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "");
+        app.submit_studio().unwrap();
+        assert!(app.workers_document()["workers"]["sol"].get("maxContext").is_none());
+
+        // Antigravity editor shows cap not supported by agy.
+        app.studio_action(Action::Worker(Some("agy".into())));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v.contains("cap not supported by agy"))
+        )));
+    }
 }
 
 impl App {
@@ -183,6 +249,30 @@ impl App {
         let default = local::default_worker(self.workers_document()).unwrap_or("First OpenCode worker").to_owned();
         let filter = self.studio_toolbar(v, "Default worker for Claude", &default, Action::DefaultWorker);
         let Some(d) = &self.studio.draft else { return };
+        {
+            let pal = v.ui.pal;
+            let y = v.y;
+            let cap_value = local::default_max_context(d.workers())
+                .map_or_else(|| "No cap".into(), local::format_context_tokens);
+            let label = "Default context cap";
+            let label_w = v.p.measure(Face::Ui, 13.0, label) + 14.0;
+            v.p.text(Face::Ui, 13.0, v.x, y + 16.0, label, pal.text, label_w);
+            let box_w = 132.0;
+            v.select(Rect::new(v.x + label_w, y, box_w, 32.0), &cap_value, Action::DefaultMaxContext);
+            let hint_x = v.x + label_w + box_w + 14.0;
+            if v.x + v.w > hint_x + 40.0 {
+                v.p.text(
+                    Face::Ui,
+                    12.5,
+                    hint_x,
+                    y + 16.0,
+                    "Applies to all workers unless overridden",
+                    pal.muted,
+                    v.x + v.w - hint_x,
+                );
+            }
+            v.y += 44.0;
+        }
         if d.workers_imported() && !d.is_changed(local::LocalFile::Workers) {
             v.notice(
                 "Made from the bridge’s fallback and earlier worker settings.",
@@ -200,24 +290,36 @@ impl App {
         let list: Vec<_> = local::workers(d.workers())
             .into_iter()
             .filter(|w| {
+                let worker_val = &d.workers()["workers"][w.name];
                 let route = local::resolve_worker_route(
                     d.opencode(),
-                    &d.workers()["workers"][w.name],
+                    worker_val,
                     self.running().map(|g| g.listen.as_str()),
                 );
-                matches_filter(&filter, &[w.name, &route.model, &route.account, w.description.unwrap_or("")])
+                let ctx = local::resolve_worker_context(
+                    d.opencode(),
+                    d.workers(),
+                    worker_val,
+                    &self.studio.catalog,
+                    &self.studio.codex_catalog,
+                );
+                matches_filter(
+                    &filter,
+                    &[w.name, &route.model, &route.account, &ctx.list_label(), w.description.unwrap_or("")],
+                )
             })
             .collect();
         let selected =
             list.iter().position(|w| Some(w.name) == self.studio.worker.as_deref()).or((!list.is_empty()).then_some(0));
         let wide = v.w >= 730.0;
-        let mut cols = vec![Col::new("Worker", 1.2)];
+        let mut cols = vec![Col::new("Worker", if wide { 1.1 } else { 1.15 })];
         if wide {
             cols.push(Col::new("Runs", 1.0));
         }
-        cols.push(Col::new("Effective target", 2.15));
+        cols.push(Col::new("Effective target", 1.75));
+        cols.push(Col::new("Context", if wide { 1.15 } else { 1.25 }));
         if wide {
-            cols.push(Col::new("Account", 1.0));
+            cols.push(Col::new("Account", 0.95));
         }
         cols.extend([Col::fixed("Enabled", 81.0), Col::fixed("Actions", if wide { 187.0 } else { 102.0 })]);
         let rows = list
@@ -228,10 +330,18 @@ impl App {
                     Rect::new(v.x, v.y + 32.0 + i as f32 * ROW_H, v.w, ROW_H),
                     act(Action::SelectWorker(w.name.into())),
                 );
+                let worker_val = &d.workers()["workers"][w.name];
                 let r = local::resolve_worker_route(
                     d.opencode(),
-                    &d.workers()["workers"][w.name],
+                    worker_val,
                     self.running().map(|g| g.listen.as_str()),
+                );
+                let ctx = local::resolve_worker_context(
+                    d.opencode(),
+                    d.workers(),
+                    worker_val,
+                    &self.studio.catalog,
+                    &self.studio.codex_catalog,
                 );
                 let mut row = vec![Cell::Mono(w.name.into())];
                 if wide {
@@ -242,6 +352,7 @@ impl App {
                     None => Cell::Mono(r.model),
                 };
                 row.push(target);
+                row.push(Cell::Text(ctx.list_label()));
                 if wide {
                     row.push(Cell::Text(r.account));
                 }
@@ -279,6 +390,13 @@ impl App {
         if let Some(w) = selected.map(|i| &list[i]) {
             let value = &d.workers()["workers"][w.name];
             let r = local::resolve_worker_route(d.opencode(), value, self.running().map(|g| g.listen.as_str()));
+            let ctx = local::resolve_worker_context(
+                d.opencode(),
+                d.workers(),
+                value,
+                &self.studio.catalog,
+                &self.studio.codex_catalog,
+            );
             let opencode_agent = w.agent.filter(|_| w.runs == Some(WorkerRuns::OpenCode));
             if let Some(agent) = opencode_agent {
                 v.right_buttons(
@@ -309,6 +427,7 @@ impl App {
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),
+                    ("Context", ctx.detail_label()),
                     ("Plan limit", self.studio.worker_quotas.worker_label(w.runs, w.model).unwrap_or_default()),
                     (
                         "Capability",
@@ -435,6 +554,23 @@ impl App {
                 );
                 self.open_picker("Default worker for Claude", choices, PickTarget::DefaultWorker);
             }
+            Action::DefaultMaxContext => {
+                let current = local::default_max_context(self.workers_document())
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                self.begin_form();
+                self.form_input(DEFAULT_MAX_CONTEXT, &current, false);
+                self.open_form(Form::new(
+                    "Default context cap",
+                    Edit::DefaultMaxContext,
+                    "Apply to draft",
+                    vec![
+                        Row::Input("Max context (tokens)", DEFAULT_MAX_CONTEXT),
+                        Row::Text("Applies to every worker unless a worker sets its own override. Enter tokens (e.g. 400000 or 400k), or 0 / blank for no cap.".into()),
+                        Row::Text("Codex uses model_auto_compact_token_limit, OpenCode caps limit.context in the worker config copy, and Claude Code uses CLAUDE_CODE_AUTO_COMPACT_WINDOW. Antigravity CLI (agy) does not support a cap.".into()),
+                    ],
+                ));
+            }
             Action::Worker(name) => self.worker_form(name),
             Action::WorkerMenu(name) => {
                 self.begin_form();
@@ -520,6 +656,7 @@ impl App {
         let w = name
             .as_ref()
             .map_or(json!({"runs":"claude","model":"sonnet"}), |n| self.workers_document()["workers"][n].clone());
+        let max_ctx = local::worker_max_context(&w).map(|n| n.to_string()).unwrap_or_default();
         self.begin_form();
         for (n, value) in [
             (NAME, name.as_deref().unwrap_or("")),
@@ -529,6 +666,7 @@ impl App {
             (EFFORT, string(&w["effort"])),
             (DESC, string(&w["description"])),
             (EDITS, if w["readOnly"] == true { "never" } else { "follow" }),
+            (MAX_CONTEXT, max_ctx.as_str()),
         ] {
             self.form_input(n, value, false);
         }
@@ -582,8 +720,8 @@ impl App {
     }
 
     pub(super) fn worker_field_edited(&mut self, n: u16) {
-        if n == MODEL && self.studio.form.as_ref().is_some_and(|form| {
-            matches!(form.edit, Edit::Worker(_)) && form.flag(AGY_MANUAL_MODEL)
+        if matches!(n, MODEL | MAX_CONTEXT) && self.studio.form.as_ref().is_some_and(|form| {
+            matches!(form.edit, Edit::Worker(_))
         }) {
             self.refresh_worker_form();
         }
@@ -678,7 +816,36 @@ impl App {
         if runs == WorkerRuns::Antigravity {
             rows.push(Row::Toggle("Allow URL reads in read-only jobs", NETWORK));
         }
+        let mut preview = json!({ "runs": runs.as_str() });
+        let current_model = self.input(MODEL);
+        if !current_model.is_empty() {
+            preview["model"] = json!(current_model);
+        }
+        let current_agent = self.input(AGENT);
+        if !current_agent.is_empty() {
+            preview["agent"] = json!(current_agent);
+        }
+        if let Ok(Some(override_cap)) = local::parse_max_context_input(&self.input(MAX_CONTEXT)) {
+            preview["maxContext"] = json!(override_cap);
+        }
+        let ctx_info = local::resolve_worker_context(
+            self.config(),
+            self.workers_document(),
+            &preview,
+            &self.studio.catalog,
+            &self.studio.codex_catalog,
+        );
+        let global_default = local::default_max_context(self.workers_document())
+            .map_or_else(|| "no cap".into(), local::format_context_tokens);
+        let cap_hint = if runs == WorkerRuns::Antigravity {
+            "Antigravity CLI (agy) does not support a context cap.".into()
+        } else {
+            format!("Blank inherits default ({global_default}). Enter tokens (e.g. 400000 or 400k), or 0 for no cap.")
+        };
         rows.extend([
+            Row::Facts(vec![("Context window", ctx_info.detail_label())]),
+            Row::Input("Max context (tokens)", MAX_CONTEXT),
+            Row::Text(cap_hint),
             Row::Choice(
                 "Worker job access",
                 EDITS,
@@ -699,6 +866,10 @@ impl App {
     pub(super) fn submit_worker_form(&mut self, form: &Form) -> Result<(), String> {
         match &form.edit {
             Edit::DeleteWorker(name) => local::delete_worker(self.draft_mut()?.workers_mut(), name),
+            Edit::DefaultMaxContext => {
+                let parsed = local::parse_max_context_input(&self.input(DEFAULT_MAX_CONTEXT))?;
+                local::set_default_max_context(self.draft_mut()?.workers_mut(), parsed);
+            }
             Edit::Worker(old) => {
                 let name = self.input(NAME);
                 let mut entry = old.as_ref().map_or(json!({}), |n| self.workers_document()["workers"][n].clone());
@@ -729,6 +900,8 @@ impl App {
                         local::set_path(&mut entry, &["network"], form.flag(NETWORK).then(|| json!(true)));
                     }
                 }
+                let parsed_cap = local::parse_max_context_input(&self.input(MAX_CONTEXT))?;
+                local::set_path(&mut entry, &["maxContext"], parsed_cap.map(Value::from));
                 local::set_path(&mut entry, &["description"], optional(self.input(DESC)));
                 local::set_path(&mut entry, &["readOnly"], (self.input(EDITS) == "never").then(|| json!(true)));
                 local::set_path(&mut entry, &["disabled"], (!form.flag(ENABLED)).then(|| json!(true)));
