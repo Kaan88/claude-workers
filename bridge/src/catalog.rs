@@ -228,7 +228,7 @@ async fn oc_service(
     let Some(svc) = owner_endpoint() else {
         return Ok(None);
     };
-    let resp = direct_http_json(&svc.url, method, &path, &svc.password, timeout).await?;
+    let resp = direct_http_json(&svc, method, &path, timeout).await?;
     if matches!(resp.status, 401 | 403 | 404 | 405) {
         return Ok(None);
     }

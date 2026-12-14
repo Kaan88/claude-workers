@@ -1332,7 +1332,11 @@ impl StateStore {
                     .open(&path)
                 {
                     Ok(mut file) => {
-                        let _ = file.write_all(payload.as_bytes());
+                        if file.write_all(payload.as_bytes()).is_err() {
+                            drop(file);
+                            let _ = fs::remove_file(&path);
+                            break;
+                        }
                         drop(file);
                         self.held.insert(path.clone(), job_id.to_string());
                         return Some(path);
@@ -1344,7 +1348,15 @@ impl StateStore {
                         continue;
                     }
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        let Ok(stale_raw) = fs::read(&path) else {
+                            break;
+                        };
                         if !self.slot_stale_with(&path, now, own_states) {
+                            break;
+                        }
+                        // Re-verify right before deletion that the slot still holds the exact
+                        // stale payload we inspected, so we do not delete a peer's fresh slot.
+                        if fs::read(&path).ok().as_deref() != Some(stale_raw.as_slice()) {
                             break;
                         }
                         if fs::remove_file(&path).is_err() {
@@ -1411,11 +1423,14 @@ impl StateStore {
         let age_ms = now.saturating_sub(mtime);
         let state = if info.job.is_empty() {
             None
+        } else if let Some(s) = own_states.get(&info.job) {
+            Some(s.clone())
         } else {
-            own_states
-                .get(&info.job)
-                .cloned()
-                .or_else(|| self.read_state(&info.job))
+            match self.read_state_checked(&info.job) {
+                ReadStateOutcome::Found(s) => Some(s),
+                // Treat an unreadable job record conservatively (never as finished).
+                ReadStateOutcome::Unreadable | ReadStateOutcome::Missing => None,
+            }
         };
         let owner_still_there = match &state {
             Some(s) => !self.owner_gone(s, now),
@@ -2136,5 +2151,38 @@ mod tests {
             codex_tmp_dir.exists(),
             "prune_codex_temps must not delete temp dir for an unreadable job record"
         );
+    }
+
+    #[test]
+    fn slot_reclaim_respects_live_and_unreadable_records_and_reclaims_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path().to_path_buf());
+        let slot = store.slot_dir.join("all.0");
+
+        // Live PID with unreadable job record must NOT be treated as stale.
+        fs::write(store.state_path("job_unr_1"), "{corrupt").unwrap();
+        fs::write(
+            &slot,
+            serde_json::json!({ "pid": std::process::id(), "job": "job_unr_1" }).to_string(),
+        )
+        .unwrap();
+        assert!(
+            store.try_take("all", 1, "job_new_1", &HashMap::new()).is_none(),
+            "live owner slot with unreadable job record must not be reclaimed"
+        );
+
+        // Dead PID slot IS reclaimed and replaced with our payload.
+        fs::write(
+            &slot,
+            serde_json::json!({ "pid": 999_999_999u32, "job": "job_dead_9" }).to_string(),
+        )
+        .unwrap();
+        let taken = store
+            .try_take("all", 1, "job_new_2", &HashMap::new())
+            .expect("dead owner slot should be reclaimed");
+        assert_eq!(taken, slot);
+        let info = store.slot_info(&slot).unwrap();
+        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info.job, "job_new_2");
     }
 }

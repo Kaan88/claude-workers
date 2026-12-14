@@ -167,6 +167,60 @@ fn self_birth_cached() -> Result<String, ServiceError> {
     Ok(stamp)
 }
 
+/// Reproduces Node/ICU default (`en-US` DUCET) `String.prototype.localeCompare` ordering
+/// for config directory filenames so Node and Rust compute identical OpenCode config hashes.
+pub fn icu_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    const ASCII_PRIMARY: &[u8] =
+        b" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+
+    fn primary_key(ch: char) -> (u8, u32) {
+        if ch.is_ascii() {
+            let lower = (ch as u8).to_ascii_lowercase();
+            if let Some(pos) = ASCII_PRIMARY.iter().position(|&x| x == lower) {
+                return (1, pos as u32);
+            }
+            return (0, u32::from(lower));
+        }
+        let folded = ch.to_lowercase().next().unwrap_or(ch);
+        (2, u32::from(folded))
+    }
+
+    fn tertiary_key(ch: char) -> u8 {
+        if ch.is_uppercase() {
+            1
+        } else {
+            0
+        }
+    }
+
+    let mut ia = a.chars();
+    let mut ib = b.chars();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                let ord = primary_key(ca).cmp(&primary_key(cb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => break,
+        }
+    }
+
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        let ord = tertiary_key(ca).cmp(&tertiary_key(cb));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    a.cmp(b)
+}
+
 fn skip_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -409,11 +463,10 @@ impl Profile {
                 .flatten()
                 .collect();
             entries.sort_by(|a, b| {
-                a.file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .cmp(&b.file_name().to_string_lossy().to_lowercase())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
+                icu_locale_cmp(
+                    &a.file_name().to_string_lossy(),
+                    &b.file_name().to_string_lossy(),
+                )
             });
 
             for e in entries {
@@ -2584,5 +2637,150 @@ mod tests {
         assert!(lease.starting("claude-delegate j1", None).is_err());
         assert!(lease.track("ses_1").is_err());
         assert!(lease.bind_client(std::process::id()).is_err());
+    }
+
+    #[tokio::test]
+    async fn personal_direct_http_pins_socket_and_never_sends_auth_to_unrelated_listener() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_clone = requests.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                    req_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n").await;
+            }
+        });
+
+        let fake_ep = ServiceEndpoint {
+            pid: std::process::id().wrapping_add(999_999),
+            url: format!("http://127.0.0.1:{port}"),
+            password: "personal-secret".into(),
+            birth: "wrong".into(),
+        };
+        let err = http::direct_http_json(&fake_ep, "GET", "/api/session/active", Duration::from_secs(2))
+            .await
+            .err()
+            .expect("must reject unverified personal service listener");
+        assert!(err.contains("verified"), "got: {err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[test]
+    fn icu_locale_cmp_and_snapshot_hash_match_node_job_service() {
+        let mut names = vec![
+            "agent-foo.md",
+            "agent_foo.md",
+            "agent.foo.md",
+            "Agent.md",
+            "agent.md",
+            "a-b.md",
+            "A_b.md",
+            "AA",
+            "Aa",
+            "aA",
+            "aa",
+        ];
+        names.sort_by(|a, b| icu_locale_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "A_b.md",
+                "a-b.md",
+                "aa",
+                "aA",
+                "Aa",
+                "AA",
+                "agent_foo.md",
+                "agent-foo.md",
+                "agent.foo.md",
+                "agent.md",
+                "Agent.md",
+            ]
+        );
+
+        // Compare the actual SHA-256 config hash produced by Rust `Profile::snapshot()` against
+        // Node's `job-service.mjs` on a real config directory with `_` vs `-` and mixed case.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("agents")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(src.join("agents").join("agent_foo.md"), "underscore\n").unwrap();
+        fs::write(src.join("agents").join("agent-foo.md"), "hyphen\n").unwrap();
+        fs::write(src.join("agents").join("agent.foo.md"), "dot\n").unwrap();
+        fs::write(src.join("agents").join("A_beta.md"), "upper-underscore\n").unwrap();
+        fs::write(src.join("agents").join("a-beta.md"), "lower-hyphen\n").unwrap();
+        fs::write(src.join("opencode.json"), r#"{"model":"openai/gpt-5"}"#).unwrap();
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let job_service_url = {
+            let s = repo_root
+                .join("job-service.mjs")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+        let out = std::process::Command::new("node")
+            .args([
+                "-e",
+                &format!(
+                    "import({url}).then(async m => {{ const l = await m.acquire({{}}); l.release(); }})",
+                    url = serde_json::to_string(&job_service_url).unwrap()
+                ),
+            ])
+            .env("WORKERS_HOME", &home)
+            .env("OPENCODE_CONFIG_DIR", &src)
+            .env("OPENCODE_EXE", dir.path().join("no-opencode.exe"))
+            .output()
+            .expect("run node job-service.mjs");
+        assert!(
+            out.status.success(),
+            "node job-service.mjs failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gen_path = home.join("job-service").join("generation.json");
+        let node_gen: Value =
+            serde_json::from_str(&fs::read_to_string(&gen_path).unwrap()).unwrap();
+        let node_hash = node_gen["hash"].as_str().expect("node hash");
+
+        // Build matching Rust Profile with the exact same `home` and `src`.
+        let root = home.join("job-service");
+        let dst = root.join("config");
+        let xdg_state_home = root.join("state");
+        let xdg_data_home = root.join("data");
+        let profile = Profile {
+            exe: dir.path().join("no-opencode.exe").to_string_lossy().into_owned(),
+            home: home.clone(),
+            home_overridden: true,
+            root: root.clone(),
+            src: src.clone(),
+            dst,
+            registration: xdg_state_home.join("opencode").join("service.json"),
+            contract: home.join("job-service.json"),
+            manifest: root.join("generation.json"),
+            leases: root.join("clients"),
+            admission: root.join("admission"),
+            worker_file: home.join("workers.json"),
+            xdg_state_home,
+            xdg_data_home,
+            opencode_db: root.join("jobs.db"),
+        };
+        let rust_hash = profile.snapshot().unwrap().hash;
+        assert_eq!(
+            rust_hash, node_hash,
+            "Rust and Node job-service.mjs must compute identical config hashes"
+        );
     }
 }

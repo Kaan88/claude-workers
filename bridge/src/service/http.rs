@@ -271,24 +271,40 @@ pub async fn service_api(
 }
 
 /// Direct HTTP request to a personal OpenCode service (`ocService`).
+/// Connects first and pins the exact connected TCP socket to `(svc.pid, svc.birth)`
+/// before sending Basic authentication, matching `service_api`.
 pub async fn direct_http_json(
-    url: &str,
+    svc: &ServiceEndpoint,
     method: &str,
     path: &str,
-    password: &str,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    let Some(port) = parse_loopback_port(url) else {
+    if svc.password.is_empty() {
+        return Err("OpenCode service listener could not be verified.".into());
+    }
+    let Some(port) = parse_loopback_port(&svc.url) else {
         return Err("Invalid OpenCode service URL.".into());
     };
+    if check_match(svc.pid, &svc.birth) != ProcessMatch::Alive {
+        return Err("OpenCode service listener could not be verified.".into());
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
         .await
         .map_err(|_| "OpenCode service request timed out.".to_string())?
         .map_err(|e| format!("OpenCode service connection failed: {e}"))?;
+    let local_port = stream
+        .local_addr()
+        .map_err(|_| "OpenCode service listener could not be verified.")?
+        .port();
+    if !owns_port(svc.pid, port, Some(local_port))
+        || check_match(svc.pid, &svc.birth) != ProcessMatch::Alive
+    {
+        return Err("OpenCode service listener could not be verified.".into());
+    }
     let auth = format!(
         "Basic {}",
-        encode_base64(format!("opencode:{password}").as_bytes())
+        encode_base64(format!("opencode:{}", svc.password).as_bytes())
     );
     let headers = [("Authorization", auth)];
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
