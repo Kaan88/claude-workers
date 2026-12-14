@@ -17,6 +17,13 @@ impl App {
         } else {
             match state {
                 Some(b) if b.installed && b.version.is_none() => "Bridge file found · version check failed",
+                Some(b) if b.installed && b.accounts.is_err() => "Installed · account check failed",
+                Some(b)
+                    if b.installed
+                        && matches!(&b.accounts, Ok((ready, total)) if ready < total && (*ready > 0 || b.claude_desktop)) =>
+                {
+                    "Installed · some Claude Code accounts need registration"
+                }
                 Some(b) if b.installed && !b.claude_code && !b.claude_desktop => "Bridge file found · registration needed",
                 Some(b) if b.installed => "Installed · workers",
                 Some(_) => "Bridge is not installed on this PC",
