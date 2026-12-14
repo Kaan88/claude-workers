@@ -542,6 +542,31 @@ mod tests {
             crate::config::codex_model_default_effort_at(home, "unknown"),
             None
         );
+
+        // A top-level model_reasoning_effort wins over the model's own default, as in Codex;
+        // keys inside a [table] and look-alike keys do not count.
+        fs::write(
+            home.join("config.toml"),
+            "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort_extra = \"max\"\nmodel_reasoning_effort = \"xhigh\" # mine\n[profiles.x]\nmodel_reasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "gpt-6.3-astra").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "").as_deref(),
+            Some("xhigh")
+        );
+        fs::write(
+            home.join("config.toml"),
+            "model = \"gpt-6.2-sol\"\n[profiles.x]\nmodel_reasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "gpt-6.3-astra").as_deref(),
+            Some("medium")
+        );
     }
 
     #[test]

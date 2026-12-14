@@ -500,6 +500,11 @@ fn codex_models_cache_at(home: &Path) -> HashMap<String, CodexCacheModel> {
 }
 
 fn codex_default_model_at(home: &Path) -> String {
+    codex_top_level_string_at(home, "model")
+}
+
+/// Reads a top-level string key (before any `[table]`) from `CODEX_HOME/config.toml`.
+fn codex_top_level_string_at(home: &Path, key: &str) -> String {
     let file = home.join("config.toml");
     let Ok(text) = fs::read_to_string(file) else {
         return String::new();
@@ -512,20 +517,21 @@ fn codex_default_model_at(home: &Path) -> String {
         if line.starts_with('[') {
             break;
         }
-        if let Some(rest) = line.strip_prefix("model") {
-            let rest = rest.trim_start();
-            if let Some(val) = rest.strip_prefix('=') {
-                let val = val.trim();
-                if let Some(inner) = val
-                    .strip_prefix('"')
-                    .and_then(|s| s.split('"').next())
-                    .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))
-                {
-                    let trimmed = inner.trim();
-                    if !trimmed.is_empty() {
-                        return trimmed.to_string();
-                    }
-                }
+        let Some((name, val)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let val = val.trim();
+        if let Some(inner) = val
+            .strip_prefix('"')
+            .and_then(|s| s.split('"').next())
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))
+        {
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
     }
@@ -557,6 +563,11 @@ pub fn codex_model_window(model: &str) -> Option<u64> {
 /// Reads the known default reasoning effort for a Codex model from `CODEX_HOME/models_cache.json`
 /// (falling back to the top-level `model` in `CODEX_HOME/config.toml`).
 pub fn codex_model_default_effort_at(home: &Path, model: &str) -> Option<String> {
+    // Codex applies a top-level `model_reasoning_effort` in config.toml before the model's own default.
+    let configured = codex_top_level_string_at(home, "model_reasoning_effort");
+    if !configured.is_empty() {
+        return Some(configured);
+    }
     codex_cache_lookup_at(home, model).and_then(|e| e.default_reasoning_level)
 }
 
