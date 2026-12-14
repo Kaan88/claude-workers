@@ -1,8 +1,11 @@
 mod config;
+mod job;
 mod mcp;
+mod runner;
 mod state;
 
 use config::{mtime_ms, Config, MIN_MS, SLOT_BEAT_MS};
+use job::{finish_job, JobCancel};
 use mcp::{handle_message, ServerState};
 use serde_json::{json, Value};
 use state::now_ms;
@@ -21,6 +24,7 @@ async fn main() {
         cfg.quota_file.clone(),
     ];
     let keep_days = cfg.keep_days;
+    let shutdown_ms = cfg.shutdown_ms;
     let state = Arc::new(Mutex::new(ServerState::new(cfg)));
     let shutdown_notify = Arc::new(Notify::new());
 
@@ -39,7 +43,7 @@ async fn main() {
         }
     });
 
-    // Instance heartbeat every SLOT_BEAT_MS (5s).
+    // Instance and held-slot heartbeat every SLOT_BEAT_MS (5s).
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -49,6 +53,7 @@ async fn main() {
                 interval.tick().await;
                 let guard = st.lock().await;
                 guard.store.beat_instance();
+                guard.store.beat_held_slots();
             }
         });
     }
@@ -154,6 +159,52 @@ async fn main() {
     tokio::select! {
         _ = shutdown_notify.notified() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+
+    // Graceful shutdown: cancel own queued & running jobs within SHUTDOWN_MS.
+    let waiters: Vec<Arc<Notify>> = {
+        let mut guard = state.lock().await;
+        let ids: Vec<String> = guard.jobs.keys().cloned().collect();
+        let mut notifies = Vec::new();
+        for id in ids {
+            let status = guard
+                .jobs
+                .get(&id)
+                .map(|j| j.state.status.clone())
+                .unwrap_or_default();
+            if status == "queued" {
+                if let Some(j) = guard.jobs.get_mut(&id) {
+                    j.cancelled = true;
+                    if let Some(ref tx) = j.cancel_tx {
+                        let _ = tx.send(JobCancel::Shutdown);
+                    }
+                }
+                finish_job(
+                    &mut guard,
+                    &id,
+                    "cancelled",
+                    "its Claude session closed before it started".into(),
+                    false,
+                );
+            } else if status == "running" {
+                if let Some(j) = guard.jobs.get_mut(&id) {
+                    j.cancelled = true;
+                    if let Some(ref tx) = j.cancel_tx {
+                        let _ = tx.send(JobCancel::Shutdown);
+                    }
+                    notifies.push(j.done_notify.clone());
+                }
+            }
+        }
+        notifies
+    };
+    if !waiters.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_millis(shutdown_ms), async {
+            for n in waiters {
+                n.notified().await;
+            }
+        })
+        .await;
     }
 
     {

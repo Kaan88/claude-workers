@@ -21,6 +21,195 @@ use workers_core::{
 
 pub const NO_NOTICE: &str =
     "Call `result` again to keep waiting (one call, no status message in between).";
+pub const LAST_TEXT_MAX: usize = 2000;
+
+pub fn base36(mut n: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".into();
+    }
+    let mut buf = Vec::new();
+    while n > 0 {
+        buf.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    buf.reverse();
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+pub fn clamp_ms(seconds: Option<f64>, fallback: u64, max: u64) -> u64 {
+    match seconds {
+        Some(s) if s.is_finite() && s > 0.0 => ((s * 1000.0) as u64).min(max),
+        _ => fallback,
+    }
+}
+
+/// Strips ANSI escape sequences (`\x1b\[[0-9;?]*[ -/]*[@-~]`).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b';' | b'?') {
+                i += 1;
+            }
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Ports `server.mjs:clean`: removes `§\d+§ ?` markers and trims.
+pub fn clean_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('§') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + '§'.len_utf8()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with('§') {
+            let mut next = &after[digits + '§'.len_utf8()..];
+            if let Some(stripped) = next.strip_prefix(' ') {
+                next = stripped;
+            }
+            rest = next;
+        } else {
+            out.push('§');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Ports `server.mjs:cap`: keeps head and tail when `text` exceeds `max` chars.
+pub fn cap(text: &str, max: usize, where_log: &str) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max {
+        return text.to_string();
+    }
+    let half = max.saturating_sub(200) / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(char_count.saturating_sub(half)).collect();
+    let cut = char_count.saturating_sub(2 * half);
+    format!("{head}\n\n[… {cut} characters cut; full output in {where_log} …]\n\n{tail}")
+}
+
+/// Ports `server.mjs:toolLabel`.
+pub fn tool_label(name: &str, command_or_path: Option<&str>) -> String {
+    if let Some(what) = command_or_path.filter(|s| !s.trim().is_empty()) {
+        let collapsed: String = what
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        format!("{name} \"{collapsed}\"")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Ports `server.mjs:statsLine`.
+pub fn stats_line(tools: usize, total_ms: i64, peak_idle_ms: i64, last_tool: &str) -> String {
+    let plural = if tools == 1 { "" } else { "s" };
+    let lt = if last_tool.is_empty() {
+        "(none)"
+    } else {
+        last_tool
+    };
+    format!(
+        "{tools} tool call{plural} · total {} · peak idle {} · last tool {lt}",
+        secs(total_ms),
+        secs(peak_idle_ms)
+    )
+}
+
+/// Ports `server.mjs:resumeNote`.
+pub fn resume_note(
+    claude_like: bool,
+    session: &str,
+    interrupted: Option<bool>,
+    busy: Option<bool>,
+) -> String {
+    if session.is_empty() {
+        return "resume: no session was created; start a new job".into();
+    }
+    if claude_like {
+        return "resume: its process tree was killed; the session can be continued right away"
+            .into();
+    }
+    match busy {
+        Some(false) => format!(
+            "resume: OpenCode reports the session idle{}; it can be continued right away",
+            if interrupted == Some(true) {
+                " (its run was interrupted)"
+            } else {
+                ""
+            }
+        ),
+        Some(true) => "resume: the session is STILL BUSY in OpenCode after an interrupt request: a tool it started (a build) may still be running, and a continued job would wait behind it in silence. Before continuing, check `list` (\"Sessions still busy\") or call `cancel` on this job again".into(),
+        None => format!(
+            "resume: OpenCode could not be asked whether the session is still busy{}. If a continued job stays silent, the old run is still going: wait a minute, look at `list`, or call `cancel` on this job again",
+            if interrupted == Some(true) {
+                " (it accepted the interrupt)"
+            } else {
+                ""
+            }
+        ),
+    }
+}
+
+/// Ports `server.mjs:idleVerdict`.
+pub fn idle_verdict(
+    quiet_ms: u64,
+    idle_ms: u64,
+    tool_idle_ms: u64,
+    has_flight: bool,
+) -> (u64, bool) {
+    let limit_ms = if has_flight {
+        idle_ms.max(tool_idle_ms)
+    } else {
+        idle_ms
+    };
+    (limit_ms, quiet_ms > limit_ms)
+}
+
+/// Ports `server.mjs:flightPhrase`.
+pub fn flight_phrase(flight: &InFlight, now: u64) -> String {
+    let t = secs(now as i64 - flight.since as i64);
+    if flight.background == Some(true) {
+        format!("{} had been running for {t}", flight.label)
+    } else {
+        format!("tool {} was in flight for {t}", flight.label)
+    }
+}
+
+/// Ports `server.mjs:idleReason`.
+pub fn idle_reason(limit_ms: u64, flight: Option<&InFlight>, now: u64) -> String {
+    let base = format!("no output for {}", secs(limit_ms as i64));
+    let Some(f) = flight else {
+        return format!("{base}, no tool call in flight");
+    };
+    if f.unknown == Some(true) {
+        return format!(
+            "{base} inside an open step (OpenCode could not say which tool was running)"
+        );
+    }
+    format!("{base} while {}", flight_phrase(f, now))
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -619,8 +808,44 @@ impl StateStore {
         self.state_dir.join(format!("{id}.json"))
     }
 
+    pub fn log_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join(format!("{id}.jsonl"))
+    }
+
     pub fn cancel_path(&self, id: &str) -> PathBuf {
         self.state_dir.join(format!("{id}.cancel"))
+    }
+
+    pub fn cancel_asked(&self, id: &str) -> bool {
+        self.cancel_path(id).exists()
+    }
+
+    pub fn clear_cancel(&self, id: &str) {
+        let _ = fs::remove_file(self.cancel_path(id));
+    }
+
+    pub fn next_job_start(&self, prefix: &str) -> u64 {
+        let mut next = 1u64;
+        let head = format!("{prefix}_");
+        if let Ok(entries) = fs::read_dir(&self.state_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(f) = name.to_str() else {
+                    continue;
+                };
+                if let Some(rest) = f.strip_prefix(&head) {
+                    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits_len > 0
+                        && matches!(rest.as_bytes().get(digits_len), Some(b'-' | b'.'))
+                    {
+                        if let Ok(n) = rest[..digits_len].parse::<u64>() {
+                            next = next.max(n + 1);
+                        }
+                    }
+                }
+            }
+        }
+        next
     }
 
     pub fn message_path(&self, id: &str, request_id: &str) -> PathBuf {
@@ -697,6 +922,7 @@ impl StateStore {
         false
     }
 
+    #[allow(dead_code)]
     pub fn full_id(&self, id: &str) -> String {
         if !is_short_job_id(id) || self.state_path(id).exists() {
             return id.to_string();
@@ -1026,7 +1252,105 @@ impl StateStore {
         serde_json::from_str(&raw).ok()
     }
 
-    pub fn slot_stale(&self, path: &Path, now: u64) -> bool {
+    pub fn beat_held_slots(&self) {
+        let now = SystemTime::now();
+        for path in self.held.keys() {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+                let _ = file.set_modified(now);
+            }
+        }
+    }
+
+    /// Attempts to claim one exclusive slot file `<slot_dir>/<pool>.<i>`.
+    /// Ports `server.mjs:tryTake`.
+    pub fn try_take(
+        &mut self,
+        pool: &str,
+        size: usize,
+        job_id: &str,
+        own_states: &HashMap<String, JobState>,
+    ) -> Option<PathBuf> {
+        use std::io::Write;
+        let payload = serde_json::json!({ "pid": self.pid, "job": job_id }).to_string();
+        let now = now_ms();
+        for i in 0..size {
+            let path = self.slot_dir.join(format!("{pool}.{i}"));
+            for _attempt in 0..2 {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        let _ = file.write_all(payload.as_bytes());
+                        drop(file);
+                        self.held.insert(path.clone(), job_id.to_string());
+                        return Some(path);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        if fs::create_dir_all(&self.slot_dir).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        if !self.slot_stale_with(&path, now, own_states) {
+                            break;
+                        }
+                        if fs::remove_file(&path).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        None
+    }
+
+    pub fn release_slot(&mut self, path: &Path) {
+        self.held.remove(path);
+        if self.slot_info(path).is_some_and(|i| i.pid == self.pid) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn release_job_slots(&mut self, job_id: &str) {
+        let paths: Vec<PathBuf> = self
+            .held
+            .iter()
+            .filter(|(_, j)| j.as_str() == job_id)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in paths {
+            self.release_slot(&p);
+        }
+    }
+
+    pub fn in_use(&self, pool: &str, own_states: &HashMap<String, JobState>) -> usize {
+        let prefix = format!("{pool}.");
+        let now = now_ms();
+        let Ok(entries) = fs::read_dir(&self.slot_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|f| f.starts_with(&prefix))
+                    && !self.slot_stale_with(&entry.path(), now, own_states)
+            })
+            .count()
+    }
+
+    pub fn slot_stale_with(
+        &self,
+        path: &Path,
+        now: u64,
+        own_states: &HashMap<String, JobState>,
+    ) -> bool {
         let Some(info) = self.slot_info(path) else {
             return false;
         };
@@ -1038,7 +1362,10 @@ impl StateStore {
         let state = if info.job.is_empty() {
             None
         } else {
-            self.read_state(&info.job)
+            own_states
+                .get(&info.job)
+                .cloned()
+                .or_else(|| self.read_state(&info.job))
         };
         let owner_still_there = match &state {
             Some(s) => !self.owner_gone(s, now),
@@ -1046,6 +1373,10 @@ impl StateStore {
         };
         let status = state.as_ref().map(|s| s.status.as_str()).unwrap_or("");
         slot_is_stale(age_ms, owner_still_there, status)
+    }
+
+    pub fn slot_stale(&self, path: &Path, now: u64) -> bool {
+        self.slot_stale_with(path, now, &HashMap::new())
     }
 
     pub fn free_slots(&self, job_id: &str) -> usize {
@@ -1351,6 +1682,37 @@ impl StateStore {
         let is_err = arr.get(1).and_then(Value::as_bool).unwrap_or(false);
         Some((text, is_err))
     }
+
+    pub fn read_message_request(&self, path: &Path) -> Option<(String, u64, String)> {
+        let raw = fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let instance = val.get("instance")?.as_str()?.to_string();
+        let deadline = val.get("deadline")?.as_u64()?;
+        let text = val.get("text")?.as_str()?.to_string();
+        Some((instance, deadline, text))
+    }
+
+    pub fn write_message_reply(&self, path: &Path, text: &str, is_err: bool) -> bool {
+        if !path.exists() {
+            return false;
+        }
+        let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), random_uuid()));
+        let reply_arr = if is_err {
+            serde_json::json!({ "reply": [text, true] })
+        } else {
+            serde_json::json!({ "reply": [text] })
+        };
+        let payload = format!("{reply_arr}\n");
+        if fs::write(&tmp, payload).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if rename_with_retry(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
 }
 
 pub fn instance_alive(
@@ -1647,5 +2009,28 @@ mod tests {
         // Persisted on disk
         let reread = store.read_state("job_dead_1").unwrap();
         assert_eq!(reread.status, "lost");
+    }
+
+    #[test]
+    fn cap_keeps_head_and_tail_with_cut_notice() {
+        assert_eq!(cap("short", 2000, "job.jsonl"), "short");
+        let long = format!("{}{}", "A".repeat(1500), "B".repeat(1500));
+        let capped = cap(&long, 2000, "C:/tmp/job.jsonl");
+        assert!(capped.starts_with(&"A".repeat(900)));
+        assert!(capped.ends_with(&"B".repeat(900)));
+        assert!(capped.contains("[… 1200 characters cut; full output in C:/tmp/job.jsonl …]"));
+    }
+
+    #[test]
+    fn stats_line_and_clean_text_match_node() {
+        assert_eq!(
+            stats_line(1, 5400, 1200, "run_command"),
+            "1 tool call · total 5s · peak idle 1s · last tool run_command"
+        );
+        assert_eq!(
+            stats_line(3, 12000, 2000, ""),
+            "3 tool calls · total 12s · peak idle 2s · last tool (none)"
+        );
+        assert_eq!(clean_text("  §12§ hello §3§world  "), "hello world");
     }
 }

@@ -1,23 +1,24 @@
 use crate::{
     config::{
-        check_args, is_valid_job_id, js_num, use_worker, validate_args, Config, MAX_TIMEOUT_MS,
-        MIN_MS, VERSION,
+        check_args, is_short_job_id, is_valid_job_id, js_num, runner_from_model, use_worker,
+        validate_args, Config, WorkerEntry, MAX_TIMEOUT_MS, MIN_MS, VERSION,
     },
+    job::{finish_job, start_job, ActiveJob, JobArgs, JobCancel, SteerRequest},
     state::{
-        iso_utc, kill_job_tree, list_line, now_ms, oc_session, random_uuid, resume_line, JobState,
-        StateStore, NO_NOTICE,
+        base36, free_memory_bytes, iso_utc, kill_job_tree, list_line, memory_wait, now_ms,
+        oc_session, random_uuid, resume_line, JobState, StateStore, NO_NOTICE,
     },
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use workers_core::{identity::ancestors, workers::WorkerRuns};
 
 pub const TASKS_EXT: &str = "io.modelcontextprotocol/tasks";
@@ -267,6 +268,11 @@ pub struct ClientInfo {
 pub struct ServerState {
     pub cfg: Config,
     pub store: StateStore,
+    pub jobs: HashMap<String, ActiveJob>,
+    pub job_prefix: String,
+    pub next_job: u64,
+    pub agy_quota_until: u64,
+    pub agy_quota_lock: Arc<Mutex<()>>,
     pub client: ClientInfo,
     pub client_ready: bool,
     pub cancelled_calls: HashSet<String>,
@@ -276,13 +282,91 @@ pub struct ServerState {
 impl ServerState {
     pub fn new(cfg: Config) -> Self {
         let store = StateStore::new(cfg.state_dir.clone());
+        let job_prefix = format!("job_{}", base36(u64::from(store.pid)));
+        let next_job = store.next_job_start(&job_prefix);
         Self {
             cfg,
             store,
+            jobs: HashMap::new(),
+            job_prefix,
+            next_job,
+            agy_quota_until: 0,
+            agy_quota_lock: Arc::new(Mutex::new(())),
             client: ClientInfo::default(),
             client_ready: false,
             cancelled_calls: HashSet::new(),
             worker_above_cache: None,
+        }
+    }
+
+    pub fn own_states_map(&self) -> HashMap<String, JobState> {
+        self.jobs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.state.clone()))
+            .collect()
+    }
+
+    pub fn current_job_state(&self, id: &str) -> (Option<JobState>, bool) {
+        if let Some(job) = self.jobs.get(id) {
+            return (Some(job.state.clone()), true);
+        }
+        (self.store.current(id), false)
+    }
+
+    pub fn full_id(&self, id: &str) -> String {
+        if !is_short_job_id(id) || self.jobs.contains_key(id) || self.store.state_path(id).exists()
+        {
+            return id.to_string();
+        }
+        let prefix = format!("{id}-");
+        let mut found: HashSet<String> = self
+            .jobs
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if let Ok(entries) = fs::read_dir(&self.store.state_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                if s.starts_with(&prefix) && s.ends_with(".json") {
+                    let stem = &s[..s.len() - 5];
+                    if is_valid_job_id(stem) {
+                        found.insert(stem.to_string());
+                    }
+                }
+            }
+        }
+        if found.len() == 1 {
+            found.into_iter().next().unwrap_or_else(|| id.to_string())
+        } else {
+            id.to_string()
+        }
+    }
+
+    pub fn previous_session(&self, session: &str) -> Option<JobState> {
+        let mut best = self.store.previous_session(session);
+        for job in self.jobs.values() {
+            let s = &job.state;
+            if s.session == session
+                && s.status != "queued"
+                && (s.running.is_some() || s.service_mode.is_some() || s.magic_context.is_some())
+                && best.as_ref().is_none_or(|b| s.started > b.started)
+            {
+                best = Some(s.clone());
+            }
+        }
+        best
+    }
+
+    pub fn session_runner(&self, session: &str) -> Option<WorkerRuns> {
+        let prev = self.previous_session(session)?;
+        if prev.model.is_empty() {
+            None
+        } else {
+            Some(runner_from_model(&prev.model))
         }
     }
 
@@ -411,45 +495,52 @@ impl ServerState {
         found
     }
 
-    pub fn run_problem(&mut self, args: &mut Map<String, Value>) -> String {
+    pub fn run_problem(
+        &mut self,
+        args: &mut Map<String, Value>,
+    ) -> Result<Option<WorkerEntry>, String> {
         let old = self.cfg.unmigrated();
         if !old.is_empty() {
-            return old;
+            return Err(old);
         }
         let wrong = check_args(args);
         if !wrong.is_empty() {
-            return wrong;
+            return Err(wrong);
         }
         let by = self.worker_above();
         if !by.is_empty() {
-            return format!(
+            return Err(format!(
                 "This copy of the bridge was started by a worker ({by}), and a worker does not hand work to other workers. Do the task yourself, and say in your reply what should be given to another worker."
-            );
+            ));
         }
         let named = !self.cfg.allow_any;
+        let prev_worker_map: Option<String> = args
+            .get("session")
+            .and_then(Value::as_str)
+            .and_then(|ses| self.previous_session(ses).and_then(|s| s.worker));
+        let prev_runner_map: Option<WorkerRuns> = args
+            .get("session")
+            .and_then(Value::as_str)
+            .and_then(|ses| self.session_runner(ses));
+
         let resolved_worker = if named {
-            let store = &self.store;
-            match use_worker(
+            Some(use_worker(
                 &mut self.cfg,
                 args,
-                |ses| store.previous_session(ses).and_then(|s| s.worker),
-                |ses| store.session_runner(ses),
-            ) {
-                Ok(w) => Some(w),
-                Err(msg) => return msg,
-            }
+                |_| prev_worker_map.clone(),
+                |_| prev_runner_map,
+            )?)
         } else {
             None
         };
-        let store = &self.store;
-        let bad = validate_args(&mut self.cfg, args, resolved_worker.as_ref(), |ses| {
-            store.session_runner(ses)
+        let bad = validate_args(&mut self.cfg, args, resolved_worker.as_ref(), |_| {
+            prev_runner_map
         });
         if !bad.is_empty() {
-            return match resolved_worker {
+            return Err(match resolved_worker {
                 Some(ref w) => format!("worker \"{}\": {bad}", w.name),
                 None => bad,
-            };
+            });
         }
         let model = args
             .get("model")
@@ -467,18 +558,21 @@ impl ServerState {
             .get("allow_edits")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let store = &self.store;
         let kind = self.cfg.kind_of(
             resolved_worker.as_ref(),
             model.as_deref(),
             agent.as_deref(),
             session.as_deref(),
-            |ses| store.session_runner(ses),
+            |_| prev_runner_map,
         );
         if kind == WorkerRuns::Antigravity || kind == WorkerRuns::OpenCode {
-            return String::new();
+            return Ok(resolved_worker);
         }
-        self.cfg.quota_problem(kind, allow_edits, None)
+        let qp = self.cfg.quota_problem(kind, allow_edits, None);
+        if !qp.is_empty() {
+            return Err(qp);
+        }
+        Ok(resolved_worker)
     }
 
     pub fn task_of(&self, s: &JobState) -> Value {
@@ -532,8 +626,15 @@ impl ServerState {
 
     pub fn list_text(&mut self) -> String {
         let now = now_ms();
-        let shared = self.store.shared_states(now);
-        let states = self.store.pending_states(&shared);
+        let shared: Vec<JobState> = self
+            .store
+            .shared_states(now)
+            .into_iter()
+            .filter(|s| !self.jobs.contains_key(&s.id))
+            .collect();
+        let mut combined: Vec<JobState> = shared.clone();
+        combined.extend(self.jobs.values().map(|j| j.state.clone()));
+        let states = self.store.pending_states(&combined);
         let queued: Vec<&JobState> = states.iter().filter(|s| s.status == "queued").collect();
         let lines: Vec<String> = if states.is_empty() {
             vec!["No job is queued or running.".into()]
@@ -544,6 +645,12 @@ impl ServerState {
                 .collect()
         };
         let lost: Vec<&JobState> = shared.iter().filter(|s| s.status == "lost").collect();
+        let ended_uncollected: Vec<&JobState> = self
+            .jobs
+            .values()
+            .map(|j| &j.state)
+            .filter(|st| !st.is_pending() && !self.store.collected.contains(&st.id))
+            .collect();
         let who: Vec<String> = if self.cfg.allow_any {
             let mut v = vec!["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)".into()];
             v.extend(self.cfg.worker_lines(|w| w.runs != WorkerRuns::OpenCode));
@@ -565,6 +672,16 @@ impl ServerState {
             out.push("Lost jobs (owner exited):".into());
             for s in lost {
                 out.push(list_line(&self.cfg, s, &queued, now));
+            }
+        }
+        if !ended_uncollected.is_empty() {
+            out.push(String::new());
+            out.push("Ended, reply NOT collected yet (yours):".into());
+            for st in ended_uncollected {
+                out.push(format!(
+                    "{} {}: call result {{ job: \"{}\" }} for its reply",
+                    st.id, st.status, st.id
+                ));
             }
         }
         out.push(String::new());
@@ -752,8 +869,8 @@ pub async fn handle_message(
                 .unwrap_or_default();
             let resolved = {
                 let st = state.lock().await;
-                let fid = st.store.full_id(&raw_tid);
-                st.store.current(&fid)
+                let fid = st.full_id(&raw_tid);
+                st.current_job_state(&fid).0
             };
             let Some(job_state) = resolved else {
                 send_msg(
@@ -879,22 +996,113 @@ pub async fn handle_message(
 
             match tool_name {
                 "run" => {
-                    let bad = {
+                    let result = {
                         let mut st = state.lock().await;
-                        st.run_problem(&mut args)
+                        match st.run_problem(&mut args) {
+                            Err(bad) => Err(bad),
+                            Ok(worker) => {
+                                let job_args = JobArgs::from_map(&args, worker.clone());
+                                let prev_runner = job_args
+                                    .session
+                                    .as_deref()
+                                    .and_then(|ses| st.session_runner(ses));
+                                let kind = st.cfg.kind_of(
+                                    job_args.worker.as_ref(),
+                                    job_args.model.as_deref(),
+                                    job_args.agent.as_deref(),
+                                    job_args.session.as_deref(),
+                                    |_| prev_runner,
+                                );
+                                if kind != WorkerRuns::Antigravity {
+                                    // TODO(Phase 2/3): port Codex, Claude Code, and OpenCode runners.
+                                    Err(format!(
+                                        "runner \"{}\" is not ported to the Rust bridge yet",
+                                        kind.as_str()
+                                    ))
+                                } else {
+                                    let own_states = st.own_states_map();
+                                    let active = st.store.in_use("all", &own_states);
+                                    let mem_wait = if active > 0 {
+                                        memory_wait(
+                                            free_memory_bytes(st.cfg.test_free_mb.as_deref()),
+                                            st.cfg.min_free_mb,
+                                            active,
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
+                                    let waiting = if active >= st.cfg.max_concurrent {
+                                        format!(
+                                            " (queued: {} jobs already running on this machine)",
+                                            st.cfg.max_concurrent
+                                        )
+                                    } else if !mem_wait.is_empty() {
+                                        format!(" (queued: {mem_wait})")
+                                    } else {
+                                        String::new()
+                                    };
+                                    let (job_id, job_state, resolved_model) =
+                                        start_job(state.clone(), &mut st, job_args.clone());
+                                    let model_str = format!(
+                                        "{}{}",
+                                        job_args.model.as_deref().unwrap_or(&resolved_model),
+                                        job_args
+                                            .effort
+                                            .as_deref()
+                                            .map(|e| format!("#{e}"))
+                                            .unwrap_or_default()
+                                    );
+                                    let on = if let Some(ref w) = worker {
+                                        format!(" on worker {} ({model_str})", w.name)
+                                    } else if job_args.model.is_some() || job_args.effort.is_some()
+                                    {
+                                        format!(" on {model_str}")
+                                    } else {
+                                        String::new()
+                                    };
+                                    if modern && tasks_offered {
+                                        let mut task_val = st.task_of(&job_state);
+                                        if let Some(obj) = task_val.as_object_mut() {
+                                            let mut wrapped = Map::new();
+                                            wrapped.insert(
+                                                "resultType".into(),
+                                                Value::String("task".into()),
+                                            );
+                                            for (k, v) in std::mem::take(obj) {
+                                                wrapped.insert(k, v);
+                                            }
+                                            wrapped.insert(
+                                                "statusMessage".into(),
+                                                Value::String(format!(
+                                                    "started {job_id}{on}{waiting}; its reply is delivered when it ends"
+                                                )),
+                                            );
+                                            *obj = wrapped;
+                                        }
+                                        Ok((Some(task_val), String::new()))
+                                    } else {
+                                        let msg = format!(
+                                            "started {job_id}{on}{waiting}, limit {}s, idle {}s. Wait for it with one call: result {{ job: \"{job_id}\" }} (or several ids at once as `jobs`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply. To steer it meanwhile: message {{ job: \"{job_id}\", text }}.",
+                                            js_num(job_state.timeout_ms as f64 / 1000.0),
+                                            js_num(job_state.idle_ms as f64 / 1000.0),
+                                        );
+                                        Ok((None, msg))
+                                    }
+                                }
+                            }
+                        }
                     };
-                    if !bad.is_empty() {
-                        tool_reply(&tx, modern, &req_id, bad, true);
-                        return;
+                    match result {
+                        Err(bad) => tool_reply(&tx, modern, &req_id, bad, true),
+                        Ok((Some(task_val), _)) => {
+                            send_out(
+                                &tx,
+                                modern,
+                                json!({ "jsonrpc": "2.0", "id": req_id, "result": task_val }),
+                            );
+                        }
+                        Ok((None, msg)) => tool_reply(&tx, modern, &req_id, msg, false),
                     }
-                    // TODO(1b): start worker job lifecycle and first runner (Antigravity `agy`).
-                    tool_reply(
-                        &tx,
-                        modern,
-                        &req_id,
-                        "the Rust bridge cannot run jobs yet".into(),
-                        true,
-                    );
                 }
                 "result" => {
                     let progress_token = params
@@ -935,7 +1143,7 @@ pub async fn handle_message(
                         .to_string();
                     let fid = {
                         let st = state.lock().await;
-                        st.store.full_id(&raw_job)
+                        st.full_id(&raw_job)
                     };
                     let (msg, is_err) = cancel_job(state.clone(), fid).await;
                     tool_reply(&tx, modern, &req_id, msg, is_err);
@@ -1015,7 +1223,7 @@ async fn handle_result(
         let mut seen = HashSet::new();
         let mut deduped = Vec::new();
         for r in raw_ids {
-            let fid = st.store.full_id(&r);
+            let fid = st.full_id(&r);
             if seen.insert(fid.clone()) {
                 deduped.push(fid);
             }
@@ -1037,7 +1245,7 @@ async fn handle_result(
 
     let look = |st: &ServerState| -> Vec<(String, Option<JobState>)> {
         ids.iter()
-            .map(|jid| (jid.clone(), st.store.current(jid)))
+            .map(|jid| (jid.clone(), st.current_job_state(jid).0))
             .collect()
     };
 
@@ -1162,7 +1370,23 @@ async fn handle_result(
         }
         let rem = until.saturating_sub(now_ms());
         let step = rem.min(progress_ms).min(250);
-        tokio::time::sleep(Duration::from_millis(step)).await;
+        let notify = {
+            let st = state.lock().await;
+            found.iter().find_map(|(jid, opt)| {
+                opt.as_ref()
+                    .is_some_and(JobState::is_pending)
+                    .then(|| st.jobs.get(jid).map(|j| j.done_notify.clone()))
+                    .flatten()
+            })
+        };
+        if let Some(n) = notify {
+            tokio::select! {
+                _ = n.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(step)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(step)).await;
+        }
         let st = state.lock().await;
         found = look(&st);
     }
@@ -1249,10 +1473,16 @@ async fn message_job(state: Arc<Mutex<ServerState>>, id: &str, text: &str) -> (S
     if !is_valid_job_id(id) || text.trim().is_empty() {
         return ("Pass a valid `job` id and non-empty `text`.".into(), true);
     }
-    let target = {
+    let (target, own_steer) = {
         let st = state.lock().await;
-        let fid = st.store.full_id(id);
-        st.store.current(&fid)
+        let fid = st.full_id(id);
+        let (state_opt, is_own) = st.current_job_state(&fid);
+        let steer = if is_own {
+            st.jobs.get(&fid).and_then(|j| j.steer_tx.clone())
+        } else {
+            None
+        };
+        (state_opt, (is_own, steer))
     };
     let Some(s) = target else {
         return (format!("Unknown job {id}."), true);
@@ -1274,6 +1504,33 @@ async fn message_job(state: Arc<Mutex<ServerState>>, id: &str, text: &str) -> (S
             ),
             true,
         );
+    }
+    if own_steer.0 {
+        let Some(tx) = own_steer.1 else {
+            return (
+                format!("{} has no available message transport.", s.id),
+                true,
+            );
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(SteerRequest {
+                id: random_uuid(),
+                text: text.to_string(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return (
+                format!("{}: job is no longer accepting messages.", s.id),
+                true,
+            );
+        }
+        return match reply_rx.await {
+            Ok(Ok(msg)) => (msg, false),
+            Ok(Err(err)) => (format!("{}: {err}", s.id), true),
+            Err(_) => (format!("{}: message transport closed.", s.id), true),
+        };
     }
     if s.message_relay == Some(true) {
         let request_id = random_uuid();
@@ -1334,9 +1591,9 @@ async fn message_job(state: Arc<Mutex<ServerState>>, id: &str, text: &str) -> (S
 }
 
 async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool) {
-    let found = {
+    let (found, is_own) = {
         let st = state.lock().await;
-        st.store.current(&id)
+        st.current_job_state(&id)
     };
     let Some(s) = found else {
         let freed = if is_valid_job_id(&id) {
@@ -1361,6 +1618,66 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
         format!("; session {}", s.session)
     };
     let child_unverified = "no verified process tree to stop";
+
+    if is_own {
+        if s.status == "queued" {
+            let mut st = state.lock().await;
+            if let Some(job) = st.jobs.get_mut(&id) {
+                job.cancelled = true;
+                if let Some(ref tx) = job.cancel_tx {
+                    let _ = tx.send(JobCancel::User);
+                }
+            }
+            finish_job(
+                &mut st,
+                &id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            return (format!("{id} cancelled before it started"), false);
+        }
+        if s.status == "running" {
+            let notify = {
+                let mut st = state.lock().await;
+                if let Some(job) = st.jobs.get_mut(&id) {
+                    job.cancelled = true;
+                    if let Some(ref tx) = job.cancel_tx {
+                        let _ = tx.send(JobCancel::User);
+                    }
+                    Some(job.done_notify.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(n) = notify {
+                let _ = tokio::time::timeout(Duration::from_secs(25), n.notified()).await;
+            }
+            let st = state.lock().await;
+            if let Some(job) = st.jobs.get(&id) {
+                let how = if job.tree_kill_requested {
+                    format!(
+                        "process tree {} stop requested",
+                        job.state.child_pid.unwrap_or(0)
+                    )
+                } else {
+                    child_unverified.to_string()
+                };
+                let ses_note = if job.state.session.is_empty() {
+                    String::new()
+                } else {
+                    format!("; session {}", job.state.session)
+                };
+                let rl = resume_line(&job.state.reply);
+                let msg = if rl.is_empty() {
+                    format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.")
+                } else {
+                    format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.\n{rl}")
+                };
+                return (msg.trim().to_string(), false);
+            }
+        }
+    }
 
     let stop_lost = |st: &JobState| -> (String, bool) {
         let killed = kill_job_tree(st);
