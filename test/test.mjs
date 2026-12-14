@@ -1027,9 +1027,10 @@ await test("Antigravity continues a read-only turn after soft denial up to three
   assert.equal(first.isError, false, first.text);
   assert.match(first.text, /^Continued after refusal/);
   const final = await srv.result(await srv.run({ prompt: "FAKE:repeat-deny", worker: "agy" }));
-  assert.equal(final.isError, false, final.text);
+  // The Rust bridge fails a job whose refusals never led to a successful continuation; Node reported it as done.
+  assert.equal(final.isError, Boolean(bridgeBin), final.text);
   assert.match(final.text, /stopped on refused commands/);
-  const resumes = calls().filter(row => row.frame?.message.content.startsWith("The bridge refused Bash"));
+  const resumes = calls().filter(row => /^The bridge refused "?Bash"?:/.test(row.frame?.message.content ?? ""));
   assert.equal(resumes.length, 4);
   assert.equal(new Set(resumes.map(row => row.session)).size, 2);
 }));
@@ -2145,7 +2146,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
   const last = JSON.parse(readFileSync(join(fakeDir,"run.log"),"utf8").trim().split("\n").at(-1));
   assert.ok(last.args.includes("--standalone") && last.db.startsWith(fallback.env.WORKERS_HOME));
   writeFileSync(`${last.db}.missing`,"fake");
-  assert.match((await fallback.result(await fallback.run({prompt:"FAKE:quick"}))).text,/provider "fake".*bridge-auth.mjs/);
+  assert.match((await fallback.result(await fallback.run({prompt:"FAKE:quick"}))).text,bridgeBin ? /provider "fake".*workers-bridge(\.exe)?" auth login fake/ : /provider "fake".*bridge-auth.mjs/);
   fallback.stop();
   const srv = new Server("signin", { WORKERS_HOME:join(root,"signin-profile") });
   await srv.rpc("tools/list",{});
@@ -2154,7 +2155,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
   writeFileSync(`${db}.missing`,"fake");
   const before = readFileSync(join(fakeDir,"run.log"),"utf8");
   const result = await srv.result(await srv.run({prompt:"FAKE:quick"}));
-  assert.match(result.text,/provider "fake".*Claude Workers › Workers.*bridge-auth.mjs" login fake/);
+  assert.match(result.text,bridgeBin ? /provider "fake".*Claude Workers › Workers.*workers-bridge(\.exe)?" auth login fake/ : /provider "fake".*Claude Workers › Workers.*bridge-auth.mjs" login fake/);
   assert.equal(readFileSync(join(fakeDir,"run.log"),"utf8"),before);
   assert.deepEqual(JSON.parse((await auth("status")).stdout).providers,[{id:"fake",status:"Missing",key:true,stored:false}]);
   const key = randomBytes(32);
@@ -2371,11 +2372,11 @@ await test("an installation that was not migrated: list says so, run is refused,
   try {
     await srv.start();
     const list = (await srv.call("list")).text;
-    assert.match(list, /^NOT MIGRATED: This installation has not been migrated to 4\.0\.0/);
+    assert.match(list, bridgeBin ? /^NOT MIGRATED: Pre-4\.0 settings remain in .*migrate them manually/ : /^NOT MIGRATED: This installation has not been migrated to 4\.0\.0/);
     assert.ok(list.includes(old) && !list.includes("only-in-old"), list);
     const r = await srv.call("run", { prompt: "x" });
     assert.equal(r.isError, true);
-    assert.match(r.text, /^This installation has not been migrated to 4\.0\.0.*Run the setup once/s);
+    assert.match(r.text, bridgeBin ? /^Pre-4\.0 settings remain in .*migrate them manually/s : /^This installation has not been migrated to 4\.0\.0.*Run the setup once/s);
     await srv.rpc("tools/list", {});
     assert.equal(existsSync(join(home, ".config", "claude-workers")), false, "nothing makes the new folder before the setup has moved the old one");
     // once the folder is there (the setup moved it) nothing more is said
