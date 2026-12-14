@@ -2019,6 +2019,7 @@ pub(crate) async fn run_problem_async(
                     &cwd,
                     None,
                     cached_free,
+                    Some(&lease),
                 )
                 .await
                 {

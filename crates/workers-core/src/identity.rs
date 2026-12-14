@@ -733,7 +733,10 @@ impl ChildJob {
 #[cfg(windows)]
 pub fn process_birth(pid: u32) -> io::Result<Option<String>> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
         Storage::FileSystem::SYNCHRONIZE,
         System::Threading::{
             GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -746,11 +749,25 @@ pub fn process_birth(pid: u32) -> io::Result<Option<String>> {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
         if handle.is_null() {
             let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                Ok(None)
-            } else {
-                Err(error)
-            };
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(None);
+            }
+            // Secondary verification mechanism (analogous to Node's CIM fallback, without spawning
+            // PowerShell): for inaccessible non-System PIDs (e.g. elevated or another user's
+            // process), read creation time from the kernel process snapshot. Keep PID <= 4 and
+            // undatable processes (`birth_ticks == 0`) as `Err` so callers fail closed (`Unknown`).
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && pid > 4 {
+                if let Some(entries) = snapshot_processes() {
+                    return match entries.iter().find(|e| e.pid == pid) {
+                        Some(entry) if entry.birth_ticks > 0 => {
+                            Ok(Some(entry.birth_ticks.to_string()))
+                        }
+                        Some(_) => Err(error),
+                        None => Ok(None),
+                    };
+                }
+            }
+            return Err(error);
         }
         match WaitForSingleObject(handle, 0) {
             WAIT_TIMEOUT => {}

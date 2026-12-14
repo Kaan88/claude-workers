@@ -5,7 +5,8 @@ use crate::{
             direct_http_json, parse_loopback_port, percent_encode, probe_local_http, service_api,
             ServiceEndpoint,
         },
-        sign_in_status, AcquireOptions, Profile, ServiceError,
+        run_bounded_standalone_output, sign_in_status, AcquireOptions, Profile, ServiceError,
+        ServiceLease,
     },
     state::now_ms,
 };
@@ -272,10 +273,14 @@ pub async fn oc_cli(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| format!("opencode api {op} timed out"))?
-        .map_err(|e| format!("opencode api {op} failed: {e}"))?;
+    let out = run_bounded_standalone_output(
+        &mut cmd,
+        timeout,
+        None,
+        &format!("opencode api {op} timed out"),
+        &format!("opencode api {op} failed"),
+    )
+    .await?;
     if !out.status.success() {
         return Err(format!(
             "opencode api {op} exited {}",
@@ -450,11 +455,12 @@ pub async fn missing_sign_in(
     cwd: &Path,
     effort: Option<&str>,
     cached_free: Option<bool>,
+    lease: Option<&ServiceLease>,
 ) -> Result<String, String> {
     if !model.contains('/') {
         return Ok(String::new());
     }
-    let models = profile.listed_models(svc, cwd).await?;
+    let models = profile.listed_models(svc, cwd, lease).await?;
     let current = models
         .iter()
         .find(|entry| ref_of(entry).eq_ignore_ascii_case(model));
@@ -510,8 +516,10 @@ pub async fn missing_sign_in(
     if is_local_model(current, &profile.provider_base_urls(cwd)) || free {
         return Ok(String::new());
     }
-    let rows = profile.integrations(svc, cwd).await?;
-    let available = profile.available_providers(svc, cwd, Some(&models)).await?;
+    let rows = profile.integrations(svc, cwd, lease).await?;
+    let available = profile
+        .available_providers(svc, cwd, Some(&models), lease)
+        .await?;
     let status = sign_in_status(&rows, provider, Some(&available));
     let listed_in_rows = rows
         .iter()

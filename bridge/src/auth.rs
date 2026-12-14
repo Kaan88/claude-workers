@@ -66,8 +66,10 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
     let res = async {
         let svc = lease.svc.as_ref();
         if action == "status" {
-            let rows = profile.integrations(svc, &cwd).await?;
-            let available = profile.available_providers(svc, &cwd, None).await?;
+            let rows = profile.integrations(svc, &cwd, Some(&lease)).await?;
+            let available = profile
+                .available_providers(svc, &cwd, None, Some(&lease))
+                .await?;
             let file: Value = fs::read_to_string(&profile.worker_file)
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok())
@@ -259,27 +261,58 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
             .envs(profile.environment(svc, &cwd, svc.is_none()))
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn opencode auth: {e}"))?;
-        if svc.is_none() {
-            if let Some(pid) = child.id() {
-                if let Err(e) = lease.bind_client(pid) {
-                    let _ = child.kill().await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    return Err(format!(
-                        "Failed to bind auth client to lease: {}",
-                        e.message
-                    ));
+        let child_pid = child.id().unwrap_or(0);
+        let child_birth = (child_pid > 0)
+            .then(|| workers_core::identity::process_birth(child_pid).ok().flatten())
+            .flatten();
+        if svc.is_none() && child_pid > 0 {
+            if let Err(e) = lease.bind_client(child_pid) {
+                if let Some(ref b) = child_birth {
+                    workers_core::identity::kill_verified_tree(child_pid, b);
                 }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                if child.try_wait().ok().flatten().is_none() {
+                    lease.abandon();
+                }
+                return Err(format!(
+                    "Failed to bind auth client to lease: {}",
+                    e.message
+                ));
             }
         }
-        let status = tokio::time::timeout(Duration::from_secs(600), child.wait())
-            .await
-            .map_err(|_| "Auth command timed out.".to_string())?
-            .map_err(|e| format!("Auth command failed: {e}"))?;
-        Ok(status.code().unwrap_or(1))
+        match tokio::time::timeout(Duration::from_secs(600), child.wait()).await {
+            Ok(Ok(status)) => Ok(status.code().unwrap_or(1)),
+            Ok(Err(e)) => {
+                if child.try_wait().ok().flatten().is_none() {
+                    if let Some(ref b) = child_birth {
+                        workers_core::identity::kill_verified_tree(child_pid, b);
+                    }
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                    if svc.is_none() && child.try_wait().ok().flatten().is_none() {
+                        lease.abandon();
+                    }
+                }
+                Err(format!("Auth command failed: {e}"))
+            }
+            Err(_) => {
+                if let Some(ref b) = child_birth {
+                    workers_core::identity::kill_verified_tree(child_pid, b);
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                if svc.is_none() && child.try_wait().ok().flatten().is_none() {
+                    lease.abandon();
+                }
+                Err("Auth command timed out.".to_string())
+            }
+        }
     }
     .await;
 

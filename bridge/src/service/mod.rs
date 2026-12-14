@@ -19,13 +19,139 @@ use std::{
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use workers_core::{
-    identity::{check_match, legacy_bridge, legacy_worker, process_birth, ProcessMatch},
+    identity::{
+        check_match, kill_verified_tree, legacy_bridge, legacy_worker, process_birth, ProcessMatch,
+    },
     jsonc::{decode_jsonc, is_secret_key_name, provider_secrets, without_magic, Sha256},
     lock::atomic_write_retry,
     paths::home_path,
 };
+
+/// Runs a short-lived standalone subprocess with a bounded timeout, binding its PID to `lease`
+/// when running in standalone mode (`lease.svc.is_none()`). On timeout, terminates the process
+/// tree and waits up to 3s for confirmed exit; if termination cannot be confirmed while holding
+/// a standalone lease, abandons the lease so the child's PID stays on disk protecting `jobs.db`.
+pub async fn run_bounded_standalone_output(
+    cmd: &mut Command,
+    timeout: Duration,
+    lease: Option<&ServiceLease>,
+    timeout_msg: &str,
+    spawn_prefix: &str,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{spawn_prefix}: {e}"))?;
+    let child_pid = child.id().unwrap_or(0);
+    let child_birth = (child_pid > 0)
+        .then(|| process_birth(child_pid).ok().flatten())
+        .flatten();
+    if let Some(l) = lease {
+        if l.svc.is_none() && child_pid > 0 {
+            if let Err(e) = l.bind_client(child_pid) {
+                if let Some(ref b) = child_birth {
+                    kill_verified_tree(child_pid, b);
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                if child.try_wait().ok().flatten().is_none() {
+                    l.abandon();
+                }
+                return Err(format!(
+                    "{spawn_prefix}: failed to bind standalone child to lease: {}",
+                    e.message
+                ));
+            }
+        }
+    }
+    let stdout_task = child.stdout.take().map(|mut s| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut s| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = match stdout_task {
+                Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let stderr = match stderr_task {
+                Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(e)) => {
+            if let Some(h) = stdout_task {
+                h.abort();
+            }
+            if let Some(h) = stderr_task {
+                h.abort();
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                if let Some(ref b) = child_birth {
+                    kill_verified_tree(child_pid, b);
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                if child.try_wait().ok().flatten().is_none() {
+                    if let Some(l) = lease {
+                        if l.svc.is_none() {
+                            l.abandon();
+                        }
+                    }
+                }
+            }
+            Err(format!("{spawn_prefix}: {e}"))
+        }
+        Err(_) => {
+            if let Some(ref b) = child_birth {
+                kill_verified_tree(child_pid, b);
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            if child.try_wait().ok().flatten().is_none() {
+                if let Some(l) = lease {
+                    if l.svc.is_none() {
+                        l.abandon();
+                    }
+                }
+            }
+            if let Some(h) = stdout_task {
+                h.abort();
+            }
+            if let Some(h) = stderr_task {
+                h.abort();
+            }
+            Err(timeout_msg.to_string())
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServiceError {
@@ -742,9 +868,10 @@ impl Profile {
                         let _ = fs::remove_file(&p);
                     }
                     ProcessMatch::Unknown => {
-                        return Err(ServiceError::msg(
-                            "Cannot verify worker process creation time.",
-                        ));
+                        return Err(ServiceError::msg(format!(
+                            "Cannot verify worker process creation time for admission ticket {name} (PID {}).",
+                            rec.pid
+                        )));
                     }
                 }
             }
@@ -840,9 +967,21 @@ impl Profile {
 
         let entries = match fs::read_dir(&self.leases) {
             Ok(e) => e,
-            Err(_) => return Ok(clients),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(clients),
+            Err(e) => {
+                return Err(ServiceError::msg(format!(
+                    "Cannot enumerate worker lease directory {}: {e}",
+                    self.leases.display()
+                )));
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                ServiceError::msg(format!(
+                    "Cannot read entry in worker lease directory {}: {e}",
+                    self.leases.display()
+                ))
+            })?;
             let f = entry.file_name().to_string_lossy().into_owned();
             if f.ends_with(".tmp") {
                 continue;
@@ -1203,7 +1342,7 @@ impl Profile {
             })
             .unwrap_or_else(|| job.default_model.clone());
         if r.contains('/') {
-            let listed = self.listed_models(Some(svc), &job.cwd).await?;
+            let listed = self.listed_models(Some(svc), &job.cwd, None).await?;
             let exists = listed.iter().any(|entry| {
                 let p = entry
                     .get("providerID")
@@ -1251,6 +1390,12 @@ impl Profile {
         let mut checked: Option<(u32, String, String, String)> = None;
         let mut waiting_message = String::new();
         let mut wait_deadline: Option<u64> = None;
+        let mut private_wait_started: Option<u64> = None;
+        let private_wait_limit: u64 = env::var("WORKERS_OPENCODE_PRIVATE_WAIT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(150_000);
 
         loop {
             if opts.cancelled.as_ref().is_some_and(|f| f()) {
@@ -1320,9 +1465,10 @@ impl Profile {
 
                     match gen_status {
                         ProcessMatch::Unknown => {
-                            return Err(ServiceError::msg(
-                                "Cannot verify worker process creation time.",
-                            ));
+                            let blocking_pid = gen.as_ref().and_then(|g| g.pid).unwrap_or(0);
+                            return Err(ServiceError::msg(format!(
+                                "Cannot verify worker process creation time for service manifest (PID {blocking_pid})."
+                            )));
                         }
                         ProcessMatch::Alive => {
                             let g = gen.as_mut().expect("checked");
@@ -1521,10 +1667,21 @@ impl Profile {
                                 gen = Some(self.install_generation(snap, gen.as_ref())?);
                             }
                         }
-                        let has_private = clients.iter().any(|f| f.ends_with("-private"));
+                        let private_clients: Vec<&String> =
+                            clients.iter().filter(|f| f.ends_with("-private")).collect();
+                        let has_private = !private_clients.is_empty();
                         if has_private {
                             let ps = gen.as_ref().and_then(|g| g.private_since).unwrap_or(0);
                             if now_ms().saturating_sub(ps) >= chain_ms {
+                                let started = *private_wait_started.get_or_insert_with(now_ms);
+                                if now_ms().saturating_sub(started) >= private_wait_limit {
+                                    let names: Vec<&str> =
+                                        private_clients.iter().map(|s| s.as_str()).collect();
+                                    return Err(ServiceError::msg(format!(
+                                        "Timed out waiting for standalone worker leases ({}) to finish so that the worker service can start.",
+                                        names.join(", ")
+                                    )));
+                                }
                                 queued = true;
                                 if let Some(ref w) = opts.waiting {
                                     w("Waiting for standalone workers to finish so that the worker service can start.");
@@ -1683,6 +1840,7 @@ impl Profile {
         &self,
         svc: Option<&ServiceEndpoint>,
         cwd: &Path,
+        lease: Option<&ServiceLease>,
     ) -> Result<Vec<Value>, String> {
         if let Some(ep) = svc {
             self.warm(ep, cwd).await?;
@@ -1716,10 +1874,14 @@ impl Profile {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-            .await
-            .map_err(|_| "Timed out listing OpenCode integrations.".to_string())?
-            .map_err(|e| format!("Could not list OpenCode integrations: {e}"))?;
+        let out = run_bounded_standalone_output(
+            &mut cmd,
+            Duration::from_secs(15),
+            lease,
+            "Timed out listing OpenCode integrations.",
+            "Could not list OpenCode integrations",
+        )
+        .await?;
         let val: Value = serde_json::from_slice(&out.stdout)
             .map_err(|_| "Invalid JSON from opencode auth list.".to_string())?;
         let arr = val
@@ -1783,6 +1945,7 @@ impl Profile {
         &self,
         svc: Option<&ServiceEndpoint>,
         cwd: &Path,
+        lease: Option<&ServiceLease>,
     ) -> Result<Vec<Value>, String> {
         if let Some(ep) = svc {
             let res = service_api(
@@ -1815,10 +1978,14 @@ impl Profile {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-            .await
-            .map_err(|_| "Timed out listing OpenCode models.".to_string())?
-            .map_err(|e| format!("Could not list OpenCode models: {e}"))?;
+        let out = run_bounded_standalone_output(
+            &mut cmd,
+            Duration::from_secs(20),
+            lease,
+            "Timed out listing OpenCode models.",
+            "Could not list OpenCode models",
+        )
+        .await?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut models = Vec::new();
         for line in text.lines() {
@@ -1841,12 +2008,13 @@ impl Profile {
         svc: Option<&ServiceEndpoint>,
         cwd: &Path,
         models: Option<&[Value]>,
+        lease: Option<&ServiceLease>,
     ) -> Result<HashMap<String, bool>, String> {
         let owned;
         let list = match models {
             Some(m) => m,
             None => {
-                owned = self.listed_models(svc, cwd).await?;
+                owned = self.listed_models(svc, cwd, lease).await?;
                 &owned
             }
         };
@@ -2108,7 +2276,14 @@ impl ServiceLease {
         g.abandoned = true;
         let mut copy = g.rec.clone();
         copy.pid = None;
-        let _ = atomic_json(&self.file, &copy);
+        for attempt in 0..3 {
+            if atomic_json(&self.file, &copy).is_ok() {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     pub fn release(&self) {
@@ -2792,6 +2967,63 @@ mod tests {
         assert_eq!(
             rust_hash, node_hash,
             "Rust and Node job-service.mjs must compute identical config hashes"
+        );
+    }
+
+    #[tokio::test]
+    async fn readers_fails_closed_when_lease_dir_cannot_be_enumerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("job-service");
+        fs::create_dir_all(&root).unwrap();
+        // Put a regular file where the leases directory should be so read_dir returns a non-NotFound error.
+        let leases_file = root.join("clients");
+        fs::write(&leases_file, "not a directory").unwrap();
+
+        let profile = Profile {
+            exe: String::new(),
+            home: dir.path().to_path_buf(),
+            home_overridden: true,
+            root: root.clone(),
+            src: dir.path().join("src"),
+            dst: root.join("config"),
+            registration: root.join("service.json"),
+            contract: dir.path().join("job-service.json"),
+            manifest: root.join("generation.json"),
+            leases: leases_file,
+            admission: root.join("admission"),
+            worker_file: dir.path().join("workers.json"),
+            xdg_state_home: root.join("state"),
+            xdg_data_home: root.join("data"),
+            opencode_db: root.join("jobs.db"),
+        };
+        let err = profile
+            .readers(None)
+            .await
+            .expect_err("non-NotFound lease directory read_dir error must fail closed");
+        assert!(err.message.contains("Cannot enumerate worker lease directory"));
+    }
+
+    #[tokio::test]
+    async fn bounded_standalone_output_kills_hanging_child_on_timeout() {
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", "setTimeout(() => {}, 30000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let start = std::time::Instant::now();
+        let err = run_bounded_standalone_output(
+            &mut cmd,
+            Duration::from_millis(150),
+            None,
+            "helper timed out",
+            "spawn failed",
+        )
+        .await
+        .expect_err("hanging child must time out");
+        assert_eq!(err, "helper timed out");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "bounded timeout + kill must return promptly"
         );
     }
 }

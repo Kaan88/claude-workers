@@ -1001,6 +1001,7 @@ pub async fn run_opencode(
             &cwd,
             args.effort.as_deref(),
             cached_free,
+            Some(&l),
         )
         .await
         {
