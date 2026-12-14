@@ -4,7 +4,7 @@ import { createInterface as linesFrom } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { atomicText, unmigrated, workerFile } from "./job-service.mjs";
 import { lockWorkers, memberText, patchMembers, renderMembers, workerTarget, workerText } from "./worker-config-edit.mjs";
-import { AGY_EFFORTS, DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, LEGACY_WORKERS_FILE, implicitWorkers, readWorker, workerSettings } from "./worker-config.mjs";
+import { AGY_EFFORTS, DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, LEGACY_WORKERS_FILE, effectiveMaxContext, formatTokens, implicitWorkers, parseMaxContextInput, readWorker, workerSettings } from "./worker-config.mjs";
 
 const HELP = [
   "Usage: node workers.mjs list | add | remove <name> | default <name> | test <name>",
@@ -16,12 +16,12 @@ const HELP = [
   "  node workers.mjs add agy-review --runs antigravity --read-only",
   "",
   "Add options: --agent, --model, --effort, --description, --instructions,",
-  "             --read-only, --disabled, --network, --default",
+  "             --max-context, --read-only, --disabled, --network, --default",
   "Test sends a short, read-only request to the worker and can use model quota.",
 ].join("\n");
 const kinds = ["opencode", "claude", "codex", "antigravity"];
 const titled = { opencode: "OpenCode agent", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI" };
-const valueFlags = new Set(["runs", "agent", "model", "effort", "description", "instructions"]);
+const valueFlags = new Set(["runs", "agent", "model", "effort", "description", "instructions", "max-context"]);
 const toggleFlags = new Set(["read-only", "disabled", "network", "default", "offer"]);
 
 function addArguments(args) {
@@ -90,12 +90,14 @@ function initialDocument() {
 function list() {
   const raw = configuration()?.raw;
   const { workers } = raw || implicitWorkers();
-  const { list: active, def } = workerSettings(raw || { workers });
+  const { list: active, def, maxContext: defaultMaxContext } = workerSettings(raw || { workers });
   console.log(workerFile + (raw ? "" : " (built-in and legacy workers)"));
   if (!Object.keys(workers).length) console.log("No workers configured. Run node workers.mjs add.");
   for (const [name, value] of Object.entries(workers)) {
     const w = active[name];
-    const info = w ? [titled[w.runs], w.agent, w.model, w.effort, w.readOnly && "read-only", w.network && "network in read-only jobs", w.description].filter(Boolean).join(" · ")
+    const cap = w ? effectiveMaxContext(w, defaultMaxContext) : 0;
+    const capNote = cap > 0 ? `cap ${formatTokens(cap)}` : w?.maxContext === 0 && defaultMaxContext > 0 ? "no cap" : "";
+    const info = w ? [titled[w.runs], w.agent, w.model, w.effort, capNote, w.readOnly && "read-only", w.network && "network in read-only jobs", w.description].filter(Boolean).join(" · ")
       : value?.disabled ? "disabled" : "invalid worker";
     console.log("  " + name + (name === def ? " (default)" : "") + "  " + info);
   }
@@ -235,9 +237,14 @@ async function add(args) {
     if (process.env.WORKERS_ADD_WORKER !== "1" && Object.keys(workerSettings(raw || {}).list).length) return;
   }
 
-  const { "read-only": readOnly, default: setDefault, offer, ...flags } = values;
+  const { "read-only": readOnly, "max-context": maxContextRaw, default: setDefault, offer, ...flags } = values;
   let makeDefault = setDefault;
   let worker = { ...flags, ...(readOnly && { readOnly }) };
+  if (maxContextRaw !== undefined) {
+    const parsedCap = parseMaxContextInput(maxContextRaw);
+    if (parsedCap === null) throw Error("Invalid --max-context value. Enter a non-negative integer token count (e.g. 400000, 400k, or 0).");
+    worker.maxContext = parsedCap;
+  }
   if (!values.runs) {
     if (!tty || Object.keys(worker).length) throw Error("Supply a worker name and --runs opencode, claude, codex, or antigravity for non-interactive add.");
     const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -253,7 +260,7 @@ async function add(args) {
   const parsed = readWorker(name, { ...worker, disabled: false });
   if (!parsed) throw Error("Start the worker name with a letter or digit and use only letters, digits, _, . or -.");
   // Report values the loader would silently replace or ignore so a typo never adds a different worker.
-  for (const key of ["agent", "model", "effort", "instructions", "network"])
+  for (const key of ["agent", "model", "effort", "instructions", "network", "maxContext"])
     if (worker[key] !== undefined && worker[key] !== parsed[key])
       throw Error("Invalid " + key + " for " + titled[worker.runs] + ". See docs/configuration.md.");
   const invalid = (await loadServer()).checkArgs({ prompt: "Validate worker", worker: name, agent: parsed.agent, model: parsed.model, effort: parsed.effort });

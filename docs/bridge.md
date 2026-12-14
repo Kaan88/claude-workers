@@ -358,6 +358,21 @@ cannot ask for permission, the bridge prompts the same conversation to continue,
 
 The bridge checks `agy usage --json` before a job and shares the reading among jobs for 60 seconds.
 
+## Context caps
+
+Set `"maxContext"` at the top level of `workers.json` to cap every worker's conversation context (number of tokens; `0` or omitted means no cap). Any worker entry may set its own `"maxContext"` override: a positive integer caps that worker at that size, `0` disables capping for that worker, and omitting it inherits the top-level default. You can also edit both settings on the **Workers** page (and the global default under **Configuration › Context**) in the Claude Workers app, or pass `--max-context` to `node workers.mjs add`.
+
+Each runner enforces the cap differently (only when the model's context window exceeds the cap):
+
+| Runner | Context window source | Cap mechanism | Limitations |
+|---|---|---|---|
+| **Codex** (`runs: "codex"`) | `~/.codex/models_cache.json` (`context_window`; falls back to top-level `model` in `~/.codex/config.toml` when the worker omits `model`) | Passes `-c model_auto_compact_token_limit=<cap>` to `codex app-server` and `config: { model_auto_compact_token_limit: <cap> }` in both `thread/start` and `thread/resume`. | Skipped when the model's known window is already at or below the cap (for example `gpt-6.3-astra` at 272k with a 400k cap). |
+| **OpenCode** (`runs: "opencode"`) | Owner's `opencode.json(c)` (`providers.<p>.models.<m>.limit.context`) or OpenCode's catalog (`opencode api model.list`) | Sets `limit.context = min(model's, cap)` for worker models in the separate worker config copy (`job-service/config/opencode.json`) and ensures `compaction.auto: true` even when Magic Context is not installed. The owner's own `opencode.json` is never edited. | Not configurable in personal-service mode (`"magicContextInJobs": true`), because jobs run directly against the owner's OpenCode service and config. If multiple OpenCode workers share the same model with different overrides, the tightest active cap applies to that model in the worker copy. |
+| **Claude Code** (`runs: "claude"`) | Built-in alias windows (`fable`, `opus`, `sonnet`: 1M variants; `haiku`: 200k) | Sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<cap>` in the worker's environment (Claude Code compacts near that size or the model's own window if smaller). For caps below Claude Code's 100k floor, sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000` with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. | Skipped when the model's known window is already at or below the cap. |
+| **Antigravity** (`runs: "antigravity"`) | Not exposed by `agy models` (CLI prints `id\tLabel` only, with no JSON mode) | **Not supported.** Neither `agy --help` nor `agy`'s `--settings` / `settings.json` schema exposes a context cap or auto-compaction threshold knob (`maxOutputTokens` limits output only). | The app and tool list report that Antigravity does not support a cap. |
+
+The `worker` parameter description in `run` includes each worker's effective window and cap compactly (for example `context 500k, compacts at 400k` or `context 272k`).
+
 ## Plan quota
 
 Codex and Claude Code report quota in their job streams. The bridge stores the latest readings per
