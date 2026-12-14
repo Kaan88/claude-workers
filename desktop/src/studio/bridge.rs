@@ -47,10 +47,7 @@ impl App {
         if b.git_checkout {
             v.notice("This bridge is a Git checkout. Update it with git pull --ff-only in its folder.", Level::Plain, None);
         }
-        let mut buttons = vec![(label, Kind::Primary, ready.then_some(Action::BridgeSetup))];
-        if b.installed && !b.git_checkout {
-            buttons.push(("Update from GitHub", Kind::Secondary, ready.then_some(Action::BridgeUpdate)));
-        }
+        let buttons = vec![(label, Kind::Primary, ready.then_some(Action::BridgeSetup))];
         v.right_buttons(v.y, &buttons);
         v.y += 48.0;
         let pal = v.ui.pal;
@@ -174,23 +171,21 @@ impl App {
                     .map(|row| row.url.as_str()).ok_or("Check the prerequisites first.")?;
                 local::open_url(url)?;
             }
-            Action::BridgeSetup | Action::BridgeUpdate => {
+            Action::BridgeSetup => {
                 self.can_setup_bridge()?;
                 let b = self.studio.bridge.as_ref().ok_or("Check the bridge installation first.")?;
-                let update = a == Action::BridgeUpdate;
-                let source = if update { "Claude Workers on GitHub" } else { "Bundled bridge files" };
                 let mut rows = vec![
-                    Row::Text(source.into()),
+                    Row::Text("Bundled Rust bridge".into()),
                     Row::Text(format!("Installation folder · {}", b.dir.display())),
-                    Row::Text("Setup registers workers once Node.js and Claude Code are ready. Use the checklist to install tools.".into()),
+                    Row::Text("Setup registers workers once Claude Code is ready. Use the checklist to install tools.".into()),
                     Row::Text("After setup finishes, start a new Claude Code session.".into()),
                 ];
                 if let Some(path) = &b.unmigrated {
                     rows.push(Row::Text(format!("Setup migrates {} when earlier jobs have finished.", path.display())));
                 }
-                let label = if update { "Update from GitHub" } else { b.setup_label() };
+                let label = b.setup_label();
                 self.begin_form();
-                self.open_form(Form::new(label, Edit::BridgeSetup(update), "Run setup", rows));
+                self.open_form(Form::new(label, Edit::BridgeSetup, "Run setup", rows));
             }
             _ => unreachable!(),
         }
@@ -240,12 +235,12 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn submit_bridge_form(&mut self, update: bool) -> Result<(), String> {
+    pub(super) fn submit_bridge_form(&mut self) -> Result<(), String> {
         self.can_setup_bridge()?;
         let stamp = self.studio.draft.as_ref().ok_or("Load the local configuration first.")?.disk_stamp();
         self.studio.bridge_started = true;
         self.studio.save_busy = true;
-        self.studio.tasks.push(Box::new(move || bridge_setup_with(stamp, || local::bridge_install(update))));
+        self.studio.tasks.push(Box::new(move || bridge_setup_with(stamp, local::bridge_install)));
         Ok(())
     }
 
@@ -300,26 +295,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, std::time::Instant::now());
         let missing = local::PrerequisiteStatus {
-            item: Prerequisite::Node, found: false, version: String::new(), detail: String::new(),
-            url: "https://nodejs.org/en/download".into(),
+            item: Prerequisite::Claude, found: false, version: String::new(), detail: String::new(),
+            url: "https://code.claude.com/docs/en/setup#install-on-native-windows".into(),
         };
         let status = |row| BridgeStatus {
-            dir: dir.path().into(), installed: true, version: Some("4.1.0".into()), bundled_version: Some("4.1.0".into()),
+            dir: dir.path().into(), installed: true, version: Some("4.5.1".into()), bundled_version: Some("4.5.1".into()),
             git_checkout: false, claude_code: false, claude_desktop: false, prerequisites: Ok(vec![row]), unmigrated: None,
         };
         app.bridge_done(status(missing.clone()));
-        app.start_prerequisite(Prerequisite::Node).unwrap();
-        assert_eq!(app.studio.prerequisite_installing, Some(Prerequisite::Node));
+        app.start_prerequisite(Prerequisite::Claude).unwrap();
+        assert_eq!(app.studio.prerequisite_installing, Some(Prerequisite::Claude));
         assert!(app.start_prerequisite(Prerequisite::Git).is_err());
         app.take_local_jobs();
-        app.prerequisite_done(Prerequisite::Node, Err("WinGet was not found. Use the official download.".into()));
+        app.prerequisite_done(Prerequisite::Claude, Err("WinGet was not found. Use the official download.".into()));
         app.take_local_jobs();
         app.bridge_done(status(missing.clone()));
-        assert!(app.studio.prerequisite_failures[&Prerequisite::Node].contains("WinGet was not found"));
-        app.start_prerequisite(Prerequisite::Node).unwrap();
+        assert!(app.studio.prerequisite_failures[&Prerequisite::Claude].contains("WinGet was not found"));
+        app.start_prerequisite(Prerequisite::Claude).unwrap();
         app.take_local_jobs();
-        app.bridge_done(status(local::PrerequisiteStatus { found: true, version: "22.15.0".into(), ..missing }));
-        assert!(!app.studio.prerequisite_failures.contains_key(&Prerequisite::Node));
+        app.bridge_done(status(local::PrerequisiteStatus { found: true, version: "2.1.336".into(), ..missing }));
+        assert!(!app.studio.prerequisite_failures.contains_key(&Prerequisite::Claude));
     }
 
     #[test]
@@ -335,7 +330,7 @@ mod tests {
         let stamp = draft.disk_stamp();
         app.studio.draft = Some(draft);
         app.studio.draft.as_mut().unwrap().opencode_mut()["compaction"] = json!({"auto":false});
-        assert!(app.submit_bridge_form(false).is_err());
+        assert!(app.submit_bridge_form().is_err());
         assert!(app.take_local_jobs().is_empty());
         let result = bridge_setup_with(stamp, || {
             fs::write(&paths.opencode, r#"{"agents":{"deepseek-flash":{"mode":"all"}}}"#).unwrap();
