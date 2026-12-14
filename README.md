@@ -7,7 +7,7 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 
 ## What you need
 
-- **Claude Code and Node.js 18 or newer** run the bridge.
+- **Claude Code** hosts the `workers` MCP bridge (no Node.js required).
 - **OpenCode** runs workers that use OpenCode agents.
 - **Codex CLI** runs GPT workers using your Codex sign-in.
 - **Antigravity CLI (`agy`)** runs Gemini workers using your Antigravity plan.
@@ -18,7 +18,7 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 
 **Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). On **What to install**, select the optional tools you want. Setup checks versions and reports any fixes. Open **Bridge** in the app to install or retry a tool and register the bridge.
 
-**macOS and Linux.** Run this in a terminal to install or update the bridge. The bridge works on its own, with a guided terminal setup for adding workers.
+**macOS and Linux.** Run this in a terminal to build (with Rust/Cargo) and install the Rust bridge. The bridge works on its own, with a guided terminal setup for adding workers.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh | bash
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh
 ## Try a worker
 
 1. Sign in to the backend you want to use. For example, install Codex and run `codex login`, or configure an agent and provider in OpenCode.
-2. In the Windows app, open **Workers → New worker**, give it a name such as `reviewer`, select its backend, and save. With the terminal on any OS, run `node workers.mjs add` from the bridge installation folder. See the [configuration guide](docs/configuration.md).
+2. In the Windows app, open **Workers → New worker**, give it a name such as `reviewer`, select its backend, and save. With the terminal on any OS, run `workers-bridge cli add` (`workers-bridge.exe cli add` on Windows) from the bridge folder. See the [configuration guide](docs/configuration.md).
 3. Start a new Claude Code session. Ask Claude, “Use the `reviewer` worker to review this change. Bring me the findings before editing.”
 
 ## Documentation
