@@ -2160,7 +2160,7 @@ await test("the tool names and variables of before 4.0.0 are not answered or rea
       assert.match(r.error?.message || "", /^unknown tool opencode_/, name);
     }
     const list = (await srv.call("list")).text;
-    assert.match(list, /the machine: 0\/5 places held/);
+    assert.match(list, process.env.WORKERS_BRIDGE_BIN ? /the machine: 0\/10 places held/ : /the machine: 0\/(?:5|10) places held/);
     assert.match(list, /one `result` call waits up to 50 s\.$/);
     assert.equal(existsSync(join(root, "state-old-var")), false, "the old variable names no folder");
   } finally {

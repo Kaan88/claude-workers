@@ -630,6 +630,15 @@ pub async fn run_claude(
             );
             return;
         }
+        let blocked = st.cfg.quota_problem(
+            workers_core::workers::WorkerRuns::Claude,
+            args.allow_edits,
+            None,
+        );
+        if !blocked.is_empty() {
+            finish_job(&mut st, &job_id, "failed", blocked, false);
+            return;
+        }
         let ws = st.cfg.worker_set();
         let w = args
             .worker

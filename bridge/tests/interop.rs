@@ -1304,3 +1304,160 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
         drop(r2);
     }
 }
+
+#[test]
+fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    let work_dir = tmp.path().join("work");
+    let slots_dir = state_dir.join("slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let workers_file = home_dir.join("workers.json");
+    fs::write(
+        &workers_file,
+        serde_json::to_string_pretty(&json!({
+            "default": "cl-opus",
+            "quotaReserve": 10,
+            "workers": {
+                "cl-sonnet": { "runs": "claude", "model": "sonnet" },
+                "cl-opus": { "runs": "claude", "model": "opus" },
+                "cx": { "runs": "codex", "model": "gpt-5.3-codex" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Occupy the single machine slot with our own live PID so queued jobs wait.
+    let slot_file = slots_dir.join("all.0");
+    fs::write(
+        &slot_file,
+        serde_json::to_string(&json!({
+            "pid": std::process::id(),
+            "job": "job_blocker_1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let quota_file = state_dir.join("quota.json");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let resets_at = (now_ms / 1000) + 3600;
+    // Start with healthy quota (80% remaining) so request validation admits both queued jobs.
+    fs::write(
+        &quota_file,
+        serde_json::to_string(&json!({
+            "claude": {
+                "readAt": now_ms,
+                "windows": [{ "name": "5-hour", "remaining": 0.80, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
+            },
+            "codex/pro": {
+                "readAt": now_ms,
+                "windows": [{ "name": "5-hour", "remaining": 0.80, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let missing_exe = tmp.path().join("does-not-exist-cli.exe");
+    let env = vec![
+        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        ("WORKERS_MAX_CONCURRENT", "1".into()),
+        ("WORKERS_QUOTA_RESERVE_PERCENT", "10".into()),
+        ("WORKERS_MIN_FREE_MEMORY_MB", "0".into()),
+        ("CLAUDE_EXE", missing_exe.to_string_lossy().into_owned()),
+        ("CODEX_EXE", missing_exe.to_string_lossy().into_owned()),
+        ("WORKERS_OPENCODE_MODEL_EXCLUDE", r"^claude-code/(?!opus$)".into()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut srv = McpClient::spawn(&rust_bridge_bin(), &[], &env);
+    srv.rpc("initialize", json!({}));
+
+    // 1. JS negative lookahead exclusion (#7): claude-code/sonnet worker must be refused!
+    let (excl_text, excl_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "cl-sonnet",
+            "prompt": "hi",
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(
+        excl_err && excl_text.contains("WORKERS_OPENCODE_MODEL_EXCLUDE"),
+        "expected lookahead exclusion refusal, got err={excl_err}: {excl_text}"
+    );
+
+    // 2. Queue a Claude job (opus, not excluded) and a Codex job while slot is occupied.
+    let (cl_start, cl_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "cl-opus",
+            "prompt": "queued claude",
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(!cl_err, "queued claude run failed: {cl_start}");
+    let cl_id = cl_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("cl_id")
+        .to_string();
+
+    let (cx_start, cx_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "cx",
+            "prompt": "queued codex",
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(!cx_err, "queued codex run failed: {cx_start}");
+    let cx_id = cx_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("cx_id")
+        .to_string();
+
+    // Drop shared quota to 1% (below 10% reserve) alongside an unrelated malformed entry (#8 + #9),
+    // then release the occupied slot!
+    fs::write(
+        &quota_file,
+        serde_json::to_string(&json!({
+            "claude": {
+                "readAt": now_ms + 1000,
+                "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
+            },
+            "codex/pro": {
+                "readAt": now_ms + 1000,
+                "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
+            },
+            "other-future": { "readAt": now_ms + 2000 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&slot_file).unwrap();
+
+    // Both queued jobs must fail with quota reserve refusal (NEVER attempting spawn of missing_exe!).
+    let (cl_res, cl_res_err) = srv.call_tool("result", json!({ "job": cl_id, "wait_seconds": 10 }));
+    assert!(
+        cl_res_err && cl_res.contains("reserve") && !cl_res.contains("spawn failed"),
+        "queued Claude job should be refused by quota reserve, got: {cl_res}"
+    );
+    let (cx_res, cx_res_err) = srv.call_tool("result", json!({ "job": cx_id, "wait_seconds": 10 }));
+    assert!(
+        cx_res_err && cx_res.contains("reserve") && !cx_res.contains("spawn failed"),
+        "queued Codex job should be refused by quota reserve, got: {cx_res}"
+    );
+}

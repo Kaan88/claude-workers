@@ -950,6 +950,15 @@ pub async fn run_codex(
             );
             return;
         }
+        let blocked = st.cfg.quota_problem(
+            workers_core::workers::WorkerRuns::Codex,
+            args.allow_edits,
+            None,
+        );
+        if !blocked.is_empty() {
+            finish_job(&mut st, &job_id, "failed", blocked, false);
+            return;
+        }
         let w = args
             .worker
             .clone()

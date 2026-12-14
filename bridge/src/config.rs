@@ -1,4 +1,3 @@
-use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -565,7 +564,8 @@ pub struct Config {
 
     pub include_free: bool,
     pub keep_old: bool,
-    pub exclude_re: Option<Regex>,
+    pub exclude_re: Option<fancy_regex::Regex>,
+    pub exclude_error: Option<String>,
 
     // Caches
     workers_cache_key: String,
@@ -637,7 +637,7 @@ impl Config {
             0.0,
         )
         .max(250.0) as u64;
-        let max_concurrent = (env_number(env_str("WORKERS_MAX_CONCURRENT").as_deref(), 5.0, 1.0)
+        let max_concurrent = (env_number(env_str("WORKERS_MAX_CONCURRENT").as_deref(), 10.0, 1.0)
             .floor() as usize)
             .max(1);
         let local_concurrent =
@@ -676,8 +676,10 @@ impl Config {
         let look_again_ms =
             env_number(env_str("WORKERS_LOOK_AGAIN_MS").as_deref(), 60000.0, 0.0) as u64;
 
-        let exclude_re = env_non_empty("WORKERS_OPENCODE_MODEL_EXCLUDE")
-            .and_then(|pat| RegexBuilder::new(&pat).case_insensitive(true).build().ok());
+        let (exclude_re, exclude_error) = match env_non_empty("WORKERS_OPENCODE_MODEL_EXCLUDE") {
+            None => (None, None),
+            Some(pat) => compile_exclude_regex(&pat),
+        };
 
         let mut cfg = Self {
             opencode_exe: find_opencode(&home),
@@ -718,6 +720,7 @@ impl Config {
             include_free: env_str("WORKERS_OPENCODE_INCLUDE_FREE").as_deref() == Some("1"),
             keep_old: env_str("WORKERS_OPENCODE_KEEP_OLD_MODELS").as_deref() == Some("1"),
             exclude_re,
+            exclude_error,
             workers_cache_key: String::new(),
             workers_cache: WorkerSettings::default(),
             block_mtime: -1,
@@ -880,7 +883,14 @@ impl Config {
         if r.is_empty() {
             return "";
         }
-        if self.exclude_re.as_ref().is_some_and(|re| re.is_match(r)) {
+        if self.exclude_error.is_some() {
+            return "WORKERS_OPENCODE_MODEL_EXCLUDE";
+        }
+        if self
+            .exclude_re
+            .as_ref()
+            .is_some_and(|re| re.is_match(r).unwrap_or(true))
+        {
             return "WORKERS_OPENCODE_MODEL_EXCLUDE";
         }
         if self.blocked_refs().contains(&r.to_lowercase()) {
@@ -1302,6 +1312,9 @@ impl Config {
     }
 
     pub fn switched_off(&mut self, r: &str) -> String {
+        if let Some(ref err) = self.exclude_error {
+            return err.clone();
+        }
         let reason = self.off_reason(r);
         let provider = r.split('/').next().unwrap_or("");
         let shown = self.shown_models();
@@ -1749,6 +1762,9 @@ pub fn validate_args(
                 args.insert("effort".into(), Value::String(eff.into()));
             }
         }
+    }
+    if let Some(ref err) = cfg.exclude_error {
+        return err.clone();
     }
     if let Some(m) = args
         .get("model")
@@ -2243,6 +2259,19 @@ where
     node_tmpdir_with(get_env).join("claude-workers")
 }
 
+pub fn compile_exclude_regex(pat: &str) -> (Option<fancy_regex::Regex>, Option<String>) {
+    let wrapped = format!("(?i){pat}");
+    match fancy_regex::Regex::new(&wrapped) {
+        Ok(re) => (Some(re), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "Invalid WORKERS_OPENCODE_MODEL_EXCLUDE regex ({pat:?}): {e}"
+            )),
+        ),
+    }
+}
+
 fn init_state_dir() -> PathBuf {
     let dir = resolve_default_state_dir_with(|k| env::var(k).ok());
     let _ = fs::create_dir_all(&dir);
@@ -2614,5 +2643,39 @@ mod tests {
             _ => None,
         });
         assert_eq!(explicit, PathBuf::from(r"D:\explicit-state"));
+    }
+
+    #[test]
+    fn model_exclude_supports_js_lookaround_and_never_drops_invalid_regex() {
+        let mut cfg = Config::from_env();
+        let (re, err) = compile_exclude_regex(r"^claude-code/(?!opus$)");
+        assert!(err.is_none());
+        cfg.exclude_re = re;
+        cfg.exclude_error = err;
+
+        assert_eq!(
+            cfg.off_reason("claude-code/sonnet"),
+            "WORKERS_OPENCODE_MODEL_EXCLUDE"
+        );
+        assert_eq!(
+            cfg.off_reason("CLAUDE-CODE/HAIKU"),
+            "WORKERS_OPENCODE_MODEL_EXCLUDE"
+        );
+        assert_eq!(cfg.off_reason("claude-code/opus"), "");
+        assert_eq!(cfg.off_reason("openai/gpt-5"), "");
+
+        // Invalid regex must NEVER silently disable exclusions: fail closed with clear error.
+        let (re2, err2) = compile_exclude_regex("[unclosed");
+        assert!(re2.is_none());
+        assert!(err2.is_some());
+        cfg.exclude_re = re2;
+        cfg.exclude_error = err2;
+        assert_eq!(
+            cfg.off_reason("claude-code/opus"),
+            "WORKERS_OPENCODE_MODEL_EXCLUDE"
+        );
+        assert!(cfg
+            .switched_off("claude-code/opus")
+            .contains("Invalid WORKERS_OPENCODE_MODEL_EXCLUDE"));
     }
 }
