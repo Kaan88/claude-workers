@@ -128,7 +128,8 @@ fn agy_answers_on_every_route_from_a_locked_down_cli() {
         assert_eq!(s["enableTerminalSandbox"], true);
         assert_eq!(s["disableSlashCommands"], true);
         assert_eq!(s["permissions"]["allow"], json!([]));
-        let deny: Vec<&str> = s["permissions"]["deny"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let deny: Vec<&str> =
+            s["permissions"]["deny"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         for rule in [
             "read_file(*)",
             "write_file(*)",
@@ -162,7 +163,8 @@ fn agy_answers_on_every_route_from_a_locked_down_cli() {
             assert!(!env.contains(&never.to_string()), "{never}");
         }
     }
-    let with_system = records.iter().filter(|r| r["agent_md"].as_str().is_some_and(|s| s.contains("Be brief."))).count();
+    let with_system =
+        records.iter().filter(|r| r["agent_md"].as_str().is_some_and(|s| s.contains("Be brief."))).count();
     assert_eq!(with_system, 3);
     gateway.assert_no_cli_left();
     for r in &records {
@@ -298,7 +300,10 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     let call = &r1["choices"][0]["message"]["tool_calls"][0];
     let call_id = call["id"].as_str().unwrap().to_string();
     assert_eq!(call["function"]["name"], "get_weather");
-    assert_eq!(serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(), json!({"city": "Paris"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"city": "Paris"})
+    );
 
     // Follow-up with the tool result continues the parked agy process.
     let second = json!({

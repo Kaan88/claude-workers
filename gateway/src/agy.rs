@@ -320,7 +320,9 @@ mod tests {
 
         // Bad model/effort never reach the command line.
         let plain = strings(arguments("--dangerously-skip-permissions", Some("--bogus"), Path::new("s.json")));
-        assert!(!plain.iter().any(|a| a == "--model" || a == "--effort" || a.contains("danger") || a.contains("bogus")));
+        assert!(!plain
+            .iter()
+            .any(|a| a == "--model" || a == "--effort" || a.contains("danger") || a.contains("bogus")));
     }
 
     #[test]

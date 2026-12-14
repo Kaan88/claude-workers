@@ -393,11 +393,8 @@ pub fn check_text(c: &crate::config::Config) -> String {
             None => "none (no --codex): no Codex model is offered".to_string(),
         },
         match &c.agy {
-            Some(agy) => format!(
-                "{} for {} (its own login, `agy login` as this user)",
-                agy.display(),
-                c.agy_models.join(", ")
-            ),
+            Some(agy) =>
+                format!("{} for {} (its own login, `agy login` as this user)", agy.display(), c.agy_models.join(", ")),
             None => "none (no --agy-model): no Antigravity model is offered".to_string(),
         },
         c.models.join(", "),
