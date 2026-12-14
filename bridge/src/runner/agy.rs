@@ -1422,6 +1422,7 @@ mod tests {
             agent: "reviewer".into(),
             instructions: "Report findings first.".into(),
             network: true,
+            max_context: None,
         };
         let (edit_args, edit_prompt) = agy_build_args(
             true,

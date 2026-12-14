@@ -1,5 +1,8 @@
 use crate::{
-    config::{codex_model, codex_ref, is_uuid, js_num, WorkerEntry, VERSION},
+    config::{
+        codex_model, codex_model_window, codex_ref, compute_context_cap, effective_max_context,
+        is_uuid, js_num, WorkerEntry, VERSION,
+    },
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
     mcp::ServerState,
     state::{
@@ -318,6 +321,7 @@ pub struct CodexLaunchSpec {
     pub sandbox: &'static str,
     pub approval_policy: &'static str,
     pub approvals_reviewer: Option<&'static str>,
+    pub codex_limit: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,6 +335,7 @@ pub fn codex_build_spec(
     prompt: &str,
     worker: Option<&WorkerEntry>,
     token: &str,
+    codex_limit: Option<u64>,
 ) -> CodexLaunchSpec {
     let mut args = vec!["app-server".to_string()];
     let push_c = |args: &mut Vec<String>, k: &str, v: Value| {
@@ -385,6 +390,9 @@ pub fn codex_build_spec(
     if !effort.is_empty() {
         push_c(&mut args, "model_reasoning_effort", json!(effort));
     }
+    if let Some(limit) = codex_limit {
+        push_c(&mut args, "model_auto_compact_token_limit", json!(limit));
+    }
 
     let mut images = Vec::new();
     let mut others = Vec::new();
@@ -426,6 +434,7 @@ pub fn codex_build_spec(
         sandbox,
         approval_policy,
         approvals_reviewer,
+        codex_limit,
     }
 }
 
@@ -972,6 +981,7 @@ pub async fn run_codex(
         timeout_ms,
         idle_ms,
         tool_idle_ms,
+        default_max_context,
     ) = {
         let mut st = state.lock().await;
         let cancelled =
@@ -1047,6 +1057,7 @@ pub async fn run_codex(
             timeout_ms,
             idle_ms,
             tool_idle_ms,
+            st.cfg.worker_set().max_context,
         )
     };
 
@@ -1102,6 +1113,20 @@ pub async fn run_codex(
             return;
         }
     }
+    let selected_codex_model = worker
+        .as_ref()
+        .map(|w| w.model.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| codex_model(&model_ref));
+    let codex_cap = effective_max_context(worker.as_ref(), default_max_context);
+    let codex_limit = compute_context_cap(
+        workers_core::workers::WorkerRuns::Codex,
+        selected_codex_model,
+        codex_model_window(selected_codex_model),
+        codex_cap,
+        false,
+    )
+    .codex_limit;
     let spec = codex_build_spec(
         allow_edits,
         &model_ref,
@@ -1111,6 +1136,7 @@ pub async fn run_codex(
         &args.prompt,
         worker.as_ref(),
         &token,
+        codex_limit,
     );
     let initial_text = stdin_for_codex(&spec.prompt, allow_edits);
 
@@ -1315,6 +1341,12 @@ pub async fn run_codex(
                 settings.insert("approvalPolicy".into(), json!(spec_s.approval_policy));
                 if let Some(rev) = spec_s.approvals_reviewer {
                     settings.insert("approvalsReviewer".into(), json!(rev));
+                }
+                if let Some(limit) = spec_s.codex_limit {
+                    settings.insert(
+                        "config".into(),
+                        json!({ "model_auto_compact_token_limit": limit }),
+                    );
                 }
 
                 let open_thread = || {
@@ -2444,6 +2476,7 @@ mod tests {
             agent: String::new(),
             instructions: "Be brief.".into(),
             network: true,
+            max_context: None,
         };
         let ro_net = codex_build_spec(
             false,
@@ -2454,6 +2487,7 @@ mod tests {
             "look",
             Some(&w_net),
             "tok",
+            None,
         );
         assert_eq!(ro_net.sandbox, "workspace-write");
         assert_eq!(ro_net.approval_policy, "never");
@@ -2468,7 +2502,17 @@ mod tests {
             .any(|(k, v)| *k == "GH_TOKEN" && v == "tok"));
         assert!(stdin_for_codex(&ro_net.prompt, false).starts_with("READ-ONLY TASK:"));
 
-        let ro_plain = codex_build_spec(false, "codex/default", "", "", &[], "look", None, "tok");
+        let ro_plain = codex_build_spec(
+            false,
+            "codex/default",
+            "",
+            "",
+            &[],
+            "look",
+            None,
+            "tok",
+            None,
+        );
         assert_eq!(ro_plain.sandbox, "read-only");
         assert_eq!(ro_plain.approval_policy, "never");
         assert!(ro_plain.net_env.is_empty());
@@ -2486,7 +2530,13 @@ mod tests {
             "draw",
             Some(&w_net),
             "tok",
+            Some(400_000),
         );
+        assert!(edit
+            .args
+            .iter()
+            .any(|a| a == "model_auto_compact_token_limit=400000"));
+        assert_eq!(edit.codex_limit, Some(400_000));
         assert_eq!(edit.sandbox, "workspace-write");
         assert_eq!(edit.approval_policy, "on-request");
         assert_eq!(edit.approvals_reviewer, Some("auto_review"));

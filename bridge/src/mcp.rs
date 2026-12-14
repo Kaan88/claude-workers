@@ -2203,9 +2203,7 @@ mod tests {
             .unwrap();
         assert!(wdesc.contains("Which worker does the job (default agy-pro)."));
         assert!(wdesc.contains("agy-pro (Antigravity CLI on gemini-4-hydrogen, uses the Antigravity plan, effort high, the default): Fast coder."));
-        assert!(
-            wdesc.contains("cc-rev (Claude Code opus, uses the Claude plan, read-only): Reviewer.")
-        );
+        assert!(wdesc.contains("cc-rev (Claude Code opus, uses the Claude plan, read-only, context 1M): Reviewer."));
         assert_eq!(tool["inputSchema"]["required"], json!(["prompt"]));
     }
 
@@ -2218,16 +2216,17 @@ mod tests {
             runs: WorkerRuns::Codex,
             read_only: true,
             description: "Codex worker".into(),
-            model: "gpt-6.2-sol".into(),
+            model: "gpt-test-unit".into(),
             effort: "high".into(),
             agent: String::new(),
             instructions: String::new(),
             network: false,
+            max_context: None,
         };
         let line = cfg.worker_line(&w, false, &quotas);
         assert_eq!(
             line,
-            "cx (Codex CLI on gpt-6.2-sol, not the Claude plan, can generate images, effort high, read-only, can use the network and the user's GitHub sign-in (push, post) in edit jobs: say in the task when it must not): Codex worker"
+            "cx (Codex CLI on gpt-test-unit, not the Claude plan, can generate images, effort high, read-only, can use the network and the user's GitHub sign-in (push, post) in edit jobs: say in the task when it must not): Codex worker"
         );
     }
 }

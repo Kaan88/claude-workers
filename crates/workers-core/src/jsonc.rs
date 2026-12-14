@@ -205,7 +205,12 @@ pub fn without_magic(config: &Value) -> Option<Value> {
                 .is_some_and(|arr| arr.iter().any(is_magic_entry))
         })
         .collect();
-    if keys.is_empty() {
+    let compaction_off = obj
+        .get("compaction")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("auto"))
+        == Some(&Value::Bool(false));
+    if keys.is_empty() && !compaction_off {
         return None;
     }
     let mut lean = obj.clone();
@@ -215,7 +220,9 @@ pub fn without_magic(config: &Value) -> Option<Value> {
         .cloned()
         .unwrap_or_default();
     compaction.insert("auto".into(), Value::Bool(true));
-    compaction.shift_remove("prune");
+    if !keys.is_empty() {
+        compaction.shift_remove("prune");
+    }
     lean.insert("compaction".into(), Value::Object(compaction));
     for k in keys {
         if let Some(arr) = obj.get(k).and_then(Value::as_array) {
@@ -534,6 +541,16 @@ mod tests {
     #[test]
     fn without_magic_strips_plugin_and_enables_compaction() {
         assert_eq!(without_magic(&json!({"plugins": ["other"]})), None);
+        assert_eq!(
+            without_magic(&json!({
+                "plugins": ["other"],
+                "compaction": {"auto": false, "prune": false, "keep": {"tokens": 1000}}
+            })),
+            Some(json!({
+                "plugins": ["other"],
+                "compaction": {"auto": true, "prune": false, "keep": {"tokens": 1000}}
+            }))
+        );
         let cfg = json!({
             "plugins": ["@cortexkit/opencode-magic-context@1.2.3", "keep-me"],
             "compaction": {"prune": false}

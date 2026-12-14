@@ -1,5 +1,7 @@
 use crate::{
-    config::{js_num, resolve_path, CLAUDE_PROVIDER},
+    config::{
+        compute_context_cap, effective_max_context, js_num, resolve_path, CLAUDE_PROVIDER,
+    },
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
     mcp::ServerState,
     runner::agy::{scan_message_relays, READ_ONLY_NOTE},
@@ -207,6 +209,7 @@ pub fn claude_env(
     accounts: &[String],
     use_account: &str,
     job_id: &str,
+    extra: &[(String, String)],
 ) -> Vec<(String, String)> {
     let host_dir = env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
     let host_uuid = env::var("CLAUDE_CODE_ACCOUNT_UUID").unwrap_or_default();
@@ -236,6 +239,9 @@ pub fn claude_env(
     out.push(("PWD".into(), cwd.to_string_lossy().into_owned()));
     if !chosen_dir.is_empty() {
         out.push(("CLAUDE_CONFIG_DIR".into(), chosen_dir));
+    }
+    for (k, v) in extra {
+        out.push((k.clone(), v.clone()));
     }
     out.push(("WORKERS_INSIDE_WORKER".into(), job_id.to_string()));
     out
@@ -621,6 +627,7 @@ pub async fn run_claude(
         timeout_ms,
         idle_ms,
         tool_idle_ms,
+        default_max_context,
     ) = {
         let mut st = state.lock().await;
         let cancelled =
@@ -701,6 +708,7 @@ pub async fn run_claude(
             timeout_ms,
             idle_ms,
             tool_idle_ms,
+            ws.max_context,
         )
     };
 
@@ -735,7 +743,25 @@ pub async fn run_claude(
         .open(&log_path)
         .ok();
 
-    let env_vars = claude_env(&cwd, &accounts, &use_account, &job_id);
+    let claude_model_id = worker
+        .as_ref()
+        .map(|w| w.model.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            model_ref
+                .strip_prefix(&format!("{CLAUDE_PROVIDER}/"))
+                .unwrap_or(&model_ref)
+        });
+    let claude_cap = effective_max_context(worker.as_ref(), default_max_context);
+    let claude_cap_env = compute_context_cap(
+        workers_core::workers::WorkerRuns::Claude,
+        claude_model_id,
+        None,
+        claude_cap,
+        false,
+    )
+    .env;
+    let env_vars = claude_env(&cwd, &accounts, &use_account, &job_id, &claude_cap_env);
     let mut cmd = Command::new(&exe);
     // Test hook: when node.exe is hard-linked as claude.exe, prepend "--" so node passes "-p" through.
     if env::var("FAKE_CLAUDE_NODE").ok().as_deref() == Some(exe.as_str()) {
@@ -1579,7 +1605,7 @@ mod tests {
     #[test]
     fn claude_env_scrubs_claude_vars_and_omits_entrypoint() {
         let cwd = PathBuf::from(".");
-        let env_list = claude_env(&cwd, &[], "same", "job_1_1");
+        let env_list = claude_env(&cwd, &[], "same", "job_1_1", &[]);
         assert!(env_list.iter().all(|(k, _)| k != "CLAUDE_CODE_ENTRYPOINT"));
         assert!(env_list
             .iter()

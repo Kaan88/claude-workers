@@ -461,6 +461,7 @@ pub async fn missing_sign_in(
         return Ok(String::new());
     }
     let models = profile.listed_models(svc, cwd, lease).await?;
+    profile.record_model_limits(&models);
     let current = models
         .iter()
         .find(|entry| ref_of(entry).eq_ignore_ascii_case(model));
@@ -664,6 +665,7 @@ pub async fn fetch_catalog(
 
     let models_arr = models_val.as_array().cloned().unwrap_or_default();
     let agents_arr = agents_val.as_array().cloned().unwrap_or_default();
+    profile.record_model_limits(&models_arr);
 
     let mut all_order: Vec<String> = Vec::new();
     let mut all_map: HashMap<String, CatalogModel> = HashMap::new();
@@ -712,6 +714,11 @@ pub async fn fetch_catalog(
                 bases.insert(r.clone(), b.trim_end_matches('/').to_string());
             }
         }
+        let context = m
+            .get("limit")
+            .and_then(|l| l.get("context"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         all_map.insert(
             r.clone(),
             CatalogModel {
@@ -722,6 +729,7 @@ pub async fn fetch_catalog(
                 free: is_free_model(m),
                 local,
                 offline: false,
+                context,
             },
         );
     }

@@ -2,7 +2,9 @@ pub mod http;
 pub mod supervisor;
 
 use crate::{
-    config::{find_opencode, resolve_path},
+    config::{
+        effective_max_context, find_opencode, owner_model_context, resolve_path, worker_settings,
+    },
     state::{now_ms, parse_node_json, random_uuid},
 };
 use http::{percent_encode, service_api, ServiceEndpoint};
@@ -221,6 +223,8 @@ pub struct Manifest {
     pub private_since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_drain: Option<ConfigDrain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped_models: Option<BTreeMap<String, u64>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -260,6 +264,7 @@ struct LeaseRecord {
 pub struct Snapshot {
     pub files: BTreeMap<String, Vec<u8>>,
     pub hash: String,
+    pub capped_models: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -275,10 +280,186 @@ pub struct Profile {
     pub registration: PathBuf,
     pub contract: PathBuf,
     pub manifest: PathBuf,
+    pub model_limits_file: PathBuf,
     pub leases: PathBuf,
     pub admission: PathBuf,
     pub worker_file: PathBuf,
     pub exe: String,
+}
+
+fn model_ref_string(r: Option<&Value>) -> String {
+    match r {
+        Some(Value::String(s)) => s.split('#').next().unwrap_or("").trim().to_string(),
+        Some(Value::Object(obj)) => {
+            let pid = obj.get("providerID").and_then(Value::as_str).unwrap_or("");
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !pid.is_empty() && !id.is_empty() {
+                format!("{pid}/{id}")
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Ports `job-service.mjs:resolveOpenCodeCaps`.
+pub fn resolve_opencode_caps(
+    cfg: &Value,
+    workers_raw: &Value,
+    known_limits: &HashMap<String, u64>,
+) -> Vec<(String, u64)> {
+    let settings = worker_settings(workers_raw);
+    let mut order: Vec<String> = Vec::new();
+    let mut by_lower: HashMap<String, (String, u64)> = HashMap::new();
+    for w in &settings.workers {
+        if w.runs != workers_core::workers::WorkerRuns::OpenCode {
+            continue;
+        }
+        let cap = effective_max_context(Some(w), settings.max_context);
+        if cap == 0 {
+            continue;
+        }
+        let ref_str = if !w.model.is_empty() {
+            w.model.clone()
+        } else {
+            let from_agent = cfg
+                .get("agents")
+                .or_else(|| cfg.get("agent"))
+                .and_then(|a| a.get(&w.agent))
+                .and_then(|a| a.get("model"));
+            let m = model_ref_string(from_agent);
+            if !m.is_empty() {
+                m
+            } else {
+                model_ref_string(cfg.get("model"))
+            }
+        };
+        if ref_str.is_empty() || !ref_str.contains('/') {
+            continue;
+        }
+        let key = ref_str.to_ascii_lowercase();
+        let win = owner_model_context(cfg, &ref_str).or_else(|| known_limits.get(&key).copied());
+        let Some(w_ctx) = win else {
+            continue;
+        };
+        if w_ctx <= cap {
+            continue;
+        }
+        match by_lower.get_mut(&key) {
+            Some((_, existing_cap)) => {
+                if cap < *existing_cap {
+                    *existing_cap = cap;
+                }
+            }
+            None => {
+                order.push(key.clone());
+                by_lower.insert(key, (ref_str, cap));
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|k| by_lower.remove(&k))
+        .collect()
+}
+
+/// Ports `job-service.mjs:workerOpenCodeConfig`.
+pub fn worker_opencode_config(config: &Value, model_caps: &[(String, u64)]) -> Option<Value> {
+    let entries: Vec<(&str, u64)> = model_caps
+        .iter()
+        .filter(|(r, c)| r.find('/').is_some_and(|idx| idx > 0) && *c > 0)
+        .map(|(r, c)| (r.as_str(), *c))
+        .collect();
+    let lean = without_magic(config);
+    if lean.is_none() && entries.is_empty() {
+        return None;
+    }
+    let mut doc = match lean {
+        Some(v) => v,
+        None => {
+            let mut cloned = config.as_object().cloned().unwrap_or_default();
+            let mut compaction = cloned
+                .get("compaction")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            compaction.insert("auto".into(), Value::Bool(true));
+            cloned.insert("compaction".into(), Value::Object(compaction));
+            Value::Object(cloned)
+        }
+    };
+    let Some(doc_obj) = doc.as_object_mut() else {
+        return Some(doc);
+    };
+    for (ref_str, cap) in entries {
+        let Some((provider, id)) = ref_str.split_once('/') else {
+            continue;
+        };
+        let has_singular = doc_obj
+            .get("provider")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(provider));
+        let has_plural = doc_obj
+            .get("providers")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(provider));
+        let key = if has_singular && !has_plural {
+            "provider"
+        } else {
+            "providers"
+        };
+        let mut container = doc_obj
+            .get(key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut prov = container
+            .get(provider)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut models = prov
+            .get("models")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut model = models
+            .get(id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut limit = model
+            .get("limit")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        limit.insert("context".into(), json!(cap));
+        if limit
+            .get("input")
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v > cap as f64)
+        {
+            limit.insert("input".into(), json!(cap));
+        }
+        if limit
+            .get("output")
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v > cap as f64)
+        {
+            limit.insert("output".into(), json!(cap));
+        }
+        model.insert("limit".into(), Value::Object(limit));
+        models.insert(id.to_string(), Value::Object(model));
+        prov.insert("models".into(), Value::Object(models));
+        container.insert(provider.to_string(), Value::Object(prov));
+        doc_obj.insert(key.to_string(), Value::Object(container));
+    }
+    Some(doc)
 }
 
 fn self_birth_cached() -> Result<String, ServiceError> {
@@ -465,6 +646,7 @@ impl Profile {
         let registration = xdg_state_home.join("opencode").join("service.json");
         let contract = home.join("job-service.json");
         let manifest = root.join("generation.json");
+        let model_limits_file = root.join("model-limits.json");
         let leases = root.join("clients");
         let admission = root.join("admission");
         let worker_file = resolve_path(
@@ -486,6 +668,7 @@ impl Profile {
             registration,
             contract,
             manifest,
+            model_limits_file,
             leases,
             admission,
             worker_file,
@@ -550,6 +733,109 @@ impl Profile {
         self.endpoint_for(gen, port)
     }
 
+    pub fn source_model_context(&self, r: &str) -> Option<u64> {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let file = self.src.join(name);
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            if let Ok(cfg) = decode_jsonc(&text) {
+                if let Some(ctx) = owner_model_context(&cfg, r) {
+                    return Some(ctx);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn known_model_limits(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        let Ok(raw) = fs::read_to_string(&self.model_limits_file) else {
+            return out;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return out;
+        };
+        for (k, v) in map {
+            if let Some(c) = v.as_u64().filter(|&n| n > 0) {
+                out.insert(k.to_ascii_lowercase(), c);
+            }
+        }
+        out
+    }
+
+    pub fn active_capped_models(&self) -> BTreeMap<String, u64> {
+        self.read_manifest()
+            .ok()
+            .flatten()
+            .and_then(|m| m.capped_models)
+            .unwrap_or_default()
+    }
+
+    pub fn record_model_limits(&self, models: &[Value]) -> bool {
+        if models.is_empty() {
+            return false;
+        }
+        let mut known = self.known_model_limits();
+        let capped = self.active_capped_models();
+        let mut changed = false;
+        for m in models {
+            let pid = m.get("providerID").and_then(Value::as_str).unwrap_or("");
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            if pid.is_empty() || id.is_empty() {
+                continue;
+            }
+            let Some(ctx) = m
+                .get("limit")
+                .and_then(|l| l.get("context"))
+                .and_then(Value::as_u64)
+                .filter(|&c| c > 0)
+            else {
+                continue;
+            };
+            let key = format!("{pid}/{id}").to_ascii_lowercase();
+            if capped.get(&key) == Some(&ctx) {
+                continue;
+            }
+            if known.get(&key) != Some(&ctx) {
+                known.insert(key, ctx);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = fs::create_dir_all(&self.root);
+            let sorted: BTreeMap<String, u64> = known.into_iter().collect();
+            let _ = atomic_json(&self.model_limits_file, &sorted);
+        }
+        changed
+    }
+
+    pub fn needs_cap_refresh(&self, r: &str, cap: u64) -> bool {
+        if cap == 0 || !r.contains('/') {
+            return false;
+        }
+        let key = r.to_ascii_lowercase();
+        let win = self
+            .source_model_context(r)
+            .or_else(|| self.known_model_limits().get(&key).copied());
+        let Some(w) = win else {
+            return false;
+        };
+        if w <= cap {
+            return false;
+        }
+        let active = self.active_capped_models().get(&key).copied();
+        !active.is_some_and(|a| a > 0 && a <= cap)
+    }
+
+    fn read_workers_raw(&self) -> Value {
+        fs::read_to_string(&self.worker_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, ServiceError> {
         let mut files = BTreeMap::new();
         let mut digest = Sha256::new();
@@ -559,6 +845,10 @@ impl Profile {
         ])
         .to_string();
         digest.update(header.as_bytes());
+        let workers_raw = self.read_workers_raw();
+        let known_limits = self.known_model_limits();
+        let mut capped_models: BTreeMap<String, u64> = BTreeMap::new();
+        let mut saw_config = false;
 
         let canon_root = canonical_path(&self.root)?;
         let canon_dst = canonical_path(&self.dst)?;
@@ -570,6 +860,10 @@ impl Profile {
             parents: &HashSet<PathBuf>,
             canon_root: &Path,
             canon_dst: &Path,
+            workers_raw: &Value,
+            known_limits: &HashMap<String, u64>,
+            capped_models: &mut BTreeMap<String, u64>,
+            saw_config: &mut bool,
             files: &mut BTreeMap<String, Vec<u8>>,
             digest: &mut Sha256,
         ) -> Result<(), ServiceError> {
@@ -643,6 +937,10 @@ impl Profile {
                         &next_parents,
                         canon_root,
                         canon_dst,
+                        workers_raw,
+                        known_limits,
+                        capped_models,
+                        saw_config,
                         files,
                         digest,
                     )?;
@@ -654,18 +952,23 @@ impl Profile {
                 let mut bytes = fs::read(&file)
                     .map_err(|err| ServiceError::msg(format!("Could not read {name}: {err}")))?;
                 if name == "opencode.json" || name == "opencode.jsonc" {
+                    *saw_config = true;
                     let text = String::from_utf8_lossy(&bytes);
                     let cfg = decode_jsonc(&text).map_err(|_| {
                         ServiceError::msg(format!("Could not parse {name} for workers."))
                     })?;
-                    let lean = without_magic(&cfg);
-                    let changed_magic = lean.is_some();
-                    let mut doc = lean.unwrap_or(cfg);
+                    let caps = resolve_opencode_caps(&cfg, workers_raw, known_limits);
+                    for (r, cap) in &caps {
+                        capped_models.insert(r.to_ascii_lowercase(), *cap);
+                    }
+                    let transformed = worker_opencode_config(&cfg, &caps);
+                    let changed_cfg = transformed.is_some();
+                    let mut doc = transformed.unwrap_or(cfg);
                     let values = provider_secrets(&mut doc, &name);
                     let vals_json =
                         serde_json::to_string(&Value::Object(values.clone())).unwrap_or_default();
                     digest.update(vals_json.as_bytes());
-                    if changed_magic || !values.is_empty() {
+                    if changed_cfg || !values.is_empty() {
                         let mut pretty = serde_json::to_string_pretty(&doc).unwrap_or_default();
                         pretty.push('\n');
                         bytes = pretty.into_bytes();
@@ -686,13 +989,36 @@ impl Profile {
                 &HashSet::new(),
                 &canon_root,
                 &canon_dst,
+                &workers_raw,
+                &known_limits,
+                &mut capped_models,
+                &mut saw_config,
                 &mut files,
                 &mut digest,
             )?;
         }
+        if !saw_config {
+            let empty_cfg = json!({});
+            let caps = resolve_opencode_caps(&empty_cfg, &workers_raw, &known_limits);
+            if !caps.is_empty() {
+                for (r, cap) in &caps {
+                    capped_models.insert(r.to_ascii_lowercase(), *cap);
+                }
+                if let Some(doc) = worker_opencode_config(&empty_cfg, &caps) {
+                    let mut pretty = serde_json::to_string_pretty(&doc).unwrap_or_default();
+                    pretty.push('\n');
+                    let bytes = pretty.into_bytes();
+                    let meta_json = json!(["opencode.json", bytes.len()]).to_string();
+                    digest.update(meta_json.as_bytes());
+                    digest.update(&bytes);
+                    files.insert("opencode.json".into(), bytes);
+                }
+            }
+        }
         Ok(Snapshot {
             files,
             hash: digest.finalize_hex(),
+            capped_models,
         })
     }
 
@@ -748,6 +1074,7 @@ impl Profile {
             stopping: None,
             private_since: None,
             config_drain: None,
+            capped_models: Some(snap.capped_models.clone()),
             extra: Map::new(),
         };
         self.write_manifest(&gen)?;
@@ -2437,6 +2764,7 @@ mod tests {
             registration: xdg_state_home.join("opencode").join("service.json"),
             contract: home.join("job-service.json"),
             manifest: root.join("generation.json"),
+            model_limits_file: root.join("model-limits.json"),
             leases: root.join("clients"),
             admission: root.join("admission"),
             worker_file: home.join("workers.json"),
@@ -2956,6 +3284,7 @@ mod tests {
             registration: xdg_state_home.join("opencode").join("service.json"),
             contract: home.join("job-service.json"),
             manifest: root.join("generation.json"),
+            model_limits_file: root.join("model-limits.json"),
             leases: root.join("clients"),
             admission: root.join("admission"),
             worker_file: home.join("workers.json"),
@@ -2989,6 +3318,7 @@ mod tests {
             registration: root.join("service.json"),
             contract: dir.path().join("job-service.json"),
             manifest: root.join("generation.json"),
+            model_limits_file: root.join("model-limits.json"),
             leases: leases_file,
             admission: root.join("admission"),
             worker_file: dir.path().join("workers.json"),

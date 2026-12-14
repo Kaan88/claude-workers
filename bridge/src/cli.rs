@@ -1,6 +1,9 @@
 use crate::{
     catalog::fetch_catalog,
-    config::{check_args, implicit_workers, read_worker, worker_settings, Config, WorkerEntry},
+    config::{
+        check_args, effective_max_context, format_tokens, implicit_workers,
+        parse_max_context_input, read_worker, worker_settings, Config, WorkerEntry,
+    },
     job::{start_job, JobArgs},
     mcp::{cancel_job, run_problem_async, ServerState},
     runner::{agy::agy_env, codex::codex_env},
@@ -38,17 +41,18 @@ Run add in a terminal for guided setup, or supply a name and --runs:
   node workers.mjs add agy-review --runs antigravity --read-only
 
 Add options: --agent, --model, --effort, --description, --instructions,
-             --read-only, --disabled, --network, --default
+             --max-context, --read-only, --disabled, --network, --default
 Test sends a short, read-only request to the worker and can use model quota.";
 
 const KINDS: [&str; 4] = ["opencode", "claude", "codex", "antigravity"];
-const VALUE_FLAGS: [&str; 6] = [
+const VALUE_FLAGS: [&str; 7] = [
     "runs",
     "agent",
     "model",
     "effort",
     "description",
     "instructions",
+    "max-context",
 ];
 const TOGGLE_FLAGS: [&str; 5] = ["read-only", "disabled", "network", "default", "offer"];
 
@@ -496,25 +500,31 @@ fn cmd_list() -> Result<(), String> {
     if let Some(workers) = workers {
         for (name, value) in workers {
             let info = if let Some(w) = settings.get(name) {
-                let mut parts: Vec<&str> = Vec::new();
-                parts.push(titled_runs(w.runs));
+                let mut parts: Vec<String> = Vec::new();
+                parts.push(titled_runs(w.runs).into());
                 if !w.agent.is_empty() {
-                    parts.push(&w.agent);
+                    parts.push(w.agent.clone());
                 }
                 if !w.model.is_empty() {
-                    parts.push(&w.model);
+                    parts.push(w.model.clone());
                 }
                 if !w.effort.is_empty() {
-                    parts.push(&w.effort);
+                    parts.push(w.effort.clone());
+                }
+                let cap = effective_max_context(Some(w), settings.max_context);
+                if cap > 0 {
+                    parts.push(format!("cap {}", format_tokens(cap)));
+                } else if w.max_context == Some(0) && settings.max_context > 0 {
+                    parts.push("no cap".into());
                 }
                 if w.read_only {
-                    parts.push("read-only");
+                    parts.push("read-only".into());
                 }
                 if w.network {
-                    parts.push("network in read-only jobs");
+                    parts.push("network in read-only jobs".into());
                 }
                 if !w.description.is_empty() {
-                    parts.push(&w.description);
+                    parts.push(w.description.clone());
                 }
                 parts.join(" · ")
             } else if value.get("disabled").is_some_and(is_js_truthy) {
@@ -1038,7 +1048,14 @@ async fn guided(
 fn check_worker_fields(worker: &Map<String, Value>, parsed: &WorkerEntry) -> Result<(), String> {
     let runs = parsed.runs;
     let title = titled_runs(runs);
-    for key in ["agent", "model", "effort", "instructions", "network"] {
+    for key in [
+        "agent",
+        "model",
+        "effort",
+        "instructions",
+        "network",
+        "maxContext",
+    ] {
         let Some(raw_val) = worker.get(key) else {
             continue;
         };
@@ -1063,6 +1080,7 @@ fn check_worker_fields(worker: &Map<String, Value>, parsed: &WorkerEntry) -> Res
                 }
                 WorkerRuns::Claude | WorkerRuns::OpenCode => false,
             },
+            "maxContext" => raw_val.as_u64() == parsed.max_context,
             _ => true,
         };
         if !matches {
@@ -1107,9 +1125,15 @@ async fn cmd_add(args: &[String]) -> Result<(), String> {
     let mut make_default = parsed_args.values.get("default") == Some(&Value::Bool(true));
     let mut worker = Map::new();
     for (k, v) in &parsed_args.values {
-        if !matches!(k.as_str(), "read-only" | "default" | "offer") {
+        if !matches!(k.as_str(), "read-only" | "default" | "offer" | "max-context") {
             worker.insert(k.clone(), v.clone());
         }
+    }
+    if let Some(raw_cap) = parsed_args.values.get("max-context").and_then(Value::as_str) {
+        let parsed_cap = parse_max_context_input(raw_cap).ok_or_else(|| {
+            "Invalid --max-context value. Enter a non-negative integer token count (e.g. 400000, 400k, or 0).".to_string()
+        })?;
+        worker.insert("maxContext".into(), json!(parsed_cap));
     }
     if read_only {
         worker.insert("readOnly".into(), Value::Bool(true));

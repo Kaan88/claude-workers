@@ -205,6 +205,358 @@ pub fn worker_declines_edits(worker: Option<&WorkerEntry>, allow_edits: bool) ->
     worker.is_some_and(|w| w.read_only) && allow_edits
 }
 
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub const CLAUDE_MIN_COMPACT_WINDOW: u64 = 100_000;
+
+pub fn claude_model_window(model: &str) -> Option<u64> {
+    match model.to_ascii_lowercase().as_str() {
+        "fable" | "opus" | "sonnet" => Some(1_000_000),
+        "haiku" => Some(200_000),
+        _ => None,
+    }
+}
+
+pub fn valid_max_context(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&n| n <= MAX_SAFE_INTEGER)
+}
+
+/// Parses CLI or form token counts such as "400000", "400k", "1m", or "0".
+/// Matches `worker-config.mjs:parseMaxContextInput`.
+pub fn parse_max_context_input(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (digits, mult) = if let Some(d) = s.strip_suffix(['k', 'K']) {
+        (d, 1_000u64)
+    } else if let Some(d) = s.strip_suffix(['m', 'M']) {
+        (d, 1_000_000u64)
+    } else {
+        (s, 1u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .filter(|&n| n <= MAX_SAFE_INTEGER)
+}
+
+pub fn effective_max_context(worker: Option<&WorkerEntry>, default_max_context: u64) -> u64 {
+    if let Some(cap) = worker.and_then(|w| w.max_context) {
+        if cap <= MAX_SAFE_INTEGER {
+            return cap;
+        }
+    }
+    if default_max_context <= MAX_SAFE_INTEGER {
+        default_max_context
+    } else {
+        0
+    }
+}
+
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens == 0 {
+        return String::new();
+    }
+    if tokens >= 1_000_000 {
+        if tokens % 1_000_000 == 0 {
+            return format!("{}M", tokens / 1_000_000);
+        }
+        if tokens % 100_000 == 0 {
+            return format!("{:.1}M", tokens as f64 / 1_000_000.0);
+        }
+    }
+    if tokens >= 1_000 {
+        return format!("{}k", (tokens + 500) / 1_000);
+    }
+    tokens.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextCapResult {
+    pub window: Option<u64>,
+    pub cap: u64,
+    pub effective_cap: Option<u64>,
+    pub supported: bool,
+    pub applied: bool,
+    pub codex_limit: Option<u64>,
+    pub opencode_limit: Option<u64>,
+    pub env: Vec<(String, String)>,
+    pub fact: String,
+}
+
+/// Computes effective context window, cap behavior, runner overrides and compact tool-description
+/// text. Ports `worker-config.mjs:computeContextCap`.
+pub fn compute_context_cap(
+    runs: WorkerRuns,
+    model: &str,
+    window: Option<u64>,
+    cap: u64,
+    personal_opencode: bool,
+) -> ContextCapResult {
+    let win = window.filter(|&w| w > 0);
+    let limit = if cap <= MAX_SAFE_INTEGER { cap } else { 0 };
+    match runs {
+        WorkerRuns::Codex => {
+            let applied = limit > 0 && win.is_none_or(|w| w > limit);
+            let effective_cap = if applied { Some(limit) } else { win };
+            let fact = if applied {
+                match win {
+                    Some(w) => format!(
+                        "context {}, compacts at {}",
+                        format_tokens(w),
+                        format_tokens(limit)
+                    ),
+                    None => format!("compacts at {}", format_tokens(limit)),
+                }
+            } else {
+                win.map(|w| format!("context {}", format_tokens(w)))
+                    .unwrap_or_default()
+            };
+            ContextCapResult {
+                window: win,
+                cap: limit,
+                effective_cap,
+                supported: true,
+                applied,
+                codex_limit: applied.then_some(limit),
+                opencode_limit: None,
+                env: Vec::new(),
+                fact,
+            }
+        }
+        WorkerRuns::OpenCode => {
+            if personal_opencode {
+                let fact = match win {
+                    Some(w) if limit > 0 && w > limit => {
+                        format!("context {}, not capped in personal mode", format_tokens(w))
+                    }
+                    Some(w) => format!("context {}", format_tokens(w)),
+                    None => String::new(),
+                };
+                return ContextCapResult {
+                    window: win,
+                    cap: limit,
+                    effective_cap: win,
+                    supported: false,
+                    applied: false,
+                    codex_limit: None,
+                    opencode_limit: None,
+                    env: Vec::new(),
+                    fact,
+                };
+            }
+            let applied = limit > 0 && win.is_some_and(|w| w > limit);
+            let effective_cap = if applied { Some(limit) } else { win };
+            let fact = if applied {
+                format!(
+                    "context {}, compacts at {}",
+                    format_tokens(win.unwrap_or(0)),
+                    format_tokens(limit)
+                )
+            } else {
+                win.map(|w| format!("context {}", format_tokens(w)))
+                    .unwrap_or_default()
+            };
+            ContextCapResult {
+                window: win,
+                cap: limit,
+                effective_cap,
+                supported: true,
+                applied,
+                codex_limit: None,
+                opencode_limit: applied.then_some(limit),
+                env: Vec::new(),
+                fact,
+            }
+        }
+        WorkerRuns::Claude => {
+            let resolved_win = win.or_else(|| claude_model_window(model));
+            let applied = limit > 0 && resolved_win.is_none_or(|w| w > limit);
+            let effective_cap = if applied { Some(limit) } else { resolved_win };
+            let mut env_pairs = Vec::new();
+            if applied {
+                if limit >= CLAUDE_MIN_COMPACT_WINDOW {
+                    env_pairs.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), limit.to_string()));
+                } else {
+                    let pct = (((limit as f64) / (CLAUDE_MIN_COMPACT_WINDOW as f64)) * 100.0)
+                        .floor()
+                        .clamp(1.0, 100.0) as u64;
+                    env_pairs.push((
+                        "CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(),
+                        CLAUDE_MIN_COMPACT_WINDOW.to_string(),
+                    ));
+                    env_pairs.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), pct.to_string()));
+                }
+            }
+            let fact = if applied {
+                match resolved_win {
+                    Some(w) => format!(
+                        "context {}, compacts at {}",
+                        format_tokens(w),
+                        format_tokens(limit)
+                    ),
+                    None => format!("compacts at {}", format_tokens(limit)),
+                }
+            } else {
+                resolved_win
+                    .map(|w| format!("context {}", format_tokens(w)))
+                    .unwrap_or_default()
+            };
+            ContextCapResult {
+                window: resolved_win,
+                cap: limit,
+                effective_cap,
+                supported: true,
+                applied,
+                codex_limit: None,
+                opencode_limit: None,
+                env: env_pairs,
+                fact,
+            }
+        }
+        WorkerRuns::Antigravity => {
+            let fact = if limit > 0 {
+                match win {
+                    Some(w) => format!("context {}, cap not supported by agy", format_tokens(w)),
+                    None => "context cap not supported by agy".into(),
+                }
+            } else {
+                win.map(|w| format!("context {}", format_tokens(w)))
+                    .unwrap_or_default()
+            };
+            ContextCapResult {
+                window: win,
+                cap: limit,
+                effective_cap: win,
+                supported: false,
+                applied: false,
+                codex_limit: None,
+                opencode_limit: None,
+                env: Vec::new(),
+                fact,
+            }
+        }
+    }
+}
+
+pub fn codex_home_dir() -> PathBuf {
+    env::var("CODEX_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_path().join(".codex"))
+}
+
+fn codex_models_cache_at(home: &Path) -> HashMap<String, u64> {
+    let mut windows = HashMap::new();
+    let file = home.join("models_cache.json");
+    let Ok(raw_text) = fs::read_to_string(file) else {
+        return windows;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw_text) else {
+        return windows;
+    };
+    if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        for m in arr {
+            let slug = m
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let ctx = m
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .filter(|&c| c > 0);
+            if !slug.is_empty() {
+                if let Some(c) = ctx {
+                    windows.insert(slug.to_ascii_lowercase(), c);
+                }
+            }
+        }
+    }
+    windows
+}
+
+fn codex_default_model_at(home: &Path) -> String {
+    let file = home.join("config.toml");
+    let Ok(text) = fs::read_to_string(file) else {
+        return String::new();
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim();
+                if let Some(inner) = val
+                    .strip_prefix('"')
+                    .and_then(|s| s.split('"').next())
+                    .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))
+                {
+                    let trimmed = inner.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Reads the known context window for a Codex model from `CODEX_HOME/models_cache.json`
+/// (falling back to the top-level `model` in `CODEX_HOME/config.toml`).
+/// Matches `server.mjs:codexModelWindow`.
+pub fn codex_model_window(model: &str) -> Option<u64> {
+    let home = codex_home_dir();
+    let id = {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            codex_default_model_at(&home)
+        } else {
+            trimmed.to_string()
+        }
+    };
+    if id.is_empty() {
+        return None;
+    }
+    codex_models_cache_at(&home)
+        .get(&id.to_ascii_lowercase())
+        .copied()
+}
+
+pub fn owner_model_context(cfg: &Value, r: &str) -> Option<u64> {
+    let (provider, id) = r.split_once('/')?;
+    if provider.is_empty() || id.is_empty() {
+        return None;
+    }
+    for key in ["providers", "provider"] {
+        if let Some(ctx) = cfg
+            .get(key)
+            .and_then(|p| p.get(provider))
+            .and_then(|p| p.get("models"))
+            .and_then(|m| m.get(id))
+            .and_then(|m| m.get("limit"))
+            .and_then(|l| l.get("context"))
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+        {
+            return Some(ctx);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerEntry {
     pub name: String,
@@ -216,6 +568,7 @@ pub struct WorkerEntry {
     pub agent: String,
     pub instructions: String,
     pub network: bool,
+    pub max_context: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +582,7 @@ pub struct WorkerSettings {
     pub use_account: String,
     pub magic: bool,
     pub quota_reserve: f64,
+    pub max_context: u64,
 }
 
 impl Default for WorkerSettings {
@@ -240,6 +594,7 @@ impl Default for WorkerSettings {
             use_account: "same".into(),
             magic: false,
             quota_reserve: 5.0,
+            max_context: 0,
         }
     }
 }
@@ -305,6 +660,7 @@ pub fn read_worker(name: &str, w: &Value, legacy: bool) -> Option<WorkerEntry> {
     let raw_agent = obj.get("agent").and_then(Value::as_str).unwrap_or("");
     let instructions = js_string_or_empty(obj.get("instructions"));
     let network = obj.get("network") == Some(&Value::Bool(true));
+    let max_context = obj.get("maxContext").and_then(valid_max_context);
 
     match runs {
         WorkerRuns::Claude => Some(WorkerEntry {
@@ -325,6 +681,7 @@ pub fn read_worker(name: &str, w: &Value, legacy: bool) -> Option<WorkerEntry> {
             agent: String::new(),
             instructions,
             network: false,
+            max_context,
         }),
         WorkerRuns::Codex => Some(WorkerEntry {
             name: name.into(),
@@ -344,6 +701,7 @@ pub fn read_worker(name: &str, w: &Value, legacy: bool) -> Option<WorkerEntry> {
             agent: String::new(),
             instructions,
             network,
+            max_context,
         }),
         WorkerRuns::Antigravity => Some(WorkerEntry {
             name: name.into(),
@@ -367,6 +725,7 @@ pub fn read_worker(name: &str, w: &Value, legacy: bool) -> Option<WorkerEntry> {
             },
             instructions,
             network,
+            max_context,
         }),
         WorkerRuns::OpenCode => {
             if raw_agent.is_empty() {
@@ -383,6 +742,7 @@ pub fn read_worker(name: &str, w: &Value, legacy: bool) -> Option<WorkerEntry> {
                 agent: raw_agent.into(),
                 instructions: String::new(),
                 network: false,
+                max_context,
             })
         }
     }
@@ -464,6 +824,11 @@ pub fn worker_settings(raw: &Value) -> WorkerSettings {
         .filter(|&n| n.is_finite() && (0.0..=100.0).contains(&n))
         .unwrap_or(5.0);
 
+    let max_context = raw
+        .get("maxContext")
+        .and_then(valid_max_context)
+        .unwrap_or(0);
+
     WorkerSettings {
         workers,
         def,
@@ -471,7 +836,12 @@ pub fn worker_settings(raw: &Value) -> WorkerSettings {
         use_account,
         magic,
         quota_reserve,
+        max_context,
     }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +859,8 @@ pub struct CatalogModel {
     pub local: bool,
     #[serde(default)]
     pub offline: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +897,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub quota_file: PathBuf,
     pub opencode_db: PathBuf,
+    pub opencode_src: PathBuf,
+    pub model_limits_file: PathBuf,
     pub block_file: PathBuf,
 
     pub opencode_exe: String,
@@ -598,6 +972,17 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude").join("claude-workers.json"));
         let opencode_db = workers_home.join("job-service").join("jobs.db");
+        let model_limits_file = workers_home.join("job-service").join("model-limits.json");
+        let opencode_src = resolve_path(
+            &env_non_empty("OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    env_non_empty("XDG_CONFIG_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home.join(".config"))
+                        .join("opencode")
+                }),
+        );
 
         let state_dir = init_state_dir();
         let quota_file = state_dir.join("quota.json");
@@ -694,6 +1079,8 @@ impl Config {
             state_dir,
             quota_file,
             opencode_db,
+            opencode_src,
+            model_limits_file,
             block_file,
             default_agent,
             readonly_agent,
@@ -843,6 +1230,7 @@ impl Config {
                 free: false,
                 local: false,
                 offline: false,
+                context: 0,
             })
             .collect()
     }
@@ -987,11 +1375,80 @@ impl Config {
         }
     }
 
+    fn source_model_context(&self, r: &str) -> Option<u64> {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let file = self.opencode_src.join(name);
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            if let Ok(cfg) = workers_core::jsonc::decode_jsonc(&text) {
+                if let Some(ctx) = owner_model_context(&cfg, r) {
+                    return Some(ctx);
+                }
+            }
+        }
+        None
+    }
+
+    fn known_model_limits(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        let Ok(raw) = fs::read_to_string(&self.model_limits_file) else {
+            return out;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return out;
+        };
+        for (k, v) in map {
+            if let Some(c) = v.as_u64().filter(|&n| n > 0) {
+                out.insert(k.to_ascii_lowercase(), c);
+            }
+        }
+        out
+    }
+
+    pub fn open_code_model_window(&self, r: &str) -> Option<u64> {
+        if r.is_empty() || !r.contains('/') {
+            return None;
+        }
+        if let Some(ctx) = self.source_model_context(r) {
+            return Some(ctx);
+        }
+        if let Some(&ctx) = self.known_model_limits().get(&r.to_ascii_lowercase()) {
+            return Some(ctx);
+        }
+        self.find_model(r).map(|m| m.context).filter(|&c| c > 0)
+    }
+
+    pub fn worker_context_info_with(
+        &self,
+        w: &WorkerEntry,
+        ws: &WorkerSettings,
+    ) -> ContextCapResult {
+        let cap = effective_max_context(Some(w), ws.max_context);
+        let window = match w.runs {
+            WorkerRuns::Codex => codex_model_window(&w.model),
+            WorkerRuns::OpenCode => self.open_code_model_window(&self.worker_model(w)),
+            WorkerRuns::Claude | WorkerRuns::Antigravity => None,
+        };
+        compute_context_cap(w.runs, &w.model, window, cap, ws.magic)
+    }
+
+    #[cfg(test)]
     pub fn worker_line(
         &self,
         w: &WorkerEntry,
         is_default: bool,
         readings: &WorkerQuotas,
+    ) -> String {
+        self.worker_line_with(w, is_default, readings, &self.workers_cache)
+    }
+
+    pub fn worker_line_with(
+        &self,
+        w: &WorkerEntry,
+        is_default: bool,
+        readings: &WorkerQuotas,
+        ws: &WorkerSettings,
     ) -> String {
         let mut facts: Vec<String> = Vec::new();
         match w.runs {
@@ -1065,6 +1522,10 @@ impl Config {
                 "can use the network and the user's GitHub sign-in (push, post) in {scope}: say in the task when it must not"
             ));
         }
+        let ctx_fact = self.worker_context_info_with(w, ws).fact;
+        if !ctx_fact.is_empty() {
+            facts.push(ctx_fact);
+        }
         let model_opt = if w.model.is_empty() {
             None
         } else {
@@ -1090,7 +1551,7 @@ impl Config {
         ws.workers
             .iter()
             .filter(|w| include(w))
-            .map(|w| self.worker_line(w, w.name == ws.def, &readings))
+            .map(|w| self.worker_line_with(w, w.name == ws.def, &readings, &ws))
             .collect()
     }
 
@@ -1260,7 +1721,7 @@ impl Config {
             .workers
             .iter()
             .filter(|w| w.runs == WorkerRuns::Antigravity)
-            .map(|w| self.worker_line(w, false, &readings))
+            .map(|w| self.worker_line_with(w, false, &readings, &ws))
             .collect();
         if claude.is_empty() && codex.is_empty() && agy.is_empty() {
             return String::new();
@@ -1294,6 +1755,12 @@ impl Config {
             } else {
                 ""
             };
+            let ctx = self.worker_context_info_with(&w, &ws).fact;
+            let ctx_part = if ctx.is_empty() {
+                String::new()
+            } else {
+                format!(", {ctx}")
+            };
             let qf = readings
                 .tightest(w.runs, None)
                 .map(|q| format!(", {}", quota_text(&q, false)))
@@ -1303,7 +1770,10 @@ impl Config {
             } else {
                 format!(": {}", w.description.chars().take(90).collect::<String>())
             };
-            lines.push(format!("{} ({head}{eff}{ro}{net}{qf}){desc}", w.name));
+            lines.push(format!(
+                "{} ({head}{eff}{ro}{net}{ctx_part}{qf}){desc}",
+                w.name
+            ));
         }
         format!(
             "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n{}\n\n",
@@ -2699,6 +3169,7 @@ mod tests {
             agent: String::new(),
             instructions: String::new(),
             network: false,
+            max_context: None,
         };
         let mut args: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "hi",
@@ -2838,5 +3309,45 @@ mod tests {
         let (re_ok, err_ok) = compile_exclude_regex(r"^claude-code/[a-z\&]+$");
         assert!(err_ok.is_none());
         assert!(re_ok.unwrap().is_match("claude-code/sonnet").unwrap());
+    }
+
+    #[test]
+    fn context_cap_computation_matches_node_per_runner() {
+        assert_eq!(parse_max_context_input("400k"), Some(400_000));
+        assert_eq!(parse_max_context_input("1m"), Some(1_000_000));
+        assert_eq!(parse_max_context_input("0"), Some(0));
+        assert_eq!(parse_max_context_input("-10"), None);
+        assert_eq!(parse_max_context_input("abc"), None);
+
+        let cx_sol = compute_context_cap(WorkerRuns::Codex, "gpt-6.2-sol", Some(500_000), 400_000, false);
+        assert!(cx_sol.applied);
+        assert_eq!(cx_sol.codex_limit, Some(400_000));
+        assert_eq!(cx_sol.fact, "context 500k, compacts at 400k");
+
+        let cx_small = compute_context_cap(WorkerRuns::Codex, "gpt-6.3-astra", Some(272_000), 400_000, false);
+        assert!(!cx_small.applied);
+        assert_eq!(cx_small.codex_limit, None);
+        assert_eq!(cx_small.fact, "context 272k");
+
+        let cc_opus = compute_context_cap(WorkerRuns::Claude, "opus", None, 400_000, false);
+        assert!(cc_opus.applied);
+        assert_eq!(
+            cc_opus.env,
+            vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "400000".into())]
+        );
+        assert_eq!(cc_opus.fact, "context 1M, compacts at 400k");
+
+        let cc_low = compute_context_cap(WorkerRuns::Claude, "haiku", None, 80_000, false);
+        assert_eq!(
+            cc_low.env,
+            vec![
+                ("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "100000".into()),
+                ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "80".into()),
+            ]
+        );
+
+        let agy = compute_context_cap(WorkerRuns::Antigravity, "gemini-4-neon", None, 400_000, false);
+        assert!(!agy.supported);
+        assert_eq!(agy.fact, "context cap not supported by agy");
     }
 }

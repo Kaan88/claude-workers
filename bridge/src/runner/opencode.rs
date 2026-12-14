@@ -3,7 +3,7 @@ use crate::{
         guarded_agent, missing_sign_in, oc_cli, owner_endpoint, session_busy, session_messages,
         stop_session, OcMode,
     },
-    config::{env_number, resolve_path},
+    config::{effective_max_context, env_number, resolve_path},
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
     mcp::ServerState,
     runner::agy::{scan_message_relays, READ_ONLY_NOTE},
@@ -848,7 +848,7 @@ pub async fn run_opencode(
             }
         };
 
-        let l = match acquired {
+        let mut l = match acquired {
             Ok(l) => l,
             Err(e) => {
                 let mut st = state.lock().await;
@@ -1059,6 +1059,89 @@ pub async fn run_opencode(
                 return;
             }
             Ok(_) => {}
+        }
+
+        // If `missing_sign_in` just discovered a model context window larger than the active cap
+        // and the worker service doesn't have this cap installed yet, refresh the service lease.
+        let cap = {
+            let mut st = state.lock().await;
+            effective_max_context(args.worker.as_ref(), st.cfg.worker_set().max_context)
+        };
+        if profile.needs_cap_refresh(&model_ref, cap) {
+            l.release();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let acq_res = {
+                let flag = cancel_flag.clone();
+                let wait_state = state.clone();
+                let wait_jid = job_id.clone();
+                let pick_agent_arg = args.agent.clone();
+                let pick_edits = args.allow_edits;
+                let pick_def_agent = default_agent.clone();
+                let pick_ro_agent = readonly_agent.clone();
+                let cfg_job = ConfigJob {
+                    cwd: cwd.clone(),
+                    pick_agent: Box::new(move |agents| {
+                        if let Some(ref a) = pick_agent_arg {
+                            a.clone()
+                        } else if pick_edits {
+                            pick_def_agent.clone()
+                        } else if agents
+                            .iter()
+                            .any(|a| a.get("id").and_then(Value::as_str) == Some(pick_ro_agent.as_str()))
+                        {
+                            pick_ro_agent.clone()
+                        } else {
+                            pick_def_agent.clone()
+                        }
+                    }),
+                    model: args.model.clone(),
+                    default_model: model_ref.clone(),
+                    deadline: started.saturating_add(timeout_ms),
+                };
+                profile
+                    .acquire(AcquireOptions {
+                        cancelled: Some(Box::new(move || flag.load(Ordering::SeqCst))),
+                        waiting: Some(Box::new(move |msg: &str| {
+                            if let Ok(mut st) = wait_state.try_lock() {
+                                if let Some(j) = st.jobs.get_mut(&wait_jid) {
+                                    j.state.profile_note =
+                                        (!msg.is_empty()).then(|| msg.to_string());
+                                    let snap = j.state.clone();
+                                    st.store.save_state(&snap);
+                                }
+                            }
+                        })),
+                        config_job: Some(cfg_job),
+                        ..Default::default()
+                    })
+                    .await
+            };
+            match acq_res {
+                Ok(new_lease) => {
+                    {
+                        let mut st = state.lock().await;
+                        if let Some(j) = st.jobs.get_mut(&job_id) {
+                            j.state.profile_note =
+                                (!new_lease.note.is_empty()).then(|| new_lease.note.clone());
+                            if new_lease.previous_config {
+                                j.state
+                                    .extra
+                                    .insert("previousConfig".into(), Value::Bool(true));
+                            } else {
+                                j.state.extra.remove("previousConfig");
+                            }
+                            let snap = j.state.clone();
+                            st.store.save_state(&snap);
+                        }
+                    }
+                    l = new_lease;
+                }
+                Err(e) => {
+                    let mut st = state.lock().await;
+                    finish_job(&mut st, &job_id, "failed", e.message, false);
+                    return;
+                }
+            }
         }
 
         if args.effort.is_some() && args.model.is_none() {
