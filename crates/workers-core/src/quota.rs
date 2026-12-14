@@ -177,6 +177,137 @@ impl WorkerQuotas {
     }
 }
 
+const CODEX_PLANS: &[&str] = &[
+    "free",
+    "go",
+    "plus",
+    "pro",
+    "team",
+    "business",
+    "enterprise",
+    "edu",
+];
+
+fn claude_window_name(raw: &str) -> &'static str {
+    match raw {
+        "five_hour" => "5-hour",
+        "seven_day" => "weekly",
+        "seven_day_overage_included" => "weekly with overage",
+        "seven_day_sonnet" => "Sonnet weekly",
+        "seven_day_opus" => "Opus weekly",
+        "overage" => "overage",
+        _ => "plan",
+    }
+}
+
+/// Ports `quota.mjs:codexQuota`.
+pub fn parse_codex_quota(frame: &Value) -> Option<QuotaEntry> {
+    let rate_limits = frame.get("params")?.get("rateLimits")?.as_object()?;
+    let plan_type = rate_limits
+        .get("planType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let plan = if CODEX_PLANS.contains(&plan_type) {
+        format!("codex/{plan_type}")
+    } else {
+        "codex".to_string()
+    };
+    let mut windows = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(obj) = rate_limits.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(used_percent) = obj.get("usedPercent").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(window_mins) = obj.get("windowDurationMins").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(resets_at) = obj.get("resetsAt").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !used_percent.is_finite() || !window_mins.is_finite() || window_mins <= 0.0 {
+            continue;
+        }
+        let name = if window_mins == 300.0 {
+            "5-hour".to_string()
+        } else if window_mins == 10080.0 {
+            "weekly".to_string()
+        } else if window_mins.fract() == 0.0 {
+            format!("{}-minute", window_mins as i64)
+        } else {
+            format!("{window_mins}-minute")
+        };
+        if let Some(w) = make_window(&name, (100.0 - used_percent) / 100.0, resets_at, false) {
+            windows.push(w);
+        }
+    }
+    Some(QuotaEntry {
+        plan,
+        group_name: None,
+        windows,
+    })
+}
+
+/// Ports `quota.mjs:claudeQuota`.
+pub fn parse_claude_quota(frame: &Value) -> Option<QuotaEntry> {
+    let info = frame.get("rate_limit_info")?.as_object()?;
+    let top = info
+        .get("rateLimitType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let top_status = info.get("status").and_then(Value::as_str).unwrap_or("");
+    let top_resets = info.get("resetsAt").and_then(Value::as_f64);
+
+    let records: Vec<(&str, &serde_json::Map<String, Value>)> = match info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        Some(unified) => unified
+            .iter()
+            .filter_map(|(k, v)| v.as_object().map(|o| (k.as_str(), o)))
+            .collect(),
+        None => vec![(top, info)],
+    };
+
+    let mut windows = Vec::new();
+    for &(wtype, entry) in &records {
+        let entry_status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+        let rejected = entry_status == "rejected" || (wtype == top && top_status == "rejected");
+        let remaining = entry
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map_or(f64::NAN, |u| 1.0 - u);
+        let resets_at = entry
+            .get("resetsAt")
+            .and_then(Value::as_f64)
+            .or(if wtype == top { top_resets } else { None });
+        if let Some(resets) = resets_at {
+            if let Some(w) = make_window(claude_window_name(wtype), remaining, resets, rejected) {
+                windows.push(w);
+            }
+        }
+    }
+    if top_status == "rejected" && !records.iter().any(|&(t, _)| t == top) {
+        if let Some(resets) = top_resets {
+            if let Some(w) = make_window(claude_window_name(top), 0.0, resets, true) {
+                windows.push(w);
+            }
+        }
+    }
+    if windows.is_empty() {
+        None
+    } else {
+        Some(QuotaEntry {
+            plan: "claude".to_string(),
+            group_name: None,
+            windows,
+        })
+    }
+}
+
 /// Ports `quota.mjs:antigravityQuota`.
 pub fn parse_antigravity_quota(data: &Value) -> Vec<QuotaEntry> {
     let Some(groups) = data
@@ -642,5 +773,59 @@ mod tests {
         assert!(loaded
             .tightest(WorkerRuns::Antigravity, Some("gemini-4-neon"))
             .is_none());
+    }
+
+    #[test]
+    fn codex_and_claude_quota_parsers_match_node() {
+        let codex_frame = serde_json::json!({
+            "method": "account/rateLimits/updated",
+            "params": {
+                "rateLimits": {
+                    "planType": "pro",
+                    "primary": { "usedPercent": 46, "windowDurationMins": 10080, "resetsAt": 4102444800u64 },
+                    "secondary": { "usedPercent": 97, "windowDurationMins": 300, "resetsAt": 4102444800u64 }
+                }
+            }
+        });
+        let cx = parse_codex_quota(&codex_frame).unwrap();
+        assert_eq!(cx.plan, "codex/pro");
+        assert_eq!(cx.windows.len(), 2);
+        assert_eq!(cx.windows[0].name, "weekly");
+        assert!((cx.windows[0].remaining - 0.54).abs() < 1e-9);
+        assert_eq!(cx.windows[1].name, "5-hour");
+        assert!((cx.windows[1].remaining - 0.03).abs() < 1e-9);
+
+        let claude_frame = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "resetsAt": 4102444800u64,
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 0.97,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.4, "resetsAt": 4102444800u64, "status": "allowed" },
+                    "seven_day": { "utilization": 0.71, "resetsAt": 4102444800u64, "status": "allowed" },
+                    "seven_day_overage_included": { "utilization": 0.97, "resetsAt": 4102444800u64, "status": "allowed_warning" }
+                }
+            }
+        });
+        let cc = parse_claude_quota(&claude_frame).unwrap();
+        assert_eq!(cc.plan, "claude");
+        assert_eq!(cc.windows.len(), 3);
+
+        let claude_rejected = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 4102444800u64,
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 0.97
+            }
+        });
+        let rej = parse_claude_quota(&claude_rejected).unwrap();
+        assert_eq!(rej.windows.len(), 1);
+        assert!(rej.windows[0].rejected);
+        assert_eq!(rej.windows[0].remaining, 0.0);
+        assert_eq!(rej.windows[0].name, "weekly with overage");
     }
 }

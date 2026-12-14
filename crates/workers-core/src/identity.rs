@@ -179,6 +179,171 @@ pub fn ancestors(_pid: u32) -> Vec<u32> {
     Vec::new()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRecord {
+    pub pid: u32,
+    pub birth: String,
+}
+
+/// Captures verified descendants of `(root_pid, root_birth)` before an interrupt lets its root exit.
+/// Returns `None` if the root is missing or its birth stamp does not match; returns `Some(vec![])`
+/// when the root is present with no descendants.
+/// Matches `process-identity.mjs:processDescendants`.
+#[cfg(windows)]
+pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<ProcessRecord>> {
+    use std::collections::{HashMap, HashSet};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    if root_pid == 0 || root_birth.is_empty() {
+        return None;
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut exists = HashSet::new();
+    // SAFETY: Snapshot handle is checked and closed; entry.dwSize is initialized.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                exists.insert(entry.th32ProcessID);
+                children
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    if !exists.contains(&root_pid) {
+        return None;
+    }
+    let actual_root_birth = process_birth(root_pid).ok()??;
+    if !same_birth(&actual_root_birth, root_birth) {
+        return None;
+    }
+    let parse_ticks = |b: &str| -> u64 { b.trim_start_matches('~').parse::<u64>().unwrap_or(0) };
+    let root_ticks = parse_ticks(&actual_root_birth);
+
+    let mut queue: Vec<(u32, String, u64)> = vec![(root_pid, actual_root_birth, root_ticks)];
+    let mut seen: HashSet<u32> = HashSet::new();
+    seen.insert(root_pid);
+    let mut idx = 0;
+    while idx < queue.len() {
+        let (parent_pid, _, parent_ticks) = queue[idx].clone();
+        idx += 1;
+        if let Some(kids) = children.get(&parent_pid) {
+            for &kid in kids {
+                if seen.contains(&kid) {
+                    continue;
+                }
+                let Ok(Some(kid_birth)) = process_birth(kid) else {
+                    continue;
+                };
+                let kid_ticks = parse_ticks(&kid_birth);
+                if kid_ticks < parent_ticks {
+                    continue;
+                }
+                seen.insert(kid);
+                queue.push((kid, kid_birth, kid_ticks));
+            }
+        }
+    }
+    Some(
+        queue
+            .into_iter()
+            .skip(1)
+            .map(|(pid, birth, _)| ProcessRecord { pid, birth })
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<ProcessRecord>> {
+    use std::collections::{HashMap, HashSet};
+    if root_pid == 0 || root_birth.is_empty() {
+        return None;
+    }
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()?
+        .trim()
+        .to_string();
+    let mut entries: Vec<(u32, u32, u64, String)> = Vec::new();
+    let dir = std::fs::read_dir("/proc").ok()?;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, data)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = data.split_ascii_whitespace().collect();
+        if matches!(fields.first().copied(), Some("Z" | "X")) {
+            continue;
+        }
+        let ppid = fields
+            .get(1)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let start = fields
+            .get(19)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        entries.push((pid, ppid, start, format!("{boot}:{start}")));
+    }
+    let root = entries.iter().find(|e| e.0 == root_pid)?;
+    if !same_birth(&root.3, root_birth) {
+        return None;
+    }
+    let mut by_parent: HashMap<u32, Vec<(u32, u64, String)>> = HashMap::new();
+    for (pid, ppid, start, birth) in entries {
+        by_parent.entry(ppid).or_default().push((pid, start, birth));
+    }
+    let mut queue = vec![(root.0, root.2, root.3.clone())];
+    let mut seen = HashSet::new();
+    seen.insert(root.0);
+    let mut idx = 0;
+    while idx < queue.len() {
+        let (parent_pid, parent_start, _) = queue[idx].clone();
+        idx += 1;
+        if let Some(kids) = by_parent.get(&parent_pid) {
+            for (kid_pid, kid_start, kid_birth) in kids {
+                if seen.contains(kid_pid) || *kid_start < parent_start {
+                    continue;
+                }
+                seen.insert(*kid_pid);
+                queue.push((*kid_pid, *kid_start, kid_birth.clone()));
+            }
+        }
+    }
+    Some(
+        queue
+            .into_iter()
+            .skip(1)
+            .map(|(pid, _, birth)| ProcessRecord { pid, birth })
+            .collect(),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_descendants(_root_pid: u32, _root_birth: &str) -> Option<Vec<ProcessRecord>> {
+    None
+}
+
 // These stamps match process-identity.mjs: .NET ticks, Linux boot ID and /proc
 // start tick, or the C-locale ps start time. Errors leave a lock owner's status unknown.
 #[cfg(windows)]
