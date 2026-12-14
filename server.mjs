@@ -407,7 +407,7 @@ const TOOL_IDLE_MS = envNumber("WORKERS_TOOL_IDLE_SECONDS", 45 * 60, 1) * 1000;
 // OpenCode's event stream reports a tool call only when it ends: a silent job is asked this often what it is doing.
 const PROBE_MS = Math.max(250, envNumber("WORKERS_OPENCODE_PROBE_MS", 30000));
 const MAX_TIMEOUT_MS = 4 * 60 * MIN;
-const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 5, 1)));
+const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 10, 1)));
 const MIN_FREE_MB = Math.floor(envNumber("WORKERS_MIN_FREE_MB", 2048, 0));
 // a reply keeps its head, its tail and the footer: below this there is no room for them
 const MAX_REPLY = Math.max(2000, envNumber("WORKERS_MAX_REPLY_CHARS", 20000, 1));

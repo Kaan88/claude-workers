@@ -453,7 +453,7 @@ Each session runs its own copy of the server. After changing `server.mjs`: in a 
 | `WORKERS_IDLE_MS` | 20 min | default limit without any output while no tool call is in flight and no background command runs (`idle_seconds` overrides) |
 | `WORKERS_TOOL_IDLE_SECONDS` | 2700 (45 min) | default limit without any output while a tool call is in flight or a background command the worker started still runs (`tool_idle_seconds` overrides) |
 | `WORKERS_OPENCODE_PROBE_MS` | 30000 | how often a silent OpenCode job is asked which tool call is running |
-| `WORKERS_MAX_CONCURRENT` | 5 | jobs running at once on this machine, all sessions together |
+| `WORKERS_MAX_CONCURRENT` | 10 | jobs running at once on this machine, all sessions together |
 | `WORKERS_MIN_FREE_MB` | 2048 (2 GB) | minimum free memory to admit a job while another job is already running; `0` turns the check off |
 | `WORKERS_LOCAL_CONCURRENT` | 6 | jobs running at once on one local model |
 | `CLAUDE_EXE` | found on PATH or in `~/.local/bin` | Claude Code CLI for workers that run Claude Code |
