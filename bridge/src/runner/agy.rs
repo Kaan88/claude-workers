@@ -383,7 +383,12 @@ pub fn agy_refusal_message(display_parts: &[String], allow_edits: bool) -> Strin
     let display = if display_parts.is_empty() {
         "a tool".to_string()
     } else {
-        display_parts.join(", ")
+        display_parts
+            .iter()
+            .take(8)
+            .map(|part| json!(part.chars().take(180).collect::<String>()).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     if allow_edits {
         format!(
@@ -491,8 +496,10 @@ impl AgyAcc {
     }
 }
 
-struct PendingTurn {
-    id: Option<String>,
+enum PendingTurn {
+    Initial,
+    Continuation,
+    Message(String),
 }
 
 fn build_stats(s: &mut JobState, acc: &AgyAcc, now: u64) -> String {
@@ -847,7 +854,7 @@ pub async fn run_agy(
     if let Some(ref tx) = stdin_tx {
         let frame = json!({ "event": "user", "message": { "content": initial_text } });
         let line = format!("{frame}\n");
-        pending_turns.push_back(PendingTurn { id: None });
+        pending_turns.push_back(PendingTurn::Initial);
         if tx.try_send((true, line.into_bytes())).is_err() {
             pending_turns.pop_back();
             stdin_closed = true;
@@ -882,11 +889,13 @@ pub async fn run_agy(
                 stdin_closed = true;
                 stdin_tx = None;
                 if is_initial {
-                    if pending_turns.front().is_some_and(|t| t.id.is_none()) {
+                    if matches!(pending_turns.front(),Some(PendingTurn::Initial)) {
                         pending_turns.pop_front();
                     }
                     acc.errors
                         .push(format!("Could not send the Antigravity prompt: {err}"));
+                } else {
+                    break Some(("failed", format!("Could not send Antigravity follow-up: {err}")));
                 }
             }
 
@@ -900,7 +909,7 @@ pub async fn run_agy(
                         let line = format!("{frame}\n");
                         match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                pending_turns.push_back(PendingTurn { id: Some(req.id.clone()) });
+                                pending_turns.push_back(PendingTurn::Message(req.id.clone()));
                                 let mut st = state.lock().await;
                                 if let Some(job) = st.jobs.get_mut(&job_id) {
                                     job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
@@ -1086,25 +1095,21 @@ pub async fn run_agy(
                                         .map(|a| a.iter().collect())
                                         .unwrap_or_default();
                                     let rstatus = body.get("status").and_then(Value::as_str).unwrap_or("");
-                                    if denied.is_empty() && matches!(rstatus, "WAITING" | "RUNNING") {
+                                    if matches!(rstatus, "WAITING" | "RUNNING") {
                                         continue;
                                     }
                                     results_count += 1;
                                     let popped = pending_turns.pop_front();
+                                    let continuation = matches!(popped, Some(PendingTurn::Continuation));
                                     acc.flights.clear();
-                                    if let Some(resp) = body.get("response").and_then(Value::as_str) {
-                                        let ans = clean_agy(resp).trim().to_string();
-                                        if !ans.is_empty() {
-                                            acc.agy_answers.push(ans);
-                                        }
-                                    }
+                                    let answer = clean_agy(body.get("response").and_then(Value::as_str).unwrap_or("")).trim().to_string();
                                     if let Some(usage) = body.get("usage").and_then(Value::as_object) {
                                         acc.tokens = usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0);
                                         acc.reasoning = usage.get("thinking_tokens").and_then(Value::as_u64).unwrap_or(0);
                                     }
                                     turn_text.clear();
 
-                                    if let Some(PendingTurn { id: Some(msg_id) }) = popped {
+                                    if let Some(PendingTurn::Message(msg_id)) = popped {
                                         let mut st = state.lock().await;
                                         if let Some(job) = st.jobs.get_mut(&job_id) {
                                             if let Some(msgs) = job.state.messages.as_mut() {
@@ -1115,46 +1120,53 @@ pub async fn run_agy(
                                         }
                                     }
 
-                                    let mut should_abort = false;
+                                    let display_parts = agy_denied_names(&denied);
                                     if !denied.is_empty() {
-                                        let display_parts = agy_denied_names(&denied);
                                         record_refused(&mut acc.refused, &display_parts);
-                                        if resumes_count < 3 {
-                                            resumes_count += 1;
-                                            let cont_text = agy_refusal_message(&display_parts, allow_edits);
-                                            if let Some(tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
-                                                let frame = json!({ "event": "user", "message": { "content": cont_text } });
-                                                let line = format!("{frame}\n");
-                                                pending_turns.push_back(PendingTurn { id: None });
-                                                if let Err(e) = tx.try_send((false, line.into_bytes())) {
-                                                    pending_turns.pop_back();
-                                                    acc.errors.push(format!("Could not continue after a refused command: {e}"));
-                                                }
-                                            }
-                                        } else {
-                                            acc.agy_answers.push("Antigravity stopped on refused commands.".into());
-                                            if allow_edits {
-                                                acc.errors.push("Antigravity stopped on refused commands.".into());
-                                                if !pending_turns.is_empty() {
-                                                    should_abort = true;
-                                                }
-                                            }
+                                    }
+                                    // A denial can accompany a genuine backend error. Only a
+                                    // successful refusal-only turn is eligible for continuation.
+                                    let error = body.get("error").filter(|e| !e.is_null() && *e != "");
+                                    if rstatus != "SUCCESS" || error.is_some() {
+                                        let detail = error
+                                            .and_then(|e| {
+                                                e.get("message")
+                                                    .and_then(Value::as_str)
+                                                    .or_else(|| e.as_str())
+                                            })
+                                            .map(clean_agy)
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| format!("Antigravity returned {rstatus} with an error"));
+                                        acc.errors.push(detail);
+                                        break Some(("failed", "Antigravity reported an error".into()));
+                                    }
+                                    if !denied.is_empty() {
+                                        if resumes_count >= 3 {
+                                            break Some(("failed", "Antigravity stopped on refused commands.".into()));
                                         }
-                                    } else if rstatus != "SUCCESS" {
-                                        let err_raw = body
-                                            .get("error")
-                                            .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
-                                            .unwrap_or("");
-                                        let cleaned_err = clean_agy(err_raw);
-                                        let err_msg = if !cleaned_err.is_empty() {
-                                            cleaned_err
-                                        } else {
-                                            format!("Antigravity returned {rstatus}")
+                                        let Some(tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) else {
+                                            break Some((
+                                                "failed",
+                                                "Could not continue after a refused command: input closed".into(),
+                                            ));
                                         };
-                                        acc.errors.push(err_msg);
-                                        if !pending_turns.is_empty() {
-                                            should_abort = true;
+                                        let message = agy_refusal_message(&display_parts, allow_edits);
+                                        let frame = json!({"event":"user","message":{"content":message}});
+                                        if let Err(e) = tx.try_send((false, format!("{frame}\n").into_bytes())) {
+                                            break Some((
+                                                "failed",
+                                                format!("Could not continue after a refused command: {e}"),
+                                            ));
                                         }
+                                        resumes_count += 1;
+                                        pending_turns.push_back(PendingTurn::Continuation);
+                                    } else if !answer.is_empty() {
+                                        acc.agy_answers.push(answer);
+                                    } else if continuation {
+                                        break Some((
+                                            "failed",
+                                            "Antigravity returned no answer after a refusal.".into(),
+                                        ));
                                     }
 
                                     {
@@ -1165,9 +1177,6 @@ pub async fn run_agy(
                                         }
                                     }
 
-                                    if should_abort {
-                                        break Some(("failed", "Antigravity reported an error".to_string()));
-                                    }
                                     if !stdin_closed && results_count > 0 && pending_turns.is_empty() {
                                         stdin_closed = true;
                                         stdin_tx = None;
@@ -1278,7 +1287,7 @@ pub async fn run_agy(
                         let tx = stdin_tx.as_ref().unwrap();
                         match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                pending_turns.push_back(PendingTurn { id: Some(req_id.clone()) });
+                                pending_turns.push_back(PendingTurn::Message(req_id.clone()));
                                 let mut st = state.lock().await;
                                 if let Some(job) = st.jobs.get_mut(&job_id) {
                                     job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
@@ -1613,13 +1622,14 @@ mod tests {
         let parts = vec!["git push".to_string(), "rm -rf".to_string()];
         let edit_msg = agy_refusal_message(&parts, true);
         assert!(edit_msg.starts_with(
-            "The bridge refused git push, rm -rf: these commands are not allowed in worker jobs."
+            "The bridge refused \"git push\", \"rm -rf\": these commands are not allowed in worker jobs."
         ));
         assert!(edit_msg.contains("Do not retry refused actions or work around them."));
         assert!(edit_msg.contains("say in your report what you could not do because of it."));
 
         let ro_msg = agy_refusal_message(&parts, false);
-        assert!(ro_msg.starts_with("The bridge refused git push, rm -rf: this is a READ-ONLY job;"));
+        assert!(ro_msg
+            .starts_with("The bridge refused \"git push\", \"rm -rf\": this is a READ-ONLY job;"));
 
         let fallback = agy_refusal_message(&[], true);
         assert!(fallback.starts_with(

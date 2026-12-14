@@ -67,6 +67,17 @@ async function fake() {
       const error = {type:"result",subtype:"error",is_error:true,result:"backend failed"};
       if (mode === "surrogate") return out({...error,result:"fail\ud83d"});
       process.stdout.write(JSON.stringify(error));
+    } else if (mode.startsWith("refusal")) {
+      writeFileSync("turns", String(count));
+      const denied = count === 1 || mode.startsWith("refusal-repeat");
+      const mixed = mode === "refusal-error" && denied;
+      out({event:"result",result:{
+        status:mixed?"ERROR":"SUCCESS",
+        response:denied?"PRELIM":mode==="refusal-empty"?"":"continued",
+        ...(denied?{denied_actions:[{display_name:"git push"}]}:{}),
+        ...(mixed?{error:{message:"model backend failed"}}:{})
+      }});
+      continue;
     } else {
       process.stdout.write(JSON.stringify({ event:"result", result:{ response:"OK", status:"SUCCESS" } }));
     }
@@ -126,7 +137,7 @@ async function run(scenario, worker) {
   const call = async (name,args) => (await request("tools/call",{name,arguments:args})).content[0].text;
   try {
     await request("initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"test",version:"0"}});
-    const start = () => call("run",{worker,prompt:"test",allow_edits:true});
+    const start = () => call("run",{worker,prompt:"test",allow_edits:scenario!=='refusal-repeat-ro'});
     const reply = await start();
     assert.match(reply,/\bjob_\w+/);
     const job = reply.match(/\bjob_\w+/)[0];
@@ -143,6 +154,12 @@ async function run(scenario, worker) {
       assert.doesNotMatch(next,/\bjob_\w+/);
       assert.match(next,/1%/);
     }
+    if(scenario.startsWith("refusal")) {
+      assert.match(result,/Refused commands: git push/);
+      assert.equal(Number(readFileSync(join(cwd,"turns"))),scenario.startsWith("refusal-repeat")?4:scenario==="refusal-error"?1:2);
+      if (scenario==="refusal-error") assert.match(result,/model backend failed/);
+      if (scenario==="refusal-ok") assert.match(result,/^continued/);
+    }
     return {result,saved};
   } finally {
     child.stdin.end();
@@ -151,6 +168,8 @@ async function run(scenario, worker) {
 }
 
 for (const [scenario,worker,expected] of [
+  ["refusal-error","ag","failed"], ["refusal-ok","ag","done"], ["refusal-empty","ag","failed"],
+  ["refusal-repeat","ag","failed"], ["refusal-repeat-ro","ag","failed"],
   ["eof","cc","failed"], ["eof","ag","done"], ["surrogate","cc","failed"],
   ["quota","cc","done"], ["late","cx","cancelled"], ["partial","oc","failed"]
 ]) test(worker+" "+scenario,async()=>{

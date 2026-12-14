@@ -358,7 +358,7 @@ fn agy_edit_job_resumes_after_refusal_and_stops_after_four() {
         .filter_map(|row| row["frame"]["message"]["content"].as_str())
         .filter(|c| {
             c.starts_with(
-                "The bridge refused git push: these commands are not allowed in worker jobs.",
+                "The bridge refused \"git push\": these commands are not allowed in worker jobs.",
             )
         })
         .collect();
@@ -390,7 +390,7 @@ fn agy_edit_job_resumes_after_refusal_and_stops_after_four() {
         .filter_map(|row| row["frame"]["message"]["content"].as_str())
         .filter(|c| {
             c.starts_with(
-                "The bridge refused git push: these commands are not allowed in worker jobs.",
+                "The bridge refused \"git push\": these commands are not allowed in worker jobs.",
             )
         })
         .collect();
@@ -416,7 +416,9 @@ fn agy_edit_job_resumes_after_refusal_and_stops_after_four() {
         log_after_ro.iter().any(|row| {
             row["frame"]["message"]["content"]
                 .as_str()
-                .is_some_and(|c| c.starts_with("The bridge refused Bash: this is a READ-ONLY job;"))
+                .is_some_and(|c| {
+                    c.starts_with("The bridge refused \"Bash\": this is a READ-ONLY job;")
+                })
         }),
         "expected read-only continuation text"
     );
