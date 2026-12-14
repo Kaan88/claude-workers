@@ -5,6 +5,9 @@
 #ifndef AppExe
   #define AppExe "..\..\desktop\target\release\model-gateway-desktop.exe"
 #endif
+#ifndef BridgeExe
+  #define BridgeExe "..\..\bridge\target\release\workers-bridge.exe"
+#endif
 #define AppName "Claude Workers"
 #define AppExeName "claude-workers.exe"
 
@@ -45,9 +48,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "..\..\setup.ps1"; DestName: "probe-prerequisites.ps1"; Flags: dontcopy
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 Source: "..\..\desktop\LICENSE"; DestDir: "{app}"; DestName: "desktop-LICENSE.txt"; Flags: ignoreversion
-Source: "..\..\*.mjs"; DestDir: "{app}\bridge"; Flags: ignoreversion
+Source: "{#BridgeExe}"; DestDir: "{app}\bridge"; DestName: "workers-bridge.exe"; Flags: ignoreversion
 Source: "..\..\setup.ps1"; DestDir: "{app}\bridge"; Flags: ignoreversion
-Source: "..\..\setup.sh"; DestDir: "{app}\bridge"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; AppUserModelID: "ClaudeWorkers.Desktop"

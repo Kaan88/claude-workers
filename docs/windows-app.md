@@ -2,14 +2,33 @@
 
 Install the app and its bridge with `claude-workers-setup-<version>.exe`. The app installs per user without administrator rights. A prerequisite installer may request elevation. The app opens to **Bridge**, where you can see the bridge version, location, Claude Code registration, and available runtimes.
 
-- **Run bundled setup** copies the bundled files for a fresh installation or a newer bundled bridge version. It uses the bridge’s regular registration and migration logic. If Claude Code is missing, the app shows how to complete registration once you install it.
-- **Update from GitHub** downloads the bridge files at the current `main` commit and updates the installed bridge. Use `git pull --ff-only` for an existing Git checkout, as shown on the Bridge page.
-- Windows setup leaves your gateway settings, keys, and OpenCode configuration files alone. It registers the bridge in Claude Code, and migrating an earlier bridge can update its folders and Claude permission entries.
-- The installer shows Node.js and Claude Code as required, with OpenCode, Codex CLI, and Git as optional choices. Watch setup progress and review the results page for versions, failure details, and download links.
-- The Bridge page checks versions and lets you install or retry one tool at a time. Run Bridge setup once Node.js and Claude Code are ready. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
-- The app stores the bundle beside its executable. The bridge’s default installation is `~/.claude/mcp-servers/workers`. You can remove the app through Windows Settings and keep using the installed bridge independently.
+- **Run bundled setup** registers the bundled `workers-bridge.exe` as `workers` in Claude Code (and Claude Desktop if present), migrating the recognized development-clone and bundled Node registrations while keeping existing `env` settings and `workers.json`. If only Claude Desktop is installed, setup can register the bridge in its existing profile folder.
+- Windows setup leaves your gateway settings, keys, and OpenCode configuration files alone during installer registration. Upgrading from 0.5.x removes the known 0.5.1 scripts from the app's `bridge` folder and switches the `workers` registration to `workers-bridge.exe`.
+- The installer shows Claude Code as required (no Node.js prerequisite), with OpenCode, Codex CLI, and Git as optional choices. Watch setup progress and review the results page for versions, failure details, and download links.
+- The Bridge page checks versions and lets you install or retry one tool at a time. Run Bridge setup once Claude Code is ready. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
+- The app stores `workers-bridge.exe` in `{app}\bridge\` beside its executable and registers that binary directly. Uninstalling the app through Windows Settings runs `workers-bridge.exe uninstall` to remove the `workers` MCP registration while leaving `~/.config/claude-workers/workers.json` intact.
 
 The app grew out of Workers Studio, the Tauri app previously in `studio/`, and the Model Gateway desktop app. Gateway credentials and operator settings retain their existing paths. The [design notes](MERGED-DESIGN.md) and [desktop backlog](TODO.md) preserve that work.
+
+## Upgrading and recovering on Windows
+
+Finish worker jobs, close every Claude Code session and quit Claude Desktop from the tray. Setup checks for running Claude processes before copying files and again before registration. Choose **Retry** once they have exited or **Cancel** to stop. In silent mode a failed pre-install check returns 7. If Claude reopens after that check, setup can return 42. Close Claude and rerun setup before starting new jobs. Do not run old Node sessions alongside the replacement bridge.
+
+Setup checks all discovered account files before applying changes. A conflicting `workers` entry or malformed file stops registration. Correct the reported file and retry. Only the scripts shipped in the 0.5.1 application folder are retired after successful setup. Your development clone is left in place.
+
+Changed profiles have adjacent `.bak-*` backups. The per-user receipt in `~/.config/claude-workers/bridge-registration.json` records each installed entry. Keep both private because they can contain environment values. Uninstall skips entries that have since changed. Review differences before restoring individual settings from a backup.
+
+Before replacing or removing files, Windows setup asks leftover bridges in this installation to exit. The supervisor can stop an idle OpenCode service once its clients have finished. Close Claude Code and quit Claude Desktop before uninstalling too. If a profile is unreadable or a modified entry still points to the executable being removed, back up and correct the indicated file, then choose **Retry**. **Cancel** leaves the app installed. Silent uninstall returns 1 when a check fails.
+
+### Returning to 0.5.1
+
+Finish jobs, close Claude Code and quit Claude Desktop from the tray. Copy `{app}\bridge\workers-bridge.exe` to a private folder outside the installation, such as `%LOCALAPPDATA%\ClaudeWorkersRollback`. Keep your worker settings, state files, backups and registration receipt.
+
+1. Reinstall [0.5.1 for Windows](https://github.com/Kaan88/claude-workers/releases/tag/v0.5.1) over the current installation. That version requires Node.js. Leave the Rust registrations in place until Node setup succeeds so it can carry forward their environment settings.
+2. Run `& "$env:LOCALAPPDATA\ClaudeWorkersRollback\workers-bridge.exe" uninstall` in PowerShell using the saved copy. It skips the entries Node replaced and removes only unchanged entries owned by the Rust receipt.
+3. Before reopening Claude, check the primary and every additional account's `.claude.json` and the Claude Desktop configuration. Confirm that each `workers` command runs Node with the correct `server.mjs` and that `env` still includes `WORKERS_TASKS` and your other custom values. Recover missing settings from the private backups.
+
+On Windows, cancelling a worker can stop its entire process tree, including detached grandchildren. Normal completion permits detached processes to continue.
 
 ## Pages
 
@@ -65,6 +84,6 @@ $env:CARGO_TARGET_DIR = 'D:\cw-target'
 pwsh -File packaging\inno\build.ps1
 ```
 
-The script builds the desktop crate in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the desktop crate independently, use `cargo build --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path desktop/Cargo.toml`. The app compiles the library from the sibling `gateway/` directory. Install the Linux executable on the server with the [gateway installer](../gateway/README.md#install-on-linux).
+The script builds both the desktop app (`desktop/Cargo.toml`) and the Rust bridge (`bridge/Cargo.toml`) in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the crates independently, use `cargo test --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path bridge/Cargo.toml`. The app compiles the library from the sibling `gateway/` directory. Install the Linux executable on the server with the [gateway installer](../gateway/README.md#install-on-linux).
 
 The former `model-gateway-setup-<version>.exe` packaged the Windows app and gateway command line together. It was built in the gateway repository with `packaging\inno\build.ps1` using Inno Setup 6 or 7 and installed per user. The Claude Workers setup has a new app identity, so Windows can manage it separately from that package.

@@ -205,7 +205,7 @@ fn with_workspace_at(
     root: &Path,
     run: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    paths.check_migrated()?;
+    super::paths::check_migrated(paths)?;
     let root = root.canonicalize().map_err(|e| format!("Could not locate the system temporary directory: {e}"))?;
     for tree in [
         paths.settings_dir.clone(),

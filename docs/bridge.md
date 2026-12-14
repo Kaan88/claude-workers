@@ -1,6 +1,6 @@
 # Claude Workers bridge reference
 
-A small MCP server (Node, no dependencies) that lets Claude hand work to **workers**: other models working on
+A native Rust MCP server (`workers-bridge`, no Node.js required) that lets Claude hand work to **workers**: other models working on
 their own. (Until 4.0.0 it was the "OpenCode bridge"; see [Renamed in 4.0.0](#renamed-in-400) if you have an
 older installation.) A worker runs an agent in [OpenCode](https://opencode.ai) (DeepSeek Flash by default, on DeepSeek's
 API, which doesn't count against your Claude usage limits), Claude Code itself in the background (which does), or
@@ -24,7 +24,7 @@ and offer them as workers. See the [Windows app guide](windows-app.md) for setup
 
 | Path | What |
 |---|---|
-| the repository root | The bridge: `server.mjs` and its helpers, the setup scripts, `test/`. An installed bridge is a copy or clone of this repository; only the root files run. |
+| `bridge/` & `crates/workers-core/` | The native Rust MCP bridge (`workers-bridge` / `workers-bridge.exe`). On Windows, the installer places it in `%LOCALAPPDATA%\Programs\Claude Workers\bridge\workers-bridge.exe`. |
 
 ## Tools
 
@@ -145,7 +145,7 @@ in its progress. Jobs waiting with no fallback stop at their wall-clock limit if
 Once the service is idle, the bridge stops it and installs the new copy. The next worker uses a fresh service on
 the same `jobs.db`. Standalone jobs also finish before the copy changes. An unreadable edit leaves the last copy in use.
 
-An independent supervisor (`supervisor.mjs`, started by the first bridge that needs the service) owns the
+An independent supervisor (`workers-bridge supervise`, started by the first bridge that needs the service) owns the
 service process. It retires the service after ten minutes without leases or active sessions, and ends one that
 stops answering (after 90 seconds; a first start gets 270), so the next job starts a fresh one. On Windows it
 receives the bridge's environment directly from the bridge, not through PowerShell.
@@ -161,13 +161,13 @@ bridge no longer needs to wake it in worker mode.
 Open **Claude Workers › Workers › Worker sign-ins** and click **Check sign-ins**. Choose **Enter API key** for DeepSeek, or **Sign in**
 for OpenAI and finish OpenCode's browser flow. Click **Check sign-ins** afterwards. This list reflects saved
 workers; Claude Code workers use their existing Claude accounts. Missing worker credentials are reported before
-the model is called. In a terminal, from the bridge installation directory:
+the model is called. In a terminal, using `workers-bridge` (`workers-bridge.exe` on Windows):
 
 ```sh
-node bridge-auth.mjs list
-node bridge-auth.mjs login deepseek
-node bridge-auth.mjs login openai
-node bridge-auth.mjs logout openai
+workers-bridge auth list
+workers-bridge auth login deepseek
+workers-bridge auth login openai
+workers-bridge auth logout openai
 ```
 
 These run OpenCode's own `auth` commands. Type keys only in the prompt or the app's password field. OpenCode v2.4.1
@@ -178,7 +178,7 @@ therefore belong only to workers. No personal credential rows are copied. Changi
 
 **Disk usage:** a fresh v2.4.1 worker DB measured ~13.4 MiB, plus ~13.5 MiB of SQLite WAL just after bootstrap.
 `--archived` hides sessions; it doesn't delete their messages, tool output or usage history. Growth depends on
-the work, not simply the number of jobs. If needed, run `node bridge-auth.mjs prune 30` while workers are idle.
+the work, not simply the number of jobs. If needed, run `workers-bridge auth prune 30` while workers are idle.
 It examines up to the oldest 100 archived sessions, removing only childless sessions archived **and** last updated
 more than 30 days ago. Removed sessions can't be continued. SQLite can reuse freed pages; the file need not shrink.
 This is separate from `WORKERS_KEEP_DAYS`, which cleans bridge logs.
@@ -195,7 +195,7 @@ overrides its parent. Contract **version 1** has these fields:
 | `address` | Last observed healthy worker URL, or `null`. It is a hint, not proof of liveness. |
 | `sourceConfig`, `workers` | Paths to the **editable** personal config directory and the bridge workers file. |
 
-The contract contains no credentials. Use `bridge-auth.mjs status` on request to check sign-ins.
+The contract contains no credentials. Use `workers-bridge auth status` on request to check sign-ins.
 Never send the password based on the contract or registration alone. Use the coordinator for API access: it
 checks the recorded creation time and OS listener owner before `GET /api/info`. Use `/api/session/active` there
 for live worker sessions; the personal service has its own list.
@@ -214,13 +214,7 @@ bypass the supervised service. So 3.5.0 refuses to work beside it and says why:
 
 An old bridge that is open but idle cannot be seen until it starts a job.
 
-**Upgrading a running 3.3 installation:** let current jobs finish and hold new submissions. Before changing the
-live bridge, quit any older Config Studio instance and launch the new Studio build with `STUDIO_WORKER_AUTH_HELPER`
-set to the absolute path of the staged `bridge-auth.mjs`. Use the usual bridge folder (not a temporary profile).
-Sign in to DeepSeek and OpenAI on **Workers** and check both statuses. Then deploy the whole bridge release
-(including `job-service.mjs` and `bridge-auth.mjs`), reconnect the MCP bridge in each Claude session, and try one
-short job per provider. The staged sign-ins stay in the worker DB. Launch Studio normally after the upgrade.
-No personal OpenCode service restart is needed.
+For settings older than 4.0, follow [the manual migration instructions](#manual-migration-from-before-400) before upgrading.
 
 For an OpenCode worker the bridge reads the agent's model and its effort levels from OpenCode
 (`opencode api model.list` / `agent.list`, cached per project folder), so `effort` is checked per model and a wrong
@@ -246,7 +240,7 @@ delivered without having been read; the next call returns it.
 
 ### Jobs as background tasks (no waiting at all)
 
-With `WORKERS_TASKS=1` in the server's registration (`claude mcp add workers -e WORKERS_TASKS=1 -- node …`) the
+With `WORKERS_TASKS=1` in the server's registration (`claude mcp add --scope user workers -e WORKERS_TASKS=1 -- <path-to-workers-bridge>`) the
 server also speaks MCP protocol 2026-07-28 with the tasks extension. Claude Code asks for that protocol first and
 falls back to the older one when a server does not know it, so without the switch nothing changes.
 
@@ -360,7 +354,7 @@ The bridge checks `agy usage --json` before a job and shares the reading among j
 
 ## Context caps
 
-Set `"maxContext"` at the top level of `workers.json` to cap every worker's conversation context (number of tokens; `0` or omitted means no cap). Any worker entry may set its own `"maxContext"` override: a positive integer caps that worker at that size, `0` disables capping for that worker, and omitting it inherits the top-level default. You can also edit both settings on the **Workers** page (and the global default under **Configuration › Context**) in the Claude Workers app, or pass `--max-context` to `node workers.mjs add`.
+Set `"maxContext"` at the top level of `workers.json` to cap every worker's conversation context (number of tokens; `0` or omitted means no cap). Any worker entry may set its own `"maxContext"` override: a positive integer caps that worker at that size, `0` disables capping for that worker, and omitting it inherits the top-level default. You can also edit both settings on the **Workers** page (and the global default under **Configuration › Context**) in the Claude Workers app, or pass `--max-context` to `workers-bridge cli add`.
 
 Each runner enforces the cap differently (only when the model's context window exceeds the cap):
 
@@ -398,63 +392,54 @@ processes (the two share the state folder). An OpenCode worker in personal-servi
 runs in your own OpenCode service, which carries no mark: there the rule is yours to keep. `WORKERS_ALLOW_NESTED=1`
 in the copy's registration lifts the refusal.
 
-## Install or update in one step
+## Install or update
 
-For the Windows app and its bundled installer, see the [Windows app guide](windows-app.md).
+**Windows (x64):** Download and run `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases). See the [Windows app guide](windows-app.md). The installer places `workers-bridge.exe` in `%LOCALAPPDATA%\Programs\Claude Workers\bridge\workers-bridge.exe`, registers it as `workers` in Claude Code (and Claude Desktop if present), replaces any earlier Node.js registration while preserving existing environment variables, and removes the registration on uninstall.
 
-Windows terminal setup (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.ps1 | iex
-```
-
-macOS / Linux:
+**macOS / Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh | bash
 ```
 
-The same command installs and updates. It runs the current `main` of this repository and the vendors' own
-installers as they are at that moment: nothing is pinned to a version or checked against a checksum. Clone the
-repository and read `setup.ps1` / `setup.sh` first if that matters to you ("Install by hand" below). It:
-
-1. installs what is missing: Node.js (winget on Windows, Homebrew on macOS), Git (Windows; otherwise the repo
-   comes as an archive), Claude Code (its official installer), OpenCode (`npm i -g @opencode/cli`) and the Codex CLI (winget `OpenAI.Codex` on Windows, `npm i -g @openai/codex` elsewhere; optional: a failure only leaves Codex workers unavailable, and it still needs `codex login` once);
-2. uses the bridge that is already installed: the copy Claude Code or Claude Desktop is registered with,
-   wherever it lives, otherwise `~/.claude/mcp-servers/workers`. A git clone gets a fast-forward
-   `git pull` (skipped with a warning if it has local changes or there's no network). Windows terminal setup
-   backs up a copied installation and updates it from the repository. When there is no bridge, setup installs it there;
-3. asks for a DeepSeek API key only when the selected worker profile has none: it runs `opencode auth login deepseek` in that profile, so the key
-   goes straight into OpenCode's own store and never through the script, a file or the command line;
-4. runs `node install.mjs` (below), which first moves an installation from before 4.0.0 to the new names
-   ([Renamed in 4.0.0](#renamed-in-400)): the bridge then goes into the new folder and the old one is removed.
-
-Anything already installed is left as it is. Set `WORKERS_UPGRADE=1` (`$env:WORKERS_UPGRADE = "1"`)
-to also upgrade OpenCode to its latest release.
+`setup.sh` installs Claude Code if missing, builds `workers-bridge` from `bridge/Cargo.toml` with Cargo (requires Rust from [rustup.rs](https://rustup.rs)), installs it to `~/.claude/mcp-servers/workers/workers-bridge`, runs `workers-bridge install`, and offers `workers-bridge cli add --offer` in an interactive terminal.
 
 ## Install by hand
 
-Needs Node 18+, OpenCode (worker service verified with v2.4.1), and Claude Code and/or Claude Desktop.
+Needs Rust/Cargo (when building from source) and Claude Code and/or Claude Desktop (no Node.js required).
 
-1. Install OpenCode.
-2. Clone this repo to `~/.claude/mcp-servers/workers`.
-3. Run `node install.mjs` in that folder. It:
-   - first moves an installation from before 4.0.0 to the new names, or refuses, changing nothing, while it is
-     in use ([Renamed in 4.0.0](#renamed-in-400)),
-   - removes the server's old names, `opencode` and `deepseek-flash`, wherever Claude Code holds them: user scope, and local scope
-     in every project of `~/.claude.json` (a project's own `.mcp.json` file is left alone: rename it there by hand),
-   - registers the server as `workers` in Claude Code (user scope; in every account of `claudeAccounts`), keeping the variables its entry already has and without time-limit settings, so every client uses the server's own defaults (it sets `OPENCODE_EXE` only when OpenCode isn't on PATH),
-   - adds it to Claude Desktop's `claude_desktop_config.json`,
-   - adds the `deepseek-flash` agent (asks before edits and shell commands) to `~/.config/opencode/opencode.json` and removes the old `deepseek-flash-ro`,
-   - sets `MCP_TOOL_TIMEOUT=1800000` in `~/.claude/settings.json` (a safety net),
-   - backs up every registration/config file it changes (`.bak-<time>`; a file that is already as it should be is not written) and checks for PONG if DeepSeek is signed in.
-   Sign in in Claude Workers › Workers or run `node bridge-auth.mjs login deepseek` from the install folder.
-4. Restart Claude Code / the desktop app.
+1. Build `workers-bridge`:
+   ```sh
+   cargo build --manifest-path bridge/Cargo.toml --release --locked
+   ```
+2. Copy the resulting `workers-bridge` (`workers-bridge.exe` on Windows) binary to its install folder (or register it in place) and run:
+   ```sh
+   workers-bridge install
+   ```
+   It:
+   - registers the server as `workers` in Claude Code (`~/.claude.json`, every account in `claudeAccounts`, or via `claude mcp add --scope user workers -- <exe>` if `~/.claude.json` does not exist yet), replacing any earlier Node.js registration while preserving existing `env` variables (and sets `OPENCODE_EXE` only when OpenCode isn't on PATH),
+   - adds or updates `workers` in Claude Desktop's `claude_desktop_config.json` when Claude Desktop is installed,
+   - unless `--register-only` is passed, ensures the `deepseek-flash` agent in `~/.config/opencode/opencode.json(c)` and sets `MCP_TOOL_TIMEOUT=1800000` in `~/.claude/settings.json`,
+   - backs up every file it changes (`.bak-<timestamp>`).
+   To remove the registration later, run `workers-bridge uninstall`.
+   Sign in in Claude Workers › Workers or run `workers-bridge auth login deepseek`.
+3. Restart Claude Code / the desktop app.
 
 ## Updating sessions that are already open
 
-Each session runs its own copy of the server. After changing `server.mjs`: in a session type `/mcp`, pick
+Each session runs its own copy of the server. After updating `workers-bridge`: in a session type `/mcp`, pick
 **workers**, then **Reconnect**, or quit and reopen the app (conversations stay).
+
+## Subcommands
+
+`workers-bridge` is a single native binary:
+
+- **No arguments**: serves MCP over stdio (`run`, `result`, `message`, `cancel`, `list`).
+- **`workers-bridge cli ...`**: manages `workers.json` (`list`, `add`, `remove <name>`, `default <name>`, `test <name>`).
+- **`workers-bridge auth ...`**: manages isolated OpenCode worker profile sign-ins (`list`, `login <provider>`, `logout <provider>`, `status`, `key <provider>`, `prune <days>`).
+- **`workers-bridge install [--register-only]`**: registers `workers-bridge` with Claude Code and Claude Desktop.
+- **`workers-bridge uninstall`**: removes the `workers` registration from Claude Code and Claude Desktop.
+- **`workers-bridge --version`**: prints the bridge version.
 
 ## Settings (environment variables)
 
@@ -499,8 +484,7 @@ A number that is no number (a typo) falls back to the default.
 Until 4.0.0 this was the "OpenCode bridge" (repository `claude-flash-bridge`), registered in Claude as `opencode`.
 Since Claude Code and Codex became workers too, the names said the wrong thing. 4.0.0 renames everything at once and
 keeps no old name alive: the server does not answer to the old tool names, read the old variables or look in the
-old folders. **Run the setup once** ("Install or update in one step", or `node install.mjs`); it moves an existing
-installation, as described under "What the setup moves" below.
+old folders. The current Rust installer requires manual migration of pre-4.0 settings.
 
 | What | Before | Since 4.0.0 |
 |---|---|---|
@@ -515,7 +499,7 @@ installation, as described under "What the setup moves" below.
 | Desktop app | `OpenCodeConfigStudio.exe`, identifier `app.opencode-config-studio`, package `opencode-config-studio` | `WorkersStudio.exe`, `app.workers-studio`, `workers-studio` |
 
 Unchanged: `workers.json` and its keys, `job-service.json` and its fields, job ids (`job_…`), the worker kinds
-(`opencode`, `claude`, `codex`), the tools' parameters, the names of the server's files (`bridge-auth.mjs` too).
+(`opencode`, `claude`, `codex`), the tools' parameters.
 
 ### Variables
 
@@ -568,49 +552,20 @@ These keep their names, because they are OpenCode's, Claude Code's or Codex's ow
 is: `OPENCODE_EXE`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DB`, `OPENCODE_PASSWORD`, `OPENCODE_SERVER_PASSWORD`,
 `OPENCODE_SERVICE_FILE` (where OpenCode's own service keeps its registration), `XDG_CONFIG_HOME`,
 `XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_EXE`, `CLAUDE_CONFIG_DIR`, `CODEX_EXE`, `CODEX_HOME`; and the desktop app's
-`OPENCODE_GUI_CONFIG` and `STUDIO_WORKER_AUTH_HELPER`. New: `WORKERS_MIGRATE_FORCE` (below).
+`OPENCODE_GUI_CONFIG`. Use `WORKERS_BRIDGE_BIN` to select an absolute path to the worker sign-in executable.
 
-### What the setup moves
+### Manual migration from before 4.0.0
 
-`install.mjs`, which the setup scripts and the Claude Workers app's Bridge page run, migrates an installation from before 4.0.0
-before it does anything else. It can be run again: what is already moved is left as it is, and a file is written
-only when its content changes.
+The Rust installer handles the usual 0.5.x registration change. It does not move older profiles or rename permission rules.
 
-1. **It refuses while the old installation is in use**, and changes nothing: its worker service or the service's
-   supervisor is running, a job or sign-in holds its worker profile, or a job in its state folder is queued or
-   running and that job's server is alive. Let the jobs finish (or cancel them), close the Claude sessions that
-   use the old server, wait for the worker service to stop (ten minutes after the last job) and run the setup
-   again. `WORKERS_MIGRATE_FORCE=1` goes on anyway; jobs still running are then lost.
-2. **Settings.** `~/.config/opencode-bridge` is moved to `~/.config/claude-workers` (renamed in place on the same
-   volume): the worker list, the worker service's config, state, history and sign-ins. Paths into the old folders
-   that its JSON files hold are rewritten; the databases are not edited. If both folders exist, neither is touched
-   and the setup says so: compare them and delete the old one.
-3. **Install folder.** The setup scripts install into `~/.claude/mcp-servers/workers` (a bridge registered
-   somewhere else, such as a clone of your own, stays where it is). `~/.claude/mcp-servers/opencode-agent` is
-   removed, unless a process still runs from it or it is a git clone with changes of yours; the setup says which.
-4. **Registrations.** The entries `opencode` and `deepseek-flash` are removed from Claude Code (user scope and
-   every project's local scope) and from Claude Desktop, and `workers` is registered for the new folder with the
-   old entry's variables under their new names. This is done in the configuration file of every Claude account:
-   the standard `~/.claude.json` and the `.claude.json` in each folder of `claudeAccounts`. A project that had
-   switched the server off keeps it switched off. A project entry's own variables are not carried over; the setup
-   names them. A project's `.mcp.json` is left alone and reported.
-5. **Permission rules.** In each account's `settings.json` and `settings.local.json`,
-   `mcp__opencode__opencode_run` becomes `mcp__workers__run` (and so on, also `mcp__opencode` alone and
-   `mcp__opencode__*`), in permission rules, hook matchers and any other string, after a backup
-   (`.bak-<time>`); nothing else in the file changes. Your prose is not edited: lines of `CLAUDE.md`, agents,
-   commands, rules and skills that name the old tools are listed, and so are a project's own `CLAUDE.md` and
-   `.claude/settings*.json`. Edit those by hand (the [working-mode prompt](../WORKING-MODE.md) changed too).
-6. **A summary** of what was moved, changed and left, and what is left for you: restart every Claude Code session
-   and fully quit and reopen Claude Desktop. A session that is still open keeps the old server until then.
-
-A 4.0.0 server on an installation that was not migrated (the old settings folder is there, the new one is not)
-reads nothing from the old folder: `list` says that the setup has to run, and `run` is refused with the same words.
-The Claude Workers app says so on its Bridge page and saves no worker list until then.
-
-Not moved: the job records in `<tmp>/opencode-agent` (a continued `session` is no longer led back to the worker
-that started it: name the worker), and Studio's window state, which belonged to the old app identifier.
+1. Let all jobs finish, close Claude and wait for the worker service to stop. Back up both settings folders, Claude account files and permission settings.
+2. Move the old settings into `~/.config/claude-workers` if the new location is absent. If both folders exist, compare them and resolve conflicts first. Update embedded paths in configuration files. Leave the databases intact.
+3. Use the tables above to update environment names, project registrations, tool permissions, hooks and prompts for each account. Review obsolete `opencode` and `deepseek-flash` entries individually.
+4. Run `workers-bridge install --register-only` with Claude closed. Verify the Workers entry in each account before restarting Claude. See [Windows cutover and recovery](windows-app.md#upgrading-and-recovering-on-windows).
 
 ## Tests
+
+For Rust stream and registration coverage run `node --test test/rust-streams.mjs test/install-rust.mjs` against a release build. Node is a development test dependency. The following suites cover the historical reference implementation.
 
 `node test/test.mjs` (no dependencies, about five minutes; it also runs `test/coordination.mjs` and `test/migrate.mjs`, the migration against homes made for the test). It checks the rules on their own (queue places, idle
 limits, the stats line) and then drives the server over MCP stdio against `test/fake-opencode.mjs`, a stand-in

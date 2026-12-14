@@ -108,6 +108,7 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
             ("gpt-6.3-astra".into(), 272_000),
         ]),
         default_model: Some("gpt-6.2-sol".into()),
+        opencode_model_limits: BTreeMap::new(),
     }));
     app.studio.bridge = Some(BridgeStatus {
         dir: home.join(".claude/mcp-servers/workers"),
@@ -117,9 +118,9 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
         git_checkout: false,
         claude_code: true,
         claude_desktop: true,
+        accounts: Ok((1, 1)),
         prerequisites: Ok(local::Prerequisite::ALL.into_iter().map(|item| {
             let version = match item {
-                local::Prerequisite::Node => "22.15.0",
                 local::Prerequisite::Claude => "2.1.333",
                 local::Prerequisite::Git => "2.52.0",
                 _ => "",

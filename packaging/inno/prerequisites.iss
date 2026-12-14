@@ -1,5 +1,5 @@
 const
-  LastPrerequisite = 4;
+  LastPrerequisite = 3;
 
 var
   PrerequisitePage: TWizardPage;
@@ -14,6 +14,7 @@ var
   SummaryText, FailedLinks: String;
   ResultsReceived, SetupFailureCode: Integer;
   ProgressLogIssue: String;
+  UnregisterDetail: String;
 
 procedure SetPrerequisite(Index: Integer; Id, Name, Purpose, Flag: String);
 begin
@@ -38,11 +39,10 @@ var
   I, Y: Integer;
   Purpose: TNewStaticText;
 begin
-  SetPrerequisite(0, 'node', 'Node.js', 'Runs the workers bridge (18 or newer).', '-InstallNode');
-  SetPrerequisite(1, 'claude', 'Claude Code', 'Hosts the workers bridge and runs Claude workers.', '-InstallClaude');
-  SetPrerequisite(2, 'opencode', 'OpenCode', 'Runs workers that use OpenCode agents.', '-InstallOpenCode');
-  SetPrerequisite(3, 'codex', 'Codex CLI', 'Runs GPT workers through Codex.', '-InstallCodex');
-  SetPrerequisite(4, 'git', 'Git', 'Enables Git updates and Claude Code Bash tools on Windows.', '-InstallGit');
+  SetPrerequisite(0, 'claude', 'Claude Code', 'Hosts the workers bridge and runs Claude workers.', '-InstallClaude');
+  SetPrerequisite(1, 'opencode', 'OpenCode', 'Runs workers that use OpenCode agents.', '-InstallOpenCode');
+  SetPrerequisite(2, 'codex', 'Codex CLI', 'Runs GPT workers through Codex.', '-InstallCodex');
+  SetPrerequisite(3, 'git', 'Git', 'Enables Git updates and Claude Code Bash tools on Windows.', '-InstallGit');
 
   PrerequisitePage := CreateCustomPage(wpSelectDir, 'What to install',
     'Choose the tools to install with Claude Workers.');
@@ -53,9 +53,9 @@ begin
     PrerequisiteChoice[I].Parent := PrerequisitePage.Surface;
     PrerequisiteChoice[I].SetBounds(0, Y, ScaleX(205), ScaleY(18));
     PrerequisiteChoice[I].Caption := PrerequisiteName[I];
-    PrerequisiteChoice[I].Checked := I <= 1;
-    PrerequisiteChoice[I].Enabled := I > 1;
-    if I <= 1 then
+    PrerequisiteChoice[I].Checked := I = 0;
+    PrerequisiteChoice[I].Enabled := I > 0;
+    if I = 0 then
       PrerequisiteChoice[I].Caption := PrerequisiteChoice[I].Caption + ' (required)';
 
     PrerequisiteState[I] := TNewStaticText.Create(PrerequisitePage);
@@ -78,7 +78,7 @@ begin
 
   SetupSummary := CreateOutputMsgMemoPage(wpInstalling, 'Setup results',
     'Review the tools and bridge registration.',
-    'Next, open Claude Workers and add a worker, or run node workers.mjs add from the bridge folder.', '');
+    'Next, open Claude Workers and add a worker, or run workers-bridge.exe cli add from the bridge folder.', '');
   SetupLinks := TNewLinkLabel.Create(SetupSummary);
   SetupLinks.Parent := SetupSummary.Surface;
   SetupLinks.SetBounds(0, SetupSummary.SurfaceHeight - ScaleY(18), SetupSummary.SurfaceWidth, ScaleY(18));
@@ -233,6 +233,179 @@ begin
   SetupLog.Update;
 end;
 
+function MaintenanceSilent: Boolean;
+begin
+  if IsUninstaller then Result := UninstallSilent
+  else Result := WizardSilent;
+end;
+
+{ Claude Code and Desktop both ship Claude.exe. Include the Desktop aliases.
+  Treat an unavailable process inventory as unsafe to proceed. }
+function ClaudeClosed: Boolean;
+var
+  Code: Integer;
+  MessageText: String;
+begin
+  Result := False;
+  repeat
+    Code := -1;
+    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -Command "if (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in ''claude'',''Claude Desktop'',''ClaudeDesktop'',''claude-desktop'' }) { exit 42 }; exit 0"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if Code = 42 then
+      MessageText := 'Close all Claude Code sessions and quit Claude Desktop, including its tray icon. Then choose Retry.'
+    else
+      MessageText := 'Setup could not check running Claude processes. Check Windows PowerShell and retry.';
+    Log(MessageText);
+    if MaintenanceSilent then Exit;
+  until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+{ Run in the selected bridge directory so no user path is interpolated into
+  PowerShell source. Pin each process handle before checking its image. Never
+  kill a tree, opencode.exe, or a bridge from a different installation. }
+function StopInstalledBridge: Boolean;
+var
+  Dir, Command: String;
+  Code: Integer;
+begin
+  Dir := ExpandConstant('{app}\bridge');
+  Result := True;
+  if not DirExists(Dir) then Exit;
+  Command :=
+    '$ErrorActionPreference=''Stop''; ' +
+    '$image=[IO.Path]::Combine([Environment]::CurrentDirectory,''workers-bridge.exe''); ' +
+    'function Get-InstalledBridge { ' +
+    '  foreach ($p in (Get-Process | Where-Object ProcessName -eq ''workers-bridge'')) { ' +
+    '    try { $null=$p.Handle; if ($p.MainModule.FileName -ieq $image) { $p } } ' +
+    '    catch { if (!$p.HasExited) { throw } } ' +
+    '  } ' +
+    '}; ' +
+    '$targets=@(Get-InstalledBridge); $clock=[Diagnostics.Stopwatch]::StartNew(); ' +
+    '$limit=3000; ' +
+    'foreach ($p in $targets) { ' +
+    '  try { $event=[Threading.EventWaitHandle]::OpenExisting(''Local\ClaudeWorkersShutdown-''+$p.Id); ' +
+    '        $null=$event.Set(); $event.Dispose(); $limit=30000 } ' +
+    '  catch [Threading.WaitHandleCannotBeOpenedException] { } ' +
+    '}; ' +
+    'foreach ($p in $targets) { ' +
+    '  if (!$p.WaitForExit([Math]::Max(0,$limit-[int]$clock.ElapsedMilliseconds))) { ' +
+    '    try { $p.Kill() } catch { if (!$p.HasExited) { throw } } ' +
+    '  } ' +
+    '}; ' +
+    'foreach ($p in $targets) { if (!$p.WaitForExit(2000)) { exit 43 } }; ' +
+    'if (Get-InstalledBridge) { exit 43 }; exit 0';
+  Code := -1;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "' + Command + '"',
+    Dir, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then
+    Log(Format('Could not stop the bridge in %s (PowerShell status %d).', [Dir, Code]));
+end;
+
+function ReadyForMaintenance: Boolean;
+var
+  MessageText: String;
+begin
+  Result := False;
+  repeat
+    if not ClaudeClosed then Exit;
+    if StopInstalledBridge then
+    begin
+      Result := True;
+      Exit;
+    end;
+    MessageText := 'Could not stop workers-bridge.exe in ' + ExpandConstant('{app}\bridge') +
+      '. Finish any remaining worker jobs and choose Retry, or Cancel to keep the installation.';
+    Log(MessageText);
+    if MaintenanceSilent then Exit;
+  until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+procedure UnregisterOutput(const S: String; const Error, FirstLine: Boolean);
+begin
+  Log(S);
+  if (S <> '') and (Copy(S, 1, 4) <> 'ok  ') and (Copy(S, 1, 4) <> 'skip') then
+    UnregisterDetail := UnregisterDetail + S + #13#10;
+end;
+
+function UnregisterBridge: Boolean;
+var
+  Exe, Detail: String;
+  Code: Integer;
+begin
+  Result := False;
+  Exe := ExpandConstant('{app}\bridge\workers-bridge.exe');
+  repeat
+    if not ReadyForMaintenance then Exit;
+    { Claude could have reopened during the shutdown wait. }
+    if not ClaudeClosed then Exit;
+    UnregisterDetail := '';
+    Code := -1;
+    try
+      if not ExecAndLogOutput(Exe, 'uninstall --removing-exe', ExtractFileDir(Exe), SW_HIDE,
+        ewWaitUntilTerminated, Code, @UnregisterOutput) then
+        UnregisterDetail := Exe + #13#10 + SysErrorMessage(Code)
+      else if Code = 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    except
+      UnregisterDetail := Exe + #13#10 + GetExceptionMessage;
+    end;
+    Detail := Format('Could not unregister the workers bridge (exit %d).', [Code]) + #13#10 +
+      Trim(UnregisterDetail) + #13#10#13#10 +
+      'Correct the problem and choose Retry, or Cancel to keep the installation.';
+    Log(Detail);
+    if UninstallSilent then Exit;
+  until MsgBox(Detail, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    if not UnregisterBridge then
+    begin
+      Log('Stopping uninstall before removing application files.');
+      Abort;
+    end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not ReadyForMaintenance then
+  begin
+    Result := 'Stopping silent setup or cancelled upgrade before changing files. Close Claude and any remaining worker jobs and retry.';
+    Log(Result);
+  end;
+end;
+
+procedure RetireLegacyFiles;
+var
+  Dir: String;
+begin
+  Dir := ExpandConstant('{app}\bridge\');
+  { Only files packaged by 0.5.1, after verified registration. }
+  DeleteFile(Dir + 'bridge-auth.mjs');
+  DeleteFile(Dir + 'install.mjs');
+  DeleteFile(Dir + 'job-service.mjs');
+  DeleteFile(Dir + 'migrate.mjs');
+  DeleteFile(Dir + 'process-identity.mjs');
+  DeleteFile(Dir + 'quota.mjs');
+  DeleteFile(Dir + 'server.mjs');
+  DeleteFile(Dir + 'supervisor.mjs');
+  DeleteFile(Dir + 'worker-config-edit.mjs');
+  DeleteFile(Dir + 'worker-config.mjs');
+  DeleteFile(Dir + 'workers.mjs');
+  DeleteFile(Dir + 'setup.sh');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   I, ExitCode: Integer;
@@ -240,6 +413,11 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  if not ClaudeClosed then
+  begin
+    SetupFailureCode := 42;
+    Exit;
+  end;
   Flags := '-Bundled -SelectPrerequisites -RegisterOnly';
   for I := 0 to LastPrerequisite do
     if PrerequisiteChoice[I].Checked then
@@ -267,6 +445,7 @@ begin
       SetupFailureCode := ExitCode
     else if (Detail <> '') or (ProgressLogIssue <> '') then
       SetupFailureCode := 1;
+    if SetupFailureCode = 0 then RetireLegacyFiles;
     if WizardSilent then
     begin
       if SetupFailureCode <> 0 then

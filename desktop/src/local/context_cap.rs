@@ -10,11 +10,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Context windows and default model read from Codex's local home directory.
+/// Context windows and default model read from Codex's local home directory, plus known
+/// OpenCode model limits cached by the bridge in `job-service/model-limits.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexContextCatalog {
     pub windows: BTreeMap<String, u64>,
     pub default_model: Option<String>,
+    pub opencode_model_limits: BTreeMap<String, u64>,
+}
+
+fn load_opencode_model_limits(file: &Path) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(bytes) = fs::read(file) else {
+        return out;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return out;
+    };
+    for (k, v) in map {
+        if let Some(ctx) = workers_core::json_compat::js_positive_safe_int(&v) {
+            out.insert(k.to_ascii_lowercase(), ctx);
+        }
+    }
+    out
 }
 
 impl CodexContextCatalog {
@@ -23,7 +41,10 @@ impl CodexContextCatalog {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| paths.home().join(".codex"));
-        Self::from_dir(&dir)
+        let mut cat = Self::from_dir(&dir);
+        let limits_file = paths.settings_dir.join("job-service").join("model-limits.json");
+        cat.opencode_model_limits = load_opencode_model_limits(&limits_file);
+        cat
     }
 
     pub fn from_dir(codex_home: &Path) -> Self {
@@ -31,9 +52,10 @@ impl CodexContextCatalog {
         if let Ok(bytes) = fs::read(codex_home.join("models_cache.json")) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                 for model in value["models"].as_array().into_iter().flatten() {
-                    if let (Some(slug), Some(ctx)) =
-                        (model["slug"].as_str(), model["context_window"].as_u64().filter(|n| *n > 0))
-                    {
+                    if let (Some(slug), Some(ctx)) = (
+                        model["slug"].as_str(),
+                        workers_core::json_compat::js_positive_safe_int(&model["context_window"]),
+                    ) {
                         let slug = slug.trim();
                         if !slug.is_empty() {
                             windows.insert(slug.to_ascii_lowercase(), ctx);
@@ -45,7 +67,7 @@ impl CodexContextCatalog {
         let default_model = fs::read_to_string(codex_home.join("config.toml"))
             .ok()
             .and_then(|contents| parse_codex_default_model(&contents));
-        Self { windows, default_model }
+        Self { windows, default_model, opencode_model_limits: BTreeMap::new() }
     }
 
     pub fn window_for(&self, model: Option<&str>) -> Option<u64> {
@@ -151,22 +173,31 @@ fn claude_alias_window(model: &str) -> Option<u64> {
     }
 }
 
-fn opencode_model_window(opencode: &Value, catalog: &[CatalogModel], target: &ModelRef) -> Option<u64> {
+fn opencode_model_window(
+    opencode: &Value,
+    catalog: &[CatalogModel],
+    known_limits: &BTreeMap<String, u64>,
+    target: &ModelRef,
+) -> Option<u64> {
     if target.provider.is_empty() || target.model.is_empty() {
         return None;
     }
     for container in ["providers", "provider"] {
-        if let Some(ctx) = opencode[container][&target.provider]["models"][&target.model]["limit"]["context"]
-            .as_u64()
-            .filter(|n| *n > 0)
-        {
+        if let Some(ctx) = workers_core::json_compat::js_positive_safe_int(
+            &opencode[container][&target.provider]["models"][&target.model]["limit"]["context"],
+        ) {
             return Some(ctx);
         }
     }
-    catalog
+    if let Some(ctx) = catalog
         .iter()
         .find(|m| m.provider.eq_ignore_ascii_case(&target.provider) && m.id.eq_ignore_ascii_case(&target.model))
         .and_then(|m| m.context)
+    {
+        return Some(ctx);
+    }
+    let key = format!("{}/{}", target.provider, target.model).to_ascii_lowercase();
+    known_limits.get(&key).copied()
 }
 
 pub fn resolve_worker_context(
@@ -187,14 +218,19 @@ pub fn resolve_worker_context(
         Some(WorkerRuns::OpenCode) => {
             let agent = text(&worker["agent"]);
             let mut target = if model.is_empty() {
-                ModelRef::parse(&opencode["agents"][agent]["model"])
+                let plural = ModelRef::parse(&opencode["agents"][agent]["model"]);
+                if !plural.base().is_empty() {
+                    plural
+                } else {
+                    ModelRef::parse(&opencode["agent"][agent]["model"])
+                }
             } else {
                 ModelRef::parse(&json!(model))
             };
             if target.base().is_empty() {
                 target = default_model(opencode);
             }
-            let window = opencode_model_window(opencode, catalog, &target);
+            let window = opencode_model_window(opencode, catalog, &codex.opencode_model_limits, &target);
             if worker_service(workers_file) == WorkerService::Personal {
                 return WorkerContextInfo {
                     window,
@@ -231,7 +267,11 @@ mod tests {
         let mut windows = BTreeMap::new();
         windows.insert("gpt-6.2-sol".into(), 500_000);
         windows.insert("gpt-6.3-astra".into(), 272_000);
-        CodexContextCatalog { windows, default_model: Some("gpt-6.2-sol".into()) }
+        CodexContextCatalog {
+            windows,
+            default_model: Some("gpt-6.2-sol".into()),
+            opencode_model_limits: BTreeMap::new(),
+        }
     }
 
     #[test]
@@ -308,5 +348,21 @@ mod tests {
         let no_cap = json!({ "workers": {} });
         let agy_nocap = resolve_worker_context(&opencode, &no_cap, &json!({"runs":"antigravity"}), &catalog, &codex);
         assert_eq!(agy_nocap.list_label(), "unknown");
+    }
+
+    #[test]
+    fn opencode_context_preview_supports_singular_agent_and_known_model_limits() {
+        let opencode = json!({
+            "agent": {
+                "solo": { "model": "vendor/big-model" }
+            }
+        });
+        let mut codex = sample_codex();
+        codex.opencode_model_limits.insert("vendor/big-model".into(), 500_000);
+        let workers = json!({ "maxContext": 250_000, "workers": {} });
+        let info = resolve_worker_context(&opencode, &workers, &json!({"runs":"opencode","agent":"solo"}), &[], &codex);
+        assert_eq!(info.window, Some(500_000));
+        assert_eq!(info.effective_cap, Some(250_000));
+        assert_eq!(info.list_label(), "500k → 250k");
     }
 }

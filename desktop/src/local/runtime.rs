@@ -1,4 +1,4 @@
-use super::paths::{registered_server, LocalPaths};
+use super::paths::{registered_server, LocalPaths, BRIDGE_BIN};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -205,15 +205,14 @@ pub struct BridgeStatus {
     pub git_checkout: bool,
     pub claude_code: bool,
     pub claude_desktop: bool,
+    pub accounts: Result<(usize, usize), String>,
     pub prerequisites: Result<Vec<super::PrerequisiteStatus>, String>,
     pub unmigrated: Option<PathBuf>,
 }
 
 impl BridgeStatus {
     pub fn setup_label(&self) -> &'static str {
-        if self.unmigrated.is_some() {
-            "Migrate earlier installation"
-        } else if !self.installed {
+        if !self.installed {
             "Install bridge"
         } else {
             "Run bundled setup"
@@ -221,60 +220,103 @@ impl BridgeStatus {
     }
 }
 
-fn server_version(text: &str) -> Option<String> {
-    if let Some((_, version)) = text.split_once("const VERSION = \"") {
-        return Some(version.split_once('"')?.0.to_string());
-    }
-    let rest = &text[text.find("serverInfo:")?..];
-    let from = rest.find("version: \"")? + 10;
-    let len = rest[from..].find('"')?;
-    Some(rest[from..from + len].to_string())
-}
+pub const BUNDLED_BRIDGE_VERSION: &str = env!("WORKERS_BRIDGE_VERSION");
 
-fn on_path(name: &str) -> bool {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| exts.iter().any(|e| dir.join(format!("{name}{e}")).is_file()))
-        })
-        .unwrap_or(false)
-}
-
-fn node_program() -> Option<PathBuf> {
-    if on_path("node") {
-        return Some(PathBuf::from("node"));
-    }
-    // A running copy of the app can still have the PATH from before Node was installed.
-    #[cfg(windows)]
-    for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-        if let Some(path) = env::var_os(key).map(|dir| PathBuf::from(dir).join("nodejs/node.exe")) {
-            if path.is_file() {
-                return Some(path);
-            }
+fn parse_bridge_version(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let token = token.trim_start_matches('v');
+        let mut parts = token.split('.');
+        let major = parts.next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let minor = parts.next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let patch = parts.next().filter(|p| {
+            let head = p.split(['-', '+']).next().unwrap_or("");
+            !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())
+        });
+        if major.is_some() && minor.is_some() && patch.is_some() {
+            return Some(token.to_string());
         }
     }
     None
 }
 
-/// Reads the installed bridge and registrations from disk.
-pub fn bridge_status(paths: &LocalPaths) -> BridgeStatus {
-    let default = paths.home().join(".claude/mcp-servers/workers/server.mjs");
+fn bridge_exe_version(exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                return parse_bridge_version(&String::from_utf8_lossy(&output.stdout));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn bundled_bridge_exe() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?.with_file_name("bridge").join(BRIDGE_BIN);
+    exe.is_file().then_some(exe)
+}
+
+fn bridge_status_with(
+    paths: &LocalPaths,
+    bundled_exe: Option<PathBuf>,
+    prerequisites: Result<Vec<super::PrerequisiteStatus>, String>,
+) -> BridgeStatus {
+    let default = bundled_exe.unwrap_or_else(|| paths.default_bridge_exe());
     let code = registered_server(&paths.claude_code_config).filter(|path| path.is_file());
     let desktop = registered_server(&paths.claude_desktop_config).filter(|path| path.is_file());
     let server = code.as_ref().or(desktop.as_ref()).unwrap_or(&default);
-    let text = fs::read_to_string(server).ok();
+    let accounts = workers_core::registration::targets(paths.home(), paths.workers.clone(), Some(paths.claude_desktop_config.clone()))
+        .map(|files| {
+            let mut total = 0;
+            let mut ready = 0;
+            for file in files {
+                if file == paths.claude_desktop_config { continue; }
+                total += 1;
+                if registered_server(&file).is_some_and(|exe| exe.is_file() && workers_core::registration::same_path(&exe, server)) {
+                    ready += 1;
+                }
+            }
+            (ready, total)
+        });
+    let installed = server.is_absolute() && server.is_file();
+    let version = installed.then(|| bridge_exe_version(server)).flatten();
     let dir = server.parent().unwrap_or_else(|| Path::new("")).to_owned();
     BridgeStatus {
         git_checkout: dir.join(".git").exists(),
         dir,
-        installed: text.is_some(),
-        version: text.as_deref().and_then(server_version),
-        bundled_version: server_version(include_str!("../../../server.mjs")),
+        installed,
+        version,
+        bundled_version: Some(BUNDLED_BRIDGE_VERSION.to_string()),
         claude_code: code.is_some(),
-        claude_desktop: desktop.is_some(),
-        prerequisites: super::prerequisites::prerequisite_status(),
+        claude_desktop: desktop.as_ref().is_some_and(|exe| workers_core::registration::same_path(exe, server)),
+        accounts,
+        prerequisites,
         unmigrated: paths.unmigrated(),
     }
+}
+
+/// Reads the installed bridge and registrations from disk.
+pub fn bridge_status(paths: &LocalPaths) -> BridgeStatus {
+    bridge_status_with(paths, bundled_bridge_exe(), super::prerequisites::prerequisite_status())
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,17 +345,41 @@ pub enum WorkerAuthAction {
     Logout,
 }
 
-fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
-    paths.check_migrated()?;
-    let script = env::var_os("STUDIO_WORKER_AUTH_HELPER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths.current_bridge_server().with_file_name("bridge-auth.mjs"));
-    if !script.is_absolute() || !script.is_file() {
-        return Err("Install bridge 3.4.0 or newer to manage worker sign-ins.".into());
+fn bridge_executable(
+    paths: &LocalPaths,
+    bundled: Option<PathBuf>,
+    explicit: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = explicit.filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(explicit);
+        return (path.is_absolute() && path.is_file())
+            .then_some(path)
+            .ok_or_else(|| "WORKERS_BRIDGE_BIN must be the absolute path to an existing workers-bridge binary.".into());
     }
-    let mut cmd = Command::new(node_program().ok_or("Install Node.js to manage worker sign-ins.")?);
-    cmd.arg(script);
-    cmd.env("OPENCODE_EXE", opencode_executable(paths)?);
+    let candidates = [
+        registered_server(&paths.claude_code_config),
+        registered_server(&paths.claude_desktop_config),
+        bundled,
+        Some(paths.default_bridge_exe()),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_absolute() && p.is_file())
+        .ok_or_else(|| "Install the Claude Workers bridge to manage worker sign-ins.".into())
+}
+
+fn worker_helper_with(
+    paths: &LocalPaths,
+    bundled: Option<PathBuf>,
+    explicit: Option<&OsStr>,
+    opencode: PathBuf,
+) -> Result<Command, String> {
+    super::paths::check_migrated(paths)?;
+    let exe = bridge_executable(paths, bundled, explicit)?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("auth");
+    cmd.env("OPENCODE_EXE", opencode);
     match fs::read(paths.settings_dir.join("job-service.json")) {
         Ok(bytes) => {
             for (key, path) in profile_paths(&bytes)? {
@@ -324,6 +390,15 @@ fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
         Err(_) => return Err(profile_error()),
     }
     Ok(cmd)
+}
+
+fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
+    worker_helper_with(
+        paths,
+        bundled_bridge_exe(),
+        env::var_os("WORKERS_BRIDGE_BIN").as_deref(),
+        opencode_executable(paths)?,
+    )
 }
 
 fn profile_error() -> String {
@@ -345,14 +420,16 @@ fn profile_paths(bytes: &[u8]) -> Result<[(&'static str, PathBuf); 3], String> {
     ])
 }
 
-/// Calls the helper for the providers used by the saved workers.
+/// Calls `workers-bridge auth status` for the providers used by the saved workers.
 pub fn worker_auth_status(paths: &LocalPaths) -> Result<WorkerAuthStatus, String> {
-    let out = worker_helper(paths)?
-        .arg("status")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| "Could not start the worker sign-in helper.")?;
+    let mut cmd = worker_helper(paths)?;
+    cmd.arg("status").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().map_err(|_| "Could not start the worker sign-in helper.")?;
     if !out.status.success() {
         return Err("Could not read worker sign-ins. Check the bridge installation.".into());
     }
@@ -371,18 +448,19 @@ pub fn submit_worker_key<T>(
     send(provider, Zeroizing::new(std::mem::take(input)))
 }
 
-/// Enters a key through the trusted bridge helper's stdin.
+/// Enters a key through `workers-bridge auth key <provider>` on stdin.
 pub fn worker_auth_key(paths: &LocalPaths, provider: &str, key: Zeroizing<String>) -> Result<(), String> {
     if !super::workers::valid_worker_name(provider) || key.is_empty() || key.len() > 65536 {
         return Err("Invalid provider or key.".into());
     }
-    let mut child = worker_helper(paths)?
-        .args(["key", provider])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "Could not start worker key entry.")?;
+    let mut cmd = worker_helper(paths)?;
+    cmd.args(["key", provider]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().map_err(|_| "Could not start worker key entry.")?;
     let sent = child.stdin.take().expect("piped stdin").write_all(key.as_bytes());
     drop(key);
     if !child.wait().is_ok_and(|s| s.success()) || sent.is_err() {
@@ -391,7 +469,7 @@ pub fn worker_auth_key(paths: &LocalPaths, provider: &str, key: Zeroizing<String
     Ok(())
 }
 
-/// Opens a terminal for interactive sign-in or sign-out.
+/// Opens a terminal for interactive sign-in or sign-out via `workers-bridge auth`.
 pub fn worker_auth_terminal(paths: &LocalPaths, action: WorkerAuthAction, provider: &str) -> Result<(), String> {
     if !super::workers::valid_worker_name(provider) {
         return Err("Invalid worker sign-in action.".into());
@@ -401,7 +479,7 @@ pub fn worker_auth_terminal(paths: &LocalPaths, action: WorkerAuthAction, provid
         WorkerAuthAction::Logout => "logout",
     };
     let cmd = worker_helper(paths)?;
-    let script = cmd.get_args().next().expect("helper script");
+    let exe = cmd.get_program();
     #[cfg(windows)]
     {
         let mut ps = Command::new("powershell");
@@ -410,15 +488,24 @@ pub fn worker_auth_terminal(paths: &LocalPaths, action: WorkerAuthAction, provid
                 ps.env(name, value);
             }
         }
-        ps.env("STUDIO_AUTH_HELPER", script).env("STUDIO_AUTH_ACTION", action).env("STUDIO_AUTH_PROVIDER", provider)
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference='Stop'; Start-Process node -ArgumentList @(([char]34 + $env:STUDIO_AUTH_HELPER + [char]34), $env:STUDIO_AUTH_ACTION, $env:STUDIO_AUTH_PROVIDER)"])
-            .status().map_err(|_| "Could not open a worker sign-in terminal.")?
-            .success().then_some(()).ok_or_else(|| "Could not open a worker sign-in terminal.".into())
+        ps.env("STUDIO_BRIDGE_EXE", exe)
+            .env("STUDIO_AUTH_ACTION", action)
+            .env("STUDIO_AUTH_PROVIDER", provider)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:STUDIO_BRIDGE_EXE -ArgumentList @('auth', $env:STUDIO_AUTH_ACTION, $env:STUDIO_AUTH_PROVIDER)",
+            ])
+            .status()
+            .map_err(|_| "Could not open a worker sign-in terminal.")?
+            .success()
+            .then_some(())
+            .ok_or_else(|| "Could not open a worker sign-in terminal.".into())
     }
     #[cfg(not(windows))]
     {
-        Err(format!("In a terminal run: node \"{}\" {action} {provider}", Path::new(script).display()))
+        Err(format!("In a terminal run: \"{}\" auth {action} {provider}", Path::new(exe).display()))
     }
 }
 
@@ -576,5 +663,120 @@ mod tests {
         for invalid in [relative_exe, absolute.clone(), absolute.join("missing.exe")] {
             assert!(find(Some(invalid.as_os_str())).unwrap_err().contains("OPENCODE_EXE must be the absolute path"));
         }
+    }
+
+    #[test]
+    fn bridge_version_parser_extracts_semver_and_rejects_noise() {
+        assert_eq!(parse_bridge_version("workers-bridge 4.5.1\n").as_deref(), Some("4.5.1"));
+        assert_eq!(parse_bridge_version("v4.6.0-rc.1").as_deref(), Some("4.6.0-rc.1"));
+        assert_eq!(parse_bridge_version("no version here"), None);
+        assert_eq!(parse_bridge_version("1.2"), None);
+        assert!(!BUNDLED_BRIDGE_VERSION.is_empty());
+        assert!(parse_bridge_version(BUNDLED_BRIDGE_VERSION).is_some());
+    }
+
+    #[test]
+    fn bridge_status_and_auth_helper_discover_rust_bridge_without_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundled_dir = dir.path().join("app").join("bridge");
+        let reg_dir = dir.path().join("registered");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&reg_dir).unwrap();
+
+        let bundled_exe = bundled_dir.join(BRIDGE_BIN);
+        let reg_exe = reg_dir.join(BRIDGE_BIN);
+        fs::write(&bundled_exe, b"stub").unwrap();
+        fs::write(&reg_exe, b"stub").unwrap();
+
+        let paths = LocalPaths::for_home(&home, &home);
+
+        // Legacy Node registration is ignored; status falls back to the bundled Rust bridge.
+        fs::write(
+            &paths.claude_code_config,
+            serde_json::json!({
+                "mcpServers": {
+                    "workers": { "command": "node", "args": [home.join("server.mjs")] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let legacy_status = bridge_status_with(&paths, Some(bundled_exe.clone()), Ok(Vec::new()));
+        assert!(legacy_status.installed);
+        assert!(!legacy_status.claude_code);
+        assert!(!legacy_status.claude_desktop);
+        assert_eq!(legacy_status.dir, bundled_dir);
+        assert_eq!(legacy_status.bundled_version.as_deref(), Some(BUNDLED_BRIDGE_VERSION));
+
+        // Registered Rust bridge takes precedence over bundled copy.
+        fs::write(
+            &paths.claude_code_config,
+            serde_json::json!({
+                "mcpServers": {
+                    "workers": { "type": "stdio", "command": reg_exe, "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let status = bridge_status_with(&paths, Some(bundled_exe.clone()), Ok(Vec::new()));
+        assert!(status.installed);
+        assert!(status.claude_code);
+        assert!(!status.claude_desktop);
+        assert_eq!(status.dir, reg_dir);
+        assert_eq!(status.accounts, Ok((1, 1)));
+        let second = home.join("secondary");
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        fs::write(&paths.workers, serde_json::json!({"claudeAccounts":[second]}).to_string()).unwrap();
+        assert_eq!(bridge_status_with(&paths, Some(bundled_exe.clone()), Ok(vec![])).accounts, Ok((1, 2)));
+
+        // worker_helper_with invokes workers-bridge auth directly (never node) with profile paths.
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        let source_cfg = dir.path().join("personal-oc");
+        let worker_cfg = dir.path().join("worker-oc");
+        let workers_file = paths.settings_dir.join("workers.json");
+        fs::write(
+            paths.settings_dir.join("job-service.json"),
+            serde_json::json!({
+                "version": 1,
+                "sourceConfig": source_cfg,
+                "env": { "OPENCODE_CONFIG_DIR": worker_cfg },
+                "workers": workers_file,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fake_oc = dir.path().join("opencode");
+        let cmd = worker_helper_with(&paths, Some(bundled_exe.clone()), None, fake_oc.clone()).unwrap();
+        assert_eq!(cmd.get_program(), reg_exe.as_os_str());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![OsStr::new("auth")]);
+        assert!(cmd.get_envs().any(|(k, v)| k == "OPENCODE_EXE" && v == Some(fake_oc.as_os_str())));
+        assert!(cmd.get_envs().any(|(k, v)| k == "WORKERS_FILE" && v == Some(workers_file.as_os_str())));
+
+        // Explicit WORKERS_BRIDGE_BIN override wins and rejects missing/relative paths.
+        let cmd_override =
+            worker_helper_with(&paths, None, Some(bundled_exe.as_os_str()), fake_oc.clone()).unwrap();
+        assert_eq!(cmd_override.get_program(), bundled_exe.as_os_str());
+        assert!(bridge_executable(&paths, None, Some(OsStr::new("relative-bridge"))).is_err());
+
+        // Executable version probe reads `workers-bridge X.Y.Z` without Node.
+        #[cfg(windows)]
+        let version_probe = {
+            let p = dir.path().join("probe-bridge.cmd");
+            fs::write(&p, "@echo off\r\nif \"%~1\"==\"--version\" echo workers-bridge 4.5.1\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let version_probe = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("probe-bridge.sh");
+            fs::write(&p, "#!/bin/sh\necho workers-bridge 4.5.1\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        assert_eq!(bridge_exe_version(&version_probe).as_deref(), Some("4.5.1"));
     }
 }

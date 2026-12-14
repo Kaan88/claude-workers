@@ -224,7 +224,7 @@ pub fn parse_catalog(json: &str) -> Result<Vec<CatalogModel>, String> {
                     .flatten()
                     .filter_map(|v| v["id"].as_str().map(str::to_owned))
                     .collect(),
-                context: m["limit"]["context"].as_u64().filter(|n| *n > 0),
+                context: workers_core::json_compat::js_positive_safe_int(&m["limit"]["context"]),
                 free: is_free_model(m),
                 local: is_local_url(text(&m["settings"]["baseURL"])),
             })

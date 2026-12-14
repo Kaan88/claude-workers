@@ -2,7 +2,7 @@
 name = "model-gateway-desktop"
 description = "The Windows app for Claude Workers"
 # The installer takes its version from here (packaging/inno/build.ps1).
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -22,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 # The panel's core (src/panel of the server's crate): every screen's data and every change.
 model-gateway = { path = "../gateway" }
+workers-core = { path = "../crates/workers-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
@@ -32,7 +33,6 @@ url = "2"
 zeroize = "1"
 tempfile = "3"
 jsonschema = { version = "0.46", default-features = false }
-jsonc-parser = { version = "0.32", features = ["cst", "serde"] }
 opencode-cli = { git = "https://github.com/Kaan88/claude-switch.git", rev = "9a08478effc9ecfb38abd1b4b1ef6a6d5a1f49df" }
 
 # The window, its widgets and painter: the owner's toolkit, pinned by commit, with the window host

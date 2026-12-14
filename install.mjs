@@ -10,12 +10,22 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { claudeJsonOf, migrate, SERVER } from "./migrate.mjs";
 
+const wantRust = process.argv.includes("--rust");
+const wantNode = process.argv.includes("--node");
+if (wantRust && wantNode) {
+  throw new Error("Pass either --rust or --node, not both.");
+}
+const useRust = wantRust || (!wantNode && process.env.WORKERS_USE_RUST === "1");
 const bridgeDirFlag = process.argv.indexOf("--bridge-dir", 2);
 const bridgeDir = bridgeDirFlag === -1 ? "" : process.argv[bridgeDirFlag + 1];
 if (bridgeDirFlag !== -1 && (!bridgeDir || !isAbsolute(bridgeDir) || !existsSync(join(bridgeDir, "server.mjs")))) {
   throw new Error("--bridge-dir must name an absolute directory containing server.mjs");
 }
 const here = bridgeDir || dirname(fileURLToPath(import.meta.url));
+const rustBinName = process.platform === "win32" ? "workers-bridge.exe" : "workers-bridge";
+if (useRust && !existsSync(join(here, rustBinName))) {
+  throw new Error(`Rust bridge binary not found at ${join(here, rustBinName)}. Build it with: cargo build --manifest-path bridge/Cargo.toml --release`);
+}
 const node = process.execPath;
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const ok = (m) => console.log(`ok    ${m}`);
@@ -108,7 +118,7 @@ const desktop =
     : process.platform === "darwin"
       ? join(homedir(), "Library", "Application Support", "Claude", "claude_desktop_config.json")
       : join(homedir(), ".config", "Claude", "claude_desktop_config.json");
-const done = await migrate({ home: homedir(), tmp: tmpdir(), here, node, desktop, env: serverEnv, force: process.env.WORKERS_MIGRATE_FORCE === "1", stamp });
+const done = await migrate({ home: homedir(), tmp: tmpdir(), here, node, rust: useRust, desktop, env: serverEnv, force: process.env.WORKERS_MIGRATE_FORCE === "1", stamp });
 if (done.refused) {
   console.log("\nNothing was changed: the installation from before 4.0.0 is in use.");
   for (const reason of done.refused) console.log(`  ${reason}`);
@@ -119,6 +129,7 @@ if (done.refused) {
   process.exit(1);
 }
 const server = done.server;
+const target = useRust ? join(dirname(server), rustBinName) : server;
 for (const file of done.registered) ok(`"${SERVER}" is registered in ${file}`);
 // Claude Code has not made its configuration file yet: its own command makes it. Without a shell where there is
 // a choice: a folder name with a quote, a dollar sign or a backtick in it would otherwise be read by the shell.
@@ -135,10 +146,11 @@ if (!done.registered.includes(claudeJsonOf(join(homedir(), ".claude"), join(home
       : execFileSync("claude", args, { stdio });
   try {
     const envArgs = Object.entries(serverEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
-    claudeCli(["mcp", "add", "--scope", "user", ...envArgs, SERVER, "--", node, server], "inherit");
+    const mcpArgs = useRust ? [target] : [node, server];
+    claudeCli(["mcp", "add", "--scope", "user", ...envArgs, SERVER, "--", ...mcpArgs], "inherit");
     ok(`Claude Code: ${SERVER} registered (user scope)`);
   } catch {
-    warn(`Claude Code CLI not found or failed; run: claude mcp add --scope user ${SERVER} -- node ${server}`);
+    warn(`Claude Code CLI not found or failed; run: claude mcp add --scope user ${SERVER} -- ${useRust ? target : `node ${server}`}`);
     if (bridgeDir) process.exit(1);
   }
 }
