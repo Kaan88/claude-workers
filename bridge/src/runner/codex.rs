@@ -1869,24 +1869,27 @@ pub async fn run_codex(
             rpc.fail_all("Codex app-server closed the connection.")
                 .await;
 
-            // Kill app-server tree and any captured descendants via verified handles / Job Object.
-            let mut tree_killed = {
-                let st = state.lock().await;
-                st.jobs
-                    .get(&job_id)
-                    .is_some_and(|j| kill_job_tree(&j.state))
-            };
+            // Prefer the assigned Windows Job Object as the primary termination mechanism (no tree
+            // walk when assignment succeeded and TerminateJobObject succeeds).
             let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-            tree_killed |= job_killed;
-            if !tree_killed && child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill().await;
-            }
-            if let CodexTreeState::Captured(ref descendants) = codex_tree {
-                for rec in descendants {
-                    if kill_verified_tree(rec.pid, &rec.birth) {
-                        tree_killed = true;
+            let mut tree_killed = job_killed;
+            if !job_killed {
+                tree_killed = {
+                    let st = state.lock().await;
+                    st.jobs
+                        .get(&job_id)
+                        .is_some_and(|j| kill_job_tree(&j.state))
+                };
+                if let CodexTreeState::Captured(ref descendants) = codex_tree {
+                    for rec in descendants {
+                        if kill_verified_tree(rec.pid, &rec.birth) {
+                            tree_killed = true;
+                        }
                     }
                 }
+            }
+            if !tree_killed && child.try_wait().ok().flatten().is_none() {
+                let _ = child.start_kill();
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 
@@ -1921,20 +1924,25 @@ pub async fn run_codex(
             {
                 codex_tree = capture_tree(child_pid, child_birth.as_deref());
             }
-            let tree_killed = {
-                let st = state.lock().await;
-                st.jobs
-                    .get(&job_id)
-                    .is_some_and(|j| kill_job_tree(&j.state))
-            };
             let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-            if !tree_killed && !job_killed && child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill().await;
-            }
-            if let CodexTreeState::Captured(ref descendants) = codex_tree {
-                for rec in descendants {
-                    kill_verified_tree(rec.pid, &rec.birth);
+            let mut tree_killed = job_killed;
+            if !job_killed {
+                tree_killed = {
+                    let st = state.lock().await;
+                    st.jobs
+                        .get(&job_id)
+                        .is_some_and(|j| kill_job_tree(&j.state))
+                };
+                if let CodexTreeState::Captured(ref descendants) = codex_tree {
+                    for rec in descendants {
+                        if kill_verified_tree(rec.pid, &rec.birth) {
+                            tree_killed = true;
+                        }
+                    }
                 }
+            }
+            if !tree_killed && child.try_wait().ok().flatten().is_none() {
+                let _ = child.start_kill();
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }

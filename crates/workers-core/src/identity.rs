@@ -241,6 +241,131 @@ pub struct ProcessRecord {
     pub birth: String,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct ProcessSnapEntry {
+    pid: u32,
+    ppid: u32,
+    /// .NET ticks (FILETIME 100ns ticks + 504_911_232_000_000_000), or 0 if unavailable.
+    birth_ticks: u64,
+}
+
+/// Captures an atomic kernel snapshot of all processes (PID, PPID, creation time) via
+/// `NtQuerySystemInformation(SystemProcessInformation)`.
+/// Because parent-child links and creation times are captured together in one snapshot pass,
+/// callers can prove that a later `OpenProcess` handle refers to the exact same process
+/// incarnation observed in the snapshot.
+#[cfg(windows)]
+fn snapshot_processes() -> Option<Vec<ProcessSnapEntry>> {
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const DOTNET_EPOCH_OFFSET: u64 = 504_911_232_000_000_000;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct SystemProcessInformation {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    // Use Vec<u64> to guarantee 8-byte alignment for SYSTEM_PROCESS_INFORMATION.
+    let mut words = 32_768usize; // 256 KiB initial buffer
+    let mut buf: Vec<u64> = vec![0u64; words];
+    let mut ret_len: u32 = 0;
+
+    for _ in 0..8 {
+        let byte_len = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        // SAFETY: `buf` is valid for `byte_len` bytes and 8-byte aligned; `ret_len` is valid.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                byte_len,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 {
+            let valid_bytes = if ret_len > 0 && (ret_len as usize) <= byte_len as usize {
+                ret_len as usize
+            } else {
+                byte_len as usize
+            };
+            let base = buf.as_ptr().cast::<u8>();
+            let min_size = std::mem::size_of::<SystemProcessInformation>();
+            let mut entries = Vec::new();
+            let mut offset = 0usize;
+            while offset + min_size <= valid_bytes {
+                // SAFETY: `offset + min_size <= valid_bytes`, and `NtQuerySystemInformation`
+                // aligns entries within the 8-byte aligned buffer; `read_unaligned` is safe even
+                // if an offset is only 4-byte aligned.
+                let info =
+                    unsafe { base.add(offset).cast::<SystemProcessInformation>().read_unaligned() };
+                let pid = u32::try_from(info.unique_process_id).unwrap_or(0);
+                let ppid = u32::try_from(info.inherited_from_unique_process_id).unwrap_or(0);
+                let birth_ticks = if info.create_time > 0 {
+                    (info.create_time as u64)
+                        .checked_add(DOTNET_EPOCH_OFFSET)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                entries.push(ProcessSnapEntry {
+                    pid,
+                    ppid,
+                    birth_ticks,
+                });
+                if info.next_entry_offset == 0 {
+                    break;
+                }
+                let Some(next) = offset.checked_add(info.next_entry_offset as usize) else {
+                    break;
+                };
+                offset = next;
+            }
+            return Some(entries);
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        let needed_bytes = (ret_len as usize)
+            .saturating_add(65_536)
+            .max(buf.len() * std::mem::size_of::<u64>() * 2);
+        words = needed_bytes.div_ceil(std::mem::size_of::<u64>());
+        if words > 8 * 1024 * 1024 {
+            return None;
+        }
+        buf.resize(words, 0);
+    }
+    None
+}
+
 /// Captures verified descendants of `(root_pid, root_birth)` before an interrupt lets its root exit.
 /// Returns `None` if the root is missing or its birth stamp does not match; returns `Some(vec![])`
 /// when the root is present with no descendants.
@@ -248,71 +373,40 @@ pub struct ProcessRecord {
 #[cfg(windows)]
 pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<ProcessRecord>> {
     use std::collections::{HashMap, HashSet};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        },
-    };
     if root_pid == 0 || root_birth.is_empty() {
         return None;
     }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut exists = HashSet::new();
-    // SAFETY: Snapshot handle is checked and closed; entry.dwSize is initialized.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                exists.insert(entry.th32ProcessID);
-                children
-                    .entry(entry.th32ParentProcessID)
-                    .or_default()
-                    .push(entry.th32ProcessID);
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-    if !exists.contains(&root_pid) {
+    let entries = snapshot_processes()?;
+    let root_ticks = entries.iter().find(|e| e.pid == root_pid)?.birth_ticks;
+    if root_ticks == 0 {
         return None;
     }
-    let actual_root_birth = process_birth(root_pid).ok()??;
-    if !same_birth(&actual_root_birth, root_birth) {
+    let root_actual = root_ticks.to_string();
+    if !same_birth(&root_actual, root_birth) {
         return None;
     }
-    let parse_ticks = |b: &str| -> u64 { b.trim_start_matches('~').parse::<u64>().unwrap_or(0) };
-    let root_ticks = parse_ticks(&actual_root_birth);
+    let mut children: HashMap<u32, Vec<ProcessSnapEntry>> = HashMap::new();
+    for entry in entries {
+        if entry.pid != 0 {
+            children.entry(entry.ppid).or_default().push(entry);
+        }
+    }
 
-    let mut queue: Vec<(u32, String, u64)> = vec![(root_pid, actual_root_birth, root_ticks)];
+    let mut queue: Vec<(u32, u64)> = vec![(root_pid, root_ticks)];
     let mut seen: HashSet<u32> = HashSet::new();
     seen.insert(root_pid);
     let mut idx = 0;
     while idx < queue.len() {
-        let (parent_pid, _, parent_ticks) = queue[idx].clone();
+        let (parent_pid, parent_ticks) = queue[idx];
         idx += 1;
         if let Some(kids) = children.get(&parent_pid) {
-            for &kid in kids {
-                if seen.contains(&kid) {
+            for kid in kids {
+                if seen.contains(&kid.pid) || kid.birth_ticks == 0 || kid.birth_ticks < parent_ticks
+                {
                     continue;
                 }
-                let Ok(Some(kid_birth)) = process_birth(kid) else {
-                    continue;
-                };
-                let kid_ticks = parse_ticks(&kid_birth);
-                if kid_ticks < parent_ticks {
-                    continue;
-                }
-                seen.insert(kid);
-                queue.push((kid, kid_birth, kid_ticks));
+                seen.insert(kid.pid);
+                queue.push((kid.pid, kid.birth_ticks));
             }
         }
     }
@@ -320,7 +414,10 @@ pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<Proces
         queue
             .into_iter()
             .skip(1)
-            .map(|(pid, birth, _)| ProcessRecord { pid, birth })
+            .map(|(pid, ticks)| ProcessRecord {
+                pid,
+                birth: ticks.to_string(),
+            })
             .collect(),
     )
 }
@@ -401,25 +498,21 @@ pub fn process_descendants(_root_pid: u32, _root_birth: &str) -> Option<Vec<Proc
 }
 
 /// Terminates `(root_pid, root_birth)` and its verified descendants.
-/// On Windows, opens and retains every process handle from creation-time verification through
-/// `TerminateProcess` so PID reuse cannot redirect termination to an unrelated process, and
-/// rejects descendants whose creation time precedes their verified parent's creation time.
-/// Returns `false` (and terminates nothing) when the root cannot be verified.
+/// On Windows, captures an atomic `NtQuerySystemInformation(SystemProcessInformation)` snapshot
+/// containing both parent-child links and creation times, opens and retains each process handle,
+/// and refuses to terminate any descendant whose handle creation time does not match the exact
+/// creation time captured in that snapshot pass (preventing snapshot-to-handle PID-reuse races).
+/// Checks `TerminateProcess` results and returns `false` if the root cannot be verified or fails
+/// to terminate while still alive.
 #[cfg(windows)]
 pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
     use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Storage::FileSystem::SYNCHRONIZE,
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{
-                GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-            },
+        System::Threading::{
+            GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         },
     };
 
@@ -476,63 +569,63 @@ pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
         return false;
     }
 
-    // Snapshot parent -> children links.
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    // SAFETY: Snapshot handle is checked and closed; entry.dwSize is initialized.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap != INVALID_HANDLE_VALUE {
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    children
-                        .entry(entry.th32ParentProcessID)
-                        .or_default()
-                        .push(entry.th32ProcessID);
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
+    // Collect verified descendant handles from a single atomic kernel snapshot containing
+    // both parent-child links and creation times. If the snapshot is unavailable or the root
+    // does not match in the snapshot, decline all descendants and terminate only the verified root.
+    let mut verified: Vec<(u32, u64, OwnedHandle)> = vec![(root_pid, root_ticks, root_handle)];
+    if let Some(entries) = snapshot_processes() {
+        let root_in_snap = entries
+            .iter()
+            .any(|e| e.pid == root_pid && e.birth_ticks == root_ticks);
+        if root_in_snap {
+            let mut children: HashMap<u32, Vec<ProcessSnapEntry>> = HashMap::new();
+            for entry in entries {
+                if entry.pid != 0 {
+                    children.entry(entry.ppid).or_default().push(entry);
+                }
+            }
+            let mut seen: HashSet<u32> = HashSet::new();
+            seen.insert(root_pid);
+            let mut i = 0;
+            while i < verified.len() {
+                let parent_pid = verified[i].0;
+                let parent_ticks = verified[i].1;
+                i += 1;
+                if let Some(kids) = children.get(&parent_pid) {
+                    for kid in kids {
+                        if kid.birth_ticks == 0
+                            || kid.birth_ticks < parent_ticks
+                            || !seen.insert(kid.pid)
+                        {
+                            continue;
+                        }
+                        let Some((kid_handle, handle_ticks, _)) = open_verified(kid.pid) else {
+                            continue;
+                        };
+                        // Prove this handle is the exact process observed in the snapshot,
+                        // eliminating the snapshot-to-handle PID reuse race.
+                        if handle_ticks != kid.birth_ticks {
+                            continue;
+                        }
+                        verified.push((kid.pid, handle_ticks, kid_handle));
                     }
                 }
             }
-            CloseHandle(snap);
         }
     }
 
-    // Walk descendants, retaining a verified handle for every descendant born at or after its
-    // verified parent so neither stale parent PIDs nor PID reuse can hit unrelated processes.
-    let mut verified: Vec<(u32, u64, OwnedHandle)> = vec![(root_pid, root_ticks, root_handle)];
-    let mut seen: HashSet<u32> = HashSet::new();
-    seen.insert(root_pid);
-    let mut i = 0;
-    while i < verified.len() {
-        let parent_pid = verified[i].0;
-        let parent_ticks = verified[i].1;
-        i += 1;
-        if let Some(kids) = children.get(&parent_pid) {
-            for &kid in kids {
-                if !seen.insert(kid) {
-                    continue;
-                }
-                let Some((kid_handle, kid_ticks, _)) = open_verified(kid) else {
-                    continue;
-                };
-                if kid_ticks < parent_ticks {
-                    continue;
-                }
-                verified.push((kid, kid_ticks, kid_handle));
-            }
+    // Terminate leaves first, then parents, then root, checking every TerminateProcess result.
+    let mut root_killed = false;
+    for (idx, (_, _, handle)) in verified.iter().enumerate().rev() {
+        // SAFETY: Handle was opened with PROCESS_TERMINATE | SYNCHRONIZE and verified above.
+        let terminated = unsafe {
+            TerminateProcess(handle.0, 1) != 0 || WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0
+        };
+        if idx == 0 {
+            root_killed = terminated;
         }
     }
-
-    // Terminate leaves first, then parents, then root, using only the verified handles.
-    for (_, _, handle) in verified.iter().rev() {
-        // SAFETY: Handle was opened with PROCESS_TERMINATE and verified above.
-        unsafe {
-            TerminateProcess(handle.0, 1);
-        }
-    }
-    true
+    root_killed
 }
 
 #[cfg(not(windows))]
@@ -1093,6 +1186,19 @@ mod tests {
 
         let _ = sibling.kill();
         let _ = sibling.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_processes_matches_own_pid_and_birth_ticks() {
+        let me = std::process::id();
+        let birth = process_birth(me).expect("own birth io").expect("own birth some");
+        let entries = snapshot_processes().expect("atomic process snapshot");
+        let entry = entries
+            .iter()
+            .find(|e| e.pid == me)
+            .expect("snapshot contains current process");
+        assert_eq!(entry.birth_ticks.to_string(), birth);
     }
 
     #[cfg(windows)]

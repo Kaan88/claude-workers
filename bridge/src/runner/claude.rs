@@ -1230,15 +1230,19 @@ pub async fn run_claude(
         if let Some(handle) = stdin_task {
             handle.abort();
         }
-        let tree_killed = {
+        // Prefer the assigned Windows Job Object as the primary termination mechanism (no tree
+        // walk needed when assignment succeeded and TerminateJobObject succeeds).
+        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+        let tree_killed = if job_killed {
+            false
+        } else {
             let st = state.lock().await;
             st.jobs
                 .get(&job_id)
                 .is_some_and(|j| kill_job_tree(&j.state))
         };
-        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-        if !tree_killed && !job_killed {
-            let _ = child.kill().await;
+        if !job_killed && !tree_killed {
+            let _ = child.start_kill();
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         drop(log_file);
