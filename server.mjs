@@ -21,7 +21,7 @@ export { withoutMagic } from "./job-service.mjs";
 import { AGY_EFFORTS, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
 export { readWorker } from "./worker-config.mjs";
 import { createInterface } from "node:readline";
-import { homedir, tmpdir } from "node:os";
+import { freemem, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 const OPENCODE_EXE = profile.findOpencode();
@@ -355,7 +355,8 @@ const TOOL_IDLE_MS = envNumber("WORKERS_TOOL_IDLE_SECONDS", 45 * 60, 1) * 1000;
 // OpenCode's event stream reports a tool call only when it ends: a silent job is asked this often what it is doing.
 const PROBE_MS = Math.max(250, envNumber("WORKERS_OPENCODE_PROBE_MS", 30000));
 const MAX_TIMEOUT_MS = 4 * 60 * MIN;
-const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 10, 1)));
+const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 5, 1)));
+const MIN_FREE_MB = Math.floor(envNumber("WORKERS_MIN_FREE_MB", 2048, 0));
 // a reply keeps its head, its tail and the footer: below this there is no room for them
 const MAX_REPLY = Math.max(2000, envNumber("WORKERS_MAX_REPLY_CHARS", 20000, 1));
 const LAST_TEXT = 2000;
@@ -624,7 +625,37 @@ function inUse(pool) {
 }
 const localPool = (ref) => `local-${createHash("sha1").update(ref.toLowerCase()).digest("hex").slice(0, 12)}`;
 
-// Waits for a machine-wide slot (and a slot on its local model, if any), then runs fn.
+function freeMemoryBytes() {
+  const raw = process.env.TEST_FREE_MB;
+  if (raw !== undefined && raw !== "") {
+    let val = raw;
+    if (!Number.isFinite(Number(val))) {
+      try {
+        val = readFileSync(raw, "utf8").trim();
+      } catch {
+        return freemem();
+      }
+    }
+    const mb = Number(val);
+    if (Number.isFinite(mb) && mb >= 0) return mb * 1024 * 1024;
+  }
+  return freemem();
+}
+function formatMem(bytes) {
+  const mb = Math.max(0, bytes / (1024 * 1024));
+  if (mb < 1024) return `${Math.round(mb)} MB`;
+  const gb = mb / 1024;
+  const s = gb.toFixed(1);
+  return `${s.endsWith(".0") ? s.slice(0, -2) : s} GB`;
+}
+export function memoryWait({ freeBytes = freeMemoryBytes(), minFreeMb = MIN_FREE_MB, activeJobs = 0 } = {}) {
+  if (!(minFreeMb > 0) || activeJobs <= 0) return "";
+  const needBytes = minFreeMb * 1024 * 1024;
+  if (freeBytes >= needBytes) return "";
+  return `waiting for free memory (${formatMem(freeBytes)} free, needs ${formatMem(needBytes)})`;
+}
+
+// Waits for a machine-wide slot (and a slot on its local model, if any), and enough free memory when other jobs run, then runs fn.
 async function limited(job, local, fn) {
   let all = null, own = null;
   try {
@@ -636,20 +667,29 @@ async function limited(job, local, fn) {
         break;
       }
       own = local ? tryTake(local, LOCAL_CONCURRENT, job.state.id) : null;
-      const waitPool = local && !own ? local : "all";
+      let waitPool = local && !own ? local : "all";
+      let waitMemory = "";
       if (!local || own) {
         all = tryTake("all", MAX_CONCURRENT, job.state.id);
-        if (all) break;
+        if (all) {
+          waitMemory = memoryWait({ activeJobs: inUse("all") - 1 });
+          if (!waitMemory) break;
+          release(all);
+          all = null;
+          waitPool = "";
+        }
         release(own);
         own = null;
       }
-      if (job.state.waitPool !== waitPool) {
+      if (job.state.waitPool !== waitPool || (job.state.waitMemory || "") !== waitMemory) {
         job.state.waitPool = waitPool;
+        job.state.waitMemory = waitMemory;
         saveState(job.state);
       }
       await sleep(1000);
     }
     job.state.waitPool = "";
+    job.state.waitMemory = "";
     return await fn();
   } finally {
     release(all);
@@ -3298,7 +3338,7 @@ function sharedState(id, now) {
 
 function progress(s) {
   const now = Date.now();
-  const since = s.status === "queued" ? `queued${s.waitPool ? ` (${waitReason(s.waitPool)})` : ""}` : `running ${Math.round((now - (s.running || s.started)) / 1000)}s`;
+  const since = s.status === "queued" ? `queued${s.waitMemory ? ` (${s.waitMemory})` : s.waitPool ? ` (${waitReason(s.waitPool)})` : ""}` : `running ${Math.round((now - (s.running || s.started)) / 1000)}s`;
   const quiet = s.lastEvent ? `, last output ${Math.round((now - s.lastEvent) / 1000)}s ago` : "";
   const tool = s.lastTool ? `, last tool ${s.lastTool}` : "";
   const flight = s.inFlight ? `, in flight: ${s.inFlight.label} for ${secs(now - s.inFlight.since)}` : "";
@@ -3311,7 +3351,7 @@ function progress(s) {
 // The same in a few words, for the progress message of a waiting call.
 const progressShort = (s) => {
   const messages = messageProgress(s);
-  return `${s.id} ${s.status === "queued" ? "queued" : `running ${secs(Date.now() - (s.running || s.started))}`}${messages ? `, ${messages}` : ""}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}${s.profileNote ? `, ${s.profileNote}` : ""}`;
+  return `${s.id} ${s.status === "queued" ? `queued${s.waitMemory ? `, ${s.waitMemory}` : ""}` : `running ${secs(Date.now() - (s.running || s.started))}`}${messages ? `, ${messages}` : ""}${s.inFlight ? `, ${s.inFlight.label}` : s.lastTool ? `, last tool ${s.lastTool}` : ""}${s.files?.length ? `, ${s.files.length} file(s) edited` : ""}${s.profileNote ? `, ${s.profileNote}` : ""}`;
 };
 const NO_NOTICE = "Call `result` again to keep waiting (one call, no status message in between).";
 function progressOne(s) {
@@ -3356,6 +3396,7 @@ export function listLine(s, queued, now = Date.now()) {
   const head = `${s.id} ${s.status} · ${model} · ${owner} · started ${clock(s.started)}`;
   if (s.status === "queued") {
     if (s.profileNote) return `${head} · queued ${secs(now - s.started)} · ${s.profileNote}`;
+    if (s.waitMemory) return `${head} · queued ${secs(now - s.started)} · ${s.waitMemory}`;
     if (!s.waitPool) return `${head} · queued ${secs(now - s.started)}, about to start`;
     const peers = queued.filter((q) => q.waitPool === s.waitPool);
     return `${head} · queued ${secs(now - s.started)}, place ${peers.indexOf(s) + 1}/${peers.length} waiting for ${poolName(s.waitPool)}`;
@@ -3724,7 +3765,13 @@ async function handle(msg) {
     if (params?.name === "run") {
       const bad = await runProblem(a);
       if (bad) return reply(bad, true);
-      const waiting = inUse("all") >= MAX_CONCURRENT ? ` (queued: ${MAX_CONCURRENT} jobs already running on this machine)` : "";
+      const active = inUse("all");
+      const memWait = active > 0 ? memoryWait({ activeJobs: active }) : "";
+      const waiting = active >= MAX_CONCURRENT
+        ? ` (queued: ${MAX_CONCURRENT} jobs already running on this machine)`
+        : memWait
+          ? ` (queued: ${memWait})`
+          : "";
       const job = startJob(a);
       const s = jobs.get(job).state;
       const model = `${a.model || resolveModel(a)}${a.effort ? `#${a.effort}` : ""}`;

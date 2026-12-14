@@ -52,8 +52,6 @@ What is left:
 
 ## Moved from Claude Switch's to-do (2026-12-14)
 
-- **Fewer jobs at once by default.** `WORKERS_MAX_CONCURRENT` defaults to 10 (`server.mjs`). Lower it to 4 or 5,
-  or admit a job only when enough memory is free.
 - **Lighter same-account jobs.** A job on the session's own account costs about 0.5 GB as a separate process;
   an in-session subagent would not. On hold while the `cc-*` workers are off (anthropics/claude-code#97074).
 - **One bridge for all sessions.** Each Claude Code tab starts its own bridge (about 325 MB together); share one
