@@ -108,6 +108,7 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
             ("gpt-6.3-astra".into(), 272_000),
         ]),
         default_model: Some("gpt-6.2-sol".into()),
+        opencode_model_limits: BTreeMap::new(),
     }));
     app.studio.bridge = Some(BridgeStatus {
         dir: home.join(".claude/mcp-servers/workers"),
