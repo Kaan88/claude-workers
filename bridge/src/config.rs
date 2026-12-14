@@ -2784,8 +2784,8 @@ fn translate_js_icase_regex(pat: &str) -> Result<String, String> {
                     return Err("trailing backslash in exclusion regex".into());
                 };
                 match c {
-                    b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'['
-                    | b']' | b'{' | b'}' | b'|' | b'-' => {
+                    b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']'
+                    | b'{' | b'}' | b'|' | b'-' => {
                         out.push('\\');
                         out.push(c as char);
                     }
@@ -2859,10 +2859,7 @@ fn translate_js_icase_regex(pat: &str) -> Result<String, String> {
                                 .into(),
                         );
                     }
-                    if *idx + 1 < len
-                        && bytes[*idx + 1] == ch
-                        && matches!(ch, b'&' | b'-' | b'~')
-                    {
+                    if *idx + 1 < len && bytes[*idx + 1] == ch && matches!(ch, b'&' | b'-' | b'~') {
                         return Err(format!(
                             "character class operator '{0}{0}' has different semantics in JavaScript RegExp and Rust regex; escape '{0}' as \\{0}",
                             ch as char
@@ -2956,11 +2953,9 @@ fn translate_js_icase_regex(pat: &str) -> Result<String, String> {
                                 out.push_str("(?<");
                                 out.push(bytes[i + 3] as char);
                                 i += 4;
-                            } else if bytes
-                                .get(i + 3)
-                                .copied()
-                                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$')
-                            {
+                            } else if bytes.get(i + 3).copied().is_some_and(|ch| {
+                                ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$'
+                            }) {
                                 let start = i + 3;
                                 let mut j = start + 1;
                                 while j < len
@@ -3011,8 +3006,7 @@ fn translate_js_icase_regex(pat: &str) -> Result<String, String> {
                 i += 1;
             }
             b'}' => {
-                if bytes.get(i + 1) == Some(&b'+')
-                    && bytes[..i].iter().rev().any(|&ch| ch == b'{')
+                if bytes.get(i + 1) == Some(&b'+') && bytes[..i].iter().rev().any(|&ch| ch == b'{')
                 {
                     return Err("possessive quantifier is not valid in JavaScript RegExp".into());
                 }

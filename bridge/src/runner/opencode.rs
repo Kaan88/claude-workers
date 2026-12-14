@@ -1033,9 +1033,7 @@ pub async fn run_opencode(
                 if let Some(j) = st.jobs.get_mut(&job_id) {
                     j.state.profile_note = (!l.note.is_empty()).then(|| l.note.clone());
                     if l.previous_config {
-                        j.state
-                            .extra
-                            .insert("previousConfig".into(), json!(true));
+                        j.state.extra.insert("previousConfig".into(), json!(true));
                     } else {
                         j.state.extra.remove("previousConfig");
                     }
@@ -1066,10 +1064,9 @@ pub async fn run_opencode(
                         a.clone()
                     } else if args.allow_edits {
                         default_agent.clone()
-                    } else if agents
-                        .iter()
-                        .any(|a| a.get("id").and_then(Value::as_str) == Some(readonly_agent.as_str()))
-                    {
+                    } else if agents.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(readonly_agent.as_str())
+                    }) {
                         readonly_agent.clone()
                     } else {
                         default_agent.clone()
@@ -1253,10 +1250,7 @@ pub async fn run_opencode(
                 None => {
                     let svc_opt = lease.as_ref().map(|l| l.svc.as_ref());
                     let helper_lease = match lease.as_ref() {
-                        Some(l) if l.svc.is_none() => match l.fork_private_child() {
-                            Ok(hl) => Some(hl),
-                            Err(_) => None,
-                        },
+                        Some(l) if l.svc.is_none() => l.fork_private_child().ok(),
                         _ => None,
                     };
                     let ok = oc_cli(
@@ -2309,10 +2303,8 @@ pub async fn run_opencode(
         // Normal child exit: evaluate result or auto-resume on service drop.
         let code = exit_code.unwrap_or(1);
         let text = clean_text(&acc.joined_text());
-        let ok = code == 0
-            && !text.is_empty()
-            && acc.errors.is_empty()
-            && !acc.has_protocol_errors();
+        let ok =
+            code == 0 && !text.is_empty() && acc.errors.is_empty() && !acc.has_protocol_errors();
 
         let (cur_ses, running_at) = {
             let st = state.lock().await;
@@ -3582,7 +3574,9 @@ mod tests {
     #[test]
     fn looks_like_json_protocol_event_distinguishes_events_from_diagnostics() {
         assert!(looks_like_json_protocol_event(r#"{"type":"error"}"#));
-        assert!(looks_like_json_protocol_event(r#"{ "type": "text", truncated"#));
+        assert!(looks_like_json_protocol_event(
+            r#"{ "type": "text", truncated"#
+        ));
         assert!(looks_like_json_protocol_event("{}"));
         assert!(!looks_like_json_protocol_event("INFO: starting up"));
         assert!(!looks_like_json_protocol_event("{debug: not json}"));
@@ -3632,11 +3626,17 @@ mod tests {
         )
         .await;
 
-        assert!(settled.load(Ordering::SeqCst), "in-flight admission must finish before cleanup");
+        assert!(
+            settled.load(Ordering::SeqCst),
+            "in-flight admission must finish before cleanup"
+        );
         assert!(handles.is_empty());
         assert!(msg_poll_handle.is_none());
         assert!(!msg_poll_busy);
         let rejected = reply_rx.await.unwrap();
-        assert!(rejected.is_err(), "queued steering request must be rejected");
+        assert!(
+            rejected.is_err(),
+            "queued steering request must be rejected"
+        );
     }
 }

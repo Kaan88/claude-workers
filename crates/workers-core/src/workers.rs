@@ -586,10 +586,10 @@ mod tests {
         assert!(parse_max_context_input(&(max + 1).to_string()).is_err());
         assert!(check_workers(&json!({"maxContext": max, "workers": {}})).is_ok());
         assert!(check_workers(&json!({"maxContext": max + 1, "workers": {}})).is_err());
-        assert!(
-            check_workers(&json!({"workers": {"cx": {"runs": "codex", "maxContext": max + 1}}}))
-                .is_err()
-        );
+        assert!(check_workers(
+            &json!({"workers": {"cx": {"runs": "codex", "maxContext": max + 1}}})
+        )
+        .is_err());
         let integral_float: Value =
             serde_json::from_str(r#"{"maxContext": 400000.0, "workers": {}}"#).unwrap();
         assert!(check_workers(&integral_float).is_ok());

@@ -279,10 +279,7 @@ fn parse_number_token(input: &str, pos: &mut usize) -> Result<Number, String> {
     let bytes = input.as_bytes();
     let start = *pos;
     while *pos < bytes.len()
-        && matches!(
-            bytes[*pos],
-            b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E'
-        )
+        && matches!(bytes[*pos], b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E')
     {
         *pos += 1;
     }
@@ -412,9 +409,7 @@ pub fn parse_json_value_iterative(input: &str, max_depth: usize) -> Result<Value
                             let next_key = parse_string_token(input, &mut pos)?;
                             skip_ws(bytes, &mut pos);
                             if bytes.get(pos) != Some(&b':') {
-                                return Err(format!(
-                                    "expected ':' after object key at byte {pos}"
-                                ));
+                                return Err(format!("expected ':' after object key at byte {pos}"));
                             }
                             pos += 1;
                             *pending_key = next_key;

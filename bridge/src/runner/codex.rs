@@ -2111,10 +2111,7 @@ struct CodexStdoutCtx<'a> {
 /// and the `turn/interrupt` drain so quota frames, RPC responses, partial buffers, and
 /// `turn/completed` turn-ID matching behave identically in both paths.
 /// Returns `true` when the active turn transitions to completed.
-async fn process_codex_stdout_line(
-    ctx: &mut CodexStdoutCtx<'_>,
-    stdout_buf: &mut Vec<u8>,
-) -> bool {
+async fn process_codex_stdout_line(ctx: &mut CodexStdoutCtx<'_>, stdout_buf: &mut Vec<u8>) -> bool {
     if stdout_buf.is_empty() {
         return false;
     }
@@ -2220,11 +2217,7 @@ async fn process_codex_stdout_line(
         }
         let mut st = ctx.state.lock().await;
         if let Some(job) = st.jobs.get_mut(ctx.job_id) {
-            absorb_codex(
-                &mut job.state,
-                ctx.acc,
-                &json!({ "type": "turn.started" }),
-            );
+            absorb_codex(&mut job.state, ctx.acc, &json!({ "type": "turn.started" }));
         }
     } else if method == "item/started" || method == "item/completed" {
         let cur_turn = ctx.shared.lock().await.turn_id.clone();
@@ -2319,8 +2312,8 @@ async fn process_codex_stdout_line(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let mut sh = ctx.shared.lock().await;
-        let matches_turn = p_turn_id.is_some()
-            && (sh.turn_id.is_none() || sh.turn_id.as_deref() == p_turn_id);
+        let matches_turn =
+            p_turn_id.is_some() && (sh.turn_id.is_none() || sh.turn_id.as_deref() == p_turn_id);
         if !sh.completed && matches_turn {
             sh.completed = true;
             ctx.acc.flights.clear();
@@ -2798,7 +2791,21 @@ mod tests {
         assert!(codex_shared.lock().await.completed);
         let raw = std::fs::read_to_string(&quota_file).expect("quota store written");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
-        assert!((parsed["codex/plus"]["windows"][0]["remaining"].as_f64().unwrap() - 0.01).abs() < 1e-6);
-        assert!((parsed["codex/pro"]["windows"][0]["remaining"].as_f64().unwrap() - 0.02).abs() < 1e-6);
+        assert!(
+            (parsed["codex/plus"]["windows"][0]["remaining"]
+                .as_f64()
+                .unwrap()
+                - 0.01)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parsed["codex/pro"]["windows"][0]["remaining"]
+                .as_f64()
+                .unwrap()
+                - 0.02)
+                .abs()
+                < 1e-6
+        );
     }
 }

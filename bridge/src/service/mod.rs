@@ -492,13 +492,15 @@ fn windows_icu_strcoll(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     use std::ffi::c_void;
 
     type UcolOpen = unsafe extern "C" fn(*const i8, *mut i32) -> *mut c_void;
-    type UcolStrcoll =
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32;
+    type UcolStrcoll = unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const std::ffi::c_char,
+        ) -> *const c_void;
     }
 
     struct IcuCollator {
@@ -516,8 +518,8 @@ fn windows_icu_strcoll(a: &str, b: &str) -> Option<std::cmp::Ordering> {
             if module.is_null() {
                 return None;
             }
-            let open_ptr = GetProcAddress(module, b"ucol_open\0".as_ptr());
-            let strcoll_ptr = GetProcAddress(module, b"ucol_strcoll\0".as_ptr());
+            let open_ptr = GetProcAddress(module, c"ucol_open".as_ptr());
+            let strcoll_ptr = GetProcAddress(module, c"ucol_strcoll".as_ptr());
             if open_ptr.is_null() || strcoll_ptr.is_null() {
                 return None;
             }
@@ -1031,8 +1033,9 @@ impl Profile {
                     }
                     let transformed = worker_opencode_config(&cfg, &caps);
                     let changed_cfg = transformed.is_some();
-                    let mut doc =
-                        workers_core::json_compat::normalize_js_json_value(&transformed.unwrap_or(cfg));
+                    let mut doc = workers_core::json_compat::normalize_js_json_value(
+                        &transformed.unwrap_or(cfg),
+                    );
                     let values = provider_secrets(&mut doc, &name);
                     let vals_json =
                         serde_json::to_string(&Value::Object(values.clone())).unwrap_or_default();
@@ -2701,10 +2704,10 @@ impl ServiceLease {
                 child: None,
             }
         };
-        let lease_file = self
-            .profile
-            .leases
-            .join(format!("{}-{}-private", std::process::id(), random_uuid()));
+        let lease_file =
+            self.profile
+                .leases
+                .join(format!("{}-{}-private", std::process::id(), random_uuid()));
         atomic_json(&lease_file, &base)?;
         Ok(ServiceLease {
             profile: self.profile.clone(),
@@ -3543,11 +3546,23 @@ mod tests {
         parent.release();
 
         // child1 was abandoned so its lease file stays on disk with child PID/birth intact and pid=null.
-        assert!(child1.file.exists(), "abandoned child lease must remain on disk");
+        assert!(
+            child1.file.exists(),
+            "abandoned child lease must remain on disk"
+        );
         let raw: Value = serde_json::from_str(&fs::read_to_string(&child1.file).unwrap()).unwrap();
         assert!(raw["pid"].is_null());
-        assert_eq!(raw["child"]["pid"].as_u64(), Some(u64::from(std::process::id())));
-        assert!(!child2.file.exists(), "released child lease must be removed");
-        assert!(!parent_file.exists(), "released parent lease must be removed");
+        assert_eq!(
+            raw["child"]["pid"].as_u64(),
+            Some(u64::from(std::process::id()))
+        );
+        assert!(
+            !child2.file.exists(),
+            "released child lease must be removed"
+        );
+        assert!(
+            !parent_file.exists(),
+            "released parent lease must be removed"
+        );
     }
 }
