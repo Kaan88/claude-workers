@@ -1,139 +1,245 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
-const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "workers-install-rust-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 const rustBinName = process.platform === "win32" ? "workers-bridge.exe" : "workers-bridge";
 
-function setupProfile({ withRustBin = true } = {}) {
-  const home = mkdtempSync(join(root, "home-"));
-  const bridgeDir = mkdtempSync(join(root, "bridge-"));
-  writeFileSync(join(bridgeDir, "server.mjs"), "// stub\n");
-  if (withRustBin) {
-    writeFileSync(join(bridgeDir, rustBinName), "stub");
+function resolveBridgeBin() {
+  if (process.env.WORKERS_BRIDGE_BIN) return process.env.WORKERS_BRIDGE_BIN;
+  const localCandidates = [
+    join(repoRoot, "bridge", "target", "release", rustBinName),
+    join(repoRoot, "bridge", "target", "debug", rustBinName),
+  ];
+  for (const c of localCandidates) if (existsSync(c)) return c;
+  try {
+    const meta = JSON.parse(
+      execFileSync("cargo", ["metadata", "--manifest-path", join(repoRoot, "bridge", "Cargo.toml"), "--format-version", "1", "--no-deps"], {
+        encoding: "utf8",
+      }),
+    );
+    for (const profile of ["release", "debug"]) {
+      const c = join(meta.target_directory, profile, rustBinName);
+      if (existsSync(c)) return c;
+    }
+  } catch {
+    // fall through
   }
+  throw new Error("workers-bridge binary not found. Build bridge/ or set WORKERS_BRIDGE_BIN.");
+}
+
+const bridgeBin = resolveBridgeBin();
+
+function expectedBridgeVersion() {
+  const cargoToml = readFileSync(join(repoRoot, "bridge", "Cargo.toml"), "utf8");
+  const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(match, "bridge/Cargo.toml must have a version");
+  return match[1];
+}
+
+function setupProfile({ withClaudeJson = true, withDesktopDir = true } = {}) {
+  const home = mkdtempSync(join(root, "home-"));
+  const appdata = join(home, "appdata");
+  const localappdata = join(home, "localappdata");
+  const desktopFile =
+    process.platform === "win32"
+      ? join(appdata, "Claude", "claude_desktop_config.json")
+      : process.platform === "darwin"
+        ? join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+        : join(home, ".config", "Claude", "claude_desktop_config.json");
+  if (withDesktopDir) mkdirSync(dirname(desktopFile), { recursive: true });
+
   const claudeJson = join(home, ".claude.json");
-  writeFileSync(
-    claudeJson,
-    JSON.stringify({
-      mcpServers: {
-        workers: {
-          type: "stdio",
-          command: process.execPath,
-          args: [join(bridgeDir, "server.mjs")],
-          env: { WORKERS_TASKS: "1" },
+  if (withClaudeJson) {
+    writeFileSync(
+      claudeJson,
+      JSON.stringify({
+        mcpServers: {
+          keep: { type: "stdio", command: "other-mcp", args: [] },
+          workers: {
+            type: "stdio",
+            command: process.execPath,
+            args: [join(home, ".claude", "mcp-servers", "workers", "server.mjs")],
+            env: { WORKERS_TASKS: "1", WORKERS_WAIT_SECONDS: "120" },
+          },
         },
-      },
-    }),
-  );
+      }),
+    );
+  }
+
   const env = {
     ...process.env,
     HOME: home,
     USERPROFILE: home,
-    APPDATA: join(home, "appdata"),
-    LOCALAPPDATA: join(home, "localappdata"),
+    APPDATA: appdata,
+    LOCALAPPDATA: localappdata,
+    ProgramFiles: join(home, "programfiles"),
+    PATH: "",
     OPENCODE_EXE: "",
-    WORKERS_USE_RUST: "",
+    CLAUDE_EXE: "",
+    WORKERS_HOME: "",
+    WORKERS_FILE: "",
+    WORKERS_SETUP_PERSISTENT_PATH: "",
   };
-  const run = (...extra) =>
-    execute(process.execPath, [installer, "--register-only", "--bridge-dir", bridgeDir, ...extra], { env });
-  const readWorkers = () => JSON.parse(readFileSync(claudeJson, "utf8")).mcpServers.workers;
-  return { home, bridgeDir, claudeJson, env, run, readWorkers };
+
+  const run = (...args) => execute(bridgeBin, args, { env });
+  return { home, claudeJson, desktopFile, env, run };
 }
 
-test("install.mjs --rust registers workers-bridge and --node switches back while preserving env", async () => {
+test("workers-bridge --version prints Cargo.toml version", async () => {
+  const { stdout } = await execute(bridgeBin, ["--version"]);
+  assert.equal(stdout.trim(), `workers-bridge ${expectedBridgeVersion()}`);
+});
+
+test("workers-bridge install upgrades 0.5.x Node registration across accounts and Claude Desktop while preserving env and workers.json", async () => {
   const p = setupProfile();
+  const workAccount = join(p.home, ".claude-accounts", "work");
+  mkdirSync(workAccount, { recursive: true });
+  const workClaudeJson = join(workAccount, ".claude.json");
+  writeFileSync(
+    workClaudeJson,
+    JSON.stringify({
+      mcpServers: {
+        workers: {
+          type: "stdio",
+          command: "node",
+          args: [join(p.home, ".claude", "mcp-servers", "workers", "server.mjs")],
+          env: { WORKERS_CLAUDE: "0" },
+        },
+      },
+    }),
+  );
 
-  // Default stays Node
-  await p.run();
-  let entry = p.readWorkers();
-  assert.equal(entry.command, process.execPath);
-  assert.deepEqual(entry.args, [join(p.bridgeDir, "server.mjs")]);
-  assert.equal(entry.env.WORKERS_TASKS, "1");
+  const settingsDir = join(p.home, ".config", "claude-workers");
+  mkdirSync(settingsDir, { recursive: true });
+  const workersFile = join(settingsDir, "workers.json");
+  const workersDoc = {
+    default: "reviewer",
+    claudeAccounts: [join(p.home, ".claude"), workAccount],
+    workers: { reviewer: { runs: "claude", model: "sonnet" } },
+  };
+  writeFileSync(workersFile, JSON.stringify(workersDoc, null, 2));
 
-  // --rust switches to workers-bridge with empty args and keeps WORKERS_TASKS=1
-  await p.run("--rust");
-  entry = p.readWorkers();
-  assert.equal(entry.command, join(p.bridgeDir, rustBinName));
-  assert.deepEqual(entry.args, []);
-  assert.equal(entry.env.WORKERS_TASKS, "1");
+  await p.run("install", "--register-only");
 
-  // --node switches back to Node and keeps WORKERS_TASKS=1
-  await p.run("--node");
-  entry = p.readWorkers();
-  assert.equal(entry.command, process.execPath);
-  assert.deepEqual(entry.args, [join(p.bridgeDir, "server.mjs")]);
-  assert.equal(entry.env.WORKERS_TASKS, "1");
+  const mainDoc = JSON.parse(readFileSync(p.claudeJson, "utf8"));
+  assert.equal(mainDoc.mcpServers.keep.command, "other-mcp");
+  assert.equal(mainDoc.mcpServers.workers.type, "stdio");
+  assert.equal(mainDoc.mcpServers.workers.command.toLowerCase(), bridgeBin.toLowerCase());
+  assert.deepEqual(mainDoc.mcpServers.workers.args, []);
+  assert.equal(mainDoc.mcpServers.workers.env.WORKERS_TASKS, "1");
+  assert.equal(mainDoc.mcpServers.workers.env.WORKERS_WAIT_SECONDS, "120");
+  assert.ok(readdirSync(p.home).some((f) => f.startsWith(".claude.json.bak-")), "expected backup file");
+
+  const workDoc = JSON.parse(readFileSync(workClaudeJson, "utf8"));
+  assert.equal(workDoc.mcpServers.workers.command.toLowerCase(), bridgeBin.toLowerCase());
+  assert.deepEqual(workDoc.mcpServers.workers.args, []);
+  assert.equal(workDoc.mcpServers.workers.env.WORKERS_CLAUDE, "0");
+
+  const desktopDoc = JSON.parse(readFileSync(p.desktopFile, "utf8"));
+  assert.equal(desktopDoc.mcpServers.workers.type, undefined);
+  assert.equal(desktopDoc.mcpServers.workers.command.toLowerCase(), bridgeBin.toLowerCase());
+  assert.deepEqual(desktopDoc.mcpServers.workers.args, []);
+
+  // workers.json untouched; --register-only does not create opencode.json or settings.json
+  assert.deepEqual(JSON.parse(readFileSync(workersFile, "utf8")), workersDoc);
+  assert.ok(!existsSync(join(p.home, ".claude", "settings.json")));
+  assert.ok(!existsSync(join(p.home, ".config", "opencode", "opencode.json")));
+
+  // Re-running install is idempotent (no additional backup)
+  const backupsBefore = readdirSync(p.home).filter((f) => f.startsWith(".claude.json.bak-"));
+  await p.run("install", "--register-only");
+  const backupsAfter = readdirSync(p.home).filter((f) => f.startsWith(".claude.json.bak-"));
+  assert.deepEqual(backupsAfter, backupsBefore);
+
+  // Uninstall removes workers from every account and Claude Desktop, leaving keep and workers.json intact
+  await p.run("uninstall");
+  const afterMain = JSON.parse(readFileSync(p.claudeJson, "utf8"));
+  assert.equal(afterMain.mcpServers.workers, undefined);
+  assert.equal(afterMain.mcpServers.keep.command, "other-mcp");
+  assert.equal(JSON.parse(readFileSync(workClaudeJson, "utf8")).mcpServers.workers, undefined);
+  assert.equal(JSON.parse(readFileSync(p.desktopFile, "utf8")).mcpServers.workers, undefined);
+  assert.deepEqual(JSON.parse(readFileSync(workersFile, "utf8")), workersDoc);
 });
 
-test("install.mjs respects WORKERS_USE_RUST=1 and lets --node override it", async () => {
-  const p = setupProfile();
-  p.env.WORKERS_USE_RUST = "1";
+test("workers-bridge install invokes claude mcp add when ~/.claude.json does not exist yet", async () => {
+  const p = setupProfile({ withClaudeJson: false, withDesktopDir: false });
+  const argsLog = join(p.home, "claude-args.txt");
+  const fakeClaude =
+    process.platform === "win32"
+      ? join(p.home, "fake-claude.cmd")
+      : join(p.home, "fake-claude.sh");
+  if (process.platform === "win32") {
+    writeFileSync(fakeClaude, `@echo off\r\necho %*>"${argsLog}"\r\nexit /b 0\r\n`);
+  } else {
+    writeFileSync(fakeClaude, `#!/bin/sh\necho "$@" > "${argsLog}"\n`, { mode: 0o755 });
+  }
+  p.env.CLAUDE_EXE = fakeClaude;
 
-  await p.run();
-  assert.equal(p.readWorkers().command, join(p.bridgeDir, rustBinName));
-  assert.deepEqual(p.readWorkers().args, []);
+  await p.run("install", "--register-only");
 
-  await p.run("--node");
-  assert.equal(p.readWorkers().command, process.execPath);
-  assert.deepEqual(p.readWorkers().args, [join(p.bridgeDir, "server.mjs")]);
+  const recorded = readFileSync(argsLog, "utf8");
+  assert.match(recorded, /mcp add --scope user workers --/);
+  assert.ok(recorded.toLowerCase().includes(bridgeBin.toLowerCase()), `expected bridge path in: ${recorded}`);
 });
 
-test("install.mjs rejects conflicting flags and missing Rust binary", async () => {
-  const p = setupProfile({ withRustBin: false });
-  const before = readFileSync(p.claudeJson, "utf8");
+test("workers-bridge install pins OPENCODE_EXE only when off persistent PATH", async () => {
+  const p = setupProfile({ withDesktopDir: false });
+  const ocDir = join(p.home, "oc-bin");
+  mkdirSync(ocDir, { recursive: true });
+  const ocExe = join(ocDir, process.platform === "win32" ? "opencode.exe" : "opencode");
+  writeFileSync(ocExe, "stub");
+  p.env.PATH = ocDir;
+  p.env.WORKERS_SETUP_PERSISTENT_PATH = "";
 
-  await assert.rejects(p.run("--rust", "--node"), { stderr: /not both/ });
-  await assert.rejects(p.run("--rust"), { stderr: /Rust bridge binary not found/ });
-  assert.equal(readFileSync(p.claudeJson, "utf8"), before);
+  await p.run("install", "--register-only");
+  const entry = JSON.parse(readFileSync(p.claudeJson, "utf8")).mcpServers.workers;
+  assert.equal(entry.env.OPENCODE_EXE.toLowerCase(), ocExe.toLowerCase());
 });
 
-test("setup.ps1 -Rust passes only --rust and -Node passes only --node without variable shadowing", async (t) => {
+test("workers-bridge uninstall leaves unrelated workers MCP entries untouched", async () => {
+  const p = setupProfile({ withDesktopDir: false });
+  const unrelated = {
+    mcpServers: {
+      workers: { type: "stdio", command: "/usr/local/bin/unrelated-tool", args: [] },
+    },
+  };
+  writeFileSync(p.claudeJson, JSON.stringify(unrelated));
+
+  await p.run("uninstall");
+  assert.deepEqual(JSON.parse(readFileSync(p.claudeJson, "utf8")), unrelated);
+});
+
+test("setup.ps1 drops Node prerequisites and runs workers-bridge.exe install without Node", async (t) => {
   if (process.platform !== "win32") {
     t.skip("Windows PowerShell check");
     return;
   }
-  const setupPs1 = fileURLToPath(new URL("../setup.ps1", import.meta.url));
+  const setupPs1 = join(repoRoot, "setup.ps1");
   const scriptText = readFileSync(setupPs1, "utf8");
-  // Static check: no local assignment shadowing the [switch]$Node or [switch]$Rust parameters.
-  assert.doesNotMatch(scriptText, /\$(?:node|rust)\s*=/i, "setup.ps1 must not assign to $node/$rust");
+  assert.doesNotMatch(scriptText, /InstallNode|OpenJS\.NodeJS|server\.mjs|install\.mjs|workers\.mjs/i);
+  assert.doesNotMatch(scriptText, /\[switch\]\$(?:Rust|Node)\b/i);
 
-  // Dynamic check in an isolated PowerShell scope using the real setup.ps1 AST for Install-BundledBridge:
-  // stub out filesystem/prerequisite calls and capture exact flags passed to install.mjs.
   const bundleDir = mkdtempSync(join(root, "ps-bundle-"));
-  const targetDir = mkdtempSync(join(root, "ps-target-"));
   const fakeClaude = join(bundleDir, "fake-claude.cmd");
-  const argsLog = join(bundleDir, "install-args.json");
-  writeFileSync(join(bundleDir, "server.mjs"), 'const VERSION = "4.5.1";\n');
-  for (const f of [
-    "bridge-auth.mjs", "install.mjs", "job-service.mjs", "migrate.mjs",
-    "process-identity.mjs", "quota.mjs", "supervisor.mjs", "worker-config.mjs",
-    "worker-config-edit.mjs", "workers.mjs", "setup.ps1", "setup.sh",
-  ]) {
-    writeFileSync(join(bundleDir, f), "// stub\n");
-  }
-  // Stub install.mjs writes its argv JSON to argsLog.
-  writeFileSync(
-    join(bundleDir, "install.mjs"),
-    `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`,
-  );
-  // Pre-seed targetDir/.git so Install-BundledBridge skips copying over stub files.
-  writeFileSync(join(targetDir, "server.mjs"), 'const VERSION = "4.5.1";\n');
-  writeFileSync(join(targetDir, ".git"), "stub\n");
-  writeFileSync(fakeClaude, "@echo off\r\necho claude 2.0.0\r\n");
+  const argsLog = join(bundleDir, "bridge-args.txt");
+  writeFileSync(fakeClaude, "@echo off\r\necho claude 2.1.0\r\n");
+  // Stub workers-bridge.exe check in Install-BundledBridge using a real temp bundle dir
+  const fakeBridgeCmd = join(bundleDir, "fake-bridge.cmd");
+  writeFileSync(fakeBridgeCmd, `@echo off\r\necho %*>"${argsLog}"\r\nexit /b 0\r\n`);
+  writeFileSync(join(bundleDir, "workers-bridge.exe"), "stub");
 
-  // Run the real Install-BundledBridge function body extracted via PowerShell AST across all three switch modes.
-  const extractAndRun = async (switchExpr) => {
-    const psQuote = (s) => `'${s.replaceAll("'", "''")}'`;
+  const psQuote = (s) => `'${s.replaceAll("'", "''")}'`;
+  const runHarness = async (switchExpr) => {
     const harnessFile = join(bundleDir, "harness.ps1");
     const psCheck = `
 $ErrorActionPreference = 'Stop'
@@ -142,36 +248,24 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(setup
 if ($errs.Count -gt 0) { throw "Parse errors in setup.ps1: $($errs -join '; ')" }
 $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-BundledBridge' }, $true)
 if (-not $fn) { throw 'Install-BundledBridge not found' }
+$body = $fn.Extent.Text.Replace('workers-bridge.exe', 'fake-bridge.cmd')
 $header = @'
-param([switch]$Bundled, [switch]$UpdateBridge, [switch]$RegisterOnly, [switch]$Rust, [switch]$Node)
-$Dir = ${psQuote(targetDir)}
-$prereqById = @{ node = @{ Id = 'node' }; claude = @{ Id = 'claude' } }
-$findRegistered = ''
+param([switch]$Bundled, [switch]$RegisterOnly)
+$prereqById = @{ claude = @{ Id = 'claude' } }
 function Refresh-Path {}
-function Say($m) {}
-function Bridge-Version($p) { [version]'4.5.1' }
-function Read-Prerequisite($p) {
-  if ($p.Id -eq 'node') { return [pscustomobject]@{ Ready = $true; Exe = ${psQuote(process.execPath)} } }
-  return [pscustomobject]@{ Ready = $true; Exe = ${psQuote(fakeClaude)} }
-}
+function Read-Prerequisite($p) { [pscustomobject]@{ Ready = $true; Exe = ${psQuote(fakeClaude)} } }
 '@
-Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $fn.Extent.Text + "\`n[void](Install-BundledBridge)\`n") -Encoding UTF8
+Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $body + "\`n[void](Install-BundledBridge)\`n") -Encoding UTF8
 & ${psQuote(harnessFile)} ${switchExpr}
 `;
     rmSync(argsLog, { force: true });
     await execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psCheck]);
-    return JSON.parse(readFileSync(argsLog, "utf8"));
+    return readFileSync(argsLog, "utf8").trim();
   };
 
-  const rustFlags = await extractAndRun("-Bundled -RegisterOnly -Rust");
-  assert.ok(rustFlags.includes("--rust"), `expected --rust in ${JSON.stringify(rustFlags)}`);
-  assert.ok(!rustFlags.includes("--node"), `unexpected --node with -Rust: ${JSON.stringify(rustFlags)}`);
+  const regOnly = await runHarness("-Bundled -RegisterOnly");
+  assert.match(regOnly, /^install --skip-smoke --register-only$/);
 
-  const nodeFlags = await extractAndRun("-Bundled -RegisterOnly -Node");
-  assert.ok(nodeFlags.includes("--node"), `expected --node in ${JSON.stringify(nodeFlags)}`);
-  assert.ok(!nodeFlags.includes("--rust"), `unexpected --rust with -Node: ${JSON.stringify(nodeFlags)}`);
-
-  const defaultFlags = await extractAndRun("-Bundled -RegisterOnly");
-  assert.ok(!defaultFlags.includes("--rust"), `unexpected --rust by default: ${JSON.stringify(defaultFlags)}`);
-  assert.ok(!defaultFlags.includes("--node"), `unexpected --node by default: ${JSON.stringify(defaultFlags)}`);
+  const full = await runHarness("-Bundled");
+  assert.match(full, /^install --skip-smoke$/);
 });
