@@ -258,12 +258,73 @@ begin
   until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
 end;
 
+{ Run in the selected bridge directory so no user path is interpolated into
+  PowerShell source. Pin each process handle before checking its image. Never
+  kill a tree, opencode.exe, or a bridge from a different installation. }
+function StopInstalledBridge: Boolean;
+var
+  Dir, Command: String;
+  Code: Integer;
+begin
+  Dir := ExpandConstant('{app}\bridge');
+  Result := True;
+  if not DirExists(Dir) then Exit;
+  Command :=
+    '$ErrorActionPreference=''Stop''; ' +
+    '$image=[IO.Path]::Combine([Environment]::CurrentDirectory,''workers-bridge.exe''); ' +
+    'function Get-InstalledBridge { ' +
+    '  foreach ($p in (Get-Process | Where-Object ProcessName -eq ''workers-bridge'')) { ' +
+    '    try { $null=$p.Handle; if ($p.MainModule.FileName -ieq $image) { $p } } ' +
+    '    catch { if (!$p.HasExited) { throw } } ' +
+    '  } ' +
+    '}; ' +
+    '$targets=@(Get-InstalledBridge); $clock=[Diagnostics.Stopwatch]::StartNew(); ' +
+    '$limit=3000; ' +
+    'foreach ($p in $targets) { ' +
+    '  try { $event=[Threading.EventWaitHandle]::OpenExisting(''Local\ClaudeWorkersShutdown-''+$p.Id); ' +
+    '        $null=$event.Set(); $event.Dispose(); $limit=30000 } ' +
+    '  catch [Threading.WaitHandleCannotBeOpenedException] { } ' +
+    '}; ' +
+    'foreach ($p in $targets) { ' +
+    '  if (!$p.WaitForExit([Math]::Max(0,$limit-[int]$clock.ElapsedMilliseconds))) { ' +
+    '    try { $p.Kill() } catch { if (!$p.HasExited) { throw } } ' +
+    '  } ' +
+    '}; ' +
+    'foreach ($p in $targets) { if (!$p.WaitForExit(2000)) { exit 43 } }; ' +
+    'if (Get-InstalledBridge) { exit 43 }; exit 0';
+  Code := -1;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "' + Command + '"',
+    Dir, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then
+    Log(Format('Could not stop the bridge in %s (PowerShell status %d).', [Dir, Code]));
+end;
+
+function ReadyForMaintenance: Boolean;
+var
+  MessageText: String;
+begin
+  Result := False;
+  repeat
+    if not ClaudeClosed then Exit;
+    if StopInstalledBridge then
+    begin
+      Result := True;
+      Exit;
+    end;
+    MessageText := 'Could not stop workers-bridge.exe in ' + ExpandConstant('{app}\bridge') +
+      '. Finish any remaining worker jobs and choose Retry, or Cancel to keep the installation.';
+    Log(MessageText);
+    if WizardSilent then Exit;
+  until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if not ClaudeClosed then
+  if not ReadyForMaintenance then
   begin
-    Result := 'Stopping silent setup or cancelled upgrade before changing files. Close Claude Code and Claude Desktop and retry.';
+    Result := 'Stopping silent setup or cancelled upgrade before changing files. Close Claude and any remaining worker jobs and retry.';
     Log(Result);
   end;
 end;

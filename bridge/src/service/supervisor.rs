@@ -454,12 +454,19 @@ pub async fn run_supervisor(
     let mut idle_since: Option<u64> = Some(now_ms());
     let mut deaf: Option<u64> = None;
     let mut answered = false;
+    let shutdown = crate::installer_shutdown();
+    tokio::pin!(shutdown);
+    let mut draining = false;
 
     loop {
         if child.try_wait().ok().flatten().is_some() {
             break;
         }
-        let step_ms = if deaf.is_some() { 10_000 } else { 30_000 }.min(idle_ms);
+        let step_ms = if draining {
+            500
+        } else {
+            (if deaf.is_some() { 10_000 } else { 30_000 }).min(idle_ms)
+        };
         enum WaitTick {
             Exited,
             WaitErr,
@@ -467,6 +474,10 @@ pub async fn run_supervisor(
         }
         let tick_evt = tokio::select! {
             res = child.wait() => if res.is_ok() { WaitTick::Exited } else { WaitTick::WaitErr },
+            _ = &mut shutdown, if !draining => {
+                draining = true;
+                WaitTick::Tick
+            }
             _ = tokio::time::sleep(Duration::from_millis(step_ms)) => WaitTick::Tick,
         };
         match tick_evt {
@@ -518,6 +529,14 @@ pub async fn run_supervisor(
                 answered = true;
 
                 let has_readers = !profile.readers(Some(&svc)).await?.is_empty();
+                // Skip only the idle timer. Keep the profile lock and reader,
+                // active-session and confirmed-exit checks during setup.
+                if draining {
+                    if !has_readers && profile.stop_idle(&svc, &mut cur).await? {
+                        profile.publish(None);
+                    }
+                    return Ok(());
+                }
                 let active_count = service_api(
                     &svc,
                     "/api/session/active",

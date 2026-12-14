@@ -20,6 +20,34 @@ use tokio::{
     sync::{mpsc, Mutex, Notify},
 };
 
+// Setup has no access to a leftover bridge's stdin. Listen for a process-specific
+// Windows event so it can request the same orderly shutdown as an MCP disconnect.
+async fn installer_shutdown() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{CreateEventW, WaitForSingleObject},
+        };
+        let name: Vec<u16> = format!("Local\\ClaudeWorkersShutdown-{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        // SAFETY: name is NUL terminated. The handle is owned until the wait ends.
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if !raw.is_null() {
+            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if unsafe { WaitForSingleObject(event.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+        }
+    }
+    std::future::pending().await
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -219,6 +247,7 @@ async fn main() {
     tokio::select! {
         _ = shutdown_notify.notified() => {}
         _ = tokio::signal::ctrl_c() => {}
+        _ = installer_shutdown() => {}
     }
 
     // Graceful shutdown: cancel own queued & running jobs within SHUTDOWN_MS.
