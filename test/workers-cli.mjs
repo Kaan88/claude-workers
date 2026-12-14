@@ -11,6 +11,17 @@ import { birth } from "../process-identity.mjs";
 const root = mkdtempSync(join(tmpdir(), "workers-cli-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const cli = fileURLToPath(new URL("../workers.mjs", import.meta.url));
+const cliBin = process.env.WORKERS_CLI_BIN || "";
+const spawnCli = (args, options) => cliBin
+  ? /\.(cmd|bat)$/i.test(cliBin)
+    ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", cliBin, ...args], options)
+    : spawn(cliBin, args, options)
+  : spawn(process.execPath, [cli, ...args], options);
+const execCli = (args, options) => cliBin
+  ? /\.(cmd|bat)$/i.test(cliBin)
+    ? execute(process.env.ComSpec || "cmd.exe", ["/d", "/c", cliBin, ...args], options)
+    : execute(cliBin, args, options)
+  : execute(process.execPath, [cli, ...args], options);
 const fixture = new URL("./fake-opencode.mjs", import.meta.url);
 const tty = join(root, "tty.mjs");
 writeFileSync(tty, 'if (process.argv[1]?.endsWith("workers.mjs")) {\n' +
@@ -44,15 +55,17 @@ function profile() {
   delete env.WORKERS_OPENCODE_CONFIG_DIR;
   return {
     file, fake, env,
-    cli: (...args) => execute(process.execPath, [cli, ...args], { cwd: home, env, timeout: 20000 }).then(r => r.stdout),
+    cli: (...args) => execCli(args, { cwd: home, env, timeout: 20000 }).then(r => r.stdout),
     write: raw => writeFileSync(file, JSON.stringify(raw)),
     read: () => JSON.parse(readFileSync(file, "utf8")),
   };
 }
 
 function guide(p, args, input) {
-  const child = spawn(process.execPath, [cli, ...args], {
-    env: { ...p.env, NODE_OPTIONS: p.env.NODE_OPTIONS + " --import " + pathToFileURL(tty).href },
+  const child = spawnCli(args, {
+    env: cliBin
+      ? { ...p.env, WORKERS_FORCE_TTY: "1" }
+      : { ...p.env, NODE_OPTIONS: p.env.NODE_OPTIONS + " --import " + pathToFileURL(tty).href },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let content = "", rest = "", errors = "", sent = 0;

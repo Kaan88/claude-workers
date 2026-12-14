@@ -146,7 +146,12 @@ async function fakeCodex() {
   };
   const nested = async () => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|WORKERS_STATE_DIR|WORKERS_FILE|WORKERS_HOME|OPENCODE_CONFIG_DIR)$/i.test(key)));
-    const srv = childProcess.spawn(process.env.FAKE_REAL_NODE, [process.env.FAKE_SERVER], { env, stdio: ["pipe", "pipe", "ignore"] });
+    const server = process.env.FAKE_SERVER;
+    const srv = /\.mjs$/i.test(server)
+      ? childProcess.spawn(process.env.FAKE_REAL_NODE, [server], { env, stdio: ["pipe", "pipe", "ignore"] })
+      : /\.(cmd|bat)$/i.test(server)
+        ? childProcess.spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", server], { env, stdio: ["pipe", "pipe", "ignore"] })
+        : childProcess.spawn(server, [], { env, stdio: ["pipe", "pipe", "ignore"] });
     const reader = createInterface({ input: srv.stdout });
     srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex", version: "0" } } }) + "\n");
     srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { prompt: "FAKE:quick" } } }) + "\n");
