@@ -4,6 +4,7 @@
 //! on-disk formats, lock protocols, path resolution, and validation rules.
 
 pub mod identity;
+pub mod json_compat;
 pub mod jsonc;
 pub mod lock;
 pub mod paths;

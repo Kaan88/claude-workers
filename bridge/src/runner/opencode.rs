@@ -13,13 +13,13 @@ use crate::{
     },
     state::{
         cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, now_ms,
-        resume_note, stats_line, strip_ansi, tool_label, InFlight, JobMessage, JobState,
-        LAST_TEXT_MAX,
+        parse_node_json_value, resume_note, stats_line, strip_ansi, tool_label, InFlight,
+        JobMessage, JobState, LAST_TEXT_MAX,
     },
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     fs::{self, OpenOptions},
     io::Write,
@@ -205,6 +205,7 @@ pub fn find_running_tool(data: &Value, now: u64) -> Option<InFlight> {
 
 pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STDOUT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STREAM_LINE_UPPER_BOUND: usize = 256 * 1024 * 1024;
 const MAX_ACC_ERRORS: usize = 128;
 const MAX_ACC_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -213,7 +214,19 @@ fn effective_max_stream_line_bytes() -> usize {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 256)
+        .map(|n| n.min(MAX_STREAM_LINE_UPPER_BOUND))
         .unwrap_or(MAX_STREAM_LINE_BYTES)
+}
+
+/// Returns true when a stdout line looks like a JSON protocol object (starts with `{` followed
+/// by optional whitespace and `"` or `}`), distinguishing potentially meaningful protocol events
+/// from incidental plain-text CLI diagnostics.
+fn looks_like_json_protocol_event(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('{') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with('"') || rest.starts_with('}')
 }
 
 /// Reads a single `\n`-terminated line into `out`, retaining at most `max_bytes` bytes
@@ -341,11 +354,19 @@ async fn withdraw_opencode_messages(
     !has_opencode_pending(s)
 }
 
-#[derive(Default)]
 struct OcAcc {
-    texts: Vec<String>,
-    text_bytes: usize,
+    head_texts: Vec<String>,
+    head_bytes: usize,
+    tail_texts: VecDeque<String>,
+    tail_bytes: usize,
+    omitted_text_chunks: usize,
+    omitted_text_chars: usize,
+    text_cap_bytes: usize,
     errors: Vec<String>,
+    /// Protocol-integrity failures (oversized lines, unparseable JSON protocol events, stdout read
+    /// errors). Kept strictly separate from recoverable transport errors so automatic reconnect
+    /// can never erase them.
+    protocol_errors: Vec<String>,
     cost: f64,
     reasoning: u64,
     stderr: String,
@@ -356,15 +377,116 @@ struct OcAcc {
     background: Option<BgFlight>,
 }
 
+impl Default for OcAcc {
+    fn default() -> Self {
+        Self::with_text_cap(MAX_ACC_TEXT_BYTES)
+    }
+}
+
 impl OcAcc {
-    fn push_text(&mut self, t: String) {
-        self.text_bytes = self.text_bytes.saturating_add(t.len());
-        self.texts.push(t);
-        // Bound retained text memory while preserving the first (head) and latest (tail) chunks.
-        while self.text_bytes > MAX_ACC_TEXT_BYTES && self.texts.len() > 2 {
-            let removed = self.texts.remove(1);
-            self.text_bytes = self.text_bytes.saturating_sub(removed.len());
+    fn with_text_cap(text_cap_bytes: usize) -> Self {
+        Self {
+            head_texts: Vec::new(),
+            head_bytes: 0,
+            tail_texts: VecDeque::new(),
+            tail_bytes: 0,
+            omitted_text_chunks: 0,
+            omitted_text_chars: 0,
+            text_cap_bytes,
+            errors: Vec::new(),
+            protocol_errors: Vec::new(),
+            cost: 0.0,
+            reasoning: 0,
+            stderr: String::new(),
+            tools: 0,
+            peak_idle: 0,
+            step_open: false,
+            flights: Vec::new(),
+            background: None,
         }
+    }
+
+    /// Resets all per-attempt accounting when reconnecting after a recoverable transport drop.
+    /// Intentionally preserves `protocol_errors` (though reconnect is already blocked whenever
+    /// `protocol_errors` is non-empty) and cumulative stats (`cost`, `reasoning`, `tools`, `peak_idle`).
+    fn reset_for_reconnect(&mut self) {
+        self.errors.clear();
+        self.head_texts.clear();
+        self.head_bytes = 0;
+        self.tail_texts.clear();
+        self.tail_bytes = 0;
+        self.omitted_text_chunks = 0;
+        self.omitted_text_chars = 0;
+        self.flights.clear();
+        self.background = None;
+        self.step_open = false;
+    }
+
+    fn push_text(&mut self, t: String) {
+        let cap = self.text_cap_bytes;
+        let half = cap / 2;
+        if self.omitted_text_chunks == 0
+            && self
+                .head_bytes
+                .saturating_add(self.tail_bytes)
+                .saturating_add(t.len())
+                <= cap
+        {
+            if self.tail_texts.is_empty()
+                && (self.head_texts.is_empty() || self.head_bytes.saturating_add(t.len()) <= half)
+            {
+                self.head_bytes = self.head_bytes.saturating_add(t.len());
+                self.head_texts.push(t);
+            } else {
+                self.tail_bytes = self.tail_bytes.saturating_add(t.len());
+                self.tail_texts.push_back(t);
+            }
+            return;
+        }
+
+        // Over budget: keep head chunks and latest tail chunks in O(1) amortized time, and track
+        // omitted middle events explicitly so they are never silently dropped.
+        self.tail_bytes = self.tail_bytes.saturating_add(t.len());
+        self.tail_texts.push_back(t);
+        while self.head_bytes.saturating_add(self.tail_bytes) > cap && self.tail_texts.len() > 1 {
+            if let Some(removed) = self.tail_texts.pop_front() {
+                self.tail_bytes = self.tail_bytes.saturating_sub(removed.len());
+                self.omitted_text_chunks += 1;
+                self.omitted_text_chars = self
+                    .omitted_text_chars
+                    .saturating_add(removed.chars().count());
+            }
+        }
+        while self.head_bytes.saturating_add(self.tail_bytes) > cap && self.head_texts.len() > 1 {
+            if let Some(removed) = self.head_texts.pop() {
+                self.head_bytes = self.head_bytes.saturating_sub(removed.len());
+                self.omitted_text_chunks += 1;
+                self.omitted_text_chars = self
+                    .omitted_text_chars
+                    .saturating_add(removed.chars().count());
+            }
+        }
+    }
+
+    fn joined_text(&self) -> String {
+        let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(
+            self.head_texts.len()
+                + self.tail_texts.len()
+                + usize::from(self.omitted_text_chunks > 0),
+        );
+        for s in &self.head_texts {
+            parts.push(std::borrow::Cow::Borrowed(s.as_str()));
+        }
+        if self.omitted_text_chunks > 0 {
+            parts.push(std::borrow::Cow::Owned(format!(
+                "[... {} chars ({} middle events) omitted due to stream text cap ...]",
+                self.omitted_text_chars, self.omitted_text_chunks
+            )));
+        }
+        for s in &self.tail_texts {
+            parts.push(std::borrow::Cow::Borrowed(s.as_str()));
+        }
+        parts.join("\n\n")
     }
 
     fn push_error(&mut self, e: String) {
@@ -372,6 +494,24 @@ impl OcAcc {
             self.errors.remove(0);
         }
         self.errors.push(e);
+    }
+
+    fn push_protocol_error(&mut self, e: String) {
+        if self.protocol_errors.len() < MAX_ACC_ERRORS {
+            self.protocol_errors.push(e);
+        }
+    }
+
+    fn has_protocol_errors(&self) -> bool {
+        !self.protocol_errors.is_empty()
+    }
+
+    fn all_errors(&self) -> Vec<&str> {
+        self.errors
+            .iter()
+            .chain(self.protocol_errors.iter())
+            .map(String::as_str)
+            .collect()
     }
     fn flight_now(&self, probe: Option<&InFlight>) -> Option<InFlight> {
         if let Some((_, f)) = self.flights.first() {
@@ -543,7 +683,7 @@ fn build_summary(s: &mut JobState, acc: &OcAcc, status: &str, reason: &str, note
         ));
     }
 
-    let last = clean_text(&acc.texts.join("\n\n"));
+    let last = clean_text(&acc.joined_text());
     let last_display = if last.is_empty() {
         "(none)".to_string()
     } else if last.chars().count() > LAST_TEXT_MAX {
@@ -593,15 +733,9 @@ fn build_summary(s: &mut JobState, acc: &OcAcc, status: &str, reason: &str, note
             lines.push(format!("note: {sn}"));
         }
     }
-    if !acc.errors.is_empty() {
-        let tail: Vec<&str> = acc
-            .errors
-            .iter()
-            .rev()
-            .take(3)
-            .rev()
-            .map(String::as_str)
-            .collect();
+    let all_errs = acc.all_errors();
+    if !all_errs.is_empty() {
+        let tail: Vec<&str> = all_errs.iter().rev().take(3).rev().copied().collect();
         lines.push(format!("errors: {}", tail.join("\n")));
     }
     if let Some(ref r) = s.retry {
@@ -1588,13 +1722,18 @@ pub async fn run_opencode(
             _permit: tokio::sync::OwnedSemaphorePermit,
         }
 
+        enum StreamEvent {
+            Line(StreamLine),
+            ReadError(String),
+        }
+
         let max_line_bytes = effective_max_stream_line_bytes();
         let queue_byte_budget = MAX_STDOUT_QUEUE_BYTES.max(max_line_bytes);
         let queue_sem = Arc::new(tokio::sync::Semaphore::new(queue_byte_budget));
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (line_tx, mut line_rx) = mpsc::channel::<StreamLine>(64);
+        let (line_tx, mut line_rx) = mpsc::channel::<StreamEvent>(64);
         let (err_tx, mut err_rx) = mpsc::channel::<String>(32);
 
         let stdout_task = stdout.map(|out| {
@@ -1605,7 +1744,11 @@ pub async fn run_opencode(
                 let mut buf = Vec::new();
                 loop {
                     match read_capped_line(&mut reader, &mut buf, max_line_bytes).await {
-                        Ok((0, _)) | Err(_) => break,
+                        Ok((0, _)) => break,
+                        Err(e) => {
+                            let _ = ltx.send(StreamEvent::ReadError(e.to_string())).await;
+                            break;
+                        }
                         Ok((total_bytes, truncated)) => {
                             let s = String::from_utf8_lossy(&buf).into_owned();
                             let weight = s.len().clamp(1, queue_byte_budget) as u32;
@@ -1613,12 +1756,12 @@ pub async fn run_opencode(
                                 break;
                             };
                             if ltx
-                                .send(StreamLine {
+                                .send(StreamEvent::Line(StreamLine {
                                     text: s,
                                     total_bytes,
                                     truncated,
                                     _permit: permit,
-                                })
+                                }))
                                 .await
                                 .is_err()
                             {
@@ -1686,7 +1829,13 @@ pub async fn run_opencode(
                 }
                 maybe_line = line_rx.recv(), if !stdout_done => {
                     match maybe_line {
-                        Some(stream_line) => {
+                        Some(StreamEvent::ReadError(err)) => {
+                            acc.push_protocol_error(format!(
+                                "OpenCode stdout read failed: {err}; output stream is incomplete."
+                            ));
+                            stdout_done = true;
+                        }
+                        Some(StreamEvent::Line(stream_line)) => {
                             let raw_line = stream_line.text;
                             if let Some(ref mut lf) = log_file {
                                 let _ = lf.write_all(raw_line.as_bytes());
@@ -1700,16 +1849,24 @@ pub async fn run_opencode(
                             probe_flight = None;
                             let event = if stream_line.truncated {
                                 // Never silently drop an oversized event and return a partial or
-                                // preliminary answer as success: record an explicit failure.
-                                acc.push_error(format!(
+                                // preliminary answer as success: record an explicit protocol failure.
+                                acc.push_protocol_error(format!(
                                     "OpenCode emitted an oversized stdout event ({} bytes, exceeding the {} byte stream line cap); output could not be safely parsed.",
                                     stream_line.total_bytes, max_line_bytes
                                 ));
                                 None
                             } else {
                                 let trimmed = raw_line.trim();
-                                if trimmed.starts_with('{') {
-                                    serde_json::from_str::<Value>(trimmed).ok()
+                                if looks_like_json_protocol_event(trimmed) {
+                                    match parse_node_json_value(trimmed) {
+                                        Ok(ev) => Some(ev),
+                                        Err(err) => {
+                                            acc.push_protocol_error(format!(
+                                                "OpenCode emitted an unparseable JSON protocol event ({err}); output could not be safely interpreted."
+                                            ));
+                                            None
+                                        }
+                                    }
                                 } else {
                                     None
                                 }
@@ -2161,8 +2318,11 @@ pub async fn run_opencode(
 
         // Normal child exit: evaluate result or auto-resume on service drop.
         let code = exit_code.unwrap_or(1);
-        let text = clean_text(&acc.texts.join("\n\n"));
-        let ok = code == 0 && !text.is_empty() && acc.errors.is_empty();
+        let text = clean_text(&acc.joined_text());
+        let ok = code == 0
+            && !text.is_empty()
+            && acc.errors.is_empty()
+            && !acc.has_protocol_errors();
 
         let (cur_ses, running_at) = {
             let st = state.lock().await;
@@ -2177,6 +2337,7 @@ pub async fn run_opencode(
         drop_check.push(acc.stderr.clone());
 
         if !ok
+            && !acc.has_protocol_errors()
             && !cur_ses.is_empty()
             && resumed_count < max_resumes
             && left_ms > resume_wait_ms + 30_000
@@ -2201,11 +2362,7 @@ pub async fn run_opencode(
                 });
                 let _ = writeln!(lf, "{entry}");
             }
-            acc.errors.clear();
-            acc.texts.clear();
-            acc.flights.clear();
-            acc.background = None;
-            acc.step_open = false;
+            acc.reset_for_reconnect();
             probe_flight = None;
 
             {
@@ -2864,7 +3021,9 @@ pub async fn run_opencode(
         }
 
         if !ok {
-            let reason = if code == 0 {
+            let reason = if acc.has_protocol_errors() {
+                "OpenCode stream protocol error".to_string()
+            } else if code == 0 {
                 if !text.is_empty() {
                     "the agent reported errors".to_string()
                 } else {
@@ -3292,5 +3451,52 @@ mod tests {
         let (n3, trunc3) = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
         assert_eq!(n3, 0);
         assert!(!trunc3);
+    }
+
+    #[test]
+    fn oc_acc_reset_clears_text_accounting_and_preserves_protocol_errors() {
+        let mut acc = OcAcc::with_text_cap(100);
+        acc.push_text("A".repeat(45));
+        acc.push_text("B".repeat(45));
+        acc.push_text("C".repeat(45));
+        let before = acc.joined_text();
+        assert!(before.contains("omitted due to stream text cap"));
+        acc.push_error("transport: ECONNRESET".into());
+        acc.push_protocol_error("oversized line".into());
+
+        acc.reset_for_reconnect();
+        assert!(acc.errors.is_empty());
+        assert_eq!(acc.head_bytes, 0);
+        assert_eq!(acc.tail_bytes, 0);
+        assert_eq!(acc.omitted_text_chunks, 0);
+        assert!(acc.has_protocol_errors());
+
+        acc.push_text("PRELIM".into());
+        acc.push_text("IMPORTANT".into());
+        acc.push_text("DONE".into());
+        assert_eq!(acc.joined_text(), "PRELIM\n\nIMPORTANT\n\nDONE");
+    }
+
+    #[test]
+    fn oc_acc_push_text_marks_omitted_middle_events_without_silent_loss() {
+        let mut acc = OcAcc::with_text_cap(60);
+        acc.push_text("HEAD_12345".into());
+        for i in 0..20 {
+            acc.push_text(format!("MID_{i:02}_abcdefgh"));
+        }
+        acc.push_text("TAIL_99999".into());
+        let joined = acc.joined_text();
+        assert!(joined.starts_with("HEAD_12345"));
+        assert!(joined.ends_with("TAIL_99999"));
+        assert!(joined.contains("middle events) omitted due to stream text cap"));
+    }
+
+    #[test]
+    fn looks_like_json_protocol_event_distinguishes_events_from_diagnostics() {
+        assert!(looks_like_json_protocol_event(r#"{"type":"error"}"#));
+        assert!(looks_like_json_protocol_event(r#"{ "type": "text", truncated"#));
+        assert!(looks_like_json_protocol_event("{}"));
+        assert!(!looks_like_json_protocol_event("INFO: starting up"));
+        assert!(!looks_like_json_protocol_event("{debug: not json}"));
     }
 }
