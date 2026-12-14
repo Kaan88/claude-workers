@@ -1050,25 +1050,41 @@ pub async fn run_opencode(
             }
 
             let mut model_ref = args.model.clone().unwrap_or_default();
-            if let Some(ref ep) = l.svc {
+            if l.svc.is_some() || cap_pass > 0 {
                 let prep_res = async {
-                    profile.warm(ep, &cwd).await?;
-                    let resp = service_api(
-                        ep,
-                        &format!(
-                            "/api/agent?directory={}",
-                            percent_encode(&cwd.to_string_lossy())
-                        ),
-                        "GET",
-                        None,
-                        Duration::from_secs(8),
-                    )
-                    .await?;
-                    let agents = resp
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
+                    let data = if let Some(ref ep) = l.svc {
+                        profile.warm(ep, &cwd).await?;
+                        let mut response = service_api(
+                            ep,
+                            &format!(
+                                "/api/agent?directory={}",
+                                percent_encode(&cwd.to_string_lossy())
+                            ),
+                            "GET",
+                            None,
+                            Duration::from_secs(8),
+                        )
+                        .await?;
+                        response
+                            .get_mut("data")
+                            .ok_or("Missing OpenCode agent list")?
+                            .take()
+                    } else {
+                        // A refresh can fall back to standalone. Re-read its agent
+                        // and permissions under a separate child-bearing lease.
+                        let helper = l.fork_private_child().map_err(|e| e.message)?;
+                        oc_cli(
+                            &exe,
+                            "agent.list",
+                            &[format!("directory={}", cwd.display())],
+                            Duration::from_secs(8),
+                            Some(None),
+                            Some(&helper),
+                            &profile,
+                        )
+                        .await?
+                    };
+                    let agents = data.as_array().ok_or("Invalid OpenCode agent list")?;
                     let name = if let Some(ref a) = args.agent {
                         a.clone()
                     } else if args.allow_edits {
@@ -1107,13 +1123,7 @@ pub async fn run_opencode(
                         }
                         selected_agent = Some(name);
                         if model_ref.is_empty() {
-                            if let Some(m) = agent.get("model") {
-                                let p = m.get("providerID").and_then(Value::as_str).unwrap_or("");
-                                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-                                if !p.is_empty() && !id.is_empty() {
-                                    model_ref = format!("{p}/{id}");
-                                }
-                            }
+                            model_ref = crate::service::model_ref_string(agent.get("model"));
                         }
                     }
                     Ok((name, None)) => {
@@ -1219,8 +1229,13 @@ pub async fn run_opencode(
                 let mut st = state.lock().await;
                 effective_max_context(args.worker.as_ref(), st.cfg.worker_set().max_context)
             };
-            if cap_pass == 0 && profile.needs_cap_refresh(&model_ref, cap) {
+            if profile.needs_cap_refresh(&model_ref, cap) {
                 l.release();
+                if cap_pass > 0 {
+                    let mut st = state.lock().await;
+                    finish_job(&mut st,&job_id,"failed",format!("OpenCode could not apply the {cap}-token limit to {model_ref} after refresh."),false);
+                    return;
+                }
                 default_model_for_pass = model_ref;
                 continue;
             }
@@ -1233,6 +1248,12 @@ pub async fn run_opencode(
         }
     }
 
+    // Automatic resumption must not silently cross a policy change.
+    let prepared_hash = lease
+        .as_ref()
+        .and_then(|l| l.svc.as_ref())
+        .and_then(|_| profile.read_manifest().ok().flatten())
+        .map(|m| m.hash);
     // Helper to release lease on early exit.
     let release_lease = |l: &mut Option<ServiceLease>| {
         if let Some(lease) = l.take() {
@@ -2667,6 +2688,15 @@ pub async fn run_opencode(
                                 reconn_err = Some(
                                     "No worker session service to verify the earlier run.".into(),
                                 );
+                            } else if prepared_hash.as_deref().is_none_or(|hash| {
+                                profile
+                                    .read_manifest()
+                                    .ok()
+                                    .flatten()
+                                    .is_none_or(|m| m.hash != hash)
+                            }) {
+                                repl.release();
+                                reconn_err = Some("Worker configuration changed. Start a new job to validate the new model and permissions.".into());
                             } else if let Some(ab) = check_abort_now(&mut cancel_rx, &state).await {
                                 repl.release();
                                 reconn_abort = Some(ab);

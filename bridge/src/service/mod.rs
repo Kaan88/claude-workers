@@ -296,7 +296,16 @@ pub struct Profile {
     pub exe: String,
 }
 
-fn model_ref_string(r: Option<&Value>) -> String {
+fn configured_agent_model<'a>(cfg: &'a Value, name: &str) -> Option<&'a Value> {
+    ["agents", "agent"].into_iter().find_map(|container| {
+        cfg.get(container)?
+            .get(name)?
+            .get("model")
+            .filter(|v| !model_ref_string(Some(v)).is_empty())
+    })
+}
+
+pub(crate) fn model_ref_string(r: Option<&Value>) -> String {
     match r {
         Some(Value::String(s)) => s.split('#').next().unwrap_or("").trim().to_string(),
         Some(Value::Object(obj)) => {
@@ -336,11 +345,7 @@ pub fn resolve_opencode_caps(
         let ref_str = if !w.model.is_empty() {
             w.model.clone()
         } else {
-            let from_agent = cfg
-                .get("agents")
-                .or_else(|| cfg.get("agent"))
-                .and_then(|a| a.get(&w.agent))
-                .and_then(|a| a.get("model"));
+            let from_agent = configured_agent_model(cfg, &w.agent);
             let m = model_ref_string(from_agent);
             if !m.is_empty() {
                 m
@@ -2467,11 +2472,7 @@ impl Profile {
                     model = Some(m.clone());
                 }
             }
-            let am = cfg
-                .get("agents")
-                .or_else(|| cfg.get("agent"))
-                .and_then(|a| a.get(agent))
-                .and_then(|a| a.get("model"));
+            let am = configured_agent_model(&cfg, agent);
             if let Some(m) = am {
                 if !m.is_null() {
                     agent_model = Some(m.clone());
@@ -3139,6 +3140,21 @@ mod tests {
             );
         }
         assert!(offer.taken.await.unwrap());
+    }
+
+    #[test]
+    fn mixed_agent_containers_resolve_per_agent() {
+        let cfg = json!({"agents":{"other":{}},"agent":{"build":{"model":"vendor/m"}}});
+        let workers =
+            json!({"maxContext":80000,"workers":{"oc":{"runs":"opencode","agent":"build"}}});
+        assert_eq!(
+            resolve_opencode_caps(
+                &cfg,
+                &workers,
+                &HashMap::from([("vendor/m".into(), 100000)])
+            ),
+            vec![("vendor/m".into(), 80000)]
+        );
     }
 
     #[test]
