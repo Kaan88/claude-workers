@@ -1,7 +1,9 @@
+mod auth;
 mod config;
 mod job;
 mod mcp;
 mod runner;
+mod service;
 mod state;
 
 use config::{mtime_ms, Config, MIN_MS, SLOT_BEAT_MS};
@@ -17,6 +19,28 @@ use tokio::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(sub) = args.first().map(String::as_str) {
+        match sub {
+            "supervise" => {
+                let launch = args.get(1).map(String::as_str).unwrap_or("");
+                let env_port = args.get(2).and_then(|s| s.parse::<u16>().ok());
+                let env_token = args.get(3).map(String::as_str);
+                if let Err(e) = service::supervisor::run_supervisor(launch, env_port, env_token).await
+                {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
+            "auth" => {
+                let code = auth::run_auth_cli(&args[1..]).await;
+                std::process::exit(code);
+            }
+            _ => {}
+        }
+    }
+
     let cfg = Config::from_env();
     let watch_paths = [
         cfg.workers_file.clone(),

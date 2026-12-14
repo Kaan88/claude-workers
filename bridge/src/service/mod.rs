@@ -1,0 +1,2109 @@
+pub mod http;
+pub mod supervisor;
+
+use crate::{
+    config::{find_opencode, resolve_path},
+    state::{now_ms, random_uuid},
+};
+use http::{percent_encode, service_api, ServiceEndpoint};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    future::Future,
+    net::TcpListener,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
+};
+use tokio::process::Command;
+use workers_core::{
+    identity::{
+        legacy_bridge, legacy_worker, matches as process_matches, process_birth,
+    },
+    jsonc::{decode_jsonc, is_secret_key_name, provider_secrets, without_magic, Sha256},
+    lock::atomic_write_retry,
+    paths::home_path,
+};
+
+#[derive(Debug, Clone)]
+pub struct ServiceError {
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+impl ServiceError {
+    pub fn msg(m: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: m.into(),
+        }
+    }
+    pub fn coded(code: &'static str, m: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            message: m.into(),
+        }
+    }
+}
+
+impl From<String> for ServiceError {
+    fn from(message: String) -> Self {
+        Self::msg(message)
+    }
+}
+
+impl From<&str> for ServiceError {
+    fn from(message: &str) -> Self {
+        Self::msg(message)
+    }
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigDrain {
+    pub fallbacks: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub hash: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub birth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub launch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_drain: Option<ConfigDrain>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdmissionTicket {
+    pid: u32,
+    birth: String,
+    ticket: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Registration {
+    pid: u32,
+    url: String,
+    password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeaseChild {
+    pid: u32,
+    birth: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeaseRecord {
+    pid: Option<u32>,
+    birth: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<LeaseChild>,
+}
+
+pub struct Snapshot {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub hash: String,
+}
+
+#[derive(Clone)]
+pub struct Profile {
+    pub home: PathBuf,
+    pub home_overridden: bool,
+    pub root: PathBuf,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub xdg_state_home: PathBuf,
+    pub xdg_data_home: PathBuf,
+    pub opencode_db: PathBuf,
+    pub registration: PathBuf,
+    pub contract: PathBuf,
+    pub manifest: PathBuf,
+    pub leases: PathBuf,
+    pub admission: PathBuf,
+    pub worker_file: PathBuf,
+    pub exe: String,
+}
+
+fn self_birth_cached() -> Result<String, ServiceError> {
+    static CELL: OnceLock<String> = OnceLock::new();
+    if let Some(s) = CELL.get() {
+        return Ok(s.clone());
+    }
+    let stamp = process_birth(std::process::id())
+        .map_err(|e| ServiceError::msg(format!("Cannot verify worker process creation time: {e}")))?
+        .ok_or_else(|| ServiceError::msg("Cannot verify worker process creation time."))?;
+    let _ = CELL.set(stamp.clone());
+    Ok(stamp)
+}
+
+fn skip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(auth\.json|service(?:-[\w-]+)?\.json|node_modules|\.git)$|\.(bak|backup)|\.lock(?:$|\.(?:guard|claim)-)|\.(db|sqlite)(-wal|-shm)?$",
+        )
+        .expect("valid skip regex")
+    })
+}
+
+fn strip_secret_env_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(_API_KEY|_AUTH_TOKEN|_ACCESS_TOKEN)$|^WORKERS_PROVIDER_")
+            .expect("valid secret env regex")
+    })
+}
+
+/// Canonicalizes a path even when leaf components do not exist yet.
+/// Matches `job-service.mjs:canonical`.
+pub fn canonical_path(file: &Path) -> Result<PathBuf, ServiceError> {
+    if file.exists() {
+        return fs::canonicalize(file)
+            .map_err(|e| ServiceError::msg(format!("Worker profile path error: {e}")));
+    }
+    let Some(parent) = file.parent() else {
+        return Err(ServiceError::msg("Worker profile drive is unavailable."));
+    };
+    if parent == file || parent.as_os_str().is_empty() {
+        return Err(ServiceError::msg("Worker profile drive is unavailable."));
+    }
+    let base = file
+        .file_name()
+        .ok_or_else(|| ServiceError::msg("Worker profile path error."))?;
+    Ok(canonical_path(parent)?.join(base))
+}
+
+/// Returns true if `file` is equal to or inside `dir`.
+/// Matches `job-service.mjs:inside`.
+pub fn inside_dir(dir: &Path, file: &Path) -> bool {
+    let dir_comps: Vec<Component<'_>> = dir.components().collect();
+    let file_comps: Vec<Component<'_>> = file.components().collect();
+    if file_comps.len() < dir_comps.len() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        dir_comps.iter().zip(file_comps.iter()).all(|(a, b)| {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        dir_comps == file_comps[..dir_comps.len()]
+    }
+}
+
+fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ServiceError> {
+    let mut text = serde_json::to_string(value)
+        .map_err(|e| ServiceError::msg(format!("JSON serialize error: {e}")))?;
+    text.push('\n');
+    atomic_write_retry(path, text.as_bytes())
+        .map_err(|e| ServiceError::msg(format!("Could not write {}: {e}", path.display())))
+}
+
+impl Profile {
+    pub fn from_env() -> Self {
+        let user_home = home_path();
+        let env_non_empty = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+
+        let workers_home_env = env_non_empty("WORKERS_HOME");
+        let home_overridden = workers_home_env.is_some();
+        let home = resolve_path(
+            &workers_home_env
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user_home.join(".config").join("claude-workers")),
+        );
+        let root = home.join("job-service");
+        let dst = resolve_path(
+            &env_non_empty("WORKERS_OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("config")),
+        );
+        let xdg_state_home = root.join("state");
+        let xdg_data_home = root.join("data");
+        let opencode_db = root.join("jobs.db");
+        let src = resolve_path(
+            &env_non_empty("OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    env_non_empty("XDG_CONFIG_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| user_home.join(".config"))
+                        .join("opencode")
+                }),
+        );
+        let registration = xdg_state_home.join("opencode").join("service.json");
+        let contract = home.join("job-service.json");
+        let manifest = root.join("generation.json");
+        let leases = root.join("clients");
+        let admission = root.join("admission");
+        let worker_file = resolve_path(
+            &env_non_empty("WORKERS_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("workers.json")),
+        );
+        let exe = find_opencode(&user_home);
+
+        Self {
+            home,
+            home_overridden,
+            root,
+            src,
+            dst,
+            xdg_state_home,
+            xdg_data_home,
+            opencode_db,
+            registration,
+            contract,
+            manifest,
+            leases,
+            admission,
+            worker_file,
+            exe,
+        }
+    }
+
+    pub fn unmigrated(&self) -> String {
+        if self.home_overridden || self.home.exists() {
+            return String::new();
+        }
+        let old = home_path().join(".config").join("opencode-bridge");
+        if old.exists() {
+            format!(
+                "This installation has not been migrated to 4.0.0: its settings are still in {}, which this version does not read (it uses {}). Run the setup once (README, \"Install or update in one step\", or `node install.mjs` in the install folder); it moves the settings, the registrations and the permission rules to the new names. Then restart the Claude sessions.",
+                old.display(),
+                self.home.display()
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn read_manifest(&self) -> Result<Option<Manifest>, ServiceError> {
+        match fs::read_to_string(&self.manifest) {
+            Ok(text) => serde_json::from_str::<Manifest>(&text)
+                .map(Some)
+                .map_err(|_| ServiceError::msg("Invalid worker profile file: generation.json")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(ServiceError::msg(
+                "Invalid worker profile file: generation.json",
+            )),
+        }
+    }
+
+    pub fn write_manifest(&self, gen: &Manifest) -> Result<(), ServiceError> {
+        atomic_json(&self.manifest, gen)
+    }
+
+    fn registered(&self) -> Option<Registration> {
+        let text = fs::read_to_string(&self.registration).ok()?;
+        serde_json::from_str::<Registration>(&text).ok()
+    }
+
+    pub fn endpoint_for(&self, gen: &Manifest, port: u16) -> Option<ServiceEndpoint> {
+        let r = self.registered()?;
+        let birth = gen.birth.as_ref()?;
+        if Some(r.pid) == gen.pid && r.url == format!("http://127.0.0.1:{port}") {
+            Some(ServiceEndpoint {
+                pid: r.pid,
+                url: r.url,
+                password: r.password,
+                birth: birth.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn endpoint(&self, gen: &Manifest) -> Option<ServiceEndpoint> {
+        let port = gen.port?;
+        self.endpoint_for(gen, port)
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, ServiceError> {
+        let mut files = BTreeMap::new();
+        let mut digest = Sha256::new();
+        let header = json!([
+            self.src.to_string_lossy().as_ref(),
+            self.dst.to_string_lossy().as_ref()
+        ])
+        .to_string();
+        digest.update(header.as_bytes());
+
+        let canon_root = canonical_path(&self.root)?;
+        let canon_dst = canonical_path(&self.dst)?;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            dir: &Path,
+            prefix: &str,
+            parents: &HashSet<PathBuf>,
+            canon_root: &Path,
+            canon_dst: &Path,
+            files: &mut BTreeMap<String, Vec<u8>>,
+            digest: &mut Sha256,
+        ) -> Result<(), ServiceError> {
+            let real = canonical_path(dir)?;
+            if parents.contains(&real)
+                || [canon_root, canon_dst].iter().any(|p| {
+                    inside_dir(p, &real) || (!prefix.is_empty() && inside_dir(&real, p))
+                })
+            {
+                return Ok(());
+            }
+            let mut next_parents = parents.clone();
+            next_parents.insert(real);
+
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .map_err(|e| ServiceError::msg(format!("Could not read config dir: {e}")))?
+                .flatten()
+                .collect();
+            entries.sort_by(|a, b| {
+                a.file_name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.file_name().to_string_lossy().to_lowercase())
+                    .then_with(|| a.file_name().cmp(&b.file_name()))
+            });
+
+            for e in entries {
+                let fname = e.file_name().to_string_lossy().into_owned();
+                if skip_re().is_match(&fname) {
+                    continue;
+                }
+                let name = if prefix.is_empty() {
+                    fname.clone()
+                } else {
+                    format!("{prefix}{}{fname}", std::path::MAIN_SEPARATOR)
+                };
+                let file = e.path();
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                let is_symlink = ft.is_symlink();
+                let meta = if is_symlink {
+                    match fs::metadata(&file) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    }
+                } else {
+                    match e.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    }
+                };
+                if is_symlink {
+                    if let Ok(target) = canonical_path(&file) {
+                        let base = target
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if skip_re().is_match(&base)
+                            || [canon_root, canon_dst]
+                                .iter()
+                                .any(|d| inside_dir(d, &target))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if meta.is_dir() {
+                    walk(
+                        &file,
+                        &name,
+                        &next_parents,
+                        canon_root,
+                        canon_dst,
+                        files,
+                        digest,
+                    )?;
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let mut bytes = fs::read(&file)
+                    .map_err(|err| ServiceError::msg(format!("Could not read {name}: {err}")))?;
+                if name == "opencode.json" || name == "opencode.jsonc" {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let cfg = decode_jsonc(&text).map_err(|_| {
+                        ServiceError::msg(format!("Could not parse {name} for workers."))
+                    })?;
+                    let lean = without_magic(&cfg);
+                    let changed_magic = lean.is_some();
+                    let mut doc = lean.unwrap_or(cfg);
+                    let values = provider_secrets(&mut doc, &name);
+                    let vals_json =
+                        serde_json::to_string(&Value::Object(values.clone())).unwrap_or_default();
+                    digest.update(vals_json.as_bytes());
+                    if changed_magic || !values.is_empty() {
+                        let mut pretty = serde_json::to_string_pretty(&doc).unwrap_or_default();
+                        pretty.push('\n');
+                        bytes = pretty.into_bytes();
+                    }
+                }
+                let meta_json = json!([name, bytes.len()]).to_string();
+                digest.update(meta_json.as_bytes());
+                digest.update(&bytes);
+                files.insert(name, bytes);
+            }
+            Ok(())
+        }
+
+        if self.src.exists() {
+            walk(
+                &self.src,
+                "",
+                &HashSet::new(),
+                &canon_root,
+                &canon_dst,
+                &mut files,
+                &mut digest,
+            )?;
+        }
+        Ok(Snapshot {
+            files,
+            hash: digest.finalize_hex(),
+        })
+    }
+
+    fn install(&self, snap: &Snapshot, previous: Option<&Manifest>) -> Result<(), ServiceError> {
+        fs::create_dir_all(&self.dst)
+            .map_err(|e| ServiceError::msg(format!("Could not create worker config dir: {e}")))?;
+        let canon_dst = canonical_path(&self.dst)?;
+        if let Some(prev) = previous {
+            for name in &prev.files {
+                if !snap.files.contains_key(name) && !skip_re().is_match(name) {
+                    let target = self.dst.join(name);
+                    if let Some(parent) = target.parent() {
+                        if canonical_path(parent)
+                            .is_ok_and(|cp| inside_dir(&canon_dst, &cp))
+                        {
+                            let _ = fs::remove_file(&target);
+                        }
+                    }
+                }
+            }
+        }
+        for (name, bytes) in &snap.files {
+            let file = self.dst.join(name);
+            let parent = file.parent().unwrap_or(&self.dst);
+            if !inside_dir(&canon_dst, &canonical_path(parent)?) {
+                return Err(ServiceError::msg(
+                    "Unexpected link in the generated worker config.",
+                ));
+            }
+            fs::create_dir_all(parent).map_err(|e| {
+                ServiceError::msg(format!("Could not create worker config subdir: {e}"))
+            })?;
+            atomic_write_retry(&file, bytes).map_err(|e| {
+                ServiceError::msg(format!("Could not write worker config {name}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn install_generation(
+        &self,
+        snap: &Snapshot,
+        previous: Option<&Manifest>,
+    ) -> Result<Manifest, ServiceError> {
+        self.install(snap, previous)?;
+        let gen = Manifest {
+            hash: snap.hash.clone(),
+            files: snap.files.keys().cloned().collect(),
+            pid: None,
+            birth: None,
+            port: None,
+            launch: None,
+            requested: None,
+            spawning: None,
+            stopping: None,
+            private_since: None,
+            config_drain: None,
+            extra: Map::new(),
+        };
+        self.write_manifest(&gen)?;
+        Ok(gen)
+    }
+
+    pub fn environment(
+        &self,
+        svc: Option<&ServiceEndpoint>,
+        cwd: &Path,
+        load_keys: bool,
+    ) -> HashMap<String, String> {
+        let mut env_map: HashMap<String, String> = env::vars().collect();
+        env_map.insert(
+            "OPENCODE_CONFIG_DIR".into(),
+            self.dst.to_string_lossy().into_owned(),
+        );
+        env_map.insert(
+            "XDG_STATE_HOME".into(),
+            self.xdg_state_home.to_string_lossy().into_owned(),
+        );
+        env_map.insert(
+            "XDG_DATA_HOME".into(),
+            self.xdg_data_home.to_string_lossy().into_owned(),
+        );
+        env_map.insert(
+            "OPENCODE_DB".into(),
+            self.opencode_db.to_string_lossy().into_owned(),
+        );
+        env_map.insert("PWD".into(), cwd.to_string_lossy().into_owned());
+
+        for key in [
+            "OPENCODE_PASSWORD",
+            "OPENCODE_SERVER_PASSWORD",
+            "OPENCODE_SESSION_ID",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+        ] {
+            env_map.remove(key);
+        }
+        if svc.is_some() || !load_keys {
+            let re = strip_secret_env_re();
+            env_map.retain(|k, _| !re.is_match(k));
+        }
+        if let Some(s) = svc {
+            env_map.insert("OPENCODE_PASSWORD".into(), s.password.clone());
+        }
+        if load_keys {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                let file = self.src.join(name);
+                if let Ok(text) = fs::read_to_string(&file) {
+                    if let Ok(mut cfg) = decode_jsonc(&text) {
+                        let secrets = provider_secrets(&mut cfg, name);
+                        for (k, v) in secrets {
+                            if let Some(s) = v.as_str() {
+                                env_map.insert(k, s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        env_map
+    }
+
+    pub fn target_args(svc: Option<&ServiceEndpoint>) -> Vec<String> {
+        match svc {
+            Some(s) => vec!["--server".into(), s.url.clone()],
+            None => vec!["--standalone".into()],
+        }
+    }
+
+    /// Lamport's bakery cross-process lock in `root/admission`.
+    /// Matches `job-service.mjs:locked` identically so Node and Rust coordinators share the same election.
+    pub async fn locked<T, F, Fut>(&self, action: F) -> Result<T, ServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, ServiceError>>,
+    {
+        let id = random_uuid();
+        fs::create_dir_all(&self.admission)
+            .map_err(|e| ServiceError::msg(format!("Could not create admission dir: {e}")))?;
+        let file = self.admission.join(&id);
+        let mut ticket = AdmissionTicket {
+            pid: std::process::id(),
+            birth: self_birth_cached()?,
+            ticket: 0,
+        };
+
+        let read_peers = || -> Vec<(String, AdmissionTicket)> {
+            let mut out = Vec::new();
+            let Ok(entries) = fs::read_dir(&self.admission) else {
+                return out;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == id || name.ends_with(".tmp") {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(text) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(rec) = serde_json::from_str::<AdmissionTicket>(&text) else {
+                    continue;
+                };
+                if !process_matches(rec.pid, &rec.birth).unwrap_or(false) {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
+                out.push((name, rec));
+            }
+            out
+        };
+
+        atomic_json(&file, &ticket)?;
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Guard(file.clone());
+
+        let max_ticket = read_peers()
+            .iter()
+            .map(|(_, r)| r.ticket)
+            .max()
+            .unwrap_or(0);
+        ticket.ticket = max_ticket.saturating_add(1);
+        atomic_json(&file, &ticket)?;
+
+        let until = now_ms() + 120_000;
+        loop {
+            let blocked = read_peers().iter().any(|(name, r)| {
+                r.ticket == 0
+                    || r.ticket < ticket.ticket
+                    || (r.ticket == ticket.ticket && name.as_str() < id.as_str())
+            });
+            if !blocked {
+                break;
+            }
+            if now_ms() > until {
+                return Err(ServiceError::msg(
+                    "Worker profile is blocked by another coordinator.",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        action().await
+    }
+
+    pub async fn healthy(&self, svc: &ServiceEndpoint, timeout: Duration) -> bool {
+        service_api(svc, "/api/info", "GET", None, timeout)
+            .await
+            .ok()
+            .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            .is_some_and(|p| p == u64::from(svc.pid))
+    }
+
+    pub fn publish(&self, svc: Option<&ServiceEndpoint>) {
+        let value = json!({
+            "version": 1,
+            "env": {
+                "OPENCODE_CONFIG_DIR": self.dst.to_string_lossy().as_ref(),
+                "XDG_STATE_HOME": self.xdg_state_home.to_string_lossy().as_ref(),
+                "XDG_DATA_HOME": self.xdg_data_home.to_string_lossy().as_ref(),
+                "OPENCODE_DB": self.opencode_db.to_string_lossy().as_ref(),
+            },
+            "registration": self.registration.to_string_lossy().as_ref(),
+            "sourceConfig": self.src.to_string_lossy().as_ref(),
+            "workers": self.worker_file.to_string_lossy().as_ref(),
+            "address": svc.map(|s| Value::String(s.url.clone())).unwrap_or(Value::Null),
+        });
+        let last = fs::read_to_string(&self.contract)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if last.as_ref() != Some(&value) {
+            let _ = atomic_json(&self.contract, &value);
+        }
+    }
+
+    pub async fn interrupt(svc: &ServiceEndpoint, id: &str) -> Result<Value, String> {
+        service_api(
+            svc,
+            &format!("/api/session/{}/interrupt", percent_encode(id)),
+            "POST",
+            None,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn readers(&self, svc: Option<&ServiceEndpoint>) -> Result<Vec<String>, ServiceError> {
+        let mut clients = Vec::new();
+        let mut held: HashSet<String> = HashSet::new();
+        let mut stale: Vec<(PathBuf, Option<LeaseRecord>)> = Vec::new();
+
+        let entries = match fs::read_dir(&self.leases) {
+            Ok(e) => e,
+            Err(_) => return Ok(clients),
+        };
+        for entry in entries.flatten() {
+            let f = entry.file_name().to_string_lossy().into_owned();
+            if f.ends_with(".tmp") {
+                continue;
+            }
+            let file = entry.path();
+            let text = match fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    clients.push(f);
+                    continue;
+                }
+            };
+            let rec: Option<LeaseRecord> = serde_json::from_str(&text).ok();
+            let pid = f
+                .split('-')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if text.trim().is_empty() && legacy_bridge(pid) {
+                return Err(ServiceError::msg(format!(
+                    "An older bridge (3.4.0, process {pid}) is still using the worker profile. Close or restart the Claude session that runs it, then retry."
+                )));
+            }
+            let owner_alive = rec
+                .as_ref()
+                .and_then(|r| r.pid.map(|p| (p, r.birth.as_str())))
+                .is_some_and(|(p, b)| process_matches(p, b).unwrap_or(false));
+            let child_alive = f.ends_with("-private")
+                && rec
+                    .as_ref()
+                    .and_then(|r| r.child.as_ref())
+                    .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false));
+            if owner_alive || child_alive {
+                clients.push(f);
+                if let Some(ses) = rec.and_then(|r| r.session) {
+                    held.insert(ses);
+                }
+                continue;
+            }
+            stale.push((file, rec));
+        }
+
+        for (file, rec) in stale {
+            let has_session_or_title = rec
+                .as_ref()
+                .is_some_and(|r| r.session.is_some() || r.title.is_some());
+            let already_held = rec
+                .as_ref()
+                .and_then(|r| r.session.as_deref())
+                .is_some_and(|s| held.contains(s));
+            if has_session_or_title && !already_held {
+                let Some(svc) = svc else {
+                    continue;
+                };
+                let rec = rec.expect("checked");
+                let active = service_api(svc, "/api/session/active", "GET", None, Duration::from_secs(8))
+                    .await
+                    .map_err(ServiceError::msg)?;
+                let active_map = active
+                    .get("data")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut session = rec.session.clone();
+                if session.is_none() {
+                    if let Some(ref title) = rec.title {
+                        for id in active_map.keys() {
+                            if held.contains(id) {
+                                continue;
+                            }
+                            if let Ok(info) = service_api(
+                                svc,
+                                &format!("/api/session/{}", percent_encode(id)),
+                                "GET",
+                                None,
+                                Duration::from_secs(8),
+                            )
+                            .await
+                            {
+                                if info.get("data").and_then(|d| d.get("title")).and_then(Value::as_str)
+                                    == Some(title.as_str())
+                                {
+                                    session = Some(id.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref ses) = session {
+                    if active_map.contains_key(ses) {
+                        Self::interrupt(svc, ses).await.map_err(ServiceError::msg)?;
+                        let end = now_ms() + 5000;
+                        loop {
+                            let cur = service_api(
+                                svc,
+                                "/api/session/active",
+                                "GET",
+                                None,
+                                Duration::from_secs(8),
+                            )
+                            .await
+                            .map_err(ServiceError::msg)?;
+                            let still = cur
+                                .get("data")
+                                .and_then(Value::as_object)
+                                .is_some_and(|m| m.contains_key(ses));
+                            if !still {
+                                break;
+                            }
+                            if now_ms() > end {
+                                return Err(ServiceError::msg(
+                                    "Worker service is blocked by a previous session still stopping.",
+                                ));
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    } else if rec
+                        .child
+                        .as_ref()
+                        .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false))
+                    {
+                        if let Some(name) = file.file_name() {
+                            clients.push(name.to_string_lossy().into_owned());
+                        }
+                        continue;
+                    }
+                } else if rec
+                    .child
+                    .as_ref()
+                    .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false))
+                {
+                    if let Some(name) = file.file_name() {
+                        clients.push(name.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
+            }
+            let _ = fs::remove_file(&file);
+        }
+
+        Ok(clients)
+    }
+
+    pub async fn stop_idle(
+        &self,
+        svc: &ServiceEndpoint,
+        gen: &mut Manifest,
+    ) -> Result<bool, ServiceError> {
+        let active = service_api(svc, "/api/session/active", "GET", None, Duration::from_secs(8))
+            .await
+            .map_err(ServiceError::msg)?;
+        let count = active
+            .get("data")
+            .and_then(Value::as_object)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if count > 0 {
+            return Ok(false);
+        }
+        gen.stopping = Some(now_ms());
+        self.write_manifest(gen)?;
+
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["service", "stop"])
+            .current_dir(&self.root)
+            .env_clear()
+            .envs(self.environment(None, &self.root, false))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let status = tokio::time::timeout(Duration::from_secs(12), cmd.status())
+            .await
+            .map_err(|_| ServiceError::msg("Timed out stopping worker service."))?
+            .map_err(|e| ServiceError::msg(format!("Could not stop worker service: {e}")))?;
+        if !status.success() {
+            return Err(ServiceError::msg("opencode service stop exited non-zero."));
+        }
+
+        let end = now_ms() + 3000;
+        while process_matches(svc.pid, &svc.birth).unwrap_or(false) && now_ms() < end {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if process_matches(svc.pid, &svc.birth).unwrap_or(false) {
+            return Ok(false);
+        }
+        self.forget(gen)?;
+        Ok(true)
+    }
+
+    pub fn forget(&self, gen: &mut Manifest) -> Result<(), ServiceError> {
+        gen.pid = None;
+        gen.birth = None;
+        gen.stopping = None;
+        self.write_manifest(gen)
+    }
+
+    pub async fn refresh_after_release(&self, svc: &ServiceEndpoint) {
+        let has_drain = self
+            .read_manifest()
+            .ok()
+            .flatten()
+            .and_then(|m| m.config_drain)
+            .is_some();
+        if !has_drain {
+            return;
+        }
+        let _ = self
+            .locked(|| async {
+                let Some(mut gen) = self.read_manifest()? else {
+                    return Ok(());
+                };
+                if gen.config_drain.is_none()
+                    || gen.stopping.is_some()
+                    || gen.pid != Some(svc.pid)
+                    || gen.birth.as_deref() != Some(svc.birth.as_str())
+                    || !process_matches(svc.pid, &svc.birth).unwrap_or(false)
+                    || !self.readers(Some(svc)).await?.is_empty()
+                {
+                    return Ok(());
+                }
+                let snap = self.snapshot()?;
+                if gen.hash != snap.hash && self.stop_idle(svc, &mut gen).await? {
+                    self.publish(None);
+                    self.install_generation(&snap, Some(&gen))?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    pub fn defines_in_snapshot(snap: &Snapshot, kind: &str, name: &str) -> bool {
+        if kind == "agent" {
+            for folder in ["agent", "agents"] {
+                let key = format!("{folder}{}{name}.md", std::path::MAIN_SEPARATOR);
+                if snap.files.contains_key(&key) {
+                    return true;
+                }
+            }
+        }
+        for file in ["opencode.json", "opencode.jsonc"] {
+            let Some(bytes) = snap.files.get(file) else {
+                continue;
+            };
+            let Ok(cfg) = decode_jsonc(&String::from_utf8_lossy(bytes)) else {
+                continue;
+            };
+            if kind == "agent" {
+                let found = ["agent", "agents"].iter().any(|k| {
+                    cfg.get(*k)
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.contains_key(name))
+                });
+                if found {
+                    return true;
+                }
+            }
+            if kind == "model" {
+                if let Some((prov, model_id)) = name.split_once('/') {
+                    if !prov.is_empty() {
+                        let provider = cfg
+                            .get("providers")
+                            .and_then(|p| p.get(prov))
+                            .or_else(|| cfg.get("provider").and_then(|p| p.get(prov)));
+                        if provider
+                            .and_then(|p| p.get("models"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|m| m.contains_key(model_id))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    async fn config_blocker(
+        &self,
+        svc: &ServiceEndpoint,
+        snap: &Snapshot,
+        job: &ConfigJob<'_>,
+    ) -> Result<String, String> {
+        self.warm(svc, &job.cwd).await?;
+        let resp = service_api(
+            svc,
+            &format!("/api/agent?directory={}", percent_encode(&job.cwd.to_string_lossy())),
+            "GET",
+            None,
+            Duration::from_secs(8),
+        )
+        .await?;
+        let agents = resp
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let agent_name = (job.pick_agent)(&agents);
+        let current = agents
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_name.as_str()));
+        let missing = |kind: &str, name: &str| {
+            format!(
+                "Waiting for the updated config: {kind} \"{name}\" {}.",
+                if Self::defines_in_snapshot(snap, kind, name) {
+                    "is defined in the updated source but is missing from the current OpenCode service"
+                } else {
+                    "is missing from the current OpenCode service"
+                }
+            )
+        };
+        let Some(current) = current else {
+            return Ok(missing("agent", &agent_name));
+        };
+        let model_from_agent = current.get("model").and_then(|m| {
+            let p = m.get("providerID").and_then(Value::as_str)?;
+            let id = m.get("id").and_then(Value::as_str)?;
+            if !p.is_empty() && !id.is_empty() {
+                Some(format!("{p}/{id}"))
+            } else {
+                None
+            }
+        });
+        let r = job
+            .model
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or(model_from_agent)
+            .or_else(|| {
+                let cm = self.config_model(&agent_name);
+                (!cm.is_empty()).then_some(cm)
+            })
+            .unwrap_or_else(|| job.default_model.clone());
+        if r.contains('/') {
+            let listed = self.listed_models(Some(svc), &job.cwd).await?;
+            let exists = listed.iter().any(|entry| {
+                let p = entry.get("providerID").and_then(Value::as_str).unwrap_or("");
+                let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+                format!("{p}/{id}").eq_ignore_ascii_case(&r)
+            });
+            if !exists {
+                return Ok(missing("model", &r));
+            }
+        }
+        Ok(String::new())
+    }
+
+    pub async fn acquire(&self, opts: AcquireOptions<'_>) -> Result<ServiceLease, ServiceError> {
+        let old = self.unmigrated();
+        if !old.is_empty() {
+            return Err(ServiceError::msg(old));
+        }
+        let drain_wait: u64 = env::var("WORKERS_CONFIG_DRAIN_WAIT_MS")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as u64)
+            .unwrap_or(120_000);
+        let fallback_limit: u32 = 3;
+        let deadline = now_ms() + 150_000;
+        let chain_ms: u64 = env::var("WORKERS_OPENCODE_STANDALONE_CHAIN_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(600_000);
+
+        let drain_message =
+            "Waiting for OpenCode workers to finish so the worker service can load the updated config.";
+        let previous_config_note =
+            "using the previous OpenCode config; the update loads once running OpenCode jobs finish";
+
+        let mut attempted = false;
+        let mut waited: u32 = 0;
+        let mut stops: u32 = 0;
+        let mut queued = false;
+        let mut drain_started: Option<u64> = None;
+        let mut checked: Option<(u32, String, String, String)> = None;
+        let mut waiting_message = String::new();
+        let mut wait_deadline: Option<u64> = None;
+
+        loop {
+            if opts.cancelled.as_ref().is_some_and(|f| f()) {
+                return Err(ServiceError::msg(
+                    "Cancelled while waiting for the worker service.",
+                ));
+            }
+
+            let step = self
+                .locked(|| async {
+                    if let Some(wd) = wait_deadline {
+                        if now_ms() >= wd {
+                            let msg = if waiting_message.is_empty() {
+                                drain_message.to_string()
+                            } else {
+                                waiting_message.clone()
+                            };
+                            return Err(ServiceError::coded("WORKER_CONFIG_TIMEOUT", msg));
+                        }
+                    }
+
+                    let user_opencode = home_path().join(".config").join("opencode");
+                    let dest_canon = canonical_path(&self.dst)?;
+                    let root_canon = canonical_path(&self.root)?;
+                    for source in [&self.src, &user_opencode] {
+                        let source_canon = canonical_path(source)?;
+                        if inside_dir(&source_canon, &dest_canon)
+                            || inside_dir(&dest_canon, &source_canon)
+                            || inside_dir(&source_canon, &root_canon)
+                        {
+                            return Err(ServiceError::msg(
+                                "The worker profile and personal config directories must be separate.",
+                            ));
+                        }
+                    }
+
+                    fs::create_dir_all(&self.leases).map_err(|e| {
+                        ServiceError::msg(format!("Could not create leases dir: {e}"))
+                    })?;
+
+                    let mut gen = self.read_manifest()?;
+                    let mut svc: Option<ServiceEndpoint> = None;
+                    let mut note = String::new();
+                    let mut previous_config = false;
+
+                    if gen.as_ref().is_some_and(|g| g.spawning == Some(true)) {
+                        return Err(ServiceError::msg(
+                            "Worker launch was interrupted before ownership was recorded. Verify the worker service is stopped before resetting its generation.",
+                        ));
+                    }
+                    if let Some(g) = gen.as_mut() {
+                        if g.launch.is_some() {
+                            if now_ms().saturating_sub(g.requested.unwrap_or(0)) < 30_000 {
+                                return Ok(None);
+                            }
+                            g.launch = None;
+                            self.write_manifest(g)?;
+                            attempted = true;
+                        }
+                    }
+
+                    let gen_matches = gen
+                        .as_ref()
+                        .and_then(|g| g.pid.zip(g.birth.as_deref()))
+                        .is_some_and(|(p, b)| process_matches(p, b).unwrap_or(false));
+
+                    if gen_matches {
+                        let g = gen.as_mut().expect("checked");
+                        if let Some(stopping_at) = g.stopping {
+                            if now_ms().saturating_sub(stopping_at) < 15_000 {
+                                return Ok(None);
+                            }
+                            g.stopping = None;
+                            self.write_manifest(g)?;
+                        }
+                        let ep = self.endpoint(g);
+                        let is_ok = match &ep {
+                            Some(e) => {
+                                self.healthy(
+                                    e,
+                                    Duration::from_millis(if waited > 0 { 6000 } else { 1500 }),
+                                )
+                                .await
+                            }
+                            None => false,
+                        };
+                        if !is_ok {
+                            waited += 1;
+                            if now_ms() < deadline {
+                                return Ok(None);
+                            }
+                            return Err(ServiceError::msg(
+                                "Worker service is alive but not responding; jobs.db is reserved. Its supervisor ends a service that stays silent; retry in a few minutes.",
+                            ));
+                        }
+                        svc = ep;
+                    } else {
+                        if let Some(g) = gen.as_mut() {
+                            if g.birth.is_none() {
+                                if let (Some(r), Some(port)) = (self.registered(), g.port) {
+                                    if r.url == format!("http://127.0.0.1:{port}")
+                                        && legacy_worker(r.pid, port)
+                                    {
+                                        return Err(ServiceError::msg(format!(
+                                            "A worker service that this bridge did not start is running unsupervised (process {}, port {}), most likely left by an older bridge (3.4.0). Close or restart every Claude session that still runs the old bridge, end that process, then retry.",
+                                            r.pid, port
+                                        )));
+                                    }
+                                }
+                            }
+                            if g.pid.is_some() || g.stopping.is_some() {
+                                self.forget(g)?;
+                            }
+                        }
+                    }
+
+                    let clients = self.readers(svc.as_ref()).await?;
+                    let snap = match self.snapshot() {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            if gen.is_none() {
+                                return Err(e);
+                            }
+                            note = "Worker config could not be refreshed; using its last installed copy.".into();
+                            None
+                        }
+                    };
+
+                    let mut wait_for_drain = |message: &str,
+                                              can_fallback: bool,
+                                              drain_started: &mut Option<u64>|
+                     -> Result<Option<ServiceLease>, ServiceError> {
+                        if !opts.wait_for_config {
+                            return Err(ServiceError::coded("WORKER_CONFIG_DRAINING", message));
+                        }
+                        drain_started.get_or_insert_with(now_ms);
+                        wait_deadline = if can_fallback {
+                            None
+                        } else {
+                            opts.config_job.as_ref().map(|cj| cj.deadline)
+                        };
+                        if waiting_message != message {
+                            waiting_message = message.to_string();
+                            if let Some(ref w) = opts.waiting {
+                                w(message);
+                            }
+                        }
+                        if let Some(wd) = wait_deadline {
+                            if now_ms() >= wd {
+                                return Err(ServiceError::coded("WORKER_CONFIG_TIMEOUT", message));
+                            }
+                        }
+                        queued = true;
+                        Ok(None)
+                    };
+
+                    if let Some(ref snap) = snap {
+                        let hash_differs = gen.as_ref().is_none_or(|g| g.hash != snap.hash);
+                        if hash_differs && !(svc.is_some() && opts.continuing) {
+                            if svc.is_some() {
+                                if let Some(g) = gen.as_mut() {
+                                    if g.config_drain.is_none() {
+                                        g.config_drain = Some(ConfigDrain { fallbacks: 0 });
+                                        self.write_manifest(g)?;
+                                    }
+                                }
+                            }
+                            if let Some(ref ep) = svc.clone() {
+                                if clients.is_empty() {
+                                    if stops >= 2 {
+                                        return Err(ServiceError::msg(
+                                            "The idle worker service did not stop for a config refresh. Retry once it has stopped.",
+                                        ));
+                                    }
+                                    let g = gen.as_mut().expect("manifest");
+                                    match self.stop_idle(ep, g).await {
+                                        Ok(true) => {
+                                            svc = None;
+                                        }
+                                        Ok(false) => {
+                                            if g.stopping.is_some() {
+                                                stops += 1;
+                                                return wait_for_drain(drain_message, false, &mut drain_started);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            if g.stopping.is_none() {
+                                                return Err(ServiceError::msg(
+                                                    "Could not verify that the OpenCode worker service is idle for a config refresh.",
+                                                ));
+                                            }
+                                            stops += 1;
+                                            return wait_for_drain(drain_message, false, &mut drain_started);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref ep) = svc {
+                                let Some(ref cj) = opts.config_job else {
+                                    return wait_for_drain(drain_message, false, &mut drain_started);
+                                };
+                                if !opts.wait_for_config {
+                                    return wait_for_drain(drain_message, false, &mut drain_started);
+                                }
+                                let ds = *drain_started.get_or_insert_with(now_ms);
+                                let need_check = checked.as_ref().is_none_or(|(p, b, h, _)| {
+                                    *p != ep.pid || b != &ep.birth || h != &snap.hash
+                                });
+                                if need_check {
+                                    match self.config_blocker(ep, snap, cj).await {
+                                        Ok(msg) => {
+                                            checked = Some((
+                                                ep.pid,
+                                                ep.birth.clone(),
+                                                snap.hash.clone(),
+                                                msg,
+                                            ));
+                                        }
+                                        Err(_) => {
+                                            return wait_for_drain(
+                                                "Waiting for the updated config; the current OpenCode catalog could not be verified.",
+                                                false,
+                                                &mut drain_started,
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some((_, _, _, ref msg)) = checked {
+                                    if !msg.is_empty() {
+                                        return wait_for_drain(msg, false, &mut drain_started);
+                                    }
+                                }
+                                let fallbacks = gen
+                                    .as_ref()
+                                    .and_then(|g| g.config_drain.as_ref())
+                                    .map(|d| d.fallbacks)
+                                    .unwrap_or(0);
+                                if fallbacks >= fallback_limit {
+                                    return wait_for_drain(
+                                        "Waiting for OpenCode workers to finish; the previous config has reached its fallback limit.",
+                                        false,
+                                        &mut drain_started,
+                                    );
+                                }
+                                if now_ms().saturating_sub(ds) < drain_wait {
+                                    return wait_for_drain(drain_message, true, &mut drain_started);
+                                }
+                                previous_config = true;
+                                note = previous_config_note.into();
+                            } else if clients.iter().any(|f| f.ends_with("-private")) {
+                                return wait_for_drain(drain_message, false, &mut drain_started);
+                            }
+                        }
+                    }
+
+                    if svc.is_none() {
+                        if let Some(ref snap) = snap {
+                            if gen.as_ref().is_none_or(|g| g.hash != snap.hash) {
+                                gen = Some(self.install_generation(snap, gen.as_ref())?);
+                            }
+                        }
+                        let has_private = clients.iter().any(|f| f.ends_with("-private"));
+                        if has_private {
+                            let ps = gen.as_ref().and_then(|g| g.private_since).unwrap_or(0);
+                            if now_ms().saturating_sub(ps) >= chain_ms {
+                                queued = true;
+                                if let Some(ref w) = opts.waiting {
+                                    w("Waiting for standalone workers to finish so that the worker service can start.");
+                                }
+                                return Ok(None);
+                            }
+                            note = "Worker service is unavailable while standalone workers run; using standalone for this job.".into();
+                        } else if !attempted {
+                            attempted = true;
+                            let g = gen.as_mut().ok_or_else(|| {
+                                ServiceError::msg(
+                                    "Cannot establish ownership of the worker service profile.",
+                                )
+                            })?;
+                            let port = TcpListener::bind("127.0.0.1:0")
+                                .and_then(|l| l.local_addr())
+                                .map(|a| a.port())
+                                .map_err(|e| {
+                                    ServiceError::msg(format!("Cannot allocate service port: {e}"))
+                                })?;
+                            let token = random_uuid();
+                            g.port = Some(port);
+                            g.launch = Some(token.clone());
+                            g.requested = Some(now_ms());
+                            self.write_manifest(g)?;
+
+                            let mut launch_env: HashMap<String, String> = env::vars().collect();
+                            launch_env.remove("OPENCODE_PASSWORD");
+                            launch_env.remove("OPENCODE_SERVER_PASSWORD");
+                            let self_exe = env::current_exe().map_err(|e| {
+                                ServiceError::msg(format!("Cannot find bridge executable: {e}"))
+                            })?;
+                            match supervisor::launch_independent_supervisor(
+                                &self_exe,
+                                &token,
+                                &self.root,
+                                &launch_env,
+                            )
+                            .await
+                            {
+                                Ok(()) => return Ok(None),
+                                Err(_) => {
+                                    g.launch = None;
+                                    self.write_manifest(g)?;
+                                }
+                            }
+                        }
+                        if note.is_empty() {
+                            note =
+                                "Worker service failed to start; using standalone for this job."
+                                    .into();
+                        }
+                        if !has_private {
+                            if let Some(g) = gen.as_mut() {
+                                g.private_since = Some(now_ms());
+                                self.write_manifest(g)?;
+                            }
+                        }
+                    }
+
+                    let g = gen.as_mut().ok_or_else(|| {
+                        ServiceError::msg(
+                            "Cannot establish ownership of the worker service profile.",
+                        )
+                    })?;
+                    self.publish(svc.as_ref());
+                    let suffix = if svc.is_some() { "service" } else { "private" };
+                    let lease_file = self
+                        .leases
+                        .join(format!("{}-{}-{suffix}", std::process::id(), random_uuid()));
+                    let rec = LeaseRecord {
+                        pid: Some(std::process::id()),
+                        birth: self_birth_cached()?,
+                        session: None,
+                        title: None,
+                        child: None,
+                    };
+                    if previous_config {
+                        if let Some(ref mut cd) = g.config_drain {
+                            cd.fallbacks += 1;
+                            self.write_manifest(g)?;
+                        }
+                    }
+                    atomic_json(&lease_file, &rec)?;
+
+                    Ok(Some(ServiceLease {
+                        profile: self.clone(),
+                        svc,
+                        note,
+                        previous_config,
+                        file: lease_file,
+                        inner: Arc::new(StdMutex::new(LeaseInner {
+                            rec,
+                            abandoned: false,
+                            released: false,
+                        })),
+                    }))
+                })
+                .await?;
+
+            if let Some(lease) = step {
+                if queued {
+                    if let Some(ref w) = opts.waiting {
+                        w("");
+                    }
+                }
+                return Ok(lease);
+            }
+
+            let wait_ms = if queued {
+                let until_fallback = match (opts.config_job.as_ref(), drain_started) {
+                    (Some(_), Some(ds)) => {
+                        let rem = (ds + drain_wait).saturating_sub(now_ms());
+                        if rem > 0 { rem } else { u64::MAX }
+                    }
+                    _ => u64::MAX,
+                };
+                let until_timeout = match wait_deadline {
+                    Some(wd) => wd.saturating_sub(now_ms()).max(1),
+                    None => u64::MAX,
+                };
+                1000u64.min(until_fallback).min(until_timeout)
+            } else {
+                200
+            };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+    }
+
+    pub async fn warm(&self, svc: &ServiceEndpoint, cwd: &Path) -> Result<(), String> {
+        let until = now_ms() + 5000;
+        let path = format!("/api/plugin?directory={}", percent_encode(&cwd.to_string_lossy()));
+        while now_ms() < until {
+            let res = service_api(svc, &path, "GET", None, Duration::from_secs(8)).await?;
+            let len = res
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if len > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    pub async fn integrations(
+        &self,
+        svc: Option<&ServiceEndpoint>,
+        cwd: &Path,
+    ) -> Result<Vec<Value>, String> {
+        if let Some(ep) = svc {
+            self.warm(ep, cwd).await?;
+            let res = service_api(
+                ep,
+                &format!(
+                    "/api/integration?directory={}",
+                    percent_encode(&cwd.to_string_lossy())
+                ),
+                "GET",
+                None,
+                Duration::from_secs(8),
+            )
+            .await?;
+            return Ok(res
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default());
+        }
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["auth", "list", "--format", "json", "--standalone"])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.environment(None, cwd, true))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| "Timed out listing OpenCode integrations.".to_string())?
+            .map_err(|e| format!("Could not list OpenCode integrations: {e}"))?;
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|_| "Invalid JSON from opencode auth list.".to_string())?;
+        let arr = val
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr)
+    }
+
+    pub fn provider_configs(&self, cwd: &Path) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for dir in [&self.dst, cwd, &cwd.join(".opencode")] {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                let Ok(text) = fs::read_to_string(dir.join(name)) else {
+                    continue;
+                };
+                let Ok(cfg) = decode_jsonc(&text) else {
+                    continue;
+                };
+                let mut merged = Map::new();
+                for k in ["providers", "provider"] {
+                    if let Some(m) = cfg.get(k).and_then(Value::as_object) {
+                        for (id, entry) in m {
+                            merged.insert(id.clone(), entry.clone());
+                        }
+                    }
+                }
+                for (id, entry) in merged {
+                    out.push((id, entry));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn provider_base_urls(&self, cwd: &Path) -> HashMap<String, String> {
+        let mut bases = HashMap::new();
+        for (id, entry) in self.provider_configs(cwd) {
+            let base = entry
+                .get("settings")
+                .and_then(|s| s.get("baseURL"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    entry
+                        .get("options")
+                        .and_then(|o| o.get("baseURL"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| entry.get("baseURL").and_then(Value::as_str))
+                .or_else(|| entry.get("api").and_then(Value::as_str));
+            if let Some(b) = base.filter(|s| !s.is_empty()) {
+                bases.insert(id, b.to_string());
+            }
+        }
+        bases
+    }
+
+    pub async fn listed_models(
+        &self,
+        svc: Option<&ServiceEndpoint>,
+        cwd: &Path,
+    ) -> Result<Vec<Value>, String> {
+        if let Some(ep) = svc {
+            let res = service_api(
+                ep,
+                &format!("/api/model?directory={}", percent_encode(&cwd.to_string_lossy())),
+                "GET",
+                None,
+                Duration::from_secs(8),
+            )
+            .await?;
+            return Ok(res
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default());
+        }
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["models", "--standalone"])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.environment(None, cwd, true))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| "Timed out listing OpenCode models.".to_string())?
+            .map_err(|e| format!("Could not list OpenCode models: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut models = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((prov, id)) = trimmed.split_once('/') {
+                if !prov.is_empty()
+                    && !id.is_empty()
+                    && !prov.chars().any(char::is_whitespace)
+                    && !id.chars().any(char::is_whitespace)
+                {
+                    models.push(json!({ "providerID": prov, "id": id }));
+                }
+            }
+        }
+        Ok(models)
+    }
+
+    pub async fn available_providers(
+        &self,
+        svc: Option<&ServiceEndpoint>,
+        cwd: &Path,
+        models: Option<&[Value]>,
+    ) -> Result<HashMap<String, bool>, String> {
+        let owned;
+        let list = match models {
+            Some(m) => m,
+            None => {
+                owned = self.listed_models(svc, cwd).await?;
+                &owned
+            }
+        };
+        let listed: HashSet<&str> = list
+            .iter()
+            .filter_map(|m| m.get("providerID").and_then(Value::as_str))
+            .collect();
+        let env_map: HashMap<String, String> = env::vars().collect();
+        let mut found = HashMap::new();
+        for (id, entry) in self.provider_configs(cwd) {
+            if let Some(state) = config_sign_in(&entry, &env_map) {
+                if listed.contains(id.as_str()) {
+                    found.insert(id, state);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn config_model(&self, agent: &str) -> String {
+        let mut model: Option<Value> = None;
+        let mut agent_model: Option<Value> = None;
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let file = self.dst.join(name);
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(cfg) = decode_jsonc(&text) else {
+                continue;
+            };
+            if let Some(m) = cfg.get("model") {
+                if !m.is_null() {
+                    model = Some(m.clone());
+                }
+            }
+            let am = cfg
+                .get("agents")
+                .or_else(|| cfg.get("agent"))
+                .and_then(|a| a.get(agent))
+                .and_then(|a| a.get("model"));
+            if let Some(m) = am {
+                if !m.is_null() {
+                    agent_model = Some(m.clone());
+                }
+            }
+        }
+        let chosen = agent_model.or(model);
+        let raw = match chosen {
+            Some(Value::String(s)) => s,
+            Some(Value::Object(m)) => {
+                let p = m.get("providerID").and_then(Value::as_str).unwrap_or("");
+                let id = m
+                    .get("id")
+                    .or_else(|| m.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !p.is_empty() && !id.is_empty() {
+                    format!("{p}/{id}")
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        raw.split('#').next().unwrap_or("").to_string()
+    }
+
+    pub async fn prune_archived(&self, days: i64) -> Result<usize, ServiceError> {
+        if days < 1 {
+            return Err(ServiceError::msg("Specify a positive number of days."));
+        }
+        let lease = self.acquire(AcquireOptions::default()).await?;
+        let res = self
+            .locked(|| async {
+                let Some(ref svc) = lease.svc else {
+                    return Err(ServiceError::msg("Prune needs an idle worker service."));
+                };
+                if self.readers(Some(svc)).await?.len() != 1 {
+                    return Err(ServiceError::msg("Prune needs an idle worker service."));
+                }
+                let active = service_api(
+                    svc,
+                    "/api/session/active",
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(ServiceError::msg)?;
+                let active_len = active
+                    .get("data")
+                    .and_then(Value::as_object)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if active_len > 0 {
+                    return Err(ServiceError::msg("Prune needs an idle worker service."));
+                }
+                let rows = service_api(
+                    svc,
+                    "/api/session?archived=true&order=asc&limit=100",
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(ServiceError::msg)?;
+                let list = rows
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let cutoff = now_ms().saturating_sub((days as u64) * 86_400_000);
+                let mut n = 0usize;
+                for s in list {
+                    let archived = s
+                        .get("time")
+                        .and_then(|t| t.get("archived"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let updated = s
+                        .get("time")
+                        .and_then(|t| t.get("updated"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if archived == 0 || !(updated < cutoff && archived < cutoff) {
+                        continue;
+                    }
+                    let Some(id) = s.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let enc = percent_encode(id);
+                    let children = service_api(
+                        svc,
+                        &format!("/api/session?parentID={enc}&limit=1"),
+                        "GET",
+                        None,
+                        Duration::from_secs(8),
+                    )
+                    .await
+                    .map_err(ServiceError::msg)?;
+                    if children
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        continue;
+                    }
+                    service_api(
+                        svc,
+                        &format!("/api/session/{enc}"),
+                        "DELETE",
+                        None,
+                        Duration::from_secs(8),
+                    )
+                    .await
+                    .map_err(ServiceError::msg)?;
+                    n += 1;
+                }
+                Ok(n)
+            })
+            .await;
+        lease.release();
+        res
+    }
+}
+
+pub struct ConfigJob<'a> {
+    pub cwd: PathBuf,
+    pub pick_agent: Box<dyn Fn(&[Value]) -> String + Send + Sync + 'a>,
+    pub model: Option<String>,
+    pub default_model: String,
+    pub deadline: u64,
+}
+
+pub struct AcquireOptions<'a> {
+    pub cancelled: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    pub waiting: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
+    pub wait_for_config: bool,
+    pub continuing: bool,
+    pub config_job: Option<ConfigJob<'a>>,
+}
+
+impl Default for AcquireOptions<'_> {
+    fn default() -> Self {
+        Self {
+            cancelled: None,
+            waiting: None,
+            wait_for_config: true,
+            continuing: false,
+            config_job: None,
+        }
+    }
+}
+
+struct LeaseInner {
+    rec: LeaseRecord,
+    abandoned: bool,
+    released: bool,
+}
+
+pub struct ServiceLease {
+    profile: Profile,
+    pub svc: Option<ServiceEndpoint>,
+    pub note: String,
+    pub previous_config: bool,
+    file: PathBuf,
+    inner: Arc<StdMutex<LeaseInner>>,
+}
+
+impl ServiceLease {
+    pub fn track(&self, session: &str) {
+        if self.svc.is_none() || session.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.rec.session.as_deref() != Some(session) {
+            g.rec.session = Some(session.to_string());
+            let _ = atomic_json(&self.file, &g.rec);
+        }
+    }
+
+    pub fn starting(&self, title: &str, session: Option<&str>) {
+        if self.svc.is_none() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.rec.title = Some(title.to_string());
+        g.rec.session = session.filter(|s| !s.is_empty()).map(str::to_string);
+        let _ = atomic_json(&self.file, &g.rec);
+    }
+
+    pub fn bind_client(&self, pid: u32) {
+        let Ok(Some(stamp)) = process_birth(pid) else {
+            return;
+        };
+        let mut g = self.inner.lock().unwrap();
+        if !g.released && !g.abandoned {
+            g.rec.child = Some(LeaseChild { pid, birth: stamp });
+            let _ = atomic_json(&self.file, &g.rec);
+        }
+    }
+
+    pub fn abandon(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.released || g.abandoned {
+            return;
+        }
+        g.abandoned = true;
+        let mut copy = g.rec.clone();
+        copy.pid = None;
+        let _ = atomic_json(&self.file, &copy);
+    }
+
+    pub fn release(&self) {
+        let should_refresh = {
+            let mut g = self.inner.lock().unwrap();
+            if g.released {
+                return;
+            }
+            g.released = true;
+            if g.abandoned {
+                return;
+            }
+            let _ = fs::remove_file(&self.file);
+            self.svc.clone()
+        };
+        if let Some(svc) = should_refresh {
+            let profile = self.profile.clone();
+            tokio::spawn(async move {
+                profile.refresh_after_release(&svc).await;
+            });
+        }
+    }
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.released && !g.abandoned {
+            g.released = true;
+            let _ = fs::remove_file(&self.file);
+        }
+    }
+}
+
+/// Ports `job-service.mjs:configSignIn`.
+pub fn config_sign_in(entry: &Value, env_map: &HashMap<String, String>) -> Option<bool> {
+    let mut keys = Vec::new();
+    fn visit(v: &Value, keys: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if let Value::String(s) = val {
+                        if is_secret_key_name(k) {
+                            keys.push(s.clone());
+                            continue;
+                        }
+                    }
+                    visit(val, keys);
+                }
+            }
+            Value::Array(arr) => {
+                for val in arr {
+                    visit(val, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+    visit(entry, &mut keys);
+    if !keys.is_empty() {
+        let all_ok = keys.iter().all(|v| {
+            if let Some(var) = v.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
+                if !var.contains('}') {
+                    return var.starts_with("WORKERS_PROVIDER_")
+                        || env_map.get(var).is_some_and(|val| !val.is_empty());
+                }
+            }
+            !v.is_empty()
+        });
+        return Some(all_ok);
+    }
+    let has_base = entry
+        .get("options")
+        .and_then(|o| o.get("baseURL"))
+        .or_else(|| entry.get("api"))
+        .is_some_and(Value::is_string);
+    if has_base {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Ports `job-service.mjs:signInStatus`.
+pub fn sign_in_status(
+    rows: &[Value],
+    provider: &str,
+    available: Option<&HashMap<String, bool>>,
+) -> &'static str {
+    let row = rows
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(provider));
+    let conns = row
+        .and_then(|r| r.get("connections"))
+        .and_then(Value::as_array);
+    if conns.is_some_and(|arr| {
+        arr.iter()
+            .any(|c| c.get("type").and_then(Value::as_str) == Some("env"))
+    }) {
+        return "Signed in via environment";
+    }
+    let selected = conns.and_then(|arr| {
+        arr.iter()
+            .find(|c| c.get("type").and_then(Value::as_str) == Some("credential"))
+    });
+    if let Some(sel) = selected {
+        if sel
+            .get("status")
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_str)
+            == Some("needs_auth")
+        {
+            return "Sign in again";
+        }
+        return "Signed in";
+    }
+    if let Some(avail) = available.and_then(|m| m.get(provider)) {
+        return if *avail {
+            "No sign-in required"
+        } else {
+            "Missing"
+        };
+    }
+    let has_methods = row
+        .and_then(|r| r.get("methods"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_conns = conns.is_some_and(|a| !a.is_empty());
+    if has_methods || has_conns || matches!(provider, "openai" | "deepseek" | "anthropic") {
+        return "Missing";
+    }
+    "No sign-in required"
+}

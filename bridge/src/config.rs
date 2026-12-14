@@ -2241,7 +2241,7 @@ pub fn mtime_ms(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn find_opencode(home: &Path) -> String {
+pub fn find_opencode(home: &Path) -> String {
     if let Ok(exe) = env::var("OPENCODE_EXE") {
         if !exe.is_empty() {
             return exe;

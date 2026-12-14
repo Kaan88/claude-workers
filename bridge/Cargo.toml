@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 workers-core = { path = "../crates/workers-core" }
-tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "process", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-std", "io-util", "process", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
