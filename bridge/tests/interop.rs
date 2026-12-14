@@ -853,3 +853,290 @@ fn mixed_node_and_rust_share_one_opencode_service() {
         }
     }
 }
+
+fn write_node_shim(dir: &Path, name: &str, node: &Path, script: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let p = dir.join(format!("{name}.cmd"));
+        fs::write(
+            &p,
+            format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), script.display()),
+        )
+        .unwrap();
+        p
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node.display(), script.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+}
+
+#[test]
+fn claude_and_agy_enforce_cancel_on_closed_pipes_and_blocked_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let node = find_node();
+
+    // Fake Claude CLI: immediately closes stdout & stderr while staying alive for 30s.
+    let claude_js = tmp.path().join("fake-claude-closed-pipes.mjs");
+    fs::write(
+        &claude_js,
+        r#"
+import { closeSync } from "node:fs";
+try { closeSync(1); } catch {}
+try { closeSync(2); } catch {}
+setTimeout(() => {}, 30000);
+"#,
+    )
+    .unwrap();
+    let claude_shim = write_node_shim(tmp.path(), "fake-claude", &node, &claude_js);
+
+    // Fake Agy CLI: never reads stdin (will block large writes) and stays alive for 30s.
+    let agy_js = tmp.path().join("fake-agy-blocked-stdin.mjs");
+    fs::write(
+        &agy_js,
+        r#"
+process.stdin.pause();
+setTimeout(() => {}, 30000);
+"#,
+    )
+    .unwrap();
+    let agy_shim = write_node_shim(tmp.path(), "fake-agy", &node, &agy_js);
+
+    let workers_file = home_dir.join("workers.json");
+    fs::write(
+        &workers_file,
+        serde_json::to_string_pretty(&json!({
+            "default": "cl",
+            "workers": {
+                "cl": { "runs": "claude", "model": "sonnet" },
+                "ag": { "runs": "antigravity", "model": "gemini-3-flash" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = vec![
+        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        ("CLAUDE_EXE", claude_shim.to_string_lossy().into_owned()),
+        ("AGY_EXE", agy_shim.to_string_lossy().into_owned()),
+        ("WORKERS_MIN_FREE_MEMORY_MB", "0".into()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut srv = McpClient::spawn(&rust_bridge_bin(), &[], &env);
+    srv.rpc("initialize", json!({}));
+
+    // 1. Claude child closes stdout & stderr while staying alive -> cancel must still work promptly.
+    let (start_text, start_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "cl",
+            "prompt": "hello",
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(!start_err, "claude run failed: {start_text}");
+    let cl_id = start_text
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("claude job id")
+        .to_string();
+
+    thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let (cancel_text, cancel_err) = srv.call_tool("cancel", json!({ "job": cl_id }));
+    assert!(!cancel_err, "claude cancel failed: {cancel_text}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(6),
+        "claude cancel stalled on closed pipes: {:?}",
+        t0.elapsed()
+    );
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join(format!("{cl_id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(saved["status"], "cancelled");
+
+    // 2. Agy child never reads stdin while receiving a 256KB prompt -> cancel must work promptly.
+    let big_prompt = "X".repeat(256 * 1024);
+    let (ag_start, ag_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "ag",
+            "prompt": big_prompt,
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(!ag_err, "agy run failed: {ag_start}");
+    let ag_id = ag_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("agy job id")
+        .to_string();
+
+    thread::sleep(Duration::from_millis(400));
+    let t1 = Instant::now();
+    let (ag_cancel, ag_cancel_err) = srv.call_tool("cancel", json!({ "job": ag_id }));
+    assert!(!ag_cancel_err, "agy cancel failed: {ag_cancel}");
+    assert!(
+        t1.elapsed() < Duration::from_secs(6),
+        "agy cancel stalled on blocked stdin: {:?}",
+        t1.elapsed()
+    );
+    let ag_saved: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join(format!("{ag_id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(ag_saved["status"], "cancelled");
+}
+
+#[test]
+fn opencode_cancel_during_reconnect_backoff_interrupts_and_never_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    let work_dir = tmp.path().join("work");
+    let log_file = tmp.path().join("oc-calls.log");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let node = find_node();
+    let oc_js = tmp.path().join("fake-oc-reconnect.mjs");
+    fs::write(
+        &oc_js,
+        format!(
+            r#"
+import {{ appendFileSync }} from "node:fs";
+const log = {};
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + "\n");
+if (args[0] === "run") {{
+  process.stdout.write(JSON.stringify({{ type: "step_start", sessionID: "ses_reconn_1" }}) + "\n");
+  process.stderr.write("connect ECONNREFUSED 127.0.0.1:4096\n");
+  process.exit(1);
+}}
+if (args[0] === "debug" && args[1] === "api") {{
+  if (args[2] === "session.status") {{
+    process.stdout.write(JSON.stringify({{ ses_reconn_1: {{ type: "busy" }} }}));
+    process.exit(0);
+  }}
+  if (args[2] === "session.abort") {{
+    process.stdout.write("true");
+    process.exit(0);
+  }}
+  process.stdout.write("{{}}");
+  process.exit(0);
+}}
+process.exit(0);
+"#,
+            serde_json::to_string(&log_file.to_string_lossy().into_owned()).unwrap()
+        ),
+    )
+    .unwrap();
+    let oc_shim = write_node_shim(tmp.path(), "fake-oc", &node, &oc_js);
+
+    let workers_file = home_dir.join("workers.json");
+    fs::write(
+        &workers_file,
+        serde_json::to_string_pretty(&json!({
+            "default": "oc",
+            "magicContextInJobs": true,
+            "workers": {
+                "oc": { "runs": "opencode", "agent": "general" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = vec![
+        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        ("OPENCODE_EXE", oc_shim.to_string_lossy().into_owned()),
+        ("WORKERS_OPENCODE_USE_SERVICE", "0".into()),
+        ("WORKERS_OPENCODE_RESUME_WAIT_MS", "4000".into()),
+        ("WORKERS_OPENCODE_RESUMES", "2".into()),
+        ("WORKERS_MIN_FREE_MEMORY_MB", "0".into()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut srv = McpClient::spawn(&rust_bridge_bin(), &[], &env);
+    srv.rpc("initialize", json!({}));
+
+    let (start_text, start_err) = srv.call_tool(
+        "run",
+        json!({
+            "worker": "oc",
+            "prompt": "trigger reconnect",
+            "directory": work_dir.to_string_lossy()
+        }),
+    );
+    assert!(!start_err, "oc run failed: {start_text}");
+    let oc_id = start_text
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("oc job id")
+        .to_string();
+
+    // Wait until reconnect backoff has begun ("resumed": 1 in state file).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut in_backoff = false;
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(state_dir.join(format!("{oc_id}.json"))) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v["resumed"].as_u64() == Some(1) && v["status"] == "running" {
+                    in_backoff = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(in_backoff, "OpenCode job never entered reconnect backoff");
+
+    // Cancel during backoff: must stop promptly, interrupt session, and NEVER spawn a 2nd run.
+    let t0 = Instant::now();
+    let (cancel_text, cancel_err) = srv.call_tool("cancel", json!({ "job": oc_id }));
+    assert!(!cancel_err, "oc cancel failed: {cancel_text}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "cancel during reconnect backoff waited too long: {:?}",
+        t0.elapsed()
+    );
+
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join(format!("{oc_id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(saved["status"], "cancelled");
+
+    // Wait briefly to confirm no second `run` is spawned after cancel.
+    thread::sleep(Duration::from_millis(300));
+    let calls = fs::read_to_string(&log_file).unwrap_or_default();
+    let run_count = calls.lines().filter(|l| l.starts_with("[\"run\",")).count();
+    assert_eq!(
+        run_count, 1,
+        "must not spawn replacement opencode run after cancel; calls:\n{calls}"
+    );
+    assert!(
+        calls.contains("session.interrupt"),
+        "cancel during reconnect must interrupt server-side session; calls:\n{calls}"
+    );
+}

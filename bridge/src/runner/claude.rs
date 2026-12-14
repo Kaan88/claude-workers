@@ -781,7 +781,11 @@ pub async fn run_claude(
         }
     }
 
-    let mut child_stdin = child.stdin.take();
+    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.tick().await;
+
+    let raw_stdin = child.stdin.take();
     let child_stdout = child.stdout.take().expect("piped stdout");
     let child_stderr = child.stderr.take().expect("piped stderr");
 
@@ -792,51 +796,45 @@ pub async fn run_claude(
     let initial_uuid = random_uuid();
     let mut pending: HashSet<String> = HashSet::new();
     let mut has_result = false;
-    let mut stdin_closed = false;
+    let mut stdin_closed = raw_stdin.is_none();
+    let mut stdin_broken = false;
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     let mut dirty = false;
     let mut stdout_done = false;
     let mut stderr_done = false;
+    let mut exit_code: Option<i32> = None;
     let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
 
-    // Send initial prompt frame
-    {
-        let line = user_frame(&initial_uuid, &initial_text);
-        if let Some(ref mut stdin) = child_stdin {
-            pending.insert(initial_uuid.clone());
-            if let Err(e) = stdin.write_all(line.as_bytes()).await {
-                pending.remove(&initial_uuid);
-                acc.errors.push(format!("could not send the prompt: {e}"));
-                drop(child_stdin.take());
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                drop(log_file);
-                let mut st = state.lock().await;
-                let now = now_ms();
-                let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
-                    job.state.in_flight = None;
-                    let note = resume_note(true, &job.state.session, None, None);
-                    build_summary(
-                        &mut job.state,
-                        &acc,
-                        "failed",
-                        "could not send the prompt",
-                        &note,
-                        now,
-                    )
-                } else {
+    // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines.
+    let (stdin_err_tx, mut stdin_err_rx) = mpsc::channel::<(bool, String)>(4);
+    let (mut stdin_tx, stdin_task) = if let Some(mut stdin) = raw_stdin {
+        let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(32);
+        let handle = tokio::spawn(async move {
+            while let Some((is_initial, bytes)) = rx.recv().await {
+                if let Err(e) = stdin.write_all(&bytes).await {
+                    let _ = stdin_err_tx.send((is_initial, e.to_string())).await;
                     return;
-                };
-                finish_job(&mut st, &job_id, "failed", reply, false);
-                return;
+                }
+                let _ = stdin.flush().await;
             }
-            let _ = stdin.flush().await;
+            let _ = stdin.shutdown().await;
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    // Enqueue initial prompt frame without blocking before entering the select! loop.
+    if let Some(ref tx) = stdin_tx {
+        let line = user_frame(&initial_uuid, &initial_text);
+        pending.insert(initial_uuid.clone());
+        if tx.try_send((true, line.into_bytes())).is_err() {
+            pending.remove(&initial_uuid);
+            stdin_closed = true;
+            stdin_broken = true;
+            stdin_tx = None;
         }
     }
-
-    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
-    idle_tick.tick().await;
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = [0u8; 4096];
@@ -844,6 +842,9 @@ pub async fn run_claude(
     let settle_grace_ms = (idle_ms / 2).min(15_000);
 
     let abort_reason: Option<(&'static str, String)> = loop {
+        if stdout_done && stderr_done && exit_code.is_some() {
+            break None;
+        }
         let settle_fut = async {
             match settle_deadline {
                 Some(dl) => tokio::time::sleep_until(dl).await,
@@ -860,6 +861,17 @@ pub async fn run_claude(
                     JobCancel::Shutdown => "its Claude session closed",
                 };
                 break Some(("cancelled", reason.to_string()));
+            }
+
+            Some((is_initial, err)) = stdin_err_rx.recv(), if !stdin_broken => {
+                stdin_broken = true;
+                stdin_closed = true;
+                stdin_tx = None;
+                if is_initial {
+                    pending.remove(&initial_uuid);
+                    acc.errors.push(format!("could not send the prompt: {err}"));
+                    break Some(("failed", "could not send the prompt".to_string()));
+                }
             }
 
             _ = settle_fut => {
@@ -881,18 +893,17 @@ pub async fn run_claude(
                 }
                 if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
                     stdin_closed = true;
-                    drop(child_stdin.take());
+                    stdin_tx = None;
                 }
             }
 
             Some(req) = steer_rx.recv() => {
-                let res = match child_stdin.as_mut().filter(|_| !stdin_closed) {
+                let res = match stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
                     None => Err("Claude Code has stopped accepting input for this job.".to_string()),
-                    Some(stdin) => {
+                    Some(tx) => {
                         let line = user_frame(&req.id, &req.text);
-                        match stdin.write_all(line.as_bytes()).await {
+                        match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                let _ = stdin.flush().await;
                                 pending.insert(req.id.clone());
                                 {
                                     let mut st = state.lock().await;
@@ -912,7 +923,15 @@ pub async fn run_claude(
                                 }
                                 Ok("written".to_string())
                             }
-                            Err(e) => Err(e.to_string()),
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                Err("Claude Code input queue is full.".to_string())
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                stdin_closed = true;
+                                stdin_broken = true;
+                                stdin_tx = None;
+                                Err("Claude Code has stopped accepting input for this job.".to_string())
+                            }
                         }
                     }
                 };
@@ -932,13 +951,14 @@ pub async fn run_claude(
                 ));
             }
 
+            status = child.wait(), if exit_code.is_none() => {
+                exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(1));
+            }
+
             res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                 match res {
                     Ok(0) => {
                         stdout_done = true;
-                        if stderr_done {
-                            break None;
-                        }
                     }
                     Ok(_) => {
                         let raw_line = String::from_utf8_lossy(&stdout_buf).into_owned();
@@ -1040,7 +1060,7 @@ pub async fn run_claude(
                             {
                                 if pending.is_empty() {
                                     stdin_closed = true;
-                                    drop(child_stdin.take());
+                                    stdin_tx = None;
                                 } else {
                                     settle_deadline = Some(
                                         tokio::time::Instant::now()
@@ -1052,9 +1072,6 @@ pub async fn run_claude(
                     }
                     Err(_) => {
                         stdout_done = true;
-                        if stderr_done {
-                            break None;
-                        }
                     }
                 }
             }
@@ -1063,9 +1080,6 @@ pub async fn run_claude(
                 match res {
                     Ok(0) | Err(_) => {
                         stderr_done = true;
-                        if stdout_done {
-                            break None;
-                        }
                     }
                     Ok(n) => {
                         let chunk = String::from_utf8_lossy(&stderr_buf[..n]);
@@ -1140,17 +1154,16 @@ pub async fn run_claude(
                                 .to_string(),
                             true,
                         )
-                    } else if stdin_closed || child_stdin.is_none() || !path.exists() {
+                    } else if stdin_closed || stdin_broken || stdin_tx.is_none() || !path.exists() {
                         (
                             format!("{job_id}: The job or message request has ended."),
                             true,
                         )
                     } else {
                         let line = user_frame(&req_id, &req_text);
-                        let stdin = child_stdin.as_mut().unwrap();
-                        match stdin.write_all(line.as_bytes()).await {
+                        let tx = stdin_tx.as_ref().unwrap();
+                        match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                let _ = stdin.flush().await;
                                 pending.insert(req_id.clone());
                                 {
                                     let mut st = state.lock().await;
@@ -1170,7 +1183,18 @@ pub async fn run_claude(
                                 }
                                 ("written".to_string(), false)
                             }
-                            Err(e) => (format!("{job_id}: {e}"), true),
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                (format!("{job_id}: input queue is full"), true)
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                stdin_closed = true;
+                                stdin_broken = true;
+                                stdin_tx = None;
+                                (
+                                    format!("{job_id}: The job or message request has ended."),
+                                    true,
+                                )
+                            }
                         }
                     };
                     relay_receipts.insert(req_id, (deadline, (reply_text.clone(), reply_err)));
@@ -1189,7 +1213,10 @@ pub async fn run_claude(
     };
 
     if let Some((status, reason)) = abort_reason {
-        drop(child_stdin.take());
+        drop(stdin_tx);
+        if let Some(handle) = stdin_task {
+            handle.abort();
+        }
         let tree_killed = {
             let st = state.lock().await;
             st.jobs
@@ -1217,10 +1244,11 @@ pub async fn run_claude(
         return;
     }
 
-    let exit_code = match child.wait().await {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(_) => 1,
-    };
+    drop(stdin_tx);
+    if let Some(handle) = stdin_task {
+        handle.abort();
+    }
+    let exit_code = exit_code.unwrap_or(1);
     drop(log_file);
 
     if !acc.claude_error.is_empty() {

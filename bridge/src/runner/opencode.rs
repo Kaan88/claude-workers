@@ -1906,80 +1906,480 @@ pub async fn run_opencode(
                 }
             }
 
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(resume_wait_ms)) => {}
-                Some(kind) = cancel_rx.recv() => {
-                    let reason = match kind {
-                        JobCancel::User => "stopped by `cancel`",
-                        JobCancel::Shutdown => "its Claude session closed",
+            let reconnect_abort = |status: &'static str,
+                                   reason: String,
+                                   fast: bool,
+                                   lease_opt: Option<ServiceLease>,
+                                   owner_ep_opt: Option<ServiceEndpoint>,
+                                   cur_ses_str: String,
+                                   acc_snap: OcAcc,
+                                   state_arc: Arc<tokio::sync::Mutex<ServerState>>,
+                                   job_id_str: String,
+                                   exe_str: String,
+                                   service_mode_str: &'static str,
+                                   profile_val: Profile| async move {
+                let mut lease_local = lease_opt;
+                let note = if fast {
+                    if let Some(ref l) = lease_local {
+                        l.abandon();
+                    }
+                    if !cur_ses_str.is_empty() {
+                        if let Some(ref ep) = lease_local
+                            .as_ref()
+                            .and_then(|l| l.svc.clone())
+                            .or_else(|| owner_ep_opt.clone())
+                        {
+                            let _ = Profile::interrupt(ep, &cur_ses_str).await;
+                        }
+                    }
+                    clear_job_messages(
+                        &state_arc,
+                        &job_id_str,
+                        lease_local
+                            .as_ref()
+                            .and_then(|l| l.svc.as_ref())
+                            .or(owner_ep_opt.as_ref()),
+                    )
+                    .await;
+                    resume_note(false, &cur_ses_str, None, None)
+                } else if cur_ses_str.is_empty() {
+                    if let Some(ref l) = lease_local {
+                        if l.svc.is_some() {
+                            l.abandon();
+                        }
+                    }
+                    resume_note(false, "", None, None)
+                } else {
+                    let mode = match lease_local.as_ref().and_then(|l| l.svc.clone()) {
+                        Some(ep) => OcMode::Endpoint(ep),
+                        None => OcMode::from_service_mode(Some(service_mode_str)),
                     };
-                    release_lease(&mut lease);
-                    let mut st = state.lock().await;
-                    finish_job(&mut st, &job_id, "cancelled", reason.into(), false);
-                    return;
+                    let (interrupted, busy) =
+                        stop_session(&exe_str, &cur_ses_str, &mode, &profile_val).await;
+                    clear_job_messages(
+                        &state_arc,
+                        &job_id_str,
+                        lease_local
+                            .as_ref()
+                            .and_then(|l| l.svc.as_ref())
+                            .or(owner_ep_opt.as_ref()),
+                    )
+                    .await;
+                    resume_note(false, &cur_ses_str, interrupted, busy)
+                };
+                let reply = {
+                    let mut st = state_arc.lock().await;
+                    let mut js = st
+                        .jobs
+                        .get(&job_id_str)
+                        .map(|j| j.state.clone())
+                        .unwrap_or_default();
+                    let s = build_summary(&mut js, &acc_snap, status, &reason, &note);
+                    if let Some(j) = st.jobs.get_mut(&job_id_str) {
+                        j.state = js;
+                    }
+                    s
+                };
+                release_lease(&mut lease_local);
+                let mut st = state_arc.lock().await;
+                finish_job(&mut st, &job_id_str, status, reply, false);
+            };
+
+            let check_abort_now = |cancel_rx: &mut mpsc::UnboundedReceiver<JobCancel>,
+                                   state: &Arc<tokio::sync::Mutex<ServerState>>| {
+                let job_id = job_id.clone();
+                let timeout_ms = timeout_ms;
+                let state = state.clone();
+                let rx_res = cancel_rx.try_recv().ok();
+                async move {
+                    if let Some(kind) = rx_res {
+                        let (reason, fast) = match kind {
+                            JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                            JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                        };
+                        return Some(("cancelled", reason, fast));
+                    }
+                    if tokio::time::Instant::now() >= wall_deadline {
+                        return Some((
+                            "timeout",
+                            format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                            false,
+                        ));
+                    }
+                    let peer_cancelled = {
+                        let st = state.lock().await;
+                        st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                            || st.store.cancel_asked(&job_id)
+                    };
+                    if peer_cancelled {
+                        return Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                    }
+                    None
+                }
+            };
+
+            // Backoff wait: keep cancellation (local + peer) and wall-clock deadline observable.
+            let backoff_end = tokio::time::Instant::now() + Duration::from_millis(resume_wait_ms);
+            let mut backoff_abort: Option<(&'static str, String, bool)> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(kind) = cancel_rx.recv() => {
+                        let (reason, fast) = match kind {
+                            JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                            JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                        };
+                        backoff_abort = Some(("cancelled", reason, fast));
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(wall_deadline) => {
+                        backoff_abort = Some((
+                            "timeout",
+                            format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                            false,
+                        ));
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(backoff_end) => {
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        let peer_cancelled = {
+                            let st = state.lock().await;
+                            st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                                || st.store.cancel_asked(&job_id)
+                        };
+                        if peer_cancelled {
+                            backoff_abort = Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((st_kind, reason, fast)) = backoff_abort {
+                drop(log_file);
+                reconnect_abort(
+                    st_kind,
+                    reason,
+                    fast,
+                    lease.take(),
+                    owner_ep.take(),
+                    cur_ses,
+                    acc,
+                    state,
+                    job_id,
+                    exe,
+                    service_mode,
+                    profile,
+                )
+                .await;
+                return;
+            }
+
+            // Reconnect steps: race every async step against cancel_rx, peer cancel and wall_deadline.
+            let reconn_cancelled = Arc::new(AtomicBool::new(false));
+            let mut reconn_abort: Option<(&'static str, String, bool)> = None;
+            let mut reconn_err: Option<String> = None;
+
+            // Step 1: Acquire replacement lease if using worker service.
+            if lease.as_ref().and_then(|l| l.svc.as_ref()).is_some() {
+                let flag = reconn_cancelled.clone();
+                let acq_fut = profile.acquire(AcquireOptions {
+                    continuing: true,
+                    cancelled: Some(Box::new(move || {
+                        flag.load(Ordering::SeqCst) || tokio::time::Instant::now() >= wall_deadline
+                    })),
+                    ..Default::default()
+                });
+                tokio::pin!(acq_fut);
+                let acq_res = loop {
+                    tokio::select! {
+                        biased;
+                        Some(kind) = cancel_rx.recv() => {
+                            reconn_cancelled.store(true, Ordering::SeqCst);
+                            let (reason, fast) = match kind {
+                                JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                                JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                            };
+                            reconn_abort = Some(("cancelled", reason, fast));
+                            break None;
+                        }
+                        _ = tokio::time::sleep_until(wall_deadline) => {
+                            reconn_cancelled.store(true, Ordering::SeqCst);
+                            reconn_abort = Some((
+                                "timeout",
+                                format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                                false,
+                            ));
+                            break None;
+                        }
+                        res = &mut acq_fut => break Some(res),
+                        _ = tick.tick() => {
+                            let peer_cancelled = {
+                                let st = state.lock().await;
+                                st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                                    || st.store.cancel_asked(&job_id)
+                            };
+                            if peer_cancelled {
+                                reconn_cancelled.store(true, Ordering::SeqCst);
+                                reconn_abort = Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                                break None;
+                            }
+                        }
+                    }
+                };
+                if let Some(res) = acq_res {
+                    match res {
+                        Ok(repl) => {
+                            if repl.svc.is_none() {
+                                repl.release();
+                                reconn_err = Some(
+                                    "No worker session service to verify the earlier run.".into(),
+                                );
+                            } else if let Some(ab) = check_abort_now(&mut cancel_rx, &state).await {
+                                repl.release();
+                                reconn_abort = Some(ab);
+                            } else {
+                                if let Some(old) = lease.take() {
+                                    old.release();
+                                }
+                                if let Err(e) = repl.track(&cur_ses) {
+                                    repl.release();
+                                    reconn_err = Some(format!(
+                                        "Failed to update replacement lease: {}",
+                                        e.message
+                                    ));
+                                } else {
+                                    lease = Some(repl);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            reconn_err = Some(e.message);
+                        }
+                    }
                 }
             }
 
-            let reconnect_res: Result<Child, String> = async {
-                if lease.as_ref().and_then(|l| l.svc.as_ref()).is_some() {
-                    let repl = profile
-                        .acquire(AcquireOptions {
-                            continuing: true,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|e| e.message)?;
-                    if repl.svc.is_none() {
-                        repl.release();
-                        return Err("No worker session service to verify the earlier run.".into());
-                    }
-                    if let Some(old) = lease.take() {
-                        old.release();
-                    }
-                    if let Err(e) = repl.track(&cur_ses) {
-                        repl.release();
-                        return Err(format!("Failed to update replacement lease: {}", e.message));
-                    }
-                    lease = Some(repl);
-                }
+            if let Some((st_kind, reason, fast)) = reconn_abort {
+                drop(log_file);
+                reconnect_abort(
+                    st_kind,
+                    reason,
+                    fast,
+                    lease.take(),
+                    owner_ep.take(),
+                    cur_ses,
+                    acc,
+                    state,
+                    job_id,
+                    exe,
+                    service_mode,
+                    profile,
+                )
+                .await;
+                return;
+            }
+
+            // Step 2: Confirm previous session is idle (stopping it if still busy).
+            if reconn_err.is_none() {
                 let target_mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
                     Some(ep) => OcMode::Endpoint(ep),
                     None => OcMode::from_service_mode(Some(service_mode)),
                 };
-                let busy = session_busy(&exe, &cur_ses, &target_mode, &profile).await;
-                if busy.is_none()
-                    || (busy == Some(true)
-                        && stop_session(&exe, &cur_ses, &target_mode, &profile).await.1
-                            != Some(false))
-                {
-                    return Err("Previous run could not be confirmed idle.".into());
+                let check_idle_fut = async {
+                    let busy = session_busy(&exe, &cur_ses, &target_mode, &profile).await;
+                    if busy.is_none()
+                        || (busy == Some(true)
+                            && stop_session(&exe, &cur_ses, &target_mode, &profile).await.1
+                                != Some(false))
+                    {
+                        Err("Previous run could not be confirmed idle.".to_string())
+                    } else {
+                        Ok(())
+                    }
+                };
+                tokio::pin!(check_idle_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(kind) = cancel_rx.recv() => {
+                            let (reason, fast) = match kind {
+                                JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                                JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                            };
+                            reconn_abort = Some(("cancelled", reason, fast));
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(wall_deadline) => {
+                            reconn_abort = Some((
+                                "timeout",
+                                format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                                false,
+                            ));
+                            break;
+                        }
+                        res = &mut check_idle_fut => {
+                            if let Err(e) = res {
+                                reconn_err = Some(e);
+                            }
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            let peer_cancelled = {
+                                let st = state.lock().await;
+                                st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                                    || st.store.cancel_asked(&job_id)
+                            };
+                            if peer_cancelled {
+                                reconn_abort = Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+
+            if reconn_abort.is_none() {
+                reconn_abort = check_abort_now(&mut cancel_rx, &state).await;
+            }
+            if let Some((st_kind, reason, fast)) = reconn_abort {
+                drop(log_file);
+                reconnect_abort(
+                    st_kind,
+                    reason,
+                    fast,
+                    lease.take(),
+                    owner_ep.take(),
+                    cur_ses,
+                    acc,
+                    state,
+                    job_id,
+                    exe,
+                    service_mode,
+                    profile,
+                )
+                .await;
+                return;
+            }
+
+            // Step 3: Clear pending messages before reconnecting.
+            if reconn_err.is_none() {
                 if lease.is_none() {
                     owner_ep = owner_endpoint();
                 }
-                let cleared = clear_job_messages(
-                    &state,
-                    &job_id,
-                    lease
-                        .as_ref()
-                        .and_then(|l| l.svc.as_ref())
-                        .or(owner_ep.as_ref()),
+                let ep_for_clear = lease
+                    .as_ref()
+                    .and_then(|l| l.svc.clone())
+                    .or_else(|| owner_ep.clone());
+                let clear_fut = clear_job_messages(&state, &job_id, ep_for_clear.as_ref());
+                tokio::pin!(clear_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(kind) = cancel_rx.recv() => {
+                            let (reason, fast) = match kind {
+                                JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                                JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                            };
+                            reconn_abort = Some(("cancelled", reason, fast));
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(wall_deadline) => {
+                            reconn_abort = Some((
+                                "timeout",
+                                format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                                false,
+                            ));
+                            break;
+                        }
+                        cleared = &mut clear_fut => {
+                            if !cleared {
+                                reconn_err = Some(
+                                    "Could not clear this run's pending messages before reconnecting."
+                                        .into(),
+                                );
+                            }
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            let peer_cancelled = {
+                                let st = state.lock().await;
+                                st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                                    || st.store.cancel_asked(&job_id)
+                            };
+                            if peer_cancelled {
+                                reconn_abort = Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Final cancel / deadline check before spawning replacement child or sending RESUME_PROMPT.
+            if reconn_abort.is_none() {
+                reconn_abort = check_abort_now(&mut cancel_rx, &state).await;
+            }
+            if let Some((st_kind, reason, fast)) = reconn_abort {
+                drop(log_file);
+                reconnect_abort(
+                    st_kind,
+                    reason,
+                    fast,
+                    lease.take(),
+                    owner_ep.take(),
+                    cur_ses,
+                    acc,
+                    state,
+                    job_id,
+                    exe,
+                    service_mode,
+                    profile,
                 )
                 .await;
-                if !cleared {
-                    return Err(
-                        "Could not clear this run's pending messages before reconnecting.".into(),
-                    );
-                }
-                let re_args = build_oc_args(Some(&cur_ses), &[], lease.as_ref());
-                spawn_opencode_child(&exe, &re_args, &cwd, lease.as_ref(), &profile, &job_id)
+                return;
             }
-            .await;
+
+            let reconnect_res: Result<Child, String> = match reconn_err {
+                Some(e) => Err(e),
+                None => {
+                    let re_args = build_oc_args(Some(&cur_ses), &[], lease.as_ref());
+                    spawn_opencode_child(&exe, &re_args, &cwd, lease.as_ref(), &profile, &job_id)
+                }
+            };
 
             match reconnect_res {
-                Ok(new_child) => {
+                Ok(mut new_child) => {
+                    let new_job = attach_child_job(&new_child);
+                    if let Some((st_kind, reason, fast)) =
+                        check_abort_now(&mut cancel_rx, &state).await
+                    {
+                        let job_killed = new_job.as_ref().is_some_and(|cj| cj.terminate());
+                        if !job_killed {
+                            let _ = new_child.kill().await;
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
+                        drop(log_file);
+                        reconnect_abort(
+                            st_kind,
+                            reason,
+                            fast,
+                            lease.take(),
+                            owner_ep.take(),
+                            cur_ses,
+                            acc,
+                            state,
+                            job_id,
+                            exe,
+                            service_mode,
+                            profile,
+                        )
+                        .await;
+                        return;
+                    }
                     child = new_child;
-                    child_job = attach_child_job(&child);
+                    child_job = new_job;
                     child_pid = child.id().unwrap_or(0);
                     if let Some(ref l) = lease {
                         if let Err(e) = l.bind_client(child_pid) {

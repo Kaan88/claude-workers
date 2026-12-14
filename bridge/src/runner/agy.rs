@@ -630,7 +630,11 @@ pub async fn run_agy(
         }
     }
 
-    let mut child_stdin = child.stdin.take();
+    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.tick().await;
+
+    let raw_stdin = child.stdin.take();
     let child_stdout = child.stdout.take().expect("piped stdout");
     let child_stderr = child.stderr.take().expect("piped stderr");
 
@@ -642,37 +646,54 @@ pub async fn run_agy(
     let mut results_count: usize = 0;
     let mut resumes_count: usize = 0;
     let mut turn_text = String::new();
-    let mut stdin_closed = false;
+    let mut stdin_closed = raw_stdin.is_none();
+    let mut stdin_broken = false;
     let mut dirty = false;
     let mut stdout_done = false;
     let mut stderr_done = false;
+    let mut exit_code: Option<i32> = None;
     let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
 
-    // Send initial prompt frame
-    {
-        let frame = json!({ "event": "user", "message": { "content": initial_text } });
-        let line = format!("{frame}\n");
-        if let Some(ref mut stdin) = child_stdin {
-            pending_turns.push_back(PendingTurn { id: None });
-            if let Err(e) = stdin.write_all(line.as_bytes()).await {
-                pending_turns.pop_back();
-                acc.errors
-                    .push(format!("Could not send the Antigravity prompt: {e}"));
-            } else {
+    // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines.
+    let (stdin_err_tx, mut stdin_err_rx) = mpsc::channel::<(bool, String)>(4);
+    let (mut stdin_tx, stdin_task) = if let Some(mut stdin) = raw_stdin {
+        let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(32);
+        let handle = tokio::spawn(async move {
+            while let Some((is_initial, bytes)) = rx.recv().await {
+                if let Err(e) = stdin.write_all(&bytes).await {
+                    let _ = stdin_err_tx.send((is_initial, e.to_string())).await;
+                    return;
+                }
                 let _ = stdin.flush().await;
             }
+            let _ = stdin.shutdown().await;
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    // Enqueue initial prompt frame without blocking before entering the select! loop.
+    if let Some(ref tx) = stdin_tx {
+        let frame = json!({ "event": "user", "message": { "content": initial_text } });
+        let line = format!("{frame}\n");
+        pending_turns.push_back(PendingTurn { id: None });
+        if tx.try_send((true, line.into_bytes())).is_err() {
+            pending_turns.pop_back();
+            stdin_closed = true;
+            stdin_broken = true;
+            stdin_tx = None;
         }
     }
-
-    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
-    idle_tick.tick().await;
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = [0u8; 4096];
 
-    // Helper closure to abort and terminate child
+    // Helper loop keeping exit, stdin, stdout, stderr, cancellation, and deadlines concurrent.
     let abort_reason: Option<(&'static str, String)> = loop {
+        if stdout_done && stderr_done && exit_code.is_some() {
+            break None;
+        }
         tokio::select! {
             biased;
 
@@ -685,17 +706,30 @@ pub async fn run_agy(
                 break Some(("cancelled", reason.to_string()));
             }
 
+            // Stdin write failure reported asynchronously by writer task
+            Some((is_initial, err)) = stdin_err_rx.recv(), if !stdin_broken => {
+                stdin_broken = true;
+                stdin_closed = true;
+                stdin_tx = None;
+                if is_initial {
+                    if pending_turns.front().is_some_and(|t| t.id.is_none()) {
+                        pending_turns.pop_front();
+                    }
+                    acc.errors
+                        .push(format!("Could not send the Antigravity prompt: {err}"));
+                }
+            }
+
             // Steering message from `message` tool
             Some(req) = steer_rx.recv() => {
-                let res = match child_stdin.as_mut().filter(|_| !stdin_closed) {
+                let res = match stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
                     None => Err("Antigravity has stopped accepting input for this job.".to_string()),
-                    Some(stdin) => {
+                    Some(tx) => {
                         let text = stdin_for_agy(&req.text, allow_edits);
                         let frame = json!({ "event": "user", "message": { "content": text } });
                         let line = format!("{frame}\n");
-                        match stdin.write_all(line.as_bytes()).await {
+                        match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                let _ = stdin.flush().await;
                                 pending_turns.push_back(PendingTurn { id: Some(req.id.clone()) });
                                 let mut st = state.lock().await;
                                 if let Some(job) = st.jobs.get_mut(&job_id) {
@@ -710,7 +744,15 @@ pub async fn run_agy(
                                 }
                                 Ok("queued; runs after the current turn".to_string())
                             }
-                            Err(e) => Err(e.to_string()),
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                Err("Antigravity input queue is full.".to_string())
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                stdin_closed = true;
+                                stdin_broken = true;
+                                stdin_tx = None;
+                                Err("Antigravity has stopped accepting input for this job.".to_string())
+                            }
                         }
                     }
                 };
@@ -731,14 +773,16 @@ pub async fn run_agy(
                 ));
             }
 
+            // Observe child exit concurrently with stdout/stderr/cancellation/deadlines
+            status = child.wait(), if exit_code.is_none() => {
+                exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(1));
+            }
+
             // Read stdout line-by-line (preserving raw bytes in log)
             res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                 match res {
                     Ok(0) => {
                         stdout_done = true;
-                        if stderr_done {
-                            break None;
-                        }
                     }
                     Ok(_) => {
                         if let Some(ref mut f) = log_file {
@@ -917,15 +961,13 @@ pub async fn run_agy(
                                             let cont_text = format!(
                                                 "The bridge refused {display}: this is a READ-ONLY job; only inspection commands run and files cannot be changed. Do not retry refused actions. Continue the task without it and give your report."
                                             );
-                                            if let Some(ref mut stdin) = child_stdin {
+                                            if let Some(ref tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
                                                 let frame = json!({ "event": "user", "message": { "content": cont_text } });
                                                 let line = format!("{frame}\n");
                                                 pending_turns.push_back(PendingTurn { id: None });
-                                                if let Err(e) = stdin.write_all(line.as_bytes()).await {
+                                                if let Err(e) = tx.try_send((false, line.into_bytes())) {
                                                     pending_turns.pop_back();
                                                     acc.errors.push(format!("Could not continue after a refused command: {e}"));
-                                                } else {
-                                                    let _ = stdin.flush().await;
                                                 }
                                             }
                                         } else {
@@ -963,7 +1005,7 @@ pub async fn run_agy(
                                     }
                                     if !stdin_closed && results_count > 0 && pending_turns.is_empty() {
                                         stdin_closed = true;
-                                        drop(child_stdin.take());
+                                        stdin_tx = None;
                                     }
                                 }
                             }
@@ -971,9 +1013,6 @@ pub async fn run_agy(
                     }
                     Err(_) => {
                         stdout_done = true;
-                        if stderr_done {
-                            break None;
-                        }
                     }
                 }
             }
@@ -983,9 +1022,6 @@ pub async fn run_agy(
                 match res {
                     Ok(0) | Err(_) => {
                         stderr_done = true;
-                        if stdout_done {
-                            break None;
-                        }
                     }
                     Ok(n) => {
                         let chunk = String::from_utf8_lossy(&stderr_buf[..n]);
@@ -1067,7 +1103,7 @@ pub async fn run_agy(
                                 .to_string(),
                             true,
                         )
-                    } else if stdin_closed || child_stdin.is_none() || !path.exists() {
+                    } else if stdin_closed || stdin_broken || stdin_tx.is_none() || !path.exists() {
                         (
                             format!("{job_id}: The job or message request has ended."),
                             true,
@@ -1076,10 +1112,9 @@ pub async fn run_agy(
                         let text = stdin_for_agy(&req_text, allow_edits);
                         let frame = json!({ "event": "user", "message": { "content": text } });
                         let line = format!("{frame}\n");
-                        let stdin = child_stdin.as_mut().unwrap();
-                        match stdin.write_all(line.as_bytes()).await {
+                        let tx = stdin_tx.as_ref().unwrap();
+                        match tx.try_send((false, line.into_bytes())) {
                             Ok(()) => {
-                                let _ = stdin.flush().await;
                                 pending_turns.push_back(PendingTurn { id: Some(req_id.clone()) });
                                 let mut st = state.lock().await;
                                 if let Some(job) = st.jobs.get_mut(&job_id) {
@@ -1094,7 +1129,18 @@ pub async fn run_agy(
                                 }
                                 ("queued; runs after the current turn".to_string(), false)
                             }
-                            Err(e) => (format!("{job_id}: {e}"), true),
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                (format!("{job_id}: input queue is full"), true)
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                stdin_closed = true;
+                                stdin_broken = true;
+                                stdin_tx = None;
+                                (
+                                    format!("{job_id}: The job or message request has ended."),
+                                    true,
+                                )
+                            }
                         }
                     };
                     relay_receipts.insert(req_id, (deadline, (reply_text.clone(), reply_err)));
@@ -1114,7 +1160,10 @@ pub async fn run_agy(
 
     // Abort path (cancel, timeout, or early auto-mode/turn failure)
     if let Some((status, reason)) = abort_reason {
-        drop(child_stdin.take());
+        drop(stdin_tx);
+        if let Some(handle) = stdin_task {
+            handle.abort();
+        }
         let tree_killed = {
             let st = state.lock().await;
             st.jobs
@@ -1143,11 +1192,12 @@ pub async fn run_agy(
         return;
     }
 
-    // Normal exit path: wait for exit status
-    let exit_code = match child.wait().await {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(_) => 1,
-    };
+    // Normal exit path: exit_code was already observed inside the select! loop.
+    drop(stdin_tx);
+    if let Some(handle) = stdin_task {
+        handle.abort();
+    }
+    let exit_code = exit_code.unwrap_or(1);
     drop(log_file);
 
     acc.stderr = clean_agy(&acc.stderr);
