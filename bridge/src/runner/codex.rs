@@ -8,7 +8,7 @@ use crate::{
     state::{
         attach_child_job, cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree,
         now_ms, resume_note, secs, stats_line, strip_ansi, tool_label, InFlight, JobMessage,
-        JobState, LAST_TEXT_MAX,
+        JobState, QuotaWriter, LAST_TEXT_MAX,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -1589,228 +1589,18 @@ pub async fn run_codex(
             res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                 match res {
                     Ok(0) => {
-                        stdout_done = true;
-                        if stderr_done {
-                            break LoopOutcome::Closed;
-                        }
-                    }
-                    Ok(_) => {
-                        let raw_line = String::from_utf8_lossy(&stdout_buf).into_owned();
-                        let line_no_nl = raw_line.trim_end_matches(&['\r', '\n'][..]);
-                        let newline = if raw_line.ends_with('\n') { "\n" } else { "" };
-                        stdout_buf.clear();
-
-                        let now = now_ms();
-                        {
-                            let mut st = state.lock().await;
-                            if let Some(job) = st.jobs.get_mut(&job_id) {
-                                let last = job.state.last_event.unwrap_or(now);
-                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(last));
-                                job.state.last_event = Some(now);
-                            }
-                        }
-                        dirty = true;
-
-                        let trimmed = line_no_nl.trim();
-                        let parsed: Option<Value> = if trimmed.starts_with('{') {
-                            serde_json::from_str(trimmed).ok()
-                        } else {
-                            None
-                        };
-
-                        let is_quota = parsed.as_ref().is_some_and(|ev| {
-                            ev.get("method").and_then(Value::as_str) == Some(CODEX_QUOTA_MARKER)
-                                || ev.get("type").and_then(Value::as_str) == Some(CODEX_QUOTA_MARKER)
-                        });
-                        if is_quota {
-                            if let Some(ev) = parsed.as_ref() {
-                                if let Some(entry) = parse_codex_quota(ev) {
-                                    quota_writer.record(vec![entry]);
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some(ref mut f) = log_file {
-                            if parsed.is_some() || !line_no_nl.contains(CODEX_QUOTA_MARKER) {
-                                let _ = f.write_all(line_no_nl.as_bytes());
-                                let _ = f.write_all(newline.as_bytes());
-                            }
-                        }
-                        let Some(frame) = parsed else {
-                            continue;
-                        };
-
-                        // Handle JSON-RPC response or server-initiated request
-                        if let Some(fid) = frame.get("id") {
-                            if let Some(method) = frame.get("method").and_then(Value::as_str) {
-                                let response = if method == "mcpServer/elicitation/request" {
-                                    json!({ "id": fid, "result": { "action": "cancel", "content": null } })
-                                } else {
-                                    json!({ "id": fid, "error": { "code": -32603, "message": format!("{method} is unavailable in a headless worker.") } })
-                                };
-                                let rpc_r = rpc.clone();
-                                tokio::spawn(async move {
-                                    let _ = rpc_r.send(response).await;
-                                });
-                            } else if let Some(id_num) = fid.as_u64() {
-                                if let Some(tx) = rpc.pending.lock().await.remove(&id_num) {
-                                    if let Some(err) = frame.get("error").and_then(Value::as_object) {
-                                        let msg = err
-                                            .get("message")
-                                            .and_then(Value::as_str)
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or("Codex RPC failed.")
-                                            .to_string();
-                                        let code = err.get("code").and_then(Value::as_i64);
-                                        let _ = tx.send(Err(RpcError { code, message: msg }));
-                                    } else {
-                                        let _ = tx.send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Notification frame
-                        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-                        let Some(params) = frame.get("params").and_then(Value::as_object) else {
-                            continue;
-                        };
-                        let cur_thread = shared.lock().await.thread_id.clone();
-                        if let Some(p_tid) = params.get("threadId").and_then(Value::as_str) {
-                            if cur_thread.as_deref() != Some(p_tid) {
-                                continue;
-                            }
-                        }
-
-                        if method == "turn/started" {
-                            if let Some(tid) = params
-                                .get("turn")
-                                .and_then(|t| t.get("id"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                shared.lock().await.turn_id = Some(tid.to_string());
-                            }
-                            let mut st = state.lock().await;
-                            if let Some(job) = st.jobs.get_mut(&job_id) {
-                                absorb_codex(&mut job.state, &mut acc, &json!({ "type": "turn.started" }));
-                            }
-                        } else if method == "item/started" || method == "item/completed" {
-                            let cur_turn = shared.lock().await.turn_id.clone();
-                            let p_turn = params.get("turnId").and_then(Value::as_str);
-                            if p_turn.is_some() && cur_turn.is_some() && p_turn != cur_turn.as_deref() {
-                                continue;
-                            }
-                            let Some(item) = params.get("item").and_then(Value::as_object) else {
-                                continue;
+                        if !stdout_buf.is_empty() {
+                            let mut ctx = CodexStdoutCtx {
+                                state: &state,
+                                job_id: &job_id,
+                                rpc: &rpc,
+                                shared: &shared,
+                                quota_writer: &quota_writer,
+                                acc: &mut acc,
+                                log_file: &mut log_file,
+                                dirty: &mut dirty,
                             };
-                            let raw_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                            if method == "item/completed" && raw_type == "userMessage" {
-                                if let Some(cid) = item.get("clientId").and_then(Value::as_str) {
-                                    let tracked = {
-                                        let mut sh = shared.lock().await;
-                                        if sh.steering_ids.contains_key(cid) {
-                                            sh.steering_ids.insert(cid.to_string(), true);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if tracked {
-                                        let mut st = state.lock().await;
-                                        if let Some(job) = st.jobs.get_mut(&job_id) {
-                                            if let Some(msgs) = job.state.messages.as_mut() {
-                                                if let Some(m) = msgs.iter_mut().find(|m| m.id == cid) {
-                                                    m.delivered = true;
-                                                }
-                                            }
-                                            let snap = job.state.clone();
-                                            st.store.save_state(&snap);
-                                        }
-                                    }
-                                }
-                            }
-                            let mapped_type = match raw_type {
-                                "agentMessage" => "agent_message",
-                                "commandExecution" => "command_execution",
-                                "mcpToolCall" => "mcp_tool_call",
-                                "webSearch" => "web_search",
-                                "fileChange" => "file_change",
-                                _ => "",
-                            };
-                            let mut item_clone = item.clone();
-                            if mapped_type.is_empty() {
-                                item_clone.remove("type");
-                            } else {
-                                item_clone.insert("type".into(), json!(mapped_type));
-                            }
-                            let norm = json!({
-                                "type": method.replace('/', "."),
-                                "item": Value::Object(item_clone),
-                            });
-                            let mut st = state.lock().await;
-                            if let Some(job) = st.jobs.get_mut(&job_id) {
-                                absorb_codex(&mut job.state, &mut acc, &norm);
-                            }
-                        } else if method == "thread/tokenUsage/updated" {
-                            let usage = params
-                                .get("tokenUsage")
-                                .and_then(|tu| tu.get("total").or_else(|| tu.get("last")))
-                                .and_then(Value::as_object);
-                            if let Some(u) = usage {
-                                let inp = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-                                let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
-                                let reas = u
-                                    .get("reasoningOutputTokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                acc.tokens = inp + out;
-                                acc.reasoning = reas;
-                            }
-                        } else if method == "error" {
-                            let msg = params
-                                .get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let mut st = state.lock().await;
-                            if let Some(job) = st.jobs.get_mut(&job_id) {
-                                absorb_codex(&mut job.state, &mut acc, &json!({ "type": "error", "message": msg }));
-                            }
-                        } else if method == "turn/completed" {
-                            let p_turn_id = params
-                                .get("turn")
-                                .and_then(|t| t.get("id"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty());
-                            let mut sh = shared.lock().await;
-                            let matches_turn = p_turn_id.is_some()
-                                && (sh.turn_id.is_none() || sh.turn_id.as_deref() == p_turn_id);
-                            if !sh.completed && matches_turn {
-                                sh.completed = true;
-                                acc.flights.clear();
-                                let t_status = params
-                                    .get("turn")
-                                    .and_then(|t| t.get("status"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if t_status != "completed" {
-                                    let err_msg = params
-                                        .get("turn")
-                                        .and_then(|t| t.get("error"))
-                                        .and_then(|e| e.get("message"))
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| format!("Codex turn {t_status}."));
-                                    acc.errors.push(err_msg);
-                                }
-                                sh.interrupt_notify.notify_waiters();
-                                drop(sh);
-
-                                // Stop wall/idle timers, capture descendants before closing stdin,
-                                // and arm 1.5s force-completion timer.
+                            if process_codex_stdout_line(&mut ctx, &mut stdout_buf).await {
                                 timers_active = false;
                                 if matches!(codex_tree, CodexTreeState::NotCaptured) {
                                     codex_tree = capture_tree(child_pid, child_birth.as_deref());
@@ -1818,6 +1608,32 @@ pub async fn run_codex(
                                 force_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
                                 rpc.close_stdin();
                             }
+                        }
+                        stdout_done = true;
+                        if stderr_done {
+                            break LoopOutcome::Closed;
+                        }
+                    }
+                    Ok(_) => {
+                        let mut ctx = CodexStdoutCtx {
+                            state: &state,
+                            job_id: &job_id,
+                            rpc: &rpc,
+                            shared: &shared,
+                            quota_writer: &quota_writer,
+                            acc: &mut acc,
+                            log_file: &mut log_file,
+                            dirty: &mut dirty,
+                        };
+                        if process_codex_stdout_line(&mut ctx, &mut stdout_buf).await {
+                            // Stop wall/idle timers, capture descendants before closing stdin,
+                            // and arm 1.5s force-completion timer.
+                            timers_active = false;
+                            if matches!(codex_tree, CodexTreeState::NotCaptured) {
+                                codex_tree = capture_tree(child_pid, child_birth.as_deref());
+                            }
+                            force_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                            rpc.close_stdin();
                         }
                     }
                     Err(_) => {
@@ -1991,65 +1807,27 @@ pub async fn run_codex(
                 }
             };
             if let Some((th, tu, notify)) = interrupt_info {
-                let rpc_i = rpc.clone();
-                let int_task = tokio::spawn(async move {
-                    rpc_i
-                        .request(
-                            "turn/interrupt",
-                            json!({ "threadId": th, "turnId": tu }),
-                            Some(Duration::from_millis(1500)),
-                        )
-                        .await
-                        .is_ok()
-                });
-                let interrupt_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-                let mut int_line = Vec::new();
-                let mut turn_done = false;
-                let mut req_fut = int_task;
-                let mut req_finished = false;
-                while !turn_done {
-                    tokio::select! {
-                        biased;
-                        _ = tokio::time::sleep_until(interrupt_deadline) => break,
-                        _ = notify.notified() => {
-                            turn_done = true;
-                        }
-                        res = &mut req_fut, if !req_finished => {
-                            req_finished = true;
-                            if !res.unwrap_or(false) {
-                                break;
-                            }
-                        }
-                        read_res = stdout_reader.read_until(b'\n', &mut int_line), if !stdout_done => {
-                            match read_res {
-                                Ok(0) | Err(_) => {
-                                    break;
-                                }
-                                Ok(_) => {
-                                    let text_line = String::from_utf8_lossy(&int_line);
-                                    if let Ok(frame) = serde_json::from_str::<Value>(text_line.trim()) {
-                                        if let Some(id_num) = frame.get("id").and_then(Value::as_u64) {
-                                            if let Some(tx) = rpc.pending.lock().await.remove(&id_num) {
-                                                if let Some(err) = frame.get("error").and_then(Value::as_object) {
-                                                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("Codex RPC failed.").to_string();
-                                                    let code = err.get("code").and_then(Value::as_i64);
-                                                    let _ = tx.send(Err(RpcError { code, message: msg }));
-                                                } else {
-                                                    let _ = tx.send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
-                                                }
-                                            }
-                                        } else if frame.get("method").and_then(Value::as_str) == Some("turn/completed") {
-                                            shared.lock().await.completed = true;
-                                            notify.notify_waiters();
-                                            turn_done = true;
-                                        }
-                                    }
-                                    int_line.clear();
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut ctx = CodexStdoutCtx {
+                    state: &state,
+                    job_id: &job_id,
+                    rpc: &rpc,
+                    shared: &shared,
+                    quota_writer: &quota_writer,
+                    acc: &mut acc,
+                    log_file: &mut log_file,
+                    dirty: &mut dirty,
+                };
+                drain_codex_interrupt(
+                    &mut ctx,
+                    &mut stdout_reader,
+                    &mut stdout_buf,
+                    stdout_done,
+                    th,
+                    tu,
+                    notify,
+                    Duration::from_millis(1500),
+                )
+                .await;
             }
 
             rpc.close_stdin();
@@ -2318,6 +2096,318 @@ async fn handle_codex_steer(
     }
 }
 
+struct CodexStdoutCtx<'a> {
+    state: &'a Arc<Mutex<ServerState>>,
+    job_id: &'a str,
+    rpc: &'a Arc<RpcClient>,
+    shared: &'a Arc<Mutex<SharedCodexState>>,
+    quota_writer: &'a QuotaWriter,
+    acc: &'a mut CodexAcc,
+    log_file: &'a mut Option<std::fs::File>,
+    dirty: &'a mut bool,
+}
+
+/// Processes one stdout line from `codex app-server`. Shared between the normal event loop
+/// and the `turn/interrupt` drain so quota frames, RPC responses, partial buffers, and
+/// `turn/completed` turn-ID matching behave identically in both paths.
+/// Returns `true` when the active turn transitions to completed.
+async fn process_codex_stdout_line(
+    ctx: &mut CodexStdoutCtx<'_>,
+    stdout_buf: &mut Vec<u8>,
+) -> bool {
+    if stdout_buf.is_empty() {
+        return false;
+    }
+    let raw_line = String::from_utf8_lossy(stdout_buf).into_owned();
+    let line_no_nl = raw_line.trim_end_matches(&['\r', '\n'][..]);
+    let newline = if raw_line.ends_with('\n') { "\n" } else { "" };
+    stdout_buf.clear();
+
+    let now = now_ms();
+    {
+        let mut st = ctx.state.lock().await;
+        if let Some(job) = st.jobs.get_mut(ctx.job_id) {
+            let last = job.state.last_event.unwrap_or(now);
+            ctx.acc.peak_idle = ctx.acc.peak_idle.max(now.saturating_sub(last));
+            job.state.last_event = Some(now);
+        }
+    }
+    *ctx.dirty = true;
+
+    let trimmed = line_no_nl.trim();
+    let parsed: Option<Value> = if trimmed.starts_with('{') {
+        crate::state::parse_node_json(trimmed).ok()
+    } else {
+        None
+    };
+
+    let is_quota = parsed.as_ref().is_some_and(|ev| {
+        ev.get("method").and_then(Value::as_str) == Some(CODEX_QUOTA_MARKER)
+            || ev.get("type").and_then(Value::as_str) == Some(CODEX_QUOTA_MARKER)
+    });
+    if is_quota {
+        if let Some(ev) = parsed.as_ref() {
+            if let Some(entry) = parse_codex_quota(ev) {
+                ctx.quota_writer.record(vec![entry]);
+            }
+        }
+        return false;
+    }
+    if let Some(ref mut f) = ctx.log_file {
+        if parsed.is_some() || !line_no_nl.contains(CODEX_QUOTA_MARKER) {
+            let _ = f.write_all(line_no_nl.as_bytes());
+            let _ = f.write_all(newline.as_bytes());
+        }
+    }
+    let Some(frame) = parsed else {
+        return false;
+    };
+
+    // Handle JSON-RPC response or server-initiated request
+    if let Some(fid) = frame.get("id") {
+        if let Some(method) = frame.get("method").and_then(Value::as_str) {
+            let response = if method == "mcpServer/elicitation/request" {
+                json!({ "id": fid, "result": { "action": "cancel", "content": null } })
+            } else {
+                json!({ "id": fid, "error": { "code": -32603, "message": format!("{method} is unavailable in a headless worker.") } })
+            };
+            let rpc_r = ctx.rpc.clone();
+            tokio::spawn(async move {
+                let _ = rpc_r.send(response).await;
+            });
+        } else if let Some(id_num) = fid.as_u64() {
+            if let Some(tx) = ctx.rpc.pending.lock().await.remove(&id_num) {
+                if let Some(err) = frame.get("error").and_then(Value::as_object) {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Codex RPC failed.")
+                        .to_string();
+                    let code = err.get("code").and_then(Value::as_i64);
+                    let _ = tx.send(Err(RpcError { code, message: msg }));
+                } else {
+                    let _ = tx.send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
+                }
+            }
+        }
+        return false;
+    }
+
+    // Notification frame
+    let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+    let Some(params) = frame.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    let cur_thread = ctx.shared.lock().await.thread_id.clone();
+    if let Some(p_tid) = params.get("threadId").and_then(Value::as_str) {
+        if cur_thread.as_deref() != Some(p_tid) {
+            return false;
+        }
+    }
+
+    if method == "turn/started" {
+        if let Some(tid) = params
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let mut sh = ctx.shared.lock().await;
+            if !sh.ended {
+                sh.turn_id = Some(tid.to_string());
+            }
+        }
+        let mut st = ctx.state.lock().await;
+        if let Some(job) = st.jobs.get_mut(ctx.job_id) {
+            absorb_codex(
+                &mut job.state,
+                ctx.acc,
+                &json!({ "type": "turn.started" }),
+            );
+        }
+    } else if method == "item/started" || method == "item/completed" {
+        let cur_turn = ctx.shared.lock().await.turn_id.clone();
+        let p_turn = params.get("turnId").and_then(Value::as_str);
+        if p_turn.is_some() && cur_turn.is_some() && p_turn != cur_turn.as_deref() {
+            return false;
+        }
+        let Some(item) = params.get("item").and_then(Value::as_object) else {
+            return false;
+        };
+        let raw_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if method == "item/completed" && raw_type == "userMessage" {
+            if let Some(cid) = item.get("clientId").and_then(Value::as_str) {
+                let tracked = {
+                    let mut sh = ctx.shared.lock().await;
+                    if sh.steering_ids.contains_key(cid) {
+                        sh.steering_ids.insert(cid.to_string(), true);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if tracked {
+                    let mut st = ctx.state.lock().await;
+                    if let Some(job) = st.jobs.get_mut(ctx.job_id) {
+                        if let Some(msgs) = job.state.messages.as_mut() {
+                            if let Some(m) = msgs.iter_mut().find(|m| m.id == cid) {
+                                m.delivered = true;
+                            }
+                        }
+                        let snap = job.state.clone();
+                        st.store.save_state(&snap);
+                    }
+                }
+            }
+        }
+        let mapped_type = match raw_type {
+            "agentMessage" => "agent_message",
+            "commandExecution" => "command_execution",
+            "mcpToolCall" => "mcp_tool_call",
+            "webSearch" => "web_search",
+            "fileChange" => "file_change",
+            _ => "",
+        };
+        let mut item_clone = item.clone();
+        if mapped_type.is_empty() {
+            item_clone.remove("type");
+        } else {
+            item_clone.insert("type".into(), json!(mapped_type));
+        }
+        let norm = json!({
+            "type": method.replace('/', "."),
+            "item": Value::Object(item_clone),
+        });
+        let mut st = ctx.state.lock().await;
+        if let Some(job) = st.jobs.get_mut(ctx.job_id) {
+            absorb_codex(&mut job.state, ctx.acc, &norm);
+        }
+    } else if method == "thread/tokenUsage/updated" {
+        let usage = params
+            .get("tokenUsage")
+            .and_then(|tu| tu.get("total").or_else(|| tu.get("last")))
+            .and_then(Value::as_object);
+        if let Some(u) = usage {
+            let inp = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            let reas = u
+                .get("reasoningOutputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            ctx.acc.tokens = inp + out;
+            ctx.acc.reasoning = reas;
+        }
+    } else if method == "error" {
+        let msg = params
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut st = ctx.state.lock().await;
+        if let Some(job) = st.jobs.get_mut(ctx.job_id) {
+            absorb_codex(
+                &mut job.state,
+                ctx.acc,
+                &json!({ "type": "error", "message": msg }),
+            );
+        }
+    } else if method == "turn/completed" {
+        let p_turn_id = params
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let mut sh = ctx.shared.lock().await;
+        let matches_turn = p_turn_id.is_some()
+            && (sh.turn_id.is_none() || sh.turn_id.as_deref() == p_turn_id);
+        if !sh.completed && matches_turn {
+            sh.completed = true;
+            ctx.acc.flights.clear();
+            let t_status = params
+                .get("turn")
+                .and_then(|t| t.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if t_status != "completed" {
+                let err_msg = params
+                    .get("turn")
+                    .and_then(|t| t.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Codex turn {t_status}."));
+                ctx.acc.errors.push(err_msg);
+            }
+            sh.interrupt_notify.notify_waiters();
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_codex_interrupt<R: tokio::io::AsyncBufRead + Unpin>(
+    ctx: &mut CodexStdoutCtx<'_>,
+    stdout_reader: &mut R,
+    stdout_buf: &mut Vec<u8>,
+    stdout_done: bool,
+    thread_id: String,
+    turn_id: String,
+    notify: Arc<tokio::sync::Notify>,
+    budget: Duration,
+) {
+    let rpc_i = Arc::clone(ctx.rpc);
+    let int_task = tokio::spawn(async move {
+        rpc_i
+            .request(
+                "turn/interrupt",
+                json!({ "threadId": thread_id, "turnId": turn_id }),
+                Some(budget),
+            )
+            .await
+            .is_ok()
+    });
+    let interrupt_deadline = tokio::time::Instant::now() + budget;
+    let mut turn_done = false;
+    let mut req_fut = int_task;
+    let mut req_finished = false;
+    while !turn_done {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(interrupt_deadline) => break,
+            _ = notify.notified() => {
+                turn_done = true;
+            }
+            res = &mut req_fut, if !req_finished => {
+                req_finished = true;
+                if !res.unwrap_or(false) {
+                    break;
+                }
+            }
+            read_res = stdout_reader.read_until(b'\n', stdout_buf), if !stdout_done => {
+                match read_res {
+                    Ok(0) => {
+                        if !stdout_buf.is_empty() {
+                            let _ = process_codex_stdout_line(ctx, stdout_buf).await;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                    Ok(_) => {
+                        if process_codex_stdout_line(ctx, stdout_buf).await {
+                            turn_done = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2573,5 +2663,142 @@ mod tests {
             rpc.pending.lock().await.is_empty(),
             "timed-out request must be removed from pending map"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_interrupt_drain_ingests_quota_carries_partial_buf_and_matches_turn_id() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let quota_file = dir.path().join("quota.json");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mut cfg = crate::config::Config::from_env();
+        cfg.state_dir = state_dir;
+        cfg.quota_file = quota_file.clone();
+        let server_state = ServerState::new(cfg);
+        let quota_writer = server_state.quota_writer.clone();
+        let shared_state = Arc::new(Mutex::new(server_state));
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<StdinCmd>();
+        let rpc = Arc::new(RpcClient::new(stdin_tx));
+        let notify = Arc::new(Notify::new());
+        let codex_shared = Arc::new(Mutex::new(SharedCodexState {
+            thread_id: Some("thread_abc".into()),
+            turn_id: Some("turn_target".into()),
+            ended: true,
+            completed: false,
+            turn_requested: true,
+            steering_ids: HashMap::new(),
+            interrupt_notify: notify.clone(),
+            unarchive_handle: None,
+        }));
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let mut stdout_reader = tokio::io::BufReader::new(reader);
+
+        // Pre-populate stdout_buf with the first half of a quota frame to verify partial-buffer carryover.
+        let quota_frame = serde_json::to_string(&json!({
+            "method": CODEX_QUOTA_MARKER,
+            "params": {
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": { "usedPercent": 99, "windowDurationMins": 300, "resetsAt": 4_102_444_800u64 }
+                }
+            }
+        }))
+        .unwrap();
+        let split = quota_frame.len() / 2;
+        let mut stdout_buf = quota_frame.as_bytes()[..split].to_vec();
+        let quota_rest = format!("{}\n", &quota_frame[split..]);
+
+        // Fake app-server responds on duplex when it sees `turn/interrupt` on stdin_rx.
+        let responder = tokio::spawn(async move {
+            let cmd = stdin_rx.recv().await.expect("interrupt request sent");
+            let StdinCmd::Write(line, _, ack) = cmd else {
+                panic!("expected write command");
+            };
+            let _ = ack.send(Ok(()));
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            // 1) Finish the partial quota line carried over from stdout_buf.
+            writer.write_all(quota_rest.as_bytes()).await.unwrap();
+            // 2) Respond to turn/interrupt.
+            let resp = format!("{}\n", json!({ "id": id, "result": {} }));
+            writer.write_all(resp.as_bytes()).await.unwrap();
+            // 3) Emit a mismatched turn/completed that must be ignored.
+            let wrong_turn = format!(
+                "{}\n",
+                json!({
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_abc",
+                        "turn": { "id": "turn_other", "status": "interrupted" }
+                    }
+                })
+            );
+            writer.write_all(wrong_turn.as_bytes()).await.unwrap();
+            // 4) Emit a second quota frame AFTER the wrong turn/completed to prove drain did not stop early.
+            let quota2 = format!(
+                "{}\n",
+                json!({
+                    "method": CODEX_QUOTA_MARKER,
+                    "params": {
+                        "rateLimits": {
+                            "planType": "pro",
+                            "primary": { "usedPercent": 98, "windowDurationMins": 300, "resetsAt": 4_102_444_800u64 }
+                        }
+                    }
+                })
+            );
+            writer.write_all(quota2.as_bytes()).await.unwrap();
+            // 5) Finally emit the matching turn/completed.
+            let right_turn = format!(
+                "{}\n",
+                json!({
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_abc",
+                        "turn": { "id": "turn_target", "status": "interrupted" }
+                    }
+                })
+            );
+            writer.write_all(right_turn.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let mut acc = CodexAcc::new();
+        let mut log_file = None;
+        let mut dirty = false;
+        let mut ctx = CodexStdoutCtx {
+            state: &shared_state,
+            job_id: "job_test_1",
+            rpc: &rpc,
+            shared: &codex_shared,
+            quota_writer: &quota_writer,
+            acc: &mut acc,
+            log_file: &mut log_file,
+            dirty: &mut dirty,
+        };
+        drain_codex_interrupt(
+            &mut ctx,
+            &mut stdout_reader,
+            &mut stdout_buf,
+            false,
+            "thread_abc".into(),
+            "turn_target".into(),
+            notify,
+            Duration::from_secs(2),
+        )
+        .await;
+        responder.await.unwrap();
+        quota_writer.flush().await;
+
+        assert!(codex_shared.lock().await.completed);
+        let raw = std::fs::read_to_string(&quota_file).expect("quota store written");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!((parsed["codex/plus"]["windows"][0]["remaining"].as_f64().unwrap() - 0.01).abs() < 1e-6);
+        assert!((parsed["codex/pro"]["windows"][0]["remaining"].as_f64().unwrap() - 0.02).abs() < 1e-6);
     }
 }
