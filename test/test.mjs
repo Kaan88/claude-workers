@@ -1285,6 +1285,9 @@ await test("Codex's events are read: the wrapped command, the last message as th
   assert.equal(bridge.codexCommand('pwsh -Command "echo `"x`""'), 'echo "x"');
   assert.equal(bridge.codexCommand('pwsh -Command "echo ""x"""'), 'echo "x"');
   assert.equal(bridge.codexCommand("bash -x script.sh"), "bash -x script.sh");
+  const evilStart = Date.now(); // CodeQL: a run of "--\t-" once made the flag pattern backtrack exponentially
+  assert.equal(bridge.codexCommand("bash -" + "--\t-".repeat(5000) + "x"), "bash -" + "--\t-".repeat(5000) + "x");
+  assert.ok(Date.now() - evilStart < 1000);
   assert.equal(bridge.codexCommand("pwsh -NoProfile -File build.ps1"), "pwsh -NoProfile -File build.ps1");
   assert.equal(bridge.codexCommand('cmd /c "echo hi"'), "echo hi");
   assert.equal(bridge.codexCommand('cmd /c "a" & "b"'), '"a" & "b"');

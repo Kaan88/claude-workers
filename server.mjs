@@ -157,7 +157,7 @@ export function codexCommand(command) {
   const isCmd = shell === "cmd";
   const flagRe = isPs ? /^(?:-\w+\s+)*-(?:command|c)\s+([\s\S]+)$/i
     : isCmd ? /^(?:\/[a-z]\s+)*\/c\s+([\s\S]+)$/i
-      : /^(?:--?[a-zA-Z0-9-]+\s+)*-[a-z]*c\s+([\s\S]+)$/;
+      : /^(?:-\S+\s+)*-[a-z]*c\s+([\s\S]+)$/; // one token per flag: no ambiguous split, no backtracking blow-up
   const afterFlag = flagRe.exec(head[3]);
   if (!afterFlag) return original;
   const rest = afterFlag[1];
