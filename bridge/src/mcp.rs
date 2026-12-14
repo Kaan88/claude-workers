@@ -1,12 +1,16 @@
 use crate::{
+    catalog::{
+        active_sessions, fetch_catalog, missing_sign_in, stop_session, OcMode,
+    },
     config::{
-        check_args, is_short_job_id, is_valid_job_id, js_num, runner_from_model, use_worker,
-        validate_args, Config, WorkerEntry, MAX_TIMEOUT_MS, MIN_MS, VERSION,
+        check_args, is_short_job_id, is_valid_job_id, js_num, resolve_path, runner_from_model,
+        use_worker, validate_args, Config, WorkerEntry, MAX_TIMEOUT_MS, MIN_MS, VERSION,
     },
     job::{finish_job, start_job, ActiveJob, JobArgs, JobCancel, SteerRequest},
+    service::{AcquireOptions, Profile},
     state::{
         base36, free_memory_bytes, iso_utc, kill_job_tree, list_line, memory_wait, now_ms,
-        oc_session, random_uuid, resume_line, JobState, StateStore, NO_NOTICE,
+        oc_session, random_uuid, resume_line, resume_note, secs, JobState, StateStore, NO_NOTICE,
     },
 };
 use serde_json::{json, Map, Value};
@@ -14,11 +18,11 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use workers_core::{identity::ancestors, workers::WorkerRuns};
 
 pub const TASKS_EXT: &str = "io.modelcontextprotocol/tasks";
@@ -267,6 +271,7 @@ pub struct ClientInfo {
 
 pub struct ServerState {
     pub cfg: Config,
+    pub profile: Profile,
     pub store: StateStore,
     pub jobs: HashMap<String, ActiveJob>,
     pub job_prefix: String,
@@ -277,6 +282,8 @@ pub struct ServerState {
     pub client_ready: bool,
     pub cancelled_calls: HashSet<String>,
     pub worker_above_cache: Option<String>,
+    pub catalog_mode: Option<bool>,
+    pub catalog_refresh: Option<watch::Receiver<Option<bool>>>,
 }
 
 impl ServerState {
@@ -286,6 +293,7 @@ impl ServerState {
         let next_job = store.next_job_start(&job_prefix);
         Self {
             cfg,
+            profile: Profile::from_env(),
             store,
             jobs: HashMap::new(),
             job_prefix,
@@ -296,6 +304,8 @@ impl ServerState {
             client_ready: false,
             cancelled_calls: HashSet::new(),
             worker_above_cache: None,
+            catalog_mode: None,
+            catalog_refresh: None,
         }
     }
 
@@ -624,7 +634,7 @@ impl ServerState {
         Value::Object(t)
     }
 
-    pub fn list_text(&mut self) -> String {
+    pub fn list_text_with_busy(&mut self, busy_lines: Vec<String>) -> String {
         let now = now_ms();
         let shared: Vec<JobState> = self
             .store
@@ -688,12 +698,10 @@ impl ServerState {
         out.push("Places:".into());
         out.extend(self.store.pool_lines(&self.cfg, now));
         out.push(String::new());
-        let oc_path = Path::new(&self.cfg.opencode_exe);
-        if oc_path.exists() || !oc_path.is_absolute() {
-            // In Phase 1a we do not talk to OpenCode's background service yet.
-            out.push("Sessions still busy: OpenCode could not be asked.".into());
+        if !busy_lines.is_empty() {
+            out.extend(busy_lines);
+            out.push(String::new());
         }
-        out.push(String::new());
         out.extend(who);
         out.push(String::new());
         let cname = if self.client.name.is_empty() {
@@ -955,6 +963,13 @@ pub async fn handle_message(
             }
         }
         "tools/list" => {
+            let rx_opt = demand_catalog(state.clone(), tx.clone()).await;
+            let has_catalog = state.lock().await.cfg.catalog.is_some();
+            if !has_catalog {
+                if let Some(rx) = rx_opt {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), wait_refresh(rx)).await;
+                }
+            }
             let tools = {
                 let mut st = state.lock().await;
                 let mut run = build_run_tool(&mut st.cfg);
@@ -996,104 +1011,78 @@ pub async fn handle_message(
 
             match tool_name {
                 "run" => {
-                    let result = {
-                        let mut st = state.lock().await;
-                        match st.run_problem(&mut args) {
-                            Err(bad) => Err(bad),
-                            Ok(worker) => {
-                                let job_args = JobArgs::from_map(&args, worker.clone());
-                                let prev_runner = job_args
-                                    .session
+                    let prob = run_problem_async(state.clone(), tx.clone(), &mut args).await;
+                    let result = match prob {
+                        Err(bad) => Err(bad),
+                        Ok(worker) => {
+                            let mut st = state.lock().await;
+                            let job_args = JobArgs::from_map(&args, worker.clone());
+                            let own_states = st.own_states_map();
+                            let active = st.store.in_use("all", &own_states);
+                            let mem_wait = if active > 0 {
+                                memory_wait(
+                                    free_memory_bytes(st.cfg.test_free_mb.as_deref()),
+                                    st.cfg.min_free_mb,
+                                    active,
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let waiting = if active >= st.cfg.max_concurrent {
+                                format!(
+                                    " (queued: {} jobs already running on this machine)",
+                                    st.cfg.max_concurrent
+                                )
+                            } else if !mem_wait.is_empty() {
+                                format!(" (queued: {mem_wait})")
+                            } else {
+                                String::new()
+                            };
+                            let (job_id, job_state, resolved_model) =
+                                start_job(state.clone(), &mut st, job_args.clone());
+                            let model_str = format!(
+                                "{}{}",
+                                job_args.model.as_deref().unwrap_or(&resolved_model),
+                                job_args
+                                    .effort
                                     .as_deref()
-                                    .and_then(|ses| st.session_runner(ses));
-                                let kind = st.cfg.kind_of(
-                                    job_args.worker.as_ref(),
-                                    job_args.model.as_deref(),
-                                    job_args.agent.as_deref(),
-                                    job_args.session.as_deref(),
-                                    |_| prev_runner,
-                                );
-                                if !matches!(
-                                    kind,
-                                    WorkerRuns::Antigravity
-                                        | WorkerRuns::Codex
-                                        | WorkerRuns::Claude
-                                ) {
-                                    // TODO(Phase 3): port OpenCode runner.
-                                    Err(format!(
-                                        "runner \"{}\" is not ported to the Rust bridge yet",
-                                        kind.as_str()
-                                    ))
-                                } else {
-                                    let own_states = st.own_states_map();
-                                    let active = st.store.in_use("all", &own_states);
-                                    let mem_wait = if active > 0 {
-                                        memory_wait(
-                                            free_memory_bytes(st.cfg.test_free_mb.as_deref()),
-                                            st.cfg.min_free_mb,
-                                            active,
-                                        )
-                                    } else {
-                                        String::new()
-                                    };
-                                    let waiting = if active >= st.cfg.max_concurrent {
-                                        format!(
-                                            " (queued: {} jobs already running on this machine)",
-                                            st.cfg.max_concurrent
-                                        )
-                                    } else if !mem_wait.is_empty() {
-                                        format!(" (queued: {mem_wait})")
-                                    } else {
-                                        String::new()
-                                    };
-                                    let (job_id, job_state, resolved_model) =
-                                        start_job(state.clone(), &mut st, job_args.clone());
-                                    let model_str = format!(
-                                        "{}{}",
-                                        job_args.model.as_deref().unwrap_or(&resolved_model),
-                                        job_args
-                                            .effort
-                                            .as_deref()
-                                            .map(|e| format!("#{e}"))
-                                            .unwrap_or_default()
+                                    .map(|e| format!("#{e}"))
+                                    .unwrap_or_default()
+                            );
+                            let on = if let Some(ref w) = worker {
+                                format!(" on worker {} ({model_str})", w.name)
+                            } else if job_args.model.is_some() || job_args.effort.is_some() {
+                                format!(" on {model_str}")
+                            } else {
+                                String::new()
+                            };
+                            if modern && tasks_offered {
+                                let mut task_val = st.task_of(&job_state);
+                                if let Some(obj) = task_val.as_object_mut() {
+                                    let mut wrapped = Map::new();
+                                    wrapped.insert(
+                                        "resultType".into(),
+                                        Value::String("task".into()),
                                     );
-                                    let on = if let Some(ref w) = worker {
-                                        format!(" on worker {} ({model_str})", w.name)
-                                    } else if job_args.model.is_some() || job_args.effort.is_some()
-                                    {
-                                        format!(" on {model_str}")
-                                    } else {
-                                        String::new()
-                                    };
-                                    if modern && tasks_offered {
-                                        let mut task_val = st.task_of(&job_state);
-                                        if let Some(obj) = task_val.as_object_mut() {
-                                            let mut wrapped = Map::new();
-                                            wrapped.insert(
-                                                "resultType".into(),
-                                                Value::String("task".into()),
-                                            );
-                                            for (k, v) in std::mem::take(obj) {
-                                                wrapped.insert(k, v);
-                                            }
-                                            wrapped.insert(
-                                                "statusMessage".into(),
-                                                Value::String(format!(
-                                                    "started {job_id}{on}{waiting}; its reply is delivered when it ends"
-                                                )),
-                                            );
-                                            *obj = wrapped;
-                                        }
-                                        Ok((Some(task_val), String::new()))
-                                    } else {
-                                        let msg = format!(
-                                            "started {job_id}{on}{waiting}, limit {}s, idle {}s. Wait for it with one call: result {{ job: \"{job_id}\" }} (or several ids at once as `jobs`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply. To steer it meanwhile: message {{ job: \"{job_id}\", text }}.",
-                                            js_num(job_state.timeout_ms as f64 / 1000.0),
-                                            js_num(job_state.idle_ms as f64 / 1000.0),
-                                        );
-                                        Ok((None, msg))
+                                    for (k, v) in std::mem::take(obj) {
+                                        wrapped.insert(k, v);
                                     }
+                                    wrapped.insert(
+                                        "statusMessage".into(),
+                                        Value::String(format!(
+                                            "started {job_id}{on}{waiting}; its reply is delivered when it ends"
+                                        )),
+                                    );
+                                    *obj = wrapped;
                                 }
+                                Ok((Some(task_val), String::new()))
+                            } else {
+                                let msg = format!(
+                                    "started {job_id}{on}{waiting}, limit {}s, idle {}s. Wait for it with one call: result {{ job: \"{job_id}\" }} (or several ids at once as `jobs`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply. To steer it meanwhile: message {{ job: \"{job_id}\", text }}.",
+                                    js_num(job_state.timeout_ms as f64 / 1000.0),
+                                    js_num(job_state.idle_ms as f64 / 1000.0),
+                                );
+                                Ok((None, msg))
                             }
                         }
                     };
@@ -1154,10 +1143,7 @@ pub async fn handle_message(
                     tool_reply(&tx, modern, &req_id, msg, is_err);
                 }
                 "list" => {
-                    let text = {
-                        let mut st = state.lock().await;
-                        st.list_text()
-                    };
+                    let text = list_text_async(state.clone()).await;
                     tool_reply(&tx, modern, &req_id, text, false);
                 }
                 other => {
@@ -1684,24 +1670,8 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
         }
     }
 
-    let stop_lost = |st: &JobState| -> (String, bool) {
-        let killed = kill_job_tree(st);
-        let how = if killed {
-            format!("process tree {} stop requested", st.child_pid.unwrap_or(0))
-        } else {
-            child_unverified.to_string()
-        };
-        let left = stop_leftover_note(st);
-        let msg = if left.is_empty() {
-            format!("{id} stopped (its server is gone; {how}){session_note}.")
-        } else {
-            format!("{id} stopped (its server is gone; {how}){session_note}.\n{left}")
-        };
-        (msg.trim().to_string(), false)
-    };
-
     if s.status == "lost" {
-        return stop_lost(&s);
+        return stop_lost_async(state, &s, &id, &session_note, child_unverified).await;
     }
 
     if s.is_pending() {
@@ -1720,7 +1690,7 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
             }
         }
         if cur.status == "lost" {
-            return stop_lost(&cur);
+            return stop_lost_async(state, &cur, &id, &session_note, child_unverified).await;
         }
         if !cur.is_pending() {
             let rl = resume_line(&cur.reply);
@@ -1747,7 +1717,7 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
             } else {
                 child_unverified.to_string()
             };
-            let left = stop_leftover_note(&s);
+            let left = stop_leftover_async(state, &s).await;
             let msg = if left.is_empty() {
                 format!("{id}: its server (pid {}) did not answer the cancel request; {how}{session_note}.", s.owner)
             } else {
@@ -1767,7 +1737,7 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
     let left = if s.status == "done" {
         String::new()
     } else {
-        stop_leftover_note(&s)
+        stop_leftover_async(state, &s).await
     };
     let msg = if left.is_empty() {
         format!("{id} already {}", s.status)
@@ -1777,13 +1747,433 @@ async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (String, bool
     (msg, false)
 }
 
-fn stop_leftover_note(s: &JobState) -> String {
+async fn stop_lost_async(
+    state: Arc<Mutex<ServerState>>,
+    st: &JobState,
+    id: &str,
+    session_note: &str,
+    child_unverified: &str,
+) -> (String, bool) {
+    let killed = kill_job_tree(st);
+    let how = if killed {
+        format!("process tree {} stop requested", st.child_pid.unwrap_or(0))
+    } else {
+        child_unverified.to_string()
+    };
+    let left = stop_leftover_async(state, st).await;
+    let msg = if left.is_empty() {
+        format!("{id} stopped (its server is gone; {how}){session_note}.")
+    } else {
+        format!("{id} stopped (its server is gone; {how}){session_note}.\n{left}")
+    };
+    (msg.trim().to_string(), false)
+}
+
+async fn stop_leftover_async(state: Arc<Mutex<ServerState>>, s: &JobState) -> String {
     let ses = oc_session(s);
     if ses.is_empty() {
         return String::new();
     }
-    // In Phase 1a we do not talk to OpenCode's background service yet.
-    "resume: OpenCode could not be asked whether the session is still busy. If a continued job stays silent, the old run is still going: wait a minute, look at `list`, or call `cancel` on this job again".into()
+    let (exe, profile, in_use_by) = {
+        let st = state.lock().await;
+        let now = now_ms();
+        let mut combined: Vec<JobState> = st
+            .store
+            .shared_states(now)
+            .into_iter()
+            .filter(|x| !st.jobs.contains_key(&x.id))
+            .collect();
+        combined.extend(st.jobs.values().map(|j| j.state.clone()));
+        let pending = st.store.pending_states(&combined);
+        let user = pending
+            .into_iter()
+            .find(|p| p.session == ses && p.id != s.id)
+            .map(|p| p.id);
+        (st.cfg.opencode_exe.clone(), st.profile.clone(), user)
+    };
+    if let Some(uid) = in_use_by {
+        return format!("its session {ses} is in use by {uid}; cancel that job to stop it");
+    }
+    let mode = OcMode::from_service_mode(s.service_mode.as_deref());
+    let (interrupted, busy) = stop_session(&exe, ses, &mode, &profile).await;
+    resume_note(false, ses, interrupted, busy)
+}
+
+async fn wait_refresh(mut rx: watch::Receiver<Option<bool>>) -> bool {
+    if let Some(v) = *rx.borrow() {
+        return v;
+    }
+    while rx.changed().await.is_ok() {
+        if let Some(v) = *rx.borrow() {
+            return v;
+        }
+    }
+    false
+}
+
+async fn refresh_catalog(
+    state: Arc<Mutex<ServerState>>,
+    tx: mpsc::UnboundedSender<String>,
+) -> watch::Receiver<Option<bool>> {
+    let mut st = state.lock().await;
+    if let Some(ref rx) = st.catalog_refresh {
+        if rx.borrow().is_none() {
+            return rx.clone();
+        }
+    }
+    let personal = st.cfg.worker_set().magic;
+    let exe = st.cfg.opencode_exe.clone();
+    let profile = st.profile.clone();
+    let (wtx, wrx) = watch::channel(None);
+    st.catalog_refresh = Some(wrx.clone());
+    drop(st);
+
+    let st_clone = state.clone();
+    tokio::spawn(async move {
+        let res = fetch_catalog(&exe, personal, false, &profile).await;
+        let draining = match res {
+            Ok(fresh) => {
+                let mut st = st_clone.lock().await;
+                if st.cfg.worker_set().magic != personal {
+                    st.catalog_mode = None;
+                } else {
+                    st.cfg.catalog_error.clear();
+                    let same = st.cfg.catalog.as_ref().is_some_and(|old| {
+                        let mut a = old.clone();
+                        let mut b = fresh.clone();
+                        a.at = 0;
+                        b.at = 0;
+                        serde_json::to_string(&a).ok() == serde_json::to_string(&b).ok()
+                    });
+                    st.cfg.catalog = Some(fresh.clone());
+                    let cache_path = st.cfg.catalog_file(personal);
+                    if let Ok(json_str) = serde_json::to_string(&fresh) {
+                        let _ = fs::write(&cache_path, json_str);
+                    }
+                    if !same && st.client_ready {
+                        send_msg(
+                            &tx,
+                            &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
+                        );
+                    }
+                }
+                false
+            }
+            Err(e) => {
+                let mut st = st_clone.lock().await;
+                let first_line = e.message.lines().next().unwrap_or(&e.message);
+                st.cfg.catalog_error = first_line.chars().take(200).collect();
+                e.code == Some("WORKER_CONFIG_DRAINING")
+            }
+        };
+        let mut st = st_clone.lock().await;
+        st.catalog_refresh = None;
+        let _ = wtx.send(Some(draining));
+    });
+
+    wrx
+}
+
+async fn demand_catalog(
+    state: Arc<Mutex<ServerState>>,
+    tx: mpsc::UnboundedSender<String>,
+) -> Option<watch::Receiver<Option<bool>>> {
+    let need_refresh = {
+        let mut st = state.lock().await;
+        let mode = st.cfg.worker_set().magic;
+        if st.catalog_mode != Some(mode) {
+            if st.catalog_mode.is_some() {
+                st.cfg.catalog = None;
+            }
+            st.catalog_mode = Some(mode);
+            true
+        } else {
+            false
+        }
+    };
+    if need_refresh {
+        Some(refresh_catalog(state, tx).await)
+    } else {
+        let st = state.lock().await;
+        st.catalog_refresh.clone()
+    }
+}
+
+async fn run_problem_async(
+    state: Arc<Mutex<ServerState>>,
+    tx: mpsc::UnboundedSender<String>,
+    args: &mut Map<String, Value>,
+) -> Result<Option<WorkerEntry>, String> {
+    let (resolved_worker, prev_runner_map, kind) = {
+        let mut st = state.lock().await;
+        let old = st.cfg.unmigrated();
+        if !old.is_empty() {
+            return Err(old);
+        }
+        let wrong = check_args(args);
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        let by = st.worker_above();
+        if !by.is_empty() {
+            return Err(format!(
+                "This copy of the bridge was started by a worker ({by}), and a worker does not hand work to other workers. Do the task yourself, and say in your reply what should be given to another worker."
+            ));
+        }
+        let named = !st.cfg.allow_any;
+        let prev_worker_map: Option<String> = args
+            .get("session")
+            .and_then(Value::as_str)
+            .and_then(|ses| st.previous_session(ses).and_then(|s| s.worker));
+        let prev_runner_map: Option<WorkerRuns> = args
+            .get("session")
+            .and_then(Value::as_str)
+            .and_then(|ses| st.session_runner(ses));
+
+        let resolved_worker = if named {
+            Some(use_worker(
+                &mut st.cfg,
+                args,
+                |_| prev_worker_map.clone(),
+                |_| prev_runner_map,
+            )?)
+        } else {
+            None
+        };
+
+        // Split model#effort early so kind_of sees the clean model name.
+        if let Some(m) = args.get("model").and_then(Value::as_str).map(str::to_string) {
+            if m.contains('#')
+                && args
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                if let Some((bm, be)) = m.split_once('#') {
+                    args.insert("model".into(), Value::String(bm.to_string()));
+                    args.insert("effort".into(), Value::String(be.to_string()));
+                }
+            }
+        }
+
+        let model = args.get("model").and_then(Value::as_str).map(str::to_string);
+        let agent = args.get("agent").and_then(Value::as_str).map(str::to_string);
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let kind = st.cfg.kind_of(
+            resolved_worker.as_ref(),
+            model.as_deref(),
+            agent.as_deref(),
+            session.as_deref(),
+            |_| prev_runner_map,
+        );
+        (resolved_worker, prev_runner_map, kind)
+    };
+
+    if kind == WorkerRuns::OpenCode {
+        let rx_opt = demand_catalog(state.clone(), tx.clone()).await;
+        let has_catalog = state.lock().await.cfg.catalog.is_some();
+        if !has_catalog {
+            if let Some(rx) = rx_opt {
+                let _ = tokio::time::timeout(Duration::from_secs(10), wait_refresh(rx)).await;
+            }
+        }
+    }
+
+    let (mut bad, should_refresh, personal, profile, resolved_model, cached_free) = {
+        let mut st = state.lock().await;
+        let err = validate_args(&mut st.cfg, args, resolved_worker.as_ref(), |_| {
+            prev_runner_map
+        });
+        let personal = st.cfg.worker_set().magic;
+        let stale = st
+            .cfg
+            .catalog
+            .as_ref()
+            .is_some_and(|c| now_ms().saturating_sub(c.at) > 10_000);
+        let should_refresh =
+            kind == WorkerRuns::OpenCode && !err.is_empty() && (stale || !personal);
+        let model = args.get("model").and_then(Value::as_str);
+        let agent = args.get("agent").and_then(Value::as_str);
+        let session = args.get("session").and_then(Value::as_str);
+        let allow_edits = args
+            .get("allow_edits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rmod = st.cfg.resolve_model(
+            resolved_worker.as_ref(),
+            model,
+            agent,
+            session,
+            allow_edits,
+            |_| prev_runner_map,
+        );
+        let cfree = st.cfg.find_model(&rmod).map(|m| m.free);
+        (
+            err,
+            should_refresh,
+            personal,
+            st.profile.clone(),
+            rmod,
+            cfree,
+        )
+    };
+
+    if should_refresh {
+        let rx = refresh_catalog(state.clone(), tx).await;
+        let draining = wait_refresh(rx).await;
+        if draining {
+            bad.clear();
+        } else {
+            let mut st = state.lock().await;
+            bad = validate_args(&mut st.cfg, args, resolved_worker.as_ref(), |_| {
+                prev_runner_map
+            });
+        }
+    }
+
+    if kind == WorkerRuns::OpenCode && bad.starts_with("unknown model") && !personal {
+        let cwd = args
+            .get("directory")
+            .and_then(Value::as_str)
+            .map(|d| resolve_path(Path::new(d)))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match profile
+            .acquire(AcquireOptions {
+                wait_for_config: false,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(lease) => {
+                if let Ok(fix) = missing_sign_in(
+                    &profile,
+                    lease.svc.as_ref(),
+                    &resolved_model,
+                    &cwd,
+                    None,
+                    cached_free,
+                )
+                .await
+                {
+                    if !fix.is_empty() {
+                        bad = fix;
+                    }
+                }
+                lease.release();
+            }
+            Err(e) if e.code == Some("WORKER_CONFIG_DRAINING") => {
+                bad.clear();
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !bad.is_empty() {
+        return Err(match resolved_worker {
+            Some(ref w) => format!("worker \"{}\": {bad}", w.name),
+            None => bad,
+        });
+    }
+
+    if kind == WorkerRuns::Antigravity || kind == WorkerRuns::OpenCode {
+        return Ok(resolved_worker);
+    }
+    let allow_edits = args
+        .get("allow_edits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut st = state.lock().await;
+    let qp = st.cfg.quota_problem(kind, allow_edits, None);
+    if !qp.is_empty() {
+        return Err(qp);
+    }
+    Ok(resolved_worker)
+}
+
+async fn list_text_async(state: Arc<Mutex<ServerState>>) -> String {
+    let (exe, profile, personal, running_sessions, all_ended) = {
+        let mut st = state.lock().await;
+        let now = now_ms();
+        let shared: Vec<JobState> = st
+            .store
+            .shared_states(now)
+            .into_iter()
+            .filter(|s| !st.jobs.contains_key(&s.id))
+            .collect();
+        let mut combined = shared.clone();
+        combined.extend(st.jobs.values().map(|j| j.state.clone()));
+        let pending = st.store.pending_states(&combined);
+        let running: HashSet<String> = pending
+            .iter()
+            .filter(|s| !s.session.is_empty())
+            .map(|s| s.session.clone())
+            .collect();
+        let ended: Vec<JobState> = combined
+            .into_iter()
+            .filter(|s| !s.is_pending() && !s.session.is_empty())
+            .collect();
+        (
+            st.cfg.opencode_exe.clone(),
+            st.profile.clone(),
+            st.cfg.worker_set().magic,
+            running,
+            ended,
+        )
+    };
+
+    let oc_path = Path::new(&exe);
+    let busy_lines = if !oc_path.exists() && oc_path.is_absolute() {
+        Vec::new()
+    } else {
+        let mode = if personal {
+            OcMode::Owner
+        } else {
+            OcMode::Worker
+        };
+        match active_sessions(&exe, &mode, &profile).await {
+            None => vec!["Sessions still busy: OpenCode could not be asked.".into()],
+            Some(active) => {
+                let left: HashSet<String> = active
+                    .into_iter()
+                    .filter(|id| !running_sessions.contains(id))
+                    .collect();
+                let mut owners: HashMap<String, JobState> = HashMap::new();
+                for s in all_ended {
+                    if !left.contains(&s.session) {
+                        continue;
+                    }
+                    if owners
+                        .get(&s.session)
+                        .is_none_or(|prev| s.started > prev.started)
+                    {
+                        owners.insert(s.session.clone(), s);
+                    }
+                }
+                if owners.is_empty() {
+                    vec!["Sessions still busy without a job: none.".into()]
+                } else {
+                    let now = now_ms();
+                    let mut out = vec![
+                        "Sessions still busy without a job (a tool of the ended job may still run; `cancel` on that job interrupts it):".into(),
+                    ];
+                    for (ses, s) in owners {
+                        let ago = s
+                            .finished
+                            .map(|f| format!(" {} ago", secs(now.saturating_sub(f) as i64)))
+                            .unwrap_or_default();
+                        out.push(format!("{ses} · {} {}{ago}", s.id, s.status));
+                    }
+                    out
+                }
+            }
+        }
+    };
+
+    let mut st = state.lock().await;
+    st.list_text_with_busy(busy_lines)
 }
 
 #[cfg(test)]
