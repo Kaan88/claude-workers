@@ -23,6 +23,137 @@ const OVERRIDES: u16 = 70;
 const AGY_MANUAL_MODEL: u16 = 71;
 const NETWORK: u16 = 72;
 
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use crate::app::FieldId;
+
+    const MODEL_ID: &str = "gemini-4-hydrogen-high";
+
+    fn check_saved_workers(catalog_first: bool, edit: impl FnOnce(&mut App, &mut Value)) {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let mut expected = json!({"workers": {
+            "agy-read": {"runs":"antigravity", "model":MODEL_ID, "readOnly":true},
+            "agy-edit": {"runs":"antigravity", "model":MODEL_ID}
+        }});
+        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
+        std::fs::write(&paths.workers, expected.to_string()).unwrap();
+        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
+        let catalog = Reply::AntigravityModels(Ok(Some(vec![(MODEL_ID.into(), "Gemini 4 Hydrogen (High)".into())])));
+        if catalog_first {
+            app.local_done(catalog);
+            app.studio_action(Action::Worker(Some("agy-read".into())));
+        } else {
+            app.studio_action(Action::Worker(Some("agy-read".into())));
+            assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
+            app.local_done(catalog);
+        }
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Choice(_, MODEL, _))));
+        edit(&mut app, &mut expected);
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document(), &expected);
+
+        for name in ["agy-read", "agy-edit"] {
+            app.studio_action(Action::ToggleWorker(name.into()));
+            expected["workers"][name]["disabled"] = json!(true);
+        }
+        let _guard = local::SAVE_TEST.lock().unwrap();
+        app.studio_action(Action::ReviewSave);
+        for job in app.take_local_jobs() {
+            app.local_done(job());
+        }
+        assert!(app.studio.form.as_ref().unwrap().allowed);
+        app.submit_studio().unwrap();
+        let mut jobs = app.take_local_jobs();
+        assert_eq!(jobs.len(), 1);
+        let Reply::Saved(draft, report) = jobs.pop().unwrap()() else { panic!("expected a worker save") };
+        assert!(report.is_ok(), "{:?}", report.err());
+        app.save_done(draft, report);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn catalog_arrival_and_batch_save_keep_antigravity_models() {
+        for catalog_first in [false, true] {
+            check_saved_workers(catalog_first, |_, _| {});
+            check_saved_workers(catalog_first, |app, expected| {
+                app.set_field_text(FieldId::Studio(DESC), "Updated description");
+                app.local_field_edited(FieldId::Studio(DESC));
+                expected["workers"]["agy-read"]["description"] = json!("Updated description");
+            });
+        }
+    }
+
+    #[test]
+    fn reselecting_the_same_antigravity_runner_keeps_the_model() {
+        check_saved_workers(true, |app, _| {
+            pick(app, RUNS, "antigravity");
+        });
+    }
+
+    fn pick(app: &mut App, field: u16, value: &str) {
+        app.studio_action(Action::PickField(field));
+        let picker = app.studio.picker.as_ref().unwrap();
+        let index = picker.choices.iter().position(|choice| choice.value == value).unwrap();
+        app.studio_action(Action::Pick(index));
+    }
+
+    fn choices(app: &App, field: u16) -> Vec<(&str, &str)> {
+        app.studio.form.as_ref().unwrap().rows.iter().find_map(|row| match row {
+            Row::Choice(_, key, choices) if *key == field => {
+                Some(choices.iter().map(|choice| (choice.value.as_str(), choice.label.as_str())).collect())
+            }
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn antigravity_model_picker_uses_families_and_their_catalog_efforts() {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
+            "neon": {"runs":"antigravity", "model":"gemini-4-neon"},
+            "legacy": {"runs":"antigravity", "model":"claude-sonnet-5-5-medium"},
+        });
+        app.local_done(Reply::AntigravityModels(Ok(Some([
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+            ("gemini-pro-orchestrator", "Orchestrator"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ].into_iter().map(|(id, label)| (id.into(), label.into())).collect()))));
+
+        app.studio_action(Action::Worker(Some("neon".into())));
+        assert_eq!(app.input(MODEL), "gemini-4-neon");
+        assert_eq!(choices(&app, MODEL), [
+            ("", "Antigravity default"), ("gemini-4-neon", "Gemini 4 Neon"),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("gemini-pro-orchestrator", "Orchestrator"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ]);
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
+        pick(&mut app, MODEL, "gemini-pro-orchestrator");
+        assert_eq!(choices(&app, EFFORT), [("", "Default")]);
+        pick(&mut app, MODEL, "claude-sonnet-5-5");
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("medium", "medium")]);
+        pick(&mut app, EFFORT, "medium");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["neon"], json!({
+            "runs":"antigravity", "model":"claude-sonnet-5-5", "effort":"medium"
+        }));
+
+        app.studio_action(Action::Worker(Some("legacy".into())));
+        assert_eq!(app.input(MODEL), "claude-sonnet-5-5-medium");
+        assert!(choices(&app, MODEL).contains(&("claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium")));
+        app.studio_action(Action::Toggle(AGY_MANUAL_MODEL));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
+        app.set_field_text(FieldId::Studio(MODEL), "gemini-4-neon");
+        app.local_field_edited(FieldId::Studio(MODEL));
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
+    }
+}
+
 impl App {
     pub(super) fn refresh_worker_quotas(&mut self) {
         if self.studio.worker_quota_loading || self.studio.fixture_no_probes {
@@ -106,7 +237,7 @@ impl App {
                 if wide {
                     row.push(Cell::Text(runner(w.runs).into()));
                 }
-                let target = match self.studio.worker_quotas.worker_label(w.runs) {
+                let target = match self.studio.worker_quotas.worker_label(w.runs, w.model) {
                     Some(quota) => Cell::MonoDetail(r.model, quota),
                     None => Cell::Mono(r.model),
                 };
@@ -178,7 +309,7 @@ impl App {
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),
-                    ("Plan limit", self.studio.worker_quotas.worker_label(w.runs).unwrap_or_default()),
+                    ("Plan limit", self.studio.worker_quotas.worker_label(w.runs, w.model).unwrap_or_default()),
                     (
                         "Capability",
                         if w.runs == Some(WorkerRuns::Codex) { "CLI image generation".into() } else { String::new() },
@@ -426,11 +557,11 @@ impl App {
         WorkerRuns::of(&json!({"runs":self.input(RUNS)})).unwrap_or(WorkerRuns::Claude)
     }
 
-    pub(super) fn worker_form_choice(&mut self, n: u16) {
+    pub(super) fn worker_form_choice(&mut self, n: u16, changed: bool) {
         if !matches!(self.studio.form.as_ref().map(|f| &f.edit), Some(Edit::Worker(_))) {
             return;
         }
-        if n == RUNS {
+        if n == RUNS && changed {
             let first = local::agent_choices(self.config()).into_iter().next().unwrap_or("build").to_owned();
             let mut w = json!({});
             local::switch_worker_runs(&mut w, self.current_runs(), &first);
@@ -439,6 +570,23 @@ impl App {
             self.form_input(EFFORT, "", false);
         }
         self.refresh_worker_form();
+        if n == MODEL && changed && self.current_runs() == WorkerRuns::Antigravity {
+            let effort = self.input(EFFORT);
+            let allowed = self.studio.form.as_ref().unwrap().rows.iter().any(|row| {
+                matches!(row, Row::Choice(_, EFFORT, choices) if choices.iter().any(|choice| choice.value == effort))
+            });
+            if !allowed {
+                self.form_input(EFFORT, "", false);
+            }
+        }
+    }
+
+    pub(super) fn worker_field_edited(&mut self, n: u16) {
+        if n == MODEL && self.studio.form.as_ref().is_some_and(|form| {
+            matches!(form.edit, Edit::Worker(_)) && form.flag(AGY_MANUAL_MODEL)
+        }) {
+            self.refresh_worker_form();
+        }
     }
 
     pub(super) fn refresh_worker_form(&mut self) {
@@ -453,6 +601,7 @@ impl App {
             self.studio.tasks.push(Box::new(|| Reply::AntigravityModels(local::antigravity_models(&local::LocalPaths::resolve()))));
         }
         let form = self.studio.form.as_ref().expect("open worker form");
+        let mut effort_levels = runs.efforts().to_vec();
         let mut rows = vec![
             Row::Input("Name", NAME),
             Row::Choice(
@@ -487,15 +636,14 @@ impl App {
                     _ => None,
                 };
                 if let Some(models) = catalog {
+                    let (choices, levels) = antigravity_choices(models, &selected);
+                    if let Some(levels) = levels {
+                        effort_levels = levels;
+                    }
                     rows.push(Row::Toggle("Enter model ID manually", AGY_MANUAL_MODEL));
                     if form.flag(AGY_MANUAL_MODEL) {
                         rows.push(Row::Input("Model ID (optional)", MODEL));
                     } else {
-                        let mut choices = vec![Choice::new("", "Antigravity default")];
-                        choices.extend(models.iter().map(|(id, label)| Choice::new(id, label)));
-                        if !selected.is_empty() && !choices.iter().any(|c| c.value == selected) {
-                            choices.push(Choice::new(&selected, &selected));
-                        }
                         rows.push(Row::Choice("Model", MODEL, choices));
                     }
                 } else {
@@ -512,7 +660,7 @@ impl App {
             }
         }
         let mut efforts = vec![Choice::new("", "Default")];
-        efforts.extend(runs.efforts().iter().map(|e| Choice::new(*e, *e)));
+        efforts.extend(effort_levels.into_iter().map(|effort| Choice::new(effort, effort)));
         if runs == WorkerRuns::OpenCode {
             let name = self.input(AGENT);
             let model = local::ModelRef::parse(&self.config()["agents"][&name]["model"]);
@@ -632,6 +780,46 @@ impl App {
         }
         Ok(())
     }
+}
+
+fn antigravity_model_parts(id: &str) -> (&str, Option<&'static str>) {
+    if let Some((family, suffix)) = id.rsplit_once('-') {
+        if let Some(effort) = ["low", "medium", "high", "xhigh"].into_iter().find(|effort| *effort == suffix) {
+            return (family, Some(effort));
+        }
+    }
+    (id, None)
+}
+
+fn antigravity_choices(models: &[(String, String)], selected: &str) -> (Vec<Choice>, Option<Vec<&'static str>>) {
+    let mut choices = vec![Choice::new("", "Antigravity default")];
+    let (selected_family, selected_suffix) = antigravity_model_parts(selected);
+    let mut levels = selected_suffix.map(|suffix| vec![suffix]);
+    for (id, label) in models {
+        let (family, suffix) = antigravity_model_parts(id);
+        if family == selected_family && selected_suffix.is_none() {
+            let levels = levels.get_or_insert_with(Vec::new);
+            if let Some(effort) = suffix.filter(|effort| !levels.contains(effort)) {
+                levels.push(effort);
+            }
+        }
+        if !choices.iter().any(|choice| choice.value == family) {
+            let label = match (label.rsplit_once(" ("), suffix) {
+                (Some((label, tail)), Some(effort)) if tail.strip_suffix(')').is_some_and(|end| end.eq_ignore_ascii_case(effort)) => label,
+                _ if id == label => family,
+                _ => label,
+            };
+            choices.push(Choice::new(family, label));
+        }
+    }
+    if !choices.iter().any(|choice| choice.value == selected) {
+        choices.push(Choice::new(selected, selected));
+    }
+    if let Some(levels) = &mut levels {
+        let order = WorkerRuns::Antigravity.efforts();
+        levels.sort_by_key(|effort| order.iter().position(|value| value == effort));
+    }
+    (choices, levels)
 }
 
 fn runner(runs: Option<WorkerRuns>) -> &'static str {

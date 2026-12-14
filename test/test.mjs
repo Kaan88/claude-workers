@@ -2,6 +2,7 @@
 // Part 1 checks the rules that need no process (queue places, idle limits, the result line).
 // Part 2 drives the real server over MCP stdio against test/fake-opencode.mjs, so no model is called.
 import assert from "node:assert/strict";
+import { antigravityQuota, tightestQuota } from "../quota.mjs";
 import { commandPermission } from "./fake-agy.mjs";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -890,8 +891,9 @@ async function withAgy(name, env, run) {
   mkdirSync(dir);
   const file = join(dir, "workers.json");
   writeFileSync(file, JSON.stringify({ default: "agy", workers: {
-    agy: { runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "none", agent: "reviewer", instructions: "Report findings first." },
+    agy: { runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "high", agent: "reviewer", instructions: "Report findings first." },
     agyro: { runs: "antigravity", readOnly: true, network: true },
+    agy3p: { runs: "antigravity", model: "claude-sonnet-5-5" },
     cc: { runs: "claude" }, cx: { runs: "codex" }, flash: { runs: "opencode", agent: "deepseek-flash" },
   } }));
   const srv = new Server("agy-state-" + name, {
@@ -942,7 +944,7 @@ await test("Antigravity chooses CLI flags, reports usage and edits, cleans displ
   const [usage, edit, editFrame, read, readFrame] = calls();
   assert.deepEqual(usage.args, ["usage", "--json"]);
   assert.deepEqual(edit.args, ["--input-format", "stream-json", "--output-format", "stream-json", "--mode", "auto",
-    "--model", "gemini-4-hydrogen-high", "--effort", "none", "--agent", "reviewer", "--print="]);
+    "--model", "gemini-4-hydrogen-high", "--effort", "high", "--agent", "reviewer", "--print="]);
   assert.match(editFrame.frame.message.content, /^SANDBOX:.*Never move or redirect build folders\.\n\nReport findings first\.[\s\S]*Files to read first:\n.*README.md$/);
   assert.deepEqual(JSON.parse(read.args[read.args.indexOf("--settings") + 1]), bridge.agyReadOnlySettings(true));
   assert.ok(!read.args.includes("--mode"));
@@ -952,8 +954,8 @@ await test("Antigravity chooses CLI flags, reports usage and edits, cleans displ
   assert.match(readFileSync(readState.log, "utf8"), /"state":"ERROR".*"tool_name":"write_file"/);
   for (const call of [usage, edit, read]) assert.deepEqual(call.env, ["FAKE_KEEP"]);
   const stored = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, "quota.json"), "utf8"));
-  assert.equal(stored.antigravity.windows[0].remaining, 0.836);
-  assert.match((await srv.call("list")).text, /Antigravity weekly limit 83\.6% left, resets/);
+  assert.equal(stored["antigravity/gemini"].windows[0].remaining, 0.836);
+  assert.match((await srv.call("list")).text, /Antigravity Gemini weekly limit 83\.6% left, resets/);
   const listed = await srv.rpc("tools/list");
   assert.match(JSON.stringify(listed.result), /weekly limit 83\.6% left/);
 }));
@@ -1027,23 +1029,100 @@ await test("Antigravity caches its weekly quota across jobs and refuses below th
     for (let n = 0; n < 2; n++) {
       const result = await srv.result(await srv.run({ prompt: "quota" }));
       assert.equal(result.isError, true, result.text);
-      assert.match(result.text, /Antigravity weekly limit 4% left, resets .*below the 5% reserve.*another plan/);
+      assert.match(result.text, /Antigravity Gemini weekly limit 4% left, resets .*below the 5% reserve.*another plan/);
     }
     const peer = new Server("agy-quota-peer", srv.env);
     await peer.start();
     try {
       const result = await peer.result(await peer.run({ prompt: "cached in another bridge" }));
-      assert.match(result.text, /Antigravity weekly limit 4% left/);
+      assert.match(result.text, /Antigravity Gemini weekly limit 4% left/);
       assert.deepEqual(calls().map(row => row.args), [["usage", "--json"]]);
     } finally { peer.stop(); }
   }));
+
+await test("Antigravity applies the reserve and labels to each model group independently", async () => {
+  for (const geminiLow of [false, true]) {
+    await withAgy(`group-quota-${geminiLow}`, {
+      FAKE_AGY_REMAINING: geminiLow ? "0.04" : "0.836",
+      FAKE_AGY_3P_REMAINING: geminiLow ? "0.81" : "0.03",
+    }, async srv => {
+      const file = join(srv.env.WORKERS_STATE_DIR, "quota.json");
+      writeFileSync(file, JSON.stringify({ antigravity: { readAt: Date.now(), windows: [
+        { name: "weekly", remaining: 0, resetsAt: 4e9, rejected: true, resetLabel: "Dec 20" },
+      ] } }));
+      assert.doesNotMatch((await srv.call("list")).text, /Antigravity .*limit .*% left/);
+      const healthy = geminiLow ? "agy3p" : "agy";
+      const low = geminiLow ? "agy" : "agy3p";
+      const result = await srv.result(await srv.run({ worker: healthy, prompt: "healthy group" }));
+      assert.equal(result.isError, false, result.text);
+      assert.match(result.text, /^PONG/);
+      const defaultModel = await srv.result(await srv.run({ worker: "agyro", prompt: "default model" }));
+      assert.equal(defaultModel.isError, geminiLow, defaultModel.text);
+      const refused = await srv.result(await srv.run({ worker: low, prompt: "low group" }));
+      assert.equal(refused.isError, true, refused.text);
+      assert.match(refused.text, new RegExp(`below the 5% reserve.*another plan: ${healthy}\\b`));
+
+      const stored = JSON.parse(readFileSync(file, "utf8"));
+      const gemini = stored["antigravity/gemini"];
+      const thirdParty = stored["antigravity/3p"];
+      assert.equal(gemini.readAt, thirdParty.readAt);
+      assert.deepEqual(gemini.windows.map(w => w.name), ["weekly", "5-hour"]);
+      assert.deepEqual(thirdParty.windows.map(w => w.name), ["weekly", "5-hour"]);
+      assert.match(thirdParty.windows[1].resetLabel, /^\d{2}:\d{2}$/);
+      const listed = (await srv.call("list")).text;
+      assert.match(listed, /^agy \(.*Antigravity Gemini weekly limit .*% left, resets [A-Z][a-z]{2} \d{1,2}/m);
+      assert.match(listed, /^agyro \(.*Antigravity Gemini weekly limit/m);
+      assert.match(listed, /^agy3p \(.*Antigravity Claude and GPT 5-hour limit .*% left, resets \d{2}:\d{2}/m);
+    });
+  }
+});
+
+await test("Antigravity derives quota keys from bucket prefixes and falls back to group slugs", () => {
+  const bucket = { remaining_fraction: 0.5, reset_time: "2099-12-20T22:14:19Z" };
+  const groups = [
+    { name: "Other Models", buckets: [{ ...bucket, id: "some-group-daily", window: "daily" }] },
+    { name: "  Claude and GPT models  ", buckets: [{ ...bucket, window: "hourly" }] },
+  ];
+  const readings = antigravityQuota({ command: { data: { groups } } });
+  assert.deepEqual(readings.map(({ plan, windows }) => [plan, windows[0].name]), [
+    ["antigravity/some-group", "daily"], ["antigravity/claude-and-gpt-models", "hourly"],
+  ]);
+  const stored = Object.fromEntries(readings.map(({ plan, ...reading }) => [plan, { ...reading, readAt: Date.now() }]));
+  assert.equal(tightestQuota(stored, "antigravity", "claude-sonnet-5-5").groupName, "Claude and GPT");
+  assert.equal(tightestQuota(stored, "antigravity", "gemini-4-neon"), null);
+});
+
+await test("Antigravity refuses a worker's conflicting effort before launching agy", () => withAgy("conflicting-effort", {}, async srv => {
+  const file = srv.env.WORKERS_FILE;
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  config.workers.agy.effort = "low";
+  writeFileSync(file, JSON.stringify(config));
+  for (const args of [{}, { effort: "medium" }]) {
+    const refused = await srv.call("run", { worker: "agy", prompt: "conflict", ...args });
+    assert.equal(refused.isError, true, refused.text);
+    assert.match(refused.text, /gemini-4-hydrogen-high.*conflicts.*bare model family "gemini-4-hydrogen"/);
+  }
+  assert.equal(existsSync(join(srv.env.FAKE_DIR, "agy.log")), false);
+}));
 
 await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {
   const bad = await srv.call("run", { prompt: "bad", model: "antigravity/bad/model" });
   assert.match(bad.text, /is not an Antigravity model name/);
   const result = await srv.result(await srv.run({ prompt: "model", model: "antigravity/gemini-4-hydrogen-high" }));
   assert.match(result.text, /^PONG/);
-  assert.ok(calls().some(row => row.args?.includes("gemini-4-hydrogen-high")));
+  assert.ok(calls().some(row => row.args?.includes("gemini-4-hydrogen-high") && !row.args.includes("--effort")));
+  const refused = await srv.call("run", { prompt: "conflict", model: "antigravity/gemini-4-hydrogen-high", effort: "low" });
+  assert.equal(refused.isError, true, refused.text);
+  assert.match(refused.text, /bare model family "gemini-4-hydrogen"/);
+  for (const [model, effort] of [["gemini-4-neon", "low"], ["claude-sonnet-5-5", "medium"]]) {
+    const bare = await srv.result(await srv.run({ prompt: "bare model", model: `antigravity/${model}`, effort }));
+    assert.match(bare.text, /^PONG/);
+    assert.ok(calls().some(({ args }) => args && args[args.indexOf("--model") + 1] === model &&
+      args[args.indexOf("--effort") + 1] === effort));
+  }
+  const description = (await srv.rpc("tools/list")).result.tools.find(tool => tool.name === "run").description;
+  assert.match(description, /^agy \(.*Antigravity Gemini weekly limit/m);
+  assert.match(description, /^agy3p \(.*Antigravity Claude and GPT 5-hour limit/m);
 }));
 
 // ---- a worker that runs the Codex CLI, against the fake codex ----

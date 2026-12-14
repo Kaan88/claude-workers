@@ -14,7 +14,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watchFile, writeFileSync } from "node:fs";
 import * as profile from "./job-service.mjs";
-import { antigravityQuota, claudeQuota, codexQuota, quotaStore, quotaText, tightestQuota } from "./quota.mjs";
+import { antigravityQuota, claudeQuota, codexQuota, quotaPlan, quotaStore, quotaText, tightestQuota } from "./quota.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
 export { withoutMagic } from "./job-service.mjs";
@@ -233,8 +233,8 @@ function agyExec(args) {
 function agyQuota() {
   const now = Date.now();
   if (agyQuotaUntil > now) return;
-  const readAt = quotas.read().antigravity?.readAt;
-  if (readAt <= now && now - readAt < 60000) return;
+  if (Object.entries(quotas.read()).some(([plan, reading]) =>
+    plan.startsWith("antigravity/") && reading?.readAt <= now && now - reading.readAt < 60000)) return;
   return agyQuotaRequest ??= agyExec(["usage", "--json"])
     .then(stdout => quotas.record(antigravityQuota(JSON.parse(stdout))))
     .catch(() => {})
@@ -1056,7 +1056,12 @@ async function validate(args) {
     if (workerDeclinesEdits(w, args.allow_edits)) return `worker "${w.name}" is read-only; run it without allow_edits, or pick another worker`;
     if (args.model && args.model !== agyRef() && !CODEX_MODEL.test(agyModel(args.model)))
       return `"${args.model}" is not an Antigravity model name; pass antigravity/<model>`;
-    if (args.effort && !AGY_EFFORTS.includes(args.effort)) return `Antigravity effort levels are ${AGY_EFFORTS.join(", ")}`;
+    const model = agyModel(args.model || agyRef(w));
+    const effort = args.effort || w?.effort;
+    if (effort && !AGY_EFFORTS.includes(effort)) return `Antigravity effort levels are ${AGY_EFFORTS.join(", ")}`;
+    const suffix = model.match(/-(low|medium|high|xhigh)$/);
+    if (effort && suffix && effort !== suffix[1])
+      return `Antigravity model "${model}" conflicts with effort "${effort}". Use the bare model family "${model.slice(0, suffix.index)}" to set effort separately.`;
     if (args.session && !CLAUDE_SESSION.test(args.session)) return "Antigravity sessions use conversation UUIDs; continue this session with the worker that started it";
     return "";
   }
@@ -1130,19 +1135,21 @@ function workerQuotaFact(readings, runner) {
   return quota ? ", " + quotaText(quota) : "";
 }
 
-function quotaProblem(runner, allowEdits) {
+function quotaProblem(runner, allowEdits, model) {
   const { list, quotaReserve } = workerSet();
   if (!quotaReserve || runner === "opencode") return "";
   const readings = quotas.read();
-  const blocked = (kind) => {
-    const quota = tightestQuota(readings, kind);
+  const blocked = (kind, model) => {
+    const quota = tightestQuota(readings, kind, model);
     return quota && (quota.rejected || quota.remaining < quotaReserve / 100) ? quota : null;
   };
-  const quota = blocked(runner);
+  const quota = blocked(runner, model);
   if (!quota) return "";
   const available = { opencode: OPENCODE_EXE, claude: CLAUDE_EXE, codex: CODEX_EXE, antigravity: AGY_EXE };
+  const plan = quotaPlan(runner, model);
   const alternatives = Object.values(list)
-    .filter(w => w.runs !== runner && available[w.runs] && !workerDeclinesEdits(w, allowEdits) && !blocked(w.runs))
+    .filter(w => quotaPlan(w.runs, w.model) !== plan && available[w.runs] &&
+      !workerDeclinesEdits(w, allowEdits) && !blocked(w.runs, w.model))
     .map(w => w.name);
   const reason = quota.rejected ? "plan limit reached" : "below the " + quotaReserve + "% reserve";
   return quotaText(quota, true) + " (" + reason + "). " +
@@ -1184,7 +1191,7 @@ function workerLine(w, isDefault, readings) {
   }
   if (w.readOnly) facts.push("read-only");
   if (w.runs === "codex") facts.push(`can use the network and the user's GitHub sign-in (push, post) in ${w.network ? "every job, read-only ones too (read-only is then only an instruction)" : "edit jobs"}: say in the task when it must not`);
-  const quota = tightestQuota(readings, w.runs);
+  const quota = tightestQuota(readings, w.runs, w.model);
   if (quota) facts.push(quotaText(quota));
   if (isDefault) facts.push("the default");
   return `${w.name} (${facts.join(", ")})${w.description ? `: ${w.description}` : ""}`;
@@ -2459,7 +2466,9 @@ async function runAgent(job, args) {
       if (kind === AGY_PROVIDER) await agyQuota();
       await quotas.flushed();
       if (job.cancelled || cancelAsked(job.state.id)) return finish(job, "cancelled", "cancelled before it started");
-      const blocked = quotaProblem(kind, args.allow_edits);
+      const model = kind === AGY_PROVIDER
+        ? args._w?.model ?? agyModel(args.model || agyRef(agyWorker(args.agent))) : undefined;
+      const blocked = quotaProblem(kind, args.allow_edits, model);
       if (blocked) return finish(job, "failed", blocked);
     }
     if (args.session && viaOpencode) {

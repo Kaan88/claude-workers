@@ -15,6 +15,7 @@ pub struct WorkerQuotas(BTreeMap<String, PlanReading>);
 #[serde(rename_all = "camelCase")]
 struct PlanReading {
     read_at: u64,
+    group_name: Option<String>,
     windows: Vec<QuotaWindow>,
 }
 
@@ -33,12 +34,12 @@ impl WorkerQuotas {
         fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
     }
 
-    pub fn worker_label(&self, runs: Option<WorkerRuns>) -> Option<String> {
+    pub fn worker_label(&self, runs: Option<WorkerRuns>, model: Option<&str>) -> Option<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
-        self.label_at(runs?, now)
+        self.label_at(runs?, model, now)
     }
 
-    fn label_at(&self, runs: WorkerRuns, now: f64) -> Option<String> {
+    fn label_at(&self, runs: WorkerRuns, model: Option<&str>, now: f64) -> Option<String> {
         let runner = runs.as_str();
         let title = match runs {
             WorkerRuns::Codex => "Codex",
@@ -46,14 +47,26 @@ impl WorkerQuotas {
             WorkerRuns::Antigravity => "Antigravity",
             WorkerRuns::OpenCode => return None,
         };
-        let plan = self.0.iter()
-            .filter(|(key, _)| key.as_str() == runner || key.split_once('/').is_some_and(|(kind, _)| kind == runner))
-            .max_by_key(|(_, plan)| plan.read_at)?
-            .1;
+        let plan = if runs == WorkerRuns::Antigravity {
+            let keys = match model {
+                Some(model) if !model.is_empty() && !model.starts_with("gemini-") => {
+                    ["antigravity/3p", "antigravity/claude-and-gpt-models"]
+                }
+                _ => ["antigravity/gemini", "antigravity/gemini-models"],
+            };
+            keys.iter().filter_map(|key| self.0.get(*key)).max_by_key(|plan| plan.read_at)?
+        } else {
+            self.0.iter()
+                .filter(|(key, _)| key.as_str() == runner || key.split_once('/').is_some_and(|(kind, _)| kind == runner))
+                .max_by_key(|(_, plan)| plan.read_at)?
+                .1
+        };
         let window = plan.windows.iter().filter(|window| window.resets_at > now && window.remaining.is_finite())
             .min_by(|a, b| b.rejected.cmp(&a.rejected).then(a.remaining.total_cmp(&b.remaining)))?;
         let percent = (window.remaining * 10_000.0).round() / 100.0;
-        Some(format!("{title} {} limit {percent}% left, resets {}", window.name, window.reset_label))
+        let group = plan.group_name.as_deref().filter(|_| runs == WorkerRuns::Antigravity);
+        let group = group.map_or_else(String::new, |name| format!(" {name}"));
+        Some(format!("{title}{group} {} limit {percent}% left, resets {}", window.name, window.reset_label))
     }
 }
 
@@ -90,9 +103,44 @@ mod tests {
                 {"name":"5-hour","remaining":0.12,"resetsAt":500,"rejected":false,"resetLabel":"18:00"}
             ]}
         }"#).unwrap();
-        assert_eq!(quotas.label_at(WorkerRuns::Codex, 10.0).as_deref(), Some("Codex 5-hour limit 12% left, resets 18:00"));
-        assert_eq!(quotas.label_at(WorkerRuns::Codex, 500.0).as_deref(), Some("Codex weekly limit 54% left, resets Dec 20"));
-        assert!(quotas.label_at(WorkerRuns::Codex, 1000.0).is_none());
-        assert!(quotas.label_at(WorkerRuns::OpenCode, 10.0).is_none());
+        assert_eq!(quotas.label_at(WorkerRuns::Codex, None, 10.0).as_deref(), Some("Codex 5-hour limit 12% left, resets 18:00"));
+        assert_eq!(quotas.label_at(WorkerRuns::Codex, None, 500.0).as_deref(), Some("Codex weekly limit 54% left, resets Dec 20"));
+        assert!(quotas.label_at(WorkerRuns::Codex, None, 1000.0).is_none());
+        assert!(quotas.label_at(WorkerRuns::OpenCode, None, 10.0).is_none());
+    }
+
+    #[test]
+    fn antigravity_workers_show_their_own_groups_tightest_window() {
+        let quotas: WorkerQuotas = serde_json::from_str(r#"{
+            "antigravity/gemini":{"readAt":1,"groupName":"Gemini","windows":[
+                {"name":"weekly","remaining":0.9989,"resetsAt":1000,"rejected":false,"resetLabel":"Dec 21"},
+                {"name":"5-hour","remaining":1,"resetsAt":500,"rejected":false,"resetLabel":"18:00"}
+            ]},
+            "antigravity/claude-and-gpt-models":{"readAt":2,"groupName":"Claude and GPT","windows":[
+                {"name":"5-hour","remaining":0.04,"resetsAt":500,"rejected":false,"resetLabel":"18:00"},
+                {"name":"weekly","remaining":0.65,"resetsAt":1000,"rejected":false,"resetLabel":"Dec 21"}
+            ]}
+        }"#).unwrap();
+        let label = |model, now| quotas.label_at(WorkerRuns::Antigravity, model, now);
+        for model in [Some("gemini-4-hydrogen-high"), Some(""), None] {
+            assert_eq!(label(model, 10.0).as_deref(), Some("Antigravity Gemini weekly limit 99.89% left, resets Dec 21"));
+        }
+        for model in [Some("claude-sonnet-5-5-high"), Some("gpt-model")] {
+            assert_eq!(label(model, 10.0).as_deref(), Some("Antigravity Claude and GPT 5-hour limit 4% left, resets 18:00"));
+            assert_eq!(label(model, 500.0).as_deref(), Some("Antigravity Claude and GPT weekly limit 65% left, resets Dec 21"));
+        }
+    }
+
+    #[test]
+    fn antigravity_readings_without_a_group_are_ignored() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), r#"{
+            "antigravity":{"readAt":2,"windows":[{"name":"weekly","remaining":0.04,"resetsAt":500,"rejected":false,"resetLabel":"Dec 20"}]},
+            "claude":{"readAt":1,"windows":[{"name":"weekly","remaining":0.54,"resetsAt":1000,"rejected":false,"resetLabel":"Dec 21"}]}
+        }"#).unwrap();
+        let quotas = WorkerQuotas::read(file.path().to_path_buf());
+        assert!(quotas.label_at(WorkerRuns::Antigravity, None, 10.0).is_none());
+        assert!(quotas.label_at(WorkerRuns::Antigravity, Some("claude-sonnet-5-5-high"), 10.0).is_none());
+        assert_eq!(quotas.label_at(WorkerRuns::Claude, None, 10.0).as_deref(), Some("Claude weekly limit 54% left, resets Dec 21"));
     }
 }

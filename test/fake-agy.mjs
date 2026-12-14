@@ -35,9 +35,13 @@ async function main(args) {
     /^(CLAUDE|ANTHROPIC_|WORKERS_PROVIDER_|OPENCODE_(?:SERVER_)?PASSWORD$|FAKE_KEEP)/i.test(key));
   log({ args, env });
   if (args[0] === "usage") {
-    const bucket = { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly",
-      remaining_fraction: Number(process.env.FAKE_AGY_REMAINING ?? 0.836), reset_time: process.env.FAKE_AGY_RESET || "2099-12-20T22:14:19Z" };
-    return out({ command: { data: { groups: [{ name: "Gemini Models", buckets: [bucket] }] } } });
+    const bucket = (group, window, remaining) => ({ id: `${group}-${window}`, window,
+      remaining_fraction: Number(remaining), reset_time: process.env.FAKE_AGY_RESET || "2099-12-20T22:14:19Z" });
+    const groups = [
+      { name: "Gemini Models", buckets: [bucket("gemini", "weekly", process.env.FAKE_AGY_REMAINING ?? 0.836), bucket("gemini", "5h", 0.96)] },
+      { name: "Claude and GPT models", buckets: [bucket("3p", "weekly", 0.94), bucket("3p", "5h", process.env.FAKE_AGY_3P_REMAINING ?? 0.81)] },
+    ];
+    return out({ command: { data: { groups } } });
   }
   if (args[0] === "models") {
     console.log("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)");
