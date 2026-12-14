@@ -85,3 +85,5 @@ What is left:
   an in-session subagent would not. On hold while the `cc-*` workers are off (anthropics/claude-code#97074).
 - **One bridge for all sessions.** Each Claude Code tab starts its own bridge (about 325 MB together); share one
   over a named pipe. Also A/B `BUN_OPTIONS=--smol` on one job.
+
+- **Test suite leaks Node supervisors** (found 2026-12-15, likely on every full run): `node test/test.mjs` (the Node reference suite) leaves its `supervisor.mjs` children running after the suite ends; 33 had built up from one day of runs, about 1 GB. Fix: have the test harness stop the supervisors of its temp homes in its cleanup. The Rust bridge left none.
