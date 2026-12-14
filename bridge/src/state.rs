@@ -92,6 +92,113 @@ pub const NO_NOTICE: &str =
     "Call `result` again to keep waiting (one call, no status message in between).";
 pub const LAST_TEXT_MAX: usize = 2000;
 
+/// Pre-pass for reading Node-written JSON records that may contain escaped unpaired UTF-16
+/// surrogates (for example a job label or reply cut inside an emoji by JavaScript `String.slice`).
+/// Replaces lone `\ud800`..`\udfff` escapes inside JSON string literals with `\ufffd` while
+/// leaving valid surrogate pairs (`\ud800`..`\udbff` followed by `\udc00`..`\udfff`) and escaped
+/// backslashes (`\\ud83d`) untouched.
+pub fn sanitize_json_unpaired_surrogates(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains("\\u") {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let parse_hex4 = |start: usize| -> Option<u16> {
+        if start + 4 > len {
+            return None;
+        }
+        let slice = std::str::from_utf8(&bytes[start..start + 4]).ok()?;
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(slice, 16).ok()
+    };
+
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut in_string = false;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= len {
+                break;
+            }
+            if bytes[i + 1] != b'u' {
+                // Skip escaped char (including `\\` and `\"`) verbatim.
+                i += 2;
+                continue;
+            }
+            if let Some(code) = parse_hex4(i + 2) {
+                if (0xD800..=0xDBFF).contains(&code) {
+                    // Valid surrogate pair if immediately followed by \uDC00..=\uDFFF.
+                    if i + 12 <= len
+                        && bytes[i + 6] == b'\\'
+                        && bytes[i + 7] == b'u'
+                        && parse_hex4(i + 8).is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo))
+                    {
+                        i += 12;
+                        continue;
+                    }
+                    // Lone high surrogate -> replace with U+FFFD.
+                    let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                    buf.push_str(&input[last_copied..i]);
+                    buf.push_str("\\ufffd");
+                    i += 6;
+                    last_copied = i;
+                    continue;
+                }
+                if (0xDC00..=0xDFFF).contains(&code) {
+                    // Lone low surrogate -> replace with U+FFFD.
+                    let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                    buf.push_str(&input[last_copied..i]);
+                    buf.push_str("\\ufffd");
+                    i += 6;
+                    last_copied = i;
+                    continue;
+                }
+                i += 6;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(input),
+    }
+}
+
+/// Parses JSON written by Node or Rust, tolerating escaped unpaired UTF-16 surrogates in strings.
+pub fn parse_node_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> {
+    match serde_json::from_str::<T>(raw) {
+        Ok(v) => Ok(v),
+        Err(first_err) => match sanitize_json_unpaired_surrogates(raw) {
+            std::borrow::Cow::Borrowed(_) => Err(first_err),
+            std::borrow::Cow::Owned(cleaned) => serde_json::from_str::<T>(&cleaned),
+        },
+    }
+}
+
 pub fn base36(mut n: u64) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     if n == 0 {
@@ -988,7 +1095,7 @@ impl StateStore {
             Err(e) if e.kind() == ErrorKind::NotFound => return ReadStateOutcome::Missing,
             Err(_) => return ReadStateOutcome::Unreadable,
         };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(val) = parse_node_json::<Value>(&raw) else {
             return ReadStateOutcome::Unreadable;
         };
         if !val.is_object() || val.get("status").and_then(Value::as_str).is_none() {
@@ -1346,7 +1453,7 @@ impl StateStore {
             if !raw.contains(&needle) {
                 continue;
             }
-            let Ok(s) = serde_json::from_str::<JobState>(&raw) else {
+            let Ok(s) = parse_node_json::<JobState>(&raw) else {
                 continue;
             };
             if s.session == session
@@ -1373,7 +1480,7 @@ impl StateStore {
 
     pub fn slot_info(&self, path: &Path) -> Option<SlotInfo> {
         let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        parse_node_json(&raw).ok()
     }
 
     pub fn beat_held_slots(&self) {
@@ -1832,7 +1939,7 @@ impl StateStore {
 
     pub fn read_message_reply(&self, id: &str, request_id: &str) -> Option<(String, bool)> {
         let raw = fs::read_to_string(self.message_path(id, request_id)).ok()?;
-        let val: Value = serde_json::from_str(&raw).ok()?;
+        let val: Value = parse_node_json(&raw).ok()?;
         let arr = val.get("reply")?.as_array()?;
         let text = arr.first()?.as_str()?.to_string();
         let is_err = arr.get(1).and_then(Value::as_bool).unwrap_or(false);
@@ -1841,7 +1948,7 @@ impl StateStore {
 
     pub fn read_message_request(&self, path: &Path) -> Option<(String, u64, String)> {
         let raw = fs::read_to_string(path).ok()?;
-        let val: Value = serde_json::from_str(&raw).ok()?;
+        let val: Value = parse_node_json(&raw).ok()?;
         let instance = val.get("instance")?.as_str()?.to_string();
         let deadline = val.get("deadline").and_then(value_to_u64)?;
         let text = val.get("text")?.as_str()?.to_string();
@@ -2373,6 +2480,27 @@ mod tests {
             (tight.remaining - 0.01).abs() < 1e-9,
             "FIFO order must persist the later 1% reading, got {}",
             tight.remaining
+        );
+    }
+
+    #[test]
+    fn node_json_with_unpaired_surrogates_is_read_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().to_path_buf());
+        let prefix = "a".repeat(79);
+        // Simulate Node's `label.trim().slice(0, 80)` cutting an emoji into a lone high surrogate.
+        let raw = format!(
+            r#"{{"id":"job_surr_1","status":"queued","model":"claude-code/sonnet","started":1700000000000,"label":"{prefix}\ud83d","reply":"valid \ud83d\ude00 lone-lo \ude00 escaped \\ud83d hi+A \ud83d\u0041"}}"#
+        );
+        fs::write(store.state_path("job_surr_1"), raw).unwrap();
+        let state = store
+            .read_state("job_surr_1")
+            .expect("Node record with lone surrogate in label must be readable");
+        assert_eq!(state.status, "queued");
+        assert_eq!(state.label, Some(format!("{prefix}\u{FFFD}")));
+        assert_eq!(
+            state.reply,
+            "valid \u{1F600} lone-lo \u{FFFD} escaped \\ud83d hi+A \u{FFFD}A"
         );
     }
 }

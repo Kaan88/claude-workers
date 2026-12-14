@@ -3,7 +3,7 @@ pub mod supervisor;
 
 use crate::{
     config::{find_opencode, resolve_path},
-    state::{now_ms, random_uuid},
+    state::{now_ms, parse_node_json, random_uuid},
 };
 use http::{percent_encode, service_api, ServiceEndpoint};
 use regex::Regex;
@@ -995,7 +995,7 @@ impl Profile {
                     continue;
                 }
             };
-            let rec: Option<LeaseRecord> = serde_json::from_str(&text).ok();
+            let rec: Option<LeaseRecord> = parse_node_json(&text).ok();
             let pid = f
                 .split('-')
                 .next()
