@@ -554,3 +554,121 @@ fn rust_agy_tasks_queue_and_memory_admission() {
         "expected task-ok from tasks/get, got: {completed_text}"
     );
 }
+
+#[test]
+fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let node = find_node();
+    let server_mjs = root.join("server.mjs");
+    let fake_opencode_mjs = root.join("test").join("fake-opencode.mjs");
+
+    let state_dir = dir.path().join("codex-interop-state");
+    let fake_dir = dir.path().join("fake-dir");
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&fake_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_codex_exe = bin_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    if fs::hard_link(&node, &fake_codex_exe).is_err() {
+        fs::copy(&node, &fake_codex_exe).unwrap();
+    }
+
+    let workers_file = dir.path().join("workers.json");
+    fs::write(
+        &workers_file,
+        r#"{
+  "default": "cx",
+  "workers": {
+    "cx": { "runs": "codex", "model": "gpt-test", "effort": "high" }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let shared_env = vec![
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
+        ("WORKERS_HOME", dir.path().to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        (
+            "WORKERS_CLAUDE_FILE",
+            dir.path()
+                .join("no-legacy.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("WORKERS_ALLOW_ANY", "0".into()),
+        ("WORKERS_CLAUDE", "0".into()),
+        ("WORKERS_CODEX", "1".into()),
+        ("CODEX_EXE", fake_codex_exe.to_string_lossy().into_owned()),
+        ("AGY_EXE", String::new()),
+        ("FAKE_DIR", fake_dir.to_string_lossy().into_owned()),
+        (
+            "NODE_OPTIONS",
+            format!("--import {}", file_url(&fake_opencode_mjs)),
+        ),
+        (
+            "OPENCODE_EXE",
+            dir.path()
+                .join("no-opencode.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("WORKERS_NO_MAIN", String::new()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
+    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+
+    // Rust starts a live Codex job; Node sees it in `list`, steers it via `.message` relay, and reads its `result`.
+    let (start_text, start_err) =
+        rust_srv.call_tool("run", json!({ "worker": "cx", "prompt": "FAKE:steer" }));
+    assert!(!start_err, "Rust Codex run failed: {start_text}");
+    let job_id = start_text
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("job id")
+        .to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_running = false;
+    while Instant::now() < deadline {
+        let (list_text, list_err) = node_srv.call_tool("list", json!({}));
+        assert!(!list_err);
+        if list_text.contains(&format!("{job_id} running · codex/gpt-test high"))
+            && list_text.contains("last tool shell")
+        {
+            saw_running = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        saw_running,
+        "Node list did not see Rust's running Codex job {job_id}"
+    );
+
+    let (msg_text, msg_err) = node_srv.call_tool(
+        "message",
+        json!({ "job": job_id, "text": "FROM NODE BRIDGE" }),
+    );
+    assert!(!msg_err, "Node message relay failed: {msg_text}");
+    assert_eq!(msg_text, "accepted for turn");
+
+    let (res_text, res_err) =
+        node_srv.call_tool("result", json!({ "job": job_id, "wait_seconds": 15 }));
+    assert!(!res_err, "Node result failed: {res_text}");
+    assert!(
+        res_text.starts_with("FROM NODE BRIDGE\n"),
+        "expected steered Codex reply, got: {res_text}"
+    );
+    assert!(
+        res_text.contains("messages: 1 delivered, 0 pending"),
+        "expected delivered message receipt, got: {res_text}"
+    );
+}
