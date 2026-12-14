@@ -2,6 +2,7 @@
 // Part 1 checks the rules that need no process (queue places, idle limits, the result line).
 // Part 2 drives the real server over MCP stdio against test/fake-opencode.mjs, so no model is called.
 import assert from "node:assert/strict";
+import { commandPermission } from "./fake-agy.mjs";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ancestors, birth, processDescendants } from "../process-identity.mjs";
@@ -286,6 +287,13 @@ const fakeSession = (text) => /session:? (ses_fake\d+)/.exec(text)?.[1];
 const toolPid = (ses) => JSON.parse(readFileSync(join(fakeDir, "active", ses), "utf8")).pid;
 const apiLog = () => (existsSync(join(fakeDir, "api.log")) ? readFileSync(join(fakeDir, "api.log"), "utf8") : "");
 const strays = [];
+
+async function stopFakeService(home) {
+  const file = join(home, "job-service", "state", "opencode", "service.json");
+  if (!existsSync(file)) return;
+  const svc = JSON.parse(readFileSync(file, "utf8"));
+  await fetch(svc.url+"/test/stop",{signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+}
 
 const one = new Server("state-one");
 await test("initialize and tools/list: five tools, each description under Claude Code's 2048-character cut", async () => {
@@ -872,7 +880,264 @@ await test("list names this session's ended jobs whose reply nobody collected", 
 });
 listed.stop();
 
+// ---- Antigravity stream-json ----
+
+const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
+try { linkSync(process.execPath, agyExe); } catch { copyFileSync(process.execPath, agyExe); }
+
+async function withAgy(name, env, run) {
+  const dir = join(root, "agy-" + name);
+  mkdirSync(dir);
+  const file = join(dir, "workers.json");
+  writeFileSync(file, JSON.stringify({ default: "agy", workers: {
+    agy: { runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "none", agent: "reviewer", instructions: "Report findings first." },
+    agyro: { runs: "antigravity", readOnly: true, network: true },
+    cc: { runs: "claude" }, cx: { runs: "codex" }, flash: { runs: "opencode", agent: "deepseek-flash" },
+  } }));
+  const srv = new Server("agy-state-" + name, {
+    NODE_OPTIONS: "--import " + pathToFileURL(join(here, "fake-agy.mjs")).href,
+    FAKE_DIR: dir, WORKERS_FILE: file, WORKERS_ALLOW_ANY: "", WORKERS_HOME: dir,
+    AGY_EXE: agyExe, FAKE_AGY_NODE: agyExe, FAKE_KEEP: "kept",
+    CLAUDE_CODE_TEST_SECRET: "fake", ANTHROPIC_API_KEY: "fake", WORKERS_PROVIDER_TEST: "fake",
+    OPENCODE_SERVER_PASSWORD: "fake", OPENCODE_PASSWORD: "fake", ...env,
+  });
+  const calls = () => readFileSync(join(dir, "agy.log"), "utf8").trim().split("\n").map(JSON.parse);
+  try {
+    await srv.start();
+    await run(srv, calls);
+  } finally {
+    const exited = srv.child.exitCode === null && srv.child.signalCode === null
+      ? new Promise(resolve => srv.child.once("exit", resolve)) : null;
+    srv.stop();
+    await exited;
+    await stopFakeService(srv.env.WORKERS_HOME);
+  }
+}
+
+await test("Antigravity read-only rules match whole inspection commands and explicitly deny writes", () => {
+  const settings = bridge.agyReadOnlySettings(false);
+  for (const cmd of ["git log --oneline -5", "git grep -n foo", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
+    assert.equal(commandPermission(settings, cmd), "allow", cmd);
+  for (const cmd of ["echo hi > a", "Remove-Item a", "git commit -m x", "git diff --output=x", "cargo build",
+    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x",
+    "git grep -Ocalc foo", "git grep -nO calc foo", "git grep --open-files-in-pager=calc foo", "git grep --open calc foo"])
+    assert.equal(commandPermission(settings, cmd), "deny", cmd);
+  for (const cmd of ["unlisted-tool", "rg foo; rm a", "git status\nrm a", "rg $(whoami)", "rg foo | cat"])
+    assert.equal(commandPermission(settings, cmd), "ask", cmd);
+});
+
+await test("Antigravity chooses CLI flags, reports usage and edits, cleans display text, and scrubs the environment", () => withAgy("settings", {}, async (srv, calls) => {
+  const job = await srv.run({ prompt: "FAKE:write FAKE:noise", worker: "agy", allow_edits: true, files: ["README.md"] });
+  const final = await srv.result(job);
+  assert.equal(final.isError, false, final.text);
+  assert.match(final.text, /^PONG\n/);
+  assert.match(final.text, /110 tok · reasoning 5 tok/);
+  assert.doesNotMatch(final.text, /InitializeDefaultDrives/);
+  const state = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, job + ".json"), "utf8"));
+  assert.deepEqual(state.files, ["test.txt"]);
+  assert.equal(state.lastTool, 'run_command "git status --short"');
+  assert.match(readFileSync(state.log, "utf8"), /InitializeDefaultDrives/);
+  const ro = await srv.run({ prompt: "FAKE:write", worker: "agyro" });
+  assert.match((await srv.result(ro)).text, /^PONG/);
+  const [usage, edit, editFrame, read, readFrame] = calls();
+  assert.deepEqual(usage.args, ["usage", "--json"]);
+  assert.deepEqual(edit.args, ["--input-format", "stream-json", "--output-format", "stream-json", "--mode", "auto",
+    "--model", "gemini-4-hydrogen-high", "--effort", "none", "--agent", "reviewer", "--print="]);
+  assert.match(editFrame.frame.message.content, /^SANDBOX:.*Never move or redirect build folders\.\n\nReport findings first\.[\s\S]*Files to read first:\n.*README.md$/);
+  assert.deepEqual(JSON.parse(read.args[read.args.indexOf("--settings") + 1]), bridge.agyReadOnlySettings(true));
+  assert.ok(!read.args.includes("--mode"));
+  assert.match(readFrame.frame.message.content, /^READ-ONLY TASK/);
+  const readState = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, ro + ".json"), "utf8"));
+  assert.deepEqual(readState.files, []);
+  assert.match(readFileSync(readState.log, "utf8"), /"state":"ERROR".*"tool_name":"write_file"/);
+  for (const call of [usage, edit, read]) assert.deepEqual(call.env, ["FAKE_KEEP"]);
+  const stored = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, "quota.json"), "utf8"));
+  assert.equal(stored.antigravity.windows[0].remaining, 0.836);
+  assert.match((await srv.call("list")).text, /Antigravity weekly limit 83\.6% left, resets/);
+  const listed = await srv.rpc("tools/list");
+  assert.match(JSON.stringify(listed.result), /weekly limit 83\.6% left/);
+}));
+
+await test("Antigravity continues a read-only turn after soft denial up to three times", () => withAgy("deny", {}, async (srv, calls) => {
+  const first = await srv.result(await srv.run({ prompt: "FAKE:soft-deny", worker: "agy" }));
+  assert.equal(first.isError, false, first.text);
+  assert.match(first.text, /^Continued after refusal/);
+  const final = await srv.result(await srv.run({ prompt: "FAKE:repeat-deny", worker: "agy" }));
+  assert.equal(final.isError, false, final.text);
+  assert.match(final.text, /stopped on refused commands/);
+  const resumes = calls().filter(row => row.frame?.message.content.startsWith("The bridge refused Bash"));
+  assert.equal(resumes.length, 4);
+  assert.equal(new Set(resumes.map(row => row.session)).size, 2);
+}));
+
+await test("Antigravity queues steering and resumes the conversation UUID, rejecting another runner", () => withAgy("steer", {}, async (srv, calls) => {
+  const job = await srv.run({ prompt: "FAKE:steer FAKE:answer first", worker: "agy" });
+  await until("Antigravity tool call", async () => /run_command/.test((await srv.call("result", { job, wait_seconds: 0 })).text));
+  assert.match((await srv.call("message", { job, text: "FAKE:answer second" })).text, /queued; runs after the current turn/);
+  assert.match((await srv.call("message", { job, text: "FAKE:answer third" })).text, /queued; runs after the current turn/);
+  const final = await srv.result(job);
+  assert.match(final.text, /^first\n\n## Follow-up answer\n\nsecond\n\n## Follow-up answer\n\nthird/);
+  assert.match(final.text, /330 tok/);
+  const session = /session: ([\da-f-]{36})/.exec(final.text)[1];
+  const retired = await srv.result(await srv.run({ prompt: "FAKE:answer resumed", session }));
+  assert.match(retired.text, /^resumed/);
+  assert.match(retired.text, new RegExp(session));
+  assert.ok(calls().some(row => row.args?.includes("--conversation") && row.args.includes(session)));
+  for (const worker of ["cc", "cx", "flash"]) {
+    const refused = await srv.call("run", { prompt: "continue", worker, session });
+    assert.equal(refused.isError, true, refused.text);
+    assert.match(refused.text, /Antigravity session/);
+  }
+}));
+
+await test("Antigravity maps reported errors, nonzero exit, authentication, and auto fallback", async () => {
+  await withAgy("errors", {}, async srv => {
+    for (const [prompt, message] of [["FAKE:error", /unknown model in fake/], ["FAKE:exit", /fake Antigravity CLI error/]]) {
+      const result = await srv.result(await srv.run({ prompt }));
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, message);
+    }
+    for (const [args, message] of [
+      [{ worker: "agy", effort: "ultra" }, /Antigravity effort levels/],
+      [{ worker: "agy", session: "ses_fake1" }, /OpenCode session/],
+      [{ worker: "agyro", allow_edits: true }, /read-only/],
+    ]) {
+      const result = await srv.call("run", { prompt: "bad", ...args });
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, message);
+    }
+  });
+  await withAgy("auth", { FAKE_AGY_AUTH: "1" }, async srv => {
+    const result = await srv.result(await srv.run({ prompt: "sign in" }));
+    assert.match(result.text, /run agy once in a terminal to sign in/);
+  });
+  for (const source of ["stderr", "init"]) await withAgy("auto-" + source, { FAKE_AGY_AUTO: source }, async srv => {
+    const result = await srv.result(await srv.run({ prompt: "edit", allow_edits: true }));
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /Antigravity's auto mode is unavailable on this machine/);
+  });
+  await withAgy("missing", { AGY_EXE: join(root, "missing-agy") }, async srv => {
+    const result = await srv.call("run", { prompt: "missing" });
+    assert.match(result.text, /the Antigravity CLI \(agy\) was not found; set AGY_EXE/);
+  });
+});
+
+await test("Antigravity caches its weekly quota across jobs and refuses below the 5% reserve", () =>
+  withAgy("quota", { FAKE_AGY_REMAINING: "0.04" }, async (srv, calls) => {
+    for (let n = 0; n < 2; n++) {
+      const result = await srv.result(await srv.run({ prompt: "quota" }));
+      assert.equal(result.isError, true, result.text);
+      assert.match(result.text, /Antigravity weekly limit 4% left, resets .*below the 5% reserve.*another plan/);
+    }
+    const peer = new Server("agy-quota-peer", srv.env);
+    await peer.start();
+    try {
+      const result = await peer.result(await peer.run({ prompt: "cached in another bridge" }));
+      assert.match(result.text, /Antigravity weekly limit 4% left/);
+      assert.deepEqual(calls().map(row => row.args), [["usage", "--json"]]);
+    } finally { peer.stop(); }
+  }));
+
+await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {
+  const bad = await srv.call("run", { prompt: "bad", model: "antigravity/bad/model" });
+  assert.match(bad.text, /is not an Antigravity model name/);
+  const result = await srv.result(await srv.run({ prompt: "model", model: "antigravity/gemini-4-hydrogen-high" }));
+  assert.match(result.text, /^PONG/);
+  assert.ok(calls().some(row => row.args?.includes("gemini-4-hydrogen-high")));
+}));
+
 // ---- a worker that runs the Codex CLI, against the fake codex ----
+
+await test("plan readings from concurrent Codex and Claude jobs are private and shared with other bridge instances", async () => {
+  const claude = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
+  if (!existsSync(claude)) {
+    try { linkSync(process.execPath, claude); } catch { copyFileSync(process.execPath, claude); }
+  }
+  const quotaBin = join(root, "quota-bin");
+  mkdirSync(quotaBin);
+  const codex = join(quotaBin, process.platform === "win32" ? "codex.exe" : "codex");
+  try { linkSync(process.execPath, codex); } catch { copyFileSync(process.execPath, codex); }
+  await withAgy("shared-quota", {
+    WORKERS_CLAUDE: "1", CLAUDE_EXE: claude, FAKE_CLAUDE_NODE: claude,
+    WORKERS_CODEX: "1", CODEX_EXE: codex,
+    NODE_OPTIONS: "--import " + pathToFileURL(join(here, "fake-opencode.mjs")).href +
+      " --import " + pathToFileURL(join(here, "fake-agy.mjs")).href,
+  }, async srv => {
+    const peer = new Server("quota-peer", srv.env);
+    await peer.start();
+    try {
+      const unknown = await srv.call("list");
+      assert.doesNotMatch(unknown.text, /% left, resets/);
+      const jobs = await Promise.all([
+        srv.run({ worker: "cx", prompt: "FAKE:codex-quota:97" }),
+        peer.run({ worker: "cc", prompt: "FAKE:claude-quota" }),
+      ]);
+      const results = await Promise.all([srv.result(jobs[0]), peer.result(jobs[1])]);
+      for (const [index, result] of results.entries()) {
+        assert.equal(result.isError, false, result.text);
+        const state = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, jobs[index] + ".json"), "utf8"));
+        assert.doesNotMatch(readFileSync(state.log, "utf8"), /fake-account-id|private@example/);
+      }
+      const file = join(srv.env.WORKERS_STATE_DIR, "quota.json");
+      const raw = readFileSync(file, "utf8");
+      assert.doesNotMatch(raw, /fake-account-id|private@example/);
+      const stored = JSON.parse(raw);
+      assert.deepEqual(Object.keys(stored).sort(), ["claude", "codex/pro"]);
+      assert.deepEqual(stored["codex/pro"].windows.map(w => [w.name, w.remaining]), [["weekly", 0.54], ["5-hour", 0.03]]);
+      assert.equal(stored.claude.windows.length, 3);
+      assert.ok(stored.claude.readAt <= Date.now() && stored.claude.readAt > Date.now() - 60000);
+      const listed = await peer.call("list");
+      assert.match(listed.text, /Codex 5-hour limit 3% left, resets/);
+      assert.match(listed.text, /Claude weekly with overage limit 3% left, resets/);
+      assert.match(JSON.stringify((await peer.rpc("tools/list")).result), /Codex 5-hour limit 3% left, resets/);
+      for (const worker of ["cx", "cc"]) {
+        const refused = await peer.call("run", { worker, prompt: "blocked" });
+        assert.equal(refused.isError, true, refused.text);
+        assert.match(refused.text, /3% left, resets .*below the 5% reserve.*Try a worker on another plan: agy/);
+      }
+
+      // Expire the tight Codex window and all Claude windows. The healthy Codex weekly
+      // window still displays, and a missing Claude event leaves its quota unknown.
+      stored["codex/pro"].windows[1].resetsAt = 1;
+      for (const w of stored.claude.windows) w.resetsAt = 1;
+      writeFileSync(file, JSON.stringify(stored));
+      const after = await peer.call("list");
+      assert.match(after.text, /Codex weekly limit 54% left, resets/);
+      assert.doesNotMatch(after.text, /^cc .*limit .*% left/m);
+      assert.match((await peer.result(await peer.run({ worker: "cx", prompt: "FAKE:codex-quota:95" }))).text, /^CODEX PONG/);
+      assert.match((await peer.result(await peer.run({ worker: "cx", prompt: "exactly at reserve" }))).text, /^CODEX PONG/);
+      assert.match((await peer.result(await peer.run({ worker: "cc", prompt: "FAKE:claude-quota rejected top-level" }))).text, /^CLAUDE PONG/);
+      const rejected = await peer.call("run", { worker: "cc", prompt: "rejection" });
+      assert.equal(rejected.isError, true, rejected.text);
+      assert.match(rejected.text, /Claude weekly with overage limit 0% left.*plan limit reached/);
+
+      const workerFile = srv.env.WORKERS_FILE;
+      writeFileSync(workerFile, JSON.stringify({ ...JSON.parse(readFileSync(workerFile, "utf8")), quotaReserve: 0 }));
+      const bypassed = await peer.result(await peer.run({ worker: "cc", prompt: "reserve disabled" }));
+      assert.equal(bypassed.isError, false, bypassed.text);
+      assert.match((await peer.call("list")).text, /Claude weekly with overage limit 0% left/);
+    } finally {
+      peer.stop();
+    }
+  });
+});
+
+await test("Antigravity ignores expired usage and honors a disabled or custom reserve", async () => {
+  await withAgy("expired-usage", { FAKE_AGY_REMAINING: "0", FAKE_AGY_RESET: "2000-01-01T00:00:00Z" }, async srv => {
+    assert.match((await srv.result(await srv.run({ prompt: "expired" }))).text, /^PONG/);
+    assert.doesNotMatch((await srv.call("list")).text, /Antigravity .*limit .*% left/);
+  });
+  await withAgy("reserve", { FAKE_AGY_REMAINING: "0.12" }, async (srv, calls) => {
+    const file = srv.env.WORKERS_FILE;
+    const workerConfig = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...workerConfig, quotaReserve: 20 }));
+    const blocked = await srv.result(await srv.run({ prompt: "custom reserve" }));
+    assert.match(blocked.text, /12% left, resets .*below the 20% reserve/);
+    writeFileSync(file, JSON.stringify({ ...workerConfig, quotaReserve: 0 }));
+    assert.match((await srv.result(await srv.run({ prompt: "no reserve" }))).text, /^PONG/);
+    assert.equal(calls().filter(r => r.args?.[0] === "usage").length, 1);
+  });
+});
 
 await test("Codex's events are read: the wrapped command, the last message as the reply, a notice is no error", () => {
   assert.equal(bridge.codexCommand('"C:\\\\Users\\\\me\\\\pwsh.exe" -Command \'git status\''), "git status");
@@ -1299,7 +1564,7 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, "4.4.0");
+  assert.equal((await t.start()).serverInfo.version, "4.5.0");
   t.stop();
 });
 
@@ -1553,7 +1818,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
 
 await test("shutdown interrupts all held sessions even with coordinator admission blocked",async()=>{
   const dir=join(root,"close-fake"), home=join(root,"close-profile");
-  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home});
+  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home,FAKE_BUSY_PROGRESS:"1"});
   const lock=join(home,"job-service","admission","test-holder");
   try {
     const ids=await Promise.all(Array.from({length:5},()=>srv.run({prompt:"FAKE:hang:60000"})));
@@ -1561,6 +1826,7 @@ await test("shutdown interrupts all held sessions even with coordinator admissio
       const states=ids.map(id=>JSON.parse(readFileSync(join(root,"close-state",id+".json"))));
       return states.every(s=>s.status==="running" && s.session) && states.map(s=>s.session);
     });
+    assert.ok(ids.some(id => id + ".json" === readFileSync(join(dir,"blocked-progress"),"utf8")));
     writeFileSync(lock,JSON.stringify({pid:process.pid,birth:await birth(process.pid),ticket:1}));
     const exit=new Promise(ok=>srv.child.once("exit",ok));
     srv.stop(); await Promise.race([exit,sleep(10000)]);
@@ -1775,10 +2041,7 @@ for (const pid of strays) {
 await sleep(500);
 // Only the fakes with a registration created in this test's unique scratch root.
 for (const folder of ["workers","lean-profile","capped-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
-  const file = join(root,folder,"job-service","state","opencode","service.json");
-  if (!existsSync(file)) continue;
-  const svc = JSON.parse(readFileSync(file,"utf8"));
-  await fetch(svc.url+"/test/stop",{headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  await stopFakeService(join(root, folder));
 }
 try {
   rmSync(root, { recursive: true, force: true });

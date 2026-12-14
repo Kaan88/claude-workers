@@ -4,7 +4,7 @@ import { createInterface as linesFrom } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { atomicText, unmigrated, workerFile } from "./job-service.mjs";
 import { lockWorkers, memberText, patchMembers, renderMembers, workerTarget, workerText } from "./worker-config-edit.mjs";
-import { DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, LEGACY_WORKERS_FILE, implicitWorkers, readWorker, workerSettings } from "./worker-config.mjs";
+import { AGY_EFFORTS, DEFAULT_AGENT, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, LEGACY_WORKERS_FILE, implicitWorkers, readWorker, workerSettings } from "./worker-config.mjs";
 
 const HELP = [
   "Usage: node workers.mjs list | add | remove <name> | default <name> | test <name>",
@@ -13,13 +13,14 @@ const HELP = [
   "  node workers.mjs add reviewer --runs opencode --agent deepseek-flash",
   "  node workers.mjs add claude-review --runs claude --model sonnet --read-only",
   "  node workers.mjs add codex-review --runs codex --effort high",
+  "  node workers.mjs add agy-review --runs antigravity --read-only",
   "",
   "Add options: --agent, --model, --effort, --description, --instructions,",
   "             --read-only, --disabled, --network, --default",
   "Test sends a short, read-only request to the worker and can use model quota.",
 ].join("\n");
-const kinds = ["opencode", "claude", "codex"];
-const titled = { opencode: "OpenCode agent", claude: "Claude Code", codex: "Codex" };
+const kinds = ["opencode", "claude", "codex", "antigravity"];
+const titled = { opencode: "OpenCode agent", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI" };
 const valueFlags = new Set(["runs", "agent", "model", "effort", "description", "instructions"]);
 const toggleFlags = new Set(["read-only", "disabled", "network", "default", "offer"]);
 
@@ -179,7 +180,7 @@ const yes = async (rl, text) => /^y(es)?$/i.test((await rl.question(text + " [y/
 
 async function guided(rl, name) {
   const runs = await choose(rl, "Backend (number or name): ", kinds.map(id => ({ id, note: titled[id] })));
-  if (!kinds.includes(runs)) throw Error("Choose opencode, claude, or codex.");
+  if (!kinds.includes(runs)) throw Error("Choose opencode, claude, codex, or antigravity.");
   name ||= (await rl.question("Worker name: ")).trim();
   const worker = { runs };
   let choices = {};
@@ -200,14 +201,18 @@ async function guided(rl, name) {
       id: a.name, note: a.model + (a.guarded ? "" : " · edit jobs only"),
     })));
   }
+  if (runs === "antigravity") {
+    const agent = (await rl.question("Antigravity agent name (optional): ")).trim();
+    if (agent) worker.agent = agent;
+  }
   const model = await choose(rl,
     runs === "claude" ? "Claude model (Enter for sonnet): "
-      : runs === "opencode" ? "Model override (Enter to use the agent's model): " : "Model (Enter to use Codex's default): ",
-    models.map(m => ({ id: m.ref || m.id })));
+      : runs === "opencode" ? "Model override (Enter to use the agent's model): " : `Model (Enter to use ${titled[runs]} default): `,
+    models.map(m => ({ id: m.ref || m.id, note: m.note })));
   if (model) worker.model = model;
   const chosenModel = model || (runs === "claude" ? "sonnet" : agents.find(a => a.name === worker.agent)?.model.split(/[# ]/)[0]);
   const efforts = models.find(m => (m.ref || m.id) === chosenModel)?.efforts
-    || (runs === "codex" ? CODEX_EFFORTS : []);
+    || (runs === "codex" ? CODEX_EFFORTS : runs === "antigravity" ? AGY_EFFORTS : []);
   const effort = await choose(rl, "Effort (Enter to use the backend's default): ", efforts.map(id => ({ id })));
   if (effort) worker.effort = effort;
   const description = (await rl.question("Description for Claude (optional): ")).trim();
@@ -215,6 +220,7 @@ async function guided(rl, name) {
   if (await yes(rl, "Allow only read-only jobs?")) worker.readOnly = true;
   if (runs === "codex" && await yes(rl, "Enable network and GitHub sign-in for read-only jobs? Codex will use its write sandbox."))
     worker.network = true;
+  if (runs === "antigravity" && await yes(rl, "Allow URL reads in read-only jobs?")) worker.network = true;
   return { name, worker };
 }
 
@@ -233,7 +239,7 @@ async function add(args) {
   let makeDefault = setDefault;
   let worker = { ...flags, ...(readOnly && { readOnly }) };
   if (!values.runs) {
-    if (!tty || Object.keys(worker).length) throw Error("Supply a worker name and --runs opencode, claude, or codex for non-interactive add.");
+    if (!tty || Object.keys(worker).length) throw Error("Supply a worker name and --runs opencode, claude, codex, or antigravity for non-interactive add.");
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     try {
       if (offer && !await yes(rl, "Add a Claude Workers worker now?")) return;
@@ -242,7 +248,7 @@ async function add(args) {
     } finally { rl.close(); }
   }
 
-  if (!name || !kinds.includes(worker.runs)) throw Error("Supply a worker name and --runs opencode, claude, or codex.");
+  if (!name || !kinds.includes(worker.runs)) throw Error("Supply a worker name and --runs opencode, claude, codex, or antigravity.");
   if (worker.runs === "opencode" && !worker.agent) throw Error("OpenCode workers require --agent.");
   const parsed = readWorker(name, { ...worker, disabled: false });
   if (!parsed) throw Error("Start the worker name with a letter or digit and use only letters, digits, _, . or -.");
@@ -274,8 +280,9 @@ async function main([command, ...args]) {
     throw Error(HELP);
   const [name] = args;
   if (command === "test") {
-    configuration(); // Report malformed JSON instead of falling back to a stale list.
-    console.log("Testing " + name + " with a short read-only request…");
+    const raw = configuration()?.raw; // Report malformed JSON instead of falling back to a stale list.
+    const quota = raw?.workers[name]?.runs === "antigravity" ? " This uses Antigravity plan quota." : "";
+    console.log("Testing " + name + " with a short read-only request…" + quota);
     const state = await (await loadServer()).testWorker(name);
     if (!state.ok) throw Error(state.reply || state.status);
     const answer = state.reply.split("\n\n---\n", 1)[0].trim();

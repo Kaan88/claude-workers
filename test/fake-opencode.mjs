@@ -20,11 +20,25 @@
 //                       in the session; the run after those answers PONG
 import childProcess, { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import fs, { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+
+if (process.env.FAKE_BUSY_PROGRESS && basename(process.argv[1] || "") === "server.mjs") {
+  const rename = fs.renameSync;
+  let blocked = false;
+  fs.renameSync = (from, to) => {
+    if (!blocked && /^job_.*_4\.json$/.test(basename(to)) && JSON.parse(readFileSync(from, "utf8")).session) {
+      blocked = true;
+      writeFileSync(join(process.env.FAKE_DIR, "blocked-progress"), basename(to));
+      throw Object.assign(Error("Simulated Windows sharing violation"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+}
 
 if (process.env.FAKE_CLAUDE_NODE && !/^claude(\.exe)?$/i.test(basename(process.execPath))) {
   const spawn = childProcess.spawn;
@@ -61,6 +75,18 @@ if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
     if (!initial) {
       initial = frame;
       out({ type: "system", subtype: "init" });
+      if (frame.message.content.includes("FAKE:claude-quota")) {
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        const rejected = frame.message.content.includes("rejected");
+        const top = { status: rejected ? "rejected" : "allowed_warning", resetsAt,
+          rateLimitType: "seven_day_overage_included", utilization: 0.97, surpassedThreshold: 0.75 };
+        if (!frame.message.content.includes("top-level")) top.unifiedWindows = {
+          five_hour: { utilization: 0.4, resetsAt, status: "allowed" },
+          seven_day: { utilization: 0.71, resetsAt, status: "allowed" },
+          seven_day_overage_included: { utilization: top.utilization, resetsAt, status: top.status },
+        };
+        out({ type: "rate_limit_event", rate_limit_info: top, accountId: "fake-account-id", email: "private@example.invalid" });
+      }
       if (!frame.message.content.includes("FAKE:steer")) result("CLAUDE PONG", [frame.uuid]);
       else out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", id: "sleep", input: { command: "sleep 30" } }] } });
     } else {
@@ -180,6 +206,17 @@ async function fakeCodex() {
       appendFileSync(join(process.env.FAKE_DIR, "codex.log"), JSON.stringify({ argv, prompt: prompt.slice(0, 2000), cwd: process.cwd(), claude: secrets, mark: process.env.WORKERS_INSIDE_WORKER || "", threadSettings, resume, turn: params, network, temp: [process.env.TEMP, process.env.TMP, process.env.TMPDIR], tempExists: existsSync(process.env.TEMP || "") }) + "\n");
       out({ id, result: { turn: { id: turnId } } });
       turn("started", "inProgress");
+      const quota = /FAKE:codex-quota:(\d+)/.exec(prompt);
+      if (quota) {
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        out({ method: "account/rateLimits/updated", params: {
+          rateLimits: { limitId: "codex", planType: "pro", rateLimitReachedType: null,
+            primary: { usedPercent: 46, windowDurationMins: 10080, resetsAt: resetsAt + 86400 },
+            secondary: { usedPercent: Number(quota[1]), windowDurationMins: 300, resetsAt },
+            credits: { hasCredits: false, unlimited: false, balance: "0" } },
+          accountId: "fake-account-id", email: "private@example.invalid",
+        } });
+      }
       if (prompt.includes("FAKE:error")) {
         out({ method: "error", params: { threadId, turnId, error: { message: "Not signed in. Run codex login." } } });
         await new Promise((resolve) => process.stdout.write("", resolve));
@@ -434,7 +471,9 @@ async function main() {
   for await (const chunk of process.stdin) prompt += chunk;
   const [, kind = "quick", arg = "0"] = /FAKE:([a-z]+)(?::(\d+))?/.exec(prompt) || [];
   const given = rest.indexOf("--session");
-  const ses = given >= 0 ? rest[given + 1] : `ses_fake${process.pid}`;
+  // PIDs can be reused during one suite. A new session must not pick up the
+  // old process's saved transport drops, tools, or conversation history.
+  const ses = given >= 0 ? rest[given + 1] : `ses_fake${randomBytes(8).readBigUInt64BE()}`;
   const ev = (type, part) => out({ type, timestamp: Date.now(), sessionID: ses, part: { id: `prt_${type}`, sessionID: ses, messageID: "msg_1", ...part } });
   const active = join(dir, "active", ses);
   const toolFile = join(dir, "tool", ses);

@@ -20,8 +20,23 @@ const EDITS: u16 = 67;
 const ENABLED: u16 = 68;
 const KEY: u16 = 69;
 const OVERRIDES: u16 = 70;
+const AGY_MANUAL_MODEL: u16 = 71;
+const NETWORK: u16 = 72;
 
 impl App {
+    pub(super) fn refresh_worker_quotas(&mut self) {
+        if self.studio.worker_quota_loading || self.studio.fixture_no_probes {
+            return;
+        }
+        self.studio.worker_quota_loading = true;
+        let file = self.studio.worker_quota_file.clone();
+        self.studio.tasks.push(Box::new(move || {
+            let file = file.unwrap_or_else(|| local::worker_quota_file(&local::LocalPaths::resolve()));
+            let quotas = local::WorkerQuotas::read(file.clone());
+            Reply::WorkerQuota(file, quotas)
+        }));
+    }
+
     pub(super) fn paint_workers(&mut self, v: &mut View) {
         let starters = local::starter_workers();
         let has_starters =
@@ -91,7 +106,11 @@ impl App {
                 if wide {
                     row.push(Cell::Text(runner(w.runs).into()));
                 }
-                row.push(Cell::Mono(r.model));
+                let target = match self.studio.worker_quotas.worker_label(w.runs) {
+                    Some(quota) => Cell::MonoDetail(r.model, quota),
+                    None => Cell::Mono(r.model),
+                };
+                row.push(target);
                 if wide {
                     row.push(Cell::Text(r.account));
                 }
@@ -129,14 +148,15 @@ impl App {
         if let Some(w) = selected.map(|i| &list[i]) {
             let value = &d.workers()["workers"][w.name];
             let r = local::resolve_worker_route(d.opencode(), value, self.running().map(|g| g.listen.as_str()));
-            if let Some(agent) = w.agent {
+            let opencode_agent = w.agent.filter(|_| w.runs == Some(WorkerRuns::OpenCode));
+            if let Some(agent) = opencode_agent {
                 v.right_buttons(
                     v.y - 4.0,
                     &[("Open agent", Kind::Subtle, Some(Action::OpenWorkerAgent(agent.into())))],
                 );
             }
             v.heading(&format!("Selected worker · {}", w.name));
-            let source = if let Some(agent) = w.agent {
+            let source = if let Some(agent) = opencode_agent {
                 let a = local::ModelRef::parse(&d.opencode()["agents"][agent]["model"]);
                 if a.provider.is_empty() {
                     r.account.clone()
@@ -158,6 +178,7 @@ impl App {
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),
+                    ("Plan limit", self.studio.worker_quotas.worker_label(w.runs).unwrap_or_default()),
                     (
                         "Capability",
                         if w.runs == Some(WorkerRuns::Codex) { "CLI image generation".into() } else { String::new() },
@@ -388,6 +409,9 @@ impl App {
             vec![],
         );
         form.required.push(NAME);
+        if w["network"] == true {
+            form.flags.insert(NETWORK);
+        }
         if w["disabled"] != true {
             form.flags.insert(ENABLED);
         }
@@ -418,19 +442,23 @@ impl App {
     }
 
     pub(super) fn refresh_worker_form(&mut self) {
-        let Some(form) = &self.studio.form else {
-            return;
-        };
-        if !matches!(form.edit, Edit::Worker(_)) {
+        if !matches!(self.studio.form.as_ref().map(|form| &form.edit), Some(Edit::Worker(_))) {
             return;
         }
         let runs = self.current_runs();
+        if runs == WorkerRuns::Antigravity && self.studio.antigravity_models.is_none()
+            && !self.studio.antigravity_loading && !self.studio.fixture_no_probes
+        {
+            self.studio.antigravity_loading = true;
+            self.studio.tasks.push(Box::new(|| Reply::AntigravityModels(local::antigravity_models(&local::LocalPaths::resolve()))));
+        }
+        let form = self.studio.form.as_ref().expect("open worker form");
         let mut rows = vec![
             Row::Input("Name", NAME),
             Row::Choice(
                 "Runs",
                 RUNS,
-                options(&[("opencode", "OpenCode agent"), ("claude", "Claude Code"), ("codex", "Codex CLI")]),
+                options(&[("opencode", "OpenCode agent"), ("claude", "Claude Code"), ("codex", "Codex CLI"), ("antigravity", "Antigravity CLI")]),
             ),
         ];
         match runs {
@@ -452,6 +480,36 @@ impl App {
                 rows.push(Row::Input("Model", MODEL));
                 rows.push(Row::Text("Leave blank to use the model configured in Codex CLI.".into()));
             }
+            WorkerRuns::Antigravity => {
+                let selected = self.input(MODEL);
+                let catalog = match &self.studio.antigravity_models {
+                    Some(Ok(Some(models))) if !models.is_empty() => Some(models),
+                    _ => None,
+                };
+                if let Some(models) = catalog {
+                    rows.push(Row::Toggle("Enter model ID manually", AGY_MANUAL_MODEL));
+                    if form.flag(AGY_MANUAL_MODEL) {
+                        rows.push(Row::Input("Model ID (optional)", MODEL));
+                    } else {
+                        let mut choices = vec![Choice::new("", "Antigravity default")];
+                        choices.extend(models.iter().map(|(id, label)| Choice::new(id, label)));
+                        if !selected.is_empty() && !choices.iter().any(|c| c.value == selected) {
+                            choices.push(Choice::new(&selected, &selected));
+                        }
+                        rows.push(Row::Choice("Model", MODEL, choices));
+                    }
+                } else {
+                    rows.push(Row::Input("Model ID (optional)", MODEL));
+                    match &self.studio.antigravity_models {
+                        Some(Ok(None)) => rows.push(Row::Text("Install Antigravity in PowerShell with irm https://antigravity.google/cli/install.ps1 | iex".into())),
+                        Some(Err(message)) => rows.push(Row::Text(message.clone())),
+                        _ if self.studio.antigravity_loading => rows.push(Row::Text("Loading Antigravity models…".into())),
+                        _ => {}
+                    }
+                }
+                rows.push(Row::Input("Agent name (optional)", AGENT));
+                rows.push(Row::Text("An agent from the project's .agents/agents or ~/.gemini/config/agents.".into()));
+            }
         }
         let mut efforts = vec![Choice::new("", "Default")];
         efforts.extend(runs.efforts().iter().map(|e| Choice::new(*e, *e)));
@@ -468,6 +526,9 @@ impl App {
             }
         } else {
             rows.push(Row::Choice("Effort", EFFORT, efforts));
+        }
+        if runs == WorkerRuns::Antigravity {
+            rows.push(Row::Toggle("Allow URL reads in read-only jobs", NETWORK));
         }
         rows.extend([
             Row::Choice(
@@ -515,6 +576,10 @@ impl App {
                     local::set_path(&mut entry, &["model"], optional(model));
                     local::set_path(&mut entry, &["effort"], optional(effort));
                     local::set_path(&mut entry, &["instructions"], optional(self.area_text(INSTR).to_owned()));
+                    if runs == WorkerRuns::Antigravity {
+                        local::set_path(&mut entry, &["agent"], optional(self.input(AGENT)));
+                        local::set_path(&mut entry, &["network"], form.flag(NETWORK).then(|| json!(true)));
+                    }
                 }
                 local::set_path(&mut entry, &["description"], optional(self.input(DESC)));
                 local::set_path(&mut entry, &["readOnly"], (self.input(EDITS) == "never").then(|| json!(true)));
@@ -574,6 +639,7 @@ fn runner(runs: Option<WorkerRuns>) -> &'static str {
         Some(WorkerRuns::OpenCode) => "OpenCode agent",
         Some(WorkerRuns::Claude) => "Claude Code",
         Some(WorkerRuns::Codex) => "Codex CLI",
+        Some(WorkerRuns::Antigravity) => "Antigravity CLI",
         None => "Unknown",
     }
 }

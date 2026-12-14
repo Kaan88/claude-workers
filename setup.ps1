@@ -247,7 +247,7 @@ function Install-BundledBridge {
 
         $required = @(
             'bridge-auth.mjs', 'install.mjs', 'job-service.mjs', 'migrate.mjs',
-            'process-identity.mjs', 'server.mjs', 'supervisor.mjs', 'worker-config.mjs', 'worker-config-edit.mjs', 'workers.mjs', 'setup.ps1', 'setup.sh'
+            'process-identity.mjs', 'quota.mjs', 'server.mjs', 'supervisor.mjs', 'worker-config.mjs', 'worker-config-edit.mjs', 'workers.mjs', 'setup.ps1', 'setup.sh'
         )
         $bundledVersion = Bridge-Version (Join-Path $source 'server.mjs')
         if (!$bundledVersion -or $bundledVersion -lt [version]'4.0.0') { throw 'The bundled bridge must be Claude Workers 4.0.0 or newer.' }

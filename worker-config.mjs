@@ -8,6 +8,7 @@ export const LEGACY_WORKERS_FILE = process.env.WORKERS_CLAUDE_FILE || join(homed
 export const CLAUDE_ALIASES = ["fable", "opus", "sonnet", "haiku"];
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+export const AGY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 export const CODEX_MODEL = /^[A-Za-z0-9][\w.:-]*$/;
 const WORKER_NAME = /^[A-Za-z0-9][\w.-]*$/;
 
@@ -20,6 +21,8 @@ export function readWorker(name, w, legacy = false) {
     return { ...base, model: CLAUDE_ALIASES.includes(w.model) ? w.model : "sonnet", effort: CLAUDE_EFFORTS.includes(w.effort) ? w.effort : "", instructions: String(w.instructions || "") };
   if (runs === "codex")
     return { ...base, model: typeof w.model === "string" && CODEX_MODEL.test(w.model) ? w.model : "", effort: CODEX_EFFORTS.includes(w.effort) ? w.effort : "", instructions: String(w.instructions || ""), network: w.network === true };
+  if (runs === "antigravity")
+    return { ...base, model: typeof w.model === "string" && CODEX_MODEL.test(w.model) ? w.model : "", effort: AGY_EFFORTS.includes(w.effort) ? w.effort : "", agent: typeof w.agent === "string" && WORKER_NAME.test(w.agent) ? w.agent : "", instructions: String(w.instructions || ""), network: w.network === true };
   if (runs !== "opencode" || typeof w.agent !== "string" || !w.agent) return null;
   return { ...base, agent: w.agent, model: typeof w.model === "string" ? w.model.replace(/#.*$/, "") : "", effort: typeof w.effort === "string" ? w.effort : "" };
 }
@@ -51,5 +54,6 @@ export function workerSettings(raw) {
     accounts: Array.isArray(raw.claudeAccounts) ? raw.claudeAccounts.filter((d) => typeof d === "string" && d) : [],
     use: typeof raw.claudeWorkersUse === "string" && raw.claudeWorkersUse ? raw.claudeWorkersUse : "same",
     magic: raw.magicContextInJobs === true,
+    quotaReserve: Number.isFinite(raw.quotaReserve) && raw.quotaReserve >= 0 && raw.quotaReserve <= 100 ? raw.quotaReserve : 5,
   };
 }

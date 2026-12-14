@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "model-gateway-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "jsonc-parser",
