@@ -1859,6 +1859,26 @@ pub async fn run_codex(
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 
+            // Termination can leave complete frames in BufReader or in the OS pipe.
+            if !stdout_done {
+                let mut ctx = CodexStdoutCtx {
+                    state: &state,
+                    job_id: &job_id,
+                    rpc: &rpc,
+                    shared: &shared,
+                    quota_writer: &quota_writer,
+                    acc: &mut acc,
+                    log_file: &mut log_file,
+                    dirty: &mut dirty,
+                };
+                drain_tail(
+                    &mut ctx,
+                    &mut stdout_reader,
+                    &mut stdout_buf,
+                    Duration::from_millis(300),
+                )
+                .await;
+            }
             // Wait for any CLI unarchive fallback before cleaning codex-tmp.
             let unarch = shared.lock().await.unarchive_handle.take();
             if let Some(h) = unarch {
@@ -1912,6 +1932,26 @@ pub async fn run_codex(
                 let _ = child.start_kill();
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            // Termination can leave complete frames in BufReader or in the OS pipe.
+            if !stdout_done {
+                let mut ctx = CodexStdoutCtx {
+                    state: &state,
+                    job_id: &job_id,
+                    rpc: &rpc,
+                    shared: &shared,
+                    quota_writer: &quota_writer,
+                    acc: &mut acc,
+                    log_file: &mut log_file,
+                    dirty: &mut dirty,
+                };
+                drain_tail(
+                    &mut ctx,
+                    &mut stdout_reader,
+                    &mut stdout_buf,
+                    Duration::from_millis(300),
+                )
+                .await;
+            }
         }
         LoopOutcome::Closed => {
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
@@ -2366,7 +2406,7 @@ async fn drain_codex_interrupt<R: tokio::io::AsyncBufRead + Unpin>(
     let mut turn_done = false;
     let mut req_fut = int_task;
     let mut req_finished = false;
-    while !turn_done {
+    while !turn_done && !stdout_done {
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(interrupt_deadline) => break,
@@ -2397,6 +2437,37 @@ async fn drain_codex_interrupt<R: tokio::io::AsyncBufRead + Unpin>(
                     }
                 }
             }
+        }
+    }
+    // The active turn ending is not the end of the stdout stream. Closing the
+    // input lets app-server finish sending quota notifications before exit.
+    ctx.rpc.close_stdin();
+    if !stdout_done {
+        drain_tail(
+            ctx,
+            stdout_reader,
+            stdout_buf,
+            interrupt_deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+    }
+}
+
+async fn drain_tail<R: tokio::io::AsyncBufRead + Unpin>(
+    ctx: &mut CodexStdoutCtx<'_>,
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    budget: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + budget;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, reader.read_until(b'\n', buf)).await
+        else {
+            break;
+        };
+        process_codex_stdout_line(ctx, buf).await;
+        if n == 0 {
+            break;
         }
     }
 }
@@ -2758,7 +2829,12 @@ mod tests {
                     }
                 })
             );
-            writer.write_all(right_turn.as_bytes()).await.unwrap();
+            // Include a second plan *after* the matching completion, in the same write.
+            let tail = quota2.replace("\"pro\"", "\"team\"");
+            writer
+                .write_all(format!("{right_turn}{tail}").as_bytes())
+                .await
+                .unwrap();
             writer.flush().await.unwrap();
         });
 
@@ -2792,6 +2868,12 @@ mod tests {
         assert!(codex_shared.lock().await.completed);
         let raw = std::fs::read_to_string(&quota_file).expect("quota store written");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["codex/team"]["windows"][0]["remaining"]
+                .as_f64()
+                .unwrap()
+                < 0.03
+        );
         assert!(
             (parsed["codex/plus"]["windows"][0]["remaining"]
                 .as_f64()

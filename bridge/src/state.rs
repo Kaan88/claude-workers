@@ -46,10 +46,15 @@ impl QuotaWriter {
                     match cmd {
                         QuotaWriteCmd::Record { entries, read_at } => {
                             let qf = path.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = record_quotas_at(&qf, &entries, read_at);
+                            match tokio::task::spawn_blocking(move || {
+                                record_quotas_at(&qf, &entries, read_at)
                             })
-                            .await;
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => eprintln!("Could not persist worker quota: {e}"),
+                                Err(e) => eprintln!("Quota writer failed: {e}"),
+                            }
                         }
                         QuotaWriteCmd::Flush(ack) => {
                             let _ = ack.send(());
@@ -71,9 +76,13 @@ impl QuotaWriter {
         }
         let read_at = now_ms();
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(QuotaWriteCmd::Record { entries, read_at });
+            if tx.send(QuotaWriteCmd::Record { entries, read_at }).is_err() {
+                eprintln!("Quota writer stopped before recording a reading");
+            }
         } else {
-            let _ = record_quotas_at(&self.file, &entries, read_at);
+            if let Err(e) = record_quotas_at(&self.file, &entries, read_at) {
+                eprintln!("Could not persist worker quota: {e}");
+            }
         }
     }
 
@@ -90,7 +99,9 @@ impl QuotaWriter {
     /// Bounded variant of `flush()` for process shutdown so pending quota writes are persisted
     /// without hanging indefinitely if the quota lock is stuck.
     pub async fn flush_bounded(&self, limit: Duration) {
-        let _ = tokio::time::timeout(limit, self.flush()).await;
+        if tokio::time::timeout(limit, self.flush()).await.is_err() {
+            eprintln!("Quota flush timed out during shutdown. Recent readings may be missing.");
+        }
     }
 }
 

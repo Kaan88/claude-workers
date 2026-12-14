@@ -280,7 +280,8 @@ async fn main() {
     // Explicitly flush any pending quota writes within a bounded shutdown window so readings
     // captured right before exit (or briefly blocked by lock contention) are not lost.
     let quota_writer = { state.lock().await.quota_writer.clone() };
-    let quota_flush_budget = Duration::from_millis(shutdown_ms.clamp(2000, 6000));
+    // Cover one full five-second quota lock wait plus atomic replacement.
+    let quota_flush_budget = Duration::from_secs(6);
     quota_writer.flush_bounded(quota_flush_budget).await;
 
     {
