@@ -1687,6 +1687,8 @@ pub async fn run_opencode(
     tick.tick().await;
 
     // Outer loop supports service-drop auto-resume (re-spawning child in the same session).
+    let mut admission_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut msg_poll_handle: Option<tokio::task::JoinHandle<()>> = None;
     'attempt: loop {
         let attempt_ended = Arc::new(AtomicBool::new(false));
         // Write prompt to stdin and close, tracking the task handle for explicit cleanup on abort.
@@ -1945,20 +1947,8 @@ pub async fn run_opencode(
                 }
                 Some(delivered_ids) = msg_poll_rx.recv() => {
                     msg_poll_busy = false;
-                    if !delivered_ids.is_empty() {
-                        let mut st = state.lock().await;
-                        if let Some(j) = st.jobs.get_mut(&job_id) {
-                            if let Some(ref mut ms) = j.state.messages {
-                                for m in ms.iter_mut() {
-                                    if delivered_ids.contains(&m.id) {
-                                        m.delivered = true;
-                                    }
-                                }
-                            }
-                            let snap = j.state.clone();
-                            st.store.save_state(&snap);
-                        }
-                    }
+                    msg_poll_handle = None;
+                    apply_delivered_opencode_messages(&state, &job_id, &delivered_ids).await;
                 }
                 Some((asked, found)) = probe_rx.recv() => {
                     probe_busy = false;
@@ -1981,7 +1971,8 @@ pub async fn run_opencode(
                     let state_s = state.clone();
                     let job_id_s = job_id.clone();
                     let ended_s = attempt_ended.clone();
-                    tokio::spawn(async move {
+                    admission_handles.retain(|h| !h.is_finished());
+                    admission_handles.push(tokio::spawn(async move {
                         let res = handle_opencode_steer(
                             &state_s,
                             &job_id_s,
@@ -1993,7 +1984,7 @@ pub async fn run_opencode(
                         )
                         .await;
                         let _ = req.reply.send(res);
-                    });
+                    }));
                 }
                 _ = tick.tick() => {
                     let now = now_ms();
@@ -2089,7 +2080,8 @@ pub async fn run_opencode(
                             let ended_s = attempt_ended.clone();
                             let receipts_s = relay_receipts.clone();
                             let inflight_s = relay_in_flight.clone();
-                            tokio::spawn(async move {
+                            admission_handles.retain(|h| !h.is_finished());
+                            admission_handles.push(tokio::spawn(async move {
                                 let res = handle_opencode_steer(
                                     &state_s,
                                     &job_id_s,
@@ -2114,7 +2106,7 @@ pub async fn run_opencode(
                                         format!("{reply_val}\n").as_bytes(),
                                     );
                                 }
-                            });
+                            }));
                         }
                     }
 
@@ -2139,7 +2131,7 @@ pub async fn run_opencode(
                                 msg_poll_busy = true;
                                 let m_tx = msg_poll_tx.clone();
                                 let base = format!("/api/session/{}", percent_encode(&cur_session));
-                                tokio::spawn(async move {
+                                msg_poll_handle = Some(tokio::spawn(async move {
                                     let mut delivered_ids = Vec::new();
                                     for mid in msgs_snapshot {
                                         if let Ok(resp) = service_api(
@@ -2160,7 +2152,7 @@ pub async fn run_opencode(
                                         }
                                     }
                                     let _ = m_tx.send(delivered_ids).await;
-                                });
+                                }));
                             }
                         }
                     }
@@ -2210,8 +2202,10 @@ pub async fn run_opencode(
             }
         }
 
-        // Mark attempt ended and clean up spawned I/O tasks so nothing leaks across attempts or abort.
+        // Mark attempt ended, stop accepting new steering, and clean up spawned I/O tasks so
+        // nothing leaks across attempts or abort.
         attempt_ended.store(true, Ordering::SeqCst);
+        oc_session_ready = false;
         if let Some(h) = stdin_task {
             h.abort();
         }
@@ -2226,14 +2220,27 @@ pub async fn run_opencode(
         if let Some((status, reason, fast)) = abort_reason {
             let mut killed = false;
             {
-                let st = state.lock().await;
-                if let Some(j) = st.jobs.get(&job_id) {
+                let mut st = state.lock().await;
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.steer_tx = None;
                     killed = kill_job_tree(&j.state);
                 }
             }
             if !killed && exit_code.is_none() {
                 let _ = child.start_kill();
             }
+            // Settle all in-flight steering admissions and delivery polls BEFORE withdrawing
+            // pending messages or inspecting the transcript (matches Node's clearOpenCodeMessages).
+            settle_steering_admissions(
+                &mut admission_handles,
+                &mut msg_poll_handle,
+                &mut msg_poll_rx,
+                &mut msg_poll_busy,
+                &mut steer_rx,
+                &state,
+                &job_id,
+            )
+            .await;
             {
                 let mut st = state.lock().await;
                 if let Some(j) = st.jobs.get_mut(&job_id) {
@@ -2316,6 +2323,19 @@ pub async fn run_opencode(
             return;
         }
 
+        // Settle all in-flight steering admissions and delivery polls BEFORE reconnect, failure,
+        // or success cleanup withdraws pending messages and inspects the transcript.
+        settle_steering_admissions(
+            &mut admission_handles,
+            &mut msg_poll_handle,
+            &mut msg_poll_rx,
+            &mut msg_poll_busy,
+            &mut steer_rx,
+            &state,
+            &job_id,
+        )
+        .await;
+
         // Normal child exit: evaluate result or auto-resume on service drop.
         let code = exit_code.unwrap_or(1);
         let text = clean_text(&acc.joined_text());
@@ -2343,7 +2363,6 @@ pub async fn run_opencode(
             && left_ms > resume_wait_ms + 30_000
             && service_dropped(&drop_check)
         {
-            oc_session_ready = false;
             resumed_count += 1;
             let note_str = format!(
                 "OpenCode's service dropped this job's connection {}; it went on in the same session each time",
@@ -3141,6 +3160,62 @@ pub async fn run_opencode(
     }
 }
 
+async fn apply_delivered_opencode_messages(
+    state: &Arc<Mutex<ServerState>>,
+    job_id: &str,
+    delivered_ids: &[String],
+) {
+    if delivered_ids.is_empty() {
+        return;
+    }
+    let mut st = state.lock().await;
+    if let Some(j) = st.jobs.get_mut(job_id) {
+        if let Some(ref mut ms) = j.state.messages {
+            for m in ms.iter_mut() {
+                if delivered_ids.contains(&m.id) {
+                    m.delivered = true;
+                }
+            }
+        }
+        let snap = j.state.clone();
+        st.store.save_state(&snap);
+    }
+}
+
+/// Stops accepting queued steering requests and awaits all outstanding HTTP steering admission
+/// tasks and message-delivery polls before any inbox withdrawal or transcript verification runs.
+/// Matches Node's `clearOpenCodeMessages` barrier (`Promise.allSettled(admissions); await checkingMessages;`).
+async fn settle_steering_admissions(
+    admission_handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    msg_poll_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    msg_poll_rx: &mut mpsc::Receiver<Vec<String>>,
+    msg_poll_busy: &mut bool,
+    steer_rx: &mut mpsc::UnboundedReceiver<SteerRequest>,
+    state: &Arc<Mutex<ServerState>>,
+    job_id: &str,
+) {
+    while let Ok(req) = steer_rx.try_recv() {
+        let _ = req.reply.send(Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        ));
+    }
+    for handle in admission_handles.drain(..) {
+        let _ = handle.await;
+    }
+    if let Some(handle) = msg_poll_handle.take() {
+        let _ = handle.await;
+    }
+    *msg_poll_busy = false;
+    while let Ok(delivered_ids) = msg_poll_rx.try_recv() {
+        apply_delivered_opencode_messages(state, job_id, &delivered_ids).await;
+    }
+    while let Ok(req) = steer_rx.try_recv() {
+        let _ = req.reply.send(Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        ));
+    }
+}
+
 async fn clear_job_messages(
     state: &Arc<Mutex<ServerState>>,
     job_id: &str,
@@ -3498,5 +3573,57 @@ mod tests {
         assert!(looks_like_json_protocol_event("{}"));
         assert!(!looks_like_json_protocol_event("INFO: starting up"));
         assert!(!looks_like_json_protocol_event("{debug: not json}"));
+    }
+
+    #[tokio::test]
+    async fn settle_steering_admissions_awaits_inflight_admission_and_rejects_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = crate::config::Config::from_env();
+        cfg.state_dir = state_dir;
+        let state = Arc::new(Mutex::new(ServerState::new(cfg)));
+
+        let settled = Arc::new(AtomicBool::new(false));
+        let settled_c = settled.clone();
+        let mut handles = vec![tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            settled_c.store(true, Ordering::SeqCst);
+        })];
+
+        let (msg_tx, mut msg_rx) = mpsc::channel::<Vec<String>>(4);
+        let mut msg_poll_handle = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = msg_tx.send(vec![]).await;
+        }));
+        let mut msg_poll_busy = true;
+
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<SteerRequest>();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        steer_tx
+            .send(SteerRequest {
+                id: "req1".into(),
+                text: "late".into(),
+                reply: reply_tx,
+            })
+            .unwrap();
+
+        settle_steering_admissions(
+            &mut handles,
+            &mut msg_poll_handle,
+            &mut msg_rx,
+            &mut msg_poll_busy,
+            &mut steer_rx,
+            &state,
+            "job_test_o",
+        )
+        .await;
+
+        assert!(settled.load(Ordering::SeqCst), "in-flight admission must finish before cleanup");
+        assert!(handles.is_empty());
+        assert!(msg_poll_handle.is_none());
+        assert!(!msg_poll_busy);
+        let rejected = reply_rx.await.unwrap();
+        assert!(rejected.is_err(), "queued steering request must be rejected");
     }
 }
