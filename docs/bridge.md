@@ -441,6 +441,53 @@ Needs Node 18+, OpenCode (worker service verified with v2.4.1), and Claude Code 
 Each session runs its own copy of the server. After changing `server.mjs`: in a session type `/mcp`, pick
 **workers**, then **Reconnect**, or quit and reopen the app (conversations stay).
 
+## Rust bridge (preview)
+
+An opt-in native Rust port (`workers-bridge.exe` on Windows, `workers-bridge` on macOS/Linux) is shipped alongside
+the Node bridge to cut per-session memory and avoid spawning PowerShell helpers for process checks. The default
+registration stays Node (`server.mjs`) during the preview.
+
+### Switching to Rust and back
+
+From your bridge installation folder (the Windows installer bundles `workers-bridge.exe` in `{app}\bridge`, and
+`setup.ps1 -Bundled` copies it into `~/.claude/mcp-servers/workers`; from a source checkout, build it first with
+`cargo build --manifest-path bridge/Cargo.toml --release` and copy `bridge/target/release/workers-bridge.exe` next to
+`server.mjs`):
+
+```sh
+# Switch Claude Code and Claude Desktop registrations to the Rust bridge
+node install.mjs --rust --register-only
+
+# Switch back to the Node bridge at any time
+node install.mjs --node --register-only
+```
+
+`setup.ps1` (`-Rust` / `-Node`) and `setup.sh` (`--rust` / `--node`) forward the same flags, and `WORKERS_USE_RUST=1`
+enables Rust unless `--node` is passed. Existing environment variables on the `workers` registration (such as
+`WORKERS_TASKS=1`) are preserved in both directions. After switching, run `/mcp` → **workers** → **Reconnect** in open
+Claude Code sessions (or restart Claude Desktop).
+
+### What is different
+
+- **Single binary**: `workers-bridge` serves MCP over stdio when invoked with no arguments, and provides `cli`
+  (replaces `workers.mjs`), `auth` (replaces `bridge-auth.mjs`), and `supervise` (replaces `supervisor.mjs`).
+- **Lower footprint**: single-threaded Tokio runtime with native Win32 process-identity, TCP port-ownership, and
+  process-tree inspection (no V8 heap or PowerShell helper processes).
+- **Side-by-side compatible**: uses the exact same `WORKERS_STATE_DIR` job/slot/instance/relay formats, `workers.json`
+  hard-link lock, `quota.json`, and `job-service` Lamport bakery coordination as the Node bridge, so Node and Rust
+  sessions can share one machine and one OpenCode worker service without migrating data.
+- **Desktop app**: Claude Workers recognises both `server.mjs` and `workers-bridge.exe` registrations on its Bridge
+  page.
+
+### Known gaps
+
+- **Windows-first packaging**: release installers bundle `workers-bridge.exe` for Windows x64; macOS and Linux users
+  currently stay on Node or build `bridge/` from source.
+- **Setup & migration stay in Node**: `install.mjs` and `migrate.mjs` (one-time setup and 4.0.0 migration) remain Node
+  scripts.
+- **Preview status**: real-world dogfooding across all four backends (OpenCode, Claude Code, Codex, Antigravity) is
+  still ongoing before flipping the default registration.
+
 ## Settings (environment variables)
 
 | Variable | Default | |
