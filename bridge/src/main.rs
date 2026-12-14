@@ -2,6 +2,7 @@ mod auth;
 mod catalog;
 mod cli;
 mod config;
+mod install;
 mod job;
 mod mcp;
 mod runner;
@@ -43,6 +44,32 @@ async fn main() {
             "cli" => {
                 let code = cli::run_cli(&args[1..]).await;
                 std::process::exit(code);
+            }
+            "install" => {
+                let code = install::run_install(&args[1..]);
+                std::process::exit(code);
+            }
+            "uninstall" => {
+                let code = install::run_uninstall(&args[1..]);
+                std::process::exit(code);
+            }
+            "--version" | "-V" | "version" => {
+                println!("workers-bridge {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--help" | "-h" | "help" => {
+                println!(
+                    "workers-bridge {} — MCP stdio server and CLI for Claude Workers\n\n\
+                     Run without arguments to serve MCP over stdio.\n\n\
+                     Subcommands:\n  \
+                       cli        Manage workers (list, add, remove, default, test)\n  \
+                       auth       Manage worker profile sign-ins (list, login, logout, status, key, prune)\n  \
+                       install    Register workers-bridge in Claude Code and Claude Desktop\n  \
+                       uninstall  Remove the workers registration from Claude Code and Claude Desktop\n  \
+                       --version  Print the bridge version",
+                    env!("CARGO_PKG_VERSION")
+                );
+                std::process::exit(0);
             }
             _ => {}
         }
