@@ -86,6 +86,12 @@ impl QuotaWriter {
             }
         }
     }
+
+    /// Bounded variant of `flush()` for process shutdown so pending quota writes are persisted
+    /// without hanging indefinitely if the quota lock is stuck.
+    pub async fn flush_bounded(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.flush()).await;
+    }
 }
 
 pub const NO_NOTICE: &str =

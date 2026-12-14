@@ -193,7 +193,7 @@ async fn main() {
     }
 
     // Graceful shutdown: cancel own queued & running jobs within SHUTDOWN_MS.
-    let waiters: Vec<Arc<Notify>> = {
+    let waiters: Vec<(String, Arc<Notify>)> = {
         let mut guard = state.lock().await;
         let ids: Vec<String> = guard.jobs.keys().cloned().collect();
         let mut notifies = Vec::new();
@@ -223,7 +223,7 @@ async fn main() {
                     if let Some(ref tx) = j.cancel_tx {
                         let _ = tx.send(JobCancel::Shutdown);
                     }
-                    notifies.push(j.done_notify.clone());
+                    notifies.push((id.clone(), j.done_notify.clone()));
                 }
             }
         }
@@ -231,12 +231,30 @@ async fn main() {
     };
     if !waiters.is_empty() {
         let _ = tokio::time::timeout(Duration::from_millis(shutdown_ms), async {
-            for n in waiters {
-                n.notified().await;
+            for (id, n) in waiters {
+                loop {
+                    let notified = n.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_running = {
+                        let guard = state.lock().await;
+                        guard.jobs.get(&id).is_some_and(|j| j.state.is_pending())
+                    };
+                    if !still_running {
+                        break;
+                    }
+                    notified.await;
+                }
             }
         })
         .await;
     }
+
+    // Explicitly flush any pending quota writes within a bounded shutdown window so readings
+    // captured right before exit (or briefly blocked by lock contention) are not lost.
+    let quota_writer = { state.lock().await.quota_writer.clone() };
+    let quota_flush_budget = Duration::from_millis(shutdown_ms.clamp(2000, 6000));
+    quota_writer.flush_bounded(quota_flush_budget).await;
 
     {
         let guard = state.lock().await;

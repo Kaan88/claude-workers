@@ -137,9 +137,9 @@ pub fn quota_text(entry: &TightestQuota, show_plan: bool) -> String {
 
 impl WorkerQuotas {
     pub fn read(file: PathBuf) -> Self {
-        fs::read(file)
+        fs::read_to_string(file)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|raw| crate::json_compat::parse_node_json_value(&raw).ok())
             .and_then(|v| match v {
                 Value::Object(map) => Some(Self(map)),
                 _ => None,
@@ -1032,5 +1032,43 @@ mod tests {
             .expect("codex quota");
         assert_eq!(picked2.plan, "codex/pro");
         assert!((picked2.remaining - 0.80).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lone_surrogate_in_unrelated_quota_value_does_not_invalidate_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.json");
+        fs::write(
+            &file,
+            r#"{"claude":{"readAt":1700000000000,"windows":[{"name":"5-hour","remaining":0.01,"resetsAt":4102444800,"rejected":false,"resetLabel":"18:00"}]},"unrelated":{"note":"cut emoji \ud83d"}}"#,
+        )
+        .unwrap();
+        let q = WorkerQuotas::read(file.clone());
+        let picked = q
+            .tightest_at(WorkerRuns::Claude, None, 1_700_000_000.0)
+            .expect("valid claude reading must survive unrelated lone surrogate");
+        assert!((picked.remaining - 0.01).abs() < 1e-9);
+
+        // Recording another plan must preserve both claude and the unrelated entry.
+        record_quotas_at(
+            &file,
+            &[QuotaEntry {
+                plan: "codex/plus".into(),
+                group_name: None,
+                windows: vec![QuotaWindow {
+                    name: "5-hour".into(),
+                    remaining: 0.5,
+                    resets_at: 4_102_444_800.0,
+                    rejected: false,
+                    reset_label: "18:00".into(),
+                }],
+            }],
+            1_700_000_005_000,
+        )
+        .unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(raw.get("claude").is_some());
+        assert!(raw.get("codex/plus").is_some());
+        assert!(raw.get("unrelated").is_some());
     }
 }
