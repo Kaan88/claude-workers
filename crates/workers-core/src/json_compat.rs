@@ -215,25 +215,13 @@ pub fn parse_node_json<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::
 /// and falls back to a heap-stack iterative parser when `serde_json` hits its 128-level recursion
 /// limit.
 pub fn parse_node_json_value(raw: &str) -> Result<Value, String> {
-    let first_err = match serde_json::from_str::<Value>(raw) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-
-    let cleaned = sanitize_json_unpaired_surrogates(raw);
-    let (candidate, err) = match &cleaned {
-        Cow::Borrowed(_) => (raw, first_err),
-        Cow::Owned(s) => match serde_json::from_str::<Value>(s) {
-            Ok(v) => return Ok(v),
-            Err(e) => (s.as_str(), e),
-        },
-    };
-
-    if err.to_string().contains("recursion limit") {
-        return parse_json_value_iterative(candidate, MAX_ITERATIVE_JSON_DEPTH);
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return Ok(value);
     }
-
-    Err(err.to_string())
+    // serde_json does not expose a distinct recursion-limit error kind.
+    // Validate the fallback input independently instead of matching error text.
+    let cleaned = sanitize_json_unpaired_surrogates(raw);
+    parse_json_value_iterative(&cleaned, MAX_ITERATIVE_JSON_DEPTH)
 }
 
 enum ContainerFrame {
@@ -298,6 +286,11 @@ pub fn parse_json_value_iterative(input: &str, max_depth: usize) -> Result<Value
             return Err("unexpected end of JSON input".to_string());
         };
 
+        if matches!(b, b'{' | b'[') && frames.len() >= max_depth {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum of {max_depth}"
+            ));
+        }
         let mut val = match b {
             b'{' => {
                 pos += 1;
@@ -306,11 +299,6 @@ pub fn parse_json_value_iterative(input: &str, max_depth: usize) -> Result<Value
                     pos += 1;
                     Value::Object(Map::new())
                 } else {
-                    if frames.len() >= max_depth {
-                        return Err(format!(
-                            "JSON nesting depth exceeded maximum of {max_depth}"
-                        ));
-                    }
                     let key = parse_string_token(input, &mut pos)?;
                     skip_ws(bytes, &mut pos);
                     if bytes.get(pos) != Some(&b':') {
@@ -331,11 +319,6 @@ pub fn parse_json_value_iterative(input: &str, max_depth: usize) -> Result<Value
                     pos += 1;
                     Value::Array(Vec::new())
                 } else {
-                    if frames.len() >= max_depth {
-                        return Err(format!(
-                            "JSON nesting depth exceeded maximum of {max_depth}"
-                        ));
-                    }
                     frames.push(ContainerFrame::Array(Vec::new()));
                     continue 'value;
                 }
@@ -473,6 +456,10 @@ mod tests {
 
     #[test]
     fn parses_500_level_arrays_and_rejects_excessive_depth() {
+        for raw in ["[[]]", "[{}]", r#"{"empty":[]}"#] {
+            assert!(parse_json_value_iterative(raw, 1).is_err());
+            assert!(parse_json_value_iterative(raw, 2).is_ok());
+        }
         let ok_raw = format!("{}{}{}", "[".repeat(500), "1", "]".repeat(500));
         assert!(parse_node_json_value(&ok_raw).is_ok());
 
