@@ -483,13 +483,8 @@ fn self_birth_cached() -> Result<String, ServiceError> {
     Ok(stamp)
 }
 
-/// Reproduces Node/ICU default `String.prototype.localeCompare` ordering for config directory
-/// filenames so Node and Rust compute identical OpenCode config hashes.
-///
-/// On Windows 10 1903+ / Windows 11, delegates directly to the OS's built-in `icu.dll`
-/// (`ucol_open(NULL)` / `ucol_strcoll`), which uses the exact same ICU default-locale collation
-/// engine as V8/Node's `localeCompare`. Falls back to a deterministic ASCII+Unicode table when
-/// `icu.dll` is unavailable.
+/// Prefer the system ICU collator when available. Ordering can vary across
+/// operating systems and ICU versions. A generation belongs to one installation.
 pub fn icu_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     #[cfg(windows)]
     if let Some(ord) = windows_icu_strcoll(a, b) {
@@ -507,7 +502,7 @@ fn windows_icu_strcoll(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(
             h_module: *mut c_void,
             lp_proc_name: *const std::ffi::c_char,
@@ -525,7 +520,12 @@ fn windows_icu_strcoll(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let lock = COLLATOR
         .get_or_init(|| unsafe {
             let name: Vec<u16> = "icu.dll\0".encode_utf16().collect();
-            let module = LoadLibraryW(name.as_ptr());
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800;
+            let module = LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if module.is_null() {
                 return None;
             }
