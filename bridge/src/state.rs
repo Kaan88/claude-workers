@@ -1,0 +1,1651 @@
+use crate::config::{
+    is_short_job_id, is_uuid, is_valid_job_id, js_num, local_pool, mtime_ms, runner_from_model,
+    Config, CLAUDE_PROVIDER, LOST_KEEP_MS, MESSAGE_RELAY_MS, SLOT_STALE_MS,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use workers_core::{
+    identity::{alive, matches},
+    workers::WorkerRuns,
+};
+
+pub const NO_NOTICE: &str =
+    "Call `result` again to keep waiting (one call, no status message in between).";
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    let _ = getrandom::fill(&mut buf);
+    let mut out = String::with_capacity(bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn random_uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+pub fn secs(ms: i64) -> String {
+    let s = ((ms as f64) / 1000.0).round().max(0.0) as i64;
+    format!("{s}s")
+}
+
+/// Formats epoch milliseconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`), matching `Date.toISOString()`.
+pub fn iso_utc(ms: u64) -> String {
+    let total_secs = (ms / 1000) as i64;
+    let millis = ms % 1000;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// Formats epoch milliseconds as local `HH:MM:SS`, matching `new Date(ms).toTimeString().slice(0, 8)`.
+#[cfg(windows)]
+pub fn clock_local(ms: u64) -> String {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    // 1970-01-01 in 100ns ticks since 1601-01-01
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    let ticks = EPOCH_DIFF.saturating_add(ms.saturating_mul(10_000));
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xffff_ffff) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Valid pointers to stack-allocated structs.
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        {
+            return format!(
+                "{:02}:{:02}:{:02}",
+                local.wHour, local.wMinute, local.wSecond
+            );
+        }
+    }
+    clock_utc(ms)
+}
+
+#[cfg(not(windows))]
+pub fn clock_local(ms: u64) -> String {
+    clock_utc(ms)
+}
+
+fn clock_utc(ms: u64) -> String {
+    let secs_of_day = ((ms / 1000) % 86_400) as u32;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+/// Ports `server.mjs:labelSlug`.
+#[allow(dead_code)] // Used in Phase 1b job startup
+pub fn label_slug(label: &str) -> String {
+    let mut folded = String::with_capacity(label.len());
+    for ch in label.chars() {
+        // Strip Unicode combining diacritical marks (U+0300..=U+036F)
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let base = strip_latin_diacritic(ch);
+        for c in base.to_lowercase() {
+            folded.push(c);
+        }
+    }
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in folded.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    if slug.len() > 32 {
+        slug.truncate(32);
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn strip_latin_diacritic(c: char) -> char {
+    match c {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => 'A',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'Ď' | 'Đ' => 'D',
+        'ď' | 'đ' => 'd',
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'Ĥ' | 'Ħ' => 'H',
+        'ĥ' | 'ħ' => 'h',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
+        'Ĵ' => 'J',
+        'ĵ' => 'j',
+        'Ķ' => 'K',
+        'ķ' => 'k',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'N',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ō' | 'Ŏ' | 'Ő' => 'O',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 'S',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'Ţ' | 'Ť' | 'Ŧ' => 'T',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'Ŵ' => 'W',
+        'ŵ' => 'w',
+        'Ý' | 'Ÿ' | 'Ŷ' => 'Y',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InFlight {
+    pub label: String,
+    pub since: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobMessage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobState {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub owner: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub started: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<u64>,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub idle_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_idle_ms: Option<u64>,
+    #[serde(default)]
+    pub last_tool: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_birth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<InFlight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_context: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_relay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<JobMessage>>,
+    /// Preserves any extra fields written by Node or future versions.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl JobState {
+    pub fn is_pending(&self) -> bool {
+        self.status == "running" || self.status == "queued"
+    }
+
+    pub fn opencode_pending_count(&self) -> usize {
+        if self.service_mode.is_none() {
+            return 0;
+        }
+        self.messages
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .filter(|m| {
+                        !m.delivered && m.withdrawn != Some(true) && m.unconfirmed != Some(true)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlotInfo {
+    pub pid: u32,
+    #[serde(default)]
+    pub job: String,
+}
+
+pub fn slot_is_stale(age_ms: u64, owner_alive: bool, job_status: &str) -> bool {
+    if age_ms > SLOT_STALE_MS {
+        return true;
+    }
+    if !owner_alive {
+        return true;
+    }
+    !job_status.is_empty() && job_status != "running" && job_status != "queued"
+}
+
+#[allow(dead_code)] // Used in Phase 1b job admission
+pub fn format_mem(bytes: u64) -> String {
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb < 1024.0 {
+        return format!("{} MB", mb.round() as u64);
+    }
+    let gb = mb / 1024.0;
+    let s = format!("{gb:.1}");
+    let trimmed = s.strip_suffix(".0").unwrap_or(&s);
+    format!("{trimmed} GB")
+}
+
+#[allow(dead_code)] // Used in Phase 1b job admission
+pub fn memory_wait(free_bytes: u64, min_free_mb: u64, active_jobs: usize) -> String {
+    if min_free_mb == 0 || active_jobs == 0 {
+        return String::new();
+    }
+    let need_bytes = min_free_mb.saturating_mul(1024 * 1024);
+    if free_bytes >= need_bytes {
+        return String::new();
+    }
+    format!(
+        "waiting for free memory ({} free, needs {})",
+        format_mem(free_bytes),
+        format_mem(need_bytes)
+    )
+}
+
+#[allow(dead_code)] // Used in Phase 1b job admission
+#[cfg(windows)]
+pub fn system_free_memory_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status.dwLength is initialized to the struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        status.ullAvailPhys
+    } else {
+        u64::MAX
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_free_memory_bytes() -> u64 {
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    u64::MAX
+}
+
+#[allow(dead_code)] // Used in Phase 1b job admission
+pub fn free_memory_bytes(test_free_mb: Option<&str>) -> u64 {
+    if let Some(raw) = test_free_mb.filter(|s| !s.is_empty()) {
+        let val = if raw.trim().parse::<f64>().is_ok() {
+            raw.trim().to_string()
+        } else {
+            match fs::read_to_string(raw) {
+                Ok(s) => s.trim().to_string(),
+                Err(_) => return system_free_memory_bytes(),
+            }
+        };
+        if let Ok(mb) = val.parse::<f64>() {
+            if mb.is_finite() && mb >= 0.0 {
+                return (mb * 1024.0 * 1024.0) as u64;
+            }
+        }
+    }
+    system_free_memory_bytes()
+}
+
+pub fn message_progress(s: &JobState) -> String {
+    let Some(msgs) = s.messages.as_ref().filter(|m| !m.is_empty()) else {
+        return String::new();
+    };
+    let delivered = msgs.iter().filter(|m| m.delivered).count();
+    let withdrawn = msgs.iter().filter(|m| m.withdrawn == Some(true)).count();
+    let unconfirmed = msgs.iter().filter(|m| m.unconfirmed == Some(true)).count();
+    let pending = msgs
+        .len()
+        .saturating_sub(delivered + withdrawn + unconfirmed);
+    let mut out = format!("messages: {delivered} delivered, {pending} pending");
+    if withdrawn > 0 {
+        out.push_str(&format!(", {withdrawn} withdrawn"));
+    }
+    if unconfirmed > 0 {
+        out.push_str(&format!(", {unconfirmed} unconfirmed"));
+    }
+    out
+}
+
+pub fn resume_line(reply: &str) -> &str {
+    reply
+        .lines()
+        .find(|line| line.starts_with("resume: "))
+        .unwrap_or("")
+}
+
+pub fn oc_session(s: &JobState) -> &str {
+    if !s.session.is_empty()
+        && !is_uuid(&s.session)
+        && !s.model.starts_with(&format!("{CLAUDE_PROVIDER}/"))
+    {
+        &s.session
+    } else {
+        ""
+    }
+}
+
+pub fn kill_pid_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        // Terminate the root and any descendant processes directly via Win32 APIs (instant,
+        // works inside sandboxes where taskkill.exe may hang or be unavailable).
+        terminate_windows_tree(pid);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+#[cfg(windows)]
+fn terminate_windows_tree(root_pid: u32) {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
+        },
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: Snapshot handle is checked and closed; dwSize is initialized.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    children
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push(entry.th32ProcessID);
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+    }
+    let mut queue = vec![root_pid];
+    let mut seen = HashSet::new();
+    seen.insert(root_pid);
+    let mut i = 0;
+    while i < queue.len() {
+        let p = queue[i];
+        i += 1;
+        if let Some(kids) = children.get(&p) {
+            for &kid in kids {
+                if seen.insert(kid) {
+                    queue.push(kid);
+                }
+            }
+        }
+    }
+    // Terminate children first, then root.
+    for &p in queue.iter().rev() {
+        // SAFETY: Handle is checked and closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, p);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+pub fn kill_job_tree(s: &JobState) -> bool {
+    let Some(pid) = s.child_pid.filter(|&p| p > 0) else {
+        return false;
+    };
+    let Some(birth) = s.child_birth.as_deref().filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    match matches(pid, birth) {
+        Ok(true) => {
+            kill_pid_tree(pid);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Shared state directory operations (interop with Node bridges).
+pub struct StateStore {
+    pub state_dir: PathBuf,
+    pub slot_dir: PathBuf,
+    pub instance_dir: PathBuf,
+    pub pid: u32,
+    pub instance: String,
+    pub delivered: HashSet<String>,
+    pub collected: HashSet<String>,
+    pub looked: HashMap<String, u64>,
+    pub held: HashMap<PathBuf, String>,
+}
+
+impl StateStore {
+    pub fn new(state_dir: PathBuf) -> Self {
+        let slot_dir = state_dir.join("slots");
+        let instance_dir = state_dir.join("instances");
+        let _ = fs::create_dir_all(&slot_dir);
+        let store = Self {
+            state_dir,
+            slot_dir,
+            instance_dir,
+            pid: std::process::id(),
+            instance: random_hex(8),
+            delivered: HashSet::new(),
+            collected: HashSet::new(),
+            looked: HashMap::new(),
+            held: HashMap::new(),
+        };
+        store.beat_instance();
+        store
+    }
+
+    pub fn instance_path(&self, pid: u32) -> PathBuf {
+        self.instance_dir.join(pid.to_string())
+    }
+
+    pub fn beat_instance(&self) {
+        let _ = fs::create_dir_all(&self.instance_dir);
+        let _ = fs::write(self.instance_path(self.pid), &self.instance);
+    }
+
+    pub fn cleanup_on_exit(&self) {
+        let _ = fs::remove_file(self.instance_path(self.pid));
+        for path in self.held.keys() {
+            if self.slot_info(path).is_some_and(|i| i.pid == self.pid) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn state_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join(format!("{id}.json"))
+    }
+
+    pub fn cancel_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join(format!("{id}.cancel"))
+    }
+
+    pub fn message_path(&self, id: &str, request_id: &str) -> PathBuf {
+        self.state_dir.join(format!("{id}.{request_id}.message"))
+    }
+
+    pub fn owner_alive(&self, s: &JobState, now: u64) -> bool {
+        if s.owner == self.pid {
+            return s
+                .instance
+                .as_deref()
+                .is_none_or(|inst| inst.is_empty() || inst == self.instance);
+        }
+        instance_alive(
+            &self.state_dir,
+            s.owner,
+            s.instance.as_deref(),
+            SLOT_STALE_MS,
+            now,
+        )
+    }
+
+    pub fn owner_gone(&self, s: &JobState, now: u64) -> bool {
+        if self.owner_alive(s, now) {
+            return false;
+        }
+        if s.owner == self.pid || !alive(s.owner) {
+            return true;
+        }
+        match fs::read_to_string(self.instance_path(s.owner)) {
+            Ok(token) => {
+                let expected = s.instance.as_deref().unwrap_or("");
+                !token.is_empty() && token != expected
+            }
+            Err(e) => e.kind() == ErrorKind::NotFound,
+        }
+    }
+
+    pub fn read_state(&self, id: &str) -> Option<JobState> {
+        if !is_valid_job_id(id) {
+            return None;
+        }
+        let raw = fs::read_to_string(self.state_path(id)).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        if !val.is_object() || val.get("status").and_then(Value::as_str).is_none() {
+            return None;
+        }
+        serde_json::from_value(val).ok()
+    }
+
+    pub fn save_state(&self, state: &JobState) -> bool {
+        let target = self.state_path(&state.id);
+        let tmp = PathBuf::from(format!("{}.{}.tmp", target.display(), self.pid));
+        let Ok(payload) = serde_json::to_vec(state) else {
+            return false;
+        };
+        for attempt in 0..2 {
+            if let Err(e) = fs::write(&tmp, &payload) {
+                if e.kind() == ErrorKind::NotFound && attempt == 0 {
+                    let _ = fs::create_dir_all(&self.state_dir);
+                    continue;
+                }
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+            match rename_with_retry(&tmp, &target) {
+                Ok(()) => return true,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp);
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn full_id(&self, id: &str) -> String {
+        if !is_short_job_id(id) || self.state_path(id).exists() {
+            return id.to_string();
+        }
+        let prefix = format!("{id}-");
+        let mut found: HashSet<String> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(&self.state_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                if s.starts_with(&prefix) && s.ends_with(".json") {
+                    let stem = &s[..s.len() - 5];
+                    if is_valid_job_id(stem) {
+                        found.insert(stem.to_string());
+                    }
+                }
+            }
+        }
+        if found.len() == 1 {
+            found.into_iter().next().unwrap_or_else(|| id.to_string())
+        } else {
+            id.to_string()
+        }
+    }
+
+    pub fn ask_cancel(&self, id: &str) -> bool {
+        fs::write(self.cancel_path(id), self.pid.to_string()).is_ok()
+    }
+
+    /// Reconciles a foreign job's state file (marking ownerGone pending jobs as "lost"
+    /// and expiring lost records older than `LOST_KEEP_MS`).
+    pub fn shared_state(&self, id: &str, now: u64) -> Option<JobState> {
+        let s = self.read_state(id)?;
+        if (!s.is_pending() && s.status != "lost") || !self.owner_gone(&s, now) {
+            return Some(s);
+        }
+        let path = self.state_path(id);
+        let mtime = match fs::metadata(&path) {
+            Ok(m) => m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(now),
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(_) => return Some(s),
+        };
+        // Re-read in case owner finished or another bridge already reconciled.
+        let mut s = self.read_state(id)?;
+        if (!s.is_pending() && s.status != "lost") || !self.owner_gone(&s, now) {
+            return Some(s);
+        }
+        let pending = s.is_pending();
+        let updated = if pending {
+            mtime
+        } else {
+            s.finished.unwrap_or(mtime)
+        };
+        if pending {
+            s.id = id.to_string();
+            s.status = "lost".into();
+            s.ok = false;
+            s.finished = Some(updated);
+            let files_str = if s.files.is_empty() {
+                "(none reported)".to_string()
+            } else {
+                s.files.join(", ")
+            };
+            s.reply = [
+                "status: lost (the bridge that ran it exited)".to_string(),
+                format!(
+                    "session: {}",
+                    if s.session.is_empty() {
+                        "(none)"
+                    } else {
+                        &s.session
+                    }
+                ),
+                format!(
+                    "last tool: {}",
+                    if s.last_tool.is_empty() {
+                        "(none)"
+                    } else {
+                        &s.last_tool
+                    }
+                ),
+                format!("files edited: {files_str}"),
+                format!("log: {}", s.log),
+            ]
+            .join("\n");
+        }
+        if now.saturating_sub(updated) >= LOST_KEEP_MS && s.opencode_pending_count() == 0 {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        if pending {
+            self.save_state(&s);
+        }
+        Some(s)
+    }
+
+    pub fn current(&self, id: &str) -> Option<JobState> {
+        self.shared_state(id, now_ms())
+    }
+
+    pub fn shared_states(&self, now: u64) -> Vec<JobState> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(f) = name.to_str() else {
+                continue;
+            };
+            let Some(id) = f.strip_suffix(".json") else {
+                continue;
+            };
+            if !is_valid_job_id(id) {
+                continue;
+            }
+            if let Some(s) = self.shared_state(id, now) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub fn pending_states(&self, shared: &[JobState]) -> Vec<JobState> {
+        let mut list: Vec<JobState> = shared.iter().filter(|s| s.is_pending()).cloned().collect();
+        list.sort_by_key(|s| s.started);
+        list
+    }
+
+    pub fn sweep_lost(&self) {
+        let _ = self.shared_states(now_ms());
+    }
+
+    pub fn prune_files(&self, keep_days: f64, now: u64) -> usize {
+        if keep_days.is_nan() || keep_days <= 0.0 {
+            return 0;
+        }
+        let mut n = 0;
+        let seen = self.state_dir.join("clients.jsonl");
+        if fs::metadata(&seen).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = fs::remove_file(&seen);
+        }
+        let max_age_ms = (keep_days * 24.0 * 60.0 * 60.0 * 1000.0) as u64;
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(f) = name.to_str() else {
+                continue;
+            };
+            let id = f
+                .strip_suffix(".json")
+                .or_else(|| f.strip_suffix(".jsonl"))
+                .or_else(|| f.strip_suffix(".cancel"));
+            let Some(id) = id else {
+                continue;
+            };
+            if !is_valid_job_id(id) {
+                continue;
+            }
+            let p = self.state_dir.join(f);
+            let mtime = mtime_ms(&p);
+            if mtime > 0 && now.saturating_sub(mtime) > max_age_ms {
+                if let Some(s) = self.read_state(id) {
+                    if !self.owner_gone(&s, now)
+                        || s.is_pending()
+                        || s.status == "lost"
+                        || s.opencode_pending_count() > 0
+                    {
+                        continue;
+                    }
+                }
+                if fs::remove_file(&p).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Ports `server.mjs:pruneCodexTemps`.
+    pub fn prune_codex_temps(&self, keep_days: f64, now: u64) {
+        if keep_days.is_nan() || keep_days <= 0.0 {
+            return;
+        }
+        let Ok(state_real) = fs::canonicalize(&self.state_dir) else {
+            return;
+        };
+        let parent = state_real.join("codex-tmp");
+        let codex_tmp = self.state_dir.join("codex-tmp");
+        if fs::canonicalize(&codex_tmp).ok().as_ref() != Some(&parent) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&parent) else {
+            return;
+        };
+        let max_age_ms = (keep_days * 24.0 * 60.0 * 60.0 * 1000.0) as u64;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let Some((id, tail)) = s.rsplit_once('-') else {
+                continue;
+            };
+            if tail.len() != 6 || !tail.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if !is_valid_job_id(id) {
+                continue;
+            }
+            let path = parent.join(s);
+            let mtime = mtime_ms(&path);
+            if mtime == 0 || now.saturating_sub(mtime) <= max_age_ms {
+                continue;
+            }
+            if let Some(st) = self.read_state(id) {
+                let child_alive = st
+                    .child_pid
+                    .zip(st.child_birth.as_deref())
+                    .is_some_and(|(p, b)| matches(p, b).unwrap_or(true));
+                if st.is_pending() || child_alive {
+                    continue;
+                }
+            }
+            if fs::canonicalize(&path)
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .as_ref()
+                == Some(&parent)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    pub fn prune_message_requests(&self, now: u64) {
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(f) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = f.strip_suffix(".message") else {
+                continue;
+            };
+            let Some((id, req)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            if !is_valid_job_id(id) || !is_uuid(req) {
+                continue;
+            }
+            let p = self.state_dir.join(f);
+            let mtime = mtime_ms(&p);
+            if mtime > 0 && now.saturating_sub(mtime) > MESSAGE_RELAY_MS * 2 {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    pub fn previous_session(&self, session: &str) -> Option<JobState> {
+        let mut best: Option<JobState> = None;
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return None;
+        };
+        let needle = serde_json::to_string(session).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(f) = name.to_str() else {
+                continue;
+            };
+            let Some(id) = f.strip_suffix(".json") else {
+                continue;
+            };
+            if !is_valid_job_id(id) {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(self.state_dir.join(f)) else {
+                continue;
+            };
+            if !raw.contains(&needle) {
+                continue;
+            }
+            let Ok(s) = serde_json::from_str::<JobState>(&raw) else {
+                continue;
+            };
+            if s.session == session
+                && s.status != "queued"
+                && (s.running.is_some() || s.service_mode.is_some() || s.magic_context.is_some())
+                && best.as_ref().is_none_or(|b| s.started > b.started)
+            {
+                best = Some(s);
+            }
+        }
+        best
+    }
+
+    pub fn session_runner(&self, session: &str) -> Option<WorkerRuns> {
+        let prev = self.previous_session(session)?;
+        if prev.model.is_empty() {
+            None
+        } else {
+            Some(runner_from_model(&prev.model))
+        }
+    }
+
+    // ---- Slot files ----
+
+    pub fn slot_info(&self, path: &Path) -> Option<SlotInfo> {
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn slot_stale(&self, path: &Path, now: u64) -> bool {
+        let Some(info) = self.slot_info(path) else {
+            return false;
+        };
+        let mtime = mtime_ms(path);
+        if mtime == 0 {
+            return false;
+        }
+        let age_ms = now.saturating_sub(mtime);
+        let state = if info.job.is_empty() {
+            None
+        } else {
+            self.read_state(&info.job)
+        };
+        let owner_still_there = match &state {
+            Some(s) => !self.owner_gone(s, now),
+            None => alive(info.pid),
+        };
+        let status = state.as_ref().map(|s| s.status.as_str()).unwrap_or("");
+        slot_is_stale(age_ms, owner_still_there, status)
+    }
+
+    pub fn free_slots(&self, job_id: &str) -> usize {
+        let mut n = 0;
+        let now = now_ms();
+        let Ok(entries) = fs::read_dir(&self.slot_dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if self.slot_info(&p).is_some_and(|i| i.job == job_id)
+                && !self.held.contains_key(&p)
+                && self.slot_stale(&p, now)
+                && fs::remove_file(&p).is_ok()
+            {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn holders(&self, pool: &str, now: u64) -> Vec<String> {
+        let prefix = format!("{pool}.");
+        let Ok(entries) = fs::read_dir(&self.slot_dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(f) = name.to_str() else {
+                continue;
+            };
+            if !f.starts_with(&prefix) {
+                continue;
+            }
+            let p = entry.path();
+            let Some(info) = self.slot_info(&p) else {
+                continue;
+            };
+            if self.slot_stale(&p, now) {
+                continue;
+            }
+            let st = if info.job.is_empty() {
+                None
+            } else {
+                self.read_state(&info.job)
+            };
+            let age = st
+                .as_ref()
+                .filter(|s| s.started > 0)
+                .map(|s| {
+                    format!(
+                        " {}s",
+                        (now.saturating_sub(s.started) as f64 / 1000.0).round() as u64
+                    )
+                })
+                .unwrap_or_default();
+            let job_label = if info.job.is_empty() {
+                "unknown job"
+            } else {
+                &info.job
+            };
+            let status_label = st.as_ref().map(|s| s.status.as_str()).unwrap_or("no state");
+            out.push(format!("{job_label} ({status_label}{age})"));
+        }
+        out
+    }
+
+    pub fn wait_reason(&self, cfg: &Config, pool: &str, now: u64) -> String {
+        let who = self.holders(pool, now);
+        if who.is_empty() {
+            return format!("waiting for a place on {}", pool_name(cfg, pool));
+        }
+        let where_str = if pool == "all" {
+            "jobs already running on this machine"
+        } else {
+            "job(s) already on this local model"
+        };
+        format!(
+            "waiting: {} {where_str}: {}. `cancel` on one of these ids frees its place",
+            who.len(),
+            who.join(", ")
+        )
+    }
+
+    pub fn pool_lines(&self, cfg: &Config, now: u64) -> Vec<String> {
+        let mut order: Vec<String> = vec!["all".into()];
+        let mut pools: HashMap<String, (Vec<String>, usize)> = HashMap::new();
+        pools.insert("all".into(), (Vec::new(), 0));
+        if let Ok(entries) = fs::read_dir(&self.slot_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(f) = name.to_str() else {
+                    continue;
+                };
+                let p = entry.path();
+                let Some(info) = self.slot_info(&p) else {
+                    continue;
+                };
+                let pool = match f.rsplit_once('.') {
+                    Some((head, tail))
+                        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        head.to_string()
+                    }
+                    _ => f.to_string(),
+                };
+                if !pools.contains_key(&pool) {
+                    order.push(pool.clone());
+                    pools.insert(pool.clone(), (Vec::new(), 0));
+                }
+                let entry_slot = pools.get_mut(&pool).expect("inserted");
+                if self.slot_stale(&p, now) {
+                    entry_slot.1 += 1;
+                } else {
+                    entry_slot.0.push(if info.job.is_empty() {
+                        "unknown job".into()
+                    } else {
+                        info.job
+                    });
+                }
+            }
+        }
+        order
+            .into_iter()
+            .map(|pool| {
+                let (live, stale) = &pools[&pool];
+                let held_by = if live.is_empty() {
+                    String::new()
+                } else {
+                    format!(" by {}", live.join(", "))
+                };
+                let stale_note = if *stale > 0 {
+                    format!(" (+{stale} stale, freed on the next take)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}: {}/{} places held{held_by}{stale_note}",
+                    pool_name(cfg, &pool),
+                    live.len(),
+                    pool_size(cfg, &pool)
+                )
+            })
+            .collect()
+    }
+
+    pub fn progress(&self, cfg: &Config, s: &JobState, now: u64) -> String {
+        let since = if s.status == "queued" {
+            let detail = if let Some(wm) = s.wait_memory.as_deref().filter(|v| !v.is_empty()) {
+                format!(" ({wm})")
+            } else if let Some(wp) = s.wait_pool.as_deref().filter(|v| !v.is_empty()) {
+                format!(" ({})", self.wait_reason(cfg, wp, now))
+            } else {
+                String::new()
+            };
+            format!("queued{detail}")
+        } else {
+            let base = s.running.unwrap_or(s.started);
+            format!(
+                "running {}s",
+                ((now as i64 - base as i64) as f64 / 1000.0).round() as i64
+            )
+        };
+        let quiet = s
+            .last_event
+            .filter(|&t| t > 0)
+            .map(|t| {
+                format!(
+                    ", last output {}s ago",
+                    ((now as i64 - t as i64) as f64 / 1000.0).round() as i64
+                )
+            })
+            .unwrap_or_default();
+        let tool = if s.last_tool.is_empty() {
+            String::new()
+        } else {
+            format!(", last tool {}", s.last_tool)
+        };
+        let flight = s
+            .in_flight
+            .as_ref()
+            .map(|f| {
+                format!(
+                    ", in flight: {} for {}",
+                    f.label,
+                    secs(now as i64 - f.since as i64)
+                )
+            })
+            .unwrap_or_default();
+        let files = if s.files.is_empty() {
+            String::new()
+        } else {
+            format!(", {} file(s) edited", s.files.len())
+        };
+        let retry = s
+            .retry
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(", provider retrying ({r})"))
+            .unwrap_or_default();
+        let mut notes = String::new();
+        for text in [&s.note, &s.profile_note] {
+            if let Some(t) = text.as_deref().filter(|v| !v.is_empty()) {
+                notes.push_str(&format!(", NOTE: {t}"));
+            }
+        }
+        let msgs = message_progress(s);
+        let msgs_part = if msgs.is_empty() {
+            String::new()
+        } else {
+            format!(", {msgs}")
+        };
+        let tool_idle = s.tool_idle_ms.unwrap_or(s.idle_ms);
+        format!(
+            "{} still {since}{quiet}{tool}{flight}{files}{retry}{notes}{msgs_part} (limit {}s, idle {}s, {}s with a tool in flight)",
+            s.id,
+            js_num(s.timeout_ms as f64 / 1000.0),
+            js_num(s.idle_ms as f64 / 1000.0),
+            js_num(tool_idle as f64 / 1000.0)
+        )
+    }
+
+    pub fn progress_short(&self, s: &JobState, now: u64) -> String {
+        let head = if s.status == "queued" {
+            let wm = s
+                .wait_memory
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(", {v}"))
+                .unwrap_or_default();
+            format!("queued{wm}")
+        } else {
+            format!(
+                "running {}",
+                secs(now as i64 - s.running.unwrap_or(s.started) as i64)
+            )
+        };
+        let msgs = message_progress(s);
+        let msgs_part = if msgs.is_empty() {
+            String::new()
+        } else {
+            format!(", {msgs}")
+        };
+        let work = if let Some(ref f) = s.in_flight {
+            format!(", {}", f.label)
+        } else if !s.last_tool.is_empty() {
+            format!(", last tool {}", s.last_tool)
+        } else {
+            String::new()
+        };
+        let files = if s.files.is_empty() {
+            String::new()
+        } else {
+            format!(", {} file(s) edited", s.files.len())
+        };
+        let pnote = s
+            .profile_note
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(", {v}"))
+            .unwrap_or_default();
+        format!("{} {head}{msgs_part}{work}{files}{pnote}", s.id)
+    }
+
+    pub fn progress_one(&self, cfg: &Config, s: &JobState, now: u64) -> String {
+        format!("{}. {NO_NOTICE}", self.progress(cfg, s, now))
+    }
+
+    /// Writes a message relay request file atomically for a foreign job.
+    pub fn write_message_relay(
+        &self,
+        s: &JobState,
+        request_id: &str,
+        text: &str,
+        deadline: u64,
+    ) -> bool {
+        let file = self.message_path(&s.id, request_id);
+        let tmp = PathBuf::from(format!("{}.{}.tmp", file.display(), random_uuid()));
+        let payload = serde_json::json!({
+            "instance": s.instance.as_deref().unwrap_or(""),
+            "deadline": deadline,
+            "text": text,
+        })
+        .to_string()
+            + "\n";
+        if fs::write(&tmp, payload).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if rename_with_retry(&tmp, &file).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    pub fn read_message_reply(&self, id: &str, request_id: &str) -> Option<(String, bool)> {
+        let raw = fs::read_to_string(self.message_path(id, request_id)).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let arr = val.get("reply")?.as_array()?;
+        let text = arr.first()?.as_str()?.to_string();
+        let is_err = arr.get(1).and_then(Value::as_bool).unwrap_or(false);
+        Some((text, is_err))
+    }
+}
+
+pub fn instance_alive(
+    state_dir: &Path,
+    owner: u32,
+    instance: Option<&str>,
+    stale_ms: u64,
+    now: u64,
+) -> bool {
+    if !alive(owner) {
+        return false;
+    }
+    let Some(expected) = instance.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let p = state_dir.join("instances").join(owner.to_string());
+    let Ok(token) = fs::read_to_string(&p) else {
+        return false;
+    };
+    if token != expected {
+        return false;
+    }
+    let mtime = mtime_ms(&p);
+    mtime > 0 && now.saturating_sub(mtime) <= stale_ms
+}
+
+pub fn pool_name(cfg: &Config, pool: &str) -> String {
+    if pool == "all" {
+        return "the machine".into();
+    }
+    let found = cfg
+        .all_models()
+        .into_iter()
+        .find(|m| m.local && local_pool(&m.model_ref) == pool)
+        .map(|m| m.model_ref);
+    format!("local model {}", found.as_deref().unwrap_or(pool))
+}
+
+pub fn pool_size(cfg: &Config, pool: &str) -> usize {
+    if pool == "all" {
+        cfg.max_concurrent
+    } else {
+        cfg.local_concurrent
+    }
+}
+
+/// Ports `server.mjs:listLine` exactly.
+pub fn list_line(cfg: &Config, s: &JobState, queued: &[&JobState], now: u64) -> String {
+    let base_model = if s.model.is_empty() {
+        "model?"
+    } else {
+        &s.model
+    };
+    let model = match s.effort.as_deref().filter(|e| !e.is_empty()) {
+        Some(eff) => format!("{base_model} {eff}"),
+        None => base_model.to_string(),
+    };
+    if s.status == "lost" {
+        return format!("{} lost · {model} · owner pid {}", s.id, s.owner);
+    }
+    let owner = format!("owner pid {} alive", s.owner);
+    let head = format!(
+        "{} {} · {model} · {owner} · started {}",
+        s.id,
+        s.status,
+        clock_local(s.started)
+    );
+    if s.status == "queued" {
+        let q_secs = secs(now as i64 - s.started as i64);
+        if let Some(pn) = s.profile_note.as_deref().filter(|v| !v.is_empty()) {
+            return format!("{head} · queued {q_secs} · {pn}");
+        }
+        if let Some(wm) = s.wait_memory.as_deref().filter(|v| !v.is_empty()) {
+            return format!("{head} · queued {q_secs} · {wm}");
+        }
+        let Some(wp) = s.wait_pool.as_deref().filter(|v| !v.is_empty()) else {
+            return format!("{head} · queued {q_secs}, about to start");
+        };
+        let peers: Vec<&&JobState> = queued
+            .iter()
+            .filter(|q| q.wait_pool.as_deref() == Some(wp))
+            .collect();
+        let rank = peers
+            .iter()
+            .position(|q| q.id == s.id)
+            .map(|i| i as i64 + 1)
+            .unwrap_or(0);
+        return format!(
+            "{head} · queued {q_secs}, place {rank}/{} waiting for {}",
+            peers.len(),
+            pool_name(cfg, wp)
+        );
+    }
+    let run_secs = secs(now as i64 - s.running.unwrap_or(s.started) as i64);
+    let last_tool = if s.last_tool.is_empty() {
+        "(none)"
+    } else {
+        &s.last_tool
+    };
+    let last_out = secs(now as i64 - s.last_event.unwrap_or(s.started) as i64);
+    let flight = s
+        .in_flight
+        .as_ref()
+        .map(|f| {
+            format!(
+                " · in flight: {} for {}",
+                f.label,
+                secs(now as i64 - f.since as i64)
+            )
+        })
+        .unwrap_or_default();
+    let session = if s.session.is_empty() {
+        String::new()
+    } else {
+        format!(" · session {}", s.session)
+    };
+    let pnote = s
+        .profile_note
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" · {v}"))
+        .unwrap_or_default();
+    let msgs = message_progress(s);
+    let msgs_part = if msgs.is_empty() {
+        String::new()
+    } else {
+        format!(" · {msgs}")
+    };
+    format!(
+        "{head} · running {run_secs} · last tool {last_tool} · last output {last_out} ago{flight}{session}{pnote}{msgs_part}"
+    )
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for n in 0..80u64 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::WouldBlock
+                ) || e.raw_os_error() == Some(32)
+                    || e.raw_os_error() == Some(5) =>
+            {
+                thread::sleep(Duration::from_millis((2 + n).min(25)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    fs::rename(src, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(id: &str, status: &str) -> JobState {
+        JobState {
+            id: id.into(),
+            owner: 1234,
+            instance: Some("0123456789abcdef".into()),
+            status: status.into(),
+            started: 1_700_000_000_000,
+            running: Some(1_700_000_005_000),
+            finished: None,
+            last_event: Some(1_700_000_010_000),
+            directory: ".".into(),
+            session: String::new(),
+            timeout_ms: 3_600_000,
+            idle_ms: 1_200_000,
+            tool_idle_ms: Some(2_700_000),
+            last_tool: String::new(),
+            files: Vec::new(),
+            reply: String::new(),
+            ok: false,
+            log: "job.jsonl".into(),
+            label: None,
+            worker: None,
+            model: "antigravity/gemini-4-hydrogen".into(),
+            effort: None,
+            wait_pool: None,
+            wait_memory: None,
+            child_pid: None,
+            child_birth: None,
+            in_flight: None,
+            retry: None,
+            note: None,
+            profile_note: None,
+            service_mode: None,
+            magic_context: None,
+            message_relay: None,
+            messages: None,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn label_slug_matches_node_tests() {
+        assert_eq!(label_slug("Card fixes"), "card-fixes");
+        assert_eq!(label_slug("  --Öğe düzeltme: #2!  "), "oge-duzeltme-2");
+        assert_eq!(label_slug(&format!("{} y", "x".repeat(40))), "x".repeat(32));
+        assert_eq!(
+            label_slug(&format!("{} b c", "a".repeat(31))),
+            "a".repeat(31)
+        );
+        for none in ["", "   ", "!!!"] {
+            assert_eq!(label_slug(none), "");
+        }
+    }
+
+    #[test]
+    fn slot_is_stale_matches_node_tests() {
+        assert!(!slot_is_stale(1000, true, "running"));
+        assert!(!slot_is_stale(1000, true, "queued"));
+        assert!(!slot_is_stale(1000, true, ""));
+        assert!(slot_is_stale(31000, true, "running"));
+        assert!(slot_is_stale(1000, false, "running"));
+        for status in ["done", "failed", "timeout", "cancelled", "lost"] {
+            assert!(slot_is_stale(1000, true, status));
+        }
+    }
+
+    #[test]
+    fn list_line_formats_running_queued_wait_memory_and_lost() {
+        let cfg = Config::from_env();
+        let now = 1_700_000_020_000;
+
+        let mut running = sample_job("job_a_1", "running");
+        running.effort = Some("medium".into());
+        let line = list_line(&cfg, &running, &[], now);
+        assert!(
+            line.starts_with("job_a_1 running · antigravity/gemini-4-hydrogen medium · owner pid 1234 alive · started "),
+            "got: {line}"
+        );
+        assert!(line.contains(" · running 15s · last tool (none) · last output 10s ago"));
+
+        let mut q1 = sample_job("job_a_2", "queued");
+        q1.wait_pool = Some("all".into());
+        let mut q2 = sample_job("job_a_3", "queued");
+        q2.wait_pool = Some("all".into());
+        let qline = list_line(&cfg, &q2, &[&q1, &q2], now);
+        assert!(
+            qline.ends_with(" · queued 20s, place 2/2 waiting for the machine"),
+            "got: {qline}"
+        );
+
+        let mut qmem = sample_job("job_a_4", "queued");
+        qmem.wait_memory = Some("waiting for free memory (512 MB free, needs 2 GB)".into());
+        let mline = list_line(&cfg, &qmem, &[&qmem], now);
+        assert!(
+            mline.ends_with(" · queued 20s · waiting for free memory (512 MB free, needs 2 GB)"),
+            "got: {mline}"
+        );
+
+        let mut lost = sample_job("job_a_5", "lost");
+        lost.effort = Some("high".into());
+        assert_eq!(
+            list_line(&cfg, &lost, &[], now),
+            "job_a_5 lost · antigravity/gemini-4-hydrogen high · owner pid 1234"
+        );
+    }
+
+    #[test]
+    fn memory_wait_formats_mb_and_gb() {
+        assert_eq!(memory_wait(512 * 1024 * 1024, 2048, 0), "");
+        assert_eq!(memory_wait(512 * 1024 * 1024, 0, 2), "");
+        assert_eq!(memory_wait(2048 * 1024 * 1024, 2048, 2), "");
+        assert_eq!(
+            memory_wait(512 * 1024 * 1024, 2048, 1),
+            "waiting for free memory (512 MB free, needs 2 GB)"
+        );
+        assert_eq!(
+            memory_wait(1536 * 1024 * 1024, 2048, 1),
+            "waiting for free memory (1.5 GB free, needs 2 GB)"
+        );
+    }
+
+    #[test]
+    fn lost_job_reconciliation_persists_lost_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().to_path_buf());
+        let mut job = sample_job("job_dead_1", "running");
+        job.owner = 999_999_999; // non-existent PID
+        job.instance = Some("deadbeefdeadbeef".into());
+        assert!(store.save_state(&job));
+
+        let reconciled = store.shared_state("job_dead_1", now_ms()).unwrap();
+        assert_eq!(reconciled.status, "lost");
+        assert!(!reconciled.ok);
+        assert!(reconciled
+            .reply
+            .contains("status: lost (the bridge that ran it exited)"));
+
+        // Persisted on disk
+        let reread = store.read_state("job_dead_1").unwrap();
+        assert_eq!(reread.status, "lost");
+    }
+}

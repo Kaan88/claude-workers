@@ -1,0 +1,164 @@
+mod config;
+mod mcp;
+mod state;
+
+use config::{mtime_ms, Config, MIN_MS, SLOT_BEAT_MS};
+use mcp::{handle_message, ServerState};
+use serde_json::{json, Value};
+use state::now_ms;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, Mutex, Notify},
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cfg = Config::from_env();
+    let watch_paths = [
+        cfg.workers_file.clone(),
+        cfg.legacy_workers_file.clone(),
+        cfg.quota_file.clone(),
+    ];
+    let keep_days = cfg.keep_days;
+    let state = Arc::new(Mutex::new(ServerState::new(cfg)));
+    let shutdown_notify = Arc::new(Notify::new());
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    // Single stdout writer task so JSON-RPC frames never interleave.
+    let writer_shutdown = shutdown_notify.clone();
+    tokio::spawn(async move {
+        let mut stdout = io::stdout();
+        while let Some(mut line) = rx.recv().await {
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                writer_shutdown.notify_one();
+                break;
+            }
+        }
+    });
+
+    // Instance heartbeat every SLOT_BEAT_MS (5s).
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(SLOT_BEAT_MS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let guard = st.lock().await;
+                guard.store.beat_instance();
+            }
+        });
+    }
+
+    // Startup lost-job sweep and file prune after 5s.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let guard = st.lock().await;
+            let now = now_ms();
+            guard.store.sweep_lost();
+            guard.store.prune_files(keep_days, now);
+            guard.store.prune_codex_temps(keep_days, now);
+        });
+    }
+
+    // Minute timer: lost-job sweep and stale message-relay cleanup.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(MIN_MS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let guard = st.lock().await;
+                guard.store.sweep_lost();
+                guard.store.prune_message_requests(now_ms());
+            }
+        });
+    }
+
+    // Poll workers.json, legacy workers file, and quota.json every 3s for list_changed.
+    {
+        let st = state.clone();
+        let tx_watch = tx.clone();
+        tokio::spawn(async move {
+            let mut mtimes = [
+                mtime_ms(&watch_paths[0]),
+                mtime_ms(&watch_paths[1]),
+                mtime_ms(&watch_paths[2]),
+            ];
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let mut changed = false;
+                for (i, p) in watch_paths.iter().enumerate() {
+                    let cur = mtime_ms(p);
+                    if cur != mtimes[i] {
+                        mtimes[i] = cur;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let ready = st.lock().await.client_ready;
+                    if ready {
+                        let _ = tx_watch.send(
+                            json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // Stdin reader task.
+    let reader_shutdown = shutdown_notify.clone();
+    let reader_state = state.clone();
+    let reader_tx = tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(io::stdin()).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("bad message: {e}");
+                            continue;
+                        }
+                    };
+                    let st = reader_state.clone();
+                    let out = reader_tx.clone();
+                    tokio::spawn(async move {
+                        handle_message(msg, st, out).await;
+                    });
+                }
+                Ok(None) | Err(_) => {
+                    reader_shutdown.notify_one();
+                    break;
+                }
+            }
+        }
+    });
+
+    // Wait for stdin EOF, stdout error, or Ctrl+C / termination signal.
+    tokio::select! {
+        _ = shutdown_notify.notified() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+
+    {
+        let guard = state.lock().await;
+        guard.store.cleanup_on_exit();
+    }
+    std::process::exit(0);
+}

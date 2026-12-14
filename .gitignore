@@ -2,6 +2,7 @@
 node_modules/
 
 /desktop/target/
+/bridge/target/
 /crates/workers-core/target/
 /crates/workers-core/Cargo.lock
 /dist/
