@@ -1273,8 +1273,21 @@ await test("Antigravity ignores expired usage and honors a disabled or custom re
 
 await test("Codex's events are read: the wrapped command, the last message as the reply, a notice is no error", () => {
   assert.equal(bridge.codexCommand('"C:\\\\Users\\\\me\\\\pwsh.exe" -Command \'git status\''), "git status");
+  assert.equal(bridge.codexCommand('"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -NoProfile -Command "git status"'), "git status");
   assert.equal(bridge.codexCommand('bash -lc "npm test"'), "npm test");
+  assert.equal(bridge.codexCommand('bash -lc "ls -la"'), "ls -la");
   assert.equal(bridge.codexCommand("cargo build"), "cargo build");
+  assert.equal(bridge.codexCommand("pwsh -Command 'a' ; 'b'"), "'a' ; 'b'");
+  assert.equal(bridge.codexCommand('bash -lc "a" ; "b"'), '"a" ; "b"');
+  assert.equal(bridge.codexCommand("pwsh -Command 'echo ''x'''"), "echo 'x'");
+  assert.equal(bridge.codexCommand("bash -lc 'echo ''x'''"), "'echo ''x'''");
+  assert.equal(bridge.codexCommand('bash -lc "echo \\"x\\""'), 'echo "x"');
+  assert.equal(bridge.codexCommand('pwsh -Command "echo `"x`""'), 'echo "x"');
+  assert.equal(bridge.codexCommand('pwsh -Command "echo ""x"""'), 'echo "x"');
+  assert.equal(bridge.codexCommand("bash -x script.sh"), "bash -x script.sh");
+  assert.equal(bridge.codexCommand("pwsh -NoProfile -File build.ps1"), "pwsh -NoProfile -File build.ps1");
+  assert.equal(bridge.codexCommand('cmd /c "echo hi"'), "echo hi");
+  assert.equal(bridge.codexCommand('cmd /c "a" & "b"'), '"a" & "b"');
   const job = { state: { session: "", files: [], lastTool: "", retry: "" } };
   const acc = { texts: [], errors: [], cost: 0, reasoning: 0, tools: 0, flights: new Map() };
   const take = (ev) => bridge.absorbCodex(job, acc, ev);

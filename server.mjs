@@ -148,8 +148,60 @@ const codexModel = (ref) => {
 const codexRef = (w) => `${CODEX_PROVIDER}/${w.model || "default"}`;
 // Codex runs each shell command through a wrapper (`"…\pwsh.exe" -Command '…'`, `bash -lc "…"`): the command inside.
 export function codexCommand(command) {
-  const m = /^(?:"[^"]*[\\/]|[^"\s]*[\\/]|"?)(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"?\s+(?:[-/]\w+\s+)+(['"]?)([\s\S]*)\1$/i.exec(String(command || "").trim());
-  return m ? m[2] : String(command || "");
+  const original = String(command || "");
+  const trimmed = original.trim();
+  const head = /^(?:"(?:[^"]*[\\/])?(pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?"|(?:[^"\s]*[\\/])?(pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?)\s+([\s\S]+)$/i.exec(trimmed);
+  if (!head) return original;
+  const shell = (head[1] || head[2]).toLowerCase();
+  const isPs = shell === "pwsh" || shell === "powershell";
+  const isCmd = shell === "cmd";
+  const flagRe = isPs ? /^(?:-\w+\s+)*-(?:command|c)\s+([\s\S]+)$/i
+    : isCmd ? /^(?:\/[a-z]\s+)*\/c\s+([\s\S]+)$/i
+      : /^(?:--?[a-zA-Z0-9-]+\s+)*-[a-z]*c\s+([\s\S]+)$/;
+  const afterFlag = flagRe.exec(head[3]);
+  if (!afterFlag) return original;
+  const rest = afterFlag[1];
+  if (rest[0] === "'" && !isCmd) {
+    let out = "", i = 1;
+    while (i < rest.length) {
+      if (rest[i] === "'") {
+        if (isPs && rest[i + 1] === "'") {
+          out += "'";
+          i += 2;
+          continue;
+        }
+        return i === rest.length - 1 ? out : rest;
+      }
+      out += rest[i++];
+    }
+    return rest;
+  }
+  if (rest[0] === '"') {
+    let out = "", i = 1;
+    while (i < rest.length) {
+      if (isPs && rest[i] === "`" && i + 1 < rest.length && (rest[i + 1] === '"' || rest[i + 1] === "`" || rest[i + 1] === "$")) {
+        out += rest[i + 1];
+        i += 2;
+        continue;
+      }
+      if (!isPs && !isCmd && rest[i] === "\\" && i + 1 < rest.length && (rest[i + 1] === '"' || rest[i + 1] === "\\" || rest[i + 1] === "$" || rest[i + 1] === "`")) {
+        out += rest[i + 1];
+        i += 2;
+        continue;
+      }
+      if (rest[i] === '"') {
+        if (isPs && rest[i + 1] === '"') {
+          out += '"';
+          i += 2;
+          continue;
+        }
+        return i === rest.length - 1 ? out : rest;
+      }
+      out += rest[i++];
+    }
+    return rest;
+  }
+  return rest;
 }
 // The images a Codex session generated since `since`: Codex saves them under its home, by session.
 export function codexImages(session, since = 0, home = codexHome()) {

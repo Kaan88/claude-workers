@@ -56,6 +56,3 @@ What is left:
   an in-session subagent would not. On hold while the `cc-*` workers are off (anthropics/claude-code#97074).
 - **One bridge for all sessions.** Each Claude Code tab starts its own bridge (about 325 MB together); share one
   over a named pipe. Also A/B `BUN_OPTIONS=--smol` on one job.
-- **`codexCommand` misreads some commands** (only the label shown for a Codex shell step):
-  `pwsh -Command 'a' ; 'b'` gives `a' ; 'b`, doubled `''` inside single quotes are not undone, and
-  `bash -x script.sh` gives `script.sh` alone. Switch fixed its own copy on 2026-12-07.
