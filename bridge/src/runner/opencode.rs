@@ -1250,7 +1250,21 @@ pub async fn run_opencode(
                 None => {
                     let svc_opt = lease.as_ref().map(|l| l.svc.as_ref());
                     let helper_lease = match lease.as_ref() {
-                        Some(l) if l.svc.is_none() => l.fork_private_child().ok(),
+                        Some(l) if l.svc.is_none() => match l.fork_private_child() {
+                            Ok(child) => Some(child),
+                            Err(e) => {
+                                release_lease(&mut lease);
+                                let mut st = state.lock().await;
+                                finish_job(
+                                    &mut st,
+                                    &job_id,
+                                    "failed",
+                                    format!("Could not protect session lookup: {}", e.message),
+                                    false,
+                                );
+                                return;
+                            }
+                        },
                         _ => None,
                     };
                     let ok = oc_cli(
@@ -1896,10 +1910,13 @@ pub async fn run_opencode(
                     }
                 }
                 status_res = child.wait(), if exit_code.is_none() => {
-                    exit_code = Some(match status_res {
-                        Ok(st) => st.code().unwrap_or(1),
-                        Err(_) => 1,
-                    });
+                    match status_res {
+                        Ok(st) => exit_code = Some(st.code().unwrap_or(1)),
+                        Err(e) => {
+                            abort_reason = Some(("failed", format!("Could not wait for OpenCode: {e}"), false));
+                            break;
+                        }
+                    }
                 }
                 Some(delivered_ids) = msg_poll_rx.recv() => {
                     msg_poll_busy = false;
@@ -2871,31 +2888,9 @@ pub async fn run_opencode(
             };
 
             match reconnect_res {
-                Ok(mut new_child) => {
-                    if let Some((st_kind, reason, fast)) =
-                        check_abort_now(&mut cancel_rx, &state).await
-                    {
-                        let _ = new_child.start_kill();
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
-                        drop(log_file);
-                        reconnect_abort(
-                            st_kind,
-                            reason,
-                            fast,
-                            lease.take(),
-                            owner_ep.take(),
-                            cur_ses,
-                            acc,
-                            state,
-                            job_id,
-                            exe,
-                            service_mode,
-                            profile,
-                        )
-                        .await;
-                        return;
-                    }
+                Ok(new_child) => {
+                    // Bind before the next await. The handoff cancellation check below
+                    // can then use the same confirmed-exit path as the first attempt.
                     child = new_child;
                     child_pid = child.id().unwrap_or(0);
                     let new_birth = process_birth(child_pid).ok().flatten();

@@ -247,6 +247,17 @@ struct LeaseChild {
     birth: String,
 }
 
+impl LeaseChild {
+    fn may_run(&self) -> bool {
+        // Binding failed before a birth stamp could be established. A PID
+        // alone cannot authorize termination, but absence proves it is gone.
+        if self.birth.is_empty() {
+            return !matches!(process_birth(self.pid), Ok(None));
+        }
+        check_match(self.pid, &self.birth) != ProcessMatch::Dead
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseRecord {
     pid: Option<u32>,
@@ -1361,6 +1372,7 @@ impl Profile {
         &self,
         svc: Option<&ServiceEndpoint>,
     ) -> Result<Vec<String>, ServiceError> {
+        retry_retirements(&self.leases);
         let mut clients = Vec::new();
         let mut held: HashSet<String> = HashSet::new();
         let mut stale: Vec<(PathBuf, Option<LeaseRecord>)> = Vec::new();
@@ -1411,11 +1423,11 @@ impl Profile {
                 .as_ref()
                 .and_then(|r| r.pid.map(|p| (p, r.birth.as_str())))
                 .is_some_and(|(p, b)| check_match(p, b) != ProcessMatch::Dead);
-            let child_active = f.ends_with("-private")
+            let child_active = (svc.is_none() || f.ends_with("-private"))
                 && rec
                     .as_ref()
                     .and_then(|r| r.child.as_ref())
-                    .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead);
+                    .is_some_and(LeaseChild::may_run);
             if owner_active || child_active {
                 clients.push(f);
                 if let Some(ses) = rec.and_then(|r| r.session) {
@@ -1434,10 +1446,10 @@ impl Profile {
                 .as_ref()
                 .and_then(|r| r.session.as_deref())
                 .is_some_and(|s| held.contains(s));
-            if has_session_or_title && !already_held {
-                let Some(svc) = svc else {
-                    continue;
-                };
+            // Acquisition has already ruled out an alive or unverifiable service
+            // before passing None. There is then no server-side session to interrupt.
+            // Live/unknown children were protected above, including service clients.
+            if let Some(svc) = svc.filter(|_| has_session_or_title && !already_held) {
                 let rec = rec.expect("checked");
                 let active = service_api(
                     svc,
@@ -1510,28 +1522,21 @@ impl Profile {
                             }
                             tokio::time::sleep(Duration::from_millis(150)).await;
                         }
-                    } else if rec
-                        .child
-                        .as_ref()
-                        .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead)
-                    {
+                    } else if rec.child.as_ref().is_some_and(LeaseChild::may_run) {
                         if let Some(name) = file.file_name() {
                             clients.push(name.to_string_lossy().into_owned());
                         }
                         continue;
                     }
-                } else if rec
-                    .child
-                    .as_ref()
-                    .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead)
-                {
+                } else if rec.child.as_ref().is_some_and(LeaseChild::may_run) {
                     if let Some(name) = file.file_name() {
                         clients.push(name.to_string_lossy().into_owned());
                     }
                     continue;
                 }
             }
-            let _ = fs::remove_file(&file);
+            remove_lease(&file)
+                .map_err(|e| ServiceError::msg(format!("Cannot retire {}: {e}", file.display())))?;
         }
 
         Ok(clients)
@@ -2630,6 +2635,41 @@ struct LeaseInner {
     released: bool,
 }
 
+// A failed removal must not strand a live bridge PID on disk forever. Fall
+// back to a durable abandoned record and retry transient failures at admission.
+static RETIREMENTS: StdMutex<BTreeMap<PathBuf, LeaseRecord>> = StdMutex::new(BTreeMap::new());
+
+fn remove_lease(file: &Path) -> std::io::Result<()> {
+    match fs::remove_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn retire_lease(file: &Path, rec: &LeaseRecord) {
+    let mut abandoned = rec.clone();
+    abandoned.pid = None;
+    if let Err(e) = atomic_json(file, &abandoned) {
+        eprintln!(
+            "Cannot abandon worker lease, will retry on admission: {}",
+            e.message
+        );
+        RETIREMENTS
+            .lock()
+            .unwrap()
+            .insert(file.to_owned(), abandoned);
+    }
+}
+
+fn retry_retirements(dir: &Path) {
+    RETIREMENTS.lock().unwrap().retain(|path, rec| {
+        if path.parent() != Some(dir) {
+            return true;
+        }
+        !matches!(path.try_exists(), Ok(false)) && atomic_json(path, rec).is_err()
+    });
+}
+
 pub struct ServiceLease {
     profile: Profile,
     pub svc: Option<ServiceEndpoint>,
@@ -2663,21 +2703,26 @@ impl ServiceLease {
     }
 
     pub fn bind_client(&self, pid: u32) -> Result<(), ServiceError> {
-        let stamp = match process_birth(pid) {
-            Ok(Some(s)) => s,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                return Err(ServiceError::msg(format!(
-                    "Cannot verify worker client process creation time: {e}"
-                )));
-            }
-        };
         let mut g = self.inner.lock().unwrap();
-        if !g.released && !g.abandoned {
-            g.rec.child = Some(LeaseChild { pid, birth: stamp });
-            atomic_json(&self.file, &g.rec)?;
+        if g.released || g.abandoned {
+            return Err(ServiceError::msg("Inactive worker client lease."));
         }
-        Ok(())
+        let birth = process_birth(pid);
+        // Replace any previous reconnect identity even on a lookup error.
+        g.rec.child = Some(LeaseChild {
+            pid,
+            birth: birth
+                .as_ref()
+                .ok()
+                .and_then(|s| s.clone())
+                .unwrap_or_default(),
+        });
+        atomic_json(&self.file, &g.rec)?;
+        birth.map(|_| ()).map_err(|e| {
+            ServiceError::msg(format!(
+                "Cannot verify worker client process creation time: {e}"
+            ))
+        })
     }
 
     /// Creates a sibling private lease file for a concurrently-running standalone child process
@@ -2729,31 +2774,33 @@ impl ServiceLease {
             return;
         }
         g.abandoned = true;
-        let mut copy = g.rec.clone();
-        copy.pid = None;
-        for attempt in 0..3 {
-            if atomic_json(&self.file, &copy).is_ok() {
-                break;
-            }
-            if attempt < 2 {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        retire_lease(&self.file, &g.rec);
+    }
+
+    fn retire(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.released || g.abandoned {
+            return false;
         }
+        g.released = true;
+        // Also covers cancellation of a helper future before wait() resolves.
+        if self.svc.is_none() && g.rec.child.as_ref().is_some_and(LeaseChild::may_run) {
+            retire_lease(&self.file, &g.rec);
+            return false;
+        }
+        if let Err(e) = remove_lease(&self.file) {
+            eprintln!("Cannot remove {}: {e}", self.file.display());
+            retire_lease(&self.file, &g.rec);
+            return false;
+        }
+        true
     }
 
     pub fn release(&self) {
-        let should_refresh = {
-            let mut g = self.inner.lock().unwrap();
-            if g.released {
-                return;
-            }
-            g.released = true;
-            if g.abandoned {
-                return;
-            }
-            let _ = fs::remove_file(&self.file);
-            self.svc.clone()
-        };
+        if !self.retire() {
+            return;
+        }
+        let should_refresh = self.svc.clone();
         if let Some(svc) = should_refresh {
             let profile = self.profile.clone();
             tokio::spawn(async move {
@@ -2765,11 +2812,7 @@ impl ServiceLease {
 
 impl Drop for ServiceLease {
     fn drop(&mut self) {
-        let mut g = self.inner.lock().unwrap();
-        if !g.released && !g.abandoned {
-            g.released = true;
-            let _ = fs::remove_file(&self.file);
-        }
+        self.retire();
     }
 }
 
@@ -3487,8 +3530,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fork_private_child_creates_independent_child_bearing_leases() {
+    #[tokio::test]
+    async fn fork_private_child_creates_independent_child_bearing_leases() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("job-service");
         let leases_dir = root.join("clients");
@@ -3535,6 +3578,15 @@ mod tests {
             })),
         };
 
+        let pending = parent.fork_private_child().unwrap();
+        let pending_path = pending.file.clone();
+        pending.bind_client(std::process::id()).unwrap();
+        drop(pending);
+        let old = leases_dir.join("stale-service");
+        fs::write(&old, r#"{"pid":null,"birth":"1","session":"stale"}"#).unwrap();
+        let clients = parent.profile.readers(None).await.unwrap();
+        assert!(!old.exists());
+        assert!(clients.iter().any(|name| pending_path.ends_with(name)));
         let child1 = parent.fork_private_child().unwrap();
         let child2 = parent.fork_private_child().unwrap();
         assert_ne!(child1.file, child2.file);
