@@ -903,7 +903,7 @@ pub async fn run_opencode(
     let mut selected_agent: Option<String> = None;
 
     if !personal {
-        let default_model_resolved = {
+        let mut default_model_for_pass = {
             let mut st = state.lock().await;
             st.cfg.resolve_model(
                 args.worker.as_ref(),
@@ -914,201 +914,280 @@ pub async fn run_opencode(
                 |_| None,
             )
         };
-        let cancel_check_flag = cancelled_flag.clone();
-        let cancel_store_dir = store_dir.clone();
-        let cancel_job_id = job_id.clone();
 
-        let pick_agent_arg = args.agent.clone();
-        let pick_allow_edits = args.allow_edits;
-        let pick_def = default_agent.clone();
-        let pick_ro = readonly_agent.clone();
+        // Run up to two passes: initial acquisition, and (if `missing_sign_in` just discovered a
+        // larger model context window requiring a config cap refresh) one refresh acquisition.
+        // Reusing the same loop guarantees cancellation awareness, timeout classification, and full
+        // agent/model/sign-in policy re-validation whenever the effective generation changes.
+        for cap_pass in 0..2 {
+            selected_agent = None;
+            let cancel_check_flag = cancelled_flag.clone();
+            let cancel_store_dir = store_dir.clone();
+            let cancel_job_id = job_id.clone();
 
-        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel::<String>();
+            let pick_agent_arg = args.agent.clone();
+            let pick_allow_edits = args.allow_edits;
+            let pick_def = default_agent.clone();
+            let pick_ro = readonly_agent.clone();
 
-        let acquire_fut = profile.acquire(AcquireOptions {
-            cancelled: Some(Box::new(move || {
-                cancel_check_flag.load(Ordering::Relaxed)
-                    || cancel_store_dir
-                        .join(format!("{cancel_job_id}.cancel"))
-                        .exists()
-            })),
-            waiting: Some(Box::new(move |text: &str| {
-                let _ = wait_tx.send(text.to_string());
-            })),
-            wait_for_config: true,
-            continuing: false,
-            config_job: Some(ConfigJob {
-                cwd: cwd.clone(),
-                pick_agent: Box::new(move |agents: &[Value]| {
-                    if let Some(ref a) = pick_agent_arg {
-                        return a.clone();
-                    }
-                    if pick_allow_edits {
-                        return pick_def.clone();
-                    }
-                    let has_ro = agents
-                        .iter()
-                        .any(|a| a.get("id").and_then(Value::as_str) == Some(pick_ro.as_str()));
-                    if has_ro {
-                        pick_ro.clone()
-                    } else {
-                        pick_def.clone()
-                    }
+            let (wait_tx, mut wait_rx) = mpsc::unbounded_channel::<String>();
+
+            let acquire_fut = profile.acquire(AcquireOptions {
+                cancelled: Some(Box::new(move || {
+                    cancel_check_flag.load(Ordering::Relaxed)
+                        || cancel_store_dir
+                            .join(format!("{cancel_job_id}.cancel"))
+                            .exists()
+                })),
+                waiting: Some(Box::new(move |text: &str| {
+                    let _ = wait_tx.send(text.to_string());
+                })),
+                wait_for_config: true,
+                continuing: false,
+                config_job: Some(ConfigJob {
+                    cwd: cwd.clone(),
+                    pick_agent: Box::new(move |agents: &[Value]| {
+                        if let Some(ref a) = pick_agent_arg {
+                            return a.clone();
+                        }
+                        if pick_allow_edits {
+                            return pick_def.clone();
+                        }
+                        let has_ro = agents
+                            .iter()
+                            .any(|a| a.get("id").and_then(Value::as_str) == Some(pick_ro.as_str()));
+                        if has_ro {
+                            pick_ro.clone()
+                        } else {
+                            pick_def.clone()
+                        }
+                    }),
+                    model: args.model.clone(),
+                    default_model: default_model_for_pass.clone(),
+                    deadline: started.saturating_add(timeout_ms),
                 }),
-                model: args.model.clone(),
-                default_model: default_model_resolved.clone(),
-                deadline: started + timeout_ms,
-            }),
-        });
-        tokio::pin!(acquire_fut);
+            });
+            tokio::pin!(acquire_fut);
 
-        let acquired = loop {
-            tokio::select! {
-                res = &mut acquire_fut => break res,
-                Some(msg) = wait_rx.recv() => {
-                    let mut st = state.lock().await;
-                    if let Some(j) = st.jobs.get_mut(&job_id) {
-                        j.state.profile_note = (!msg.is_empty()).then_some(msg);
-                        let snap = j.state.clone();
-                        st.store.save_state(&snap);
+            let acquired = loop {
+                tokio::select! {
+                    res = &mut acquire_fut => break res,
+                    Some(msg) = wait_rx.recv() => {
+                        let mut st = state.lock().await;
+                        if let Some(j) = st.jobs.get_mut(&job_id) {
+                            j.state.profile_note = (!msg.is_empty()).then_some(msg);
+                            let snap = j.state.clone();
+                            st.store.save_state(&snap);
+                        }
+                    }
+                    Some(_) = cancel_rx.recv() => {
+                        cancelled_flag.store(true, Ordering::Relaxed);
+                        let mut st = state.lock().await;
+                        finish_job(&mut st, &job_id, "cancelled", "cancelled before it started".into(), false);
+                        return;
                     }
                 }
-                Some(_) = cancel_rx.recv() => {
-                    cancelled_flag.store(true, Ordering::Relaxed);
+            };
+
+            let l = match acquired {
+                Ok(l) => l,
+                Err(e) => {
                     let mut st = state.lock().await;
-                    finish_job(&mut st, &job_id, "cancelled", "cancelled before it started".into(), false);
+                    if st.jobs.get(&job_id).is_none_or(|j| j.cancelled)
+                        || st.store.cancel_asked(&job_id)
+                    {
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "cancelled",
+                            "cancelled before it started".into(),
+                            false,
+                        );
+                    } else if e.code == Some("WORKER_CONFIG_TIMEOUT") {
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "timeout",
+                            format!(
+                                "Timed out waiting for the OpenCode config refresh. {}",
+                                e.message
+                            ),
+                            false,
+                        );
+                    } else {
+                        let first = e.message.lines().next().unwrap_or(&e.message);
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "failed",
+                            format!("Could not prepare OpenCode worker: {first}"),
+                            false,
+                        );
+                    }
                     return;
                 }
-            }
-        };
+            };
 
-        let mut l = match acquired {
-            Ok(l) => l,
-            Err(e) => {
+            {
                 let mut st = state.lock().await;
-                if st.jobs.get(&job_id).is_none_or(|j| j.cancelled)
-                    || st.store.cancel_asked(&job_id)
-                {
-                    finish_job(
-                        &mut st,
-                        &job_id,
-                        "cancelled",
-                        "cancelled before it started".into(),
-                        false,
-                    );
-                } else if e.code == Some("WORKER_CONFIG_TIMEOUT") {
-                    finish_job(
-                        &mut st,
-                        &job_id,
-                        "timeout",
-                        format!(
-                            "Timed out waiting for the OpenCode config refresh. {}",
-                            e.message
-                        ),
-                        false,
-                    );
-                } else {
-                    let first = e.message.lines().next().unwrap_or(&e.message);
-                    finish_job(
-                        &mut st,
-                        &job_id,
-                        "failed",
-                        format!("Could not prepare OpenCode worker: {first}"),
-                        false,
-                    );
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.state.profile_note = (!l.note.is_empty()).then(|| l.note.clone());
+                    if l.previous_config {
+                        j.state
+                            .extra
+                            .insert("previousConfig".into(), json!(true));
+                    } else {
+                        j.state.extra.remove("previousConfig");
+                    }
                 }
-                return;
             }
-        };
 
-        {
-            let mut st = state.lock().await;
-            if let Some(j) = st.jobs.get_mut(&job_id) {
-                j.state.profile_note = (!l.note.is_empty()).then(|| l.note.clone());
-                j.state
-                    .extra
-                    .insert("previousConfig".into(), json!(l.previous_config));
-            }
-        }
+            let mut model_ref = args.model.clone().unwrap_or_default();
+            if let Some(ref ep) = l.svc {
+                let prep_res = async {
+                    profile.warm(ep, &cwd).await?;
+                    let resp = service_api(
+                        ep,
+                        &format!(
+                            "/api/agent?directory={}",
+                            percent_encode(&cwd.to_string_lossy())
+                        ),
+                        "GET",
+                        None,
+                        Duration::from_secs(8),
+                    )
+                    .await?;
+                    let agents = resp
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let name = if let Some(ref a) = args.agent {
+                        a.clone()
+                    } else if args.allow_edits {
+                        default_agent.clone()
+                    } else if agents
+                        .iter()
+                        .any(|a| a.get("id").and_then(Value::as_str) == Some(readonly_agent.as_str()))
+                    {
+                        readonly_agent.clone()
+                    } else {
+                        default_agent.clone()
+                    };
+                    let agent = agents
+                        .iter()
+                        .find(|a| a.get("id").and_then(Value::as_str) == Some(name.as_str()))
+                        .cloned();
+                    Ok::<_, String>((name, agent))
+                }
+                .await;
 
-        let mut model_ref = args.model.clone().unwrap_or_default();
-        if let Some(ref ep) = l.svc {
-            let prep_res = async {
-                profile.warm(ep, &cwd).await?;
-                let resp = service_api(
-                    ep,
-                    &format!(
-                        "/api/agent?directory={}",
-                        percent_encode(&cwd.to_string_lossy())
-                    ),
-                    "GET",
-                    None,
-                    Duration::from_secs(8),
-                )
-                .await?;
-                let agents = resp
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let name = if let Some(ref a) = args.agent {
-                    a.clone()
-                } else if args.allow_edits {
-                    default_agent.clone()
-                } else if agents
-                    .iter()
-                    .any(|a| a.get("id").and_then(Value::as_str) == Some(readonly_agent.as_str()))
-                {
-                    readonly_agent.clone()
-                } else {
-                    default_agent.clone()
-                };
-                let agent = agents
-                    .iter()
-                    .find(|a| a.get("id").and_then(Value::as_str) == Some(name.as_str()))
-                    .cloned();
-                Ok::<_, String>((name, agent))
-            }
-            .await;
-
-            match prep_res {
-                Ok((name, Some(agent))) => {
-                    if !args.allow_edits && !guarded_agent(&agent) {
+                match prep_res {
+                    Ok((name, Some(agent))) => {
+                        if !args.allow_edits && !guarded_agent(&agent) {
+                            l.release();
+                            let mut st = state.lock().await;
+                            finish_job(
+                                &mut st,
+                                &job_id,
+                                "failed",
+                                format!(
+                                    "Agent \"{name}\" can edit without asking in {}; it cannot run a read-only job.",
+                                    cwd.display()
+                                ),
+                                false,
+                            );
+                            return;
+                        }
+                        selected_agent = Some(name);
+                        if model_ref.is_empty() {
+                            if let Some(m) = agent.get("model") {
+                                let p = m.get("providerID").and_then(Value::as_str).unwrap_or("");
+                                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                                if !p.is_empty() && !id.is_empty() {
+                                    model_ref = format!("{p}/{id}");
+                                }
+                            }
+                        }
+                    }
+                    Ok((name, None)) => {
                         l.release();
                         let mut st = state.lock().await;
                         finish_job(
                             &mut st,
                             &job_id,
                             "failed",
-                            format!(
-                                "Agent \"{name}\" can edit without asking in {}; it cannot run a read-only job.",
-                                cwd.display()
-                            ),
+                            format!("Unknown worker agent \"{name}\" in {}.", cwd.display()),
                             false,
                         );
                         return;
                     }
-                    selected_agent = Some(name);
-                    if model_ref.is_empty() {
-                        if let Some(m) = agent.get("model") {
-                            let p = m.get("providerID").and_then(Value::as_str).unwrap_or("");
-                            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-                            if !p.is_empty() && !id.is_empty() {
-                                model_ref = format!("{p}/{id}");
-                            }
-                        }
+                    Err(err) => {
+                        l.release();
+                        let mut st = state.lock().await;
+                        let first = err.lines().next().unwrap_or(&err);
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "failed",
+                            format!("Could not prepare OpenCode worker: {first}"),
+                            false,
+                        );
+                        return;
                     }
                 }
-                Ok((name, None)) => {
+            }
+
+            if model_ref.is_empty() {
+                let chosen_name = selected_agent.clone().unwrap_or_else(|| {
+                    args.agent.clone().unwrap_or_else(|| {
+                        if args.allow_edits {
+                            default_agent.clone()
+                        } else {
+                            readonly_agent.clone()
+                        }
+                    })
+                });
+                let cm = profile.config_model(&chosen_name);
+                model_ref = if !cm.is_empty() {
+                    cm
+                } else {
+                    default_model_for_pass.clone()
+                };
+            }
+
+            let (off_msg, cached_free) = {
+                let mut st = state.lock().await;
+                let off = if !st.cfg.off_reason(&model_ref).is_empty() {
+                    st.cfg.switched_off(&model_ref)
+                } else {
+                    String::new()
+                };
+                let cf = st.cfg.find_model(&model_ref).map(|m| m.free);
+                (off, cf)
+            };
+            if !off_msg.is_empty() {
+                l.release();
+                let mut st = state.lock().await;
+                finish_job(&mut st, &job_id, "failed", off_msg, false);
+                return;
+            }
+
+            match missing_sign_in(
+                &profile,
+                l.svc.as_ref(),
+                &model_ref,
+                &cwd,
+                args.effort.as_deref(),
+                cached_free,
+                Some(&l),
+            )
+            .await
+            {
+                Ok(msg) if !msg.is_empty() => {
                     l.release();
                     let mut st = state.lock().await;
-                    finish_job(
-                        &mut st,
-                        &job_id,
-                        "failed",
-                        format!("Unknown worker agent \"{name}\" in {}.", cwd.display()),
-                        false,
-                    );
+                    finish_job(&mut st, &job_id, "failed", msg, false);
                     return;
                 }
                 Err(err) => {
@@ -1124,163 +1203,28 @@ pub async fn run_opencode(
                     );
                     return;
                 }
+                Ok(_) => {}
             }
-        }
 
-        if model_ref.is_empty() {
-            let chosen_name = selected_agent.clone().unwrap_or_else(|| {
-                args.agent.clone().unwrap_or_else(|| {
-                    if args.allow_edits {
-                        default_agent.clone()
-                    } else {
-                        readonly_agent.clone()
-                    }
-                })
-            });
-            let cm = profile.config_model(&chosen_name);
-            model_ref = if !cm.is_empty() {
-                cm
-            } else {
-                default_model_resolved
-            };
-        }
-
-        let (off_msg, cached_free) = {
-            let mut st = state.lock().await;
-            let off = if !st.cfg.off_reason(&model_ref).is_empty() {
-                st.cfg.switched_off(&model_ref)
-            } else {
-                String::new()
-            };
-            let cf = st.cfg.find_model(&model_ref).map(|m| m.free);
-            (off, cf)
-        };
-        if !off_msg.is_empty() {
-            l.release();
-            let mut st = state.lock().await;
-            finish_job(&mut st, &job_id, "failed", off_msg, false);
-            return;
-        }
-
-        match missing_sign_in(
-            &profile,
-            l.svc.as_ref(),
-            &model_ref,
-            &cwd,
-            args.effort.as_deref(),
-            cached_free,
-            Some(&l),
-        )
-        .await
-        {
-            Ok(msg) if !msg.is_empty() => {
-                l.release();
+            // If `missing_sign_in` just discovered a model context window larger than the active cap
+            // and the worker service doesn't have this cap installed yet, refresh the service lease
+            // on pass 1 (repeating cancellation-aware acquisition and all policy checks).
+            let cap = {
                 let mut st = state.lock().await;
-                finish_job(&mut st, &job_id, "failed", msg, false);
-                return;
-            }
-            Err(err) => {
-                l.release();
-                let mut st = state.lock().await;
-                let first = err.lines().next().unwrap_or(&err);
-                finish_job(
-                    &mut st,
-                    &job_id,
-                    "failed",
-                    format!("Could not prepare OpenCode worker: {first}"),
-                    false,
-                );
-                return;
-            }
-            Ok(_) => {}
-        }
-
-        // If `missing_sign_in` just discovered a model context window larger than the active cap
-        // and the worker service doesn't have this cap installed yet, refresh the service lease.
-        let cap = {
-            let mut st = state.lock().await;
-            effective_max_context(args.worker.as_ref(), st.cfg.worker_set().max_context)
-        };
-        if profile.needs_cap_refresh(&model_ref, cap) {
-            l.release();
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let acq_res = {
-                let flag = cancel_flag.clone();
-                let wait_state = state.clone();
-                let wait_jid = job_id.clone();
-                let pick_agent_arg = args.agent.clone();
-                let pick_edits = args.allow_edits;
-                let pick_def_agent = default_agent.clone();
-                let pick_ro_agent = readonly_agent.clone();
-                let cfg_job = ConfigJob {
-                    cwd: cwd.clone(),
-                    pick_agent: Box::new(move |agents| {
-                        if let Some(ref a) = pick_agent_arg {
-                            a.clone()
-                        } else if pick_edits {
-                            pick_def_agent.clone()
-                        } else if agents.iter().any(|a| {
-                            a.get("id").and_then(Value::as_str) == Some(pick_ro_agent.as_str())
-                        }) {
-                            pick_ro_agent.clone()
-                        } else {
-                            pick_def_agent.clone()
-                        }
-                    }),
-                    model: args.model.clone(),
-                    default_model: model_ref.clone(),
-                    deadline: started.saturating_add(timeout_ms),
-                };
-                profile
-                    .acquire(AcquireOptions {
-                        cancelled: Some(Box::new(move || flag.load(Ordering::SeqCst))),
-                        waiting: Some(Box::new(move |msg: &str| {
-                            if let Ok(mut st) = wait_state.try_lock() {
-                                if let Some(j) = st.jobs.get_mut(&wait_jid) {
-                                    j.state.profile_note =
-                                        (!msg.is_empty()).then(|| msg.to_string());
-                                    let snap = j.state.clone();
-                                    st.store.save_state(&snap);
-                                }
-                            }
-                        })),
-                        config_job: Some(cfg_job),
-                        ..Default::default()
-                    })
-                    .await
+                effective_max_context(args.worker.as_ref(), st.cfg.worker_set().max_context)
             };
-            match acq_res {
-                Ok(new_lease) => {
-                    {
-                        let mut st = state.lock().await;
-                        if let Some(j) = st.jobs.get_mut(&job_id) {
-                            j.state.profile_note =
-                                (!new_lease.note.is_empty()).then(|| new_lease.note.clone());
-                            if new_lease.previous_config {
-                                j.state
-                                    .extra
-                                    .insert("previousConfig".into(), Value::Bool(true));
-                            } else {
-                                j.state.extra.remove("previousConfig");
-                            }
-                            let snap = j.state.clone();
-                            st.store.save_state(&snap);
-                        }
-                    }
-                    l = new_lease;
-                }
-                Err(e) => {
-                    let mut st = state.lock().await;
-                    finish_job(&mut st, &job_id, "failed", e.message, false);
-                    return;
-                }
+            if cap_pass == 0 && profile.needs_cap_refresh(&model_ref, cap) {
+                l.release();
+                default_model_for_pass = model_ref;
+                continue;
             }
-        }
 
-        if args.effort.is_some() && args.model.is_none() {
-            args.model = Some(model_ref);
+            if args.effort.is_some() && args.model.is_none() {
+                args.model = Some(model_ref);
+            }
+            lease = Some(l);
+            break;
         }
-        lease = Some(l);
     }
 
     // Helper to release lease on early exit.
