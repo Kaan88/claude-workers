@@ -781,7 +781,11 @@ struct RpcError {
 }
 
 enum StdinCmd {
-    Write(String, oneshot::Sender<std::io::Result<()>>),
+    Write(
+        String,
+        Option<tokio::time::Instant>,
+        oneshot::Sender<std::io::Result<()>>,
+    ),
     Close,
 }
 
@@ -803,14 +807,28 @@ impl RpcClient {
     }
 
     async fn send(&self, frame: Value) -> Result<(), String> {
+        self.send_with_deadline(frame, None).await
+    }
+
+    async fn send_with_deadline(
+        &self,
+        frame: Value,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), String> {
         let mut line = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
         line.push('\n');
         let (tx, rx) = oneshot::channel();
         self.stdin_tx
-            .send(StdinCmd::Write(line, tx))
+            .send(StdinCmd::Write(line, deadline, tx))
             .map_err(|_| "Codex stdin closed.".to_string())?;
-        rx.await
-            .map_err(|_| "Codex stdin closed.".to_string())?
+        let res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, rx).await {
+                Ok(r) => r,
+                Err(_) => return Err("Codex stdin write timed out.".to_string()),
+            },
+            None => rx.await,
+        };
+        res.map_err(|_| "Codex stdin closed.".to_string())?
             .map_err(|e| e.to_string())
     }
 
@@ -820,6 +838,9 @@ impl RpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RpcError> {
+        // Start the deadline BEFORE writing to stdin so a blocked stdin pipe is covered by
+        // the confirmation window (matching Node's timer placement in server.mjs).
+        let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -827,15 +848,20 @@ impl RpcClient {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
         let frame = json!({ "id": id, "method": method, "params": params });
-        if let Err(e) = self.send(frame).await {
+        if let Err(e) = self.send_with_deadline(frame, deadline).await {
             self.pending.lock().await.remove(&id);
+            let timed_out = deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl);
             return Err(RpcError {
                 code: None,
-                message: e,
+                message: if timed_out {
+                    format!("Codex did not confirm {method}.")
+                } else {
+                    e
+                },
             });
         }
-        let res = match timeout {
-            Some(dur) => match tokio::time::timeout(dur, rx).await {
+        let res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, rx).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => Err(RpcError {
                     code: None,
@@ -1026,12 +1052,56 @@ pub async fn run_codex(
 
     let net = allow_edits || worker.as_ref().is_some_and(|w| w.network);
     let token = if net {
-        tokio::task::spawn_blocking(gh_token)
-            .await
-            .unwrap_or_default()
+        let mut gh_fut = tokio::task::spawn_blocking(gh_token);
+        tokio::select! {
+            biased;
+            Some(kind) = cancel_rx.recv() => {
+                let reason = match kind {
+                    JobCancel::User => "cancelled before it started",
+                    JobCancel::Shutdown => "its Claude session closed before it started",
+                };
+                quota_writer.flush().await;
+                let mut st = state.lock().await;
+                finish_job(&mut st, &job_id, "cancelled", reason.into(), false);
+                return;
+            }
+            res = &mut gh_fut => res.unwrap_or_default(),
+        }
     } else {
         String::new()
     };
+
+    // Re-check cancellation, pending state, slot ownership, and quota right after async
+    // preparation (gh_token) and immediately before spawning Codex.
+    quota_writer.flush().await;
+    {
+        let mut st = state.lock().await;
+        let still_active = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && !st.store.cancel_asked(&job_id)
+            && st.store.holds_slot_for(&job_id);
+        if !still_active {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            return;
+        }
+        let blocked = st.cfg.quota_problem(
+            workers_core::workers::WorkerRuns::Codex,
+            args.allow_edits,
+            None,
+        );
+        if !blocked.is_empty() {
+            finish_job(&mut st, &job_id, "failed", blocked, false);
+            return;
+        }
+    }
     let spec = codex_build_spec(
         allow_edits,
         &model_ref,
@@ -1114,19 +1184,50 @@ pub async fn run_codex(
         None
     };
 
-    {
+    let transitioned = {
         let mut st = state.lock().await;
         let now = now_ms();
-        if let Some(job) = st.jobs.get_mut(&job_id) {
-            job.state.status = "running".into();
-            job.state.child_pid = (child_pid > 0).then_some(child_pid);
-            job.state.child_birth = child_birth.clone();
-            job.state.running = Some(now);
-            job.state.last_event = Some(now);
-            job.state.message_relay = Some(true);
-            let snap = job.state.clone();
-            st.store.save_state(&snap);
+        let can_run = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && !st.store.cancel_asked(&job_id)
+            && st.store.holds_slot_for(&job_id);
+        if can_run {
+            if let Some(job) = st.jobs.get_mut(&job_id) {
+                job.state.status = "running".into();
+                job.state.child_pid = (child_pid > 0).then_some(child_pid);
+                job.state.child_birth = child_birth.clone();
+                job.state.running = Some(now);
+                job.state.last_event = Some(now);
+                job.state.message_relay = Some(true);
+                let snap = job.state.clone();
+                st.store.save_state(&snap);
+            }
+            true
+        } else {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            false
         }
+    };
+    if !transitioned {
+        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+        if !job_killed {
+            if let Some(ref b) = child_birth {
+                kill_verified_tree(child_pid, b);
+            }
+            let _ = child.start_kill();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        remove_codex_temp(&codex_temp);
+        drop(log_file);
+        return;
     }
 
     let child_stdin = child.stdin.take().expect("piped stdin");
@@ -1135,11 +1236,18 @@ pub async fn run_codex(
 
     // Dedicated stdin writer task so large prompts never deadlock the stdout/stderr reader.
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<StdinCmd>();
-    tokio::spawn(async move {
+    let stdin_task = tokio::spawn(async move {
         let mut stdin = Some(child_stdin);
         while let Some(cmd) = stdin_rx.recv().await {
             match cmd {
-                StdinCmd::Write(data, reply) => {
+                StdinCmd::Write(data, deadline, reply) => {
+                    if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                        let _ = reply.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Codex stdin write deadline expired before send",
+                        )));
+                        continue;
+                    }
                     if let Some(ref mut w) = stdin {
                         let res = match w.write_all(data.as_bytes()).await {
                             Ok(()) => w.flush().await,
@@ -1837,7 +1945,8 @@ pub async fn run_codex(
                 codex_tree = capture_tree(child_pid, child_birth.as_deref());
             }
 
-            // Send turn/interrupt if a turn is active.
+            // Send turn/interrupt if a turn is active, continuing to drain stdout so the
+            // JSON-RPC response and `turn/completed` notification can actually resolve.
             let interrupt_info = {
                 let sh = shared.lock().await;
                 if !sh.completed {
@@ -1851,8 +1960,8 @@ pub async fn run_codex(
             };
             if let Some((th, tu, notify)) = interrupt_info {
                 let rpc_i = rpc.clone();
-                let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-                    if rpc_i
+                let int_task = tokio::spawn(async move {
+                    rpc_i
                         .request(
                             "turn/interrupt",
                             json!({ "threadId": th, "turnId": tu }),
@@ -1860,14 +1969,59 @@ pub async fn run_codex(
                         )
                         .await
                         .is_ok()
-                    {
-                        notify.notified().await;
+                });
+                let interrupt_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                let mut int_line = Vec::new();
+                let mut turn_done = false;
+                let mut req_fut = int_task;
+                let mut req_finished = false;
+                while !turn_done {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(interrupt_deadline) => break,
+                        _ = notify.notified() => {
+                            turn_done = true;
+                        }
+                        res = &mut req_fut, if !req_finished => {
+                            req_finished = true;
+                            if !res.unwrap_or(false) {
+                                break;
+                            }
+                        }
+                        read_res = stdout_reader.read_until(b'\n', &mut int_line), if !stdout_done => {
+                            match read_res {
+                                Ok(0) | Err(_) => {
+                                    break;
+                                }
+                                Ok(_) => {
+                                    let text_line = String::from_utf8_lossy(&int_line);
+                                    if let Ok(frame) = serde_json::from_str::<Value>(text_line.trim()) {
+                                        if let Some(id_num) = frame.get("id").and_then(Value::as_u64) {
+                                            if let Some(tx) = rpc.pending.lock().await.remove(&id_num) {
+                                                if let Some(err) = frame.get("error").and_then(Value::as_object) {
+                                                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("Codex RPC failed.").to_string();
+                                                    let code = err.get("code").and_then(Value::as_i64);
+                                                    let _ = tx.send(Err(RpcError { code, message: msg }));
+                                                } else {
+                                                    let _ = tx.send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
+                                                }
+                                            }
+                                        } else if frame.get("method").and_then(Value::as_str) == Some("turn/completed") {
+                                            shared.lock().await.completed = true;
+                                            notify.notify_waiters();
+                                            turn_done = true;
+                                        }
+                                    }
+                                    int_line.clear();
+                                }
+                            }
+                        }
                     }
-                })
-                .await;
+                }
             }
 
             rpc.close_stdin();
+            stdin_task.abort();
             rpc.fail_all("Codex app-server closed the connection.")
                 .await;
 
@@ -1954,6 +2108,7 @@ pub async fn run_codex(
         }
     }
 
+    stdin_task.abort();
     rpc.fail_all("Codex app-server closed the connection.")
         .await;
     quota_writer.flush().await;
@@ -2347,5 +2502,30 @@ mod tests {
         assert!(!codex_relay_window_ok(18_499, 10_000)); // 8499ms left < 8.5s
         assert!(codex_relay_window_ok(18_500, 10_000)); // 8500ms left == 8.5s
         assert!(codex_relay_window_ok(30_000, 10_000));
+    }
+
+    #[tokio::test]
+    async fn rpc_request_timeout_bounds_blocked_stdin_write() {
+        // Hold receiver open without answering the oneshot reply to simulate a blocked stdin pipe.
+        let (tx, _rx) = mpsc::unbounded_channel::<StdinCmd>();
+        let rpc = RpcClient::new(tx);
+        let start = std::time::Instant::now();
+        let err = rpc
+            .request(
+                "turn/steer",
+                json!({}),
+                Some(Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("blocked stdin write must time out");
+        assert!(err.message.contains("Codex did not confirm turn/steer."));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout must cover stdin write latency"
+        );
+        assert!(
+            rpc.pending.lock().await.is_empty(),
+            "timed-out request must be removed from pending map"
+        );
     }
 }
