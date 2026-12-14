@@ -1299,11 +1299,22 @@ impl Config {
         if self.exclude_error.is_some() {
             return "WORKERS_OPENCODE_MODEL_EXCLUDE";
         }
-        if self
-            .exclude_re
-            .as_ref()
-            .is_some_and(|re| re.is_match(r).unwrap_or(true))
-        {
+        if self.exclude_re.as_ref().is_some_and(|re| {
+            // Non-u JavaScript RegExp advances by UTF-16 code unit. Our
+            // ASCII-only grammar cannot name or backreference a surrogate.
+            // Each half acts like a non-word, non-space, non-newline scalar.
+            let units;
+            let subject = if r.chars().any(|c| c.len_utf16() == 2) {
+                units = r
+                    .encode_utf16()
+                    .map(|u| char::from_u32(u as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect::<String>();
+                &units
+            } else {
+                r
+            };
+            re.is_match(subject).unwrap_or(true)
+        }) {
             return "WORKERS_OPENCODE_MODEL_EXCLUDE";
         }
         if self.blocked_refs().contains(&r.to_lowercase()) {
@@ -3474,6 +3485,19 @@ mod tests {
         assert_eq!(cfg.off_reason("claude-code/opus"), "");
         assert_eq!(cfg.off_reason("openai/gpt-5"), "");
 
+        for pat in [
+            r"^claude-code/..$",
+            r"^claude-code/[^/]{2}$",
+            r"^claude-code/\S\S$",
+        ] {
+            (cfg.exclude_re, cfg.exclude_error) = compile_exclude_regex(pat);
+            assert!(cfg.exclude_error.is_none());
+            assert_eq!(
+                cfg.off_reason("claude-code/😀"),
+                "WORKERS_OPENCODE_MODEL_EXCLUDE"
+            );
+            assert_eq!(cfg.off_reason("claude-code/a"), "");
+        }
         // Invalid regex must NEVER silently disable exclusions: fail closed with clear error.
         let (re2, err2) = compile_exclude_regex("[unclosed");
         assert!(re2.is_none());
