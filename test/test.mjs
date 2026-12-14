@@ -168,6 +168,12 @@ await nodeTest("a queued job's line gives its place among those waiting for the 
   const q = (id, started, waitPool) => ({ id, status: "queued", owner: process.pid, model: "fake/model", started, waitPool });
   const queued = [q("job_a_1", 1000, "all"), q("job_b_1", 2000, "local-x"), q("job_a_2", 3000, "all")];
   assert.match(bridge.listLine(queued[2], queued, 13000), /^job_a_2 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s, place 2\/2 waiting for the machine$/);
+  const memQ = { id: "job_m_1", status: "queued", owner: process.pid, model: "fake/model", started: 3000, waitPool: "", waitMemory: "waiting for free memory (1.4 GB free, needs 2 GB)" };
+  assert.match(bridge.listLine(memQ, [memQ], 13000), /^job_m_1 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s · waiting for free memory \(1\.4 GB free, needs 2 GB\)$/);
+  assert.equal(bridge.memoryWait({ freeBytes: 1434 * 1024 * 1024, minFreeMb: 2048, activeJobs: 1 }), "waiting for free memory (1.4 GB free, needs 2 GB)");
+  assert.equal(bridge.memoryWait({ freeBytes: 1434 * 1024 * 1024, minFreeMb: 2048, activeJobs: 0 }), "", "single-job exception");
+  assert.equal(bridge.memoryWait({ freeBytes: 512 * 1024 * 1024, minFreeMb: 0, activeJobs: 2 }), "", "0 turns the check off");
+  assert.equal(bridge.memoryWait({ freeBytes: 2048 * 1024 * 1024, minFreeMb: 2048, activeJobs: 1 }), "", "enough free memory");
   const run = { id: "job_a_3", status: "running", owner: process.pid, model: "m", started: 0, running: 1000, lastEvent: 9000, lastTool: "shell", session: "ses_1", inFlight: { label: 'shell "x"', since: 4000 } };
   assert.match(bridge.listLine(run, [], 13000), /running 12s · last tool shell · last output 4s ago · in flight: shell "x" for 9s · session ses_1$/);
   assert.match(bridge.listLine({ ...run, model: "antigravity/gemini-4-neon", effort: "medium" }, [], 13000), /^job_a_3 running · antigravity\/gemini-4-neon medium · /);
@@ -657,6 +663,44 @@ await test("list persists a lost job and drops its slot when its server exits", 
   }
 });
 a.stop();
+
+await test("memory admission lets the first job start, holds a second while free memory is low, starts it when memory rises, and honours WORKERS_MIN_FREE_MB=0", async () => {
+  const memFile = join(root, "free-mem.txt");
+  writeFileSync(memFile, "1434");
+  const memSrv = new Server("state-mem", { WORKERS_MAX_CONCURRENT: "3", WORKERS_MIN_FREE_MB: "2048", TEST_FREE_MB: memFile });
+  try {
+    await memSrv.start();
+    const first = await memSrv.run({ prompt: "FAKE:hang:60000" });
+    await until("first job to start despite low memory", async () => new RegExp(`^${first} running`, "m").test((await memSrv.call("list")).text));
+
+    const second = await memSrv.run({ prompt: "FAKE:quick" });
+    const list = await until("second job to wait for free memory", async () => {
+      const t = (await memSrv.call("list")).text;
+      return new RegExp(`^${second} queued .* waiting for free memory \\(1\\.4 GB free, needs 2 GB\\)$`, "m").test(t) && t;
+    });
+    assert.match(list, new RegExp(`^the machine: 1/3 places held by ${first}$`, "m"));
+
+    writeFileSync(memFile, "3072");
+    assert.match((await memSrv.result(second)).text, /^PONG/);
+    await memSrv.call("cancel", { job: first });
+    await memSrv.result(first);
+  } finally {
+    memSrv.stop();
+  }
+
+  const offSrv = new Server("state-mem-off", { WORKERS_MAX_CONCURRENT: "3", WORKERS_MIN_FREE_MB: "0", TEST_FREE_MB: "512" });
+  try {
+    await offSrv.start();
+    const first = await offSrv.run({ prompt: "FAKE:hang:60000" });
+    await until("first job running with check disabled", async () => new RegExp(`^${first} running`, "m").test((await offSrv.call("list")).text));
+    const second = await offSrv.run({ prompt: "FAKE:quick" });
+    assert.match((await offSrv.result(second)).text, /^PONG/);
+    await offSrv.call("cancel", { job: first });
+    await offSrv.result(first);
+  } finally {
+    offSrv.stop();
+  }
+});
 
 const lost = new Server("state-lost", { WORKERS_MAX_CONCURRENT: "1", WORKERS_KEEP_DAYS: "1" });
 const lostDir = lost.env.WORKERS_STATE_DIR;
@@ -1246,8 +1290,24 @@ await test("Antigravity ignores expired usage and honors a disabled or custom re
 
 await nodeTest("Codex's events are read: the wrapped command, the last message as the reply, a notice is no error", () => {
   assert.equal(bridge.codexCommand('"C:\\\\Users\\\\me\\\\pwsh.exe" -Command \'git status\''), "git status");
+  assert.equal(bridge.codexCommand('"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -NoProfile -Command "git status"'), "git status");
   assert.equal(bridge.codexCommand('bash -lc "npm test"'), "npm test");
+  assert.equal(bridge.codexCommand('bash -lc "ls -la"'), "ls -la");
   assert.equal(bridge.codexCommand("cargo build"), "cargo build");
+  assert.equal(bridge.codexCommand("pwsh -Command 'a' ; 'b'"), "'a' ; 'b'");
+  assert.equal(bridge.codexCommand('bash -lc "a" ; "b"'), '"a" ; "b"');
+  assert.equal(bridge.codexCommand("pwsh -Command 'echo ''x'''"), "echo 'x'");
+  assert.equal(bridge.codexCommand("bash -lc 'echo ''x'''"), "'echo ''x'''");
+  assert.equal(bridge.codexCommand('bash -lc "echo \\"x\\""'), 'echo "x"');
+  assert.equal(bridge.codexCommand('pwsh -Command "echo `"x`""'), 'echo "x"');
+  assert.equal(bridge.codexCommand('pwsh -Command "echo ""x"""'), 'echo "x"');
+  assert.equal(bridge.codexCommand("bash -x script.sh"), "bash -x script.sh");
+  const evilStart = Date.now(); // CodeQL: a run of "--\t-" once made the flag pattern backtrack exponentially
+  assert.equal(bridge.codexCommand("bash -" + "--\t-".repeat(5000) + "x"), "bash -" + "--\t-".repeat(5000) + "x");
+  assert.ok(Date.now() - evilStart < 1000);
+  assert.equal(bridge.codexCommand("pwsh -NoProfile -File build.ps1"), "pwsh -NoProfile -File build.ps1");
+  assert.equal(bridge.codexCommand('cmd /c "echo hi"'), "echo hi");
+  assert.equal(bridge.codexCommand('cmd /c "a" & "b"'), '"a" & "b"');
   const job = { state: { session: "", files: [], lastTool: "", retry: "" } };
   const acc = { texts: [], errors: [], cost: 0, reasoning: 0, tools: 0, flights: new Map() };
   const take = (ev) => bridge.absorbCodex(job, acc, ev);
@@ -2100,7 +2160,7 @@ await test("the tool names and variables of before 4.0.0 are not answered or rea
       assert.match(r.error?.message || "", /^unknown tool opencode_/, name);
     }
     const list = (await srv.call("list")).text;
-    assert.match(list, /the machine: 0\/10 places held/);
+    assert.match(list, /the machine: 0\/5 places held/);
     assert.match(list, /one `result` call waits up to 50 s\.$/);
     assert.equal(existsSync(join(root, "state-old-var")), false, "the old variable names no folder");
   } finally {
