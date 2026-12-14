@@ -1777,7 +1777,6 @@ name = "model-gateway-desktop"
 version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
- "jsonc-parser",
  "jsonschema",
  "libc",
  "mdshared-app",
@@ -1794,6 +1793,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "workers-core",
  "zeroize",
 ]
 
@@ -4015,6 +4015,16 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "workers-core"
+version = "0.1.0"
+dependencies = [
+ "jsonc-parser",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

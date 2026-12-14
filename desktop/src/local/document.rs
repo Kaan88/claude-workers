@@ -1,34 +1,32 @@
 use super::{
     check_workers,
     config::{apply_context_mode, entries, magic_plugins, text, MagicPlugin},
-    decode_jsonc,
-    jsonc::patch_document,
-    migrate_workers,
+    decode_jsonc, migrate_workers,
+    paths::check_migrated,
     schema::pointer,
     workers_file, ConfigSchema, LocalPaths, ValidationIssue, WorkerRuns,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+};
+use workers_core::{
+    jsonc::patch_document,
+    lock::{worker_target, LockError, StagedFile, WorkerFileLock},
 };
 use zeroize::Zeroizing;
 
-#[path = "worker_lock.rs"]
-mod worker_lock;
-use worker_lock::WorkerFileLock;
+pub(super) use workers_core::lock::write_private_atomic;
 
 const MISSING_CONFIG: &str = "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
 const MISSING_WORKERS: &str = "{\n  \"workers\": {}\n}\n";
 static SAVING: Mutex<()> = Mutex::new(());
-static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static DRAFT_REVISION: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static SAVE_TEST: Mutex<()> = Mutex::new(());
@@ -183,6 +181,16 @@ impl std::fmt::Display for SaveIssue {
     }
 }
 
+impl From<LockError> for SaveIssue {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy => Self::Busy,
+            LockError::WorkerBusy { writer, pid } => Self::WorkerBusy { writer, pid },
+            LockError::Io(e) => Self::Io(e),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SaveError {
     pub file: PathBuf,
@@ -212,7 +220,7 @@ impl LocalDraft {
             } else {
                 let legacy = config_read(&paths, LocalFile::LegacyWorkers)?;
                 let legacy = serde_json::from_str(&legacy.raw).unwrap_or_default();
-                Ok(migrate_workers(&legacy, &config.value["agents"], &paths.default_worker_agent))
+                Ok(migrate_workers(&legacy, &config.value["agents"], paths.default_worker_agent()))
             }
         })?;
         let last_magic_plugins = magic_plugins(&config.value);
@@ -417,7 +425,7 @@ impl LocalDraft {
             edits.push((LocalFile::OpenCode, raw));
         }
         if workers_changed {
-            self.paths.check_migrated().map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
+            check_migrated(&self.paths).map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
             check_workers(&self.workers.value).map_err(|e| error(LocalFile::Workers, SaveIssue::Invalid(e)))?;
             if config_changed {
                 self.validate_worker_targets(&self.config.value).map_err(|issue| error(LocalFile::Workers, issue))?;
@@ -685,7 +693,8 @@ impl DraftFile {
         } else {
             logical.clone()
         };
-        let worker_lock = (file == LocalFile::Workers).then(|| WorkerFileLock::acquire(&target)).transpose()?;
+        let worker_lock =
+            (file == LocalFile::Workers).then(|| WorkerFileLock::acquire(&target).map_err(SaveIssue::from)).transpose()?;
         let current = self.snapshot.checked_bytes()?;
         let path = &target;
         fs::create_dir_all(parent(path)).map_err(SaveIssue::Io)?;
@@ -729,194 +738,6 @@ fn same_worker_order(before: &Value, after: &Value) -> bool {
 
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
-}
-
-// This must match worker-config-edit.mjs. The exclusive file belongs to the
-// resolved target, so a symlink and its target can't grant two write locks.
-fn worker_target(path: &Path) -> io::Result<PathBuf> {
-    let mut path = path.to_owned();
-    for _ in 0..40 {
-        match fs::canonicalize(&path) {
-            Ok(target) => return Ok(target),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        path = parent(&path).join(fs::read_link(&path)?);
-                        continue;
-                    }
-                    Ok(_) => return Err(error),
-                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-                fs::create_dir_all(parent(&path))?;
-                return Ok(fs::canonicalize(parent(&path))?.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidInput, "Too many symlinks in the workers path."))
-}
-
-struct StagedFile(Option<PathBuf>);
-impl StagedFile {
-    fn new(target: &Path, purpose: &str, bytes: &[u8]) -> io::Result<Self> {
-        let mut name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
-        let seq = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        name.push(format!(".{purpose}-{now}-{}-{seq}", std::process::id()));
-        let path = target.with_file_name(name);
-        let mut file = private_create(&path)?;
-        let staged = Self(Some(path));
-        let saved = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        saved?;
-        Ok(staged)
-    }
-
-    fn keep(mut self) -> PathBuf {
-        self.0.take().expect("active staged file")
-    }
-
-    fn replace(mut self, target: &Path, exists: bool) -> io::Result<()> {
-        let source = self.0.as_deref().expect("active staged file");
-        if exists {
-            fs::rename(source, target)?;
-            self.0 = None;
-            Ok(())
-        } else {
-            // A non-cooperating writer that creates a missing target wins the race.
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-                let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-                let from = wide(&std::path::absolute(source)?);
-                let to = wide(&std::path::absolute(target)?);
-                // SAFETY: Both arguments are valid, NUL-terminated paths for this call.
-                if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                self.0 = None;
-                Ok(())
-            }
-            #[cfg(not(windows))]
-            fs::hard_link(source, target)
-        }
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(parent(path))?;
-    StagedFile::new(path, "tmp", bytes)?.replace(path, true)
-}
-
-#[cfg(not(windows))]
-fn private_create(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-#[cfg(windows)]
-fn private_create(path: &Path) -> io::Result<File> {
-    use std::{
-        ffi::c_void,
-        mem::size_of,
-        os::windows::{
-            ffi::OsStrExt,
-            io::{FromRawHandle, OwnedHandle},
-        },
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
-        Security::{
-            Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
-            GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        },
-        Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL},
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    struct LocalAllocation(*mut c_void);
-    impl Drop for LocalAllocation {
-        fn drop(&mut self) {
-            // SAFETY: Both conversion APIs below allocate with LocalAlloc.
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-    let wide = std::path::absolute(path)?.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    // SAFETY: Win32 receives valid output pointers and suitably aligned token storage.
-    // Each successful handle/allocation is transferred to its corresponding RAII owner.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _token = OwnedHandle::from_raw_handle(token);
-        let mut len = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
-        if len < size_of::<TOKEN_USER>() as u32 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-        if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-        let mut sid = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _sid = LocalAllocation(sid.cast());
-        let mut sddl = "D:P(A;;FA;;;".encode_utf16().collect::<Vec<_>>();
-        let mut digit = sid;
-        while *digit != 0 {
-            sddl.push(*digit);
-            digit = digit.add(1);
-        }
-        sddl.extend([b')' as u16, 0]);
-        let mut descriptor = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, ptr::null_mut()) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _descriptor = LocalAllocation(descriptor);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let file = CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        );
-        if file == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(File::from_raw_handle(file))
-        }
-    }
 }
 
 /// Editable logical JSON with path-bound placeholders for stored secrets.
@@ -1109,7 +930,7 @@ mod tests {
         // Write the shared owner record as workers.mjs would.
         let mut lock_path = target.as_os_str().to_os_string();
         lock_path.push(".lock");
-        worker_lock::write_test_owner(Path::new(&lock_path), "workers.mjs");
+        workers_core::lock::write_test_owner(Path::new(&lock_path), "workers.mjs");
         let error = draft.commit(next.clone(), LocalFile::Workers).unwrap_err();
         assert_eq!(error.to_string(), format!("Being saved by workers.mjs, pid {}.", std::process::id()));
         let other = r#"{"workers":{"from-cli":{"runs":"codex"}}}"#;

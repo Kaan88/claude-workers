@@ -304,7 +304,7 @@ pub enum WorkerAuthAction {
 }
 
 fn worker_helper(paths: &LocalPaths) -> Result<Command, String> {
-    paths.check_migrated()?;
+    super::paths::check_migrated(paths)?;
     let script = env::var_os("STUDIO_WORKER_AUTH_HELPER")
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.current_bridge_server().with_file_name("bridge-auth.mjs"));

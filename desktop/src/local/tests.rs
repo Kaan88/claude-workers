@@ -478,17 +478,6 @@ fn validates_v2_reasoning_limits_variants_and_rejects_bad_values() {
 }
 
 #[test]
-fn removal_and_additions_retain_unaffected_values() {
-    let before = json!({"model":"a/b","providers":{"a":{"name":"A","models":{"b":{"name":"B"},"c":{"name":"C"}}}},"snapshots":true});
-    let mut after = before.clone();
-    after["providers"]["a"]["models"].as_object_mut().unwrap().shift_remove("b");
-    after["providers"]["a"]["models"]["d"] = json!({"limit":{"context":16384}});
-    after["model"] = "a/d".into();
-    let patched = patch_jsonc(&before.to_string(), &after).unwrap();
-    assert_eq!(decode_jsonc(&patched).unwrap(), after);
-}
-
-#[test]
 fn lm_studio_listing_skips_embeddings_and_reads_native_capabilities() {
     let body = json!({"data":[
       {"id":"qwen/qwen3-coder-30b","type":"llm","state":"loaded","max_context_length":262144,"loaded_context_length":32768,"capabilities":["tool_use"]},
@@ -711,41 +700,6 @@ fn edit_policy_round_trip_preserves_owner_rules() {
 }
 
 #[test]
-fn worker_names_runners_models_efforts_and_starters_validate() {
-    assert!(check_workers(&json!({"workers":starter_workers()})).is_ok());
-    assert!(check_workers(&json!({"default":"f","workers":{"f":{"runs":"opencode","agent":"deepseek-flash","model":"deepseek/deepseek-flash","effort":"high"}}})).is_ok());
-    for (bad, err) in [
-        (json!({"workers":{"bad name":{"runs":"claude","model":"haiku"}}}), "name"),
-        (json!({"workers":{"x":{"runs":"claude","model":"gpt"}}}), "model"),
-        (json!({"workers":{"x":{"runs":"claude","model":"opus","effort":"ultra"}}}), "effort"),
-        (json!({"workers":{"x":{"model":"opus"}}}), "what runs it"),
-        (json!({"workers":{"x":{"runs":"opencode"}}}), "agent"),
-        (json!({"workers":{"x":{"runs":"opencode","agent":"a","model":"no-slash"}}}), "provider/id"),
-        (json!({"default":"gone","workers":{}}), "default worker"),
-        (json!({"workers":{"x":null}}), "what runs it"),
-        (json!({"workers":{"x":"claude"}}), "what runs it"),
-    ] {
-        assert!(check_workers(&bad).unwrap_err().contains(err));
-    }
-}
-
-#[test]
-fn malformed_workers_files_report_what_is_wrong() {
-    assert_eq!(workers_file(json!({}), "The workers file").unwrap(), json!({"workers":{}}));
-    let file = json!({"default":"a","workers":{"a":{"runs":"codex"}}});
-    assert_eq!(workers_file(file.clone(), "The workers file").unwrap(), file);
-    for v in [json!(null), json!([]), json!("text"), json!(5)] {
-        assert!(workers_file(v, "w.json").unwrap_err().contains("w.json does not hold a worker list"));
-    }
-    for v in [json!([]), json!("x")] {
-        assert!(workers_file(json!({"workers":v}), "w.json").unwrap_err().contains("\"workers\" must be an object"));
-    }
-    assert!(workers_file(json!({"workers":{"a":null}}), "w.json")
-        .unwrap_err()
-        .contains("worker \"a\" is not an object"));
-}
-
-#[test]
 fn codex_workers_defaults_efforts_and_switching_kinds() {
     assert!(check_workers(&json!({"workers":{"cx":{"runs":"codex"},"sol":{"runs":"codex","model":"gpt-6.2-sol","effort":"ultra","instructions":"Be brief."}}})).is_ok());
     assert!(check_workers(&json!({"workers":{"x":{"runs":"codex","model":"openai/gpt 6"}}}))
@@ -766,29 +720,6 @@ fn codex_workers_defaults_efforts_and_switching_kinds() {
     assert_eq!(w, json!({"runs":"opencode","description":"d","readOnly":true,"agent":"flash"}));
     switch_worker_runs(&mut w, WorkerRuns::Codex, "");
     assert_eq!(w, json!({"runs":"codex","description":"d","readOnly":true}));
-}
-
-#[test]
-fn legacy_workers_migrate_the_default_agent_and_claude_workers() {
-    let legacy = json!({"workers":{"cc-sonnet":{"model":"sonnet"},"cc-reviewer":{"model":"opus","readOnly":true}}});
-    let made =
-        migrate_workers(&legacy, &json!({"deepseek-flash":{"description":"Cheap."},"other":{}}), "deepseek-flash");
-    assert_eq!(
-        made,
-        json!({"default":"deepseek-flash","workers":{
-            "deepseek-flash":{"runs":"opencode","agent":"deepseek-flash","description":"Cheap."},
-            "cc-sonnet":{"runs":"claude","model":"sonnet"},
-            "cc-reviewer":{"runs":"claude","model":"opus","readOnly":true}
-        }})
-    );
-    assert!(check_workers(&made).is_ok());
-    assert_eq!(
-        migrate_workers(&json!({}), &json!({}), "deepseek-flash"),
-        json!({"default":"deepseek-flash","workers":{"deepseek-flash":{"runs":"opencode","agent":"deepseek-flash"}}})
-    );
-    assert_eq!(migrate_workers(&legacy, &json!({}), "deepseek-flash")["default"], "deepseek-flash");
-    assert_eq!(workers_of_agent(&made, "deepseek-flash"), ["deepseek-flash"]);
-    assert!(workers_of_agent(&made, "other").is_empty());
 }
 
 #[test]
