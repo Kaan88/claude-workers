@@ -373,4 +373,184 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
         cancel_text.contains(&format!("{slow_id} cancelled by its own server")),
         "unexpected cancel text: {cancel_text}"
     );
+
+    // 3. Reverse direction: Rust runs a fake-agy job; Node sees it in `list` and gets its `result`.
+    let (rust_start, rust_err) = rust_srv.call_tool(
+        "run",
+        json!({ "prompt": "FAKE:steer FAKE:answer from-rust", "label": "Card fixes" }),
+    );
+    assert!(!rust_err, "Rust run failed: {rust_start}");
+    let rust_job_id = rust_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("rust job id")
+        .to_string();
+    assert!(
+        rust_job_id.ends_with("-card-fixes"),
+        "expected label slug on {rust_job_id}"
+    );
+    let short_id = rust_job_id.strip_suffix("-card-fixes").unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut node_saw_running = false;
+    while Instant::now() < deadline {
+        let (list_text, list_err) = node_srv.call_tool("list", json!({}));
+        assert!(!list_err);
+        if list_text.contains(&format!(
+            "{rust_job_id} running · antigravity/gemini-4-hydrogen medium"
+        )) {
+            node_saw_running = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        node_saw_running,
+        "Node list did not see Rust's running job {rust_job_id}"
+    );
+
+    // Node fetches result using the short id (without the label slug).
+    let (node_res, node_res_err) =
+        node_srv.call_tool("result", json!({ "job": short_id, "wait_seconds": 15 }));
+    assert!(!node_res_err, "Node result failed: {node_res}");
+    assert!(
+        node_res.starts_with("from-rust"),
+        "expected from-rust reply via Node result, got: {node_res}"
+    );
+
+    // 4. Reverse cancel: Rust runs a slow job; Node cancels it via `.cancel` file.
+    let (rust_slow, rust_slow_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:steer" }));
+    assert!(!rust_slow_err, "Rust slow run failed: {rust_slow}");
+    let rust_slow_id = rust_slow
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("rust slow job id")
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let (list_text, _) = node_srv.call_tool("list", json!({}));
+        if list_text.contains(&format!("{rust_slow_id} running")) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (node_cancel, node_cancel_err) =
+        node_srv.call_tool("cancel", json!({ "job": rust_slow_id }));
+    assert!(!node_cancel_err, "Node cancel failed: {node_cancel}");
+    assert!(
+        node_cancel.contains(&format!("{rust_slow_id} cancelled by its own server")),
+        "unexpected Node cancel text: {node_cancel}"
+    );
+}
+
+#[test]
+fn rust_agy_tasks_queue_and_memory_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let node = find_node();
+    let fake_agy_mjs = root.join("test").join("fake-agy.mjs");
+
+    let state_dir = dir.path().join("tasks-state");
+    let fake_dir = dir.path().join("fake-dir");
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&fake_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_agy_exe = bin_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    if fs::hard_link(&node, &fake_agy_exe).is_err() {
+        fs::copy(&node, &fake_agy_exe).unwrap();
+    }
+
+    let workers_file = dir.path().join("workers.json");
+    fs::write(
+        &workers_file,
+        r#"{
+  "default": "agy-test",
+  "workers": {
+    "agy-test": { "runs": "antigravity", "model": "gemini-4-hydrogen", "effort": "medium" }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let env = vec![
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
+        ("WORKERS_HOME", dir.path().to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        (
+            "WORKERS_CLAUDE_FILE",
+            dir.path()
+                .join("no-legacy.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("WORKERS_ALLOW_ANY", "0".into()),
+        ("WORKERS_TASKS", "1".into()),
+        ("WORKERS_MAX_CONCURRENT", "1".into()),
+        ("WORKERS_MIN_FREE_MB", "4096".into()),
+        ("TEST_FREE_MB", "512".into()),
+        ("WORKERS_CLAUDE", "0".into()),
+        ("WORKERS_CODEX", "0".into()),
+        ("AGY_EXE", fake_agy_exe.to_string_lossy().into_owned()),
+        ("FAKE_AGY_NODE", fake_agy_exe.to_string_lossy().into_owned()),
+        ("FAKE_DIR", fake_dir.to_string_lossy().into_owned()),
+        (
+            "NODE_OPTIONS",
+            format!("--import {}", file_url(&fake_agy_mjs)),
+        ),
+        (
+            "OPENCODE_EXE",
+            dir.path()
+                .join("no-opencode.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("WORKERS_NO_MAIN", String::new()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &env);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": { "io.modelcontextprotocol/tasks": {} }
+        },
+        "io.modelcontextprotocol/clientInfo": { "name": "tasks-test" }
+    });
+
+    // First job starts despite TEST_FREE_MB=512 < WORKERS_MIN_FREE_MB=4096 (single-job exception)
+    // and returns a 2026-07-28 MCP task.
+    let started = rust_srv.rpc(
+        "tools/call",
+        json!({
+            "name": "run",
+            "arguments": { "prompt": "FAKE:answer task-ok" },
+            "_meta": meta,
+        }),
+    );
+    assert_eq!(started["result"]["resultType"], "task");
+    let task_id = started["result"]["taskId"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut completed_text = String::new();
+    while Instant::now() < deadline {
+        let got = rust_srv.rpc("tasks/get", json!({ "taskId": task_id, "_meta": meta }));
+        if got["result"]["status"] == "completed" {
+            completed_text = got["result"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert_eq!(got["result"]["result"]["isError"], false);
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        completed_text.starts_with("task-ok"),
+        "expected task-ok from tasks/get, got: {completed_text}"
+    );
 }
