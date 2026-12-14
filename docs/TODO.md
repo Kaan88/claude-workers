@@ -49,3 +49,15 @@ What is left:
   "Signing in on a server over SSH").
 - **Left:** prune saved conversations now and then with `agy conversations clean` (agy 1.5.30 has no
   no-session flag); Google's own tools-through-MCP path is checked only on Windows.
+
+## Moved from Claude Switch's to-do (2026-12-14)
+
+- **Fewer jobs at once by default.** `WORKERS_MAX_CONCURRENT` defaults to 10 (`server.mjs`). Lower it to 4 or 5,
+  or admit a job only when enough memory is free.
+- **Lighter same-account jobs.** A job on the session's own account costs about 0.5 GB as a separate process;
+  an in-session subagent would not. On hold while the `cc-*` workers are off (anthropics/claude-code#97074).
+- **One bridge for all sessions.** Each Claude Code tab starts its own bridge (about 325 MB together); share one
+  over a named pipe. Also A/B `BUN_OPTIONS=--smol` on one job.
+- **`codexCommand` misreads some commands** (only the label shown for a Codex shell step):
+  `pwsh -Command 'a' ; 'b'` gives `a' ; 'b`, doubled `''` inside single quotes are not undone, and
+  `bash -x script.sh` gives `script.sh` alone. Switch fixed its own copy on 2026-12-07.
