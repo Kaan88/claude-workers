@@ -4,9 +4,8 @@ use crate::{
     workers::WorkerRuns,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,7 +13,7 @@ use std::{
 
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct WorkerQuotas(BTreeMap<String, Value>);
+pub struct WorkerQuotas(Map<String, Value>);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,7 +141,7 @@ impl WorkerQuotas {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|v| match v {
-                Value::Object(map) => Some(Self(map.into_iter().collect())),
+                Value::Object(map) => Some(Self(map)),
                 _ => None,
             })
             .unwrap_or_default()
@@ -174,36 +173,38 @@ impl WorkerQuotas {
         if runs == WorkerRuns::OpenCode {
             return None;
         }
-        let (plan_key, raw_plan) = if runs == WorkerRuns::Antigravity {
-            let keys = match model {
-                Some(model) if !model.is_empty() && !model.starts_with("gemini-") => {
-                    ["antigravity/3p", "antigravity/claude-and-gpt-models"]
-                }
-                _ => ["antigravity/gemini", "antigravity/gemini-models"],
-            };
-            keys.iter()
-                .filter_map(|key| {
-                    let v = self.0.get(*key)?;
-                    let ra = decode_plan_read_at(v)?;
-                    Some(((*key).to_string(), v, ra))
-                })
-                .max_by(|a, b| a.2.total_cmp(&b.2))
-                .map(|(k, v, _)| (k, v))?
-        } else {
-            self.0
-                .iter()
-                .filter_map(|(key, v)| {
-                    if key.as_str() == runner
-                        || key.split_once('/').is_some_and(|(kind, _)| kind == runner)
-                    {
-                        let ra = decode_plan_read_at(v)?;
-                        Some((key.clone(), v, ra))
-                    } else {
-                        None
+        let (plan_key, raw_plan) = {
+            let agy_keys = if runs == WorkerRuns::Antigravity {
+                Some(match model {
+                    Some(model) if !model.is_empty() && !model.starts_with("gemini-") => {
+                        ["antigravity/3p", "antigravity/claude-and-gpt-models"]
                     }
+                    _ => ["antigravity/gemini", "antigravity/gemini-models"],
                 })
-                .max_by(|a, b| a.2.total_cmp(&b.2))
-                .map(|(k, v, _)| (k, v))?
+            } else {
+                None
+            };
+            // Match Node's `Object.entries(readings).filter(...).sort(([, a], [, b]) => b.readAt - a.readAt)[0]`:
+            // iterate in JSON insertion order and keep the first entry on equal `readAt` timestamps.
+            let mut best: Option<(String, &Value, f64)> = None;
+            for (key, v) in &self.0 {
+                let matched = if let Some(keys) = agy_keys {
+                    keys.contains(&key.as_str())
+                } else {
+                    key.as_str() == runner
+                        || key.split_once('/').is_some_and(|(kind, _)| kind == runner)
+                };
+                if !matched {
+                    continue;
+                }
+                let Some(ra) = decode_plan_read_at(v) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|b| ra > b.2) {
+                    best = Some((key.clone(), v, ra));
+                }
+            }
+            best.map(|(k, v, _)| (k, v))?
         };
         let plan = decode_plan_reading(raw_plan)?;
         let window = plan
@@ -456,19 +457,25 @@ pub fn parse_antigravity_quota(data: &Value) -> Vec<QuotaEntry> {
     out
 }
 
-/// Records normalized quota entries into `quota.json` under `WorkerFileLock` + atomic write.
-/// Matches `quota.mjs:quotaStore.record`.
+/// Records normalized quota entries into `quota.json` under `WorkerFileLock` + atomic write,
+/// using the current timestamp. Matches `quota.mjs:quotaStore.record`.
 pub fn record_quotas(file: &Path, entries: &[QuotaEntry]) -> io::Result<()> {
+    let read_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    record_quotas_at(file, entries, read_at)
+}
+
+/// Records normalized quota entries into `quota.json` with an explicit ingestion timestamp
+/// `read_at` (milliseconds since UNIX epoch).
+pub fn record_quotas_at(file: &Path, entries: &[QuotaEntry], read_at: u64) -> io::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let read_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
     let lock = WorkerFileLock::acquire_as(file, "bridge quota", Duration::from_secs(5))
         .map_err(|e| io::Error::other(e.to_string()))?;
     lock.commit::<(), LockError>(|| {
@@ -975,5 +982,55 @@ mod tests {
         assert!(entries.is_empty());
         assert!(parse_iso8601_secs("2026-12-20T18:00:00+💥").is_none());
         assert!(parse_iso8601_secs("2026-12-20T18:00:00+0200").is_some());
+    }
+
+    #[test]
+    fn equal_timestamp_plans_match_node_first_entry_tie_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.json");
+        // Plus appears first with 1%, Pro appears second with 80%, identical readAt:
+        // Node's stable descending sort picks the first entry ("codex/plus", 1%).
+        fs::write(
+            &file,
+            r#"{
+              "codex/plus": {
+                "readAt": 1700000000000,
+                "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }]
+              },
+              "codex/pro": {
+                "readAt": 1700000000000,
+                "windows": [{ "name": "5-hour", "remaining": 0.80, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }]
+              }
+            }"#,
+        )
+        .unwrap();
+        let q = WorkerQuotas::read(file.clone());
+        let picked = q
+            .tightest_at(WorkerRuns::Codex, None, 1_700_000_000.0)
+            .expect("codex quota");
+        assert_eq!(picked.plan, "codex/plus");
+        assert!((picked.remaining - 0.01).abs() < 1e-9);
+
+        // Reversed JSON insertion order (Pro first, Plus second): picks "codex/pro".
+        fs::write(
+            &file,
+            r#"{
+              "codex/pro": {
+                "readAt": 1700000000000,
+                "windows": [{ "name": "5-hour", "remaining": 0.80, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }]
+              },
+              "codex/plus": {
+                "readAt": 1700000000000,
+                "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }]
+              }
+            }"#,
+        )
+        .unwrap();
+        let q2 = WorkerQuotas::read(file);
+        let picked2 = q2
+            .tightest_at(WorkerRuns::Codex, None, 1_700_000_000.0)
+            .expect("codex quota");
+        assert_eq!(picked2.plan, "codex/pro");
+        assert!((picked2.remaining - 0.80).abs() < 1e-9);
     }
 }
