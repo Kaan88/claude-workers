@@ -2472,6 +2472,7 @@ mod tests {
             worker: None,
             model: "codex/gpt-test".into(),
             effort: None,
+            effort_default: None,
             wait_pool: None,
             wait_memory: None,
             child_pid: None,

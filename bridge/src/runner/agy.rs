@@ -37,6 +37,84 @@ pub const AGY_SANDBOX_NOTE: &str =
 pub const AGY_SIGN_IN: &str =
     "Antigravity authentication required; run agy once in a terminal to sign in";
 
+/// Default reasoning effort for unsuffixed Antigravity model families.
+/// Neither `agy models` nor Antigravity's local settings/cache files publish per-model defaults.
+const AGY_MODEL_DEFAULT_EFFORTS: &[(&str, &str)] = &[("gemini-4-neon", "high")];
+const AGY_FALLBACK_DEFAULT_EFFORT: &str = "medium";
+
+/// Extracts the effort carried by a suffixed Antigravity model id (e.g. `gemini-4-neon-high`).
+pub fn agy_model_suffix_effort(model: &str) -> Option<String> {
+    let (family, suffix) = model.trim().rsplit_once('-')?;
+    if family.is_empty() {
+        return None;
+    }
+    let lower = suffix.to_ascii_lowercase();
+    workers_core::workers::AGY_EFFORTS
+        .iter()
+        .any(|&e| e == lower)
+        .then_some(lower)
+}
+
+fn agy_unsuffixed_default_effort(model: &str) -> &'static str {
+    let lower = model.trim().to_ascii_lowercase();
+    AGY_MODEL_DEFAULT_EFFORTS
+        .iter()
+        .find(|(family, _)| *family == lower)
+        .map(|(_, effort)| *effort)
+        .unwrap_or(AGY_FALLBACK_DEFAULT_EFFORT)
+}
+
+fn agy_settings_model_effort(home: &Path) -> Option<String> {
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let model = val.get("model").and_then(Value::as_str)?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(open) = model.rfind('(') {
+        if let Some(inner) = model[open + 1..].strip_suffix(')') {
+            let eff = inner.trim().to_ascii_lowercase();
+            if workers_core::workers::AGY_EFFORTS.iter().any(|&e| e == eff) {
+                return Some(eff);
+            }
+        }
+    }
+    if !model.chars().any(char::is_whitespace) {
+        if let Some(eff) = agy_model_suffix_effort(model) {
+            return Some(eff);
+        }
+        return Some(agy_unsuffixed_default_effort(model).to_string());
+    }
+    None
+}
+
+/// Resolves `(effort, effort_default)` for an Antigravity model when neither call nor worker
+/// set an explicit effort.
+pub fn agy_default_effort_at(home: &Path, model: &str) -> (Option<String>, Option<bool>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return match agy_settings_model_effort(home) {
+            Some(eff) => (Some(eff), Some(true)),
+            None => (None, None),
+        };
+    }
+    if let Some(eff) = agy_model_suffix_effort(trimmed) {
+        return (Some(eff), None);
+    }
+    (
+        Some(agy_unsuffixed_default_effort(trimmed).to_string()),
+        Some(true),
+    )
+}
+
+pub fn agy_default_effort(model: &str) -> (Option<String>, Option<bool>) {
+    agy_default_effort_at(&workers_core::paths::home_path(), model)
+}
+
 const AGY_INSPECTION_ARGS: &str = r"(?:[ \t]+[^\r\n;&|<>$`(){}]*)?";
 
 const AGY_INSPECTION_COMMANDS: &[(&str, bool)] = &[
@@ -267,6 +345,57 @@ fn is_write_tool(name: &str) -> bool {
     )
 }
 
+fn agy_denied_names(denied: &[&Value]) -> Vec<String> {
+    denied
+        .iter()
+        .filter_map(|item| {
+            item.get("display_name")
+                .and_then(Value::as_str)
+                .map(clean_agy)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.get("action")
+                        .and_then(Value::as_str)
+                        .map(clean_agy)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .collect()
+}
+
+fn record_refused(refused: &mut Vec<String>, display_parts: &[String]) {
+    if display_parts.is_empty() {
+        if !refused.iter().any(|r| r == "a tool") {
+            refused.push("a tool".into());
+        }
+        return;
+    }
+    for name in display_parts {
+        if !refused.iter().any(|r| r == name) {
+            refused.push(name.clone());
+        }
+    }
+}
+
+pub fn agy_refusal_message(display_parts: &[String], allow_edits: bool) -> String {
+    let display = if display_parts.is_empty() {
+        "a tool".to_string()
+    } else {
+        display_parts.join(", ")
+    };
+    if allow_edits {
+        format!(
+            "The bridge refused {display}: these commands are not allowed in worker jobs. Do not retry refused actions or work around them. Continue the task without them, and say in your report what you could not do because of it."
+        )
+    } else {
+        format!(
+            "The bridge refused {display}: this is a READ-ONLY job; only inspection commands run and files cannot be changed. Do not retry refused actions. Continue the task without it and give your report."
+        )
+    }
+}
+
 /// Refreshes Antigravity quota via `agy usage --json` if older than 60s.
 /// Ports `server.mjs:agyQuota`.
 pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
@@ -331,6 +460,7 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
 struct AgyAcc {
     texts: Vec<String>,
     agy_answers: Vec<String>,
+    refused: Vec<String>,
     errors: Vec<String>,
     tokens: u64,
     reasoning: u64,
@@ -345,6 +475,7 @@ impl AgyAcc {
         Self {
             texts: Vec::new(),
             agy_answers: Vec::new(),
+            refused: Vec::new(),
             errors: Vec::new(),
             tokens: 0,
             reasoning: 0,
@@ -418,6 +549,9 @@ fn build_summary(
     }
     if let Some(n) = s.note.as_deref().filter(|v| !v.is_empty()) {
         lines.push(format!("note: {n}"));
+    }
+    if !acc.refused.is_empty() {
+        lines.push(format!("Refused commands: {}", acc.refused.join(", ")));
     }
     if !acc.errors.is_empty() {
         let start = acc.errors.len().saturating_sub(3);
@@ -976,27 +1110,12 @@ pub async fn run_agy(
                                     }
 
                                     let mut should_abort = false;
-                                    if !denied.is_empty() && !allow_edits {
+                                    if !denied.is_empty() {
+                                        let display_parts = agy_denied_names(&denied);
+                                        record_refused(&mut acc.refused, &display_parts);
                                         if resumes_count < 3 {
                                             resumes_count += 1;
-                                            let display_parts: Vec<String> = denied
-                                                .iter()
-                                                .filter_map(|item| {
-                                                    item.get("display_name")
-                                                        .or_else(|| item.get("action"))
-                                                        .and_then(Value::as_str)
-                                                        .map(clean_agy)
-                                                        .filter(|s| !s.is_empty())
-                                                })
-                                                .collect();
-                                            let display = if display_parts.is_empty() {
-                                                "a tool".to_string()
-                                            } else {
-                                                display_parts.join(", ")
-                                            };
-                                            let cont_text = format!(
-                                                "The bridge refused {display}: this is a READ-ONLY job; only inspection commands run and files cannot be changed. Do not retry refused actions. Continue the task without it and give your report."
-                                            );
+                                            let cont_text = agy_refusal_message(&display_parts, allow_edits);
                                             if let Some(tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
                                                 let frame = json!({ "event": "user", "message": { "content": cont_text } });
                                                 let line = format!("{frame}\n");
@@ -1008,8 +1127,14 @@ pub async fn run_agy(
                                             }
                                         } else {
                                             acc.agy_answers.push("Antigravity stopped on refused commands.".into());
+                                            if allow_edits {
+                                                acc.errors.push("Antigravity stopped on refused commands.".into());
+                                                if !pending_turns.is_empty() {
+                                                    should_abort = true;
+                                                }
+                                            }
                                         }
-                                    } else if rstatus != "SUCCESS" || !denied.is_empty() {
+                                    } else if rstatus != "SUCCESS" {
                                         let err_raw = body
                                             .get("error")
                                             .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
@@ -1017,8 +1142,6 @@ pub async fn run_agy(
                                         let cleaned_err = clean_agy(err_raw);
                                         let err_msg = if !cleaned_err.is_empty() {
                                             cleaned_err
-                                        } else if !denied.is_empty() {
-                                            "Antigravity refused a tool in auto mode.".to_string()
                                         } else {
                                             format!("Antigravity returned {rstatus}")
                                         };
@@ -1294,7 +1417,12 @@ pub async fn run_agy(
                 job.state.session, acc.tokens, acc.reasoning
             )
         };
-        let footer = format!("\n\n---\n{session_line}stats: {stats_str}");
+        let refused_line = if acc.refused.is_empty() {
+            String::new()
+        } else {
+            format!("Refused commands: {}\n", acc.refused.join(", "))
+        };
+        let footer = format!("\n\n---\n{refused_line}{session_line}stats: {stats_str}");
         let body_max = max_reply.saturating_sub(footer.chars().count());
         format!("{}{footer}", cap(&text, body_max, &job.state.log))
     } else {
@@ -1474,5 +1602,105 @@ mod tests {
     fn clean_agy_strips_powershell_drive_noise() {
         let noisy = "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.\r\nPONG";
         assert_eq!(clean_agy(noisy), "PONG");
+    }
+
+    #[test]
+    fn agy_refusal_messages_distinguish_edit_and_read_only() {
+        let parts = vec!["git push".to_string(), "rm -rf".to_string()];
+        let edit_msg = agy_refusal_message(&parts, true);
+        assert!(edit_msg.starts_with(
+            "The bridge refused git push, rm -rf: these commands are not allowed in worker jobs."
+        ));
+        assert!(edit_msg.contains("Do not retry refused actions or work around them."));
+        assert!(edit_msg.contains("say in your report what you could not do because of it."));
+
+        let ro_msg = agy_refusal_message(&parts, false);
+        assert!(ro_msg.starts_with("The bridge refused git push, rm -rf: this is a READ-ONLY job;"));
+
+        let fallback = agy_refusal_message(&[], true);
+        assert!(fallback.starts_with(
+            "The bridge refused a tool: these commands are not allowed in worker jobs."
+        ));
+    }
+
+    #[test]
+    fn agy_denied_names_and_record_refused_deduplicate() {
+        let a = json!({ "display_name": "git push", "action": "command" });
+        let b = json!({ "display_name": "", "action": "write_file" });
+        let c = json!({ "display_name": "git push" });
+        let names = agy_denied_names(&[&a, &b, &c]);
+        assert_eq!(names, vec!["git push", "write_file", "git push"]);
+
+        let mut refused = Vec::new();
+        record_refused(&mut refused, &names);
+        record_refused(&mut refused, &[]);
+        record_refused(&mut refused, &[]);
+        assert_eq!(refused, vec!["git push", "write_file", "a tool"]);
+    }
+
+    #[test]
+    fn agy_default_effort_covers_table_suffix_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon"),
+            (Some("high".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-hydrogen"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-carbon"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "claude-sonnet-5-5"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon-high"),
+            (Some("high".into()), None)
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon-low"),
+            (Some("low".into()), None)
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-hydrogen-xhigh"),
+            (Some("xhigh".into()), None)
+        );
+
+        // No settings.json -> unknown for antigravity/default
+        assert_eq!(agy_default_effort_at(home, ""), (None, None));
+
+        // settings.json with display label carrying effort
+        let settings = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, r#"{"model":"Gemini 4 Neon (Medium)"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("medium".into()), Some(true))
+        );
+
+        // Non-effort parenthetical label is not misparsed as an effort
+        fs::write(&settings, r#"{"model":"Orchestrator (Carbon)"}"#).unwrap();
+        assert_eq!(agy_default_effort_at(home, ""), (None, None));
+
+        // Model id in settings.json
+        fs::write(&settings, r#"{"model":"gemini-4-neon"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("high".into()), Some(true))
+        );
+        fs::write(&settings, r#"{"model":"gemini-4-neon-low"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("low".into()), Some(true))
+        );
     }
 }

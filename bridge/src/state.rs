@@ -631,6 +631,8 @@ pub struct JobState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_pool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_memory: Option<String>,
@@ -1931,6 +1933,7 @@ pub fn list_line(cfg: &Config, s: &JobState, queued: &[&JobState], now: u64) -> 
         &s.model
     };
     let model = match s.effort.as_deref().filter(|e| !e.is_empty()) {
+        Some(eff) if s.effort_default == Some(true) => format!("{base_model} {eff} (default)"),
         Some(eff) => format!("{base_model} {eff}"),
         None => base_model.to_string(),
     };
@@ -2057,6 +2060,7 @@ mod tests {
             worker: None,
             model: "antigravity/gemini-4-hydrogen".into(),
             effort: None,
+            effort_default: None,
             wait_pool: None,
             wait_memory: None,
             child_pid: None,
@@ -2137,6 +2141,49 @@ mod tests {
             list_line(&cfg, &lost, &[], now),
             "job_a_5 lost · antigravity/gemini-4-hydrogen high · owner pid 1234"
         );
+
+        let mut def_running = sample_job("job_a_6", "running");
+        def_running.model = "antigravity/gemini-4-neon".into();
+        def_running.effort = Some("high".into());
+        def_running.effort_default = Some(true);
+        let dline = list_line(&cfg, &def_running, &[], now);
+        assert!(
+            dline.starts_with(
+                "job_a_6 running · antigravity/gemini-4-neon high (default) · owner pid 1234 alive · started "
+            ),
+            "got: {dline}"
+        );
+
+        let mut def_lost = sample_job("job_a_7", "lost");
+        def_lost.model = "codex/gpt-6.3-astra".into();
+        def_lost.effort = Some("medium".into());
+        def_lost.effort_default = Some(true);
+        assert_eq!(
+            list_line(&cfg, &def_lost, &[], now),
+            "job_a_7 lost · codex/gpt-6.3-astra medium (default) · owner pid 1234"
+        );
+    }
+
+    #[test]
+    fn effort_default_serializes_as_camel_case_only_when_set() {
+        let mut s = sample_job("job_e_1", "queued");
+        let v_none = serde_json::to_value(&s).unwrap();
+        assert!(v_none.get("effort").is_none());
+        assert!(v_none.get("effortDefault").is_none());
+
+        s.effort = Some("high".into());
+        let v_explicit = serde_json::to_value(&s).unwrap();
+        assert_eq!(v_explicit["effort"], "high");
+        assert!(v_explicit.get("effortDefault").is_none());
+
+        s.effort_default = Some(true);
+        let v_default = serde_json::to_value(&s).unwrap();
+        assert_eq!(v_default["effort"], "high");
+        assert_eq!(v_default["effortDefault"], true);
+
+        let roundtrip: JobState = serde_json::from_value(v_default).unwrap();
+        assert_eq!(roundtrip.effort.as_deref(), Some("high"));
+        assert_eq!(roundtrip.effort_default, Some(true));
     }
 
     #[test]
