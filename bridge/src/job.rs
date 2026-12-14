@@ -235,9 +235,6 @@ async fn run_limited(
     mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
     steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
 ) {
-    let mut held_all: Option<PathBuf> = None;
-    let mut held_local: Option<PathBuf> = None;
-
     loop {
         // Check if cancelled while queued
         if let Ok(kind) = cancel_rx.try_recv() {
@@ -252,7 +249,11 @@ async fn run_limited(
 
         let acquired = {
             let mut st = state.lock().await;
-            if st.jobs.get(&job_id).is_none_or(|j| j.cancelled) {
+            if st
+                .jobs
+                .get(&job_id)
+                .is_none_or(|j| j.cancelled || !j.state.is_pending())
+            {
                 finish_job(
                     &mut st,
                     &job_id,
@@ -303,20 +304,18 @@ async fn run_limited(
                     let free_bytes = free_memory_bytes(test_free_mb.as_deref());
                     wait_mem = memory_wait(free_bytes, min_free_mb, active_others);
                     if wait_mem.is_empty() {
-                        held_all = all_slot;
-                        held_local = own;
                         true
                     } else {
-                        st.store.release_slot(all_path);
+                        st.store.release_slot(all_path, &job_id);
                         if let Some(ref lp) = own {
-                            st.store.release_slot(lp);
+                            st.store.release_slot(lp, &job_id);
                         }
                         wait_pool.clear();
                         false
                     }
                 } else {
                     if let Some(ref lp) = own {
-                        st.store.release_slot(lp);
+                        st.store.release_slot(lp, &job_id);
                     }
                     false
                 }
@@ -358,9 +357,18 @@ async fn run_limited(
         }
     }
 
-    // Clear wait markers before starting the runner
+    // Clear wait markers before starting the runner, verifying we were not cancelled while waiting.
     let kind = {
         let mut st = state.lock().await;
+        let still_active = st
+            .jobs
+            .get(&job_id)
+            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+            && st.store.holds_slot_for(&job_id);
+        if !still_active {
+            st.store.release_job_slots(&job_id);
+            return;
+        }
         if let Some(job) = st.jobs.get_mut(&job_id) {
             job.state.wait_pool = None;
             job.state.wait_memory = None;
@@ -394,14 +402,9 @@ async fn run_limited(
         }
     }
 
-    // Ensure slots are always released even if the runner returned early
+    // Release any slot still owned by this specific job_id (single-use; safe if finish_job
+    // already released it or another job reused the slot path).
     let mut st = state.lock().await;
-    if let Some(ref p) = held_all {
-        st.store.release_slot(p);
-    }
-    if let Some(ref p) = held_local {
-        st.store.release_slot(p);
-    }
     st.store.release_job_slots(&job_id);
 }
 

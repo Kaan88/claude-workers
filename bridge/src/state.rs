@@ -818,8 +818,11 @@ impl StateStore {
 
     pub fn cleanup_on_exit(&self) {
         let _ = fs::remove_file(self.instance_path(self.pid));
-        for path in self.held.keys() {
-            if self.slot_info(path).is_some_and(|i| i.pid == self.pid) {
+        for (path, job_id) in &self.held {
+            if self
+                .slot_info(path)
+                .is_some_and(|i| i.pid == self.pid && i.job == *job_id)
+            {
                 let _ = fs::remove_file(path);
             }
         }
@@ -1370,11 +1373,24 @@ impl StateStore {
         None
     }
 
-    pub fn release_slot(&mut self, path: &Path) {
+    pub fn holds_slot_for(&self, job_id: &str) -> bool {
+        self.held.values().any(|j| j == job_id)
+    }
+
+    /// Releases a single-use slot owned by `(self.pid, job_id)`.
+    /// Never removes a slot that was already released or re-acquired by another job.
+    pub fn release_slot(&mut self, path: &Path, job_id: &str) -> bool {
+        if self.held.get(path).map(String::as_str) != Some(job_id) {
+            return false;
+        }
         self.held.remove(path);
-        if self.slot_info(path).is_some_and(|i| i.pid == self.pid) {
+        if self
+            .slot_info(path)
+            .is_some_and(|i| i.pid == self.pid && i.job == job_id)
+        {
             let _ = fs::remove_file(path);
         }
+        true
     }
 
     pub fn release_job_slots(&mut self, job_id: &str) {
@@ -1385,7 +1401,7 @@ impl StateStore {
             .map(|(p, _)| p.clone())
             .collect();
         for p in paths {
-            self.release_slot(&p);
+            self.release_slot(&p, job_id);
         }
     }
 
@@ -1452,9 +1468,13 @@ impl StateStore {
         };
         for entry in entries.flatten() {
             let p = entry.path();
+            let Ok(stale_raw) = fs::read(&p) else {
+                continue;
+            };
             if self.slot_info(&p).is_some_and(|i| i.job == job_id)
                 && !self.held.contains_key(&p)
                 && self.slot_stale(&p, now)
+                && fs::read(&p).ok().as_deref() == Some(stale_raw.as_slice())
                 && fs::remove_file(&p).is_ok()
             {
                 n += 1;
@@ -2186,5 +2206,50 @@ mod tests {
         let info = store.slot_info(&slot).unwrap();
         assert_eq!(info.pid, std::process::id());
         assert_eq!(info.job, "job_new_2");
+    }
+
+    #[test]
+    fn slot_release_requires_job_ownership_and_never_frees_successor_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path().to_path_buf());
+
+        // Job A takes the only machine slot.
+        let slot_a = store
+            .try_take("all", 1, "job_a", &HashMap::new())
+            .expect("job_a takes all.0");
+        assert!(store.holds_slot_for("job_a"));
+
+        // Job A is cancelled during preparation -> finish_job releases job_a's slots.
+        store.release_job_slots("job_a");
+        assert!(!store.holds_slot_for("job_a"));
+        assert!(!slot_a.exists());
+
+        // Job B acquires the same slot path all.0 under the same bridge PID.
+        let slot_b = store
+            .try_take("all", 1, "job_b", &HashMap::new())
+            .expect("job_b takes all.0");
+        assert_eq!(slot_a, slot_b);
+        assert!(store.holds_slot_for("job_b"));
+
+        // Job A's delayed runner cleanup tries to release its remembered path and job slots.
+        assert!(!store.release_slot(&slot_a, "job_a"));
+        store.release_job_slots("job_a");
+
+        // Job B's slot must remain intact on disk and in memory; Job C cannot enter.
+        assert!(slot_b.exists(), "job_b slot file must remain on disk");
+        assert!(store.holds_slot_for("job_b"));
+        assert_eq!(
+            store.slot_info(&slot_b).map(|i| i.job),
+            Some("job_b".to_string())
+        );
+        assert!(
+            store.try_take("all", 1, "job_c", &HashMap::new()).is_none(),
+            "job_c must be blocked while job_b owns the only slot"
+        );
+
+        // When Job B finishes, its own release succeeds.
+        assert!(store.release_slot(&slot_b, "job_b"));
+        assert!(!slot_b.exists());
+        assert!(!store.holds_slot_for("job_b"));
     }
 }

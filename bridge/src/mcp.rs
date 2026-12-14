@@ -1527,62 +1527,95 @@ pub(crate) async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (S
     let child_unverified = "no verified process tree to stop";
 
     if is_own {
-        if s.status == "queued" {
-            let mut st = state.lock().await;
-            if let Some(job) = st.jobs.get_mut(&id) {
-                job.cancelled = true;
-                if let Some(ref tx) = job.cancel_tx {
-                    let _ = tx.send(JobCancel::User);
-                }
-            }
-            finish_job(
-                &mut st,
-                &id,
-                "cancelled",
-                "cancelled before it started".into(),
-                false,
-            );
-            return (format!("{id} cancelled before it started"), false);
+        enum OwnCancelAction {
+            CancelledQueued,
+            WaitRunning(Arc<tokio::sync::Notify>),
+            AlreadyTerminal,
         }
-        if s.status == "running" {
-            let notify = {
-                let mut st = state.lock().await;
+        let action = {
+            let mut st = state.lock().await;
+            let status = st
+                .jobs
+                .get(&id)
+                .map(|j| j.state.status.clone())
+                .unwrap_or_default();
+            if status == "queued" {
                 if let Some(job) = st.jobs.get_mut(&id) {
                     job.cancelled = true;
                     if let Some(ref tx) = job.cancel_tx {
                         let _ = tx.send(JobCancel::User);
                     }
-                    Some(job.done_notify.clone())
-                } else {
-                    None
                 }
-            };
-            if let Some(n) = notify {
-                let _ = tokio::time::timeout(Duration::from_secs(25), n.notified()).await;
+                finish_job(
+                    &mut st,
+                    &id,
+                    "cancelled",
+                    "cancelled before it started".into(),
+                    false,
+                );
+                OwnCancelAction::CancelledQueued
+            } else if status == "running" {
+                if let Some(job) = st.jobs.get_mut(&id) {
+                    job.cancelled = true;
+                    if let Some(ref tx) = job.cancel_tx {
+                        let _ = tx.send(JobCancel::User);
+                    }
+                    OwnCancelAction::WaitRunning(job.done_notify.clone())
+                } else {
+                    OwnCancelAction::AlreadyTerminal
+                }
+            } else {
+                OwnCancelAction::AlreadyTerminal
             }
-            let st = state.lock().await;
-            if let Some(job) = st.jobs.get(&id) {
-                let how = if job.tree_kill_requested {
-                    format!(
-                        "process tree {} stop requested",
-                        job.state.child_pid.unwrap_or(0)
-                    )
-                } else {
-                    child_unverified.to_string()
-                };
-                let ses_note = if job.state.session.is_empty() {
-                    String::new()
-                } else {
-                    format!("; session {}", job.state.session)
-                };
-                let rl = resume_line(&job.state.reply);
-                let msg = if rl.is_empty() {
-                    format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.")
-                } else {
-                    format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.\n{rl}")
-                };
-                return (msg.trim().to_string(), false);
+        };
+        match action {
+            OwnCancelAction::CancelledQueued => {
+                return (format!("{id} cancelled before it started"), false);
             }
+            OwnCancelAction::WaitRunning(n) => {
+                let notified = n.notified();
+                let still_pending = {
+                    let st = state.lock().await;
+                    st.jobs.get(&id).is_some_and(|j| j.state.is_pending())
+                };
+                if still_pending {
+                    let _ = tokio::time::timeout(Duration::from_secs(25), notified).await;
+                }
+                let st = state.lock().await;
+                if let Some(job) = st.jobs.get(&id) {
+                    let how = if job.tree_kill_requested {
+                        format!(
+                            "process tree {} stop requested",
+                            job.state.child_pid.unwrap_or(0)
+                        )
+                    } else {
+                        child_unverified.to_string()
+                    };
+                    let ses_note = if job.state.session.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; session {}", job.state.session)
+                    };
+                    if job.state.is_pending() {
+                        return (
+                            format!(
+                                "{id} stop requested ({how}), but it has not finished stopping yet{ses_note}."
+                            ),
+                            false,
+                        );
+                    }
+                    let rl = resume_line(&job.state.reply);
+                    let msg = if rl.is_empty() {
+                        format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.")
+                    } else {
+                        format!(
+                            "{id} stopped ({how}). Edits it made stay on disk{ses_note}.\n{rl}"
+                        )
+                    };
+                    return (msg.trim().to_string(), false);
+                }
+            }
+            OwnCancelAction::AlreadyTerminal => {}
         }
     }
 
