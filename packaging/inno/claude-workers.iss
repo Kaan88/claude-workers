@@ -44,10 +44,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
-[InstallDelete]
-Type: files; Name: "{app}\bridge\*.mjs"
-Type: files; Name: "{app}\bridge\setup.sh"
-
 [Files]
 Source: "..\..\setup.ps1"; DestName: "probe-prerequisites.ps1"; Flags: dontcopy
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion

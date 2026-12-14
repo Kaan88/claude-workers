@@ -232,6 +232,62 @@ begin
   SetupLog.Update;
 end;
 
+{ Claude Code and Desktop both ship Claude.exe. Include the Desktop aliases.
+  Treat an unavailable process inventory as unsafe to proceed. }
+function ClaudeClosed: Boolean;
+var
+  Code: Integer;
+  MessageText: String;
+begin
+  Result := False;
+  repeat
+    Code := -1;
+    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -Command "if (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in ''claude'',''Claude Desktop'',''ClaudeDesktop'',''claude-desktop'' }) { exit 42 }; exit 0"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if Code = 42 then
+      MessageText := 'Close all Claude Code sessions and quit Claude Desktop, including its tray icon. Then choose Retry.'
+    else
+      MessageText := 'Setup could not check running Claude processes. Check Windows PowerShell and retry.';
+    Log(MessageText);
+    if WizardSilent then Exit;
+  until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not ClaudeClosed then
+  begin
+    Result := 'Stopping silent setup or cancelled upgrade before changing files. Close Claude Code and Claude Desktop and retry.';
+    Log(Result);
+  end;
+end;
+
+procedure RetireLegacyFiles;
+var
+  Dir: String;
+begin
+  Dir := ExpandConstant('{app}\bridge\');
+  { Only files packaged by 0.5.1, after verified registration. }
+  DeleteFile(Dir + 'bridge-auth.mjs');
+  DeleteFile(Dir + 'install.mjs');
+  DeleteFile(Dir + 'job-service.mjs');
+  DeleteFile(Dir + 'migrate.mjs');
+  DeleteFile(Dir + 'process-identity.mjs');
+  DeleteFile(Dir + 'quota.mjs');
+  DeleteFile(Dir + 'server.mjs');
+  DeleteFile(Dir + 'supervisor.mjs');
+  DeleteFile(Dir + 'worker-config-edit.mjs');
+  DeleteFile(Dir + 'worker-config.mjs');
+  DeleteFile(Dir + 'workers.mjs');
+  DeleteFile(Dir + 'setup.sh');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   I, ExitCode: Integer;
@@ -239,6 +295,11 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  if not ClaudeClosed then
+  begin
+    SetupFailureCode := 42;
+    Exit;
+  end;
   Flags := '-Bundled -SelectPrerequisites -RegisterOnly';
   for I := 0 to LastPrerequisite do
     if PrerequisiteChoice[I].Checked then
@@ -266,6 +327,7 @@ begin
       SetupFailureCode := ExitCode
     else if (Detail <> '') or (ProgressLogIssue <> '') then
       SetupFailureCode := 1;
+    if SetupFailureCode = 0 then RetireLegacyFiles;
     if WizardSilent then
     begin
       if SetupFailureCode <> 0 then
