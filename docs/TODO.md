@@ -16,3 +16,28 @@ or in Claude Workers' `server.mjs`.
   project folders, MCP servers enabled for Codex.
 - Each setting says which jobs it affects (read-only, edit, all) and is tested with a **Test** button that runs
   `gh api rate_limit` (or similar) as that worker and shows whether it got through.
+
+## Antigravity quota per model group (in progress: branch `agy-quota-groups`)
+
+`agy usage --json` now reports separate limits for "Gemini Models" and "Claude and GPT models", each with a
+weekly and a 5-hour window. Bridge 4.5.0 merges them into one "antigravity" plan, so a low Claude/GPT limit also
+refuses Gemini jobs (and the other way round), and it labels the 5-hour window "plan".
+
+- Store one reading per group (`antigravity/gemini`, `antigravity/3p`). A worker's group comes from its model
+  (`gemini-*` or empty → Gemini, anything else → Claude/GPT). Show and refuse per group. Label `5h` as 5-hour.
+- `agy` accepts a bare model family with `--effort` (`--model gemini-4-neon --effort low`), but a suffixed id with a
+  different effort fails (`gemini-4-neon-high` + `--effort low`: "conflicts with --effort"). The app's editor
+  should offer families with their effort levels, and the bridge should refuse or fix a mismatched pair.
+- Find out whether the 0.5.0 app's editor drops an Antigravity worker's model on save (seen once on 2026-12-14).
+
+## Antigravity models in the gateway
+
+Serve the `agy` models (Gemini 4 families, and Claude/GPT through Antigravity) from the gateway, the way it
+serves Codex models with `codex exec`.
+
+- Run `agy` print mode per request with the conversation on stdin, bare model family + `--effort`, and no
+  session kept. Find out how to turn off `agy`'s built-in tools (file, shell, browser) so a request can't touch
+  the server, and route the client's tools through the gateway's MCP endpoint as for Claude and Codex.
+- Each `agy` run starts with about 13–17k tokens of overhead, so short requests are expensive in quota.
+- Before building: check Google's terms. Its FAQ calls using a Google AI subscription through third-party clients
+  such as OpenCode a violation, and the gateway would put `agy` behind an API those clients call.
