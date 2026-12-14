@@ -84,8 +84,7 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
             .next()
             .unwrap_or("")
             .trim();
-        let size = usize::from_str_radix(size_line, 16)
-            .map_err(|_| "Invalid chunked size hex.")?;
+        let size = usize::from_str_radix(size_line, 16).map_err(|_| "Invalid chunked size hex.")?;
         pos += crlf + 2;
         if size == 0 {
             break;
@@ -111,7 +110,8 @@ pub async fn http_request_on_stream(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(k);
         req.push_str(": ");
@@ -258,7 +258,10 @@ pub async fn service_api(
     .await?;
 
     if !(200..300).contains(&resp.status) {
-        return Err(format!("Worker OpenCode API returned HTTP {}.", resp.status));
+        return Err(format!(
+            "Worker OpenCode API returned HTTP {}.",
+            resp.status
+        ));
     }
     if resp.status == 204 {
         return Ok(Value::Null);

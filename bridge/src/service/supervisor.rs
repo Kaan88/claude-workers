@@ -1,7 +1,4 @@
-use super::{
-    http::service_api,
-    Profile,
-};
+use super::{http::service_api, Profile};
 use crate::state::{now_ms, random_hex};
 use serde_json::Value;
 use std::{
@@ -127,8 +124,8 @@ pub async fn offer_environment(
                     }
                 }
                 if matched {
-                    let ok = socket.write_all(&payload).await.is_ok()
-                        && socket.shutdown().await.is_ok();
+                    let ok =
+                        socket.write_all(&payload).await.is_ok() && socket.shutdown().await.is_ok();
                     if let Some(sender) = tx.take() {
                         let _ = sender.send(ok);
                     }
@@ -394,7 +391,7 @@ pub async fn run_supervisor(
             let mut env_map = profile.environment(None, &profile.root, true);
             env_map.insert("WORKERS_INSIDE_WORKER".into(), "the worker service".into());
 
-            let spawn_res = (|| -> Result<Child, String> {
+            let spawn_res = {
                 let mut cmd = Command::new(&profile.exe);
                 cmd.args([
                     "serve",
@@ -415,8 +412,9 @@ pub async fn run_supervisor(
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     cmd.creation_flags(CREATE_NO_WINDOW);
                 }
-                cmd.spawn().map_err(|e| format!("spawn opencode serve: {e}"))
-            })();
+                cmd.spawn()
+                    .map_err(|e| format!("spawn opencode serve: {e}"))
+            };
 
             match spawn_res {
                 Ok(c) => {
@@ -521,15 +519,17 @@ pub async fn run_supervisor(
                 answered = true;
 
                 let has_readers = !profile.readers(Some(&svc)).await?.is_empty();
-                let active_count = service_api(&svc, "/api/session/active", "GET", None, Duration::from_secs(8))
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("data")
-                            .and_then(Value::as_object)
-                            .map(|m| m.len())
-                    })
-                    .unwrap_or(0);
+                let active_count = service_api(
+                    &svc,
+                    "/api/session/active",
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.get("data").and_then(Value::as_object).map(|m| m.len()))
+                .unwrap_or(0);
                 if has_readers || active_count > 0 {
                     idle_since = None;
                 } else {

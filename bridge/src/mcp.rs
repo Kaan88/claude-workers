@@ -1,7 +1,5 @@
 use crate::{
-    catalog::{
-        active_sessions, fetch_catalog, missing_sign_in, stop_session, OcMode,
-    },
+    catalog::{active_sessions, fetch_catalog, missing_sign_in, stop_session, OcMode},
     config::{
         check_args, is_short_job_id, is_valid_job_id, js_num, resolve_path, runner_from_model,
         use_worker, validate_args, Config, WorkerEntry, MAX_TIMEOUT_MS, MIN_MS, VERSION,
@@ -980,10 +978,8 @@ pub async fn handle_message(
                                 let mut task_val = st.task_of(&job_state);
                                 if let Some(obj) = task_val.as_object_mut() {
                                     let mut wrapped = Map::new();
-                                    wrapped.insert(
-                                        "resultType".into(),
-                                        Value::String("task".into()),
-                                    );
+                                    wrapped
+                                        .insert("resultType".into(), Value::String("task".into()));
                                     for (k, v) in std::mem::take(obj) {
                                         wrapped.insert(k, v);
                                     }
@@ -1862,7 +1858,11 @@ async fn run_problem_async(
         };
 
         // Split model#effort early so kind_of sees the clean model name.
-        if let Some(m) = args.get("model").and_then(Value::as_str).map(str::to_string) {
+        if let Some(m) = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
             if m.contains('#')
                 && args
                     .get("effort")
@@ -1876,8 +1876,14 @@ async fn run_problem_async(
             }
         }
 
-        let model = args.get("model").and_then(Value::as_str).map(str::to_string);
-        let agent = args.get("agent").and_then(Value::as_str).map(str::to_string);
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let agent = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let session = args
             .get("session")
             .and_then(Value::as_str)

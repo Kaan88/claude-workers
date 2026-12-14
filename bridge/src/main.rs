@@ -27,7 +27,8 @@ async fn main() {
                 let launch = args.get(1).map(String::as_str).unwrap_or("");
                 let env_port = args.get(2).and_then(|s| s.parse::<u16>().ok());
                 let env_token = args.get(3).map(String::as_str);
-                if let Err(e) = service::supervisor::run_supervisor(launch, env_port, env_token).await
+                if let Err(e) =
+                    service::supervisor::run_supervisor(launch, env_port, env_token).await
                 {
                     eprintln!("{e}");
                     std::process::exit(1);

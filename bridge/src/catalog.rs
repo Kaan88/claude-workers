@@ -189,7 +189,10 @@ fn service_route(op: &str, params: &[String]) -> Option<(&'static str, String)> 
         "session.active" => Some(("GET", "/api/session/active".into())),
         "session.interrupt" => {
             let sid = map.get("sessionID").copied().unwrap_or("");
-            Some(("POST", format!("/api/session/{}/interrupt", percent_encode(sid))))
+            Some((
+                "POST",
+                format!("/api/session/{}/interrupt", percent_encode(sid)),
+            ))
         }
         "session.message.list" => {
             let sid = map.get("sessionID").copied().unwrap_or("");
@@ -332,9 +335,16 @@ pub async fn oc_api(
 }
 
 pub async fn active_sessions(exe: &str, mode: &OcMode, profile: &Profile) -> Option<Vec<String>> {
-    let act = oc_api(exe, "session.active", &[], Duration::from_secs(8), mode, profile)
-        .await
-        .ok()?;
+    let act = oc_api(
+        exe,
+        "session.active",
+        &[],
+        Duration::from_secs(8),
+        mode,
+        profile,
+    )
+    .await
+    .ok()?;
     if let Some(arr) = act.as_array() {
         let list: Vec<String> = arr
             .iter()
@@ -347,8 +357,7 @@ pub async fn active_sessions(exe: &str, mode: &OcMode, profile: &Profile) -> Opt
             .collect();
         return Some(list);
     }
-    act.as_object()
-        .map(|m| m.keys().cloned().collect())
+    act.as_object().map(|m| m.keys().cloned().collect())
 }
 
 pub async fn session_busy(
@@ -416,7 +425,11 @@ pub async fn stop_session(
     )
     .await
     .ok()
-    .map(|v| v.get("interrupted").and_then(Value::as_bool).unwrap_or(false));
+    .map(|v| {
+        v.get("interrupted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    });
 
     let mut busy = None;
     for i in 0..4 {
@@ -460,7 +473,9 @@ pub async fn missing_sign_in(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty() && s != "active" && s != "beta");
     if disabled {
-        return Ok(format!("Model \"{model}\" is unavailable for OpenCode workers."));
+        return Ok(format!(
+            "Model \"{model}\" is unavailable for OpenCode workers."
+        ));
     }
     if let (Some(eff), Some(_)) = (effort.filter(|s| !s.is_empty()), svc) {
         let levels: Vec<String> = current
@@ -556,9 +571,30 @@ pub async fn fetch_catalog(
     let (models_val, agents_val, def_val, configured) = if personal {
         let mode = OcMode::Owner;
         let (m, a, d) = tokio::join!(
-            oc_api(exe, "model.list", &[], Duration::from_secs(20), &mode, profile),
-            oc_api(exe, "agent.list", &[], Duration::from_secs(20), &mode, profile),
-            oc_api(exe, "model.default", &[], Duration::from_secs(20), &mode, profile),
+            oc_api(
+                exe,
+                "model.list",
+                &[],
+                Duration::from_secs(20),
+                &mode,
+                profile
+            ),
+            oc_api(
+                exe,
+                "agent.list",
+                &[],
+                Duration::from_secs(20),
+                &mode,
+                profile
+            ),
+            oc_api(
+                exe,
+                "model.default",
+                &[],
+                Duration::from_secs(20),
+                &mode,
+                profile
+            ),
         );
         (
             m.map_err(ServiceError::msg)?,
@@ -618,14 +654,8 @@ pub async fn fetch_catalog(
         res?
     };
 
-    let models_arr = models_val
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let agents_arr = agents_val
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let models_arr = models_val.as_array().cloned().unwrap_or_default();
+    let agents_arr = agents_val.as_array().cloned().unwrap_or_default();
 
     let mut all_order: Vec<String> = Vec::new();
     let mut all_map: HashMap<String, CatalogModel> = HashMap::new();
@@ -740,7 +770,11 @@ pub async fn fetch_catalog(
                 .unwrap_or("")
                 .to_string();
             let model = if let Some(m) = a.get("model") {
-                if let Some(id) = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(id) = m
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     let prov = m.get("providerID").and_then(Value::as_str).unwrap_or("");
                     let variant = m
                         .get("variant")

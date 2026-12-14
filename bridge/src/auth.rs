@@ -32,10 +32,7 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
         let days = provider
             .and_then(|s| s.parse::<i64>().ok())
             .ok_or("Specify a positive number of days.")?;
-        let n = profile
-            .prune_archived(days)
-            .await
-            .map_err(|e| e.message)?;
+        let n = profile.prune_archived(days).await.map_err(|e| e.message)?;
         println!("Removed {n} archived worker sessions.");
         return Ok(0);
     }
@@ -95,7 +92,10 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
             let agents = match svc {
                 Some(ep) => service_api(
                     ep,
-                    &format!("/api/agent?directory={}", percent_encode(&cwd.to_string_lossy())),
+                    &format!(
+                        "/api/agent?directory={}",
+                        percent_encode(&cwd.to_string_lossy())
+                    ),
                     "GET",
                     None,
                     Duration::from_secs(8),

@@ -51,7 +51,11 @@ fn tool_input_hint(input: &Value) -> Option<&str> {
         "path",
         "pattern",
     ] {
-        if let Some(s) = obj.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(s);
         }
     }
@@ -219,9 +223,10 @@ pub fn has_opencode_pending(s: &JobState) -> bool {
     if mode == "standalone" {
         return false;
     }
-    s.messages
-        .as_ref()
-        .is_some_and(|msgs| msgs.iter().any(|m| !m.delivered && m.withdrawn != Some(true)))
+    s.messages.as_ref().is_some_and(|msgs| {
+        msgs.iter()
+            .any(|m| !m.delivered && m.withdrawn != Some(true))
+    })
 }
 
 async fn withdraw_opencode_messages(
@@ -374,10 +379,7 @@ impl OcAcc {
             s.retry = Some(format!("attempt {attempt}: {msg}"));
         }
         if ev_type == "error" {
-            let raw = ev
-                .get("error")
-                .or_else(|| ev.get("part"))
-                .unwrap_or(ev);
+            let raw = ev.get("error").or_else(|| ev.get("part")).unwrap_or(ev);
             let txt = serde_json::to_string(raw).unwrap_or_default();
             self.errors.push(cap(&txt, 1000, &s.log));
         }
@@ -390,7 +392,9 @@ impl OcAcc {
             .filter(|t| !t.is_empty())
             .or_else(|| {
                 if ev_type == "tool_use" {
-                    ev.get("tool").and_then(Value::as_str).filter(|t| !t.is_empty())
+                    ev.get("tool")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
                 } else {
                     None
                 }
@@ -450,13 +454,7 @@ impl OcAcc {
     }
 }
 
-fn build_summary(
-    s: &mut JobState,
-    acc: &OcAcc,
-    status: &str,
-    reason: &str,
-    note: &str,
-) -> String {
+fn build_summary(s: &mut JobState, acc: &OcAcc, status: &str, reason: &str, note: &str) -> String {
     let now = now_ms();
     let total_ms = now.saturating_sub(s.running.unwrap_or(s.started));
     let peak = acc
@@ -729,7 +727,9 @@ pub async fn run_opencode(
         let acquire_fut = profile.acquire(AcquireOptions {
             cancelled: Some(Box::new(move || {
                 cancel_check_flag.load(Ordering::Relaxed)
-                    || cancel_store_dir.join(format!("{cancel_job_id}.cancel")).exists()
+                    || cancel_store_dir
+                        .join(format!("{cancel_job_id}.cancel"))
+                        .exists()
             })),
             waiting: Some(Box::new(move |text: &str| {
                 let _ = wait_tx.send(text.to_string());
@@ -785,7 +785,8 @@ pub async fn run_opencode(
             Ok(l) => l,
             Err(e) => {
                 let mut st = state.lock().await;
-                if st.jobs.get(&job_id).is_none_or(|j| j.cancelled) || st.store.cancel_asked(&job_id)
+                if st.jobs.get(&job_id).is_none_or(|j| j.cancelled)
+                    || st.store.cancel_asked(&job_id)
                 {
                     finish_job(
                         &mut st,
@@ -799,7 +800,10 @@ pub async fn run_opencode(
                         &mut st,
                         &job_id,
                         "timeout",
-                        format!("Timed out waiting for the OpenCode config refresh. {}", e.message),
+                        format!(
+                            "Timed out waiting for the OpenCode config refresh. {}",
+                            e.message
+                        ),
                         false,
                     );
                 } else {
@@ -832,7 +836,10 @@ pub async fn run_opencode(
                 profile.warm(ep, &cwd).await?;
                 let resp = service_api(
                     ep,
-                    &format!("/api/agent?directory={}", percent_encode(&cwd.to_string_lossy())),
+                    &format!(
+                        "/api/agent?directory={}",
+                        percent_encode(&cwd.to_string_lossy())
+                    ),
                     "GET",
                     None,
                     Duration::from_secs(8),
@@ -921,15 +928,13 @@ pub async fn run_opencode(
 
         if model_ref.is_empty() {
             let chosen_name = selected_agent.clone().unwrap_or_else(|| {
-                args.agent
-                    .clone()
-                    .unwrap_or_else(|| {
-                        if args.allow_edits {
-                            default_agent.clone()
-                        } else {
-                            readonly_agent.clone()
-                        }
-                    })
+                args.agent.clone().unwrap_or_else(|| {
+                    if args.allow_edits {
+                        default_agent.clone()
+                    } else {
+                        readonly_agent.clone()
+                    }
+                })
             });
             let cm = profile.config_model(&chosen_name);
             model_ref = if !cm.is_empty() {
@@ -1064,10 +1069,7 @@ pub async fn run_opencode(
                 .filter(|x| x.id != job_id && x.session == *ses)
                 .collect();
             let dup = matching.iter().any(|x| x.status == "running");
-            let uncl: Vec<JobState> = matching
-                .into_iter()
-                .filter(has_opencode_pending)
-                .collect();
+            let uncl: Vec<JobState> = matching.into_iter().filter(has_opencode_pending).collect();
             (dup, uncl)
         };
         if dup_running {
@@ -1109,12 +1111,10 @@ pub async fn run_opencode(
     }
 
     // Check cancelled before spawning.
-    if cancel_rx.try_recv().is_ok()
-        || {
-            let st = state.lock().await;
-            st.jobs.get(&job_id).is_none_or(|j| j.cancelled) || st.store.cancel_asked(&job_id)
-        }
-    {
+    if cancel_rx.try_recv().is_ok() || {
+        let st = state.lock().await;
+        st.jobs.get(&job_id).is_none_or(|j| j.cancelled) || st.store.cancel_asked(&job_id)
+    } {
         release_lease(&mut lease);
         let mut st = state.lock().await;
         finish_job(
@@ -1237,22 +1237,22 @@ pub async fn run_opencode(
         .ok();
 
     let initial_args = build_oc_args(args.session.as_deref(), &args.files, lease.as_ref());
-    let mut child = match spawn_opencode_child(
-        &exe,
-        &initial_args,
-        &cwd,
-        lease.as_ref(),
-        &profile,
-        &job_id,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            release_lease(&mut lease);
-            let mut st = state.lock().await;
-            finish_job(&mut st, &job_id, "failed", format!("spawn failed: {e}"), false);
-            return;
-        }
-    };
+    let mut child =
+        match spawn_opencode_child(&exe, &initial_args, &cwd, lease.as_ref(), &profile, &job_id) {
+            Ok(c) => c,
+            Err(e) => {
+                release_lease(&mut lease);
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    format!("spawn failed: {e}"),
+                    false,
+                );
+                return;
+            }
+        };
 
     let mut child_pid = child.id().unwrap_or(0);
     if let Some(ref l) = lease {
@@ -1312,7 +1312,11 @@ pub async fn run_opencode(
         });
     }
 
-    let max_resumes = env_number(env::var("WORKERS_OPENCODE_RESUMES").ok().as_deref(), 2.0, 0.0) as u32;
+    let max_resumes = env_number(
+        env::var("WORKERS_OPENCODE_RESUMES").ok().as_deref(),
+        2.0,
+        0.0,
+    ) as u32;
     let resume_wait_ms = env_number(
         env::var("WORKERS_OPENCODE_RESUME_WAIT_MS").ok().as_deref(),
         5000.0,
@@ -1738,14 +1742,21 @@ pub async fn run_opencode(
                     l.abandon();
                 }
                 if !cur_ses.is_empty() {
-                    if let Some(ref ep) = lease.as_ref().and_then(|l| l.svc.clone()).or_else(|| owner_ep.clone()) {
+                    if let Some(ref ep) = lease
+                        .as_ref()
+                        .and_then(|l| l.svc.clone())
+                        .or_else(|| owner_ep.clone())
+                    {
                         let _ = Profile::interrupt(ep, &cur_ses).await;
                     }
                 }
                 clear_job_messages(
                     &state,
                     &job_id,
-                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                    lease
+                        .as_ref()
+                        .and_then(|l| l.svc.as_ref())
+                        .or(owner_ep.as_ref()),
                 )
                 .await;
                 resume_note(false, &cur_ses, None, None)
@@ -1765,7 +1776,10 @@ pub async fn run_opencode(
                 clear_job_messages(
                     &state,
                     &job_id,
-                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                    lease
+                        .as_ref()
+                        .and_then(|l| l.svc.as_ref())
+                        .or(owner_ep.as_ref()),
                 )
                 .await;
                 resume_note(false, &cur_ses, interrupted, busy)
@@ -1901,7 +1915,10 @@ pub async fn run_opencode(
                 let cleared = clear_job_messages(
                     &state,
                     &job_id,
-                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                    lease
+                        .as_ref()
+                        .and_then(|l| l.svc.as_ref())
+                        .or(owner_ep.as_ref()),
                 )
                 .await;
                 if !cleared {
@@ -1983,7 +2000,10 @@ pub async fn run_opencode(
                 clear_job_messages(
                     &state,
                     &job_id,
-                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                    lease
+                        .as_ref()
+                        .and_then(|l| l.svc.as_ref())
+                        .or(owner_ep.as_ref()),
                 )
                 .await;
                 resume_note(false, &cur_ses, interrupted, busy)
@@ -2012,7 +2032,10 @@ pub async fn run_opencode(
         clear_job_messages(
             &state,
             &job_id,
-            lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+            lease
+                .as_ref()
+                .and_then(|l| l.svc.as_ref())
+                .or(owner_ep.as_ref()),
         )
         .await;
 
@@ -2133,8 +2156,14 @@ async fn handle_opencode_steer(
             "OpenCode has no running session for this job yet or the run just ended.".into(),
         );
     }
-    let active_resp = service_api(ep, "/api/session/active", "GET", None, Duration::from_secs(4))
-        .await?;
+    let active_resp = service_api(
+        ep,
+        "/api/session/active",
+        "GET",
+        None,
+        Duration::from_secs(4),
+    )
+    .await?;
     let data = active_resp.get("data");
     let is_active = match data {
         Some(Value::Array(arr)) => arr.iter().any(|e| {
@@ -2154,12 +2183,15 @@ async fn handle_opencode_steer(
     {
         let mut st = state.lock().await;
         let snap_opt = if let Some(j) = st.jobs.get_mut(job_id) {
-            j.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
-                id: message_id.clone(),
-                delivered: false,
-                withdrawn: None,
-                unconfirmed: None,
-            });
+            j.state
+                .messages
+                .get_or_insert_with(Vec::new)
+                .push(JobMessage {
+                    id: message_id.clone(),
+                    delivered: false,
+                    withdrawn: None,
+                    unconfirmed: None,
+                });
             Some(j.state.clone())
         } else {
             None
@@ -2205,4 +2237,108 @@ async fn handle_opencode_steer(
         return Err("OpenCode did not confirm admission of the message.".into());
     }
     Ok("admitted".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_agent_matches_shared_fixtures() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("test")
+            .join("agent-permission-fixtures.json");
+        let raw = fs::read_to_string(&path).expect("read agent-permission-fixtures.json");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        for case in v.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let expected = case["guarded"].as_bool().unwrap();
+            assert_eq!(
+                guarded_agent(&case["agent"]),
+                expected,
+                "fixture {name} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn background_update_tracks_both_runtimes_and_keeps_start_time() {
+        let oc = json!({
+            "type": "background_wait",
+            "jobs": [{ "id": "sh_1", "kind": "shell", "title": "cargo test" }]
+        });
+        let first = background_update(&oc, None, 1000).unwrap().unwrap();
+        assert_eq!(first.label, "background shell \"cargo test\"");
+        assert_eq!(first.since, 1000);
+        assert_eq!(first.count, 1);
+
+        let oc2 = json!({
+            "type": "background_wait",
+            "jobs": [
+                { "id": "sh_1", "kind": "shell", "title": "cargo test" },
+                { "id": "sh_2", "kind": "shell", "title": "npm test" }
+            ]
+        });
+        let second = background_update(&oc2, Some(&first), 5000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.since, 1000);
+        assert!(second.label.ends_with(" and 1 more"));
+
+        let empty = json!({ "type": "background_wait", "jobs": [] });
+        assert!(background_update(&empty, Some(&second), 6000)
+            .unwrap()
+            .is_none());
+
+        let claude = json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "t1", "task_type": "local_bash", "description": "cargo build" }]
+        });
+        let c = background_update(&claude, None, 2000).unwrap().unwrap();
+        assert_eq!(c.label, "background shell \"cargo build\"");
+        assert_eq!(c.since, 2000);
+    }
+
+    #[test]
+    fn find_running_tool_extracts_active_tool_from_messages() {
+        let data = json!([
+            {
+                "type": "assistant",
+                "content": [
+                    { "type": "text", "text": "building" },
+                    {
+                        "type": "tool",
+                        "name": "shell",
+                        "state": { "status": "running", "input": { "command": "cargo test" } },
+                        "time": { "created": 1_700_000_000_000u64 }
+                    }
+                ]
+            }
+        ]);
+        let found = find_running_tool(&data, 1_700_000_005_000).unwrap();
+        assert_eq!(found.label, "shell \"cargo test\"");
+        assert_eq!(found.since, 1_700_000_000_000);
+
+        let done = json!([{
+            "type": "assistant",
+            "content": [{ "type": "tool", "name": "shell", "state": { "status": "completed" } }]
+        }]);
+        assert!(find_running_tool(&done, 1_700_000_005_000).is_none());
+    }
+
+    #[test]
+    fn service_dropped_matches_transport_errors() {
+        assert!(service_dropped(&["Transport: ECONNRESET".into()]));
+        assert!(service_dropped(
+            &["connect ECONNREFUSED 127.0.0.1:9".into()]
+        ));
+        assert!(service_dropped(&[
+            "The socket connection was closed unexpectedly".into()
+        ]));
+        assert!(service_dropped(&["Background service exited".into()]));
+        assert!(!service_dropped(&["model not found".into()]));
+    }
 }

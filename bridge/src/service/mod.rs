@@ -21,9 +21,7 @@ use std::{
 };
 use tokio::process::Command;
 use workers_core::{
-    identity::{
-        legacy_bridge, legacy_worker, matches as process_matches, process_birth,
-    },
+    identity::{legacy_bridge, legacy_worker, matches as process_matches, process_birth},
     jsonc::{decode_jsonc, is_secret_key_name, provider_secrets, without_magic, Sha256},
     lock::atomic_write_retry,
     paths::home_path,
@@ -187,12 +185,29 @@ fn strip_secret_env_re() -> &'static Regex {
     })
 }
 
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
 /// Canonicalizes a path even when leaf components do not exist yet.
 /// Matches `job-service.mjs:canonical`.
 pub fn canonical_path(file: &Path) -> Result<PathBuf, ServiceError> {
-    if file.exists() {
-        return fs::canonicalize(file)
-            .map_err(|e| ServiceError::msg(format!("Worker profile path error: {e}")));
+    match fs::canonicalize(file) {
+        Ok(p) => return Ok(strip_verbatim(p)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(strip_verbatim(resolve_path(file)));
+        }
+        Err(e) => return Err(ServiceError::msg(format!("Worker profile path error: {e}"))),
     }
     let Some(parent) = file.parent() else {
         return Err(ServiceError::msg("Worker profile drive is unavailable."));
@@ -380,9 +395,9 @@ impl Profile {
         ) -> Result<(), ServiceError> {
             let real = canonical_path(dir)?;
             if parents.contains(&real)
-                || [canon_root, canon_dst].iter().any(|p| {
-                    inside_dir(p, &real) || (!prefix.is_empty() && inside_dir(&real, p))
-                })
+                || [canon_root, canon_dst]
+                    .iter()
+                    .any(|p| inside_dir(p, &real) || (!prefix.is_empty() && inside_dir(&real, p)))
             {
                 return Ok(());
             }
@@ -511,9 +526,7 @@ impl Profile {
                 if !snap.files.contains_key(name) && !skip_re().is_match(name) {
                     let target = self.dst.join(name);
                     if let Some(parent) = target.parent() {
-                        if canonical_path(parent)
-                            .is_ok_and(|cp| inside_dir(&canon_dst, &cp))
-                        {
+                        if canonical_path(parent).is_ok_and(|cp| inside_dir(&canon_dst, &cp)) {
                             let _ = fs::remove_file(&target);
                         }
                     }
@@ -750,7 +763,10 @@ impl Profile {
         .await
     }
 
-    pub async fn readers(&self, svc: Option<&ServiceEndpoint>) -> Result<Vec<String>, ServiceError> {
+    pub async fn readers(
+        &self,
+        svc: Option<&ServiceEndpoint>,
+    ) -> Result<Vec<String>, ServiceError> {
         let mut clients = Vec::new();
         let mut held: HashSet<String> = HashSet::new();
         let mut stale: Vec<(PathBuf, Option<LeaseRecord>)> = Vec::new();
@@ -816,9 +832,15 @@ impl Profile {
                     continue;
                 };
                 let rec = rec.expect("checked");
-                let active = service_api(svc, "/api/session/active", "GET", None, Duration::from_secs(8))
-                    .await
-                    .map_err(ServiceError::msg)?;
+                let active = service_api(
+                    svc,
+                    "/api/session/active",
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(ServiceError::msg)?;
                 let active_map = active
                     .get("data")
                     .and_then(Value::as_object)
@@ -840,7 +862,10 @@ impl Profile {
                             )
                             .await
                             {
-                                if info.get("data").and_then(|d| d.get("title")).and_then(Value::as_str)
+                                if info
+                                    .get("data")
+                                    .and_then(|d| d.get("title"))
+                                    .and_then(Value::as_str)
                                     == Some(title.as_str())
                                 {
                                     session = Some(id.clone());
@@ -910,9 +935,15 @@ impl Profile {
         svc: &ServiceEndpoint,
         gen: &mut Manifest,
     ) -> Result<bool, ServiceError> {
-        let active = service_api(svc, "/api/session/active", "GET", None, Duration::from_secs(8))
-            .await
-            .map_err(ServiceError::msg)?;
+        let active = service_api(
+            svc,
+            "/api/session/active",
+            "GET",
+            None,
+            Duration::from_secs(8),
+        )
+        .await
+        .map_err(ServiceError::msg)?;
         let count = active
             .get("data")
             .and_then(Value::as_object)
@@ -1053,7 +1084,10 @@ impl Profile {
         self.warm(svc, &job.cwd).await?;
         let resp = service_api(
             svc,
-            &format!("/api/agent?directory={}", percent_encode(&job.cwd.to_string_lossy())),
+            &format!(
+                "/api/agent?directory={}",
+                percent_encode(&job.cwd.to_string_lossy())
+            ),
             "GET",
             None,
             Duration::from_secs(8),
@@ -1103,7 +1137,10 @@ impl Profile {
         if r.contains('/') {
             let listed = self.listed_models(Some(svc), &job.cwd).await?;
             let exists = listed.iter().any(|entry| {
-                let p = entry.get("providerID").and_then(Value::as_str).unwrap_or("");
+                let p = entry
+                    .get("providerID")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
                 format!("{p}/{id}").eq_ignore_ascii_case(&r)
             });
@@ -1524,7 +1561,11 @@ impl Profile {
                 let until_fallback = match (opts.config_job.as_ref(), drain_started) {
                     (Some(_), Some(ds)) => {
                         let rem = (ds + drain_wait).saturating_sub(now_ms());
-                        if rem > 0 { rem } else { u64::MAX }
+                        if rem > 0 {
+                            rem
+                        } else {
+                            u64::MAX
+                        }
                     }
                     _ => u64::MAX,
                 };
@@ -1542,7 +1583,10 @@ impl Profile {
 
     pub async fn warm(&self, svc: &ServiceEndpoint, cwd: &Path) -> Result<(), String> {
         let until = now_ms() + 5000;
-        let path = format!("/api/plugin?directory={}", percent_encode(&cwd.to_string_lossy()));
+        let path = format!(
+            "/api/plugin?directory={}",
+            percent_encode(&cwd.to_string_lossy())
+        );
         while now_ms() < until {
             let res = service_api(svc, &path, "GET", None, Duration::from_secs(8)).await?;
             let len = res
@@ -1666,7 +1710,10 @@ impl Profile {
         if let Some(ep) = svc {
             let res = service_api(
                 ep,
-                &format!("/api/model?directory={}", percent_encode(&cwd.to_string_lossy())),
+                &format!(
+                    "/api/model?directory={}",
+                    percent_encode(&cwd.to_string_lossy())
+                ),
                 "GET",
                 None,
                 Duration::from_secs(8),
@@ -1889,9 +1936,12 @@ impl Profile {
     }
 }
 
+pub type PickAgentFn<'a> = Box<dyn Fn(&[Value]) -> String + Send + Sync + 'a>;
+pub type WaitingFn<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
+
 pub struct ConfigJob<'a> {
     pub cwd: PathBuf,
-    pub pick_agent: Box<dyn Fn(&[Value]) -> String + Send + Sync + 'a>,
+    pub pick_agent: PickAgentFn<'a>,
     pub model: Option<String>,
     pub default_model: String,
     pub deadline: u64,
@@ -1899,7 +1949,7 @@ pub struct ConfigJob<'a> {
 
 pub struct AcquireOptions<'a> {
     pub cancelled: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
-    pub waiting: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
+    pub waiting: Option<WaitingFn<'a>>,
     pub wait_for_config: bool,
     pub continuing: bool,
     pub config_job: Option<ConfigJob<'a>>,
@@ -2106,4 +2156,271 @@ pub fn sign_in_status(
         return "Missing";
     }
     "No sign-in required"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    fn test_profile(base: &Path) -> Profile {
+        let home = base.join("worker");
+        let root = home.join("job-service");
+        let src = base.join("src");
+        let dst = root.join("config");
+        let xdg_state_home = root.join("state");
+        let xdg_data_home = root.join("data");
+        let opencode_db = root.join("jobs.db");
+        Profile {
+            registration: xdg_state_home.join("opencode").join("service.json"),
+            contract: home.join("job-service.json"),
+            manifest: root.join("generation.json"),
+            leases: root.join("clients"),
+            admission: root.join("admission"),
+            worker_file: home.join("workers.json"),
+            home,
+            home_overridden: true,
+            root,
+            src,
+            dst,
+            xdg_state_home,
+            xdg_data_home,
+            opencode_db,
+            exe: "opencode".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lamport_bakery_serializes_contenders_and_drops_stale_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = test_profile(dir.path());
+        fs::create_dir_all(&profile.admission).unwrap();
+
+        // Plant a stale ticket with a bogus birth stamp for our own PID.
+        atomic_json(
+            &profile
+                .admission
+                .join("00000000-0000-0000-0000-000000000001"),
+            &AdmissionTicket {
+                pid: std::process::id(),
+                birth: "dead-incarnation".into(),
+                ticket: 1,
+            },
+        )
+        .unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = profile.clone();
+            let act = active.clone();
+            let mx = max_seen.clone();
+            handles.push(tokio::spawn(async move {
+                p.locked(|| async {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    mx.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    act.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+        assert!(
+            !profile
+                .admission
+                .join("00000000-0000-0000-0000-000000000001")
+                .exists(),
+            "stale ticket must be removed"
+        );
+    }
+
+    #[test]
+    fn config_sign_in_and_status_match_coordination_spec() {
+        let empty = HashMap::new();
+        assert_eq!(config_sign_in(&json!({"models":{"x":{}}}), &empty), None);
+        assert_eq!(
+            config_sign_in(&json!({"options":{"timeout":1}}), &empty),
+            None
+        );
+        assert_eq!(
+            config_sign_in(
+                &json!({"options":{"baseURL":"http://127.0.0.1:9/v1"}}),
+                &empty
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            config_sign_in(
+                &json!({"options":{"apiKey":"{env:WORKERS_PROVIDER_abc}"}}),
+                &empty
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            config_sign_in(
+                &json!({"options":{"baseURL":"https://x.invalid","apiKey":"{env:UNSET_SCRATCH_KEY}"}}),
+                &empty
+            ),
+            Some(false)
+        );
+        let mut with_key = HashMap::new();
+        with_key.insert("SET_KEY".into(), "v".into());
+        assert_eq!(
+            config_sign_in(
+                &json!({"options":{"headers":{"Authorization":"{env:SET_KEY}"}}}),
+                &with_key
+            ),
+            Some(true)
+        );
+
+        assert_eq!(
+            sign_in_status(
+                &[json!({"id":"deepseek","connections":[{"type":"env"}]})],
+                "deepseek",
+                None
+            ),
+            "Signed in via environment"
+        );
+        let mut avail = HashMap::new();
+        avail.insert("deepseek".into(), true);
+        assert_eq!(
+            sign_in_status(
+                &[json!({"id":"deepseek","connections":[]})],
+                "deepseek",
+                Some(&avail)
+            ),
+            "No sign-in required"
+        );
+        avail.insert("lan".into(), false);
+        assert_eq!(sign_in_status(&[], "lan", Some(&avail)), "Missing");
+        assert_eq!(
+            sign_in_status(
+                &[json!({"id":"fake","methods":[{"type":"key"}],"connections":[]})],
+                "fake",
+                Some(&avail)
+            ),
+            "Missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_pinned_api_never_sends_basic_auth_to_unrelated_listener() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_clone = requests.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                    req_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n").await;
+            }
+        });
+
+        let fake_ep = ServiceEndpoint {
+            pid: std::process::id().wrapping_add(999_999),
+            url: format!("http://127.0.0.1:{port}"),
+            password: "secret".into(),
+            birth: "wrong".into(),
+        };
+        let err = service_api(&fake_ep, "/api/info", "GET", None, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(err.contains("verified"), "got: {err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn env_handover_serves_once_for_exact_token() {
+        let mut map = HashMap::new();
+        map.insert("SECRET_API_KEY".into(), "s3cret".into());
+        let offer = supervisor::offer_environment(map, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // Wrong token gets rejected.
+        {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", offer.port))
+                .await
+                .unwrap();
+            s.write_all(format!("{}\n", "0".repeat(64)).as_bytes())
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp).await;
+            assert!(resp.is_empty());
+        }
+
+        // Right token gets the env map once.
+        {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", offer.port))
+                .await
+                .unwrap();
+            s.write_all(format!("{}\n", offer.token).as_bytes())
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let parsed: HashMap<String, String> = serde_json::from_slice(&resp).unwrap();
+            assert_eq!(
+                parsed.get("SECRET_API_KEY").map(String::as_str),
+                Some("s3cret")
+            );
+        }
+        assert!(offer.taken.await.unwrap());
+    }
+
+    #[test]
+    fn snapshot_strips_magic_extracts_secrets_and_defines_in_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = test_profile(dir.path());
+        fs::create_dir_all(profile.src.join("agents")).unwrap();
+        fs::write(profile.src.join("agents").join("my-agent.md"), "agent body").unwrap();
+        fs::write(
+            profile.src.join("opencode.json"),
+            r#"{
+              "plugins": ["@cortexkit/opencode-magic-context", "keep"],
+              "provider": {
+                "custom": {
+                  "options": { "apiKey": "sk-literal" },
+                  "models": { "fast": {} }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let snap = profile.snapshot().unwrap();
+        assert!(Profile::defines_in_snapshot(&snap, "agent", "my-agent"));
+        assert!(!Profile::defines_in_snapshot(&snap, "agent", "missing"));
+        assert!(Profile::defines_in_snapshot(&snap, "model", "custom/fast"));
+        assert!(!Profile::defines_in_snapshot(
+            &snap,
+            "model",
+            "custom/other"
+        ));
+
+        let written = String::from_utf8(snap.files["opencode.json"].clone()).unwrap();
+        assert!(
+            !written.contains("sk-literal"),
+            "literal key must not appear in snapshot"
+        );
+        assert!(
+            !written.contains("magic-context"),
+            "magic-context must be stripped"
+        );
+        assert!(written.contains("{env:WORKERS_PROVIDER_"));
+    }
 }

@@ -672,3 +672,184 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
         "expected delivered message receipt, got: {res_text}"
     );
 }
+
+#[test]
+fn mixed_node_and_rust_share_one_opencode_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let node = find_node();
+    let server_mjs = root.join("server.mjs");
+    let fake_opencode_mjs = root.join("test").join("fake-opencode.mjs");
+
+    let oc_exe = dir.path().join(if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    });
+    if fs::hard_link(&node, &oc_exe).is_err() {
+        fs::copy(&node, &oc_exe).expect("copy node as fake opencode");
+    }
+
+    let state_dir = dir.path().join("state");
+    let home_dir = dir.path().join("home");
+    let src_cfg = dir.path().join("src-cfg");
+    let fake_dir = dir.path().join("fake");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&src_cfg).unwrap();
+    fs::create_dir_all(&fake_dir).unwrap();
+
+    let shared_env: Vec<(&str, String)> = vec![
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
+        ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+        (
+            "OPENCODE_CONFIG_DIR",
+            src_cfg.to_string_lossy().into_owned(),
+        ),
+        ("OPENCODE_EXE", oc_exe.to_string_lossy().into_owned()),
+        ("FAKE_DIR", fake_dir.to_string_lossy().into_owned()),
+        ("WORKERS_ALLOW_ANY", "1".into()),
+        (
+            "NODE_OPTIONS",
+            format!("--import {}", file_url(&fake_opencode_mjs)),
+        ),
+        ("WORKERS_NO_MAIN", String::new()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
+    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+
+    // 1. Rust runs an OpenCode job, launching the shared OpenCode service.
+    let (r_start, r_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
+    assert!(!r_err, "Rust OpenCode run failed: {r_start}");
+    let r_id = r_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("rust job id")
+        .to_string();
+    let (r_res, r_res_err) =
+        rust_srv.call_tool("result", json!({ "job": r_id, "wait_seconds": 20 }));
+    assert!(!r_res_err, "Rust OpenCode result failed: {r_res}");
+    assert!(r_res.starts_with("PONG"), "unexpected Rust reply: {r_res}");
+
+    // 2. Node runs an OpenCode job through the exact same shared OpenCode service.
+    let (n_start, n_err) = node_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
+    assert!(!n_err, "Node OpenCode run failed: {n_start}");
+    let n_id = n_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("node job id")
+        .to_string();
+    let (n_res, n_res_err) =
+        node_srv.call_tool("result", json!({ "job": n_id, "wait_seconds": 20 }));
+    assert!(!n_res_err, "Node OpenCode result failed: {n_res}");
+    assert!(n_res.starts_with("PONG"), "unexpected Node reply: {n_res}");
+
+    // Both bridges must have shared ONE service instance.
+    let services_log = fs::read_to_string(fake_dir.join("services.log")).unwrap_or_default();
+    let service_lines: Vec<&str> = services_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        service_lines.len(),
+        1,
+        "expected exactly one shared OpenCode service, got: {services_log}"
+    );
+
+    // 3. Rust starts a steering OpenCode job; Node steers it via cross-bridge relay.
+    let (s_start, s_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:steer:2500" }));
+    assert!(!s_err, "Rust steer run failed: {s_start}");
+    let s_id = s_start
+        .strip_prefix("started ")
+        .and_then(|s| s.split([' ', ',']).next())
+        .expect("steer job id")
+        .to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut has_session = false;
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(state_dir.join(format!("{s_id}.json"))) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v["status"] == "running" && v["session"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    has_session = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        has_session,
+        "Rust OpenCode steer job never recorded session"
+    );
+
+    let (msg_text, msg_err) = node_srv.call_tool(
+        "message",
+        json!({ "job": s_id, "text": "FROM NODE TO RUST OC" }),
+    );
+    assert!(!msg_err, "Node -> Rust OpenCode steer failed: {msg_text}");
+    assert_eq!(msg_text, "admitted");
+
+    let (steer_res, steer_err) =
+        rust_srv.call_tool("result", json!({ "job": s_id, "wait_seconds": 20 }));
+    assert!(!steer_err, "Rust steer result failed: {steer_res}");
+    assert!(
+        steer_res.starts_with("FROM NODE TO RUST OC"),
+        "expected steered reply, got: {steer_res}"
+    );
+    assert!(
+        steer_res.contains("messages: 1 delivered, 0 pending"),
+        "expected delivered receipt, got: {steer_res}"
+    );
+
+    // 4. `workers-bridge auth status` shares the same service.
+    let mut auth_cmd = Command::new(rust_bridge_bin());
+    auth_cmd.args(["auth", "status"]);
+    for (k, v) in &shared_env {
+        auth_cmd.env(k, v);
+    }
+    let auth_out = auth_cmd.output().expect("run workers-bridge auth status");
+    assert!(
+        auth_out.status.success(),
+        "auth status failed: {}",
+        String::from_utf8_lossy(&auth_out.stderr)
+    );
+    let auth_json: Value =
+        serde_json::from_slice(&auth_out.stdout).expect("valid auth status JSON");
+    assert!(
+        auth_json["providers"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["id"] == "fake")),
+        "expected fake provider in auth status: {auth_json}"
+    );
+
+    // 5. Shut down the fake OpenCode service cleanly.
+    drop(rust_srv);
+    drop(node_srv);
+    let reg = home_dir
+        .join("job-service")
+        .join("state")
+        .join("opencode")
+        .join("service.json");
+    if let Ok(raw) = fs::read_to_string(&reg) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(pid) = v["pid"].as_u64() {
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .output();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+                }
+            }
+        }
+    }
+}

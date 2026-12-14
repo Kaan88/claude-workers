@@ -116,14 +116,14 @@ impl Sha256 {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (i, &wi) in w.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
                 .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -219,11 +219,7 @@ pub fn without_magic(config: &Value) -> Option<Value> {
     lean.insert("compaction".into(), Value::Object(compaction));
     for k in keys {
         if let Some(arr) = obj.get(k).and_then(Value::as_array) {
-            let filtered: Vec<Value> = arr
-                .iter()
-                .filter(|e| !is_magic_entry(e))
-                .cloned()
-                .collect();
+            let filtered: Vec<Value> = arr.iter().filter(|e| !is_magic_entry(e)).cloned().collect();
             if filtered.is_empty() {
                 lean.shift_remove(k);
             } else {

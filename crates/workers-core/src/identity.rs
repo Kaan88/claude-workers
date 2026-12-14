@@ -517,7 +517,8 @@ pub fn owns_port(pid: u32, port: u16, peer_port: Option<u16>) -> bool {
     let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let header_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let max_rows = (buf.len().saturating_sub(header_offset)) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows =
+        (buf.len().saturating_sub(header_offset)) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let n = count.min(max_rows);
     let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCPROW_OWNER_PID>() };
     let rows = unsafe { std::slice::from_raw_parts(rows_ptr, n) };
@@ -759,6 +760,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn matches_system_pid_returns_false_not_error() {
-        assert_eq!(matches(4, "1").unwrap(), false);
+        assert!(!matches(4, "1").unwrap());
     }
 }
