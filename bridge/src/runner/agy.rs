@@ -27,7 +27,7 @@ use tokio::{
 };
 use workers_core::{
     identity::process_birth,
-    quota::{parse_antigravity_quota, record_quotas, WorkerQuotas},
+    quota::{parse_antigravity_quota, WorkerQuotas},
 };
 
 pub const READ_ONLY_NOTE: &str =
@@ -276,7 +276,7 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
     };
     let _guard = quota_lock.lock().await;
 
-    let (exe, quota_file) = {
+    let (exe, quota_writer) = {
         let st = state.lock().await;
         let now = now_ms();
         if st.agy_quota_until > now {
@@ -289,7 +289,7 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
         if st.cfg.agy_exe.is_empty() {
             return;
         }
-        (st.cfg.agy_exe.clone(), st.cfg.quota_file.clone())
+        (st.cfg.agy_exe.clone(), st.quota_writer.clone())
     };
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -304,7 +304,8 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
         .envs(env_vars)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -315,8 +316,10 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) {
                 let entries = parse_antigravity_quota(&val);
-                let qf = quota_file.clone();
-                let _ = tokio::task::spawn_blocking(move || record_quotas(&qf, &entries)).await;
+                if !entries.is_empty() {
+                    quota_writer.record(entries);
+                    quota_writer.flush().await;
+                }
             }
         }
     }
@@ -458,8 +461,13 @@ pub async fn run_agy(
     mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
     mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
 ) {
-    // 1. Refresh quota (once per 60s across bridges) & check reserve
+    // 1. Refresh quota (once per 60s across bridges) & flush pending writes before checking reserve
     refresh_agy_quota(&state).await;
+    let quota_writer = {
+        let st = state.lock().await;
+        st.quota_writer.clone()
+    };
+    quota_writer.flush().await;
 
     let (
         exe,

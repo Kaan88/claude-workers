@@ -31,7 +31,7 @@ use workers_core::{
         ProcessRecord,
     },
     paths::home_path,
-    quota::{parse_codex_quota, record_quotas},
+    quota::parse_codex_quota,
 };
 
 pub const CODEX_READ_ONLY_NOTE: &str = "READ-ONLY TASK: do not create, modify or delete any files in the working directory and do not run state-changing commands. Generating an image with your built-in image tool is still allowed when the task asks for one: leave it where the tool saved it and give its full path.";
@@ -927,6 +927,12 @@ pub async fn run_codex(
     mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
     mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
 ) {
+    let quota_writer = {
+        let st = state.lock().await;
+        st.quota_writer.clone()
+    };
+    quota_writer.flush().await;
+
     let (
         exe,
         allow_edits,
@@ -936,7 +942,6 @@ pub async fn run_codex(
         cwd,
         log_path,
         state_dir,
-        quota_file,
         max_reply,
         timeout_ms,
         idle_ms,
@@ -1012,7 +1017,6 @@ pub async fn run_codex(
             cwd,
             log_path,
             st.cfg.state_dir.clone(),
-            st.cfg.quota_file.clone(),
             st.cfg.max_reply,
             timeout_ms,
             idle_ms,
@@ -1055,6 +1059,7 @@ pub async fn run_codex(
         Ok(p) => p,
         Err(e) => {
             drop(log_file);
+            quota_writer.flush().await;
             let mut st = state.lock().await;
             finish_job(
                 &mut st,
@@ -1088,6 +1093,7 @@ pub async fn run_codex(
         Err(e) => {
             remove_codex_temp(&codex_temp);
             drop(log_file);
+            quota_writer.flush().await;
             let mut st = state.lock().await;
             finish_job(
                 &mut st,
@@ -1366,7 +1372,6 @@ pub async fn run_codex(
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = [0u8; 4096];
-    let mut quota_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     enum LoopOutcome {
         Closed,
@@ -1480,10 +1485,7 @@ pub async fn run_codex(
                         if is_quota {
                             if let Some(ev) = parsed.as_ref() {
                                 if let Some(entry) = parse_codex_quota(ev) {
-                                    let qf = quota_file.clone();
-                                    quota_handles.push(tokio::task::spawn_blocking(move || {
-                                        let _ = record_quotas(&qf, &[entry]);
-                                    }));
+                                    quota_writer.record(vec![entry]);
                                 }
                             }
                             continue;
@@ -1903,6 +1905,7 @@ pub async fn run_codex(
             cleanup_codex_temp(&codex_temp, &codex_tree, || closed_now, turn_req).await;
 
             drop(log_file);
+            quota_writer.flush().await;
             let mut st = state.lock().await;
             let now = now_ms();
             let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
@@ -1953,9 +1956,7 @@ pub async fn run_codex(
 
     rpc.fail_all("Codex app-server closed the connection.")
         .await;
-    for h in quota_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(6), h).await;
-    }
+    quota_writer.flush().await;
     let exit_code = child.try_wait().ok().flatten().and_then(|s| s.code());
     let turn_completed = shared.lock().await.completed;
     let turn_requested = shared.lock().await.turn_requested;

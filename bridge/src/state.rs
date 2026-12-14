@@ -14,8 +14,79 @@ use std::{
 };
 use workers_core::{
     identity::{alive, check_match, kill_verified_tree, ChildJob, ProcessMatch},
+    quota::{record_quotas_at, QuotaEntry},
     workers::WorkerRuns,
 };
+
+enum QuotaWriteCmd {
+    Record {
+        entries: Vec<QuotaEntry>,
+        read_at: u64,
+    },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Ordered per-bridge quota writer matching `quota.mjs:quotaStore`.
+/// Timestamps readings at ingestion, serializes file-locked writes in FIFO order off the
+/// Tokio executor (`spawn_blocking`), and provides a `flush()` barrier for admission and
+/// job completion.
+#[derive(Clone)]
+pub struct QuotaWriter {
+    file: PathBuf,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<QuotaWriteCmd>>,
+}
+
+impl QuotaWriter {
+    pub fn new(file: PathBuf) -> Self {
+        let tx = if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QuotaWriteCmd>();
+            let path = file.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        QuotaWriteCmd::Record { entries, read_at } => {
+                            let qf = path.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = record_quotas_at(&qf, &entries, read_at);
+                            })
+                            .await;
+                        }
+                        QuotaWriteCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+            Some(tx)
+        } else {
+            None
+        };
+        Self { file, tx }
+    }
+
+    /// Enqueues quota entries with the ingestion timestamp captured immediately.
+    pub fn record(&self, entries: Vec<QuotaEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let read_at = now_ms();
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(QuotaWriteCmd::Record { entries, read_at });
+        } else {
+            let _ = record_quotas_at(&self.file, &entries, read_at);
+        }
+    }
+
+    /// Waits until all quota writes enqueued before this call have completed.
+    pub async fn flush(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx.send(QuotaWriteCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.await;
+            }
+        }
+    }
+}
 
 pub const NO_NOTICE: &str =
     "Call `result` again to keep waiting (one call, no status message in between).";
@@ -2251,5 +2322,57 @@ mod tests {
         assert!(store.release_slot(&slot_b, "job_b"));
         assert!(!slot_b.exists());
         assert!(!store.holds_slot_for("job_b"));
+    }
+
+    #[tokio::test]
+    async fn quota_writer_serializes_fifo_and_blocks_flush_while_locked() {
+        use workers_core::{
+            lock::WorkerFileLock,
+            quota::{QuotaWindow, WorkerQuotas},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.json");
+        let writer = QuotaWriter::new(file.clone());
+
+        // Hold quota.json.lock while enqueueing two readings in FIFO order (80% then 1%).
+        let lock = WorkerFileLock::acquire_as(&file, "test-holder", Duration::from_secs(5))
+            .expect("acquire quota lock");
+
+        let make_entry = |remaining: f64| QuotaEntry {
+            plan: "claude".into(),
+            group_name: None,
+            windows: vec![QuotaWindow {
+                name: "5-hour".into(),
+                remaining,
+                resets_at: 4_102_444_800.0,
+                rejected: false,
+                reset_label: "18:00".into(),
+            }],
+        };
+        writer.record(vec![make_entry(0.80)]);
+        writer.record(vec![make_entry(0.01)]);
+
+        // Flush must wait while the lock is held.
+        let flushed = tokio::time::timeout(Duration::from_millis(120), writer.flush()).await;
+        assert!(
+            flushed.is_err(),
+            "flush must not resolve before contended quota writes finish"
+        );
+
+        // Release lock: flush resolves and the later 1% reading wins in FIFO order.
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(5), writer.flush())
+            .await
+            .expect("flush completes after lock release");
+
+        let readings = WorkerQuotas::read(file);
+        let tight = readings
+            .tightest_at(WorkerRuns::Claude, None, 1_700_000_000.0)
+            .expect("recorded claude quota");
+        assert!(
+            (tight.remaining - 0.01).abs() < 1e-9,
+            "FIFO order must persist the later 1% reading, got {}",
+            tight.remaining
+        );
     }
 }

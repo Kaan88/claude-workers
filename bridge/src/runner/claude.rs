@@ -28,7 +28,7 @@ use tokio::{
 use workers_core::{
     identity::process_birth,
     paths::home_path,
-    quota::{parse_claude_quota, record_quotas},
+    quota::parse_claude_quota,
 };
 
 pub const CLAUDE_LONG_COMMANDS: &str = "You run as a headless background job: nobody reads your messages until you give your final report. Start a command that may take longer than 10 minutes (a cold build, a full test suite) with run_in_background and a timeout long enough for it, not in the foreground. While it runs, go on with other work or end your turn: the job stays open, and you are told when the command ends. Do not poll it with sleep or start a second copy. Give the final report only when the work is done.";
@@ -601,6 +601,12 @@ pub async fn run_claude(
     mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
     mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
 ) {
+    let quota_writer = {
+        let st = state.lock().await;
+        st.quota_writer.clone()
+    };
+    quota_writer.flush().await;
+
     let (
         exe,
         allow_edits,
@@ -611,7 +617,6 @@ pub async fn run_claude(
         use_account,
         cwd,
         log_path,
-        quota_file,
         max_reply,
         timeout_ms,
         idle_ms,
@@ -692,7 +697,6 @@ pub async fn run_claude(
             ws.use_account,
             cwd,
             log_path,
-            st.cfg.quota_file.clone(),
             st.cfg.max_reply,
             timeout_ms,
             idle_ms,
@@ -813,7 +817,6 @@ pub async fn run_claude(
     let mut stderr_done = false;
     let mut exit_code: Option<i32> = None;
     let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
-    let mut quota_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines.
     let (stdin_err_tx, mut stdin_err_rx) = mpsc::channel::<(bool, String)>(4);
@@ -1001,10 +1004,7 @@ pub async fn run_claude(
                         if is_quota {
                             if let Some(ev) = parsed.as_ref() {
                                 if let Some(entry) = parse_claude_quota(ev) {
-                                    let qf = quota_file.clone();
-                                    quota_handles.push(tokio::task::spawn_blocking(move || {
-                                        let _ = record_quotas(&qf, &[entry]);
-                                    }));
+                                    quota_writer.record(vec![entry]);
                                 }
                             }
                             continue;
@@ -1246,6 +1246,7 @@ pub async fn run_claude(
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         drop(log_file);
+        quota_writer.flush().await;
 
         let mut st = state.lock().await;
         let now = now_ms();
@@ -1267,9 +1268,7 @@ pub async fn run_claude(
     }
     let exit_code = exit_code.unwrap_or(1);
     drop(log_file);
-    for h in quota_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(6), h).await;
-    }
+    quota_writer.flush().await;
 
     if !acc.claude_error.is_empty() {
         acc.errors.push(acc.claude_error.clone());

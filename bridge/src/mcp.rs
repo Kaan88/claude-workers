@@ -8,7 +8,8 @@ use crate::{
     service::{AcquireOptions, Profile},
     state::{
         base36, free_memory_bytes, iso_utc, kill_job_tree, list_line, memory_wait, now_ms,
-        oc_session, random_uuid, resume_line, resume_note, secs, JobState, StateStore, NO_NOTICE,
+        oc_session, random_uuid, resume_line, resume_note, secs, JobState, QuotaWriter, StateStore,
+        NO_NOTICE,
     },
 };
 use serde_json::{json, Map, Value};
@@ -271,6 +272,7 @@ pub struct ServerState {
     pub cfg: Config,
     pub profile: Profile,
     pub store: StateStore,
+    pub quota_writer: QuotaWriter,
     pub jobs: HashMap<String, ActiveJob>,
     pub job_prefix: String,
     pub next_job: u64,
@@ -287,12 +289,14 @@ pub struct ServerState {
 impl ServerState {
     pub fn new(cfg: Config) -> Self {
         let store = StateStore::new(cfg.state_dir.clone());
+        let quota_writer = QuotaWriter::new(cfg.quota_file.clone());
         let job_prefix = format!("job_{}", base36(u64::from(store.pid)));
         let next_job = store.next_job_start(&job_prefix);
         Self {
             cfg,
             profile: Profile::from_env(),
             store,
+            quota_writer,
             jobs: HashMap::new(),
             job_prefix,
             next_job,
@@ -2045,6 +2049,11 @@ pub(crate) async fn run_problem_async(
         .get("allow_edits")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let quota_writer = {
+        let st = state.lock().await;
+        st.quota_writer.clone()
+    };
+    quota_writer.flush().await;
     let mut st = state.lock().await;
     let qp = st.cfg.quota_problem(kind, allow_edits, None);
     if !qp.is_empty() {
