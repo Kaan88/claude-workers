@@ -203,22 +203,34 @@ pub fn find_running_tool(data: &Value, now: u64) -> Option<InFlight> {
     walk(data, 0, now)
 }
 
-pub const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_STDOUT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ACC_ERRORS: usize = 128;
+const MAX_ACC_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+fn effective_max_stream_line_bytes() -> usize {
+    env::var("WORKERS_OPENCODE_MAX_LINE_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(MAX_STREAM_LINE_BYTES)
+}
 
 /// Reads a single `\n`-terminated line into `out`, retaining at most `max_bytes` bytes
 /// and discarding overflow bytes up to `\n` so an unbounded line cannot exhaust memory.
-/// Returns total bytes consumed from `reader` (0 on EOF).
+/// Returns `(total_bytes_consumed, truncated)` (with `total == 0` on EOF).
 pub async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<usize> {
+) -> std::io::Result<(usize, bool)> {
     out.clear();
     let mut total = 0usize;
+    let mut truncated = false;
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
-            return Ok(total);
+            return Ok((total, truncated));
         }
         let (consume, found_nl) = match chunk.iter().position(|&b| b == b'\n') {
             Some(pos) => (pos + 1, true),
@@ -227,11 +239,16 @@ pub async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
         if out.len() < max_bytes {
             let take = consume.min(max_bytes - out.len());
             out.extend_from_slice(&chunk[..take]);
+            if take < consume {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
         reader.consume(consume);
         total = total.saturating_add(consume);
         if found_nl {
-            return Ok(total);
+            return Ok((total, truncated));
         }
     }
 }
@@ -327,6 +344,7 @@ async fn withdraw_opencode_messages(
 #[derive(Default)]
 struct OcAcc {
     texts: Vec<String>,
+    text_bytes: usize,
     errors: Vec<String>,
     cost: f64,
     reasoning: u64,
@@ -339,6 +357,22 @@ struct OcAcc {
 }
 
 impl OcAcc {
+    fn push_text(&mut self, t: String) {
+        self.text_bytes = self.text_bytes.saturating_add(t.len());
+        self.texts.push(t);
+        // Bound retained text memory while preserving the first (head) and latest (tail) chunks.
+        while self.text_bytes > MAX_ACC_TEXT_BYTES && self.texts.len() > 2 {
+            let removed = self.texts.remove(1);
+            self.text_bytes = self.text_bytes.saturating_sub(removed.len());
+        }
+    }
+
+    fn push_error(&mut self, e: String) {
+        if self.errors.len() >= MAX_ACC_ERRORS {
+            self.errors.remove(0);
+        }
+        self.errors.push(e);
+    }
     fn flight_now(&self, probe: Option<&InFlight>) -> Option<InFlight> {
         if let Some((_, f)) = self.flights.first() {
             return Some(f.clone());
@@ -370,7 +404,7 @@ impl OcAcc {
         if ev_type == "text" {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 if !t.is_empty() {
-                    self.texts.push(t.to_string());
+                    self.push_text(t.to_string());
                 }
             }
             s.retry = None;
@@ -414,7 +448,7 @@ impl OcAcc {
         if ev_type == "error" {
             let raw = ev.get("error").or_else(|| ev.get("part")).unwrap_or(ev);
             let txt = serde_json::to_string(raw).unwrap_or_default();
-            self.errors.push(cap(&txt, 1000, &s.log));
+            self.push_error(cap(&txt, 1000, &s.log));
         }
         if let Some(bg) = background_update(ev, self.background.as_ref(), now_ms()) {
             self.background = bg;
@@ -1465,22 +1499,47 @@ pub async fn run_opencode(
             })
         });
 
+        struct StreamLine {
+            text: String,
+            total_bytes: usize,
+            truncated: bool,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+
+        let max_line_bytes = effective_max_stream_line_bytes();
+        let queue_byte_budget = MAX_STDOUT_QUEUE_BYTES.max(max_line_bytes);
+        let queue_sem = Arc::new(tokio::sync::Semaphore::new(queue_byte_budget));
+
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
+        let (line_tx, mut line_rx) = mpsc::channel::<StreamLine>(64);
         let (err_tx, mut err_rx) = mpsc::channel::<String>(32);
 
         let stdout_task = stdout.map(|out| {
             let ltx = line_tx.clone();
+            let sem = queue_sem.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out);
                 let mut buf = Vec::new();
                 loop {
-                    match read_capped_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                    match read_capped_line(&mut reader, &mut buf, max_line_bytes).await {
+                        Ok((0, _)) | Err(_) => break,
+                        Ok((total_bytes, truncated)) => {
                             let s = String::from_utf8_lossy(&buf).into_owned();
-                            if ltx.send(s).await.is_err() {
+                            let weight = s.len().clamp(1, queue_byte_budget) as u32;
+                            let Ok(permit) = sem.clone().acquire_many_owned(weight).await else {
+                                break;
+                            };
+                            if ltx
+                                .send(StreamLine {
+                                    text: s,
+                                    total_bytes,
+                                    truncated,
+                                    _permit: permit,
+                                })
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1545,17 +1604,33 @@ pub async fn run_opencode(
                 }
                 maybe_line = line_rx.recv(), if !stdout_done => {
                     match maybe_line {
-                        Some(raw_line) => {
+                        Some(stream_line) => {
+                            let raw_line = stream_line.text;
                             if let Some(ref mut lf) = log_file {
                                 let _ = lf.write_all(raw_line.as_bytes());
+                                // Preserve line boundaries in the raw log when an oversized line
+                                // was truncated before its trailing newline.
+                                if stream_line.truncated && !raw_line.ends_with('\n') {
+                                    let _ = lf.write_all(b"\n");
+                                }
                             }
                             let now = now_ms();
                             probe_flight = None;
-                            let trimmed = raw_line.trim();
-                            let event = if trimmed.starts_with('{') {
-                                serde_json::from_str::<Value>(trimmed).ok()
-                            } else {
+                            let event = if stream_line.truncated {
+                                // Never silently drop an oversized event and return a partial or
+                                // preliminary answer as success: record an explicit failure.
+                                acc.push_error(format!(
+                                    "OpenCode emitted an oversized stdout event ({} bytes, exceeding the {} byte stream line cap); output could not be safely parsed.",
+                                    stream_line.total_bytes, max_line_bytes
+                                ));
                                 None
+                            } else {
+                                let trimmed = raw_line.trim();
+                                if trimmed.starts_with('{') {
+                                    serde_json::from_str::<Value>(trimmed).ok()
+                                } else {
+                                    None
+                                }
                             };
                             let mut lease_track_err: Option<String> = None;
                             {
@@ -3121,16 +3196,19 @@ mod tests {
         let mut reader = BufReader::new(input.as_bytes());
         let mut buf = Vec::new();
 
-        let n1 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        let (n1, trunc1) = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
         assert_eq!(n1, 129);
+        assert!(trunc1, "oversized line must report truncated=true");
         assert_eq!(buf.len(), 16);
         assert_eq!(&buf, b"AAAAAAAAAAAAAAAA");
 
-        let n2 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        let (n2, trunc2) = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
         assert_eq!(n2, 7);
+        assert!(!trunc2, "normal line must report truncated=false");
         assert_eq!(&buf, b"second\n");
 
-        let n3 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        let (n3, trunc3) = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
         assert_eq!(n3, 0);
+        assert!(!trunc3);
     }
 }
