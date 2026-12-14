@@ -2,12 +2,11 @@
 
 Install the app and its bridge with `claude-workers-setup-<version>.exe`. The app installs per user without administrator rights. A prerequisite installer may request elevation. The app opens to **Bridge**, where you can see the bridge version, location, Claude Code registration, and available runtimes.
 
-- **Run bundled setup** copies the bundled files for a fresh installation or a newer bundled bridge version. It uses the bridge’s regular registration and migration logic. If Claude Code is missing, the app shows how to complete registration once you install it.
-- **Update from GitHub** downloads the bridge files at the current `main` commit and updates the installed bridge. Use `git pull --ff-only` for an existing Git checkout, as shown on the Bridge page.
-- Windows setup leaves your gateway settings, keys, and OpenCode configuration files alone. It registers the bridge in Claude Code, and migrating an earlier bridge can update its folders and Claude permission entries.
-- The installer shows Node.js and Claude Code as required, with OpenCode, Codex CLI, and Git as optional choices. Watch setup progress and review the results page for versions, failure details, and download links.
-- The Bridge page checks versions and lets you install or retry one tool at a time. Run Bridge setup once Node.js and Claude Code are ready. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
-- The app stores the bundle beside its executable. The bridge’s default installation is `~/.claude/mcp-servers/workers`. You can remove the app through Windows Settings and keep using the installed bridge independently.
+- **Run bundled setup** registers the bundled `workers-bridge.exe` as `workers` in Claude Code (and Claude Desktop if present), replacing any earlier Node.js registration while keeping existing `env` settings and `workers.json`. If Claude Code is missing, the app shows how to complete registration once you install it.
+- Windows setup leaves your gateway settings, keys, and OpenCode configuration files alone during installer registration. Upgrading from 0.5.x removes old `.mjs` files from the app's `bridge` folder and switches the `workers` registration to `workers-bridge.exe`.
+- The installer shows Claude Code as required (no Node.js prerequisite), with OpenCode, Codex CLI, and Git as optional choices. Watch setup progress and review the results page for versions, failure details, and download links.
+- The Bridge page checks versions and lets you install or retry one tool at a time. Run Bridge setup once Claude Code is ready. Install and sign in to the runtime you want for your workers. See [worker sign-ins](bridge.md#signing-in-for-workers).
+- The app stores `workers-bridge.exe` in `{app}\bridge\` beside its executable and registers that binary directly. Uninstalling the app through Windows Settings runs `workers-bridge.exe uninstall` to remove the `workers` MCP registration while leaving `~/.config/claude-workers/workers.json` intact.
 
 The app grew out of Workers Studio, the Tauri app previously in `studio/`, and the Model Gateway desktop app. Gateway credentials and operator settings retain their existing paths. The [design notes](MERGED-DESIGN.md) and [desktop backlog](TODO.md) preserve that work.
 
@@ -65,6 +64,6 @@ $env:CARGO_TARGET_DIR = 'D:\cw-target'
 pwsh -File packaging\inno\build.ps1
 ```
 
-The script builds the desktop crate in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the desktop crate independently, use `cargo build --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path desktop/Cargo.toml`. The app compiles the library from the sibling `gateway/` directory. Install the Linux executable on the server with the [gateway installer](../gateway/README.md#install-on-linux).
+The script builds both the desktop app (`desktop/Cargo.toml`) and the Rust bridge (`bridge/Cargo.toml`) in release mode and writes `dist\claude-workers-setup-<version>.exe`. It accepts `-OutDir` and `-Iscc`. To build or test the crates independently, use `cargo test --locked --manifest-path desktop/Cargo.toml` or `cargo test --locked --manifest-path bridge/Cargo.toml`. The app compiles the library from the sibling `gateway/` directory. Install the Linux executable on the server with the [gateway installer](../gateway/README.md#install-on-linux).
 
 The former `model-gateway-setup-<version>.exe` packaged the Windows app and gateway command line together. It was built in the gateway repository with `packaging\inno\build.ps1` using Inno Setup 6 or 7 and installed per user. The Claude Workers setup has a new app identity, so Windows can manage it separately from that package.

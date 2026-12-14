@@ -32,13 +32,13 @@ use workers_core::{
 };
 
 const HELP: &str = "\
-Usage: node workers.mjs list | add | remove <name> | default <name> | test <name>
+Usage: workers-bridge cli list | add | remove <name> | default <name> | test <name>
 
 Run add in a terminal for guided setup, or supply a name and --runs:
-  node workers.mjs add reviewer --runs opencode --agent deepseek-flash
-  node workers.mjs add claude-review --runs claude --model sonnet --read-only
-  node workers.mjs add codex-review --runs codex --effort high
-  node workers.mjs add agy-review --runs antigravity --read-only
+  workers-bridge cli add reviewer --runs opencode --agent deepseek-flash
+  workers-bridge cli add claude-review --runs claude --model sonnet --read-only
+  workers-bridge cli add codex-review --runs codex --effort high
+  workers-bridge cli add agy-review --runs antigravity --read-only
 
 Add options: --agent, --model, --effort, --description, --instructions,
              --max-context, --read-only, --disabled, --network, --default
@@ -403,7 +403,7 @@ where
         return Err(migration);
     }
     let target = worker_target(&cfg.workers_file).map_err(|e| e.to_string())?;
-    let lock = WorkerFileLock::acquire_as(&target, "workers.mjs", Duration::from_secs(5))
+    let lock = WorkerFileLock::acquire_as(&target, "workers-bridge", Duration::from_secs(5))
         .map_err(|e| format_lock_error(e, &target))?;
 
     let saved = configuration(&target)?;
@@ -495,7 +495,7 @@ fn cmd_list() -> Result<(), String> {
     );
     let workers = doc.get("workers").and_then(Value::as_object);
     if workers.is_none_or(Map::is_empty) {
-        println!("No workers configured. Run node workers.mjs add.");
+        println!("No workers configured. Run workers-bridge cli add.");
     }
     if let Some(workers) = workers {
         for (name, value) in workers {

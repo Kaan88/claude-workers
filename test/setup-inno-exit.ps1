@@ -9,8 +9,8 @@ New-Item -ItemType Directory -Path $root | Out-Null
 $include = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\inno\prerequisites.iss'
 try {
     $mock = 'param([switch]$Bundled,[switch]$SelectPrerequisites,[switch]$RegisterOnly,
-      [switch]$InstallNode,[switch]$InstallClaude,[switch]$ProbePrerequisites)
-foreach ($item in (''node'',''claude'',''opencode'',''codex'',''git'')) {
+      [switch]$InstallClaude,[switch]$ProbePrerequisites)
+foreach ($item in (''claude'',''opencode'',''codex'',''git'')) {
     Write-Host "CW|$item|already|1.2.3||"
 }
 if ($env:CW_INNO_FIXTURE_FAIL -eq ''yes'') {

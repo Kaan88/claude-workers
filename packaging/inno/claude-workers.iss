@@ -44,14 +44,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\bridge\*.mjs"
+Type: files; Name: "{app}\bridge\setup.sh"
+
 [Files]
 Source: "..\..\setup.ps1"; DestName: "probe-prerequisites.ps1"; Flags: dontcopy
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 Source: "..\..\desktop\LICENSE"; DestDir: "{app}"; DestName: "desktop-LICENSE.txt"; Flags: ignoreversion
-Source: "..\..\*.mjs"; DestDir: "{app}\bridge"; Flags: ignoreversion
 Source: "{#BridgeExe}"; DestDir: "{app}\bridge"; DestName: "workers-bridge.exe"; Flags: ignoreversion
 Source: "..\..\setup.ps1"; DestDir: "{app}\bridge"; Flags: ignoreversion
-Source: "..\..\setup.sh"; DestDir: "{app}\bridge"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; AppUserModelID: "ClaudeWorkers.Desktop"
@@ -59,6 +61,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\bridge\workers-bridge.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterWorkersBridge"
 
 [Code]
 #include "prerequisites.iss"

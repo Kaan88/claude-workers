@@ -8,8 +8,8 @@
 //! OpenCode uses Studio's lookup order with absolute executable paths and fixed CLI argument lists. Restart and
 //! reload deadlines leave an in-progress CLI alone. Bridge setup and prerequisite checks use the script shipped with the app. The system opener accepts only plain HTTPS links.
 //!
-//! Sign-in uses Node and an absolute installed helper next to the registered/default
-//! server (or a launch-time override). The service contract provides only absolute
+//! Sign-in uses the installed `workers-bridge` binary's `auth` subcommand (or a
+//! launch-time `WORKERS_BRIDGE_BIN` override). The service contract provides only absolute
 //! profile paths, never commands or addresses. Provider IDs and actions are allowlisted.
 //! Key bytes go through stdin, with output suppressed and the owned buffer zeroized.
 //! Interactive arguments travel as data through environment variables. No auth database

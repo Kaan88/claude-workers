@@ -4,6 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const BRIDGE_BIN: &str = if cfg!(windows) {
+    "workers-bridge.exe"
+} else {
+    "workers-bridge"
+};
+
 /// Resolved Studio paths. A snapshot keeps a draft bound to the files it opened.
 #[derive(Debug, Clone)]
 pub struct LocalPaths {
@@ -58,7 +64,7 @@ impl LocalPaths {
         let claude_desktop_config = desktop_root.join("Claude/claude_desktop_config.json");
         let bridge_server = registered_server(&claude_code_config)
             .or_else(|| registered_server(&claude_desktop_config))
-            .unwrap_or_else(|| home.join(".claude/mcp-servers/workers/server.mjs"));
+            .unwrap_or_else(|| home.join(".claude/mcp-servers/workers").join(BRIDGE_BIN));
         Self {
             home,
             appdata,
@@ -124,10 +130,16 @@ impl LocalPaths {
         &self.default_worker_agent
     }
 
+    pub fn default_bridge_exe(&self) -> PathBuf {
+        self.home
+            .join(".claude/mcp-servers/workers")
+            .join(BRIDGE_BIN)
+    }
+
     pub fn current_bridge_server(&self) -> PathBuf {
         registered_server(&self.claude_code_config)
             .or_else(|| registered_server(&self.claude_desktop_config))
-            .unwrap_or_else(|| self.home.join(".claude/mcp-servers/workers/server.mjs"))
+            .unwrap_or_else(|| self.default_bridge_exe())
     }
 }
 
@@ -161,13 +173,6 @@ fn is_rust_bridge_binary(path: &str) -> bool {
 pub fn registered_server(file: &Path) -> Option<PathBuf> {
     let value: serde_json::Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
     let server = &value["mcpServers"]["workers"];
-    if let Some(arg) = server["args"].as_array().and_then(|args| {
-        args.iter()
-            .filter_map(|arg| arg.as_str())
-            .find(|arg| arg.ends_with("server.mjs"))
-    }) {
-        return Some(PathBuf::from(arg));
-    }
     let command = server["command"].as_str()?;
     let no_args = match server.get("args") {
         None | Some(serde_json::Value::Null) => true,
@@ -202,19 +207,12 @@ pub fn registered_mcp_command(paths: &LocalPaths) -> Result<std::process::Comman
                     .ok_or("The bridge registration has invalid arguments.")?
             }
         };
-        let is_node_bridge = args.iter().any(|name| {
-            Path::new(name).is_absolute()
-                && Path::new(name)
-                    .file_name()
-                    .is_some_and(|f| f == "server.mjs")
-        });
         let is_rust_bridge =
             args.is_empty() && Path::new(program).is_absolute() && is_rust_bridge_binary(program);
-        if !is_node_bridge && !is_rust_bridge {
+        if !is_rust_bridge {
             continue;
         }
         let mut command = std::process::Command::new(program);
-        command.args(args);
         for (name, value) in server["env"].as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
                 command.env(name, value);
@@ -233,20 +231,41 @@ mod tests {
     fn only_current_bridge_registration_is_found_and_code_has_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(".claude.json");
-        fs::write(
-            &file,
-            r#"{"mcpServers":{"opencode":{"args":["C:/old/server.mjs"]},"deepseek-flash":{"args":["C:/older/server.mjs"]}}}"#,
-        )
-        .unwrap();
-        assert_eq!(registered_server(&file), None);
+        let desktop_dir = dir.path().join("Claude");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let desktop_file = desktop_dir.join("claude_desktop_config.json");
         fs::write(
             &file,
             r#"{"mcpServers":{"opencode":{"args":["C:/old/server.mjs"]},"workers":{"command":"node","args":["C:/new/server.mjs"]}}}"#,
         )
         .unwrap();
+        // Legacy Node server.mjs registrations are ignored.
+        assert_eq!(registered_server(&file), None);
+        let paths = LocalPaths::for_home(dir.path(), dir.path());
+        assert!(paths.bridge_server.ends_with(BRIDGE_BIN));
+        assert!(registered_mcp_command(&paths).is_err());
+
+        let desktop_bin = dir.path().join("desktop").join(BRIDGE_BIN);
+        let code_bin = dir.path().join("code").join(BRIDGE_BIN);
+        let desktop_str = desktop_bin.to_string_lossy().replace('\\', "/");
+        let code_str = code_bin.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &desktop_file,
+            format!(r#"{{"mcpServers":{{"workers":{{"command":"{desktop_str}","args":[]}}}}}}"#),
+        )
+        .unwrap();
         assert_eq!(
             LocalPaths::for_home(dir.path(), dir.path()).bridge_server,
-            PathBuf::from("C:/new/server.mjs")
+            PathBuf::from(&desktop_str)
+        );
+        fs::write(
+            &file,
+            format!(r#"{{"mcpServers":{{"workers":{{"type":"stdio","command":"{code_str}","args":[]}}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            LocalPaths::for_home(dir.path(), dir.path()).bridge_server,
+            PathBuf::from(&code_str)
         );
     }
 

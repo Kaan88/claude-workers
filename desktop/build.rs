@@ -9,12 +9,45 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../packaging/icons/model-gateway.ico");
+    println!("cargo:rerun-if-changed=../bridge/Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
+    emit_bridge_version();
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if windows && msvc {
         embed();
     }
+}
+
+fn emit_bridge_version() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
+        .join("../bridge/Cargo.toml");
+    let version = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|text| {
+            let mut in_pkg = false;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    in_pkg = t == "[package]";
+                    continue;
+                }
+                if in_pkg {
+                    if let Some(rest) = t.strip_prefix("version") {
+                        let rest = rest.trim_start();
+                        if let Some(rest) = rest.strip_prefix('=') {
+                            let val = rest.trim().trim_matches('"');
+                            if !val.is_empty() {
+                                return Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .expect("bridge/Cargo.toml must define [package] version");
+    println!("cargo:rustc-env=WORKERS_BRIDGE_VERSION={version}");
 }
 
 fn embed() {

@@ -19,9 +19,22 @@ pub(super) fn worker_job(
     start: Instant,
     progress: &RouteProgress,
 ) -> Result<(), String> {
+    let cmd = super::paths::registered_mcp_command(paths)?;
+    worker_job_with(cmd, paths, workspace, check, timeout, start, progress)
+}
+
+fn worker_job_with(
+    cmd: Command,
+    paths: &LocalPaths,
+    workspace: &Path,
+    check: WorkerCheck<'_>,
+    timeout: Duration,
+    start: Instant,
+    progress: &RouteProgress,
+) -> Result<(), String> {
     let WorkerCheck { name, expected, direct, personal } = check;
     let deadline = start + timeout;
-    let mut mcp = Mcp::open(paths, workspace)?;
+    let mut mcp = Mcp::open_command(cmd, paths, workspace)?;
     let cancelled = || progress.cancelled();
     mcp.call("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Claude Workers","version":"0.1.0"}}),deadline,cancelled)?;
     mcp.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -373,8 +386,7 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn open(paths: &LocalPaths, workspace: &Path) -> Result<Self, String> {
-        let mut cmd = super::paths::registered_mcp_command(paths)?;
+    fn open_command(mut cmd: Command, paths: &LocalPaths, workspace: &Path) -> Result<Self, String> {
         cmd.current_dir(workspace)
             .env("WORKERS_HOME", &paths.settings_dir)
             .env("WORKERS_FILE", &paths.workers)
@@ -576,15 +588,7 @@ for await (const line of io) {
 }
 appendFileSync(trace,"eof "+polls+"\n");
 "#).unwrap();
-        fs::write(
-            &paths.claude_code_config,
-            json!({"mcpServers":{"workers":{"command":"node","args":[script,trace,mode]}}}).to_string(),
-        )
-        .unwrap();
-        fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
-        fs::write(&paths.workers, json!({"workers":{"cc-reviewer":{"runs":"claude","model":"opus"}}}).to_string())
-            .unwrap();
-        let draft = super::super::LocalDraft::open(paths).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
         let progress = RouteProgress::default();
         let canceller = (mode == "cancel").then(|| {
             let progress = progress.clone();
@@ -596,18 +600,29 @@ appendFileSync(trace,"eof "+polls+"\n");
                 progress.cancel();
             })
         });
-        let report =
-            super::super::run_test_route(draft, super::super::RouteTarget::Worker("cc-reviewer".into()), 10, &progress);
+        let mut cmd = Command::new("node");
+        cmd.args([script.as_os_str(), trace.as_os_str(), std::ffi::OsStr::new(mode)]);
+        let start = Instant::now();
+        let outcome = worker_job_with(
+            cmd,
+            &paths,
+            workspace.path(),
+            WorkerCheck { name: "cc-reviewer", expected: "claude-code/opus", direct: true, personal: false },
+            Duration::from_secs(10),
+            start,
+            &progress,
+        );
         if let Some(canceller) = canceller {
             canceller.join().unwrap();
         }
+        let report = progress.snapshot();
         let fail = mode != "good";
-        assert_eq!(report.result.as_ref().unwrap().is_ok(), !fail);
+        assert_eq!(outcome.is_ok(), !fail);
         assert_eq!(report.job.as_deref(), Some("job_fixture_1-route-test"));
         let trace = fs::read_to_string(trace).unwrap();
         if mode == "cancel" {
             assert!(trace.starts_with("cancel\neof "));
-            assert!(report.result.as_ref().unwrap().as_ref().unwrap_err().contains("Cancellation"));
+            assert!(outcome.unwrap_err().contains("Cancellation"));
         } else {
             assert_eq!(trace, if fail { "cancel\neof 3\n" } else { "eof 3\n" });
         }

@@ -42,6 +42,13 @@ if (!(Test-Path -LiteralPath $bridgeExe -PathType Leaf)) { throw "Missing $bridg
 if ($VerifyVersion) {
     $fileVersion = (Get-Item -LiteralPath $appExe).VersionInfo.FileVersion
     if ($fileVersion -cne $version) { throw "Desktop exe version is '$fileVersion'; expected '$version'." }
+    $bridgeManifest = Get-Content -LiteralPath $bridgeManifestPath -Raw
+    if ($bridgeManifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'No version in bridge\Cargo.toml.' }
+    $bridgeVersion = $Matches[1]
+    $reported = (& $bridgeExe --version) -join ' '
+    if ($LASTEXITCODE -ne 0 -or $reported.Trim() -cne "workers-bridge $bridgeVersion") {
+        throw "Bridge exe reported '$reported'; expected 'workers-bridge $bridgeVersion'."
+    }
 }
 
 if (!$Iscc) {

@@ -11,7 +11,7 @@ import { birth } from "../process-identity.mjs";
 const root = mkdtempSync(join(tmpdir(), "workers-cli-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const cli = fileURLToPath(new URL("../workers.mjs", import.meta.url));
-const cliBin = process.env.WORKERS_CLI_BIN || "";
+const cliBin = process.env.WORKERS_CLI_BIN || process.env.WORKERS_BRIDGE_BIN || "";
 const cliPrefix = process.env.WORKERS_CLI_ARGS_PREFIX
   ? process.env.WORKERS_CLI_ARGS_PREFIX.split(/\s+/).filter(Boolean)
   : /^workers-bridge(?:\.exe)?$/i.test(basename(cliBin))

@@ -1,4 +1,7 @@
-pub use workers_core::paths::{home_path, opencode_config_path, registered_mcp_command, registered_server, LocalPaths};
+pub use workers_core::paths::{
+    home_path, opencode_config_path, registered_mcp_command, registered_server, LocalPaths,
+    BRIDGE_BIN,
+};
 
 pub(super) fn check_migrated(paths: &LocalPaths) -> Result<(), String> {
     if let Some(old) = paths.unmigrated() {

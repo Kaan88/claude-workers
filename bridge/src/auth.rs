@@ -333,7 +333,7 @@ pub async fn run_auth_cli(args: &[String]) -> i32 {
                 eprintln!("{unmig}");
             } else {
                 eprintln!(
-                    "Worker sign-in command failed. Check the worker configuration and service. Usage: node bridge-auth.mjs list | login PROVIDER | logout PROVIDER | prune DAYS"
+                    "Worker sign-in command failed. Check the worker configuration and service. Usage: workers-bridge auth list | login PROVIDER | logout PROVIDER | prune DAYS"
                 );
             }
             1

@@ -2,7 +2,6 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Prerequisite {
-    Node,
     Claude,
     OpenCode,
     Codex,
@@ -10,11 +9,10 @@ pub enum Prerequisite {
 }
 
 impl Prerequisite {
-    pub const ALL: [Self; 5] = [Self::Node, Self::Claude, Self::OpenCode, Self::Codex, Self::Git];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::OpenCode, Self::Codex, Self::Git];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Node => "Node.js",
             Self::Claude => "Claude Code",
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex CLI",
@@ -24,7 +22,6 @@ impl Prerequisite {
 
     pub fn purpose(self) -> &'static str {
         match self {
-            Self::Node => "Required to run the workers bridge (18 or newer).",
             Self::Claude => "Required to host the bridge and run Claude workers.",
             Self::OpenCode => "Runs workers that use OpenCode agents.",
             Self::Codex => "Runs GPT workers through Codex.",
@@ -34,7 +31,6 @@ impl Prerequisite {
 
     fn key(self) -> &'static str {
         match self {
-            Self::Node => "node",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
@@ -44,7 +40,6 @@ impl Prerequisite {
 
     fn flag(self) -> &'static str {
         match self {
-            Self::Node => "-InstallNode",
             Self::Claude => "-InstallClaude",
             Self::OpenCode => "-InstallOpenCode",
             Self::Codex => "-InstallCodex",
@@ -154,12 +149,8 @@ pub fn install_prerequisite(item: Prerequisite) -> Result<PrerequisiteStatus, St
         .ok_or_else(|| setup_error(&output))
 }
 
-pub fn bridge_install(update: bool) -> Result<String, String> {
-    let mut flags = vec!["-Bundled", "-SelectPrerequisites"];
-    if update {
-        flags.push("-UpdateBridge");
-    }
-    let output = run_setup(&flags)?;
+pub fn bridge_install() -> Result<String, String> {
+    let output = run_setup(&["-Bundled", "-SelectPrerequisites"])?;
     let text = String::from_utf8_lossy(&output.stdout);
     let bridge = text.lines().filter_map(SetupRecord::parse).find(|report| report.id == "bridge");
     match bridge {
@@ -177,12 +168,12 @@ mod tests {
 
     #[test]
     fn setup_results_preserve_the_manager_failure_and_vendor_link() {
-        let output = "Installing Node.js\r\nCW|node|failed||WinGet exit code 0x8A150019. Administrator permission is needed.|https://nodejs.org/en/download\r\n";
+        let output = "Installing Claude Code\r\nCW|claude|failed||WinGet exit code 0x8A150019. Administrator permission is needed.|https://code.claude.com/docs/en/setup#install-on-native-windows\r\n";
         let raw = output.lines().filter_map(SetupRecord::parse).next().unwrap();
-        let row = raw.prerequisite(Prerequisite::Node);
+        let row = raw.prerequisite(Prerequisite::Claude);
         assert!(!row.found);
         assert!(row.detail.contains("0x8A150019"));
-        assert_eq!(row.url, "https://nodejs.org/en/download");
+        assert_eq!(row.url, "https://code.claude.com/docs/en/setup#install-on-native-windows");
         assert_eq!(Prerequisite::OpenCode.flag(), "-InstallOpenCode");
     }
 
@@ -194,6 +185,6 @@ mod tests {
             assert!(row.found);
             assert_eq!(row.version, "0.170.0");
         }
-        assert!(SetupRecord::parse("CW|node|found").is_none());
+        assert!(SetupRecord::parse("CW|claude|found").is_none());
     }
 }

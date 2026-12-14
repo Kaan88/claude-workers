@@ -1,13 +1,13 @@
 # Configure Claude Workers in a terminal
 
-Run these commands from the bridge installation folder. The usual location is `~/.claude/mcp-servers/workers`.
+Run these commands using `workers-bridge` (`workers-bridge.exe` on Windows, installed in `%LOCALAPPDATA%\Programs\Claude Workers\bridge`, or `~/.claude/mcp-servers/workers` on macOS/Linux).
 
 ```sh
-node workers.mjs list
-node workers.mjs add
-node workers.mjs default reviewer
-node workers.mjs test reviewer
-node workers.mjs remove reviewer
+workers-bridge cli list
+workers-bridge cli add
+workers-bridge cli default reviewer
+workers-bridge cli test reviewer
+workers-bridge cli remove reviewer
 ```
 
 `add` opens a picker in a terminal. It shows the OpenCode agents and models visible to the bridge, the Codex
@@ -21,14 +21,14 @@ required for OpenCode. Optional flags are `--model`, `--effort`, `--description`
 default. The CLI keeps keys it does not recognize and refuses to overwrite an existing saved worker.
 
 ```sh
-node workers.mjs add reviewer --runs opencode --agent deepseek-flash --read-only --default
-node workers.mjs add claude-review --runs claude --model sonnet --effort medium --read-only
-node workers.mjs add gpt-review --runs codex --effort high --read-only
+workers-bridge cli add reviewer --runs opencode --agent deepseek-flash --read-only --default
+workers-bridge cli add claude-review --runs claude --model sonnet --effort medium --read-only
+workers-bridge cli add gpt-review --runs codex --effort high --read-only
 ```
 
 Interactive terminal setup offers to add a worker if you have no enabled entries in your saved list.
 Press Enter or answer `n` to skip. Set `WORKERS_ADD_WORKER=1` before running either setup script to request
-the offer with an existing list, or `WORKERS_ADD_WORKER=0` to skip the offer. Setup only offers the picker when it has a terminal for input and output. You can run `node workers.mjs add` at any time.
+the offer with an existing list, or `WORKERS_ADD_WORKER=0` to skip the offer. Setup only offers the picker when it has a terminal for input and output. You can run `workers-bridge cli add` at any time.
 
 ## Where settings live
 
@@ -136,8 +136,8 @@ On Windows, the installer makes `agy.exe` available on PATH. The bridge also che
 `%LOCALAPPDATA%\agy\bin\agy.exe`. Set `AGY_EXE` to use a specific executable.
 
 ```sh
-node workers.mjs add agy-review --runs antigravity --model gemini-4-hydrogen-high --effort high --agent reviewer --read-only
-node workers.mjs test agy-review
+workers-bridge cli add agy-review --runs antigravity --model gemini-4-hydrogen-high --effort high --agent reviewer --read-only
+workers-bridge cli test agy-review
 ```
 
 The test asks for `PONG` and uses Antigravity plan quota.
@@ -177,7 +177,7 @@ Then point a worker at that provider’s model. The agent still controls its ins
 
 ## Check a worker
 
-Run `node workers.mjs list` to check its name and then `node workers.mjs test <name>`. The test sends a
+Run `workers-bridge cli list` to check its name and then `workers-bridge cli test <name>`. The test sends a
 small real read-only request through the bridge and can use model quota. The CLI succeeds when the
 worker replies `PONG`. A failed test prints the bridge’s error or the reply it received and exits with
 a failure status. Verify the backend is installed and signed in, and the named agent, model, and effort

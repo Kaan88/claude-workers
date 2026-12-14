@@ -120,7 +120,6 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
         claude_desktop: true,
         prerequisites: Ok(local::Prerequisite::ALL.into_iter().map(|item| {
             let version = match item {
-                local::Prerequisite::Node => "22.15.0",
                 local::Prerequisite::Claude => "2.1.333",
                 local::Prerequisite::Git => "2.52.0",
                 _ => "",

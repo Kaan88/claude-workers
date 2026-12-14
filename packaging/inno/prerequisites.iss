@@ -1,5 +1,5 @@
 const
-  LastPrerequisite = 4;
+  LastPrerequisite = 3;
 
 var
   PrerequisitePage: TWizardPage;
@@ -38,11 +38,10 @@ var
   I, Y: Integer;
   Purpose: TNewStaticText;
 begin
-  SetPrerequisite(0, 'node', 'Node.js', 'Runs the workers bridge (18 or newer).', '-InstallNode');
-  SetPrerequisite(1, 'claude', 'Claude Code', 'Hosts the workers bridge and runs Claude workers.', '-InstallClaude');
-  SetPrerequisite(2, 'opencode', 'OpenCode', 'Runs workers that use OpenCode agents.', '-InstallOpenCode');
-  SetPrerequisite(3, 'codex', 'Codex CLI', 'Runs GPT workers through Codex.', '-InstallCodex');
-  SetPrerequisite(4, 'git', 'Git', 'Enables Git updates and Claude Code Bash tools on Windows.', '-InstallGit');
+  SetPrerequisite(0, 'claude', 'Claude Code', 'Hosts the workers bridge and runs Claude workers.', '-InstallClaude');
+  SetPrerequisite(1, 'opencode', 'OpenCode', 'Runs workers that use OpenCode agents.', '-InstallOpenCode');
+  SetPrerequisite(2, 'codex', 'Codex CLI', 'Runs GPT workers through Codex.', '-InstallCodex');
+  SetPrerequisite(3, 'git', 'Git', 'Enables Git updates and Claude Code Bash tools on Windows.', '-InstallGit');
 
   PrerequisitePage := CreateCustomPage(wpSelectDir, 'What to install',
     'Choose the tools to install with Claude Workers.');
@@ -53,9 +52,9 @@ begin
     PrerequisiteChoice[I].Parent := PrerequisitePage.Surface;
     PrerequisiteChoice[I].SetBounds(0, Y, ScaleX(205), ScaleY(18));
     PrerequisiteChoice[I].Caption := PrerequisiteName[I];
-    PrerequisiteChoice[I].Checked := I <= 1;
-    PrerequisiteChoice[I].Enabled := I > 1;
-    if I <= 1 then
+    PrerequisiteChoice[I].Checked := I = 0;
+    PrerequisiteChoice[I].Enabled := I > 0;
+    if I = 0 then
       PrerequisiteChoice[I].Caption := PrerequisiteChoice[I].Caption + ' (required)';
 
     PrerequisiteState[I] := TNewStaticText.Create(PrerequisitePage);
@@ -78,7 +77,7 @@ begin
 
   SetupSummary := CreateOutputMsgMemoPage(wpInstalling, 'Setup results',
     'Review the tools and bridge registration.',
-    'Next, open Claude Workers and add a worker, or run node workers.mjs add from the bridge folder.', '');
+    'Next, open Claude Workers and add a worker, or run workers-bridge.exe cli add from the bridge folder.', '');
   SetupLinks := TNewLinkLabel.Create(SetupSummary);
   SetupLinks.Parent := SetupSummary.Surface;
   SetupLinks.SetBounds(0, SetupSummary.SurfaceHeight - ScaleY(18), SetupSummary.SurfaceWidth, ScaleY(18));

@@ -123,7 +123,6 @@ pub enum Action {
     InstallPrerequisite(local::Prerequisite),
     PrerequisiteDownload(local::Prerequisite),
     BridgeSetup,
-    BridgeUpdate,
     ViewManagedKey,
     AuthTerminal(String, bool),
     AuthKey(String),
@@ -230,7 +229,7 @@ enum Edit {
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
-    BridgeSetup(bool),
+    BridgeSetup,
 
     ExitPrompt,
     RawPrompt,
@@ -295,7 +294,7 @@ impl Form {
                 | Edit::SchemaRemove(_)
                 | Edit::Restart
                 | Edit::AuthTerminal(_, true)
-                | Edit::BridgeSetup(_)
+                | Edit::BridgeSetup
                 | Edit::Twin(..)
                 | Edit::ExitPrompt
                 | Edit::RawPrompt
@@ -848,7 +847,6 @@ impl App {
             | Action::AuthKey(_)) => self.workers_action(action),
             action @ (Action::CheckBridge
             | Action::BridgeSetup
-            | Action::BridgeUpdate
             | Action::InstallPrerequisite(_)
             | Action::PrerequisiteDownload(_)) => self.bridge_action(action),
             action @ (Action::TestRoute(_)
@@ -942,7 +940,7 @@ impl App {
             Edit::Worker(_) | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
-            Edit::BridgeSetup(update) => self.submit_bridge_form(update),
+            Edit::BridgeSetup => self.submit_bridge_form(),
             _ => self.submit_model_form(&form),
         };
         match result {
@@ -1247,7 +1245,7 @@ mod review_regressions {
     fn local_confirmations_focus_cancel_and_ignore_enter_even_after_focus_moves() {
         let (_dir, mut app) = app();
         for edit in [
-            Edit::BridgeSetup(false),
+            Edit::BridgeSetup,
             Edit::Restart,
             Edit::AuthTerminal("fixture".into(), true),
             Edit::UndoConnect,
