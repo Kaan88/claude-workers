@@ -306,49 +306,58 @@ async fn withdraw_opencode_messages(
     if s.session.is_empty() {
         return false;
     }
-    let base = format!("/api/session/{}", percent_encode(&s.session));
-    if let Some(ref mut msgs) = s.messages {
-        for m in msgs.iter_mut() {
-            if m.delivered || m.withdrawn == Some(true) {
-                continue;
-            }
-            let id_enc = percent_encode(&m.id);
-            let del = service_api(
-                ep,
-                &format!("{base}/inbox/{id_enc}"),
-                "DELETE",
-                None,
-                Duration::from_secs(3),
-            )
-            .await;
-            if del.is_ok() {
-                match service_api(
+    // Bound the whole withdrawal pass, independently of inbox length.
+    // Outstanding entries remain pending and block automatic resumption.
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        let base = format!("/api/session/{}", percent_encode(&s.session));
+        if let Some(ref mut msgs) = s.messages {
+            for m in msgs.iter_mut() {
+                if m.delivered || m.withdrawn == Some(true) {
+                    continue;
+                }
+                let id_enc = percent_encode(&m.id);
+                let del = service_api(
                     ep,
-                    &format!("{base}/message/{id_enc}"),
-                    "GET",
+                    &format!("{base}/inbox/{id_enc}"),
+                    "DELETE",
                     None,
-                    Duration::from_secs(2),
+                    Duration::from_secs(3),
                 )
-                .await
-                {
-                    Ok(resp) => {
-                        let data = resp.get("data");
-                        if data.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("user")
-                            && data.and_then(|d| d.get("id")).and_then(Value::as_str)
-                                == Some(m.id.as_str())
-                        {
-                            m.delivered = true;
+                .await;
+                if del.is_ok() {
+                    match service_api(
+                        ep,
+                        &format!("{base}/message/{id_enc}"),
+                        "GET",
+                        None,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    {
+                        Ok(resp) => {
+                            let data = resp.get("data");
+                            if data.and_then(|d| d.get("type")).and_then(Value::as_str)
+                                == Some("user")
+                                && data.and_then(|d| d.get("id")).and_then(Value::as_str)
+                                    == Some(m.id.as_str())
+                            {
+                                m.delivered = true;
+                                m.unconfirmed = None;
+                            }
                         }
-                    }
-                    Err(err) => {
-                        if err == "Worker OpenCode API returned HTTP 404." {
-                            m.withdrawn = Some(true);
+                        Err(err) => {
+                            if m.unconfirmed != Some(true)
+                                && err == "Worker OpenCode API returned HTTP 404."
+                            {
+                                m.withdrawn = Some(true);
+                            }
                         }
                     }
                 }
             }
         }
-    }
+    })
+    .await;
     let st = state.lock().await;
     st.store.save_state(s);
     !has_opencode_pending(s)
@@ -2979,6 +2988,13 @@ pub async fn run_opencode(
                         .await;
                         return;
                     }
+                    // Each attempt owns a separate receiver. Late sends to the
+                    // completed attempt must not be delivered after reconnect.
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    if let Some(j) = state.lock().await.jobs.get_mut(&job_id) {
+                        j.steer_tx = Some(tx);
+                    }
+                    steer_rx = rx;
                     next_prompt = stdin_for(RESUME_PROMPT);
                     continue 'attempt;
                 }
@@ -3174,6 +3190,7 @@ async fn apply_delivered_opencode_messages(
             for m in ms.iter_mut() {
                 if delivered_ids.contains(&m.id) {
                     m.delivered = true;
+                    m.unconfirmed = None;
                 }
             }
         }
@@ -3182,9 +3199,8 @@ async fn apply_delivered_opencode_messages(
     }
 }
 
-/// Stops accepting queued steering requests and awaits all outstanding HTTP steering admission
-/// tasks and message-delivery polls before any inbox withdrawal or transcript verification runs.
-/// Matches Node's `clearOpenCodeMessages` barrier (`Promise.allSettled(admissions); await checkingMessages;`).
+/// Close the attempt before draining it. Polls only read the transcript and
+/// can be cancelled. Admissions share a deadline covering the six-second POST.
 async fn settle_steering_admissions(
     admission_handles: &mut Vec<tokio::task::JoinHandle<()>>,
     msg_poll_handle: &mut Option<tokio::task::JoinHandle<()>>,
@@ -3194,25 +3210,32 @@ async fn settle_steering_admissions(
     state: &Arc<Mutex<ServerState>>,
     job_id: &str,
 ) {
+    steer_rx.close();
+    if let Some(handle) = msg_poll_handle.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
     while let Ok(req) = steer_rx.try_recv() {
         let _ = req.reply.send(Err(
             "OpenCode has no running session for this job yet or the run just ended.".into(),
         ));
     }
-    for handle in admission_handles.drain(..) {
-        let _ = handle.await;
-    }
-    if let Some(handle) = msg_poll_handle.take() {
-        let _ = handle.await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    for mut handle in admission_handles.drain(..) {
+        if tokio::time::timeout_at(deadline, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+            eprintln!(
+                "OpenCode steering admission timed out at job end. Checking recorded messages."
+            );
+        }
     }
     *msg_poll_busy = false;
     while let Ok(delivered_ids) = msg_poll_rx.try_recv() {
         apply_delivered_opencode_messages(state, job_id, &delivered_ids).await;
-    }
-    while let Ok(req) = steer_rx.try_recv() {
-        let _ = req.reply.send(Err(
-            "OpenCode has no running session for this job yet or the run just ended.".into(),
-        ));
     }
 }
 
@@ -3325,7 +3348,8 @@ async fn handle_opencode_steer(
                     id: message_id.clone(),
                     delivered: false,
                     withdrawn: None,
-                    unconfirmed: None,
+                    // Persist uncertainty before POST, including task cancellation.
+                    unconfirmed: Some(true),
                 });
             Some(j.state.clone())
         } else {
@@ -3384,6 +3408,20 @@ async fn handle_opencode_steer(
         .and_then(Value::as_str);
     if admitted_id != Some(message_id.as_str()) {
         return Err("OpenCode did not confirm admission of the message.".into());
+    }
+    let mut st = state.lock().await;
+    if let Some(job) = st.jobs.get_mut(job_id) {
+        if let Some(m) = job
+            .state
+            .messages
+            .iter_mut()
+            .flatten()
+            .find(|m| m.id == message_id)
+        {
+            m.unconfirmed = None;
+        }
+        let snap = job.state.clone();
+        st.store.save_state(&snap);
     }
     Ok("admitted".into())
 }
@@ -3597,7 +3635,7 @@ mod tests {
 
         let (msg_tx, mut msg_rx) = mpsc::channel::<Vec<String>>(4);
         let mut msg_poll_handle = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::future::pending::<()>().await;
             let _ = msg_tx.send(vec![]).await;
         }));
         let mut msg_poll_busy = true;
@@ -3612,16 +3650,21 @@ mod tests {
             })
             .unwrap();
 
-        settle_steering_admissions(
-            &mut handles,
-            &mut msg_poll_handle,
-            &mut msg_rx,
-            &mut msg_poll_busy,
-            &mut steer_rx,
-            &state,
-            "job_test_o",
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            settle_steering_admissions(
+                &mut handles,
+                &mut msg_poll_handle,
+                &mut msg_rx,
+                &mut msg_poll_busy,
+                &mut steer_rx,
+                &state,
+                "job_test_o",
+            ),
         )
-        .await;
+        .await
+        .expect("stuck poll must not block completion");
+        assert!(steer_tx.is_closed());
 
         assert!(
             settled.load(Ordering::SeqCst),

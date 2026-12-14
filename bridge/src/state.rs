@@ -689,9 +689,7 @@ impl JobState {
             .as_ref()
             .map(|list| {
                 list.iter()
-                    .filter(|m| {
-                        !m.delivered && m.withdrawn != Some(true) && m.unconfirmed != Some(true)
-                    })
+                    .filter(|m| !m.delivered && m.withdrawn != Some(true))
                     .count()
             })
             .unwrap_or(0)
