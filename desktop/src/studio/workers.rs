@@ -174,6 +174,7 @@ mod editor_tests {
         app.local_done(Reply::CodexCatalog(local::CodexContextCatalog {
             windows: std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 500_000)]),
             default_model: None,
+            opencode_model_limits: std::collections::BTreeMap::new(),
         }));
 
         // Set global default cap to 400k via the default context cap modal.

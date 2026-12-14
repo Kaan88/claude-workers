@@ -145,7 +145,7 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
         return Err("The workers file must contain an object of named workers.".into());
     }
     if let Some(value) = file.get("maxContext").filter(|v| !v.is_null()) {
-        if value.as_u64().is_none() {
+        if crate::json_compat::js_nonneg_safe_int(value).is_none() {
             return Err("Max context must be a whole number of tokens (0 for no cap).".into());
         }
     }
@@ -157,7 +157,7 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
             ));
         }
         if let Some(value) = worker.get("maxContext").filter(|v| !v.is_null()) {
-            if value.as_u64().is_none() {
+            if crate::json_compat::js_nonneg_safe_int(value).is_none() {
                 return Err(error(
                     "maxContext must be a whole number of tokens (0 for no cap).",
                 ));
@@ -325,7 +325,7 @@ pub fn workers(file: &Value) -> Vec<WorkerView<'_>> {
 
 pub fn default_max_context(file: &Value) -> Option<u64> {
     file.get("maxContext")
-        .and_then(Value::as_u64)
+        .and_then(crate::json_compat::js_nonneg_safe_int)
         .filter(|n| *n > 0)
 }
 
@@ -338,7 +338,9 @@ pub fn set_default_max_context(file: &mut Value, max_context: Option<u64>) {
 }
 
 pub fn worker_max_context(worker: &Value) -> Option<u64> {
-    worker.get("maxContext").and_then(Value::as_u64)
+    worker
+        .get("maxContext")
+        .and_then(crate::json_compat::js_nonneg_safe_int)
 }
 
 pub fn effective_max_context(file: &Value, worker: &Value) -> Option<u64> {
@@ -372,6 +374,7 @@ pub fn parse_max_context_input(raw: &str) -> Result<Option<u64>, String> {
         .parse::<u64>()
         .ok()
         .and_then(|v| v.checked_mul(mult))
+        .filter(|&v| v <= crate::json_compat::MAX_SAFE_INTEGER)
         .ok_or_else(|| "Max context token count is too large.".to_owned())?;
     Ok(Some(n))
 }
@@ -574,5 +577,22 @@ mod tests {
             ["deepseek-flash"]
         );
         assert!(workers_of_agent(&made, "other").is_empty());
+    }
+
+    #[test]
+    fn max_context_enforces_js_max_safe_integer_and_integral_numbers() {
+        let max = crate::json_compat::MAX_SAFE_INTEGER;
+        assert_eq!(parse_max_context_input(&max.to_string()), Ok(Some(max)));
+        assert!(parse_max_context_input(&(max + 1).to_string()).is_err());
+        assert!(check_workers(&json!({"maxContext": max, "workers": {}})).is_ok());
+        assert!(check_workers(&json!({"maxContext": max + 1, "workers": {}})).is_err());
+        assert!(
+            check_workers(&json!({"workers": {"cx": {"runs": "codex", "maxContext": max + 1}}}))
+                .is_err()
+        );
+        let integral_float: Value =
+            serde_json::from_str(r#"{"maxContext": 400000.0, "workers": {}}"#).unwrap();
+        assert!(check_workers(&integral_float).is_ok());
+        assert_eq!(default_max_context(&integral_float), Some(400_000));
     }
 }
