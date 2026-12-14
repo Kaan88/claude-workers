@@ -248,6 +248,7 @@ pub async fn oc_cli(
     params: &[String],
     timeout: Duration,
     svc: Option<Option<&ServiceEndpoint>>,
+    lease: Option<&ServiceLease>,
     profile: &Profile,
 ) -> Result<Value, String> {
     let mut args = vec!["api".to_string(), op.to_string()];
@@ -276,7 +277,7 @@ pub async fn oc_cli(
     let out = run_bounded_standalone_output(
         &mut cmd,
         timeout,
-        None,
+        lease,
         &format!("opencode api {op} timed out"),
         &format!("opencode api {op} failed"),
     )
@@ -307,7 +308,7 @@ pub async fn oc_api(
                 let res = service_api(ep, &path, method, None, timeout).await?;
                 return Ok(res.get("data").cloned().unwrap_or(res));
             }
-            oc_cli(exe, op, params, timeout, Some(Some(ep)), profile).await
+            oc_cli(exe, op, params, timeout, Some(Some(ep)), None, profile).await
         }
         OcMode::Worker => {
             let lease = profile
@@ -324,7 +325,16 @@ pub async fn oc_api(
                     let r = service_api(ep, &path, method, None, timeout).await?;
                     return Ok(r.get("data").cloned().unwrap_or(r));
                 }
-                oc_cli(exe, op, params, timeout, Some(lease.svc.as_ref()), profile).await
+                oc_cli(
+                    exe,
+                    op,
+                    params,
+                    timeout,
+                    Some(lease.svc.as_ref()),
+                    Some(&lease),
+                    profile,
+                )
+                .await
             }
             .await;
             lease.release();
@@ -334,7 +344,7 @@ pub async fn oc_api(
             if let Some(direct) = oc_service(op, params, timeout).await? {
                 return Ok(direct);
             }
-            oc_cli(exe, op, params, timeout, None, profile).await
+            oc_cli(exe, op, params, timeout, None, None, profile).await
         }
     }
 }
@@ -623,10 +633,10 @@ pub async fn fetch_catalog(
                 profile.warm(ep, &cwd).await.map_err(ServiceError::msg)?;
             }
             let ask = |op: &'static str, path: &'static str| {
-                let svc_ref = lease.svc.as_ref();
+                let lease_ref = &lease;
                 let cwd_s = cwd_str.clone();
                 async move {
-                    if let Some(ep) = svc_ref {
+                    if let Some(ep) = lease_ref.svc.as_ref() {
                         let r = service_api(
                             ep,
                             &format!("{path}?directory={}", percent_encode(&cwd_s)),
@@ -638,16 +648,22 @@ pub async fn fetch_catalog(
                         .map_err(ServiceError::msg)?;
                         Ok(r.get("data").cloned().unwrap_or(r))
                     } else {
-                        oc_cli(
+                        // Each concurrent standalone DB client gets its own child-bearing private
+                        // lease so its PID/birth stays protected until exit is confirmed.
+                        let helper_lease = lease_ref.fork_private_child()?;
+                        let res = oc_cli(
                             exe,
                             op,
                             &[format!("directory={cwd_s}")],
                             Duration::from_secs(20),
                             Some(None),
+                            Some(&helper_lease),
                             profile,
                         )
                         .await
-                        .map_err(ServiceError::msg)
+                        .map_err(ServiceError::msg);
+                        helper_lease.release();
+                        res
                     }
                 }
             };

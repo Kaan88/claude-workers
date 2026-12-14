@@ -1308,18 +1308,30 @@ pub async fn run_opencode(
                 .unwrap_or(false),
                 None => {
                     let svc_opt = lease.as_ref().map(|l| l.svc.as_ref());
-                    oc_cli(
+                    let helper_lease = match lease.as_ref() {
+                        Some(l) if l.svc.is_none() => match l.fork_private_child() {
+                            Ok(hl) => Some(hl),
+                            Err(_) => None,
+                        },
+                        _ => None,
+                    };
+                    let ok = oc_cli(
                         &exe,
                         "session.get",
                         &[format!("sessionID={ses}")],
                         Duration::from_secs(8),
                         svc_opt,
+                        helper_lease.as_ref(),
                         &profile,
                     )
                     .await
                     .ok()
                     .and_then(|d| d.get("id").and_then(Value::as_str).map(|id| id == ses))
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                    if let Some(hl) = helper_lease {
+                        hl.release();
+                    }
+                    ok
                 }
             };
             if !verified {
@@ -1550,10 +1562,16 @@ pub async fn run_opencode(
         };
 
     let mut child_pid = child.id().unwrap_or(0);
+    let child_birth = process_birth(child_pid).ok().flatten();
     if let Some(ref l) = lease {
         if let Err(e) = l.bind_client(child_pid) {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if let Some(ref b) = child_birth {
+                workers_core::identity::kill_verified_tree(child_pid, b);
+            }
+            let _ = child.start_kill();
+            let mut ec = None;
+            confirm_child_exit_or_abandon(&mut child, &mut ec, &lease, Duration::from_secs(2))
+                .await;
             drop(log_file);
             release_lease(&mut lease);
             let mut st = state.lock().await;
@@ -1570,7 +1588,6 @@ pub async fn run_opencode(
             return;
         }
     }
-    let child_birth = process_birth(child_pid).ok().flatten();
 
     let mut owner_ep: Option<ServiceEndpoint> = if lease.is_none() {
         owner_endpoint()
@@ -1619,7 +1636,8 @@ pub async fn run_opencode(
             workers_core::identity::kill_verified_tree(child_pid, b);
         }
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        let mut ec = None;
+        confirm_child_exit_or_abandon(&mut child, &mut ec, &lease, Duration::from_secs(2)).await;
         drop(log_file);
         release_lease(&mut lease);
         return;
@@ -2229,6 +2247,14 @@ pub async fn run_opencode(
             if !killed && exit_code.is_none() {
                 let _ = child.start_kill();
             }
+            // Confirm standalone child termination before releasing the private lease; if exit
+            // cannot be confirmed in time, abandon the lease so the child's PID stays on disk.
+            let exit_wait = if fast {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            };
+            confirm_child_exit_or_abandon(&mut child, &mut exit_code, &lease, exit_wait).await;
             // Settle all in-flight steering admissions and delivery polls BEFORE withdrawing
             // pending messages or inspecting the transcript (matches Node's clearOpenCodeMessages).
             settle_steering_admissions(
@@ -2936,11 +2962,21 @@ pub async fn run_opencode(
                     }
                     child = new_child;
                     child_pid = child.id().unwrap_or(0);
+                    let new_birth = process_birth(child_pid).ok().flatten();
                     if let Some(ref l) = lease {
                         if let Err(e) = l.bind_client(child_pid) {
+                            if let Some(ref b) = new_birth {
+                                workers_core::identity::kill_verified_tree(child_pid, b);
+                            }
                             let _ = child.start_kill();
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            let mut ec = None;
+                            confirm_child_exit_or_abandon(
+                                &mut child,
+                                &mut ec,
+                                &lease,
+                                Duration::from_secs(2),
+                            )
+                            .await;
                             acc.errors.push(format!(
                                 "Failed to bind reconnected worker client to lease: {}",
                                 e.message
@@ -2968,7 +3004,6 @@ pub async fn run_opencode(
                             return;
                         }
                     }
-                    let new_birth = process_birth(child_pid).ok().flatten();
                     {
                         let mut st = state.lock().await;
                         if let Some(j) = st.jobs.get_mut(&job_id) {
@@ -2987,7 +3022,14 @@ pub async fn run_opencode(
                             workers_core::identity::kill_verified_tree(child_pid, b);
                         }
                         let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                        let mut ec = None;
+                        confirm_child_exit_or_abandon(
+                            &mut child,
+                            &mut ec,
+                            &lease,
+                            Duration::from_secs(2),
+                        )
+                        .await;
                         drop(log_file);
                         reconnect_abort(
                             st_kind,
@@ -3157,6 +3199,33 @@ pub async fn run_opencode(
         let mut st = state.lock().await;
         finish_job(&mut st, &job_id, "done", final_reply, true);
         return;
+    }
+}
+
+/// Confirms child process exit within `wait_timeout`. If exit cannot be confirmed while
+/// holding a standalone (private) lease, abandons the lease so the child's PID and birth stamp
+/// remain on disk protecting `jobs.db` instead of deleting the lease.
+async fn confirm_child_exit_or_abandon(
+    child: &mut Child,
+    exit_code: &mut Option<i32>,
+    lease: &Option<ServiceLease>,
+    wait_timeout: Duration,
+) {
+    if exit_code.is_none() {
+        if let Ok(Some(st)) = child.try_wait() {
+            *exit_code = Some(st.code().unwrap_or(1));
+        } else if let Ok(Ok(st)) = tokio::time::timeout(wait_timeout, child.wait()).await {
+            *exit_code = Some(st.code().unwrap_or(1));
+        } else if let Ok(Some(st)) = child.try_wait() {
+            *exit_code = Some(st.code().unwrap_or(1));
+        }
+    }
+    if exit_code.is_none() {
+        if let Some(ref l) = lease {
+            if l.svc.is_none() {
+                l.abandon();
+            }
+        }
     }
 }
 

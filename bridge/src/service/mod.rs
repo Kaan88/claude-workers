@@ -2593,6 +2593,49 @@ impl ServiceLease {
         Ok(())
     }
 
+    /// Creates a sibling private lease file for a concurrently-running standalone child process
+    /// (such as concurrent catalog helpers) so each child carries its own PID/birth on disk and
+    /// can independently be abandoned if termination cannot be confirmed.
+    pub fn fork_private_child(&self) -> Result<ServiceLease, ServiceError> {
+        if self.svc.is_some() {
+            return Err(ServiceError::msg(
+                "Cannot fork a private child lease from a shared-service lease.",
+            ));
+        }
+        let base = {
+            let g = self.inner.lock().unwrap();
+            if g.released || g.abandoned {
+                return Err(ServiceError::msg(
+                    "Cannot fork a child lease from an inactive lease.",
+                ));
+            }
+            LeaseRecord {
+                pid: g.rec.pid,
+                birth: g.rec.birth.clone(),
+                session: None,
+                title: None,
+                child: None,
+            }
+        };
+        let lease_file = self
+            .profile
+            .leases
+            .join(format!("{}-{}-private", std::process::id(), random_uuid()));
+        atomic_json(&lease_file, &base)?;
+        Ok(ServiceLease {
+            profile: self.profile.clone(),
+            svc: None,
+            note: self.note.clone(),
+            previous_config: self.previous_config,
+            file: lease_file,
+            inner: Arc::new(StdMutex::new(LeaseInner {
+                rec: base,
+                abandoned: false,
+                released: false,
+            })),
+        })
+    }
+
     pub fn abandon(&self) {
         let mut g = self.inner.lock().unwrap();
         if g.released || g.abandoned {
@@ -3355,5 +3398,72 @@ mod tests {
             start.elapsed() < Duration::from_secs(4),
             "bounded timeout + kill must return promptly"
         );
+    }
+
+    #[test]
+    fn fork_private_child_creates_independent_child_bearing_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("job-service");
+        let leases_dir = root.join("clients");
+        fs::create_dir_all(&leases_dir).unwrap();
+        let profile = Profile {
+            home: dir.path().to_path_buf(),
+            home_overridden: true,
+            exe: "opencode".into(),
+            root: root.clone(),
+            src: dir.path().join("src"),
+            dst: root.join("config"),
+            registration: root.join("state/opencode/service.json"),
+            contract: dir.path().join("job-service.json"),
+            manifest: root.join("generation.json"),
+            model_limits_file: root.join("model-limits.json"),
+            leases: leases_dir.clone(),
+            admission: root.join("admission"),
+            worker_file: dir.path().join("workers.json"),
+            xdg_state_home: root.join("state"),
+            xdg_data_home: root.join("data"),
+            opencode_db: root.join("jobs.db"),
+        };
+        let parent_file = leases_dir.join("parent-private");
+        let base = LeaseRecord {
+            pid: Some(std::process::id()),
+            birth: process_birth(std::process::id())
+                .unwrap()
+                .unwrap_or_else(|| "1".into()),
+            session: None,
+            title: None,
+            child: None,
+        };
+        atomic_json(&parent_file, &base).unwrap();
+        let parent = ServiceLease {
+            profile,
+            svc: None,
+            note: String::new(),
+            previous_config: false,
+            file: parent_file.clone(),
+            inner: Arc::new(StdMutex::new(LeaseInner {
+                rec: base,
+                abandoned: false,
+                released: false,
+            })),
+        };
+
+        let child1 = parent.fork_private_child().unwrap();
+        let child2 = parent.fork_private_child().unwrap();
+        assert_ne!(child1.file, child2.file);
+        assert_ne!(child1.file, parent_file);
+        child1.bind_client(std::process::id()).unwrap();
+        child1.abandon();
+        child1.release();
+        child2.release();
+        parent.release();
+
+        // child1 was abandoned so its lease file stays on disk with child PID/birth intact and pid=null.
+        assert!(child1.file.exists(), "abandoned child lease must remain on disk");
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&child1.file).unwrap()).unwrap();
+        assert!(raw["pid"].is_null());
+        assert_eq!(raw["child"]["pid"].as_u64(), Some(u64::from(std::process::id())));
+        assert!(!child2.file.exists(), "released child lease must be removed");
+        assert!(!parent_file.exists(), "released parent lease must be removed");
     }
 }
