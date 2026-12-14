@@ -12,8 +12,8 @@ use crate::{
         AcquireOptions, ConfigJob, Profile, ServiceLease,
     },
     state::{
-        attach_child_job, cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree,
-        now_ms, resume_note, stats_line, strip_ansi, tool_label, InFlight, JobMessage, JobState,
+        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, now_ms,
+        resume_note, stats_line, strip_ansi, tool_label, InFlight, JobMessage, JobState,
         LAST_TEXT_MAX,
     },
 };
@@ -1298,14 +1298,10 @@ pub async fn run_opencode(
             }
         };
 
-    let mut child_job = attach_child_job(&child);
     let mut child_pid = child.id().unwrap_or(0);
     if let Some(ref l) = lease {
         if let Err(e) = l.bind_client(child_pid) {
-            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-            if !job_killed {
-                let _ = child.kill().await;
-            }
+            let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             drop(log_file);
             release_lease(&mut lease);
@@ -1813,14 +1809,13 @@ pub async fn run_opencode(
                     killed = kill_job_tree(&j.state);
                 }
             }
-            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-            if !killed && !job_killed && exit_code.is_none() {
+            if !killed && exit_code.is_none() {
                 let _ = child.start_kill();
             }
             {
                 let mut st = state.lock().await;
                 if let Some(j) = st.jobs.get_mut(&job_id) {
-                    j.tree_kill_requested = killed || job_killed;
+                    j.tree_kill_requested = killed;
                     j.state.in_flight = None;
                 }
             }
@@ -2406,14 +2401,10 @@ pub async fn run_opencode(
 
             match reconnect_res {
                 Ok(mut new_child) => {
-                    let new_job = attach_child_job(&new_child);
                     if let Some((st_kind, reason, fast)) =
                         check_abort_now(&mut cancel_rx, &state).await
                     {
-                        let job_killed = new_job.as_ref().is_some_and(|cj| cj.terminate());
-                        if !job_killed {
-                            let _ = new_child.kill().await;
-                        }
+                        let _ = new_child.kill().await;
                         let _ =
                             tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
                         drop(log_file);
@@ -2435,14 +2426,10 @@ pub async fn run_opencode(
                         return;
                     }
                     child = new_child;
-                    child_job = new_job;
                     child_pid = child.id().unwrap_or(0);
                     if let Some(ref l) = lease {
                         if let Err(e) = l.bind_client(child_pid) {
-                            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
-                            if !job_killed {
-                                let _ = child.kill().await;
-                            }
+                            let _ = child.kill().await;
                             let _ =
                                 tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                             acc.errors.push(format!(
