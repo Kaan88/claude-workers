@@ -1013,8 +1013,13 @@ pub async fn handle_message(
                                     job_args.session.as_deref(),
                                     |_| prev_runner,
                                 );
-                                if kind != WorkerRuns::Antigravity {
-                                    // TODO(Phase 2/3): port Codex, Claude Code, and OpenCode runners.
+                                if !matches!(
+                                    kind,
+                                    WorkerRuns::Antigravity
+                                        | WorkerRuns::Codex
+                                        | WorkerRuns::Claude
+                                ) {
+                                    // TODO(Phase 3): port OpenCode runner.
                                     Err(format!(
                                         "runner \"{}\" is not ported to the Rust bridge yet",
                                         kind.as_str()

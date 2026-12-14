@@ -812,6 +812,20 @@ impl Config {
             .find(|w| w.name == name && w.runs == WorkerRuns::Antigravity)
     }
 
+    pub fn codex_worker(&mut self, name: &str) -> Option<WorkerEntry> {
+        self.worker_set()
+            .workers
+            .into_iter()
+            .find(|w| w.name == name && w.runs == WorkerRuns::Codex)
+    }
+
+    pub fn claude_worker(&mut self, name: &str) -> Option<WorkerEntry> {
+        self.worker_set()
+            .workers
+            .into_iter()
+            .find(|w| w.name == name && w.runs == WorkerRuns::Claude)
+    }
+
     pub fn claude_models(&self) -> Vec<CatalogModel> {
         if self.claude_exe.is_empty() {
             return Vec::new();

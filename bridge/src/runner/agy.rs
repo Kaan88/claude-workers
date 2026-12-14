@@ -1214,7 +1214,7 @@ pub async fn run_agy(
     finish_job(&mut st, &job_id, "done", reply, true);
 }
 
-fn scan_message_relays(
+pub(crate) fn scan_message_relays(
     st: &ServerState,
     job_id: &str,
     now: u64,

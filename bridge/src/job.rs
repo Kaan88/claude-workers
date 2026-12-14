@@ -1,7 +1,7 @@
 use crate::{
     config::{local_pool, WorkerEntry, KEEP_MS, MAX_TIMEOUT_MS},
     mcp::ServerState,
-    runner::agy::run_agy,
+    runner::{agy::run_agy, claude::run_claude, codex::run_codex},
     state::{
         cap, clamp_ms, free_memory_bytes, label_slug, memory_wait, message_progress, now_ms,
         JobState,
@@ -383,8 +383,14 @@ async fn run_limited(
         WorkerRuns::Antigravity => {
             run_agy(state.clone(), job_id.clone(), args, cancel_rx, steer_rx).await;
         }
+        WorkerRuns::Codex => {
+            run_codex(state.clone(), job_id.clone(), args, cancel_rx, steer_rx).await;
+        }
+        WorkerRuns::Claude => {
+            run_claude(state.clone(), job_id.clone(), args, cancel_rx, steer_rx).await;
+        }
         other => {
-            // TODO(Phase 2/3): port Codex, Claude Code, and OpenCode runners.
+            // TODO(Phase 3): port OpenCode runner.
             let mut st = state.lock().await;
             finish_job(
                 &mut st,

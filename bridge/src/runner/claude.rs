@@ -1,0 +1,1398 @@
+use crate::{
+    config::{js_num, resolve_path, CLAUDE_PROVIDER},
+    job::{finish_job, JobArgs, JobCancel, SteerRequest},
+    mcp::ServerState,
+    runner::agy::{scan_message_relays, READ_ONLY_NOTE},
+    state::{
+        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, kill_pid_tree,
+        now_ms, random_uuid, resume_note, secs, stats_line, strip_ansi, tool_label, InFlight,
+        JobMessage, JobState, LAST_TEXT_MAX,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{mpsc, Mutex},
+};
+use workers_core::{
+    identity::process_birth,
+    paths::home_path,
+    quota::{parse_claude_quota, record_quotas},
+};
+
+pub const CLAUDE_LONG_COMMANDS: &str = "You run as a headless background job: nobody reads your messages until you give your final report. Start a command that may take longer than 10 minutes (a cold build, a full test suite) with run_in_background and a timeout long enough for it, not in the foreground. While it runs, go on with other work or end your turn: the job stays open, and you are told when the command ends. Do not poll it with sleep or start a second copy. Give the final report only when the work is done.";
+
+pub const CLAUDE_READ_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "WebFetch",
+    "WebSearch",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git show*)",
+];
+
+pub const CLAUDE_WRITE_TOOLS: &[&str] = &[
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Bash(git diff*--output*)",
+    "Bash(git log*--output*)",
+    "Bash(git show*--output*)",
+];
+
+const CLAUDE_QUOTA_MARKER: &str = "rate_limit_event";
+
+/// Ports `server.mjs:claudeArgs`.
+pub fn claude_args(
+    allow_edits: bool,
+    model: &str,
+    effort: &str,
+    session: &str,
+    instructions: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--strict-mcp-config".into(),
+        "--permission-mode".into(),
+        if allow_edits { "auto" } else { "dontAsk" }.into(),
+    ];
+    if !model.is_empty() {
+        let stripped = model
+            .get(CLAUDE_PROVIDER.len() + 1..)
+            .unwrap_or(model)
+            .to_string();
+        args.push("--model".into());
+        args.push(stripped);
+    }
+    if !effort.is_empty() {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
+    if !session.is_empty() {
+        args.push("--resume".into());
+        args.push(session.to_string());
+    }
+    let note_parts: Vec<&str> = [
+        if allow_edits {
+            CLAUDE_LONG_COMMANDS
+        } else {
+            ""
+        },
+        instructions,
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    if !note_parts.is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(note_parts.join("\n\n"));
+    }
+    if !allow_edits {
+        args.push("--disallowedTools".into());
+        args.extend(CLAUDE_WRITE_TOOLS.iter().map(|s| (*s).to_string()));
+        args.push("--allowedTools".into());
+        args.extend(CLAUDE_READ_TOOLS.iter().map(|s| (*s).to_string()));
+    }
+    args
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    resolve_path(a)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&resolve_path(b).to_string_lossy())
+}
+
+/// Ports `server.mjs:workerConfigDir`.
+pub fn worker_config_dir(
+    accounts: &[String],
+    use_account: &str,
+    host_dir: &str,
+    host_uuid: &str,
+    uuid_of: impl Fn(&str) -> String,
+    home: &Path,
+) -> String {
+    let standard = home.join(".claude");
+    let out = |dir: &str| -> String {
+        if dir.is_empty() || same_dir(Path::new(dir), &standard) {
+            String::new()
+        } else {
+            dir.to_string()
+        }
+    };
+    let standard_str = standard.to_string_lossy().into_owned();
+    let host = if host_dir.is_empty() {
+        standard_str.as_str()
+    } else {
+        host_dir
+    };
+    if accounts.is_empty() {
+        return out(host);
+    }
+    let by_uuid = if !host_uuid.is_empty() {
+        accounts.iter().find(|d| uuid_of(d) == host_uuid)
+    } else {
+        None
+    };
+    if use_account == "same" {
+        return out(by_uuid.map(String::as_str).unwrap_or(host));
+    }
+    if use_account != "other" {
+        return if accounts
+            .iter()
+            .any(|d| same_dir(Path::new(d), Path::new(use_account)))
+        {
+            out(use_account)
+        } else {
+            out(host)
+        };
+    }
+    let mine = by_uuid.or_else(|| {
+        accounts
+            .iter()
+            .find(|d| same_dir(Path::new(d), Path::new(host)))
+    });
+    let other = accounts.iter().find(|d| {
+        let is_mine = mine.is_some_and(|m| same_dir(Path::new(d), Path::new(m)));
+        let is_host_uuid = !host_uuid.is_empty() && uuid_of(d) == host_uuid;
+        !is_mine && !is_host_uuid
+    });
+    out(other.map(String::as_str).unwrap_or(host))
+}
+
+fn account_uuid_of(dir: &str, home: &Path) -> String {
+    let standard = home.join(".claude");
+    let file = if same_dir(Path::new(dir), &standard) {
+        home.join(".claude.json")
+    } else {
+        Path::new(dir).join(".claude.json")
+    };
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("oauthAccount")
+                .and_then(|o| o.get("accountUuid"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// Ports `server.mjs:claudeEnv`.
+/// Scrubs host `CLAUDE*`, `OPENCODE_PASSWORD`, `OPENCODE_SERVER_PASSWORD`, and sets `PWD`,
+/// optional `CLAUDE_CONFIG_DIR` (multi-account), and `WORKERS_INSIDE_WORKER`.
+/// Intentionally does NOT set `CLAUDE_CODE_ENTRYPOINT`.
+pub fn claude_env(
+    cwd: &Path,
+    accounts: &[String],
+    use_account: &str,
+    job_id: &str,
+) -> Vec<(String, String)> {
+    let host_dir = env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+    let host_uuid = env::var("CLAUDE_CODE_ACCOUNT_UUID").unwrap_or_default();
+    let home = home_path();
+    let chosen_dir = worker_config_dir(
+        accounts,
+        use_account,
+        &host_dir,
+        &host_uuid,
+        |d| account_uuid_of(d, &home),
+        &home,
+    );
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if upper.starts_with("CLAUDE")
+            || upper == "OPENCODE_PASSWORD"
+            || upper == "OPENCODE_SERVER_PASSWORD"
+            || upper == "PWD"
+            || upper == "WORKERS_INSIDE_WORKER"
+        {
+            continue;
+        }
+        out.push((k, v));
+    }
+    out.push(("PWD".into(), cwd.to_string_lossy().into_owned()));
+    if !chosen_dir.is_empty() {
+        out.push(("CLAUDE_CONFIG_DIR".into(), chosen_dir));
+    }
+    out.push(("WORKERS_INSIDE_WORKER".into(), job_id.to_string()));
+    out
+}
+
+pub fn stdin_for_claude(text: &str, allow_edits: bool) -> String {
+    if allow_edits {
+        text.to_string()
+    } else {
+        format!("{READ_ONLY_NOTE}\n\n{text}")
+    }
+}
+
+/// Ports `server.mjs:backgroundUpdate`.
+/// Returns `None` if `ev` is not a background-status event; `Some(None)` if background work
+/// ended; `Some(Some(InFlight))` if background work is active.
+pub fn background_update(
+    ev: &Value,
+    prev: Option<&InFlight>,
+    now: u64,
+) -> Option<Option<InFlight>> {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let list = if ev_type == "background_wait" {
+        ev.get("jobs").and_then(Value::as_array)?
+    } else if ev_type == "system"
+        && ev.get("subtype").and_then(Value::as_str) == Some("background_tasks_changed")
+    {
+        ev.get("tasks").and_then(Value::as_array)?
+    } else {
+        return None;
+    };
+
+    let jobs: Vec<&serde_json::Map<String, Value>> =
+        list.iter().filter_map(Value::as_object).collect();
+    if jobs.is_empty() {
+        return Some(None);
+    }
+    let j = jobs[0];
+    let kind = j
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            j.get("task_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|t| if t == "local_bash" { "shell" } else { t })
+        })
+        .unwrap_or("job");
+    let what = j
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| j.get("description").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+    let more = if jobs.len() > 1 {
+        format!(" and {} more", jobs.len() - 1)
+    } else {
+        String::new()
+    };
+    Some(Some(InFlight {
+        label: format!("background {}{more}", tool_label(kind, what)),
+        since: prev.map(|p| p.since).unwrap_or(now),
+        background: Some(true),
+        unknown: None,
+        count: Some(jobs.len()),
+    }))
+}
+
+fn tool_input_hint(input: Option<&Value>) -> Option<&str> {
+    let obj = input?.as_object()?;
+    [
+        "command",
+        "cmd",
+        "description",
+        "filePath",
+        "file_path",
+        "path",
+        "pattern",
+    ]
+    .iter()
+    .find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+struct ClaudeAcc {
+    texts: Vec<String>,
+    turn_texts: Vec<String>,
+    answers: Vec<String>,
+    errors: Vec<String>,
+    claude_error: String,
+    cost: f64,
+    stderr: String,
+    tools: usize,
+    peak_idle: u64,
+    flights: HashMap<String, InFlight>,
+    background: Option<InFlight>,
+}
+
+impl ClaudeAcc {
+    fn new() -> Self {
+        Self {
+            texts: Vec::new(),
+            turn_texts: Vec::new(),
+            answers: Vec::new(),
+            errors: Vec::new(),
+            claude_error: String::new(),
+            cost: 0.0,
+            stderr: String::new(),
+            tools: 0,
+            peak_idle: 0,
+            flights: HashMap::new(),
+            background: None,
+        }
+    }
+
+    fn flight_now(&self) -> Option<&InFlight> {
+        self.flights.values().next().or(self.background.as_ref())
+    }
+}
+
+/// Ports `server.mjs:absorbClaude`.
+fn absorb_claude(state: &mut JobState, acc: &mut ClaudeAcc, ev: &Value) {
+    if let Some(sid) = ev
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if state.session.is_empty() {
+            state.session = sid.to_string();
+        }
+    }
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    if ev_type == "assistant" {
+        if let Some(content) = ev
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        {
+            for c in content {
+                let Some(obj) = c.as_object() else { continue };
+                let ctype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if ctype == "text" {
+                    if let Some(t) = obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        acc.texts.push(t.to_string());
+                        acc.turn_texts.push(t.to_string());
+                    }
+                } else if ctype == "tool_use" {
+                    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    state.last_tool = name.to_string();
+                    acc.tools += 1;
+                    if let Some(id) = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let hint = tool_input_hint(obj.get("input"));
+                        acc.flights.insert(
+                            id.to_string(),
+                            InFlight {
+                                label: tool_label(name, hint),
+                                since: now_ms(),
+                                background: None,
+                                unknown: None,
+                                count: None,
+                            },
+                        );
+                    }
+                    let file = obj.get("input").and_then(|i| {
+                        i.get("file_path")
+                            .or_else(|| i.get("notebook_path"))
+                            .and_then(Value::as_str)
+                    });
+                    if let Some(f) = file {
+                        if matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+                            && !state.files.iter().any(|x| x == f)
+                        {
+                            state.files.push(f.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ev_type == "user" {
+        if let Some(content) = ev
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        {
+            for c in content {
+                if c.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(id) = c.get("tool_use_id").and_then(Value::as_str) {
+                        acc.flights.remove(id);
+                    }
+                }
+            }
+        }
+    }
+    if ev_type == "result" {
+        acc.flights.clear();
+    }
+    if let Some(bg) = background_update(ev, acc.background.as_ref(), now_ms()) {
+        acc.background = bg;
+    }
+    if ev_type == "system" && ev.get("subtype").and_then(Value::as_str) == Some("api_retry") {
+        let attempt = ev.get("attempt").map(|v| v.to_string()).unwrap_or_default();
+        let err_str: String = ev
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(160)
+            .collect();
+        state.retry = Some(format!("attempt {attempt}: {err_str}"));
+    } else if ev_type == "assistant" {
+        state.retry = None;
+    }
+    if ev_type == "result" {
+        let res_str = ev
+            .get("result")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let answer = res_str
+            .map(str::to_string)
+            .unwrap_or_else(|| acc.turn_texts.join("\n\n"));
+        if !answer.is_empty() {
+            acc.answers.push(answer);
+        }
+        acc.turn_texts.clear();
+        acc.cost = ev
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        if ev.get("is_error").and_then(Value::as_bool) == Some(true) {
+            let err_text = res_str
+                .or_else(|| {
+                    ev.get("subtype")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("error");
+            acc.claude_error = err_text.chars().take(1000).collect();
+        } else {
+            acc.claude_error.clear();
+        }
+    }
+}
+
+fn build_stats(s: &mut JobState, acc: &ClaudeAcc, now: u64) -> String {
+    s.extra.insert("tools".into(), json!(acc.tools));
+    let last_ev = s.last_event.unwrap_or(now);
+    let peak = acc.peak_idle.max(now.saturating_sub(last_ev));
+    s.extra.insert("peakIdleMs".into(), json!(peak));
+    let running = s.running.unwrap_or(now);
+    let waited = running.saturating_sub(s.started);
+    let base = stats_line(
+        acc.tools,
+        now as i64 - s.running.unwrap_or(s.started) as i64,
+        peak as i64,
+        &s.last_tool,
+    );
+    if waited >= 1000 {
+        format!("{base} · queued {} first", secs(waited as i64))
+    } else {
+        base
+    }
+}
+
+fn build_summary(
+    s: &mut JobState,
+    acc: &ClaudeAcc,
+    status: &str,
+    reason: &str,
+    note: &str,
+    now: u64,
+) -> String {
+    let last = clean_text(&acc.texts.join("\n\n"));
+    let stats_str = build_stats(s, acc, now);
+    let session_str = if s.session.is_empty() {
+        "(none)".to_string()
+    } else {
+        format!(
+            "{} (pass as `session` to continue or ask what it got done)",
+            s.session
+        )
+    };
+    let files_str = if s.files.is_empty() {
+        "(none reported)".to_string()
+    } else {
+        s.files.join(", ")
+    };
+    let mut lines = vec![
+        format!("status: {status} ({reason})"),
+        format!("stats: {stats_str}"),
+        format!("session: {session_str}"),
+        format!("files edited: {files_str}"),
+    ];
+    if !note.is_empty() {
+        lines.insert(3, note.to_string());
+    }
+    if let Some(n) = s.note.as_deref().filter(|v| !v.is_empty()) {
+        lines.push(format!("note: {n}"));
+    }
+    if !acc.errors.is_empty() {
+        let start = acc.errors.len().saturating_sub(3);
+        lines.push(format!("errors: {}", acc.errors[start..].join("\n")));
+    }
+    if let Some(r) = s.retry.as_deref().filter(|v| !v.is_empty()) {
+        lines.push(format!("provider retrying ({r})"));
+    }
+    if !acc.stderr.trim().is_empty() {
+        let cleaned = strip_ansi(&acc.stderr);
+        let trimmed = cleaned.trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let tail: String = if chars.len() > 800 {
+            chars[chars.len() - 800..].iter().collect()
+        } else {
+            trimmed.to_string()
+        };
+        lines.push(format!("stderr (tail): {tail}"));
+    }
+    let last_line = if last.is_empty() {
+        "(none)".to_string()
+    } else {
+        let chars: Vec<char> = last.chars().collect();
+        if chars.len() > LAST_TEXT_MAX {
+            let tail: String = chars[chars.len() - LAST_TEXT_MAX..].iter().collect();
+            format!("…{tail}")
+        } else {
+            last
+        }
+    };
+    lines.push(format!("last text: {last_line}"));
+    lines.push(format!("log: {}", s.log));
+    lines.join("\n")
+}
+
+fn user_frame(id: &str, text: &str) -> String {
+    let frame = json!({
+        "type": "user",
+        "uuid": id,
+        "message": { "role": "user", "content": text },
+        "parent_tool_use_id": null,
+        "priority": "next",
+        "client_composed": true,
+    });
+    format!("{frame}\n")
+}
+
+/// Runs a Claude Code (`claude -p --input-format stream-json --output-format stream-json`) job end-to-end.
+pub async fn run_claude(
+    state: Arc<Mutex<ServerState>>,
+    job_id: String,
+    args: JobArgs,
+    mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
+    mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
+) {
+    let (
+        exe,
+        allow_edits,
+        model_ref,
+        effort,
+        worker,
+        accounts,
+        use_account,
+        cwd,
+        log_path,
+        quota_file,
+        max_reply,
+        timeout_ms,
+        idle_ms,
+        tool_idle_ms,
+    ) = {
+        let mut st = state.lock().await;
+        let cancelled =
+            st.jobs.get(&job_id).is_some_and(|j| j.cancelled) || st.store.cancel_asked(&job_id);
+        if cancelled {
+            finish_job(
+                &mut st,
+                &job_id,
+                "cancelled",
+                "cancelled before it started".into(),
+                false,
+            );
+            return;
+        }
+        let ws = st.cfg.worker_set();
+        let w = args
+            .worker
+            .clone()
+            .or_else(|| args.agent.as_deref().and_then(|a| st.cfg.claude_worker(a)));
+        let allow_edits = args.allow_edits && !w.as_ref().is_some_and(|x| x.read_only);
+        let model_ref = args
+            .model
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let m = w
+                    .as_ref()
+                    .map(|x| x.model.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("sonnet");
+                format!("{CLAUDE_PROVIDER}/{m}")
+            });
+        let effort = args
+            .effort
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                w.as_ref()
+                    .map(|x| x.effort.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let cwd = args
+            .directory
+            .as_deref()
+            .filter(|d| Path::new(d).is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let (log_path, timeout_ms, idle_ms, tool_idle_ms) = {
+            let js = &st.jobs.get(&job_id).expect("job exists").state;
+            (
+                PathBuf::from(&js.log),
+                js.timeout_ms,
+                js.idle_ms,
+                js.tool_idle_ms.unwrap_or(js.idle_ms),
+            )
+        };
+        (
+            st.cfg.claude_exe.clone(),
+            allow_edits,
+            model_ref,
+            effort,
+            w,
+            ws.accounts,
+            ws.use_account,
+            cwd,
+            log_path,
+            st.cfg.quota_file.clone(),
+            st.cfg.max_reply,
+            timeout_ms,
+            idle_ms,
+            tool_idle_ms,
+        )
+    };
+
+    let cli_args = claude_args(
+        allow_edits,
+        &model_ref,
+        &effort,
+        args.session.as_deref().unwrap_or(""),
+        worker
+            .as_ref()
+            .map(|w| w.instructions.as_str())
+            .unwrap_or(""),
+    );
+
+    let mut prompt = args.prompt.clone();
+    if !args.files.is_empty() {
+        prompt = format!(
+            "{prompt}\n\nFiles to read first:\n{}",
+            args.files.join("\n")
+        );
+    }
+    let initial_text = stdin_for_claude(&prompt, allow_edits);
+
+    // Best-effort log file creation
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+
+    let env_vars = claude_env(&cwd, &accounts, &use_account, &job_id);
+    let mut cmd = Command::new(&exe);
+    // Test hook: when node.exe is hard-linked as claude.exe, prepend "--" so node passes "-p" through.
+    if env::var("FAKE_CLAUDE_NODE").ok().as_deref() == Some(exe.as_str()) {
+        cmd.arg("--");
+    }
+    cmd.args(&cli_args)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(env_vars)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(log_file);
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                format!("spawn failed: {e}"),
+                false,
+            );
+            return;
+        }
+    };
+
+    let child_pid = child.id().unwrap_or(0);
+    let child_birth = if child_pid > 0 {
+        process_birth(child_pid).ok().flatten()
+    } else {
+        None
+    };
+
+    {
+        let mut st = state.lock().await;
+        let now = now_ms();
+        if let Some(job) = st.jobs.get_mut(&job_id) {
+            job.state.status = "running".into();
+            job.state.child_pid = (child_pid > 0).then_some(child_pid);
+            job.state.child_birth = child_birth.clone();
+            job.state.running = Some(now);
+            job.state.last_event = Some(now);
+            job.state.message_relay = Some(true);
+            let snap = job.state.clone();
+            st.store.save_state(&snap);
+        }
+    }
+
+    let mut child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let child_stderr = child.stderr.take().expect("piped stderr");
+
+    let mut stdout_reader = BufReader::new(child_stdout);
+    let mut stderr_reader = child_stderr;
+
+    let mut acc = ClaudeAcc::new();
+    let initial_uuid = random_uuid();
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut has_result = false;
+    let mut stdin_closed = false;
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    let mut dirty = false;
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
+
+    // Send initial prompt frame
+    {
+        let line = user_frame(&initial_uuid, &initial_text);
+        if let Some(ref mut stdin) = child_stdin {
+            pending.insert(initial_uuid.clone());
+            if let Err(e) = stdin.write_all(line.as_bytes()).await {
+                pending.remove(&initial_uuid);
+                acc.errors.push(format!("could not send the prompt: {e}"));
+                drop(child_stdin.take());
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                drop(log_file);
+                let mut st = state.lock().await;
+                let now = now_ms();
+                let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
+                    job.state.in_flight = None;
+                    let note = resume_note(true, &job.state.session, None, None);
+                    build_summary(
+                        &mut job.state,
+                        &acc,
+                        "failed",
+                        "could not send the prompt",
+                        &note,
+                        now,
+                    )
+                } else {
+                    return;
+                };
+                finish_job(&mut st, &job_id, "failed", reply, false);
+                return;
+            }
+            let _ = stdin.flush().await;
+        }
+    }
+
+    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.tick().await;
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = [0u8; 4096];
+
+    let settle_grace_ms = (idle_ms / 2).min(15_000);
+
+    let abort_reason: Option<(&'static str, String)> = loop {
+        let settle_fut = async {
+            match settle_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+
+            Some(cancel_kind) = cancel_rx.recv() => {
+                let reason = match cancel_kind {
+                    JobCancel::User => "stopped by `cancel`",
+                    JobCancel::Shutdown => "its Claude session closed",
+                };
+                break Some(("cancelled", reason.to_string()));
+            }
+
+            _ = settle_fut => {
+                settle_deadline = None;
+                if !pending.is_empty() {
+                    let mut st = state.lock().await;
+                    if let Some(job) = st.jobs.get_mut(&job_id) {
+                        if let Some(msgs) = job.state.messages.as_mut() {
+                            for m in msgs.iter_mut() {
+                                if pending.contains(&m.id) {
+                                    m.unconfirmed = Some(true);
+                                }
+                            }
+                        }
+                        let snap = job.state.clone();
+                        st.store.save_state(&snap);
+                    }
+                    pending.clear();
+                }
+                if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
+                    stdin_closed = true;
+                    drop(child_stdin.take());
+                }
+            }
+
+            Some(req) = steer_rx.recv() => {
+                let res = match child_stdin.as_mut().filter(|_| !stdin_closed) {
+                    None => Err("Claude Code has stopped accepting input for this job.".to_string()),
+                    Some(stdin) => {
+                        let line = user_frame(&req.id, &req.text);
+                        match stdin.write_all(line.as_bytes()).await {
+                            Ok(()) => {
+                                let _ = stdin.flush().await;
+                                pending.insert(req.id.clone());
+                                {
+                                    let mut st = state.lock().await;
+                                    if let Some(job) = st.jobs.get_mut(&job_id) {
+                                        job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
+                                            id: req.id,
+                                            delivered: false,
+                                            withdrawn: None,
+                                            unconfirmed: None,
+                                        });
+                                        let snap = job.state.clone();
+                                        st.store.save_state(&snap);
+                                    }
+                                }
+                                if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
+                                    settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_grace_ms));
+                                }
+                                Ok("written".to_string())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                };
+                let _ = req.reply.send(res);
+            }
+
+            _ = tokio::time::sleep_until(wall_deadline) => {
+                let now = now_ms();
+                let flight = acc.flight_now();
+                let tail = match flight {
+                    Some(f) if f.unknown != Some(true) => format!("; {}", flight_phrase(f, now)),
+                    _ => String::new(),
+                };
+                break Some((
+                    "timeout",
+                    format!("wall-clock limit {}s{tail}", js_num(timeout_ms as f64 / 1000.0)),
+                ));
+            }
+
+            res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
+                match res {
+                    Ok(0) => {
+                        stdout_done = true;
+                        if stderr_done {
+                            break None;
+                        }
+                    }
+                    Ok(_) => {
+                        let raw_line = String::from_utf8_lossy(&stdout_buf).into_owned();
+                        let line_no_nl = raw_line.trim_end_matches(&['\r', '\n'][..]);
+                        let newline = if raw_line.ends_with('\n') { "\n" } else { "" };
+                        stdout_buf.clear();
+
+                        let now = now_ms();
+                        {
+                            let mut st = state.lock().await;
+                            if let Some(job) = st.jobs.get_mut(&job_id) {
+                                let last = job.state.last_event.unwrap_or(now);
+                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(last));
+                                job.state.last_event = Some(now);
+                            }
+                        }
+                        dirty = true;
+
+                        let trimmed = line_no_nl.trim();
+                        let parsed: Option<Value> = if trimmed.starts_with('{') {
+                            serde_json::from_str(trimmed).ok()
+                        } else {
+                            None
+                        };
+
+                        let is_quota = parsed.as_ref().is_some_and(|ev| {
+                            ev.get("type").and_then(Value::as_str) == Some(CLAUDE_QUOTA_MARKER)
+                                || ev.get("method").and_then(Value::as_str) == Some(CLAUDE_QUOTA_MARKER)
+                        });
+                        if is_quota {
+                            if let Some(ev) = parsed.as_ref() {
+                                if let Some(entry) = parse_claude_quota(ev) {
+                                    let _ = record_quotas(&quota_file, &[entry]);
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(ref mut f) = log_file {
+                            if parsed.is_some() || !line_no_nl.contains(CLAUDE_QUOTA_MARKER) {
+                                let _ = f.write_all(line_no_nl.as_bytes());
+                                let _ = f.write_all(newline.as_bytes());
+                            }
+                        }
+                        let Some(event) = parsed else {
+                            continue;
+                        };
+
+                        {
+                            let mut st = state.lock().await;
+                            if let Some(job) = st.jobs.get_mut(&job_id) {
+                                absorb_claude(&mut job.state, &mut acc, &event);
+                            }
+                        }
+
+                        let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+                        if ev_type == "result" {
+                            if !has_result {
+                                pending.remove(&initial_uuid);
+                            }
+                            has_result = true;
+                            let mut answered: Vec<String> = Vec::new();
+                            if let Some(arr) = event.get("user_message_uuids").and_then(Value::as_array) {
+                                for v in arr {
+                                    if let Some(s) = v.as_str() {
+                                        answered.push(s.to_string());
+                                    }
+                                }
+                            } else if let Some(s) = event.get("user_message_uuid").and_then(Value::as_str) {
+                                answered.push(s.to_string());
+                            }
+                            let mut st = state.lock().await;
+                            if let Some(job) = st.jobs.get_mut(&job_id) {
+                                for id in &answered {
+                                    if let Some(msgs) = job.state.messages.as_mut() {
+                                        if let Some(m) = msgs.iter_mut().find(|m| m.id == *id) {
+                                            m.delivered = true;
+                                            m.unconfirmed = None;
+                                        }
+                                    }
+                                    pending.remove(id);
+                                }
+                                let snap = job.state.clone();
+                                st.store.save_state(&snap);
+                            }
+                        }
+
+                        let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
+                        let should_check_settle = matches!(
+                            ev_type,
+                            "result" | "assistant" | "user" | "stream_event"
+                        ) || (ev_type == "system"
+                            && matches!(subtype, "background_tasks_changed" | "api_retry"));
+                        if should_check_settle {
+                            settle_deadline = None;
+                            if has_result
+                                && acc.background.is_none()
+                                && acc.flights.is_empty()
+                                && !stdin_closed
+                            {
+                                if pending.is_empty() {
+                                    stdin_closed = true;
+                                    drop(child_stdin.take());
+                                } else {
+                                    settle_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + Duration::from_millis(settle_grace_ms),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        stdout_done = true;
+                        if stderr_done {
+                            break None;
+                        }
+                    }
+                }
+            }
+
+            res = stderr_reader.read(&mut stderr_buf), if !stderr_done => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        stderr_done = true;
+                        if stdout_done {
+                            break None;
+                        }
+                    }
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&stderr_buf[..n]);
+                        acc.stderr.push_str(&chunk);
+                        let chars: Vec<char> = acc.stderr.chars().collect();
+                        if chars.len() > 4000 {
+                            acc.stderr = chars[chars.len() - 4000..].iter().collect();
+                        }
+                        let now = now_ms();
+                        {
+                            let mut st = state.lock().await;
+                            if let Some(job) = st.jobs.get_mut(&job_id) {
+                                let last = job.state.last_event.unwrap_or(now);
+                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(last));
+                                job.state.last_event = Some(now);
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+
+            _ = idle_tick.tick() => {
+                let now = now_ms();
+                let flight = acc.flight_now().cloned();
+                let (quiet_ms, cancel_from_peer, pending_relays) = {
+                    let mut st = state.lock().await;
+                    let quiet = st
+                        .jobs
+                        .get(&job_id)
+                        .map(|j| now.saturating_sub(j.state.last_event.unwrap_or(now)))
+                        .unwrap_or(0);
+                    let cur_label = st
+                        .jobs
+                        .get(&job_id)
+                        .and_then(|j| j.state.in_flight.as_ref())
+                        .map(|f| f.label.as_str())
+                        .unwrap_or("");
+                    let new_label = flight.as_ref().map(|f| f.label.as_str()).unwrap_or("");
+                    if cur_label != new_label {
+                        if let Some(job) = st.jobs.get_mut(&job_id) {
+                            job.state.in_flight = flight.clone();
+                        }
+                        dirty = true;
+                    }
+                    if dirty {
+                        if let Some(job) = st.jobs.get(&job_id) {
+                            let snap = job.state.clone();
+                            dirty = !st.store.save_state(&snap);
+                        }
+                    }
+                    let cancel_peer = st.store.cancel_asked(&job_id);
+                    let relays = scan_message_relays(&st, &job_id, now);
+                    (quiet, cancel_peer, relays)
+                };
+
+                if cancel_from_peer {
+                    break Some(("cancelled", "stopped by `cancel` from another session".to_string()));
+                }
+
+                // Process cross-instance `.message` relay files
+                relay_receipts.retain(|_, (dl, _)| *dl > now);
+                for (req_id, path, deadline, req_text) in pending_relays {
+                    if let Some((_, (cached_text, cached_err))) = relay_receipts.get(&req_id) {
+                        let st = state.lock().await;
+                        st.store.write_message_reply(&path, cached_text, *cached_err);
+                        continue;
+                    }
+                    let (reply_text, reply_err) = if deadline.saturating_sub(now) < 1000 {
+                        (
+                            "The message was not sent because its relay deadline was too close."
+                                .to_string(),
+                            true,
+                        )
+                    } else if stdin_closed || child_stdin.is_none() || !path.exists() {
+                        (
+                            format!("{job_id}: The job or message request has ended."),
+                            true,
+                        )
+                    } else {
+                        let line = user_frame(&req_id, &req_text);
+                        let stdin = child_stdin.as_mut().unwrap();
+                        match stdin.write_all(line.as_bytes()).await {
+                            Ok(()) => {
+                                let _ = stdin.flush().await;
+                                pending.insert(req_id.clone());
+                                {
+                                    let mut st = state.lock().await;
+                                    if let Some(job) = st.jobs.get_mut(&job_id) {
+                                        job.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
+                                            id: req_id.clone(),
+                                            delivered: false,
+                                            withdrawn: None,
+                                            unconfirmed: None,
+                                        });
+                                        let snap = job.state.clone();
+                                        st.store.save_state(&snap);
+                                    }
+                                }
+                                if has_result && acc.background.is_none() && acc.flights.is_empty() && !stdin_closed {
+                                    settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_grace_ms));
+                                }
+                                ("written".to_string(), false)
+                            }
+                            Err(e) => (format!("{job_id}: {e}"), true),
+                        }
+                    };
+                    relay_receipts.insert(req_id, (deadline, (reply_text.clone(), reply_err)));
+                    if deadline > now_ms() {
+                        let st = state.lock().await;
+                        st.store.write_message_reply(&path, &reply_text, reply_err);
+                    }
+                }
+
+                let (limit_ms, expired) = idle_verdict(quiet_ms, idle_ms, tool_idle_ms, flight.is_some());
+                if expired {
+                    break Some(("timeout", idle_reason(limit_ms, flight.as_ref(), now)));
+                }
+            }
+        }
+    };
+
+    if let Some((status, reason)) = abort_reason {
+        drop(child_stdin.take());
+        let tree_killed = {
+            let st = state.lock().await;
+            st.jobs
+                .get(&job_id)
+                .is_some_and(|j| kill_job_tree(&j.state))
+        };
+        if !tree_killed {
+            if child_pid > 0 {
+                kill_pid_tree(child_pid);
+            }
+            let _ = child.kill().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        drop(log_file);
+
+        let mut st = state.lock().await;
+        let now = now_ms();
+        let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
+            job.tree_kill_requested = tree_killed || child_pid > 0;
+            job.state.in_flight = None;
+            let note = resume_note(true, &job.state.session, None, None);
+            build_summary(&mut job.state, &acc, status, &reason, &note, now)
+        } else {
+            return;
+        };
+        finish_job(&mut st, &job_id, status, reply, false);
+        return;
+    }
+
+    let exit_code = match child.wait().await {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+    drop(log_file);
+
+    if !acc.claude_error.is_empty() {
+        acc.errors.push(acc.claude_error.clone());
+    }
+    if pending.iter().any(|id| id != &initial_uuid) {
+        acc.errors.push(
+            "Claude Code closed before reporting a result for all follow-up messages.".into(),
+        );
+    }
+
+    let raw_reply = if !acc.answers.is_empty() {
+        acc.answers.join("\n\n## Follow-up answer\n\n")
+    } else {
+        acc.texts.join("\n\n")
+    };
+    let text = clean_text(&raw_reply);
+    let ok = exit_code == 0 && !text.is_empty() && acc.errors.is_empty();
+
+    let mut st = state.lock().await;
+    let now = now_ms();
+    if !ok {
+        let reason = if exit_code == 0 {
+            if !text.is_empty() {
+                "the agent reported errors".to_string()
+            } else {
+                "empty reply".to_string()
+            }
+        } else {
+            format!("claude exited {exit_code}")
+        };
+        let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
+            job.state.in_flight = None;
+            let note = resume_note(true, &job.state.session, None, None);
+            build_summary(&mut job.state, &acc, "failed", &reason, &note, now)
+        } else {
+            return;
+        };
+        finish_job(&mut st, &job_id, "failed", reply, false);
+        return;
+    }
+
+    let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
+        job.state.in_flight = None;
+        let stats_str = build_stats(&mut job.state, &acc, now);
+        let session_line = if job.state.session.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "session: {} (pass as `session` to continue this conversation) · cost ${:.4}\n",
+                job.state.session, acc.cost
+            )
+        };
+        let footer = format!("\n\n---\n{session_line}stats: {stats_str}");
+        let body_max = max_reply.saturating_sub(footer.chars().count());
+        format!("{}{footer}", cap(&text, body_max, &job.state.log))
+    } else {
+        return;
+    };
+    finish_job(&mut st, &job_id, "done", reply, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_args_enforces_read_only_and_edit_modes() {
+        let ro = claude_args(false, "claude-code/sonnet", "low", "", "Report bugs only.");
+        let joined = ro.join(" ");
+        assert!(joined.contains("--permission-mode dontAsk"));
+        assert!(joined.contains("--model sonnet"));
+        assert!(joined.contains("--effort low"));
+        assert!(joined.contains("--strict-mcp-config"));
+        assert!(joined.contains("--disallowedTools"));
+        assert!(joined.contains("Edit"));
+        assert!(joined.contains("Bash(git diff*--output*)"));
+        assert!(joined.contains("--allowedTools"));
+        assert!(joined.contains("Read"));
+        assert!(!joined.contains("run_in_background"));
+
+        let edit = claude_args(
+            true,
+            "claude-code/opus",
+            "high",
+            "0b7e0000-0000-4000-8000-000000000000",
+            "Be concise.",
+        );
+        let edit_joined = edit.join(" ");
+        assert!(edit_joined.contains("--permission-mode auto"));
+        assert!(edit_joined.contains("--resume 0b7e0000-0000-4000-8000-000000000000"));
+        assert!(edit_joined.contains("run_in_background and a timeout long enough"));
+        assert!(edit_joined.contains("Be concise."));
+        assert!(!edit_joined.contains("--disallowedTools"));
+    }
+
+    #[test]
+    fn worker_config_dir_selects_accounts_like_node() {
+        let home = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\me"
+        } else {
+            "/home/me"
+        });
+        let std_dir = home.join(".claude").to_string_lossy().into_owned();
+        let alt_dir = home.join(".claude-alt").to_string_lossy().into_owned();
+        let accounts = vec![std_dir.clone(), alt_dir.clone()];
+        let uuids = |d: &str| {
+            if d == std_dir {
+                "uuid-1".to_string()
+            } else if d == alt_dir {
+                "uuid-2".to_string()
+            } else {
+                String::new()
+            }
+        };
+
+        assert_eq!(
+            worker_config_dir(&accounts, "same", "", "", uuids, &home),
+            ""
+        );
+        assert_eq!(
+            worker_config_dir(&accounts, "other", "", "", uuids, &home),
+            alt_dir
+        );
+        assert_eq!(
+            worker_config_dir(&accounts, "other", &alt_dir, "", uuids, &home),
+            ""
+        );
+        // Desktop session uses standard dir but passes hostUuid of alt account
+        assert_eq!(
+            worker_config_dir(&accounts, "same", "", "uuid-2", uuids, &home),
+            alt_dir
+        );
+        assert_eq!(
+            worker_config_dir(&accounts, "other", "", "uuid-2", uuids, &home),
+            ""
+        );
+        assert_eq!(
+            worker_config_dir(&accounts, &alt_dir, "", "", uuids, &home),
+            alt_dir
+        );
+    }
+
+    #[test]
+    fn claude_env_scrubs_claude_vars_and_omits_entrypoint() {
+        let cwd = PathBuf::from(".");
+        let env_list = claude_env(&cwd, &[], "same", "job_1_1");
+        assert!(env_list.iter().all(|(k, _)| k != "CLAUDE_CODE_ENTRYPOINT"));
+        assert!(env_list
+            .iter()
+            .any(|(k, v)| k == "WORKERS_INSIDE_WORKER" && v == "job_1_1"));
+    }
+
+    #[test]
+    fn background_update_tracks_claude_and_opencode_events() {
+        let ev = json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "t1", "task_type": "local_bash", "description": "cargo test" }]
+        });
+        let bg = background_update(&ev, None, 1000).unwrap().unwrap();
+        assert_eq!(bg.label, r#"background shell "cargo test""#);
+        assert_eq!(bg.since, 1000);
+        assert_eq!(bg.background, Some(true));
+
+        let cleared = background_update(
+            &json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }),
+            Some(&bg),
+            2000,
+        )
+        .unwrap();
+        assert!(cleared.is_none());
+    }
+}
