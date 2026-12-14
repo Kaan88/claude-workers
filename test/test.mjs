@@ -871,7 +871,7 @@ await test("with a worker list the tool offers the workers and nothing else", as
   assert.deepEqual(props.worker.enum, ["flash", "ro", "ghost", "cc"]);
   assert.equal("model" in props || "agent" in props, false, "no model or agent to choose");
   assert.match(props.worker.description, /^flash \(OpenCode agent deepseek-flash on fake\/model, not the Claude plan, efforts low,high, the default\): Cheap worker\.$/m);
-  assert.match(props.worker.description, /^cc \(Claude Code sonnet, uses the Claude plan\)$/m);
+  assert.match(props.worker.description, /^cc \(Claude Code sonnet, uses the Claude plan, context 1M\)$/m);
   assert.doesNotMatch(JSON.stringify(tools), /Models \(provider\/id/, "no model catalog");
   for (const t of tools) assert.ok(t.description.length < 2048, `${t.name}: ${t.description.length}`);
   assert.match(tools[1].description, /up to 1500 s/, "WORKERS_WAIT_SECONDS sets the wait");
@@ -1779,12 +1779,205 @@ await nodeTest("the wait is 50 s unless set, and a worker entry is read strictly
   assert.deepEqual(bridge.readWorker("y", { runs: "opencode", agent: "a", model: "p/m#high" }), { name: "y", runs: "opencode", readOnly: false, description: "", agent: "a", model: "p/m", effort: "" });
 });
 
-await nodeTest("the job's config leaves Magic Context out and turns OpenCode's own compaction on", () => {
+await nodeTest("the job's config leaves Magic Context out, enforces native compaction, and caps OpenCode models", () => {
   const magic = "@cortexkit/opencode-magic-context@latest";
-  assert.equal(bridge.withoutMagic({ plugins: ["other"] }), null, "no plugin: nothing to change");
+  assert.equal(bridge.withoutMagic({ plugins: ["other"] }), null, "no plugin and compaction not disabled: nothing to change");
+  assert.deepEqual(
+    bridge.withoutMagic({ plugins: ["other"], compaction: { auto: false, keep: { tokens: 1000 } } }),
+    { plugins: ["other"], compaction: { auto: true, keep: { tokens: 1000 } } },
+    "compaction.auto: false is turned on even when Magic Context is absent",
+  );
   const lean = bridge.withoutMagic({ model: "m", plugins: [magic, "other"], compaction: { auto: false, prune: false, keep: 3 } });
   assert.deepEqual(lean, { model: "m", plugins: ["other"], compaction: { auto: true, keep: 3 } });
   assert.deepEqual(bridge.withoutMagic({ plugin: [["@cortexkit/opencode-magic-context", {}]] }), { compaction: { auto: true } }, "the older key, an entry with options, an emptied list dropped");
+
+  const ownerCfg = {
+    compaction: { auto: false },
+    providers: {
+      gw: { models: { opus: { limit: { context: 1_000_000, output: 128_000 } }, small: { limit: { context: 128_000 } } } },
+    },
+    agents: {
+      opus: { model: "gw/opus" },
+      small: { model: "gw/small" },
+      sol: { model: "openai/gpt-6.2-sol" },
+    },
+  };
+  const workersRaw = {
+    maxContext: 400_000,
+    workers: {
+      w1: { runs: "opencode", agent: "opus" },
+      w2: { runs: "opencode", agent: "small" },
+      w3: { runs: "opencode", agent: "sol" },
+      w4: { runs: "opencode", agent: "opus", maxContext: 300_000 },
+      w5: { runs: "opencode", agent: "sol", maxContext: 0 },
+    },
+  };
+  const caps = bridge.resolveOpenCodeCaps(ownerCfg, workersRaw, { "openai/gpt-6.2-sol": 500_000 });
+  assert.deepEqual(caps, { "gw/opus": 300_000, "openai/gpt-6.2-sol": 400_000 });
+  const capped = bridge.workerOpenCodeConfig(ownerCfg, caps);
+  assert.equal(capped.compaction.auto, true);
+  assert.equal(capped.providers.gw.models.opus.limit.context, 300_000);
+  assert.equal(capped.providers.gw.models.opus.limit.output, 128_000);
+  assert.equal(capped.providers.gw.models.small.limit.context, 128_000);
+  assert.equal(capped.providers.openai.models["gpt-6.2-sol"].limit.context, 400_000);
+  assert.equal(ownerCfg.providers.gw.models.opus.limit.context, 1_000_000, "owner config object is never mutated");
+});
+
+await nodeTest("context cap computation per runner and maxContext validation", () => {
+  assert.equal(bridge.workerSettings({ maxContext: 400_000, workers: {} }).maxContext, 400_000);
+  assert.equal(bridge.workerSettings({ maxContext: -1, workers: {} }).maxContext, 0);
+  assert.equal(bridge.workerSettings({ maxContext: "400k", workers: {} }).maxContext, 0);
+  assert.equal(bridge.workerSettings({ maxContext: 1.5, workers: {} }).maxContext, 0);
+  assert.equal(bridge.readWorker("w", { runs: "codex", maxContext: 250_000 }).maxContext, 250_000);
+  assert.equal(bridge.readWorker("w", { runs: "codex", maxContext: 0 }).maxContext, 0);
+  assert.equal("maxContext" in bridge.readWorker("w", { runs: "codex", maxContext: -5 }), false);
+  assert.equal(bridge.effectiveMaxContext({ maxContext: 0 }, 400_000), 0);
+  assert.equal(bridge.effectiveMaxContext({ maxContext: 200_000 }, 400_000), 200_000);
+  assert.equal(bridge.effectiveMaxContext({}, 400_000), 400_000);
+  assert.equal(bridge.parseMaxContextInput("400k"), 400_000);
+  assert.equal(bridge.parseMaxContextInput("1m"), 1_000_000);
+  assert.equal(bridge.parseMaxContextInput("0"), 0);
+  assert.equal(bridge.parseMaxContextInput("-10"), null);
+
+  // Codex: 500k capped to 400k; 272k untouched; unknown still capped
+  const cxSol = bridge.computeContextCap({ runs: "codex", model: "gpt-6.2-sol", window: 500_000, cap: 400_000 });
+  assert.deepEqual([cxSol.applied, cxSol.codexLimit, cxSol.fact], [true, 400_000, "context 500k, compacts at 400k"]);
+  const cxAstra = bridge.computeContextCap({ runs: "codex", model: "gpt-6.3-astra", window: 272_000, cap: 400_000 });
+  assert.deepEqual([cxAstra.applied, cxAstra.codexLimit, cxAstra.fact], [false, null, "context 272k"]);
+  const cxUnknown = bridge.computeContextCap({ runs: "codex", model: "gpt-x", window: null, cap: 400_000 });
+  assert.deepEqual([cxUnknown.applied, cxUnknown.codexLimit, cxUnknown.fact], [true, 400_000, "compacts at 400k"]);
+
+  // OpenCode: separate service caps when window > cap; personal mode does not cap
+  const ocCapped = bridge.computeContextCap({ runs: "opencode", window: 1_000_000, cap: 400_000 });
+  assert.deepEqual([ocCapped.applied, ocCapped.openCodeLimit, ocCapped.fact], [true, 400_000, "context 1M, compacts at 400k"]);
+  const ocSmall = bridge.computeContextCap({ runs: "opencode", window: 128_000, cap: 400_000 });
+  assert.deepEqual([ocSmall.applied, ocSmall.openCodeLimit, ocSmall.fact], [false, null, "context 128k"]);
+  const ocPersonal = bridge.computeContextCap({ runs: "opencode", window: 500_000, cap: 400_000, personalOpenCode: true });
+  assert.deepEqual([ocPersonal.applied, ocPersonal.supported, ocPersonal.openCodeLimit], [false, false, null]);
+
+  // Claude Code: 1M aliases get CLAUDE_CODE_AUTO_COMPACT_WINDOW; haiku 200k untouched at 400k; <100k combines floor + pct
+  const ccOpus = bridge.computeContextCap({ runs: "claude", model: "opus", cap: 400_000 });
+  assert.equal(ccOpus.applied, true);
+  assert.deepEqual(ccOpus.env, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" });
+  assert.equal(ccOpus.fact, "context 1M, compacts at 400k");
+  const ccHaiku = bridge.computeContextCap({ runs: "claude", model: "haiku", cap: 400_000 });
+  assert.deepEqual([ccHaiku.applied, ccHaiku.env, ccHaiku.fact], [false, {}, "context 200k"]);
+  const ccLow = bridge.computeContextCap({ runs: "claude", model: "haiku", cap: 80_000 });
+  assert.deepEqual(ccLow.env, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
+
+  // Antigravity: unsupported
+  const agy = bridge.computeContextCap({ runs: "antigravity", model: "gemini-4-neon", cap: 400_000 });
+  assert.deepEqual([agy.applied, agy.supported, agy.fact], [false, false, "context cap not supported by agy"]);
+});
+
+await test("context caps apply to Codex launch/thread config, OpenCode worker copy, Claude env, and worker-list facts", async () => {
+  const capDir = join(root, "cap-int");
+  const ocSrc = join(capDir, "oc-src");
+  const ocDst = join(capDir, "oc-dst");
+  const cxHome = join(capDir, "codex-home");
+  const fakeCapDir = join(capDir, "fake");
+  const claudeExe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
+  if (!existsSync(claudeExe)) {
+    try { linkSync(process.execPath, claudeExe); } catch { copyFileSync(process.execPath, claudeExe); }
+  }
+  mkdirSync(ocSrc, { recursive: true });
+  mkdirSync(cxHome, { recursive: true });
+  mkdirSync(fakeCapDir, { recursive: true });
+
+  // Owner's OpenCode config has NO Magic Context plugin and compaction.auto: false, plus a 500k model.
+  const ownerOc = {
+    compaction: { auto: false },
+    providers: {
+      gw: { settings: { baseURL: "http://localhost:9/v1" }, models: { big: { limit: { context: 500_000, output: 64_000 } } } },
+    },
+    agents: {
+      big: { model: { providerID: "gw", id: "big" }, permissions: [{ action: "edit", resource: "*", effect: "ask" }, { action: "shell", resource: "*", effect: "ask" }] },
+    },
+  };
+  writeFileSync(join(ocSrc, "opencode.json"), JSON.stringify(ownerOc, null, 2));
+  writeFileSync(join(cxHome, "models_cache.json"), JSON.stringify({
+    models: [
+      { slug: "gpt-6.2-sol", context_window: 500_000, effective_context_window_percent: 95 },
+      { slug: "gpt-6.3-astra", context_window: 272_000, effective_context_window_percent: 95 },
+    ],
+  }));
+  const capWorkers = join(capDir, "workers.json");
+  writeFileSync(capWorkers, JSON.stringify({
+    default: "oc-big",
+    maxContext: 400_000,
+    workers: {
+      "oc-big": { runs: "opencode", agent: "big" },
+      "cx-sol": { runs: "codex", model: "gpt-6.2-sol" },
+      "cx-astra": { runs: "codex", model: "gpt-6.3-astra" },
+      "cc-opus": { runs: "claude", model: "opus" },
+      "cc-haiku": { runs: "claude", model: "haiku" },
+      "agy-w": { runs: "antigravity", model: "gemini-4-neon" },
+    },
+  }));
+  const capHome = join(capDir, "profile");
+  const srv = new Server("state-cap", {
+    FAKE_DIR: fakeCapDir,
+    FAKE_CONFIG_CATALOG: "1",
+    OPENCODE_CONFIG_DIR: ocSrc,
+    WORKERS_OPENCODE_CONFIG_DIR: ocDst,
+    WORKERS_HOME: capHome,
+    WORKERS_FILE: capWorkers,
+    WORKERS_ALLOW_ANY: "",
+    WORKERS_CODEX: "",
+    CODEX_EXE: codexExe,
+    CODEX_HOME: cxHome,
+    WORKERS_CLAUDE: "",
+    CLAUDE_EXE: claudeExe,
+    FAKE_CLAUDE_NODE: claudeExe,
+  });
+  try {
+    await srv.start("claude-code");
+    const tools = (await srv.rpc("tools/list", {})).result.tools;
+    for (const t of tools) assert.ok(t.description.length < 2048, `${t.name}: ${t.description.length}`);
+    const desc = tools[0].inputSchema.properties.worker.description;
+    assert.match(desc, /oc-big \(.*context 500k, compacts at 400k/);
+    assert.match(desc, /cx-sol \(.*context 500k, compacts at 400k/);
+    assert.match(desc, /cx-astra \(.*context 272k/);
+    assert.doesNotMatch(desc, /cx-astra \(.*compacts at/);
+    assert.match(desc, /cc-opus \(.*context 1M, compacts at 400k/);
+    assert.match(desc, /cc-haiku \(.*context 200k/);
+    assert.match(desc, /agy-w \(.*context cap not supported by agy/);
+
+    // 1. OpenCode worker copy gets limit.context = 400000 and compaction.auto = true; owner file untouched.
+    assert.match((await srv.result(await srv.run({ worker: "oc-big", prompt: "FAKE:quick" }))).text, /^PONG/);
+    const copiedOc = JSON.parse(readFileSync(join(ocDst, "opencode.json"), "utf8"));
+    assert.equal(copiedOc.compaction.auto, true, "native auto-compaction turned on even without Magic Context");
+    assert.equal(copiedOc.providers.gw.models.big.limit.context, 400_000);
+    assert.equal(copiedOc.providers.gw.models.big.limit.output, 64_000);
+    assert.deepEqual(JSON.parse(readFileSync(join(ocSrc, "opencode.json"), "utf8")), ownerOc, "owner opencode.json untouched");
+
+    // 2. Codex 500k model gets -c model_auto_compact_token_limit=400000 and thread/start + thread/resume config.
+    const solRes = await srv.result(await srv.run({ worker: "cx-sol", prompt: "first" }));
+    assert.match(solRes.text, /^CODEX PONG/);
+    const ses = /session: ([0-9a-f-]{36})/.exec(solRes.text)[1];
+    await srv.result(await srv.run({ worker: "cx-sol", session: ses, prompt: "second" }));
+    // Codex 272k model does NOT get model_auto_compact_token_limit.
+    await srv.result(await srv.run({ worker: "cx-astra", prompt: "small" }));
+    const cxLogs = readFileSync(join(fakeCapDir, "codex.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(cxLogs.length, 3);
+    assert.ok(cxLogs[0].argv.includes("model_auto_compact_token_limit=400000"), cxLogs[0].argv.join(" "));
+    assert.deepEqual(cxLogs[0].threadSettings.config, { model_auto_compact_token_limit: 400_000 });
+    assert.equal(cxLogs[1].resume, true);
+    assert.ok(cxLogs[1].argv.includes("model_auto_compact_token_limit=400000"), cxLogs[1].argv.join(" "));
+    assert.deepEqual(cxLogs[1].threadSettings.config, { model_auto_compact_token_limit: 400_000 });
+    assert.ok(!cxLogs[2].argv.some(a => a.includes("model_auto_compact_token_limit")), cxLogs[2].argv.join(" "));
+    assert.equal(cxLogs[2].threadSettings.config, undefined);
+
+    // 3. Claude Code 1M opus gets CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000; 200k haiku does not.
+    assert.match((await srv.result(await srv.run({ worker: "cc-opus", prompt: "hi" }))).text, /^CLAUDE PONG/);
+    assert.match((await srv.result(await srv.run({ worker: "cc-haiku", prompt: "hi" }))).text, /^CLAUDE PONG/);
+    const ccLogs = readFileSync(join(fakeCapDir, "claude.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(ccLogs[0].env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "400000");
+    assert.equal(ccLogs[1].env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, null);
+  } finally {
+    srv.stop();
+    await stopFakeService(capHome);
+  }
 });
 
 await test("worker jobs check the project-effective rules and pass --auto only for edits", async () => {
@@ -2160,7 +2353,7 @@ await test("the tool names and variables of before 4.0.0 are not answered or rea
       assert.match(r.error?.message || "", /^unknown tool opencode_/, name);
     }
     const list = (await srv.call("list")).text;
-    assert.match(list, process.env.WORKERS_BRIDGE_BIN ? /the machine: 0\/10 places held/ : /the machine: 0\/(?:5|10) places held/);
+    assert.match(list, /the machine: 0\/10 places held/);
     assert.match(list, /one `result` call waits up to 50 s\.$/);
     assert.equal(existsSync(join(root, "state-old-var")), false, "the old variable names no folder");
   } finally {

@@ -111,10 +111,10 @@ test("list, add, default and remove preserve caller-owned data and serialize con
   assert.match(await p.cli("list"), /disabled\s+disabled/);
   await Promise.all([
     p.cli("add", "model-gateway-review", "--runs", "opencode", "--agent", "deepseek-flash", "--model", "home-gateway/sonnet"),
-    p.cli("add", "local-codex", "--runs", "codex", "--model", "gpt-test", "--effort", "high", "--read-only", "--network"),
+    p.cli("add", "local-codex", "--runs", "codex", "--model", "gpt-test", "--effort", "high", "--max-context", "400k", "--read-only", "--network"),
   ]);
   assert.equal(p.read().workers["model-gateway-review"].model, "home-gateway/sonnet");
-  assert.deepEqual(p.read().workers["local-codex"], { runs: "codex", model: "gpt-test", effort: "high", network: true, readOnly: true });
+  assert.deepEqual(p.read().workers["local-codex"], { runs: "codex", model: "gpt-test", effort: "high", maxContext: 400000, network: true, readOnly: true });
   assert.deepEqual(p.read().favorite, { anything: ["kept"] });
   assert.equal(p.read().workers.old.ownField, "kept");
   assert.match(readFileSync(p.file, "utf8"), /\n  "workers": \{\n/);
@@ -148,6 +148,8 @@ test("invalid definitions and malformed files leave the saved configuration alon
     [["m", "--runs", "opencode"], /require --agent/],
     [["m", "--runs", "opencode", "--agent=-a"], /may not begin with a dash/],
     [["m", "--runs", "claude", "--network"], /Invalid network/],
+    [["m", "--runs", "codex", "--max-context", "-10"], /Invalid --max-context/],
+    [["m", "--runs", "codex", "--max-context", "abc"], /Invalid --max-context/],
   ]) await assert.rejects(p.cli("add", ...args), { stderr: error });
   assert.ok(!existsSync(p.file));
   writeFileSync(p.file, '{"workers":');

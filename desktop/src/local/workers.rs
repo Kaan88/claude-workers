@@ -47,7 +47,7 @@ pub fn worker_kind(worker: &Value) -> String {
 
 pub fn switch_worker_runs(worker: &mut Value, runs: WorkerRuns, first_agent: &str) {
     let mut next = json!({"runs": runs.as_str()});
-    for k in ["description", "readOnly", "disabled"] {
+    for k in ["description", "readOnly", "disabled", "maxContext"] {
         if let Some(value) = worker.get(k) {
             next[k] = value.clone();
         }

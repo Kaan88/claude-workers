@@ -17,9 +17,9 @@ import * as profile from "./job-service.mjs";
 import { antigravityQuota, claudeQuota, codexQuota, quotaPlan, quotaStore, quotaText, tightestQuota } from "./quota.mjs";
 import { alive, ancestors, birth, instanceAlive, matches, ownsPort, processDescendants } from "./process-identity.mjs";
 import { fileURLToPath } from "node:url";
-export { withoutMagic } from "./job-service.mjs";
-import { AGY_EFFORTS, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, implicitWorkers, workerSettings } from "./worker-config.mjs";
-export { readWorker } from "./worker-config.mjs";
+export { withoutMagic, workerOpenCodeConfig, resolveOpenCodeCaps } from "./job-service.mjs";
+import { AGY_EFFORTS, CLAUDE_ALIASES, CLAUDE_EFFORTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_AGENT, LEGACY_WORKERS_FILE, computeContextCap, effectiveMaxContext, formatTokens, implicitWorkers, parseMaxContextInput, workerSettings } from "./worker-config.mjs";
+export { readWorker, computeContextCap, effectiveMaxContext, formatTokens, parseMaxContextInput, workerSettings } from "./worker-config.mjs";
 import { createInterface } from "node:readline";
 import { freemem, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
@@ -78,6 +78,46 @@ const AGY_EXE = findAgy();
 // Where Codex keeps what it is signed in to, its sessions and the images it generates.
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+let codexCacheMemo = { key: "", windows: new Map() };
+function codexModelsCache(home = codexHome()) {
+  const file = join(home, "models_cache.json");
+  const key = `${file}:${mtimeOf(file)}`;
+  if (key === codexCacheMemo.key) return codexCacheMemo.windows;
+  const windows = new Map();
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    for (const m of Array.isArray(raw?.models) ? raw.models : []) {
+      const slug = typeof m?.slug === "string" ? m.slug.trim() : "";
+      const ctx = m?.context_window;
+      if (slug && typeof ctx === "number" && Number.isInteger(ctx) && ctx > 0)
+        windows.set(slug.toLowerCase(), ctx);
+    }
+  } catch { /* missing or unreadable models_cache.json */ }
+  codexCacheMemo = { key, windows };
+  return windows;
+}
+let codexConfigMemo = { key: "", model: "" };
+function codexDefaultModel(home = codexHome()) {
+  const file = join(home, "config.toml");
+  const key = `${file}:${mtimeOf(file)}`;
+  if (key === codexConfigMemo.key) return codexConfigMemo.model;
+  let model = "";
+  try {
+    for (const rawLine of readFileSync(file, "utf8").split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      if (line.startsWith("[")) break;
+      const m = /^model\s*=\s*"([^"]+)"/.exec(line) || /^model\s*=\s*'([^']+)'/.exec(line);
+      if (m) { model = m[1].trim(); break; }
+    }
+  } catch { /* missing or unreadable config.toml */ }
+  codexConfigMemo = { key, model };
+  return model;
+}
+export function codexModelWindow(model, home = codexHome()) {
+  const id = String(model || "").trim() || codexDefaultModel(home);
+  return id ? (codexModelsCache(home).get(id.toLowerCase()) ?? null) : null;
+}
 
 // ---- workers: the one list of what a caller may run ----
 // A caller (Claude) sees and can run only the workers the user set up, each picked by name with `worker`. A worker
@@ -366,8 +406,8 @@ function accountUuidOf(dir) {
   }
 }
 // The host session's CLAUDE_* variables would tie the worker to it (its session id, messaging socket, and in the
-// desktop app its login): drop them, then name the account's folder.
-function claudeEnv(cwd) {
+// desktop app its login): drop them, then name the account's folder and any bridge-managed context cap env.
+function claudeEnv(cwd, extra = {}) {
   const env = { ...process.env, PWD: cwd };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
@@ -381,6 +421,7 @@ function claudeEnv(cwd) {
     uuidOf: accountUuidOf,
   });
   if (dir) env.CLAUDE_CONFIG_DIR = dir;
+  Object.assign(env, extra);
   return env;
 }
 // Read-only jobs run without --auto, so an agent whose edits and shell commands are "ask" can't change anything:
@@ -407,7 +448,7 @@ const TOOL_IDLE_MS = envNumber("WORKERS_TOOL_IDLE_SECONDS", 45 * 60, 1) * 1000;
 // OpenCode's event stream reports a tool call only when it ends: a silent job is asked this often what it is doing.
 const PROBE_MS = Math.max(250, envNumber("WORKERS_OPENCODE_PROBE_MS", 30000));
 const MAX_TIMEOUT_MS = 4 * 60 * MIN;
-const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 5, 1)));
+const MAX_CONCURRENT = Math.max(1, Math.floor(envNumber("WORKERS_MAX_CONCURRENT", 10, 1)));
 const MIN_FREE_MB = Math.floor(envNumber("WORKERS_MIN_FREE_MB", 2048, 0));
 // a reply keeps its head, its tail and the footer: below this there is no room for them
 const MAX_REPLY = Math.max(2000, envNumber("WORKERS_MAX_REPLY_CHARS", 20000, 1));
@@ -913,10 +954,12 @@ async function fetchCatalog({ waitForConfig = true } = {}) {
       const catalog = await Promise.all(endpoints.map((entry, i) => i === 2 ? ask(entry).catch(() => null) : ask(entry)));
       return [...catalog, profile.providerBaseURLs(process.cwd())];
     }, { waitForConfig });
+  profile.recordModelLimits(models);
   const all = new Map();
   for (const m of models) {
     if (m.enabled === false || (m.type && m.type !== "chat") || (m.status && !/^(active|beta)$/.test(m.status))) continue;
-    all.set(refOf(m), { ref: refOf(m), provider: m.providerID, id: m.id, efforts: (m.variants || []).map((v) => v.id), free: isFree(m), local: isLocal(m, configured) });
+    const context = typeof m.limit?.context === "number" && Number.isInteger(m.limit.context) && m.limit.context > 0 ? m.limit.context : 0;
+    all.set(refOf(m), { ref: refOf(m), provider: m.providerID, id: m.id, efforts: (m.variants || []).map((v) => v.id), free: isFree(m), local: isLocal(m, configured), ...(context ? { context } : {}) });
   }
   // local servers come and go: probe each one (any HTTP answer = up), in parallel, 1.5 s at most
   const bases = new Map();
@@ -1094,6 +1137,24 @@ function pickAgent(args, agents) {
   return readOnly ? READONLY_AGENT : DEFAULT_AGENT;
 }
 
+function openCodeModelWindow(ref) {
+  if (!ref || !ref.includes("/")) return null;
+  const fromSource = profile.sourceModelContext(ref);
+  if (fromSource) return fromSource;
+  const fromKnown = profile.knownModelLimits()[ref.toLowerCase()];
+  if (fromKnown) return fromKnown;
+  const fromCatalog = findModel(ref)?.context;
+  return typeof fromCatalog === "number" && fromCatalog > 0 ? fromCatalog : null;
+}
+
+export function workerContextInfo(w, settings = workerSet()) {
+  const cap = effectiveMaxContext(w, settings.maxContext);
+  let window = null;
+  if (w.runs === "codex") window = codexModelWindow(w.model);
+  else if (w.runs === "opencode") window = openCodeModelWindow(workerModel(w));
+  return computeContextCap({ runs: w.runs, model: w.model || "", window, cap, personalOpenCode: settings.magic });
+}
+
 function workersText() {
   const list = [...Object.entries(workers()), ...Object.entries(codexWorkers())];
   const readings = quotas.read();
@@ -1102,7 +1163,10 @@ function workersText() {
   if (!list.length && !agy.length) return "";
   return (
     "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n" +
-    [...agy, ...list.map(([n, w]) => `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""}${workerQuotaFact(readings, w.runs)})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`)].join("\n") +
+    [...agy, ...list.map(([n, w]) => {
+      const ctx = workerContextInfo(w).fact;
+      return `${n} (${w.runs === "codex" ? `Codex ${w.model || "default"}` : w.model}${w.effort ? ` ${w.effort}` : ""}${w.readOnly ? ", read-only" : ""}${w.runs === "codex" ? `, network + GitHub sign-in${w.network ? " in every job" : " in edit jobs"}` : ""}${ctx ? `, ${ctx}` : ""}${workerQuotaFact(readings, w.runs)})${w.description ? `: ${w.description.slice(0, 90)}` : ""}`;
+    })].join("\n") +
     "\n\n"
   );
 }
@@ -1283,6 +1347,8 @@ function workerLine(w, isDefault, readings) {
   }
   if (w.readOnly) facts.push("read-only");
   if (w.runs === "codex") facts.push(`can use the network and the user's GitHub sign-in (push, post) in ${w.network ? "every job, read-only ones too (read-only is then only an instruction)" : "edit jobs"}: say in the task when it must not`);
+  const ctxFact = workerContextInfo(w).fact;
+  if (ctxFact) facts.push(ctxFact);
   const quota = tightestQuota(readings, w.runs, w.model);
   if (quota) facts.push(quotaText(quota));
   if (isDefault) facts.push("the default");
@@ -1980,6 +2046,7 @@ const RESUME_PROMPT =
 async function missingSignIn(svc, model, cwd, effort) {
   if (!model.includes("/")) return "";
   const models = await profile.listedModels(svc, cwd);
+  profile.recordModelLimits(models);
   const current = models.find(entry => refOf(entry).toLowerCase() === model.toLowerCase());
   if (!current)
     return `Model "${model}" is missing from the OpenCode worker catalog. The worker config copy may be stale. It refreshes for new jobs as soon as the current OpenCode workers finish.`;
@@ -2239,8 +2306,8 @@ function codexAppServer(child, job, acc, options, ended, onCompleted) {
       await request("initialize", { clientInfo: { name: "claude-workers", version: VERSION } });
       if (ended()) return;
       await send({ method: "initialized" });
-      const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer, temp } = options;
-      const settings = { cwd, model: model || undefined, sandbox, approvalPolicy, approvalsReviewer };
+      const { session, cwd, model, effort, images, sandbox, approvalPolicy, approvalsReviewer, config, temp } = options;
+      const settings = { cwd, model: model || undefined, sandbox, approvalPolicy, approvalsReviewer, ...(config ? { config } : {}) };
       const openThread = () => session
         ? request("thread/resume", { ...settings, threadId: session })
         : request("thread/start", settings);
@@ -2599,6 +2666,18 @@ async function runAgent(job, args) {
       if (offReason(ref)) return finish(job, "failed", switchedOff(ref));
       const missing = await missingSignIn(lease.svc, ref, cwd, args.effort);
       if (missing) return finish(job, "failed", missing);
+      const cap = effectiveMaxContext(args._w, workerSet().maxContext);
+      if (profile.needsCapRefresh(ref, cap)) {
+        lease.release();
+        lease = await profile.acquire({
+          cancelled: () => job.cancelled || cancelAsked(job.state.id),
+          waiting: (text) => { job.state.profileNote = text; saveState(job.state); },
+          configJob: { cwd, pickAgent: agents => pickAgent(args, agents), model: args.model, defaultModel: resolveModel(args),
+            deadline: job.state.started + job.state.timeoutMs },
+        });
+        job.state.profileNote = lease.note;
+        job.state.previousConfig = lease.previousConfig;
+      }
       if (args.effort && !args.model) args.model = ref; // use the same project model that we checked
     }
     if (checkSession) {
@@ -2648,6 +2727,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     let exe = OPENCODE_EXE;
     let args;
     let netEnv = {};
+    let claudeCapEnv = {};
     let ocArgs;
     let codexOptions;
     if (codex) {
@@ -2677,12 +2757,18 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
       const selectedModel = codexModel(model);
       if (selectedModel) set("model", selectedModel);
       if (effort) set("model_reasoning_effort", effort);
+      const codexCtx = workerContextInfo(worker || { runs: "codex", model: selectedModel });
+      let codexConfig;
+      if (codexCtx.codexLimit) {
+        set("model_auto_compact_token_limit", codexCtx.codexLimit);
+        codexConfig = { model_auto_compact_token_limit: codexCtx.codexLimit };
+      }
       const images = files.filter((f) => IMAGE_FILE.test(f));
       const others = files.filter((f) => !IMAGE_FILE.test(f));
       if (worker?.instructions && !session) prompt = `${worker.instructions}\n\n${prompt}`;
       if (allow_edits) prompt = `${CODEX_SANDBOX_NOTE}\n\n${prompt}`;
       if (others.length) prompt = `${prompt}\n\nFiles to read first:\n${others.join("\n")}`;
-      codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer };
+      codexOptions = { session, model: selectedModel, effort, images, sandbox, approvalPolicy, approvalsReviewer, config: codexConfig };
     } else if (agy) {
       exe = AGY_EXE;
       args = ["--input-format", "stream-json", "--output-format", "stream-json"];
@@ -2700,6 +2786,8 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
     } else if (claude) {
       exe = CLAUDE_EXE;
       args = claudeArgs({ allow_edits, model, effort, session, instructions: worker?.instructions });
+      const claudeModelId = worker?.model || String(model || "").slice(CLAUDE_PROVIDER.length + 1);
+      claudeCapEnv = workerContextInfo(worker || { runs: "claude", model: claudeModelId }).env;
       if (files.length) prompt = `${prompt}\n\nFiles to read first:\n${files.join("\n")}`;
     } else {
       if (isAbsolute(OPENCODE_EXE) && !existsSync(OPENCODE_EXE)) {
@@ -2763,7 +2851,7 @@ function runClient(job, { prompt, directory, files = [], allow_edits = false, ag
         cwd,
         // OpenCode takes its working folder from PWD when set, and an inherited PWD is this server's folder.
         // The mark tells a copy of this bridge started under the worker what it is (see `workerAbove`).
-        env: { ...(codex ? { ...codexEnv(cwd, codexTemp), ...netEnv } : agy ? codexEnv(cwd) : claude ? claudeEnv(cwd) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
+        env: { ...(codex ? { ...codexEnv(cwd, codexTemp), ...netEnv } : agy ? codexEnv(cwd) : claude ? claudeEnv(cwd, claudeCapEnv) : lease ? profile.environment(lease.svc, cwd) : { ...process.env, PWD: cwd }), [WORKER_ENV]: s.id },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",

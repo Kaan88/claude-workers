@@ -27,6 +27,7 @@ pub type Task = Box<dyn FnOnce() -> Reply + Send>;
 pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
+    CodexCatalog(local::CodexContextCatalog),
     AntigravityModels(Result<Option<Vec<(String, String)>>, String>),
     WorkerQuota(std::path::PathBuf, local::WorkerQuotas),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
@@ -111,6 +112,7 @@ pub enum Action {
     DeleteWorker(String),
     ToggleWorker(String),
     DefaultWorker,
+    DefaultMaxContext,
     Starters,
     SaveImportedWorkers,
     OpenWorkerAgent(String),
@@ -224,6 +226,7 @@ enum Edit {
     SchemaBranch(String),
     Restart,
     Worker(Option<String>),
+    DefaultMaxContext,
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
@@ -320,6 +323,8 @@ pub struct Studio {
     pub schema: Option<Arc<ConfigSchema>>,
     schema_busy: bool,
     pub catalog: Vec<CatalogModel>,
+    pub codex_catalog: local::CodexContextCatalog,
+    codex_catalog_loaded: bool,
     antigravity_models: Option<Result<Option<Vec<(String, String)>>, String>>,
     antigravity_loading: bool,
     worker_quotas: local::WorkerQuotas,
@@ -407,11 +412,18 @@ impl App {
         }
         if self.page == Page::Workers {
             self.refresh_worker_quotas();
+            if !self.studio.codex_catalog_loaded && !self.studio.fixture_no_probes {
+                self.studio.codex_catalog_loaded = true;
+                self.studio.tasks.push(Box::new(|| {
+                    let paths = LocalPaths::resolve();
+                    Reply::CodexCatalog(local::CodexContextCatalog::load(&paths))
+                }));
+            }
         }
         if self.page == Page::Bridge && self.studio.bridge.is_none() {
             self.check_bridge();
         }
-        if matches!(self.page, Page::Models | Page::Agents) && !self.studio.catalog_started {
+        if matches!(self.page, Page::Models | Page::Agents | Page::Workers) && !self.studio.catalog_started {
             self.studio.catalog_started = true;
             self.studio.tasks.push(Box::new(|| {
                 let paths = LocalPaths::resolve();
@@ -459,6 +471,10 @@ impl App {
                 Ok(models) => self.studio.catalog = models,
                 Err(err) => self.studio.catalog_error = Some(err),
             },
+            Reply::CodexCatalog(catalog) => {
+                self.studio.codex_catalog = catalog;
+                self.refresh_worker_form();
+            }
             Reply::AntigravityModels(result) => {
                 self.studio.antigravity_loading = false;
                 self.studio.antigravity_models = Some(result);
@@ -820,6 +836,7 @@ impl App {
             | Action::DeleteWorker(_)
             | Action::ToggleWorker(_)
             | Action::DefaultWorker
+            | Action::DefaultMaxContext
             | Action::Starters
             | Action::SaveImportedWorkers
             | Action::OpenWorkerAgent(_)
@@ -922,7 +939,7 @@ impl App {
             | Edit::SchemaRemove(_)
             | Edit::SchemaBranch(_)
             | Edit::Restart => self.submit_configuration_form(&form),
-            Edit::Worker(_) | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
+            Edit::Worker(_) | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
             Edit::BridgeSetup(update) => self.submit_bridge_form(update),

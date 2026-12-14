@@ -63,10 +63,11 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     local::set_edit_policy(&mut cfg["agents"]["review-sol"], local::EditPolicy::Deny);
     local::set_edit_policy(&mut cfg["agents"]["deepseek-flash"], local::EditPolicy::Ask);
     local::set_edit_policy(&mut cfg["agents"]["gpt-6.2-astra"], local::EditPolicy::Ask);
-    let workers = json!({"workers":{
+    let workers = json!({"maxContext":400000,"workers":{
       "gateway-reviewer":{"runs":"opencode","agent":"review-sol","readOnly":true,"description":"Reviews code through the review-sol OpenCode agent"},
       "cc-reviewer":{"runs":"claude","model":"opus","effort":"high"},
       "deepseek-flash":{"runs":"opencode","agent":"deepseek-flash"},
+      "gpt-6.2-sol":{"runs":"codex","model":"gpt-6.2-sol","effort":"high"},
       "gpt-6.2-astra":{"runs":"codex","model":"gpt-6.2-astra","effort":"high"},
       "agy-reviewer":{"runs":"antigravity","model":"gemini-4-hydrogen-high","effort":"high","agent":"reviewer",
         "readOnly":true,"network":true,"description":"Reviews code on the Antigravity plan.","instructions":"Report findings with file and line numbers."}
@@ -89,15 +90,25 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
             id: "deepseek-flash".into(),
             name: "DeepSeek Flash".into(),
             variants: vec!["low".into(), "high".into()],
+            context: Some(128_000),
             ..Default::default()
         },
         CatalogModel {
             provider: "openai".into(),
             id: "gpt-6.2-astra".into(),
             name: "GPT-6.2 Astra".into(),
+            context: Some(272_000),
             ..Default::default()
         },
     ])));
+    app.local_done(Reply::CodexCatalog(local::CodexContextCatalog {
+        windows: BTreeMap::from([
+            ("gpt-6.2-sol".into(), 500_000),
+            ("gpt-6.2-astra".into(), 272_000),
+            ("gpt-6.3-astra".into(), 272_000),
+        ]),
+        default_model: Some("gpt-6.2-sol".into()),
+    }));
     app.studio.bridge = Some(BridgeStatus {
         dir: home.join(".claude/mcp-servers/workers"),
         installed: true,
@@ -320,9 +331,11 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     app.scroll[Page::Workers.index()] = 0.0;
     for (name, action) in [
         ("default-worker-picker", Action::DefaultWorker),
+        ("default-context-cap", Action::DefaultMaxContext),
         ("new-worker", Action::Worker(None)),
         ("worker-actions", Action::WorkerMenu("gateway-reviewer".into())),
         ("edit-worker", Action::Worker(Some("gateway-reviewer".into()))),
+        ("edit-codex-worker", Action::Worker(Some("gpt-6.2-sol".into()))),
         ("remove-worker", Action::DeleteWorker("gateway-reviewer".into())),
         ("worker-api-key", Action::AuthKey("deepseek".into())),
         ("worker-sign-in", Action::AuthTerminal("deepseek".into(), false)),

@@ -54,7 +54,7 @@ fn worker_context_summary(personal: bool, mode: ContextMode) -> &'static str {
     if personal {
         "Worker jobs: use the personal OpenCode context settings."
     } else if mode == ContextMode::None {
-        "Worker jobs: Magic Context and automatic compaction are off in the copied global config. Project settings can change both."
+        "Worker jobs: native compaction is forced on without Magic Context in the copied global config. Project settings can override it."
     } else {
         "Worker jobs: native compaction without Magic Context in the copied global config. Project settings can change both."
     }
@@ -181,6 +181,15 @@ impl App {
             v.w - 32.0,
         );
         v.y += 130.0 + extra;
+        v.heading("Worker context cap");
+        let cap_text = local::default_max_context(d.workers())
+            .map_or_else(|| "No default cap (workers use each model's full window).".into(), |n| format!("Default cap: {} tokens ({n}). Individual workers can override this on the Workers page.", local::format_context_tokens(n)));
+        let cap_y = v.y;
+        ui::card(v.p, &pal, Rect::new(v.x, cap_y, v.w, 60.0));
+        let btn_x = v.right_buttons(cap_y + 14.0, &[("Change cap", Kind::Secondary, Some(Action::DefaultMaxContext))]);
+        v.p.text(Face::Ui, 13.0, v.x + 16.0, cap_y + 22.0, "maxContext in workers.json", pal.text, btn_x - v.x - 28.0);
+        v.p.text(Face::Ui, 12.5, v.x + 16.0, cap_y + 43.0, &cap_text, pal.muted, btn_x - v.x - 28.0);
+        v.y += 76.0;
         self.runtime_buttons(v);
         if self.studio.restart_required {
             v.text("Restart required to load the saved plugin configuration.", Level::Warn);
@@ -708,7 +717,7 @@ mod cache_tests {
         let summary = worker_context_summary(false, ContextMode::Magic);
         assert!(summary.contains("native compaction without Magic Context in the copied global config"));
         assert!(summary.contains("Project settings can change both"));
-        assert!(worker_context_summary(false, ContextMode::None).contains("automatic compaction are off"));
+        assert!(worker_context_summary(false, ContextMode::None).contains("native compaction is forced on"));
         assert!(worker_context_summary(true, ContextMode::Magic).contains("personal OpenCode"));
     }
 

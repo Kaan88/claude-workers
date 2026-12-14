@@ -144,12 +144,24 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
     if !file.is_object() || file.get("workers").is_some_and(|list| !list.is_object()) {
         return Err("The workers file must contain an object of named workers.".into());
     }
+    if let Some(value) = file.get("maxContext").filter(|v| !v.is_null()) {
+        if value.as_u64().is_none() {
+            return Err("Max context must be a whole number of tokens (0 for no cap).".into());
+        }
+    }
     for (name, worker) in entries(&file["workers"]) {
         let error = |message: &str| format!("Worker \"{name}\": {message}");
         if !valid_worker_name(name) {
             return Err(error(
                 "use letters, numbers, dots, dashes or underscores for the name.",
             ));
+        }
+        if let Some(value) = worker.get("maxContext").filter(|v| !v.is_null()) {
+            if value.as_u64().is_none() {
+                return Err(error(
+                    "maxContext must be a whole number of tokens (0 for no cap).",
+                ));
+            }
         }
         let runs = WorkerRuns::of(worker)
             .ok_or_else(|| error("choose what runs it: Claude Code, the Codex CLI, the Antigravity CLI or an OpenCode agent."))?;
@@ -291,6 +303,7 @@ pub struct WorkerView<'a> {
     pub instructions: Option<&'a str>,
     pub read_only: bool,
     pub enabled: bool,
+    pub max_context: Option<u64>,
 }
 
 pub fn workers(file: &Value) -> Vec<WorkerView<'_>> {
@@ -305,8 +318,75 @@ pub fn workers(file: &Value) -> Vec<WorkerView<'_>> {
             instructions: w["instructions"].as_str(),
             read_only: w["readOnly"] == true,
             enabled: w["disabled"] != true,
+            max_context: worker_max_context(w),
         })
         .collect()
+}
+
+pub fn default_max_context(file: &Value) -> Option<u64> {
+    file.get("maxContext").and_then(Value::as_u64).filter(|n| *n > 0)
+}
+
+pub fn set_default_max_context(file: &mut Value, max_context: Option<u64>) {
+    set_path(
+        file,
+        &["maxContext"],
+        max_context.filter(|n| *n > 0).map(Value::from),
+    );
+}
+
+pub fn worker_max_context(worker: &Value) -> Option<u64> {
+    worker.get("maxContext").and_then(Value::as_u64)
+}
+
+pub fn effective_max_context(file: &Value, worker: &Value) -> Option<u64> {
+    match worker_max_context(worker) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => default_max_context(file),
+    }
+}
+
+/// Parses token counts such as "400000", "400k", "1m", or "0". Empty input returns Ok(None).
+pub fn parse_max_context_input(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let (digits, mult) = if let Some(d) = trimmed.strip_suffix(['k', 'K']) {
+        (d, 1_000u64)
+    } else if let Some(d) = trimmed.strip_suffix(['m', 'M']) {
+        (d, 1_000_000u64)
+    } else {
+        (trimmed, 1u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "Enter a whole number of tokens (e.g. 400000 or 400k), 0 for no cap, or leave blank."
+                .into(),
+        );
+    }
+    let n = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(mult))
+        .ok_or_else(|| "Max context token count is too large.".to_owned())?;
+    Ok(Some(n))
+}
+
+pub fn format_context_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        if tokens % 1_000_000 == 0 {
+            return format!("{}M", tokens / 1_000_000);
+        }
+        if tokens % 100_000 == 0 {
+            return format!("{:.1}M", tokens as f64 / 1_000_000.0);
+        }
+    }
+    if tokens >= 1_000 {
+        return format!("{}k", (tokens + 500) / 1_000);
+    }
+    tokens.to_string()
 }
 
 pub fn default_worker(file: &Value) -> Option<&str> {
