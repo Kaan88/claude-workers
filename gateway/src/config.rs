@@ -21,9 +21,9 @@ pub const MAX_KEYS: usize = 16;
 const MAX_CONFIG: u64 = 64 * 1024;
 
 pub const HELP: &str = "\
-model-gateway: the Claude Code CLI, and beside it OpenAI's Codex CLI, behind the OpenAI (chat
-completions, Responses, legacy completions) and the Anthropic Messages protocols, for any client
-or harness that speaks one of them.
+model-gateway: the Claude Code CLI, and beside it OpenAI's Codex CLI and Google's Antigravity CLI
+(`agy`), behind the OpenAI (chat completions, Responses, legacy completions) and the Anthropic
+Messages protocols, for any client or harness that speaks one of them.
 
 USAGE
     model-gateway [OPTIONS]                serve
@@ -159,6 +159,13 @@ directory, the conversation on standard input, and the same tool endpoint. Codex
 switch that takes every built-in tool away; README.md says what was checked, and with which
 version. Images its model generates come back in the answer.
 
+With --agy-model (and optional --agy <path>, default `agy`), a request for one of those models
+runs `agy --print= --output-format stream-json --input-format stream-json` instead: in the same
+empty directory with a per-run custom agent (`excludeDefaultComponents: true`, `tools: []`) and
+strict session `--settings` denying every built-in file, shell, URL and browser action, the
+conversation on standard input, and the same tool endpoint via `.agents/mcp_config.json`. See
+gateway/docs/gateway.md for what was verified and for Google's Terms of Service notes.
+
 ROUTES
     POST /v1/chat/completions   OpenAI chat completions (stream or whole, tools, usage, images,
                                 max_tokens, stop, response_format JSON)
@@ -239,6 +246,11 @@ OPTIONS
     --codex-model <id>          a model the Codex CLI serves (repeatable), for example
                                 gpt-6.2-sol: offered beside the others under exactly this id,
                                 and given to Codex as its model. Needs --codex
+    --agy <path>                the Antigravity CLI to run for the --agy-model models [default:
+                                agy when --agy-model is given; otherwise none]
+    --agy-model <family>        a model the Antigravity CLI serves (repeatable), for example
+                                gemini-4-neon or claude-sonnet-5-5: offered beside the others
+                                under exactly this id, and given to agy as its model
     --image-model <id>          default model for image generations [default: the first
                                 --codex-model]; must be one of the --codex-model ids
     --model <name>              also offer this model name (repeatable); the built-in names are
@@ -443,10 +455,15 @@ pub struct Config {
     pub claude: PathBuf,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
     pub codex: Option<PathBuf>,
-    /// Every model offered: the Claude CLI's, then the Codex CLI's.
+    /// The Antigravity CLI (`--agy`, default `agy` when `--agy-model` is given); without
+    /// `--agy-model` no model is served by Antigravity.
+    pub agy: Option<PathBuf>,
+    /// Every model offered: the Claude CLI's, then the Codex CLI's, then the Antigravity CLI's.
     pub models: Vec<String>,
     /// Of `models`: the ones the Codex CLI serves (`--codex-model`).
     pub codex_models: Vec<String>,
+    /// Of `models`: the ones the Antigravity CLI serves (`--agy-model`).
+    pub agy_models: Vec<String>,
     /// An override for the default Images API model (`--image-model`).
     pub image_model: Option<String>,
     /// Browser origins allowed by CORS (`*` for any); empty: no CORS headers at all.
@@ -467,9 +484,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// Whether a request for this model runs the Codex CLI (any other runs the Claude CLI).
+    /// Whether a request for this model runs the Codex CLI.
     pub fn is_codex(&self, model: &str) -> bool {
         self.codex.is_some() && self.codex_models.iter().any(|m| m == model)
+    }
+
+    /// Whether a request for this model runs the Antigravity CLI (`agy`).
+    pub fn is_agy(&self, model: &str) -> bool {
+        self.agy.is_some() && self.agy_models.iter().any(|m| m == model)
     }
 
     pub fn default_image_model(&self) -> Option<&str> {
@@ -733,8 +755,10 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut state_dir: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
     let mut codex: Option<PathBuf> = None;
+    let mut agy: Option<PathBuf> = None;
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
     let mut codex_models: Vec<String> = Vec::new();
+    let mut agy_models: Vec<String> = Vec::new();
     let mut image_model: Option<String> = None;
     let mut cors_origins: Vec<String> = Vec::new();
     let mut trusted_proxies: Vec<IpAddr> = Vec::new();
@@ -811,6 +835,17 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
                     codex_models.push(name);
                 }
             }
+            "--agy" => agy = Some(PathBuf::from(value("--agy")?)),
+            "--agy-model" => {
+                // It ends up on agy's command line as `--model <family>`: the same strict form.
+                let name = text(value("--agy-model")?, "--agy-model")?;
+                if !valid_model_name(&name) {
+                    return Err("an --agy-model name may hold letters, digits and . _ : - [ ] (at most 64)".into());
+                }
+                if !agy_models.contains(&name) {
+                    agy_models.push(name);
+                }
+            }
             "--image-model" => image_model = Some(text(value("--image-model")?, "--image-model")?),
             "--effort" => {
                 let level = text(value("--effort")?, "--effort")?;
@@ -835,13 +870,25 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         (Some(_), true) => return Err("--codex needs at least one --codex-model, a model for it to serve".into()),
         _ => {}
     }
+    match (&agy, agy_models.is_empty()) {
+        (None, false) => agy = Some(PathBuf::from("agy")),
+        (Some(_), true) => return Err("--agy needs at least one --agy-model, a model for it to serve".into()),
+        _ => {}
+    }
     if codex_models.iter().any(|m| models.contains(m)) {
         return Err("a --codex-model has the name of a model the Claude CLI serves".into());
+    }
+    if agy_models.iter().any(|m| models.contains(m)) {
+        return Err("an --agy-model has the name of a model the Claude CLI serves".into());
+    }
+    if agy_models.iter().any(|m| codex_models.contains(m)) {
+        return Err("an --agy-model has the name of a model the Codex CLI serves".into());
     }
     if image_model.as_ref().is_some_and(|m| !codex_models.contains(m)) {
         return Err("--image-model must name a model served by --codex-model".into());
     }
     models.extend(codex_models.iter().cloned());
+    models.extend(agy_models.iter().cloned());
 
     let mut key_from_env = false;
     let keys = match &key_file {
@@ -887,8 +934,10 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         key_from_env,
         claude,
         codex,
+        agy,
         models,
         codex_models,
+        agy_models,
         image_model,
         effort,
         limits,
@@ -1188,6 +1237,53 @@ mod tests {
             (&["--codex", "codex", "--codex-model", "a b"], "letters, digits"),
             (&["--codex", "codex", "--codex-model", "haiku"], "the Claude CLI serves"),
             (&["--codex", "codex", "--codex-model", "m1", "--model", "m1"], "the Claude CLI serves"),
+        ] {
+            let err = parse(args(bad), &no_env).unwrap_err();
+            assert!(err.contains(says), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn agy_models_are_offered_beside_the_others_and_validated() {
+        // Default `--agy` is `agy` when `--agy-model` is given.
+        let cfg = serve(&["--agy-model", "gemini-4-neon", "--agy-model", "gemini-4-neon"], &no_env);
+        assert_eq!(cfg.agy.as_deref(), Some(Path::new("agy")));
+        assert_eq!(cfg.agy_models, ["gemini-4-neon"]);
+        assert_eq!(cfg.models, ["default", "haiku", "sonnet", "opus", "fable", "gemini-4-neon"]);
+        assert!(cfg.is_agy("gemini-4-neon") && !cfg.is_agy("haiku") && !cfg.is_codex("gemini-4-neon"));
+
+        // Explicit `--agy` path alongside `--codex` and `--model`.
+        let cfg = serve(
+            &[
+                "--agy",
+                "/opt/agy",
+                "--agy-model",
+                "gemini-4-neon",
+                "--agy-model",
+                "claude-sonnet-5-5",
+                "--codex",
+                "/opt/codex",
+                "--codex-model",
+                "gpt-6.2-sol",
+                "--model",
+                "m1",
+            ],
+            &no_env,
+        );
+        assert_eq!(cfg.agy.as_deref(), Some(Path::new("/opt/agy")));
+        assert_eq!(cfg.agy_models, ["gemini-4-neon", "claude-sonnet-5-5"]);
+        assert!(cfg.is_agy("gemini-4-neon") && cfg.is_agy("claude-sonnet-5-5") && !cfg.is_agy("gpt-6.2-sol"));
+
+        let plain = serve(&[], &no_env);
+        assert!(plain.agy.is_none() && plain.agy_models.is_empty() && !plain.is_agy("gemini-4-neon"));
+
+        for (bad, says) in [
+            (&["--agy", "agy"][..], "at least one --agy-model"),
+            (&["--agy-model", "--dangerously-skip-permissions"], "letters, digits"),
+            (&["--agy-model", "a b"], "letters, digits"),
+            (&["--agy-model", "haiku"], "the Claude CLI serves"),
+            (&["--agy-model", "m1", "--model", "m1"], "the Claude CLI serves"),
+            (&["--codex", "codex", "--codex-model", "shared", "--agy-model", "shared"], "the Codex CLI serves"),
         ] {
             let err = parse(args(bad), &no_env).unwrap_err();
             assert!(err.contains(says), "{bad:?}: {err}");

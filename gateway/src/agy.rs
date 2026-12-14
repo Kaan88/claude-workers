@@ -1,0 +1,430 @@
+//! The third CLI: Google's Antigravity CLI (`agy --print= --output-format stream-json`),
+//! started as safely as it allows.
+//!
+//! What `cli` does for the Claude CLI and `codex` for the Codex CLI is done here for Antigravity:
+//! its arguments, its custom agent definition, its session settings, its scrubbed environment,
+//! and its stream-json lines turned into the [`CliEvent`]s the run actor already handles.
+//!
+//! Safety lockdown (verified with `agy 1.5.30` on Windows with `gemini-4-neon`):
+//! - A workspace custom agent (`.agents/agents/gateway.md`) with `excludeDefaultComponents: true`,
+//!   `tools: []`, `mainAgent: true`, `subagent: false`, and `commandExecutionPolicy: off`, selected
+//!   with `--agent gateway`. This strips every built-in file, shell, web, browser, subagent,
+//!   workflow, schedule, and swarm tool (leaving only `manage_task`, which inspects background
+//!   tasks of the current conversation) and puts the request's system prompt in the agent body.
+//! - A private session settings file (`--settings <path>`, never saved to disk) pinning
+//!   `agentMode: ""`, `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`,
+//!   `disableSlashCommands: true`, and `permissions.deny` rules for every action namespace
+//!   (`read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`,
+//!   `execute_url(*)`, `download_url(*)`, plus `mcp(*)` when no tools are offered). Without tools
+//!   `toolPermission` is `"strict"`; with tools it is `"request-review"` with `permissions.allow`
+//!   set to `["mcp(app/*)"]`.
+//! - `--disable-slash-commands` on the command line, and never `--dangerously-skip-permissions`.
+//! - When a request offers tools, `.agents/mcp_config.json` in the run's empty temporary working
+//!   directory points `mcpServers.app` at the gateway's loopback MCP endpoint with the run's
+//!   per-run bearer secret, `timeoutSeconds`, and `"eager": true` for every offered tool so tool
+//!   schemas are registered upfront without needing `read_file`.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::config::valid_model_name;
+use crate::secret::Secret;
+use crate::stream::{CliEvent, Usage};
+
+/// The name of the per-run workspace custom agent written into `<work>/.agents/agents/gateway.md`.
+pub const AGENT_NAME: &str = "gateway";
+
+/// The effort levels `agy --effort` accepts.
+pub const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+/// The permission action namespaces always denied in `--settings`.
+pub const ALWAYS_DENIED: [&str; 7] = [
+    "read_file(*)",
+    "write_file(*)",
+    "command(*)",
+    "unsandboxed(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+];
+
+/// Resolves `(model, effort)` for `agy --model` and `--effort`.
+///
+/// `agy` accepts a bare model family with `--effort` (e.g. `gemini-4-neon` + `medium`), and also
+/// accepts effort-suffixed model ids (e.g. `gemini-4-neon-high`), but passing a suffixed id with
+/// a different `--effort` is an error ("conflicts with --effort"). When `effort` is present and
+/// valid:
+/// - if `model` ends with `-<suffix>` matching one of [`EFFORTS`]:
+///   - same level: keep `model` and omit `--effort`;
+///   - different level: strip `-<suffix>` so `agy` receives `--model <family> --effort <level>`.
+/// - otherwise: pass `model` and `effort` through.
+pub fn resolve_model_effort<'a>(model: &'a str, effort: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+    let effort = effort.filter(|e| EFFORTS.contains(e));
+    let Some(level) = effort else {
+        return (model, None);
+    };
+    if let Some((base, suffix)) = model.rsplit_once('-') {
+        if !base.is_empty() && EFFORTS.contains(&suffix) {
+            return if suffix == level { (model, None) } else { (base, Some(level)) };
+        }
+    }
+    (model, Some(level))
+}
+
+/// `agy`'s command-line arguments. `settings` is the private JSON file written into the run's
+/// `cfg/` directory. Nothing of the request's conversation or system prompt reaches the command
+/// line.
+pub fn arguments(model: &str, effort: Option<&str>, settings: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--print=",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--agent",
+        AGENT_NAME,
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push("--settings".into());
+    args.push(settings.as_os_str().to_owned());
+    let (resolved_model, resolved_effort) = resolve_model_effort(model, effort);
+    if valid_model_name(resolved_model) {
+        args.push("--model".into());
+        args.push(resolved_model.into());
+    }
+    if let Some(level) = resolved_effort {
+        args.push("--effort".into());
+        args.push(level.into());
+    }
+    args
+}
+
+/// The custom agent Markdown written to `<work>/.agents/agents/gateway.md`.
+///
+/// `excludeDefaultComponents: true` with `tools: []` removes Antigravity's built-in tool
+/// declarations and default system prompt; the request's system prompt becomes the agent body.
+pub fn agent_markdown(system: &str) -> String {
+    let mut out = String::from(
+        "---\n\
+         name: gateway\n\
+         description: Model gateway\n\
+         excludeDefaultComponents: true\n\
+         mainAgent: true\n\
+         subagent: false\n\
+         tools: []\n\
+         commandExecutionPolicy: off\n\
+         ---\n",
+    );
+    if !system.is_empty() {
+        out.push_str(system);
+        if !system.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The session settings JSON passed via `--settings <file>`.
+pub fn settings_json(has_tools: bool) -> String {
+    let mut deny: Vec<&str> = ALWAYS_DENIED.to_vec();
+    let (tool_permission, allow): (&str, Vec<&str>) = if has_tools {
+        ("request-review", vec!["mcp(app/*)"])
+    } else {
+        deny.push("mcp(*)");
+        ("strict", Vec::new())
+    };
+    json!({
+        "agentMode": "",
+        "toolPermission": tool_permission,
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "disableSlashCommands": true,
+        "permissions": {
+            "allow": allow,
+            "ask": [],
+            "deny": deny,
+        },
+    })
+    .to_string()
+}
+
+/// The workspace MCP config written to `<work>/.agents/mcp_config.json` when a request offers
+/// tools. Every tool is marked `"eager": true` so `agy` declares its schema upfront instead of
+/// relying on lazy file-based schema loading (since `read_file(*)` is denied).
+pub fn mcp_config_json(
+    port: u16,
+    run_id: &str,
+    secret: &Secret,
+    tool_timeout: Duration,
+    cli_tool_names: &[&str],
+) -> String {
+    let mut tools = Map::new();
+    for name in cli_tool_names {
+        tools.insert((*name).to_string(), json!({"eager": true}));
+    }
+    let timeout_secs = tool_timeout.as_secs().max(1);
+    json!({
+        "mcpServers": {
+            "app": {
+                "serverUrl": format!("http://127.0.0.1:{port}/mcp/{run_id}"),
+                "headers": {
+                    "Authorization": format!("Bearer {}", secret.expose()),
+                },
+                "timeoutSeconds": timeout_secs,
+                "tools": tools,
+            }
+        }
+    })
+    .to_string()
+}
+
+/// One `--input-format stream-json` user message line for `agy`'s standard input.
+pub fn user_message_line(text: &str) -> String {
+    format!("{}\n", json!({"event": "user", "message": {"content": text}}))
+}
+
+/// `agy`'s scrubbed environment: the search path, home/profile and temp directories, and locale
+/// from [`crate::cli::PASSED_ON`], without `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or any API keys.
+pub fn child_env(source: &dyn Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
+    crate::cli::PASSED_ON
+        .iter()
+        .filter(|name| **name != "CLAUDE_CONFIG_DIR")
+        .filter_map(|name| source(name).map(|v| (OsString::from(name), v)))
+        .collect()
+}
+
+/// Reads `agy --output-format stream-json` output lines.
+#[derive(Debug, Default)]
+pub struct Translator {
+    started: bool,
+}
+
+impl Translator {
+    /// Turns one output line of `agy --output-format stream-json` into [`CliEvent`]s.
+    ///
+    /// Non-JSON lines (such as PowerShell startup warnings on Windows) are ignored.
+    /// `agy` reports `input_tokens` excluding `cache_read_tokens`, and `output_tokens` including
+    /// `thinking_tokens`, which matches [`Usage`].
+    pub fn line(&mut self, line: &str) -> Vec<CliEvent> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        match v.get("event").and_then(Value::as_str) {
+            Some("init") => {
+                if self.started {
+                    return Vec::new();
+                }
+                self.started = true;
+                vec![CliEvent::MessageStart { usage: Usage::default() }]
+            }
+            Some("step_update") => {
+                let step = &v["step_update"];
+                if step.get("step_type").and_then(Value::as_str) != Some("agent_response") {
+                    return Vec::new();
+                }
+                let Some(delta) = step.get("text_delta").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+                    return Vec::new();
+                };
+                let mut events = Vec::new();
+                if !self.started {
+                    self.started = true;
+                    events.push(CliEvent::MessageStart { usage: Usage::default() });
+                }
+                events.push(CliEvent::Text(delta.to_owned()));
+                events
+            }
+            Some("result") => {
+                let res = &v["result"];
+                let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "SUCCESS" {
+                    let error = res.get("error").and_then(Value::as_str).map(str::to_owned);
+                    return vec![CliEvent::Result { is_error: true, text: error }];
+                }
+                let n = |k: &str| res.get("usage").and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
+                let usage = Usage {
+                    input: n("input_tokens"),
+                    cache_read: n("cache_read_tokens"),
+                    output: n("output_tokens"),
+                    thinking: n("thinking_tokens"),
+                    ..Usage::default()
+                };
+                let response = res.get("response").and_then(Value::as_str).map(str::to_owned);
+                let mut events = Vec::new();
+                if !self.started {
+                    self.started = true;
+                    events.push(CliEvent::MessageStart { usage: Usage::default() });
+                }
+                events.push(CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage });
+                events.push(CliEvent::Result { is_error: false, text: response });
+                events
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn resolves_model_and_effort_without_suffix_conflict() {
+        assert_eq!(resolve_model_effort("gemini-4-neon", None), ("gemini-4-neon", None));
+        assert_eq!(resolve_model_effort("gemini-4-neon", Some("medium")), ("gemini-4-neon", Some("medium")));
+        assert_eq!(resolve_model_effort("gemini-4-neon", Some("bogus")), ("gemini-4-neon", None));
+        // Suffixed id with no effort: kept as given.
+        assert_eq!(resolve_model_effort("gemini-4-neon-high", None), ("gemini-4-neon-high", None));
+        // Suffixed id with same effort: omit redundant --effort.
+        assert_eq!(resolve_model_effort("gemini-4-neon-high", Some("high")), ("gemini-4-neon-high", None));
+        // Suffixed id with different effort: strip suffix so agy does not reject with conflict.
+        assert_eq!(resolve_model_effort("gemini-4-neon-high", Some("low")), ("gemini-4-neon", Some("low")));
+        assert_eq!(
+            resolve_model_effort("claude-sonnet-5-5-medium", Some("xhigh")),
+            ("claude-sonnet-5-5", Some("xhigh"))
+        );
+    }
+
+    #[test]
+    fn arguments_keep_every_safety_switch() {
+        let args = strings(arguments("gemini-4-neon", Some("medium"), Path::new("/tmp/x/cfg/agy-settings.json")));
+        assert_eq!(
+            args,
+            [
+                "--print=",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--agent",
+                "gateway",
+                "--settings",
+                "/tmp/x/cfg/agy-settings.json",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "medium",
+            ]
+        );
+        for never in ["--dangerously-skip-permissions", "--mode", "--add-dir", "--continue", "--conversation"] {
+            assert!(!args.iter().any(|a| a == never), "{never}");
+        }
+
+        // Bad model/effort never reach the command line.
+        let plain = strings(arguments("--dangerously-skip-permissions", Some("--bogus"), Path::new("s.json")));
+        assert!(!plain.iter().any(|a| a == "--model" || a == "--effort" || a.contains("danger") || a.contains("bogus")));
+    }
+
+    #[test]
+    fn settings_deny_every_builtin_action() {
+        let without_tools: Value = serde_json::from_str(&settings_json(false)).unwrap();
+        assert_eq!(without_tools["agentMode"], "");
+        assert_eq!(without_tools["toolPermission"], "strict");
+        assert_eq!(without_tools["allowNonWorkspaceAccess"], false);
+        assert_eq!(without_tools["enableTerminalSandbox"], true);
+        assert_eq!(without_tools["disableSlashCommands"], true);
+        assert_eq!(without_tools["permissions"]["allow"], json!([]));
+        let deny: Vec<&str> =
+            without_tools["permissions"]["deny"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for rule in ALWAYS_DENIED {
+            assert!(deny.contains(&rule), "{rule}");
+        }
+        assert!(deny.contains(&"mcp(*)"));
+
+        let with_tools: Value = serde_json::from_str(&settings_json(true)).unwrap();
+        assert_eq!(with_tools["toolPermission"], "request-review");
+        assert_eq!(with_tools["permissions"]["allow"], json!(["mcp(app/*)"]));
+        let deny: Vec<&str> =
+            with_tools["permissions"]["deny"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for rule in ALWAYS_DENIED {
+            assert!(deny.contains(&rule), "{rule}");
+        }
+        assert!(!deny.contains(&"mcp(*)"));
+    }
+
+    #[test]
+    fn agent_and_mcp_configs_are_well_formed() {
+        let md = agent_markdown("Be concise.");
+        assert!(md.contains("excludeDefaultComponents: true"));
+        assert!(md.contains("tools: []"));
+        assert!(md.contains("commandExecutionPolicy: off"));
+        assert!(md.ends_with("Be concise.\n"));
+
+        let cfg: Value = serde_json::from_str(&mcp_config_json(
+            4242,
+            "run1",
+            &Secret::new("s3cret".into()),
+            Duration::from_secs(1815),
+            &["get_weather", "search_mail"],
+        ))
+        .unwrap();
+        let app = &cfg["mcpServers"]["app"];
+        assert_eq!(app["serverUrl"], "http://127.0.0.1:4242/mcp/run1");
+        assert_eq!(app["headers"]["Authorization"], "Bearer s3cret");
+        assert_eq!(app["timeoutSeconds"], 1815);
+        assert_eq!(app["tools"]["get_weather"]["eager"], true);
+        assert_eq!(app["tools"]["search_mail"]["eager"], true);
+    }
+
+    #[test]
+    fn environment_is_scrubbed() {
+        let source = |name: &str| -> Option<OsString> {
+            match name {
+                "PATH"
+                | "HOME"
+                | "CLAUDE_CONFIG_DIR"
+                | "CODEX_HOME"
+                | "MODEL_GATEWAY_KEY"
+                | "ANTHROPIC_API_KEY"
+                | "OPENAI_API_KEY"
+                | "GEMINI_API_KEY"
+                | "CLAUDE_CODE_OAUTH_TOKEN"
+                | "AWS_SECRET_ACCESS_KEY" => Some(format!("val-{name}").into()),
+                _ => None,
+            }
+        };
+        let env = child_env(&source);
+        let names: Vec<String> = env.iter().map(|(k, _)| k.clone().into_string().unwrap()).collect();
+        assert_eq!(names, ["PATH", "HOME"]);
+    }
+
+    #[test]
+    fn translates_stream_json_and_ignores_powershell_warning() {
+        let lines = [
+            "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.",
+            r#"{"event":"init","conversation_id":"abc","init":{"model":"gemini-4-neon","permission_mode":"strict"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hel"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"lo!"}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hello!","usage":{"input_tokens":423,"output_tokens":110,"thinking_tokens":72,"cache_read_tokens":50,"total_tokens":533}}}"#,
+        ];
+        let mut t = Translator::default();
+        let events: Vec<CliEvent> = lines.iter().flat_map(|l| t.line(l)).collect();
+        let usage = Usage { input: 423, cache_read: 50, output: 110, thinking: 72, ..Usage::default() };
+        assert_eq!(
+            events,
+            [
+                CliEvent::MessageStart { usage: Usage::default() },
+                CliEvent::Text("Hel".into()),
+                CliEvent::Text("lo!".into()),
+                CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
+                CliEvent::Result { is_error: false, text: Some("Hello!".into()) },
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_error_result() {
+        let mut t = Translator::default();
+        let events = t.line(r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad model"}}"#);
+        assert_eq!(events, [CliEvent::Result { is_error: true, text: Some("bad model".into()) }]);
+    }
+}

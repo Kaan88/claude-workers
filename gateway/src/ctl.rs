@@ -369,6 +369,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          claude        {}\n\
          login         {credential}\n\
          codex         {}\n\
+         agy           {}\n\
          models        {}\n\
          effort        {}\n\
          cors          {}\n\
@@ -390,6 +391,14 @@ pub fn check_text(c: &crate::config::Config) -> String {
                 c.codex_models.join(", ")
             ),
             None => "none (no --codex): no Codex model is offered".to_string(),
+        },
+        match &c.agy {
+            Some(agy) => format!(
+                "{} for {} (its own login, `agy login` as this user)",
+                agy.display(),
+                c.agy_models.join(", ")
+            ),
+            None => "none (no --agy-model): no Antigravity model is offered".to_string(),
         },
         c.models.join(", "),
         c.effort.as_deref().unwrap_or("the CLI's default"),
@@ -478,6 +487,11 @@ pub fn status_text(v: &Value) -> String {
         let models: Vec<&str> =
             v["config"]["codex_models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         out += &format!("codex: {codex} serves {}\n", models.join(", "));
+    }
+    if let Some(agy) = v.pointer("/config/agy").and_then(Value::as_str) {
+        let models: Vec<&str> =
+            v["config"]["agy_models"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        out += &format!("agy: {agy} serves {}\n", models.join(", "));
     }
     for run in v["runs"].as_array().into_iter().flatten() {
         let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();

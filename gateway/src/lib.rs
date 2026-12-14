@@ -13,6 +13,7 @@
 
 pub mod access;
 pub mod admin;
+pub mod agy;
 pub mod anthropic;
 pub mod auth;
 pub mod cli;

@@ -27,6 +27,7 @@ use tokio::process::{Child, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
+use crate::agy;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
 use crate::codex_rollout;
@@ -141,6 +142,9 @@ pub const CLI_ENDED: &str = "the Claude CLI ended without an answer";
 /// The same two for a run of the Codex CLI.
 pub const CODEX_ERROR: &str = "the Codex CLI reported an error";
 pub const CODEX_ENDED: &str = "the Codex CLI ended without an answer";
+/// The same two for a run of the Antigravity CLI (`agy`).
+pub const AGY_ERROR: &str = "the Antigravity CLI reported an error";
+pub const AGY_ENDED: &str = "the Antigravity CLI ended without an answer";
 pub const IMAGE_CONTENT_POLICY: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
 pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
@@ -160,7 +164,7 @@ pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claud
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the gateway, not a limit the answer ran into.
 pub fn retryable(message: &str) -> bool {
-    [CLI_ERROR, CLI_ENDED, CODEX_ERROR, CODEX_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
+    [CLI_ERROR, CLI_ENDED, CODEX_ERROR, CODEX_ENDED, AGY_ERROR, AGY_ENDED, SHUTTING_DOWN, INTERNAL].contains(&message)
 }
 
 /// Which CLI runs a model.
@@ -168,13 +172,17 @@ pub fn retryable(message: &str) -> bool {
 pub enum Backend {
     Claude,
     Codex,
+    Agy,
 }
 
 impl Backend {
-    /// The CLI that serves `model`: Codex for the `--codex-model` ids, Claude for the rest.
+    /// The CLI that serves `model`: Codex for `--codex-model`, Antigravity for `--agy-model`,
+    /// Claude for the rest.
     pub fn of(config: &Config, model: &str) -> Backend {
         if config.is_codex(model) {
             Backend::Codex
+        } else if config.is_agy(model) {
+            Backend::Agy
         } else {
             Backend::Claude
         }
@@ -185,6 +193,7 @@ impl Backend {
         match self {
             Backend::Claude => CLI_ERROR,
             Backend::Codex => CODEX_ERROR,
+            Backend::Agy => AGY_ERROR,
         }
     }
 
@@ -193,6 +202,7 @@ impl Backend {
         match self {
             Backend::Claude => CLI_ENDED,
             Backend::Codex => CODEX_ENDED,
+            Backend::Agy => AGY_ENDED,
         }
     }
 }
@@ -759,6 +769,21 @@ pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink:
     handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
 }
 
+/// Writes a private file (mode 600 on Unix, never overwriting an existing file).
+fn write_private_at(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    Ok(())
+}
+
 /// Codex's model catalog as a run gets it (see [`codex::locked_catalog`]): what `codex debug
 /// models` prints, asked with the run's own environment in its empty directory, then locked.
 /// Asked anew for each run, so a catalog Codex updated is never missed. Err: why there is none,
@@ -905,8 +930,8 @@ pub(crate) async fn start(
     } else {
         Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
-    let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex) {
-        (Backend::Codex, Some(codex_path)) => {
+    let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
+        (Backend::Codex, Some(codex_path), _) => {
             // Codex takes images as files: each goes into the run's private directory, and only
             // its path, which says nothing of the request, is an argument.
             let (dir, text, files) = if prompt.images() > 0 {
@@ -963,6 +988,37 @@ pub(crate) async fn start(
                 command.env(codex::SECRET_ENV, secret.expose());
             }
             (command, text, dir, private_home)
+        }
+        (Backend::Agy, _, Some(agy_path)) => {
+            let has_tools = !req.tools.is_empty();
+            let agents_dir = dir.work.join(".agents").join("agents");
+            std::fs::create_dir_all(&agents_dir).map_err(|_| StartError::Internal)?;
+            write_private_at(&agents_dir.join("gateway.md"), agy::agent_markdown(&system).as_bytes())
+                .map_err(|_| StartError::Internal)?;
+            if has_tools {
+                let tool_names: Vec<std::borrow::Cow<'_, str>> =
+                    req.tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
+                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).collect();
+                let mcp_json = agy::mcp_config_json(
+                    state.mcp_port,
+                    &run_id,
+                    &secret,
+                    cli::mcp_tool_timeout(limits.followup_timeout),
+                    &refs,
+                );
+                write_private_at(&dir.work.join(".agents").join("mcp_config.json"), mcp_json.as_bytes())
+                    .map_err(|_| StartError::Internal)?;
+            }
+            let settings_path = dir
+                .write_private("agy-settings.json", agy::settings_json(has_tools).as_bytes())
+                .map_err(|_| StartError::Internal)?;
+            let mut command = tokio::process::Command::new(agy_path);
+            command
+                .args(agy::arguments(&req.model, effort, &settings_path))
+                .env_clear()
+                .envs(state.agy_env.iter().cloned());
+            let input = agy::user_message_line(&prompt.text());
+            (command, input, dir, None)
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
@@ -1091,6 +1147,7 @@ pub(crate) async fn start(
         refused: false,
         no_answer: None,
         codex: (backend == Backend::Codex).then(codex::Translator::default),
+        agy: (backend == Backend::Agy).then(agy::Translator::default),
         private_codex_home,
         image_work: image,
         gathered: Vec::new(),
@@ -1276,6 +1333,8 @@ struct Actor {
     no_answer: Option<stream::Refused>,
     /// A run of the Codex CLI: the reader of its output.
     codex: Option<codex::Translator>,
+    /// A run of the Antigravity CLI (`agy`): the reader of its output.
+    agy: Option<agy::Translator>,
     private_codex_home: Option<std::path::PathBuf>,
     /// Covers generated data and any blocking work even if the response goes away.
     image_work: Option<Arc<image_work::Lease>>,
@@ -1395,9 +1454,12 @@ impl Actor {
     }
 
     async fn on_line(&mut self, line: &str) -> Option<End> {
-        let events = match self.codex.as_mut() {
-            Some(codex) => codex.line(line),
-            None => vec![stream::parse_line(line)],
+        let events = if let Some(codex) = self.codex.as_mut() {
+            codex.line(line)
+        } else if let Some(agy) = self.agy.as_mut() {
+            agy.line(line)
+        } else {
+            vec![stream::parse_line(line)]
         };
         for event in events {
             if let Some(end) = self.on_event(event).await {
@@ -1410,6 +1472,8 @@ impl Actor {
     fn backend(&self) -> Backend {
         if self.codex.is_some() {
             Backend::Codex
+        } else if self.agy.is_some() {
+            Backend::Agy
         } else {
             Backend::Claude
         }
@@ -1438,6 +1502,14 @@ impl Actor {
                     return None;
                 }
                 let text = if self.streamed { format!("\n\n{text}") } else { text };
+                self.streamed = true;
+                return self.on_text(&text).await;
+            }
+            CliEvent::Text(text) if self.agy.is_some() => {
+                if self.sink.is_none() {
+                    self.unsent.push_str(&text);
+                    return None;
+                }
                 self.streamed = true;
                 return self.on_text(&text).await;
             }
@@ -1700,9 +1772,9 @@ impl Actor {
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
-        // Codex names a turn's usage once, at its end: a response that ends with tool calls
+        // Codex and agy name a turn's usage once, at its end: a response that ends with tool calls
         // has none, and the turn's last response carries all of it.
-        let usage = if self.codex.is_some() { Usage::default() } else { self.take_usage() };
+        let usage = if self.codex.is_some() || self.agy.is_some() { Usage::default() } else { self.take_usage() };
         self.turn_chars = 0;
         let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
         self.sink = None;
@@ -1762,11 +1834,13 @@ impl Actor {
         self.gather_until.get_or_insert(Instant::now() + GATHER);
     }
 
-    /// Codex only, when a follow-up was attached: its output has no start of a model turn to
-    /// tell the new response of, and what it wrote while the turn was parked is the response's
+    /// Codex and agy, when a follow-up was attached: their output has no start of a model turn to
+    /// tell the new response of, and what was written while the turn was parked is the response's
     /// first text.
     async fn after_follow(&mut self) -> Option<End> {
-        self.codex.as_ref()?;
+        if self.codex.is_none() && self.agy.is_none() {
+            return None;
+        }
         self.announced = true;
         if !self.emit(Event::Started(Usage::default())).await {
             return Some(End::ClientGone);

@@ -23,6 +23,13 @@ name = "fake-codex"
 path = "src/bin/fake_codex.rs"
 test = false
 
+# The same for the Antigravity CLI (`agy`): it speaks `agy --print= --output-format stream-json`
+# and makes Antigravity's MCP calls from `.agents/mcp_config.json`.
+[[bin]]
+name = "fake-agy"
+path = "src/bin/fake_agy.rs"
+test = false
+
 # The same for the ssh client that `--remote` starts: it runs the far side's command on this machine.
 [[bin]]
 name = "fake-ssh"
