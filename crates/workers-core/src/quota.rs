@@ -1,35 +1,45 @@
 use crate::{
+    lock::{write_private_atomic, LockError, WorkerFileLock},
     paths::{registered_mcp_command, LocalPaths},
     workers::WorkerRuns,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    env, fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    env, fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct WorkerQuotas(BTreeMap<String, PlanReading>);
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanReading {
     read_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     group_name: Option<String>,
     windows: Vec<QuotaWindow>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct QuotaWindow {
-    name: String,
-    remaining: f64,
-    resets_at: f64,
-    rejected: bool,
-    reset_label: String,
+pub struct QuotaWindow {
+    pub name: String,
+    pub remaining: f64,
+    pub resets_at: f64,
+    pub rejected: bool,
+    pub reset_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaEntry {
+    pub plan: String,
+    pub group_name: Option<String>,
+    pub windows: Vec<QuotaWindow>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,10 +163,326 @@ impl WorkerQuotas {
         })
     }
 
+    pub fn has_recent_antigravity_quota(&self, now_ms: u64, max_age_ms: u64) -> bool {
+        self.0.iter().any(|(plan, reading)| {
+            plan.starts_with("antigravity/")
+                && reading.read_at <= now_ms
+                && now_ms - reading.read_at < max_age_ms
+        })
+    }
+
     fn label_at(&self, runs: WorkerRuns, model: Option<&str>, now: f64) -> Option<String> {
         let tight = self.tightest_at(runs, model, now)?;
         Some(quota_text(&tight, false))
     }
+}
+
+/// Ports `quota.mjs:antigravityQuota`.
+pub fn parse_antigravity_quota(data: &Value) -> Vec<QuotaEntry> {
+    let Some(groups) = data
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        let name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let prefix = buckets
+            .iter()
+            .filter_map(|b| b.get("id").and_then(Value::as_str))
+            .find_map(|id| {
+                let (head, tail) = id.rsplit_once('-')?;
+                (!head.is_empty() && !tail.is_empty()).then_some(head.to_string())
+            });
+        let key = prefix.unwrap_or_else(|| slugify_group(name));
+        if key.is_empty() {
+            continue;
+        }
+        let mut windows = Vec::new();
+        for bucket in buckets {
+            if !bucket.is_object() {
+                continue;
+            }
+            let suffix = bucket
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.rsplit('-').next())
+                .unwrap_or("");
+            let raw_win = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or(suffix);
+            let win_name = match raw_win {
+                "weekly" => "weekly",
+                "5h" => "5-hour",
+                "daily" => "daily",
+                "hourly" => "hourly",
+                _ => "plan",
+            };
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let Some(reset_str) = bucket.get("reset_time").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(resets_at) = parse_iso8601_secs(reset_str) else {
+                continue;
+            };
+            if let Some(w) = make_window(win_name, remaining, resets_at, false) {
+                windows.push(w);
+            }
+        }
+        let stripped = strip_trailing_models(name);
+        let group_name = if stripped.is_empty() {
+            key.clone()
+        } else {
+            stripped
+        };
+        if !windows.is_empty() {
+            out.push(QuotaEntry {
+                plan: format!("antigravity/{key}"),
+                group_name: Some(group_name),
+                windows,
+            });
+        }
+    }
+    out
+}
+
+/// Records normalized quota entries into `quota.json` under `WorkerFileLock` + atomic write.
+/// Matches `quota.mjs:quotaStore.record`.
+pub fn record_quotas(file: &Path, entries: &[QuotaEntry]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let read_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let lock = WorkerFileLock::acquire_as(file, "bridge quota", Duration::from_secs(5))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    lock.commit::<(), LockError>(|| {
+        let mut readings = WorkerQuotas::read(file.to_path_buf());
+        let mut changed = false;
+        for entry in entries {
+            if readings
+                .0
+                .get(&entry.plan)
+                .is_some_and(|existing| existing.read_at > read_at)
+            {
+                continue;
+            }
+            readings.0.insert(
+                entry.plan.clone(),
+                PlanReading {
+                    read_at,
+                    group_name: entry.group_name.clone(),
+                    windows: entry.windows.clone(),
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            let mut bytes = serde_json::to_vec(&readings).map_err(|e| LockError::Io(e.into()))?;
+            bytes.push(b'\n');
+            write_private_atomic(file, &bytes).map_err(LockError::Io)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| io::Error::other(e.to_string()))
+}
+
+fn make_window(name: &str, remaining: f64, resets_at: f64, rejected: bool) -> Option<QuotaWindow> {
+    if !resets_at.is_finite()
+        || !(resets_at * 1000.0).is_finite()
+        || (resets_at * 1000.0).abs() > 8.64e15
+        || (!rejected && !remaining.is_finite())
+    {
+        return None;
+    }
+    let reset_label = format_reset_label(name, resets_at);
+    Some(QuotaWindow {
+        name: name.to_string(),
+        remaining: if rejected {
+            0.0
+        } else {
+            remaining.clamp(0.0, 1.0)
+        },
+        resets_at,
+        rejected,
+        reset_label,
+    })
+}
+
+fn slugify_group(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for c in name.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_trailing_models(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("models") {
+        let prefix = &trimmed[..trimmed.len() - 6];
+        if prefix.ends_with(char::is_whitespace) {
+            return prefix.trim_end().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_iso8601_secs(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    if s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let sep = *s.as_bytes().get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    if s.as_bytes().get(13) != Some(&b':') || s.as_bytes().get(16) != Some(&b':') {
+        return None;
+    }
+    let min: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut frac = 0.0f64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let digits = &after_dot[..digits_len.min(9)];
+            let val: f64 = digits.parse().ok()?;
+            frac = val / 10f64.powi(digits.len() as i32);
+            rest = &after_dot[digits_len..];
+        }
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.starts_with('+') || rest.starts_with('-') {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let tz = &rest[1..];
+        let (tzh, tzm) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if tz.len() == 4 {
+            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+        } else {
+            return None;
+        };
+        sign * (tzh * 3600 + tzm * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let total =
+        days * 86_400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64) - tz_offset_secs;
+    Some((total as f64) + frac)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn format_reset_label(name: &str, resets_at_secs: f64) -> String {
+    let (month, day, hour, minute) = local_mdhm(resets_at_secs as i64);
+    if name == "5-hour" || name == "hourly" {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let m_str = MONTHS
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("Jan");
+        format!("{m_str} {day}")
+    }
+}
+
+#[cfg(windows)]
+fn local_mdhm(epoch_secs: i64) -> (u16, u16, u16, u16) {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    const EPOCH_DIFF: i128 = 116_444_736_000_000_000;
+    let ticks = (EPOCH_DIFF + (epoch_secs as i128) * 10_000_000).max(0) as u64;
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xffff_ffff) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Valid stack-allocated pointers.
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        {
+            return (local.wMonth, local.wDay, local.wHour, local.wMinute);
+        }
+    }
+    utc_mdhm(epoch_secs)
+}
+
+#[cfg(not(windows))]
+fn local_mdhm(epoch_secs: i64) -> (u16, u16, u16, u16) {
+    utc_mdhm(epoch_secs)
+}
+
+fn utc_mdhm(epoch_secs: i64) -> (u16, u16, u16, u16) {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400) as u16;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    (m, d, secs_of_day / 3600, (secs_of_day % 3600) / 60)
 }
 
 /// Match the bridge's Windows state directory, including a registration-level
@@ -277,5 +603,44 @@ mod tests {
             quotas.label_at(WorkerRuns::Claude, None, 10.0).as_deref(),
             Some("Claude weekly limit 54% left, resets Dec 21")
         );
+    }
+
+    #[test]
+    fn antigravity_quota_parses_prefixes_slugs_and_records_atomically() {
+        let data = serde_json::json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Other Models",
+                            "buckets": [{ "id": "some-group-daily", "window": "daily", "remaining_fraction": 0.5, "reset_time": "2099-12-20T22:14:19Z" }]
+                        },
+                        {
+                            "name": "  Claude and GPT models  ",
+                            "buckets": [{ "window": "hourly", "remaining_fraction": 0.5, "reset_time": "2099-12-20T22:14:19Z" }]
+                        }
+                    ]
+                }
+            }
+        });
+        let entries = parse_antigravity_quota(&data);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].plan, "antigravity/some-group");
+        assert_eq!(entries[0].windows[0].name, "daily");
+        assert_eq!(entries[1].plan, "antigravity/claude-and-gpt-models");
+        assert_eq!(entries[1].group_name.as_deref(), Some("Claude and GPT"));
+        assert_eq!(entries[1].windows[0].name, "hourly");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.json");
+        record_quotas(&file, &entries).unwrap();
+        let loaded = WorkerQuotas::read(file);
+        let tight = loaded
+            .tightest(WorkerRuns::Antigravity, Some("claude-sonnet-5-5"))
+            .unwrap();
+        assert_eq!(tight.group_name.as_deref(), Some("Claude and GPT"));
+        assert!(loaded
+            .tightest(WorkerRuns::Antigravity, Some("gemini-4-neon"))
+            .is_none());
     }
 }
