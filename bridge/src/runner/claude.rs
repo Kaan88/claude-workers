@@ -1082,7 +1082,9 @@ pub async fn run_claude(
 
             res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                 match res {
-                    Ok(0) => {
+                    // A cancelled read_until may already have appended the last
+                    // unterminated frame. Zero means no *new* bytes this time.
+                    Ok(0) if stdout_buf.is_empty() => {
                         stdout_done = true;
                     }
                     Ok(_) => {
@@ -1104,7 +1106,10 @@ pub async fn run_claude(
 
                         let trimmed = line_no_nl.trim();
                         let parsed: Option<Value> = if trimmed.starts_with('{') {
-                            serde_json::from_str(trimmed).ok()
+                            match workers_core::json_compat::parse_node_json_value(trimmed) {
+                                Ok(event)=>Some(event),
+                                Err(e)=>break Some(("failed",format!("Invalid Claude stream event: {e}"))),
+                            }
                         } else {
                             None
                         };
@@ -1201,9 +1206,7 @@ pub async fn run_claude(
                             }
                         }
                     }
-                    Err(_) => {
-                        stdout_done = true;
-                    }
+                    Err(e) => break Some(("failed",format!("Could not read worker stdout: {e}"))),
                 }
             }
 
@@ -1457,6 +1460,10 @@ pub async fn run_claude(
 
     if !acc.claude_error.is_empty() {
         acc.errors.push(acc.claude_error.clone());
+    }
+    if !has_result && exit_code == 0 {
+        acc.errors
+            .push("Claude Code closed without a final result.".into());
     }
     if pending.iter().any(|id| id != &initial_uuid) {
         acc.errors.push(

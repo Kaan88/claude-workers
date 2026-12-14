@@ -192,10 +192,12 @@ async fn main() {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let msg: Value = match serde_json::from_str(trimmed) {
+                    let msg: Value = match workers_core::json_compat::parse_node_json_value(trimmed)
+                    {
                         Ok(v) => v,
                         Err(e) => {
                             eprintln!("bad message: {e}");
+                            let _ = reader_tx.send(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}).to_string());
                             continue;
                         }
                     };

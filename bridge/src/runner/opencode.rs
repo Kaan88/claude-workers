@@ -219,14 +219,14 @@ fn effective_max_stream_line_bytes() -> usize {
 }
 
 /// Returns true when a stdout line looks like a JSON protocol object (starts with `{` followed
-/// by optional whitespace and `"` or `}`), distinguishing potentially meaningful protocol events
+/// by optional whitespace and `"`, `}` or EOF), distinguishing potentially meaningful protocol events
 /// from incidental plain-text CLI diagnostics.
 fn looks_like_json_protocol_event(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix('{') else {
         return false;
     };
     let rest = rest.trim_start();
-    rest.starts_with('"') || rest.starts_with('}')
+    rest.is_empty() || rest.starts_with('"') || rest.starts_with('}')
 }
 
 /// Reads a single `\n`-terminated line into `out`, retaining at most `max_bytes` bytes
@@ -3578,6 +3578,8 @@ mod tests {
             r#"{ "type": "text", truncated"#
         ));
         assert!(looks_like_json_protocol_event("{}"));
+        assert!(looks_like_json_protocol_event("{"));
+        assert!(looks_like_json_protocol_event("{  "));
         assert!(!looks_like_json_protocol_event("INFO: starting up"));
         assert!(!looks_like_json_protocol_event("{debug: not json}"));
     }

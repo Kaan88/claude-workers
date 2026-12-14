@@ -2173,7 +2173,15 @@ async fn process_codex_stdout_line(ctx: &mut CodexStdoutCtx<'_>, stdout_buf: &mu
 
     let trimmed = line_no_nl.trim();
     let parsed: Option<Value> = if trimmed.starts_with('{') {
-        crate::state::parse_node_json(trimmed).ok()
+        match workers_core::json_compat::parse_node_json_value(trimmed) {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                ctx.acc
+                    .errors
+                    .push(format!("Invalid Codex stream event: {e}"));
+                None
+            }
+        }
     } else {
         None
     };

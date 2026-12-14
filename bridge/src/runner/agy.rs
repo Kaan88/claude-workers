@@ -951,7 +951,9 @@ pub async fn run_agy(
             // Read stdout line-by-line (preserving raw bytes in log)
             res = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                 match res {
-                    Ok(0) => {
+                    // A cancelled read_until may already have appended the last
+                    // unterminated frame. Zero means no *new* bytes this time.
+                    Ok(0) if stdout_buf.is_empty() => {
                         stdout_done = true;
                     }
                     Ok(_) => {
@@ -974,7 +976,11 @@ pub async fn run_agy(
 
                         let trimmed = raw_line.trim();
                         if trimmed.starts_with('{') {
-                            if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+                            let event=match workers_core::json_compat::parse_node_json_value(trimmed) {
+                                Ok(event)=>event,
+                                Err(e)=>break Some(("failed",format!("Invalid Antigravity stream event: {e}"))),
+                            };
+                            {
                                 let ev_name = event.get("event").and_then(Value::as_str).unwrap_or("");
                                 let body = event.get(ev_name).unwrap_or(&event);
                                 let conv = body
@@ -1170,9 +1176,7 @@ pub async fn run_agy(
                             }
                         }
                     }
-                    Err(_) => {
-                        stdout_done = true;
-                    }
+                    Err(e) => break Some(("failed",format!("Could not read worker stdout: {e}"))),
                 }
             }
 
