@@ -3,6 +3,9 @@ use std::io;
 /// Compares two process birth stamps, allowing approximate (`~`) Windows ticks
 /// to match exact ticks when they agree to 10-tick (1 microsecond) precision.
 pub fn same_birth(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
     fn coarse(stamp: &str) -> Option<u64> {
         stamp
             .trim_start_matches('~')
@@ -21,9 +24,11 @@ pub fn matches(pid: u32, expected_birth: &str) -> io::Result<bool> {
     if pid == 0 || expected_birth.is_empty() {
         return Ok(false);
     }
-    match process_birth(pid)? {
-        Some(actual) => Ok(same_birth(&actual, expected_birth)),
-        None => Ok(false),
+    match process_birth(pid) {
+        Ok(Some(actual)) => Ok(same_birth(&actual, expected_birth)),
+        Ok(None) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -422,4 +427,318 @@ pub fn process_birth(pid: u32) -> io::Result<Option<String>> {
         return Err(io::Error::other("Cannot verify process creation time"));
     }
     Ok(Some(stamp.trim().into()))
+}
+
+/// Checks whether `pid` owns the loopback TCP socket on `127.0.0.1:port`.
+/// When `peer_port` is `None`, checks for a LISTEN socket (`0.0.0.0:0` remote).
+/// When `peer_port` is `Some(pp)`, checks for an ESTABLISHED connection to `127.0.0.1:pp`.
+/// Matches `process-identity.mjs:ownsPort`.
+#[cfg(windows)]
+pub fn owns_port(pid: u32, port: u16, peer_port: Option<u16>) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+            TCP_TABLE_OWNER_PID_ALL,
+        },
+        Networking::WinSock::AF_INET,
+    };
+    if pid == 0 || port == 0 {
+        return false;
+    }
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut size: u32 = 0;
+    // SAFETY: Querying required buffer size with null pointer.
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+        return false;
+    }
+    // Add headroom in case the table grows between calls.
+    let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
+    let mut buf_size = buf.len() as u32;
+    // SAFETY: `buf` is at least `buf_size` bytes long; retry once if table grew.
+    let mut rc = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut buf_size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if rc == ERROR_INSUFFICIENT_BUFFER {
+        buf.resize((buf_size as usize).saturating_add(4096), 0);
+        buf_size = buf.len() as u32;
+        rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut buf_size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+    }
+    if rc != NO_ERROR || buf.len() < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
+        return false;
+    }
+    // SAFETY: `GetExtendedTcpTable` wrote a valid `MIB_TCPTABLE_OWNER_PID` header followed by `dwNumEntries` rows.
+    let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    let count = unsafe { (*table_ptr).dwNumEntries as usize };
+    let header_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let max_rows = (buf.len().saturating_sub(header_offset)) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let n = count.min(max_rows);
+    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCPROW_OWNER_PID>() };
+    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, n) };
+
+    for row in rows {
+        if row.dwOwningPid != pid {
+            continue;
+        }
+        if row.dwLocalAddr != loopback {
+            continue;
+        }
+        let local_port = u16::from_be(row.dwLocalPort as u16);
+        if local_port != port {
+            continue;
+        }
+        let remote_port = u16::from_be(row.dwRemotePort as u16);
+        match peer_port {
+            Some(pp) => {
+                if row.dwRemoteAddr == loopback && remote_port == pp {
+                    return true;
+                }
+            }
+            None => {
+                if row.dwRemoteAddr == 0 && remote_port == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn owns_port(pid: u32, port: u16, peer_port: Option<u16>) -> bool {
+    if pid == 0 || port == 0 {
+        return false;
+    }
+    let addr = |p: u16| format!("0100007F:{p:04X}");
+    let target_local = addr(port);
+    let target_peer = peer_port.map(addr);
+    let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let inode = tcp.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 10 || cols[1] != target_local {
+            return None;
+        }
+        let ok = match &target_peer {
+            Some(tp) => cols[3] == "01" && cols[2] == tp,
+            None => cols[3] == "0A",
+        };
+        ok.then_some(cols[9])
+    });
+    let Some(inode) = inode else {
+        return false;
+    };
+    let needle = format!("socket:[{inode}]");
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        std::fs::read_link(e.path())
+            .ok()
+            .is_some_and(|t| t.to_string_lossy() == needle)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn owns_port(pid: u32, port: u16, peer_port: Option<u16>) -> bool {
+    if pid == 0 || port == 0 {
+        return false;
+    }
+    let state = if peer_port.is_some() {
+        "ESTABLISHED"
+    } else {
+        "LISTEN"
+    };
+    let Ok(output) = std::process::Command::new("lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &format!("-iTCP@127.0.0.1:{port}"),
+            &format!("-sTCP:{state}"),
+            "-Fn",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let needle = match peer_port {
+        Some(pp) => format!("n127.0.0.1:{port}->127.0.0.1:{pp}"),
+        None => format!("n127.0.0.1:{port}"),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|l| l == needle)
+}
+
+/// Returns the command line of `pid`, or `None` if unreadable.
+/// Only used for rare legacy 3.4.0 bridge/service checks.
+#[cfg(windows)]
+pub fn command_line(pid: u32) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if pid == 0 {
+        return None;
+    }
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .unwrap_or_else(|_| r"C:\Windows".into());
+    let ps = std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let output = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub fn command_line(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|s| s.replace('\0', " "))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn command_line(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Checks whether `pid` is a live 3.4.0 Node bridge (`server.mjs` or `bridge-auth.mjs`).
+/// Matches `process-identity.mjs:legacyBridge`.
+pub fn legacy_bridge(pid: u32) -> bool {
+    if process_birth(pid).ok().flatten().is_none() {
+        return false;
+    }
+    let Some(cmd) = command_line(pid) else {
+        return false;
+    };
+    for name in ["server.mjs", "bridge-auth.mjs"] {
+        let mut start = 0;
+        while let Some(idx) = cmd[start..].find(name) {
+            let pos = start + idx;
+            let before_ok = pos == 0
+                || matches!(
+                    cmd.as_bytes()[pos - 1],
+                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+                );
+            let after = pos + name.len();
+            let after_ok = after == cmd.len()
+                || matches!(
+                    cmd.as_bytes()[after],
+                    b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                );
+            if before_ok && after_ok {
+                return true;
+            }
+            start = pos + 1;
+        }
+    }
+    false
+}
+
+/// Checks whether `pid` is an unsupervised 3.4.0 `opencode serve --service` listener on `port`.
+/// Matches `process-identity.mjs:legacyWorker`.
+pub fn legacy_worker(pid: u32, port: u16) -> bool {
+    if !owns_port(pid, port, None) {
+        return false;
+    }
+    let Some(cmd) = command_line(pid) else {
+        return false;
+    };
+    let clean = cmd.replace('"', "");
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    if tokens.len() < 7 {
+        return false;
+    }
+    let tail = &tokens[tokens.len() - 6..];
+    tail[0] == "serve"
+        && tail[1] == "--service"
+        && tail[2] == "--hostname"
+        && tail[3] == "127.0.0.1"
+        && tail[4] == "--port"
+        && tail[5] == port.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn owns_port_detects_listener_and_established_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        assert!(owns_port(me, port, None));
+        assert!(!owns_port(me.wrapping_add(999_999), port, None));
+
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        assert!(owns_port(me, port, Some(client_port)));
+        assert!(!owns_port(me, port, Some(client_port.wrapping_add(1))));
+    }
+
+    #[test]
+    fn same_birth_matches_approximate_ticks() {
+        assert!(same_birth("639313328597334684", "~639313328597334680"));
+        assert!(same_birth("~10", "19"));
+        assert!(!same_birth("~10", "20"));
+        assert!(!same_birth("11", "12"));
+        assert!(!same_birth("", ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn matches_system_pid_returns_false_not_error() {
+        assert_eq!(matches(4, "1").unwrap(), false);
+    }
 }

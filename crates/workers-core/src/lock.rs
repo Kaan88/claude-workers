@@ -363,6 +363,54 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     StagedFile::new(path, "tmp", bytes)?.replace(path, true)
 }
 
+/// Atomically writes `bytes` to `path` via a `.tmp` sibling and retries `rename`
+/// on transient Windows sharing violations (`EPERM`/`EACCES`/`EBUSY`/ERROR_SHARING_VIOLATION).
+/// Matches `job-service.mjs:atomicText`.
+pub fn atomic_write_retry(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(parent(path))?;
+    let seq = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let now = since_epoch(SystemTime::now()).as_nanos();
+    let mut tmp_name = path
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_os_string();
+    tmp_name.push(format!(".{}-{now}-{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    for n in 0u64.. {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33 | 16));
+                if !retryable || n >= 80 {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis((2 + n).min(25)));
+            }
+        }
+    }
+    unreachable!()
+}
+
 #[cfg(not(windows))]
 pub fn private_create(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
