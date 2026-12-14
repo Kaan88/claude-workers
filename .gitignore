@@ -2,6 +2,8 @@
 node_modules/
 
 /desktop/target/
+/crates/workers-core/target/
+/crates/workers-core/Cargo.lock
 /dist/
 .claude-workers-setup.lock
 .claude-workers-setup-*/
