@@ -11,6 +11,11 @@ const claudeWindows = new Map([
   ["seven_day_sonnet", "Sonnet weekly"], ["seven_day_opus", "Opus weekly"],
   ["overage", "overage"],
 ]);
+const agyWindows = new Map([["weekly", "weekly"], ["5h", "5-hour"], ["daily", "daily"], ["hourly", "hourly"]]);
+const agyPlanSlugs = new Map([
+  ["antigravity/gemini", "antigravity/gemini-models"],
+  ["antigravity/3p", "antigravity/claude-and-gpt-models"],
+]);
 const clamp = number => Math.min(1, Math.max(0, number));
 
 function window(name, remaining, resetsAt, rejected = false) {
@@ -58,14 +63,27 @@ export function claudeQuota(frame) {
 
 export function antigravityQuota(data) {
   const groups = data?.command?.data?.groups;
-  if (!Array.isArray(groups)) return null;
-  const windows = groups.flatMap(group => Array.isArray(group?.buckets) ? group.buckets : []).map(bucket => {
-    if (!bucket) return null;
-    const name = bucket.window === "weekly" || bucket.id === "gemini-weekly" ? "weekly"
-      : bucket.window === "daily" ? "daily" : bucket.window === "hourly" ? "hourly" : "plan";
-    return window(name, bucket.remaining_fraction, Date.parse(bucket.reset_time) / 1000);
-  }).filter(Boolean);
-  return windows.length ? { plan: "antigravity", windows } : null;
+  if (!Array.isArray(groups)) return [];
+  return groups.flatMap(group => {
+    if (!Array.isArray(group?.buckets)) return [];
+    const name = typeof group.name === "string" ? group.name.trim() : "";
+    const prefix = group.buckets.map(bucket => bucket?.id)
+      .find(id => typeof id === "string" && /^.+-[^-]+$/.test(id))?.replace(/-[^-]+$/, "");
+    const key = prefix || name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (!key) return [];
+    const windows = group.buckets.filter(Boolean).map(bucket => {
+      const suffix = typeof bucket.id === "string" ? bucket.id.split("-").at(-1) : "";
+      const windowName = agyWindows.get(bucket.window ?? suffix) || "plan";
+      return window(windowName, bucket.remaining_fraction, Date.parse(bucket.reset_time) / 1000);
+    }).filter(Boolean);
+    const groupName = name.replace(/\s+models$/i, "") || key;
+    return windows.length ? [{ plan: "antigravity/" + key, groupName, windows }] : [];
+  });
+}
+
+export function quotaPlan(runner, model) {
+  if (runner !== "antigravity") return runner;
+  return !model || model.startsWith("gemini-") ? "antigravity/gemini" : "antigravity/3p";
 }
 
 export function readQuota(file) {
@@ -83,15 +101,19 @@ export function quotaStore(file) {
   return {
     read: () => readQuota(file),
     flushed: () => writes,
-    record(reading) {
-      if (!reading) return writes;
-      const { plan, windows } = reading;
+    record(value) {
+      const entries = Array.isArray(value) ? value : value ? [value] : [];
+      if (!entries.length) return writes;
       const readAt = Date.now();
       writes = writes.then(() => lockWorkers(file, commit => commit(() => {
         const readings = readQuota(file);
-        if (readings[plan]?.readAt > readAt) return;
-        readings[plan] = { readAt, windows };
-        atomic(file, readings);
+        let changed = false;
+        for (const { plan, ...reading } of entries) {
+          if (readings[plan]?.readAt > readAt) continue;
+          readings[plan] = { readAt, ...reading };
+          changed = true;
+        }
+        if (changed) atomic(file, readings);
       }), "bridge quota")).catch(() => {
         // A transient state-file failure must leave worker execution available.
       });
@@ -100,21 +122,24 @@ export function quotaStore(file) {
   };
 }
 
-export function tightestQuota(readings, runner, now = Date.now()) {
+export function tightestQuota(readings, runner, model, now = Date.now()) {
   if (!Object.hasOwn(names, runner)) return null;
-  const latest = Object.entries(readings)
-    .filter(([plan, reading]) => (plan === runner || plan.startsWith(runner + "/")) && Number.isFinite(reading?.readAt))
-    .sort(([, a], [, b]) => b.readAt - a.readAt)[0];
-  const [plan, reading] = latest || [];
+  const exact = quotaPlan(runner, model);
+  const matches = runner === "antigravity"
+    ? plan => plan === exact || plan === agyPlanSlugs.get(exact)
+    : plan => plan === runner || plan.startsWith(runner + "/");
+  const [plan, reading] = Object.entries(readings)
+    .filter(([plan, reading]) => matches(plan) && Number.isFinite(reading?.readAt))
+    .sort(([, a], [, b]) => b.readAt - a.readAt)[0] || [];
   if (!Array.isArray(reading?.windows)) return null;
   const tightest = reading.windows.filter(entry => Number.isFinite(entry?.remaining) &&
     Number.isFinite(entry.resetsAt) && entry.resetsAt * 1000 > now)
     .sort((a, b) => Number(b.rejected) - Number(a.rejected) || a.remaining - b.remaining)[0];
-  return tightest && { ...tightest, plan, runner };
+  return tightest && { ...tightest, plan, runner, groupName: reading.groupName };
 }
 
 export function quotaText(entry, showPlan = false) {
-  const tier = showPlan && entry.plan.split("/")[1];
+  const tier = entry.runner === "antigravity" ? entry.groupName : showPlan && entry.plan.split("/")[1];
   const percent = Number((entry.remaining * 100).toFixed(2));
   return names[entry.runner] + (tier ? " " + tier : "") + " " + entry.name + " limit " + percent + "% left, resets " + entry.resetLabel;
 }

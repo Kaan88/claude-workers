@@ -110,13 +110,13 @@ test("list, add, default and remove preserve caller-owned data and serialize con
 
 test("Antigravity add, list and read-only test use the selected worker", async () => {
   const p = profile();
-  await p.cli("add", "agy-review", "--runs", "antigravity", "--model", "gemini-4-hydrogen-high", "--effort", "none",
+  await p.cli("add", "agy-review", "--runs", "antigravity", "--model", "gemini-4-hydrogen", "--effort", "low",
     "--agent", "reviewer", "--instructions", "Be brief.", "--network", "--read-only");
   assert.deepEqual(p.read().workers["agy-review"], {
-    runs: "antigravity", model: "gemini-4-hydrogen-high", effort: "none", agent: "reviewer",
+    runs: "antigravity", model: "gemini-4-hydrogen", effort: "low", agent: "reviewer",
     instructions: "Be brief.", network: true, readOnly: true,
   });
-  assert.match(await p.cli("list"), /agy-review.*Antigravity CLI.*gemini-4-hydrogen-high/);
+  assert.match(await p.cli("list"), /agy-review.*Antigravity CLI.*gemini-4-hydrogen/);
   assert.match(await p.cli("test", "agy-review"), /uses Antigravity plan quota\.[\s\S]*answered PONG/);
   await assert.rejects(p.cli("add", "bad", "--runs", "antigravity", "--effort", "ultra"), { stderr: /Invalid effort/ });
   await assert.rejects(p.cli("add", "bad", "--runs", "antigravity", "--agent=--auto"), { stderr: /Invalid agent/ });

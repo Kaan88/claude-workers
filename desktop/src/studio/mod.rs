@@ -879,10 +879,11 @@ impl App {
                 self.close_studio_dialog();
             }
             PickTarget::Field(n) => {
+                let changed = self.input(n) != choice.value;
                 self.set_field_text(FieldId::Studio(n), &choice.value);
                 self.local_field_edited(FieldId::Studio(n));
                 self.model_form_choice(n, &choice.value);
-                self.worker_form_choice(n);
+                self.worker_form_choice(n, changed);
                 self.agent_form_choice(n);
                 self.route_form_choice(n, &choice.value);
             }
@@ -1016,6 +1017,7 @@ impl App {
     pub fn local_field_edited(&mut self, id: FieldId) {
         if let FieldId::Studio(n) = id {
             self.agent_field_edited(n);
+            self.worker_field_edited(n);
         }
         if matches!(id, FieldId::Studio(n) if n >= FIRST_FORM_FIELD) {
             if let Some(form) = &mut self.studio.form {
