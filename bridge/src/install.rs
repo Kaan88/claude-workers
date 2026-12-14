@@ -5,8 +5,6 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use workers_core::{
     jsonc::{decode_jsonc, patch_jsonc},
@@ -102,11 +100,9 @@ struct InstallEnv {
     path_var: OsString,
     persistent_path: Option<OsString>,
     opencode_exe: Option<String>,
-    claude_exe: Option<String>,
     workers_home: Option<PathBuf>,
     workers_file: Option<PathBuf>,
     opencode_gui_config: Option<PathBuf>,
-    stamp: String,
 }
 
 impl InstallEnv {
@@ -121,11 +117,9 @@ impl InstallEnv {
             path_var: env::var_os("PATH").unwrap_or_default(),
             persistent_path: env::var_os("WORKERS_SETUP_PERSISTENT_PATH"),
             opencode_exe: var_str("OPENCODE_EXE"),
-            claude_exe: var_str("CLAUDE_EXE"),
             workers_home: var_path("WORKERS_HOME"),
             workers_file: var_path("WORKERS_FILE"),
             opencode_gui_config: var_path("OPENCODE_GUI_CONFIG"),
-            stamp: timestamp_stamp(),
         }
     }
 
@@ -171,14 +165,6 @@ impl InstallEnv {
     }
 }
 
-fn timestamp_stamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!("{secs}-{}", std::process::id())
-}
-
 fn strip_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -216,34 +202,6 @@ fn claude_json_of(dir: &Path, standard: &Path) -> PathBuf {
     } else {
         dir.join(".claude.json")
     }
-}
-
-fn read_json_object(file: &Path) -> Option<Value> {
-    let text = fs::read_to_string(file).ok()?;
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    val.is_object().then_some(val)
-}
-
-fn account_folders(standard: &Path, workers_files: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = vec![standard.to_path_buf()];
-    for file in workers_files {
-        let Some(doc) = read_json_object(file) else {
-            continue;
-        };
-        let Some(listed) = doc.get("claudeAccounts").and_then(Value::as_array) else {
-            continue;
-        };
-        for item in listed {
-            if let Some(dir) = item.as_str().filter(|s| !s.is_empty()) {
-                let candidate = PathBuf::from(dir);
-                if !out.iter().any(|existing| same_path(existing, &candidate)) {
-                    out.push(candidate);
-                }
-            }
-        }
-    }
-    out
 }
 
 fn opencode_in_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -336,247 +294,371 @@ fn opencode_env(ctx: &InstallEnv) -> (Option<PathBuf>, BTreeMap<String, String>)
     (opencode, env_map)
 }
 
-fn backup_and_replace(file: &Path, text: &str, stamp: &str, backup: bool) -> Result<(), String> {
-    if backup && file.exists() {
-        let mut bak_name = file.as_os_str().to_os_string();
-        bak_name.push(format!(".bak-{stamp}"));
-        fs::copy(file, PathBuf::from(bak_name))
-            .map_err(|e| format!("Could not back up {}: {e}", file.display()))?;
+use workers_core::lock::{StagedFile, WorkerFileLock};
+
+fn source(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
     }
-    let mut tmp_name = file.as_os_str().to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, file).is_ok() {
-        return Ok(());
-    }
-    let _ = fs::remove_file(&tmp);
-    fs::write(file, text).map_err(|e| format!("Could not write {}: {e}", file.display()))
 }
 
-enum RegisterOutcome {
-    Missing,
-    Unchanged,
-    Updated { backed_up: bool },
-    Error(String),
+fn object(file: &Path, text: Option<&str>) -> Result<Value, String> {
+    let doc: Value = serde_json::from_str(text.unwrap_or("{}").trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", file.display()))?;
+    if !doc.is_object() {
+        return Err(format!("Expected an object in {}", file.display()));
+    }
+    Ok(doc)
 }
 
-fn register_file(
-    file: &Path,
-    exe_str: &str,
-    server_env: &BTreeMap<String, String>,
-    stamp: &str,
-    is_desktop: bool,
-) -> RegisterOutcome {
-    let fresh = is_desktop && !file.exists() && file.parent().is_some_and(Path::is_dir);
-    if !fresh && !file.exists() {
-        return RegisterOutcome::Missing;
+struct Edit {
+    file: PathBuf,
+    before: Option<String>,
+    after: String,
+    staged: Option<StagedFile>,
+}
+
+impl Edit {
+    fn prepare(file: &Path, before: Option<String>, after: String) -> Result<Self, String> {
+        let staged = if before.as_deref() == Some(&after) {
+            None
+        } else {
+            Some(
+                StagedFile::new(file, "install", after.as_bytes())
+                    .map_err(|e| format!("Cannot stage {}: {e}", file.display()))?,
+            )
+        };
+        Ok(Self {
+            file: file.into(),
+            before,
+            after,
+            staged,
+        })
     }
-    let text = if fresh {
-        "{}\n".to_string()
+
+    fn matches(&self) -> Result<bool, String> {
+        Ok(source(&self.file)? == self.before)
+    }
+
+    fn publish(&mut self, backup: bool) -> Result<bool, String> {
+        let Some(staged) = self.staged.take() else {
+            return self.matches();
+        };
+        // Save the very bytes used to derive this edit. Never overwrite an existing backup.
+        let bak = if let (true, Some(text)) = (backup, &self.before) {
+            Some(
+                StagedFile::new(&self.file, "bak", text.as_bytes())
+                    .map_err(|e| format!("Cannot back up {}: {e}", self.file.display()))?,
+            )
+        } else {
+            None
+        };
+        if !self.matches()? {
+            return Ok(false);
+        }
+        staged
+            .replace(&self.file, self.before.is_some())
+            .map_err(|e| format!("Cannot replace {}: {e}", self.file.display()))?;
+        if let Some(bak) = bak {
+            println!("ok    Backup {}", bak.keep().display())
+        }
+        Ok(true)
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        if self.before.as_ref() == Some(&self.after) {
+            return Ok(());
+        }
+        if source(&self.file)?.as_ref() != Some(&self.after) {
+            return Err(format!(
+                "{} changed again; inspect the backup before retrying",
+                self.file.display()
+            ));
+        }
+        match &self.before {
+            Some(text) => StagedFile::new(&self.file, "restore", text.as_bytes())
+                .and_then(|s| s.replace(&self.file, true)),
+            None => fs::remove_file(&self.file),
+        }
+        .map_err(|e| format!("Cannot restore {}: {e}", self.file.display()))
+    }
+}
+
+fn backup_and_replace(file: &Path, before: &str, after: &str, backup: bool) -> Result<(), String> {
+    if Edit::prepare(file, Some(before.into()), after.into())?.publish(backup)? {
+        Ok(())
     } else {
-        match fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => return RegisterOutcome::Error(e.to_string()),
-        }
-    };
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut doc: Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(e) => return RegisterOutcome::Error(e.to_string()),
-    };
-    let Some(root) = doc.as_object_mut() else {
-        return RegisterOutcome::Error("not a JSON object".into());
-    };
-    let before = serde_json::to_string(root).unwrap_or_default();
-
-    if !root.get("mcpServers").is_some_and(Value::is_object) {
-        root.insert("mcpServers".into(), Value::Object(Map::new()));
+        Err(format!("{} changed during setup", file.display()))
     }
-    let servers = root
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .expect("mcpServers object");
-
-    let cur = servers.get(SERVER_NAME).and_then(Value::as_object).cloned();
-    let mut next_env = Map::new();
-    if let Some(existing_env) = cur
-        .as_ref()
-        .and_then(|c| c.get("env"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in existing_env {
-            next_env.insert(k.clone(), v.clone());
-        }
-    }
-    for (k, v) in server_env {
-        next_env.insert(k.clone(), Value::String(v.clone()));
-    }
-
-    let mut entry = Map::new();
-    if !is_desktop {
-        entry.insert("type".into(), Value::String("stdio".into()));
-    }
-    if let Some(existing) = cur {
-        for (k, v) in existing {
-            entry.insert(k, v);
-        }
-    }
-    entry.insert("command".into(), Value::String(exe_str.to_string()));
-    entry.insert("args".into(), Value::Array(Vec::new()));
-    entry.insert("env".into(), Value::Object(next_env));
-
-    servers.insert(SERVER_NAME.into(), Value::Object(entry));
-
-    let after = serde_json::to_string(root).unwrap_or_default();
-    if !fresh && before == after {
-        return RegisterOutcome::Unchanged;
-    }
-
-    let mut rendered = match serde_json::to_string_pretty(&doc) {
-        Ok(s) => s,
-        Err(e) => return RegisterOutcome::Error(e.to_string()),
-    };
-    if fresh || text.ends_with('\n') {
-        rendered.push('\n');
-    }
-    if let Err(e) = backup_and_replace(file, &rendered, stamp, !fresh) {
-        return RegisterOutcome::Error(e);
-    }
-    RegisterOutcome::Updated { backed_up: !fresh }
 }
 
-fn is_workers_bridge_entry(entry: &Value) -> bool {
-    let Some(obj) = entry.as_object() else {
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    entries: BTreeMap<PathBuf, Value>,
+}
+
+fn legacy(entry: &Value, exe: &Path) -> bool {
+    let Some(command) = entry.get("command").and_then(Value::as_str) else {
         return false;
     };
-    if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-        if Path::new(cmd).file_name().is_some_and(|f| {
-            let name = f.to_string_lossy();
-            name.eq_ignore_ascii_case("workers-bridge")
-                || name.eq_ignore_ascii_case("workers-bridge.exe")
-        }) {
-            return true;
-        }
-    }
-    if let Some(args) = obj.get("args").and_then(Value::as_array) {
-        if args.iter().filter_map(Value::as_str).any(|a| {
-            Path::new(a)
-                .file_name()
-                .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("server.mjs"))
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-enum UninstallOutcome {
-    Missing,
-    Unchanged,
-    SkippedOther,
-    Removed,
-    Error(String),
-}
-
-fn uninstall_file(file: &Path, stamp: &str) -> UninstallOutcome {
-    if !file.exists() {
-        return UninstallOutcome::Missing;
-    }
-    let text = match fs::read_to_string(file) {
-        Ok(s) => s,
-        Err(e) => return UninstallOutcome::Error(e.to_string()),
-    };
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut doc: Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(e) => return UninstallOutcome::Error(e.to_string()),
-    };
-    let Some(servers) = doc
-        .as_object_mut()
-        .and_then(|root| root.get_mut("mcpServers"))
-        .and_then(Value::as_object_mut)
+    let Some([arg]) = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
     else {
-        return UninstallOutcome::Unchanged;
+        return false;
     };
-    let Some(entry) = servers.get(SERVER_NAME) else {
-        return UninstallOutcome::Unchanged;
+    let Some(script) = arg.as_str().map(Path::new) else {
+        return false;
     };
-    if !is_workers_bridge_entry(entry) {
-        return UninstallOutcome::SkippedOther;
+    let node = Path::new(command);
+    if !node
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("node") || s.eq_ignore_ascii_case("node.exe"))
+        || (!node.is_absolute() && node.components().count() != 1)
+        || !script.is_absolute()
+        || script
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || entry.get("type").is_some_and(|t| t != "stdio")
+        || entry.get("url").is_some()
+    {
+        return false;
     }
-    servers.shift_remove(SERVER_NAME);
-
-    let mut rendered = match serde_json::to_string_pretty(&doc) {
-        Ok(s) => s,
-        Err(e) => return UninstallOutcome::Error(e.to_string()),
-    };
-    if text.ends_with('\n') {
-        rendered.push('\n');
-    }
-    if let Err(e) = backup_and_replace(file, &rendered, stamp, true) {
-        return UninstallOutcome::Error(e);
-    }
-    UninstallOutcome::Removed
+    let dev = script
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .is_some_and(|p| same_path(script, &p.join("mcp-servers/workers/server.mjs")));
+    dev || exe.parent().is_some_and(|dir| {
+        dir.file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("bridge"))
+            && same_path(script, &dir.join("server.mjs"))
+    })
 }
 
-fn find_claude_cli(ctx: &InstallEnv) -> Option<PathBuf> {
-    if let Some(ref explicit) = ctx.claude_exe {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
+fn add_path(paths: &mut Vec<PathBuf>, path: PathBuf) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("Expected absolute path: {}", path.display()));
+    }
+    if !paths.iter().any(|p| same_path(p, &path)) {
+        if paths.len() >= 1024 {
+            return Err("Too many linked Claude accounts or workers files".into());
+        }
+        paths.push(path);
+    }
+    Ok(())
+}
+
+fn discover(ctx: &InstallEnv) -> Result<Vec<PathBuf>, String> {
+    let standard = ctx.standard_claude_dir();
+    let mut targets = vec![claude_json_of(&standard, &standard)];
+    if let Some(d) = ctx.desktop_config() {
+        if d.parent()
+            .unwrap()
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            add_path(&mut targets, d)?;
         }
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd", "claude.bat"]
-    } else {
-        &["claude"]
-    };
-    let mut dirs: Vec<PathBuf> = env::split_paths(&ctx.path_var).collect();
-    dirs.push(ctx.home.join(".local").join("bin"));
-    dirs.push(ctx.home.join(".claude").join("local"));
-    for dir in dirs {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    let mut files = Vec::new();
+    add_path(&mut files, ctx.workers_file())?;
+    let (mut i, mut j) = (0, 0);
+    while i < targets.len() || j < files.len() {
+        while i < targets.len() {
+            let target = &targets[i];
+            i += 1;
+            let doc = object(target, source(target)?.as_deref())?;
+            if let Some(vars) = doc
+                .get("mcpServers")
+                .and_then(|m| m.get(SERVER_NAME))
+                .and_then(|s| s.get("env"))
+            {
+                let setting = |key: &str| {
+                    vars.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                };
+                if let Some(f) = setting("WORKERS_FILE")
+                    .or_else(|| setting("WORKERS_HOME").map(|d| d.join("workers.json")))
+                {
+                    add_path(&mut files, f)?
+                }
+            }
+        }
+        while j < files.len() {
+            let file = &files[j];
+            j += 1;
+            let doc = object(file, source(file)?.as_deref())?;
+            if let Some(accounts) = doc.get("claudeAccounts") {
+                let invalid = || format!("Invalid claudeAccounts in {}", file.display());
+                for account in accounts.as_array().ok_or_else(invalid)? {
+                    let dir = Path::new(account.as_str().ok_or_else(invalid)?);
+                    if !dir.is_absolute() || (!same_path(dir, &standard) && !dir.is_dir()) {
+                        return Err(format!(
+                            "Invalid Claude account folder in {}: {}",
+                            file.display(),
+                            dir.display()
+                        ));
+                    }
+                    add_path(&mut targets, claude_json_of(dir, &standard))?;
+                }
             }
         }
     }
-    None
+    Ok(targets)
 }
 
-fn run_claude_mcp_add(
-    ctx: &InstallEnv,
-    exe_str: &str,
-    server_env: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    let claude = find_claude_cli(ctx).ok_or_else(|| "Claude Code CLI not found".to_string())?;
-    let mut args = vec![
-        "mcp".to_string(),
-        "add".to_string(),
-        "--scope".to_string(),
-        "user".to_string(),
-    ];
-    for (k, v) in server_env {
-        args.push("-e".to_string());
-        args.push(format!("{k}={v}"));
-    }
-    args.push(SERVER_NAME.to_string());
-    args.push("--".to_string());
-    args.push(exe_str.to_string());
+struct Registration<'a> {
+    exe: &'a Path,
+    vars: &'a BTreeMap<String, String>,
+}
 
-    let status = Command::new(&claude)
-        .args(&args)
-        .status()
-        .map_err(|e| format!("Failed to run {}: {e}", claude.display()))?;
-    if status.success() {
-        Ok(())
+fn plan(
+    ctx: &InstallEnv,
+    receipt_file: &Path,
+    install: Option<&Registration>,
+) -> Result<Vec<Edit>, String> {
+    let original = source(receipt_file)?;
+    let mut receipt: Receipt = match original.as_deref() {
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| format!("Invalid receipt {}: {e}", receipt_file.display()))?,
+        None if install.is_none() => return Ok(vec![]),
+        None => Receipt::default(),
+    };
+    let targets = if install.is_some() {
+        discover(ctx)?
     } else {
-        Err(format!(
-            "Claude Code CLI exited with status {}",
-            status.code().unwrap_or(1)
-        ))
+        receipt.entries.keys().cloned().collect()
+    };
+    let mut edits = vec![];
+    for file in targets {
+        if !file.is_absolute() || same_path(&file, receipt_file) {
+            return Err(format!("Invalid registration target {}", file.display()));
+        }
+        let before = source(&file)?;
+        let mut doc = object(&file, before.as_deref())?;
+        let servers = doc
+            .as_object_mut()
+            .unwrap()
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| format!("Invalid mcpServers in {}", file.display()))?;
+        let current = servers.get(SERVER_NAME);
+        let previous = receipt
+            .entries
+            .keys()
+            .find(|p| same_path(p, &file))
+            .cloned()
+            .and_then(|key| receipt.entries.remove(&key));
+        let owned = current.is_some() && current == previous.as_ref();
+        if let Some(reg) = install {
+            if current.is_some_and(|v| !owned && !legacy(v, reg.exe)) {
+                return Err(format!(
+                    "Conflicting or modified workers registration in {}. Left unchanged.",
+                    file.display()
+                ));
+            }
+            let mut entry = current.cloned().unwrap_or_else(|| json!({}));
+            if !ctx.desktop_config().is_some_and(|d| same_path(&d, &file)) {
+                entry["type"] = json!("stdio");
+            }
+            entry["command"] = json!(reg.exe);
+            entry["args"] = json!([]);
+            let env = entry
+                .as_object_mut()
+                .unwrap()
+                .entry("env")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| format!("Invalid workers env in {}", file.display()))?;
+            for (k, v) in reg.vars {
+                env.entry(k).or_insert_with(|| json!(v));
+            }
+            receipt.entries.insert(file.clone(), entry.clone());
+            if current == Some(&entry) {
+                edits.push(Edit::prepare(&file, before.clone(), before.unwrap())?);
+                continue;
+            }
+            servers.insert(SERVER_NAME.into(), entry);
+        } else if owned {
+            servers.shift_remove(SERVER_NAME);
+        } else {
+            println!("skip  {} no longer has the recorded entry", file.display());
+            continue;
+        }
+        let mut text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        if before.as_ref().is_none_or(|s| s.ends_with('\n')) {
+            text.push('\n');
+        }
+        edits.push(Edit::prepare(&file, before, text)?);
     }
+    edits.push(Edit::prepare(
+        receipt_file,
+        original,
+        serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?,
+    )?);
+    Ok(edits)
+}
+
+// All documents, including the private ownership receipt, are staged before the first
+// replacement. Undo only our own unchanged writes on failure, then re-plan on conflict.
+fn commit_edits(edits: &mut [Edit]) -> Result<bool, String> {
+    let mut published = 0;
+    let result = (|| {
+        let count = edits.len();
+        for edit in edits.iter_mut() {
+            if !edit.publish(published + 1 < count)? {
+                return Ok(false);
+            }
+            published += 1;
+        }
+        for edit in edits.iter() {
+            if source(&edit.file)?.as_ref() != Some(&edit.after) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    if result != Ok(true) {
+        let errors: Vec<_> = edits[..published]
+            .iter()
+            .rev()
+            .filter_map(|e| e.restore().err())
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+    }
+    result
+}
+
+fn registrations(ctx: &InstallEnv, install: Option<Registration>) -> Result<(), String> {
+    let receipt = ctx
+        .home
+        .join(".config/claude-workers/bridge-registration.json");
+    if install.is_none() && !receipt.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    fs::create_dir_all(receipt.parent().unwrap()).map_err(|e| e.to_string())?;
+    let _lock = WorkerFileLock::acquire(&receipt).map_err(|e| e.to_string())?;
+    for _ in 0..3 {
+        let mut edits = plan(ctx, &receipt, install.as_ref())?;
+        if commit_edits(&mut edits)? {
+            for edit in edits.iter().filter(|e| e.file != receipt) {
+                println!("ok    Verified {}", edit.file.display())
+            }
+            return Ok(());
+        }
+    }
+    Err("Claude configuration changed repeatedly. Close Claude Code and Desktop and retry.".into())
 }
 
 fn configure_claude_settings(ctx: &InstallEnv) -> Result<bool, String> {
@@ -615,7 +697,7 @@ fn configure_claude_settings(ctx: &InstallEnv) -> Result<bool, String> {
         s.push('\n');
         s
     });
-    backup_and_replace(&settings, &next, &ctx.stamp, existed)?;
+    backup_and_replace(&settings, &text, &next, existed)?;
     Ok(true)
 }
 
@@ -700,36 +782,8 @@ fn configure_opencode_agent(ctx: &InstallEnv) -> Result<bool, String> {
         s.push('\n');
         s
     });
-    backup_and_replace(&oc_config, &next, &ctx.stamp, existed)?;
+    backup_and_replace(&oc_config, &text, &next, existed)?;
     Ok(true)
-}
-
-fn collect_workers_files(ctx: &InstallEnv) -> Vec<PathBuf> {
-    let mut files = vec![ctx.workers_file()];
-    let standard = ctx.standard_claude_dir();
-    let mut candidates = vec![claude_json_of(&standard, &standard)];
-    if let Some(desktop) = ctx.desktop_config() {
-        candidates.push(desktop);
-    }
-    for cfg_file in candidates {
-        let Some(doc) = read_json_object(&cfg_file) else {
-            continue;
-        };
-        if let Some(wf) = doc
-            .get("mcpServers")
-            .and_then(|m| m.get(SERVER_NAME))
-            .and_then(|s| s.get("env"))
-            .and_then(|e| e.get("WORKERS_FILE"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let p = PathBuf::from(wf);
-            if !files.iter().any(|existing| same_path(existing, &p)) {
-                files.push(p);
-            }
-        }
-    }
-    files
 }
 
 fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String> {
@@ -749,7 +803,6 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
             clean_path(&current)
         }
     };
-    let exe_str = exe.to_string_lossy().into_owned();
 
     let (opencode, server_env) = opencode_env(ctx);
     match opencode {
@@ -759,73 +812,13 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
         ),
     }
 
-    let standard = ctx.standard_claude_dir();
-    let standard_json = claude_json_of(&standard, &standard);
-    let workers_files = collect_workers_files(ctx);
-    let accounts = account_folders(&standard, &workers_files);
-
-    let mut targets: Vec<(PathBuf, bool)> = accounts
-        .iter()
-        .map(|dir| (claude_json_of(dir, &standard), false))
-        .collect();
-    if let Some(desktop) = ctx.desktop_config() {
-        targets.push((desktop, true));
-    }
-
-    let mut standard_registered = false;
-    let mut had_error = false;
-    for (file, is_desktop) in &targets {
-        match register_file(file, &exe_str, &server_env, &ctx.stamp, *is_desktop) {
-            RegisterOutcome::Missing => {}
-            RegisterOutcome::Unchanged => {
-                if same_path(file, &standard_json) {
-                    standard_registered = true;
-                }
-                println!(
-                    "ok    \"{SERVER_NAME}\" is already registered in {}",
-                    file.display()
-                );
-            }
-            RegisterOutcome::Updated { backed_up } => {
-                if same_path(file, &standard_json) {
-                    standard_registered = true;
-                }
-                if backed_up {
-                    println!(
-                        "ok    \"{SERVER_NAME}\" registered in {} (backup .bak-{})",
-                        file.display(),
-                        ctx.stamp
-                    );
-                } else {
-                    println!("ok    \"{SERVER_NAME}\" registered in {}", file.display());
-                }
-            }
-            RegisterOutcome::Error(err) => {
-                eprintln!(
-                    "WARN  {} could not be updated ({err}); register \"{SERVER_NAME}\" there by hand",
-                    file.display()
-                );
-                if same_path(file, &standard_json) {
-                    had_error = true;
-                }
-            }
-        }
-    }
-
-    if !standard_registered {
-        match run_claude_mcp_add(ctx, &exe_str, &server_env) {
-            Ok(()) => {
-                println!("ok    Claude Code: {SERVER_NAME} registered (user scope)");
-            }
-            Err(err) => {
-                eprintln!(
-                    "WARN  {err}; run: claude mcp add --scope user {SERVER_NAME} -- \"{exe_str}\""
-                );
-                had_error = true;
-            }
-        }
-    }
-
+    registrations(
+        ctx,
+        Some(Registration {
+            exe: &exe,
+            vars: &server_env,
+        }),
+    )?;
     if !opts.register_only {
         match configure_opencode_agent(ctx) {
             Ok(true) => println!("ok    OpenCode agent deepseek-flash updated"),
@@ -839,49 +832,14 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
         }
     }
 
-    if had_error {
-        return Err("Bridge registration did not complete for Claude Code.".into());
-    }
     println!(
         "\nDone. Start a new Claude Code session (or run /mcp -> workers -> Reconnect), and reopen Claude Desktop if used."
     );
     Ok(())
 }
 
-fn execute_uninstall(ctx: &InstallEnv) {
-    let standard = ctx.standard_claude_dir();
-    let workers_files = collect_workers_files(ctx);
-    let accounts = account_folders(&standard, &workers_files);
-
-    let mut targets: Vec<PathBuf> = accounts
-        .iter()
-        .map(|dir| claude_json_of(dir, &standard))
-        .collect();
-    if let Some(desktop) = ctx.desktop_config() {
-        targets.push(desktop);
-    }
-
-    for file in targets {
-        match uninstall_file(&file, &ctx.stamp) {
-            UninstallOutcome::Missing | UninstallOutcome::Unchanged => {}
-            UninstallOutcome::SkippedOther => {
-                println!(
-                    "WARN  Left \"{SERVER_NAME}\" in {} because it does not point to workers-bridge",
-                    file.display()
-                );
-            }
-            UninstallOutcome::Removed => {
-                println!(
-                    "ok    Removed \"{SERVER_NAME}\" from {} (backup .bak-{})",
-                    file.display(),
-                    ctx.stamp
-                );
-            }
-            UninstallOutcome::Error(err) => {
-                eprintln!("WARN  Could not update {}: {err}", file.display());
-            }
-        }
-    }
+fn execute_uninstall(ctx: &InstallEnv) -> Result<(), String> {
+    registrations(ctx, None)
 }
 
 pub fn run_install(args: &[String]) -> i32 {
@@ -919,8 +877,13 @@ pub fn run_uninstall(args: &[String]) -> i32 {
         }
     }
     let ctx = InstallEnv::from_process();
-    execute_uninstall(&ctx);
-    0
+    match execute_uninstall(&ctx) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -938,11 +901,9 @@ mod tests {
             path_var: OsString::new(),
             persistent_path: None,
             opencode_exe: None,
-            claude_exe: None,
             workers_home: None,
             workers_file: None,
             opencode_gui_config: None,
-            stamp: "test-stamp".into(),
         }
     }
 
@@ -991,8 +952,8 @@ mod tests {
                     "other": { "type": "stdio", "command": "other-mcp", "args": [] },
                     "workers": {
                         "type": "stdio",
-                        "command": "C:/Program Files/nodejs/node.exe",
-                        "args": ["C:/Users/test/.claude/mcp-servers/workers/server.mjs"],
+                        "command": "node.exe",
+                        "args": [ctx.home.join(".claude/mcp-servers/workers/server.mjs")],
                         "env": { "WORKERS_TASKS": "1", "WORKERS_WAIT_SECONDS": "120" }
                     }
                 }
@@ -1009,7 +970,7 @@ mod tests {
                     "workers": {
                         "type": "stdio",
                         "command": "node",
-                        "args": ["/old/server.mjs"],
+                        "args": [ctx.home.join(".claude/mcp-servers/workers/server.mjs")],
                         "env": { "WORKERS_CLAUDE": "0" }
                     }
                 }
@@ -1045,7 +1006,11 @@ mod tests {
             "120"
         );
         assert_eq!(main_doc["mcpServers"]["other"]["command"], "other-mcp");
-        assert!(ctx.home.join(".claude.json.bak-test-stamp").is_file());
+        assert!(fs::read_dir(&ctx.home).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".claude.json.bak-")));
 
         let work_doc: Value =
             serde_json::from_str(&fs::read_to_string(&work_claude_json).unwrap()).unwrap();
@@ -1089,38 +1054,21 @@ mod tests {
         let claude_json = ctx.home.join(".claude.json");
         fs::write(
             &claude_json,
-            json!({
-                "mcpServers": {
-                    "keep": { "type": "stdio", "command": "keep-mcp", "args": [] },
-                    "workers": {
-                        "type": "stdio",
-                        "command": clean_path(&bridge).to_string_lossy(),
-                        "args": [],
-                        "env": {}
-                    }
-                }
-            })
-            .to_string(),
+            json!({"mcpServers":{"keep":{"command":"keep-mcp"}}}).to_string(),
         )
         .unwrap();
-
         let desktop_file = ctx.desktop_config().unwrap();
         fs::create_dir_all(desktop_file.parent().unwrap()).unwrap();
-        fs::write(
-            &desktop_file,
-            json!({
-                "mcpServers": {
-                    "workers": {
-                        "command": clean_path(&bridge).to_string_lossy(),
-                        "args": []
-                    }
-                }
-            })
-            .to_string(),
+        execute_install(
+            &ctx,
+            &InstallOptions {
+                register_only: true,
+                exe_override: Some(bridge),
+                show_help: false,
+            },
         )
         .unwrap();
-
-        execute_uninstall(&ctx);
+        execute_uninstall(&ctx).unwrap();
 
         let main_doc: Value =
             serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
@@ -1148,7 +1096,7 @@ mod tests {
         )
         .unwrap();
 
-        execute_uninstall(&ctx);
+        execute_uninstall(&ctx).unwrap();
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
@@ -1235,52 +1183,29 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_invokes_claude_mcp_add_when_claude_json_is_absent() {
+
+    fn concurrent_write_rolls_back_only_the_unchanged_targets() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ctx = test_env(dir.path());
+        let ctx = test_env(dir.path());
         let bridge = fake_bridge_exe(dir.path());
-        let log = dir.path().join("claude-args.txt");
-
-        #[cfg(windows)]
-        let fake_claude = {
-            let p = dir.path().join("fake-claude.cmd");
-            fs::write(
-                &p,
-                format!(
-                    "@echo off\r\necho %*>\"{}\"\r\nexit /b 0\r\n",
-                    log.display()
-                ),
-            )
-            .unwrap();
-            p
+        let file = ctx.home.join(".claude.json");
+        fs::write(&file, "{}").unwrap();
+        let desktop = ctx.desktop_config().unwrap();
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let reg = Registration {
+            exe: &bridge,
+            vars: &BTreeMap::new(),
         };
-        #[cfg(not(windows))]
-        let fake_claude = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = dir.path().join("fake-claude.sh");
-            fs::write(
-                &p,
-                format!("#!/bin/sh\necho \"$@\" > \"{}\"\n", log.display()),
-            )
-            .unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-            p
-        };
-        ctx.claude_exe = Some(fake_claude.to_string_lossy().into_owned());
-
-        let opts = InstallOptions {
-            register_only: true,
-            exe_override: Some(bridge.clone()),
-            show_help: false,
-        };
-        execute_install(&ctx, &opts).unwrap();
-
-        let recorded = fs::read_to_string(&log).unwrap();
-        let expected_exe = clean_path(&bridge).to_string_lossy().into_owned();
-        assert!(
-            recorded.contains("mcp add --scope user workers --"),
-            "got: {recorded}"
+        let receipt = ctx.home.join("receipt.json");
+        let mut edits = plan(&ctx, &receipt, Some(&reg)).unwrap();
+        fs::write(&desktop, r#"{"revision":1}"#).unwrap();
+        assert!(!commit_edits(&mut edits).unwrap());
+        assert_eq!(source(&file).unwrap().unwrap(), "{}");
+        assert!(!receipt.exists());
+        registrations(&ctx, Some(reg)).unwrap();
+        assert_eq!(
+            object(&desktop, source(&desktop).unwrap().as_deref()).unwrap()["revision"],
+            1
         );
-        assert!(recorded.contains(&expected_exe), "got: {recorded}");
     }
 }

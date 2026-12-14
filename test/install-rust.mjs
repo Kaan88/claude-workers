@@ -171,25 +171,10 @@ test("workers-bridge install upgrades 0.5.x Node registration across accounts an
   assert.deepEqual(JSON.parse(readFileSync(workersFile, "utf8")), workersDoc);
 });
 
-test("workers-bridge install invokes claude mcp add when ~/.claude.json does not exist yet", async () => {
+test("fresh standard registration is created and verified without a CLI subprocess", async () => {
   const p = setupProfile({ withClaudeJson: false, withDesktopDir: false });
-  const argsLog = join(p.home, "claude-args.txt");
-  const fakeClaude =
-    process.platform === "win32"
-      ? join(p.home, "fake-claude.cmd")
-      : join(p.home, "fake-claude.sh");
-  if (process.platform === "win32") {
-    writeFileSync(fakeClaude, `@echo off\r\necho %*>"${argsLog}"\r\nexit /b 0\r\n`);
-  } else {
-    writeFileSync(fakeClaude, `#!/bin/sh\necho "$@" > "${argsLog}"\n`, { mode: 0o755 });
-  }
-  p.env.CLAUDE_EXE = fakeClaude;
-
   await p.run("install", "--register-only");
-
-  const recorded = readFileSync(argsLog, "utf8");
-  assert.match(recorded, /mcp add --scope user workers --/);
-  assert.ok(recorded.toLowerCase().includes(bridgeBin.toLowerCase()), `expected bridge path in: ${recorded}`);
+  assert.equal(JSON.parse(readFileSync(p.claudeJson)).mcpServers.workers.command.toLowerCase(), bridgeBin.toLowerCase());
 });
 
 test("workers-bridge install pins OPENCODE_EXE only when off persistent PATH", async () => {
@@ -268,4 +253,54 @@ Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $body
 
   const full = await runHarness("-Bundled");
   assert.match(full, /^install --skip-smoke$/);
+});
+
+test("preflight rejects unrelated and malformed targets before changing anything", async () => {
+  const p = setupProfile();
+  const before = readFileSync(p.claudeJson, "utf8");
+  for (const bad of [
+    "{", '{"mcpServers":[]}',
+    ...[
+      { command: "other", args: ["--config", join(p.home,"server.mjs")] },
+      { command: "node", args: [join(p.home,"Other","server.mjs")] },
+      { command: "node", args: [join(p.home,"Other","bridge","server.mjs")] },
+      { command: join(p.home,"Other",rustBinName), args: [] },
+    ].map(workers => JSON.stringify({mcpServers:{workers}}))
+  ]) {
+    writeFileSync(p.desktopFile,bad);
+    await assert.rejects(p.run("install","--register-only"));
+    await p.run("uninstall");
+    assert.equal(readFileSync(p.desktopFile,"utf8"),bad);
+    assert.equal(readFileSync(p.claudeJson,"utf8"),before);
+  }
+});
+
+test("receipt survives account list changes and protects modified registrations", async () => {
+  const p=setupProfile();
+  const work=join(p.home,"work"), settings=join(p.home,"settings");
+  for(const d of [work,settings]) mkdirSync(d);
+  const main=JSON.parse(readFileSync(p.claudeJson));
+  const exe=join(p.home,"app","bridge",rustBinName);
+  mkdirSync(dirname(exe),{recursive:true});
+  writeFileSync(exe,"stub");
+  main.mcpServers.workers.args=[join(dirname(exe),"server.mjs")];
+  Object.assign(main.mcpServers.workers.env,{WORKERS_HOME:settings,OPENCODE_EXE:"pinned"});
+  writeFileSync(p.claudeJson, JSON.stringify(main));
+  const wf=join(settings,"workers.json");
+  writeFileSync(wf,JSON.stringify({claudeAccounts:[work]}));
+  const account=join(work,".claude.json");
+  writeFileSync(account,"{");
+  await assert.rejects(p.run("install","--register-only","--exe",exe));
+  assert.deepEqual(JSON.parse(readFileSync(p.claudeJson)),main);
+  writeFileSync(account,"{}");
+  await p.run("install","--register-only","--exe",exe);
+  assert.equal(JSON.parse(readFileSync(account)).mcpServers.workers.command,exe);
+  const changed=JSON.parse(readFileSync(p.claudeJson));
+  assert.equal(changed.mcpServers.workers.env.OPENCODE_EXE,"pinned");
+  changed.mcpServers.workers.env.WORKERS_TASKS="0";
+  writeFileSync(p.claudeJson,JSON.stringify(changed));
+  writeFileSync(wf,"{}");
+  await p.run("uninstall");
+  assert.deepEqual(JSON.parse(readFileSync(p.claudeJson)),changed);
+  assert.equal(JSON.parse(readFileSync(account)).mcpServers.workers,undefined);
 });
