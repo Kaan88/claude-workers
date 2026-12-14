@@ -32,12 +32,22 @@ refuses Gemini jobs (and the other way round), and it labels the 5-hour window "
 
 ## Antigravity models in the gateway
 
-Serve the `agy` models (Gemini 4 families, and Claude/GPT through Antigravity) from the gateway, the way it
-serves Codex models with `codex exec`.
+Built on branch `gateway-agy`: `--agy` (default `agy`) and repeatable `--agy-model <family>` serve
+`agy` models alongside Claude and Codex on every text route, with tool lockdown via a per-run
+workspace custom agent (`.agents/agents/gateway.md` with `excludeDefaultComponents: true`,
+`tools: []`, `commandExecutionPolicy: off`) plus strict `--settings` deny rules, MCP tool routing
+via `.agents/mcp_config.json`, effort/suffix conflict handling, and `fake-agy` integration tests.
+Using `excludeDefaultComponents: true` also drops per-run prompt overhead from ~13–17k tokens to
+~420–680 tokens (verified with `agy 1.5.30`).
 
-- Run `agy` print mode per request with the conversation on stdin, bare model family + `--effort`, and no
-  session kept. Find out how to turn off `agy`'s built-in tools (file, shell, browser) so a request can't touch
-  the server, and route the client's tools through the gateway's MCP endpoint as for Claude and Codex.
-- Each `agy` run starts with about 13–17k tokens of overhead, so short requests are expensive in quota.
-- Before building: check Google's terms. Its FAQ calls using a Google AI subscription through third-party clients
-  such as OpenCode a violation, and the gateway would put `agy` behind an API those clients call.
+What is left:
+- **Owner decision on Google's terms:** see [antigravity-gateway-terms.md](research/antigravity-gateway-terms.md).
+  Google's Antigravity Additional Terms of Service explicitly prohibit "repurposing the Antigravity
+  harness to act as a raw model proxy for an external agent loop or inference backend" and sharing
+  individual entitlements across users. Decide whether to enable `--agy-model` in production.
+- **Manual server setup (Linux, if enabled):** as the user that runs `model-gateway`, install `agy`
+  (putting it at an absolute path such as `~/.local/bin/agy`), run `agy login --no-browser` and
+  complete the OAuth code paste, verify `agy models` succeeds, add `--agy /home/<user>/.local/bin/agy`
+  and `--agy-model <family>` (e.g. `gemini-4-neon`) to the systemd unit / `gateway.conf`, and
+  occasionally prune saved conversations with `agy conversations clean` (`agy 1.5.30` has no
+  no-session flag).

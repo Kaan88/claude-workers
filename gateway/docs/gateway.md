@@ -61,6 +61,10 @@ model-gateway --host 192.168.1.3 --keys ~/.config/model-gateway/keys.json \
 # With the Codex CLI beside the Claude CLI: gpt-6.2-sol is then a model like the others
 # (`codex login` once as the user the gateway runs as; any number of --codex-model):
 model-gateway --claude ~/.local/bin/claude --codex ~/.local/bin/codex --codex-model gpt-6.2-sol
+
+# With the Antigravity CLI (`agy`) beside the others (`agy login` once as that user;
+# --agy defaults to `agy` on PATH, or give an absolute path for systemd):
+model-gateway --claude ~/.local/bin/claude --agy ~/.local/bin/agy --agy-model gemini-4-neon
 ```
 
 It logs to standard error and says where it listens:
@@ -155,7 +159,8 @@ tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
 ```
 
 A gateway with `--codex` has one more line before its runs, `codex: <path> serves <models>`, and
-`config.codex` and `config.codex_models` in `status --json`.
+`config.codex` and `config.codex_models` in `status --json`. A gateway with `--agy-model` has
+`agy: <path> serves <models>`, and `config.agy` and `config.agy_models` in `status --json`.
 
 (After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
 
@@ -1224,6 +1229,65 @@ the client note. What differs:
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
 - **The admin channel's self-tests and its look at the CLI's version** run the Claude CLI only.
+
+### Models served by the Antigravity CLI
+
+`--agy-model <family>` (repeatable, e.g. `gemini-4-neon`, `claude-sonnet-5-5`) adds models served
+by Google's Antigravity CLI (`agy`), with `--agy <path>` naming the executable (default `agy` when
+any `--agy-model` is given; give an absolute path for `systemd-unit`). Each model is listed in
+`/v1/models` under that id, after Claude and Codex models, and a request for it runs
+`agy --print= --output-format stream-json --input-format stream-json` instead of `claude -p`.
+An `--agy` without any `--agy-model`, or a model name already claimed by Claude or Codex, is
+refused at startup.
+
+> **Terms warning:** Before enabling `--agy-model`, read
+> [Google's terms analysis](../../docs/research/antigravity-gateway-terms.md). Google's Antigravity
+> Additional Terms of Service explicitly prohibit "repurposing the Antigravity harness to act as a
+> raw model proxy for an external agent loop or inference backend" and sharing entitlements across
+> multiple users.
+
+What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
+
+- **Lockdown and system prompt.** Each run writes a workspace custom agent
+  (`<work>/.agents/agents/gateway.md`) with `excludeDefaultComponents: true`, `tools: []`,
+  `mainAgent: true`, `subagent: false`, and `commandExecutionPolicy: off`, selected with
+  `--agent gateway`. Verified with `agy 1.5.30`: this strips every built-in file, shell, web,
+  browser, subagent, workflow, schedule, and swarm tool from the model's tool declarations
+  (leaving only `manage_task`, which inspects background tasks of the current conversation) and
+  reduces per-run prompt overhead from ~13–17k tokens to ~420–680 tokens. The request's system
+  prompt goes in the Markdown body of `gateway.md`, never on the command line.
+- **Session settings.** As a second layer of defense, each run writes a private JSON file in `cfg/`
+  passed via `--settings <path>` (never saved to disk by `agy`) with `agentMode: ""`,
+  `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`, `disableSlashCommands: true`,
+  and `permissions.deny` covering `read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`,
+  `read_url(*)`, `execute_url(*)`, and `download_url(*)`. Without tools, `toolPermission` is
+  `"strict"` and `mcp(*)` is also denied. `--disable-slash-commands` is also passed on the command
+  line, and `--dangerously-skip-permissions` is never used.
+- **Client tools via MCP.** When a request offers tools, the run writes
+  `<work>/.agents/mcp_config.json` pointing `mcpServers.app` at the gateway's loopback MCP endpoint
+  with the per-run bearer secret, `timeoutSeconds` set 15 s beyond `--followup-timeout`, and every
+  offered tool marked `"eager": true` (so tool schemas are declared upfront without needing
+  `read_file`). `--settings` sets `toolPermission: "request-review"` and
+  `permissions.allow: ["mcp(app/*)"]`. Verified with `agy 1.5.30`: `agy` connects over Streamable
+  HTTP (`server/discover`, `initialize`, `notifications/initialized`, `tools/list`, `tools/call`),
+  and the gateway parks and resumes the run the same way as for Codex.
+- **Effort and suffix conflict.** `agy` accepts a bare family with `--effort` (`none`, `low`,
+  `medium`, `high`, `xhigh`, `max`) or an effort-suffixed id (`gemini-4-neon-high`), but rejects a
+  suffixed id paired with a different `--effort`. When an effort is present on a suffixed model id,
+  the gateway omits `--effort` if it matches the suffix and strips the suffix if it differs.
+- **Streaming, usage, images, and errors.** Incremental `text_delta` events stream as they arrive
+  (falling back to `result.response` if none were emitted), and Windows PowerShell startup warnings
+  on stdout are ignored. Usage comes from `result.usage` (`input_tokens` excludes
+  `cache_read_tokens`, `output_tokens` includes `thinking_tokens`). `agy` does not support image
+  blocks in `--input-format stream-json`, so requests containing images for `agy` models are
+  refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
+  error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
+  error text is never passed on.
+- **Conversation files.** `agy 1.5.30` has no `--no-session-persistence` / `--ephemeral` flag, so
+  headless runs still record a conversation under `~/.gemini/antigravity-cli/`; prune periodically
+  with `agy conversations clean` if desired.
+- **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`.
 
 #### OpenAI Images API
 
