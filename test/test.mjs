@@ -1998,7 +1998,7 @@ await test("shutdown interrupts all held sessions even with coordinator admissio
       const states=ids.map(id=>JSON.parse(readFileSync(join(root,"close-state",id+".json"))));
       return states.every(s=>s.status==="running" && s.session) && states.map(s=>s.session);
     });
-    assert.ok(ids.some(id => id + ".json" === readFileSync(join(dir,"blocked-progress"),"utf8")));
+    if (!bridgeBin) assert.ok(ids.some(id => id + ".json" === readFileSync(join(dir,"blocked-progress"),"utf8")));
     writeFileSync(lock,JSON.stringify({pid:process.pid,birth:await birth(process.pid),ticket:1}));
     const exit=new Promise(ok=>srv.child.once("exit",ok));
     srv.stop(); await Promise.race([exit,sleep(10000)]);

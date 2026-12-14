@@ -1,7 +1,7 @@
 use crate::{
     config::{local_pool, WorkerEntry, KEEP_MS, MAX_TIMEOUT_MS},
     mcp::ServerState,
-    runner::{agy::run_agy, claude::run_claude, codex::run_codex},
+    runner::{agy::run_agy, claude::run_claude, codex::run_codex, opencode::run_opencode},
     state::{
         cap, clamp_ms, free_memory_bytes, label_slug, memory_wait, message_progress, now_ms,
         JobState,
@@ -389,19 +389,8 @@ async fn run_limited(
         WorkerRuns::Claude => {
             run_claude(state.clone(), job_id.clone(), args, cancel_rx, steer_rx).await;
         }
-        other => {
-            // TODO(Phase 3): port OpenCode runner.
-            let mut st = state.lock().await;
-            finish_job(
-                &mut st,
-                &job_id,
-                "failed",
-                format!(
-                    "runner \"{}\" is not ported to the Rust bridge yet",
-                    other.as_str()
-                ),
-                false,
-            );
+        WorkerRuns::OpenCode => {
+            run_opencode(state.clone(), job_id.clone(), args, cancel_rx, steer_rx).await;
         }
     }
 
@@ -427,6 +416,13 @@ pub fn finish_job(st: &mut ServerState, job_id: &str, status: &str, mut reply: S
     }
     job.state.status = status.to_string();
     job.state.ok = ok;
+    if job.state.extra.get("previousConfig") == Some(&Value::Bool(true)) {
+        if let Some(ref pn) = job.state.profile_note {
+            if !pn.is_empty() {
+                reply = format!("{reply}\nworker service: {pn}");
+            }
+        }
+    }
     let msgs = message_progress(&job.state);
     if !msgs.is_empty() {
         reply = format!("{reply}\n{msgs}");

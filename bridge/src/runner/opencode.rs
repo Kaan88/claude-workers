@@ -1,0 +1,2208 @@
+use crate::{
+    catalog::{
+        guarded_agent, missing_sign_in, oc_cli, owner_endpoint, session_busy, session_messages,
+        stop_session, OcMode,
+    },
+    config::{env_number, resolve_path},
+    job::{finish_job, JobArgs, JobCancel, SteerRequest},
+    mcp::ServerState,
+    runner::agy::{scan_message_relays, READ_ONLY_NOTE},
+    service::{
+        http::{percent_encode, service_api, ServiceEndpoint},
+        AcquireOptions, ConfigJob, Profile, ServiceLease,
+    },
+    state::{
+        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, kill_pid_tree,
+        now_ms, resume_note, stats_line, strip_ansi, tool_label, InFlight, JobMessage, JobState,
+        LAST_TEXT_MAX,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, Mutex},
+};
+use workers_core::identity::process_birth;
+
+const RESUME_PROMPT: &str = "The connection to OpenCode's service was lost while you were working on this task, and it is back now. A command that was running at that moment did not finish: check what it left behind before relying on it. Then carry on with the task from where you stopped, and reply as the task asked.";
+
+fn tool_input_hint(input: &Value) -> Option<&str> {
+    let obj = input.as_object()?;
+    for k in [
+        "command",
+        "cmd",
+        "description",
+        "filePath",
+        "file_path",
+        "path",
+        "pattern",
+    ] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct BgFlight {
+    pub label: String,
+    pub since: u64,
+    pub count: usize,
+}
+
+/// Parses OpenCode `background_wait` or Claude `background_tasks_changed` events.
+/// Returns `None` for any other event, `Some(None)` when nothing runs in background,
+/// or `Some(Some(BgFlight))` keeping the original start time.
+/// Matches `server.mjs:backgroundUpdate`.
+pub fn background_update(
+    ev: &Value,
+    prev: Option<&BgFlight>,
+    now: u64,
+) -> Option<Option<BgFlight>> {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let list = if ev_type == "background_wait" {
+        ev.get("jobs").and_then(Value::as_array)?
+    } else if ev_type == "system"
+        && ev.get("subtype").and_then(Value::as_str) == Some("background_tasks_changed")
+    {
+        ev.get("tasks").and_then(Value::as_array)?
+    } else {
+        return None;
+    };
+    let jobs: Vec<&Value> = list.iter().filter(|j| j.is_object()).collect();
+    if jobs.is_empty() {
+        return Some(None);
+    }
+    let j = jobs[0];
+    let kind = j
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            j.get("task_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|t| if t == "local_bash" { "shell" } else { t })
+        })
+        .unwrap_or("job");
+    let what = j
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| j.get("description").and_then(Value::as_str))
+        .unwrap_or("");
+    let more = if jobs.len() > 1 {
+        format!(" and {} more", jobs.len() - 1)
+    } else {
+        String::new()
+    };
+    let label = format!(
+        "background {}{more}",
+        tool_label(kind, (!what.is_empty()).then_some(what))
+    );
+    Some(Some(BgFlight {
+        label,
+        since: prev.map(|p| p.since).unwrap_or(now),
+        count: jobs.len(),
+    }))
+}
+
+/// Searches the newest assistant messages of an OpenCode session for a running tool call.
+/// Matches `server.mjs:findRunningTool`.
+pub fn find_running_tool(data: &Value, now: u64) -> Option<InFlight> {
+    fn when(v: Option<&Value>) -> u64 {
+        let Some(v) = v else {
+            return 0;
+        };
+        if let Some(n) = v.as_u64() {
+            if n > 100_000_000_000 {
+                return n;
+            }
+        }
+        if let Some(n) = v.as_f64() {
+            if n > 1e11 {
+                return n as u64;
+            }
+        }
+        0
+    }
+    fn walk(v: &Value, depth: usize, now: u64) -> Option<InFlight> {
+        if depth > 8 {
+            return None;
+        }
+        match v {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("tool") {
+                    if let Some(name) = map.get("name").and_then(Value::as_str) {
+                        if map
+                            .get("state")
+                            .and_then(|s| s.get("status"))
+                            .and_then(Value::as_str)
+                            == Some("running")
+                        {
+                            let input = map
+                                .get("state")
+                                .and_then(|s| s.get("input"))
+                                .unwrap_or(&Value::Null);
+                            let time = map.get("time");
+                            let ran = when(time.and_then(|t| t.get("ran")));
+                            let created = when(time.and_then(|t| t.get("created")));
+                            let since = if ran > 0 {
+                                ran
+                            } else if created > 0 {
+                                created
+                            } else {
+                                now
+                            };
+                            return Some(InFlight {
+                                label: tool_label(name, tool_input_hint(input)),
+                                since,
+                                unknown: None,
+                                background: None,
+                                count: None,
+                            });
+                        }
+                    }
+                }
+                for val in map.values() {
+                    if let Some(found) = walk(val, depth + 1, now) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => {
+                for val in arr {
+                    if let Some(found) = walk(val, depth + 1, now) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    walk(data, 0, now)
+}
+
+/// Checks whether OpenCode's errors/stderr indicate a background service drop.
+/// Matches `server.mjs:serviceDropped`.
+pub fn service_dropped(errors: &[String]) -> bool {
+    errors.iter().any(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower.contains("transport: ")
+            || lower.contains("econnreset")
+            || lower.contains("econnrefused")
+            || lower.contains("socket connection was closed")
+            || lower.contains("background service")
+    })
+}
+
+pub fn has_opencode_pending(s: &JobState) -> bool {
+    let Some(mode) = s.service_mode.as_deref() else {
+        return false;
+    };
+    if mode == "standalone" {
+        return false;
+    }
+    s.messages
+        .as_ref()
+        .is_some_and(|msgs| msgs.iter().any(|m| !m.delivered && m.withdrawn != Some(true)))
+}
+
+async fn withdraw_opencode_messages(
+    state: &Arc<Mutex<ServerState>>,
+    s: &mut JobState,
+    svc: Option<&ServiceEndpoint>,
+) -> bool {
+    if !has_opencode_pending(s) {
+        return true;
+    }
+    let Some(ep) = svc else {
+        return false;
+    };
+    if s.session.is_empty() {
+        return false;
+    }
+    let base = format!("/api/session/{}", percent_encode(&s.session));
+    if let Some(ref mut msgs) = s.messages {
+        for m in msgs.iter_mut() {
+            if m.delivered || m.withdrawn == Some(true) {
+                continue;
+            }
+            let id_enc = percent_encode(&m.id);
+            let del = service_api(
+                ep,
+                &format!("{base}/inbox/{id_enc}"),
+                "DELETE",
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+            if del.is_ok() {
+                match service_api(
+                    ep,
+                    &format!("{base}/message/{id_enc}"),
+                    "GET",
+                    None,
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let data = resp.get("data");
+                        if data.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("user")
+                            && data.and_then(|d| d.get("id")).and_then(Value::as_str)
+                                == Some(m.id.as_str())
+                        {
+                            m.delivered = true;
+                        }
+                    }
+                    Err(err) => {
+                        if err == "Worker OpenCode API returned HTTP 404." {
+                            m.withdrawn = Some(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let st = state.lock().await;
+    st.store.save_state(s);
+    !has_opencode_pending(s)
+}
+
+#[derive(Default)]
+struct OcAcc {
+    texts: Vec<String>,
+    errors: Vec<String>,
+    cost: f64,
+    reasoning: u64,
+    stderr: String,
+    tools: u64,
+    peak_idle: u64,
+    step_open: bool,
+    flights: Vec<(String, InFlight)>,
+    background: Option<BgFlight>,
+}
+
+impl OcAcc {
+    fn flight_now(&self, probe: Option<&InFlight>) -> Option<InFlight> {
+        if let Some((_, f)) = self.flights.first() {
+            return Some(f.clone());
+        }
+        if let Some(p) = probe {
+            return Some(p.clone());
+        }
+        self.background.as_ref().map(|b| InFlight {
+            label: b.label.clone(),
+            since: b.since,
+            unknown: None,
+            background: Some(true),
+            count: Some(b.count),
+        })
+    }
+
+    fn absorb(&mut self, s: &mut JobState, ev: &Value) {
+        if let Some(sid) = ev.get("sessionID").and_then(Value::as_str) {
+            if !sid.is_empty() && s.session.is_empty() {
+                s.session = sid.to_string();
+            }
+        }
+        let part = ev
+            .get("part")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        if ev_type == "text" {
+            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                if !t.is_empty() {
+                    self.texts.push(t.to_string());
+                }
+            }
+            s.retry = None;
+        }
+        if ev_type == "step_start" {
+            self.step_open = true;
+        }
+        if ev_type == "step_finish" {
+            self.step_open = false;
+            if let Some(c) = part.get("cost").and_then(Value::as_f64) {
+                self.cost += c;
+            }
+            if let Some(r) = part
+                .get("tokens")
+                .and_then(|t| t.get("reasoning"))
+                .and_then(Value::as_u64)
+            {
+                self.reasoning += r;
+            }
+            s.retry = None;
+        }
+        if ev_type == "retry" {
+            let attempt = ev
+                .get("attempt")
+                .and_then(|v| match v {
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let msg: String = ev
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
+            s.retry = Some(format!("attempt {attempt}: {msg}"));
+        }
+        if ev_type == "error" {
+            let raw = ev
+                .get("error")
+                .or_else(|| ev.get("part"))
+                .unwrap_or(ev);
+            let txt = serde_json::to_string(raw).unwrap_or_default();
+            self.errors.push(cap(&txt, 1000, &s.log));
+        }
+        if let Some(bg) = background_update(ev, self.background.as_ref(), now_ms()) {
+            self.background = bg;
+        }
+        let tool = part
+            .get("tool")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                if ev_type == "tool_use" {
+                    ev.get("tool").and_then(Value::as_str).filter(|t| !t.is_empty())
+                } else {
+                    None
+                }
+            });
+        if let Some(tool) = tool {
+            s.last_tool = tool.to_string();
+            let input = part
+                .get("state")
+                .and_then(|st| st.get("input"))
+                .or_else(|| part.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = part
+                .get("id")
+                .or_else(|| part.get("callID"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{tool}#{}", self.tools));
+            let status = part
+                .get("state")
+                .and_then(|st| st.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status == "running" || status == "pending" {
+                let entry = InFlight {
+                    label: tool_label(tool, tool_input_hint(&input)),
+                    since: now_ms(),
+                    unknown: None,
+                    background: None,
+                    count: None,
+                };
+                if let Some(existing) = self.flights.iter_mut().find(|(k, _)| k == &key) {
+                    existing.1 = entry;
+                } else {
+                    self.flights.push((key, entry));
+                }
+            } else {
+                self.flights.retain(|(k, _)| k != &key);
+                self.tools += 1;
+            }
+            let file = input
+                .get("filePath")
+                .or_else(|| input.get("file_path"))
+                .or_else(|| input.get("path"))
+                .and_then(Value::as_str);
+            if let Some(f) = file {
+                let is_edit = tool.eq_ignore_ascii_case("edit")
+                    || tool.eq_ignore_ascii_case("write")
+                    || tool.eq_ignore_ascii_case("patch")
+                    || tool.eq_ignore_ascii_case("multiedit")
+                    || tool.eq_ignore_ascii_case("apply_patch");
+                if is_edit && !s.files.iter().any(|x| x == f) {
+                    s.files.push(f.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn build_summary(
+    s: &mut JobState,
+    acc: &OcAcc,
+    status: &str,
+    reason: &str,
+    note: &str,
+) -> String {
+    let now = now_ms();
+    let total_ms = now.saturating_sub(s.running.unwrap_or(s.started));
+    let peak = acc
+        .peak_idle
+        .max(now.saturating_sub(s.last_event.unwrap_or(s.started)));
+    s.extra.insert("tools".into(), json!(acc.tools));
+    s.extra.insert("peakIdleMs".into(), json!(peak));
+    let waited = s.running.unwrap_or(now).saturating_sub(s.started);
+    let mut stats_str = stats_line(
+        acc.tools as usize,
+        total_ms as i64,
+        peak as i64,
+        &s.last_tool,
+    );
+    if waited >= 1000 {
+        stats_str.push_str(&format!(
+            " · queued {} first",
+            crate::state::secs(waited as i64)
+        ));
+    }
+
+    let last = clean_text(&acc.texts.join("\n\n"));
+    let last_display = if last.is_empty() {
+        "(none)".to_string()
+    } else if last.chars().count() > LAST_TEXT_MAX {
+        let tail: String = last
+            .chars()
+            .rev()
+            .take(LAST_TEXT_MAX)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        last
+    };
+
+    let mut lines = vec![
+        format!("status: {status} ({reason})"),
+        format!("stats: {stats_str}"),
+        format!(
+            "session: {}{}",
+            if s.session.is_empty() {
+                "(none)"
+            } else {
+                &s.session
+            },
+            if s.session.is_empty() {
+                ""
+            } else {
+                " (pass as `session` to continue or ask what it got done)"
+            }
+        ),
+    ];
+    if !note.is_empty() {
+        lines.push(note.to_string());
+    }
+    lines.push(format!(
+        "files edited: {}",
+        if s.files.is_empty() {
+            "(none reported)".to_string()
+        } else {
+            s.files.join(", ")
+        }
+    ));
+    if let Some(ref sn) = s.note {
+        if !sn.is_empty() {
+            lines.push(format!("note: {sn}"));
+        }
+    }
+    if !acc.errors.is_empty() {
+        let tail: Vec<&str> = acc
+            .errors
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        lines.push(format!("errors: {}", tail.join("\n")));
+    }
+    if let Some(ref r) = s.retry {
+        if !r.is_empty() {
+            lines.push(format!("provider retrying ({r})"));
+        }
+    }
+    let stderr_clean = strip_ansi(&acc.stderr).trim().to_string();
+    if !stderr_clean.is_empty() {
+        let tail: String = stderr_clean
+            .chars()
+            .rev()
+            .take(800)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        lines.push(format!("stderr (tail): {tail}"));
+    }
+    lines.push(format!("last text: {last_display}"));
+    lines.push(format!("log: {}", s.log));
+    lines.join("\n")
+}
+
+fn spawn_opencode_child(
+    exe: &str,
+    oc_args: &[String],
+    cwd: &Path,
+    lease: Option<&ServiceLease>,
+    profile: &Profile,
+    job_id: &str,
+) -> Result<Child, String> {
+    let mut env_map = match lease {
+        Some(l) => profile.environment(l.svc.as_ref(), cwd, l.svc.is_none()),
+        None => {
+            let mut m: HashMap<String, String> = env::vars().collect();
+            m.insert("PWD".into(), cwd.to_string_lossy().into_owned());
+            m
+        }
+    };
+    env_map.insert("WORKERS_INSIDE_WORKER".into(), job_id.to_string());
+
+    let mut cmd = Command::new(exe);
+    cmd.args(oc_args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(&env_map)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+/// Runs an OpenCode job (worker shared-service, standalone fallback, or personal/owner mode).
+/// Ports `server.mjs:runAgent` + `runClient` for OpenCode.
+pub async fn run_opencode(
+    state: Arc<Mutex<ServerState>>,
+    job_id: String,
+    mut args: JobArgs,
+    mut cancel_rx: mpsc::UnboundedReceiver<JobCancel>,
+    mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
+) {
+    let (
+        exe,
+        profile,
+        personal,
+        default_agent,
+        readonly_agent,
+        probe_ms,
+        max_reply,
+        started,
+        timeout_ms,
+        idle_ms,
+        tool_idle_ms,
+        log_path,
+        store_dir,
+        _instance_id,
+    ) = {
+        let mut st = state.lock().await;
+        let personal = st.cfg.worker_set().magic;
+        let js = match st.jobs.get(&job_id) {
+            Some(j) => j.state.clone(),
+            None => return,
+        };
+        (
+            st.cfg.opencode_exe.clone(),
+            st.profile.clone(),
+            personal,
+            st.cfg.default_agent.clone(),
+            st.cfg.readonly_agent.clone(),
+            st.cfg.probe_ms,
+            st.cfg.max_reply,
+            js.started,
+            js.timeout_ms,
+            js.idle_ms,
+            js.tool_idle_ms.unwrap_or(js.idle_ms),
+            js.log.clone(),
+            st.store.state_dir.clone(),
+            st.store.instance.clone(),
+        )
+    };
+
+    let cwd = args
+        .directory
+        .as_deref()
+        .filter(|d| Path::new(d).exists())
+        .map(|d| resolve_path(Path::new(d)))
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // 1. Check prior session DB ownership (worker vs personal).
+    let mut check_session = false;
+    if let Some(ref ses) = args.session {
+        let earlier = {
+            let st = state.lock().await;
+            let mut best = st.store.previous_session(ses);
+            for (k, j) in &st.jobs {
+                if k == &job_id {
+                    continue;
+                }
+                let s = &j.state;
+                if s.session == *ses
+                    && s.status != "queued"
+                    && (s.running.is_some()
+                        || s.service_mode.is_some()
+                        || s.magic_context.is_some())
+                    && best.as_ref().is_none_or(|b| s.started > b.started)
+                {
+                    best = Some(s.clone());
+                }
+            }
+            best
+        };
+        if let Some(ref e) = earlier {
+            let was_owner = e.service_mode.as_deref().unwrap_or("owner") == "owner";
+            if was_owner != personal {
+                let db_name = if !was_owner { "worker" } else { "personal" };
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    format!(
+                        "This session belongs to the {db_name} database. Switch the Workers Context setting back to continue it, or start a new session."
+                    ),
+                    false,
+                );
+                return;
+            }
+        }
+        check_session = earlier.is_none();
+    }
+
+    // 2. Acquire worker profile lease (when not in personal/magic mode).
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+    let mut lease: Option<ServiceLease> = None;
+    let mut selected_agent: Option<String> = None;
+
+    if !personal {
+        let default_model_resolved = {
+            let mut st = state.lock().await;
+            st.cfg.resolve_model(
+                args.worker.as_ref(),
+                args.model.as_deref(),
+                args.agent.as_deref(),
+                args.session.as_deref(),
+                args.allow_edits,
+                |_| None,
+            )
+        };
+        let cancel_check_flag = cancelled_flag.clone();
+        let cancel_store_dir = store_dir.clone();
+        let cancel_job_id = job_id.clone();
+
+        let pick_agent_arg = args.agent.clone();
+        let pick_allow_edits = args.allow_edits;
+        let pick_def = default_agent.clone();
+        let pick_ro = readonly_agent.clone();
+
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel::<String>();
+
+        let acquire_fut = profile.acquire(AcquireOptions {
+            cancelled: Some(Box::new(move || {
+                cancel_check_flag.load(Ordering::Relaxed)
+                    || cancel_store_dir.join(format!("{cancel_job_id}.cancel")).exists()
+            })),
+            waiting: Some(Box::new(move |text: &str| {
+                let _ = wait_tx.send(text.to_string());
+            })),
+            wait_for_config: true,
+            continuing: false,
+            config_job: Some(ConfigJob {
+                cwd: cwd.clone(),
+                pick_agent: Box::new(move |agents: &[Value]| {
+                    if let Some(ref a) = pick_agent_arg {
+                        return a.clone();
+                    }
+                    if pick_allow_edits {
+                        return pick_def.clone();
+                    }
+                    let has_ro = agents
+                        .iter()
+                        .any(|a| a.get("id").and_then(Value::as_str) == Some(pick_ro.as_str()));
+                    if has_ro {
+                        pick_ro.clone()
+                    } else {
+                        pick_def.clone()
+                    }
+                }),
+                model: args.model.clone(),
+                default_model: default_model_resolved.clone(),
+                deadline: started + timeout_ms,
+            }),
+        });
+        tokio::pin!(acquire_fut);
+
+        let acquired = loop {
+            tokio::select! {
+                res = &mut acquire_fut => break res,
+                Some(msg) = wait_rx.recv() => {
+                    let mut st = state.lock().await;
+                    if let Some(j) = st.jobs.get_mut(&job_id) {
+                        j.state.profile_note = (!msg.is_empty()).then_some(msg);
+                        let snap = j.state.clone();
+                        st.store.save_state(&snap);
+                    }
+                }
+                Some(_) = cancel_rx.recv() => {
+                    cancelled_flag.store(true, Ordering::Relaxed);
+                    let mut st = state.lock().await;
+                    finish_job(&mut st, &job_id, "cancelled", "cancelled before it started".into(), false);
+                    return;
+                }
+            }
+        };
+
+        let l = match acquired {
+            Ok(l) => l,
+            Err(e) => {
+                let mut st = state.lock().await;
+                if st.jobs.get(&job_id).is_none_or(|j| j.cancelled) || st.store.cancel_asked(&job_id)
+                {
+                    finish_job(
+                        &mut st,
+                        &job_id,
+                        "cancelled",
+                        "cancelled before it started".into(),
+                        false,
+                    );
+                } else if e.code == Some("WORKER_CONFIG_TIMEOUT") {
+                    finish_job(
+                        &mut st,
+                        &job_id,
+                        "timeout",
+                        format!("Timed out waiting for the OpenCode config refresh. {}", e.message),
+                        false,
+                    );
+                } else {
+                    let first = e.message.lines().next().unwrap_or(&e.message);
+                    finish_job(
+                        &mut st,
+                        &job_id,
+                        "failed",
+                        format!("Could not prepare OpenCode worker: {first}"),
+                        false,
+                    );
+                }
+                return;
+            }
+        };
+
+        {
+            let mut st = state.lock().await;
+            if let Some(j) = st.jobs.get_mut(&job_id) {
+                j.state.profile_note = (!l.note.is_empty()).then(|| l.note.clone());
+                j.state
+                    .extra
+                    .insert("previousConfig".into(), json!(l.previous_config));
+            }
+        }
+
+        let mut model_ref = args.model.clone().unwrap_or_default();
+        if let Some(ref ep) = l.svc {
+            let prep_res = async {
+                profile.warm(ep, &cwd).await?;
+                let resp = service_api(
+                    ep,
+                    &format!("/api/agent?directory={}", percent_encode(&cwd.to_string_lossy())),
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await?;
+                let agents = resp
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let name = if let Some(ref a) = args.agent {
+                    a.clone()
+                } else if args.allow_edits {
+                    default_agent.clone()
+                } else if agents
+                    .iter()
+                    .any(|a| a.get("id").and_then(Value::as_str) == Some(readonly_agent.as_str()))
+                {
+                    readonly_agent.clone()
+                } else {
+                    default_agent.clone()
+                };
+                let agent = agents
+                    .iter()
+                    .find(|a| a.get("id").and_then(Value::as_str) == Some(name.as_str()))
+                    .cloned();
+                Ok::<_, String>((name, agent))
+            }
+            .await;
+
+            match prep_res {
+                Ok((name, Some(agent))) => {
+                    if !args.allow_edits && !guarded_agent(&agent) {
+                        l.release();
+                        let mut st = state.lock().await;
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "failed",
+                            format!(
+                                "Agent \"{name}\" can edit without asking in {}; it cannot run a read-only job.",
+                                cwd.display()
+                            ),
+                            false,
+                        );
+                        return;
+                    }
+                    selected_agent = Some(name);
+                    if model_ref.is_empty() {
+                        if let Some(m) = agent.get("model") {
+                            let p = m.get("providerID").and_then(Value::as_str).unwrap_or("");
+                            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                            if !p.is_empty() && !id.is_empty() {
+                                model_ref = format!("{p}/{id}");
+                            }
+                        }
+                    }
+                }
+                Ok((name, None)) => {
+                    l.release();
+                    let mut st = state.lock().await;
+                    finish_job(
+                        &mut st,
+                        &job_id,
+                        "failed",
+                        format!("Unknown worker agent \"{name}\" in {}.", cwd.display()),
+                        false,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    l.release();
+                    let mut st = state.lock().await;
+                    let first = err.lines().next().unwrap_or(&err);
+                    finish_job(
+                        &mut st,
+                        &job_id,
+                        "failed",
+                        format!("Could not prepare OpenCode worker: {first}"),
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
+
+        if model_ref.is_empty() {
+            let chosen_name = selected_agent.clone().unwrap_or_else(|| {
+                args.agent
+                    .clone()
+                    .unwrap_or_else(|| {
+                        if args.allow_edits {
+                            default_agent.clone()
+                        } else {
+                            readonly_agent.clone()
+                        }
+                    })
+            });
+            let cm = profile.config_model(&chosen_name);
+            model_ref = if !cm.is_empty() {
+                cm
+            } else {
+                default_model_resolved
+            };
+        }
+
+        let (off_msg, cached_free) = {
+            let mut st = state.lock().await;
+            let off = if !st.cfg.off_reason(&model_ref).is_empty() {
+                st.cfg.switched_off(&model_ref)
+            } else {
+                String::new()
+            };
+            let cf = st.cfg.find_model(&model_ref).map(|m| m.free);
+            (off, cf)
+        };
+        if !off_msg.is_empty() {
+            l.release();
+            let mut st = state.lock().await;
+            finish_job(&mut st, &job_id, "failed", off_msg, false);
+            return;
+        }
+
+        match missing_sign_in(
+            &profile,
+            l.svc.as_ref(),
+            &model_ref,
+            &cwd,
+            args.effort.as_deref(),
+            cached_free,
+        )
+        .await
+        {
+            Ok(msg) if !msg.is_empty() => {
+                l.release();
+                let mut st = state.lock().await;
+                finish_job(&mut st, &job_id, "failed", msg, false);
+                return;
+            }
+            Err(err) => {
+                l.release();
+                let mut st = state.lock().await;
+                let first = err.lines().next().unwrap_or(&err);
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    format!("Could not prepare OpenCode worker: {first}"),
+                    false,
+                );
+                return;
+            }
+            Ok(_) => {}
+        }
+
+        if args.effort.is_some() && args.model.is_none() {
+            args.model = Some(model_ref);
+        }
+        lease = Some(l);
+    }
+
+    // Helper to release lease on early exit.
+    let release_lease = |l: &mut Option<ServiceLease>| {
+        if let Some(lease) = l.take() {
+            lease.release();
+        }
+    };
+
+    // 3. Verify unknown session exists in the selected OpenCode database.
+    if check_session {
+        if let Some(ref ses) = args.session {
+            let verified = match lease.as_ref().and_then(|l| l.svc.as_ref()) {
+                Some(ep) => service_api(
+                    ep,
+                    &format!("/api/session/{}", percent_encode(ses)),
+                    "GET",
+                    None,
+                    Duration::from_secs(8),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.get("data").cloned())
+                .and_then(|d| d.get("id").and_then(Value::as_str).map(|id| id == ses))
+                .unwrap_or(false),
+                None => {
+                    let svc_opt = lease.as_ref().map(|l| l.svc.as_ref());
+                    oc_cli(
+                        &exe,
+                        "session.get",
+                        &[format!("sessionID={ses}")],
+                        Duration::from_secs(8),
+                        svc_opt,
+                        &profile,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|d| d.get("id").and_then(Value::as_str).map(|id| id == ses))
+                    .unwrap_or(false)
+                }
+            };
+            if !verified {
+                release_lease(&mut lease);
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    "Could not verify this session in the selected OpenCode database. Check the Workers Context setting or start a new session.".into(),
+                    false,
+                );
+                return;
+            }
+        }
+    }
+
+    // 4. Refuse duplicate concurrent runs on the same OpenCode session, and clear uncleared messages.
+    if let Some(ref ses) = args.session {
+        let (dup_running, mut uncleared) = {
+            let st = state.lock().await;
+            let mut prev: Vec<JobState> = st
+                .store
+                .shared_states(now_ms())
+                .into_iter()
+                .filter(|x| !st.jobs.contains_key(&x.id))
+                .collect();
+            prev.extend(st.jobs.values().map(|j| j.state.clone()));
+            let matching: Vec<JobState> = prev
+                .into_iter()
+                .filter(|x| x.id != job_id && x.session == *ses)
+                .collect();
+            let dup = matching.iter().any(|x| x.status == "running");
+            let uncl: Vec<JobState> = matching
+                .into_iter()
+                .filter(has_opencode_pending)
+                .collect();
+            (dup, uncl)
+        };
+        if dup_running {
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                "Another bridge job is already running this OpenCode session.".into(),
+                false,
+            );
+            return;
+        }
+        if !uncleared.is_empty() {
+            let ep = match lease.as_ref() {
+                Some(l) => l.svc.clone(),
+                None => owner_endpoint(),
+            };
+            let mut all_ok = true;
+            for prev_state in &mut uncleared {
+                if !withdraw_opencode_messages(&state, prev_state, ep.as_ref()).await {
+                    all_ok = false;
+                }
+            }
+            if !all_ok {
+                release_lease(&mut lease);
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    "Could not clear an earlier job's undelivered OpenCode messages. This session was left idle.".into(),
+                    false,
+                );
+                return;
+            }
+        }
+    }
+
+    // Check cancelled before spawning.
+    if cancel_rx.try_recv().is_ok()
+        || {
+            let st = state.lock().await;
+            st.jobs.get(&job_id).is_none_or(|j| j.cancelled) || st.store.cancel_asked(&job_id)
+        }
+    {
+        release_lease(&mut lease);
+        let mut st = state.lock().await;
+        finish_job(
+            &mut st,
+            &job_id,
+            "cancelled",
+            "cancelled before it started".into(),
+            false,
+        );
+        return;
+    }
+
+    if Path::new(&exe).is_absolute() && !Path::new(&exe).exists() {
+        release_lease(&mut lease);
+        let mut st = state.lock().await;
+        finish_job(
+            &mut st,
+            &job_id,
+            "failed",
+            format!("opencode executable not found: {exe} (set OPENCODE_EXE)"),
+            false,
+        );
+        return;
+    }
+
+    // 5. Build OpenCode CLI args & spawn.
+    let chosen_agent = selected_agent.unwrap_or_else(|| {
+        let st_opt = state.try_lock();
+        if let Ok(st) = st_opt {
+            st.cfg.pick_agent(args.agent.as_deref(), args.allow_edits)
+        } else if let Some(ref a) = args.agent {
+            a.clone()
+        } else if args.allow_edits {
+            default_agent.clone()
+        } else {
+            readonly_agent.clone()
+        }
+    });
+    let model_for_cli = if let Some(ref m) = args.model {
+        m.clone()
+    } else if args.effort.is_some() {
+        let mut st = state.lock().await;
+        st.cfg.resolve_model(
+            args.worker.as_ref(),
+            None,
+            args.agent.as_deref(),
+            args.session.as_deref(),
+            args.allow_edits,
+            |_| None,
+        )
+    } else {
+        String::new()
+    };
+
+    let service_mode = match &lease {
+        Some(l) if l.svc.is_some() => "worker",
+        Some(_) => "standalone",
+        None => "owner",
+    };
+    let title = if lease.as_ref().and_then(|l| l.svc.as_ref()).is_some() {
+        format!("claude-delegate {job_id}")
+    } else {
+        "claude-delegate".to_string()
+    };
+    if let Some(ref l) = lease {
+        l.starting(&title, args.session.as_deref());
+    }
+
+    let build_oc_args = |ses: Option<&str>, attach: &[String], lease_ref: Option<&ServiceLease>| {
+        let mut a = vec![
+            "run".to_string(),
+            "--format".into(),
+            "json".into(),
+            "--archived".into(),
+            "--agent".into(),
+            chosen_agent.clone(),
+        ];
+        if let Some(l) = lease_ref {
+            a.extend(Profile::target_args(l.svc.as_ref()));
+        }
+        if let Some(s) = ses.filter(|s| !s.is_empty()) {
+            a.push("--session".into());
+            a.push(s.to_string());
+        } else {
+            a.push("--title".into());
+            a.push(title.clone());
+        }
+        if !model_for_cli.is_empty() {
+            let m = match args.effort.as_deref().filter(|e| !e.is_empty()) {
+                Some(eff) => format!("{model_for_cli}#{eff}"),
+                None => model_for_cli.clone(),
+            };
+            a.push("--model".into());
+            a.push(m);
+        }
+        if args.allow_edits {
+            a.push("--auto".into());
+        }
+        for f in attach {
+            a.push("--file".into());
+            a.push(f.clone());
+        }
+        a
+    };
+
+    let stdin_for = |text: &str| {
+        if args.allow_edits {
+            text.to_string()
+        } else {
+            format!("{READ_ONLY_NOTE}\n\n{text}")
+        }
+    };
+
+    let _ = fs::create_dir_all(&store_dir);
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+
+    let initial_args = build_oc_args(args.session.as_deref(), &args.files, lease.as_ref());
+    let mut child = match spawn_opencode_child(
+        &exe,
+        &initial_args,
+        &cwd,
+        lease.as_ref(),
+        &profile,
+        &job_id,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(&mut st, &job_id, "failed", format!("spawn failed: {e}"), false);
+            return;
+        }
+    };
+
+    let mut child_pid = child.id().unwrap_or(0);
+    if let Some(ref l) = lease {
+        l.bind_client(child_pid);
+    }
+    let child_birth = process_birth(child_pid).ok().flatten();
+
+    let mut owner_ep: Option<ServiceEndpoint> = if lease.is_none() {
+        owner_endpoint()
+    } else {
+        None
+    };
+
+    let can_steer = service_mode != "standalone";
+    {
+        let mut st = state.lock().await;
+        if let Some(j) = st.jobs.get_mut(&job_id) {
+            j.state.status = "running".into();
+            j.state.child_pid = Some(child_pid);
+            j.state.child_birth = child_birth;
+            j.state.running = Some(now_ms());
+            j.state.last_event = Some(now_ms());
+            j.state.service_mode = Some(service_mode.into());
+            j.state.magic_context = Some(lease.is_none());
+            if can_steer {
+                j.state.message_relay = Some(true);
+            }
+            let snap = j.state.clone();
+            st.store.save_state(&snap);
+        }
+    }
+
+    // Warn if resuming a session that is still busy in OpenCode.
+    if let Some(ref ses) = args.session {
+        let busy_exe = exe.clone();
+        let busy_ses = ses.clone();
+        let busy_profile = profile.clone();
+        let busy_mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
+            Some(ep) => OcMode::Endpoint(ep),
+            None => OcMode::from_service_mode(Some(service_mode)),
+        };
+        let busy_state = state.clone();
+        let busy_jid = job_id.clone();
+        tokio::spawn(async move {
+            if session_busy(&busy_exe, &busy_ses, &busy_mode, &busy_profile).await == Some(true) {
+                let mut st = busy_state.lock().await;
+                if let Some(j) = st.jobs.get_mut(&busy_jid) {
+                    if j.state.status == "running" {
+                        j.state.note = Some(
+                            "its session was still busy with an earlier run when this job started; `cancel` on the earlier job interrupts that run".into(),
+                        );
+                        let snap = j.state.clone();
+                        st.store.save_state(&snap);
+                    }
+                }
+            }
+        });
+    }
+
+    let max_resumes = env_number(env::var("WORKERS_OPENCODE_RESUMES").ok().as_deref(), 2.0, 0.0) as u32;
+    let resume_wait_ms = env_number(
+        env::var("WORKERS_OPENCODE_RESUME_WAIT_MS").ok().as_deref(),
+        5000.0,
+        0.0,
+    ) as u64;
+    let probe_every = probe_ms.min((idle_ms / 2).max(250));
+
+    let mut acc = OcAcc::default();
+    let mut oc_session_ready = false;
+    let mut resumed_count: u32 = 0;
+    let mut dirty = false;
+
+    let mut probe_busy = false;
+    let mut probe_at: u64 = 0;
+    let mut probe_flight: Option<InFlight> = None;
+    let mut probe_answered: u64 = 0;
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, Option<InFlight>)>();
+
+    let mut relay_receipts: HashMap<String, (u64, Result<String, String>)> = HashMap::new();
+    let mut next_prompt = stdin_for(&args.prompt);
+
+    let wall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+
+    // Outer loop supports service-drop auto-resume (re-spawning child in the same session).
+    'attempt: loop {
+        // Write prompt to stdin and close.
+        if let Some(mut stdin) = child.stdin.take() {
+            let text_bytes = next_prompt.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&text_bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+
+        if let Some(out) = stdout {
+            let ltx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(out);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let _ = ltx.send(line.clone());
+                        }
+                    }
+                }
+            });
+        }
+        drop(line_tx);
+
+        if let Some(mut err_stream) = stderr {
+            let etx = err_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err_stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let s = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let _ = etx.send(s);
+                        }
+                    }
+                }
+            });
+        }
+        drop(err_tx);
+
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        let mut exit_code: Option<i32> = None;
+
+        // Helper closure to end the job cleanly on cancel / timeout / failure.
+        let mut abort_reason: Option<(&'static str, String, bool)> = None;
+
+        loop {
+            if stdout_done && stderr_done && exit_code.is_some() {
+                break;
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(wall_deadline) => {
+                    let flight = acc.flight_now(probe_flight.as_ref());
+                    let detail = match &flight {
+                        Some(f) if f.unknown != Some(true) => format!("; {}", flight_phrase(f, now_ms())),
+                        _ => String::new(),
+                    };
+                    abort_reason = Some((
+                        "timeout",
+                        format!("wall-clock limit {}s{detail}", timeout_ms as f64 / 1000.0),
+                        false,
+                    ));
+                    break;
+                }
+                Some(kind) = cancel_rx.recv() => {
+                    let (reason, fast) = match kind {
+                        JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                        JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+                    };
+                    abort_reason = Some(("cancelled", reason, fast));
+                    break;
+                }
+                maybe_line = line_rx.recv(), if !stdout_done => {
+                    match maybe_line {
+                        Some(raw_line) => {
+                            if let Some(ref mut lf) = log_file {
+                                let _ = lf.write_all(raw_line.as_bytes());
+                            }
+                            let now = now_ms();
+                            probe_flight = None;
+                            let trimmed = raw_line.trim();
+                            let event = if trimmed.starts_with('{') {
+                                serde_json::from_str::<Value>(trimmed).ok()
+                            } else {
+                                None
+                            };
+                            let mut st = state.lock().await;
+                            if let Some(j) = st.jobs.get_mut(&job_id) {
+                                let prev_ev = j.state.last_event.unwrap_or(j.state.started);
+                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(prev_ev));
+                                j.state.last_event = Some(now);
+                                if let Some(ref ev) = event {
+                                    acc.absorb(&mut j.state, ev);
+                                    if !j.state.session.is_empty() {
+                                        if ev.get("sessionID").and_then(Value::as_str) == Some(j.state.session.as_str()) {
+                                            oc_session_ready = true;
+                                        }
+                                        if let Some(ref l) = lease {
+                                            l.track(&j.state.session);
+                                        } else if owner_ep.is_none() {
+                                            owner_ep = owner_endpoint();
+                                        }
+                                    }
+                                }
+                            }
+                            dirty = true;
+                        }
+                        None => {
+                            stdout_done = true;
+                        }
+                    }
+                }
+                maybe_err = err_rx.recv(), if !stderr_done => {
+                    match maybe_err {
+                        Some(chunk) => {
+                            acc.stderr.push_str(&chunk);
+                            if acc.stderr.len() > 4000 {
+                                let cut = acc.stderr.len() - 4000;
+                                // Ensure UTF-8 char boundary
+                                let mut idx = cut;
+                                while idx < acc.stderr.len() && !acc.stderr.is_char_boundary(idx) {
+                                    idx += 1;
+                                }
+                                acc.stderr.drain(..idx);
+                            }
+                            let now = now_ms();
+                            probe_flight = None;
+                            let mut st = state.lock().await;
+                            if let Some(j) = st.jobs.get_mut(&job_id) {
+                                let prev_ev = j.state.last_event.unwrap_or(j.state.started);
+                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(prev_ev));
+                                j.state.last_event = Some(now);
+                            }
+                        }
+                        None => {
+                            stderr_done = true;
+                        }
+                    }
+                }
+                status_res = child.wait(), if exit_code.is_none() => {
+                    exit_code = Some(match status_res {
+                        Ok(st) => st.code().unwrap_or(1),
+                        Err(_) => 1,
+                    });
+                }
+                Some((asked, found)) = probe_rx.recv() => {
+                    probe_busy = false;
+                    probe_at = now_ms();
+                    let cur_last = {
+                        let st = state.lock().await;
+                        st.jobs.get(&job_id).and_then(|j| j.state.last_event).unwrap_or(0)
+                    };
+                    if asked == cur_last {
+                        probe_flight = found;
+                        probe_answered = asked;
+                    }
+                }
+                Some(req) = steer_rx.recv() => {
+                    let res = handle_opencode_steer(
+                        &state,
+                        &job_id,
+                        &req.id,
+                        &req.text,
+                        oc_session_ready && exit_code.is_none(),
+                        lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                    ).await;
+                    let _ = req.reply.send(res);
+                }
+                _ = tick.tick() => {
+                    let now = now_ms();
+                    let (last_ev, cur_session, cancel_requested, has_pending_msgs) = {
+                        let mut st = state.lock().await;
+                        let cancel_req = st.store.cancel_asked(&job_id);
+                        let (le, ses, pend, snap_to_save) = if let Some(j) = st.jobs.get_mut(&job_id) {
+                            let flight = acc.flight_now(probe_flight.as_ref());
+                            let cur_label = j.state.in_flight.as_ref().map(|f| f.label.as_str()).unwrap_or("");
+                            let new_label = flight.as_ref().map(|f| f.label.as_str()).unwrap_or("");
+                            if cur_label != new_label {
+                                j.state.in_flight = flight;
+                                dirty = true;
+                            }
+                            let snap = dirty.then(|| j.state.clone());
+                            (
+                                j.state.last_event.unwrap_or(j.state.started),
+                                j.state.session.clone(),
+                                has_opencode_pending(&j.state),
+                                snap,
+                            )
+                        } else {
+                            (now, String::new(), false, None)
+                        };
+                        if let Some(snap) = snap_to_save {
+                            if st.store.save_state(&snap) {
+                                dirty = false;
+                            }
+                        }
+                        (le, ses, cancel_req, pend)
+                    };
+
+                    if cancel_requested {
+                        abort_reason = Some((
+                            "cancelled",
+                            "stopped by `cancel` from another session".into(),
+                            false,
+                        ));
+                        break;
+                    }
+
+                    // Poll cross-instance message relays.
+                    if can_steer {
+                        let relayed = {
+                            let st = state.lock().await;
+                            scan_message_relays(&st, &job_id, now)
+                        };
+                        relay_receipts.retain(|_, (dl, _)| *dl > now);
+                        for (req_id, relay_path, deadline, text) in relayed {
+                            if let Some((_, cached)) = relay_receipts.get(&req_id) {
+                                let reply_val = match cached {
+                                    Ok(msg) => json!({ "reply": [msg] }),
+                                    Err(err) => json!({ "reply": [format!("{job_id}: {err}"), true] }),
+                                };
+                                if now_ms() < deadline && relay_path.exists() {
+                                    let _ = workers_core::lock::atomic_write_retry(
+                                        &relay_path,
+                                        format!("{reply_val}\n").as_bytes(),
+                                    );
+                                }
+                                continue;
+                            }
+                            let res = if deadline.saturating_sub(now_ms()) < 10_500 {
+                                Err("The message was not sent because its relay deadline was too close.".into())
+                            } else {
+                                handle_opencode_steer(
+                                    &state,
+                                    &job_id,
+                                    &req_id,
+                                    &text,
+                                    oc_session_ready && exit_code.is_none(),
+                                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                                )
+                                .await
+                            };
+                            let reply_val = match &res {
+                                Ok(msg) => json!({ "reply": [msg] }),
+                                Err(err) => json!({ "reply": [format!("{job_id}: {err}"), true] }),
+                            };
+                            relay_receipts.insert(req_id, (deadline, res));
+                            if now_ms() < deadline && relay_path.exists() {
+                                let _ = workers_core::lock::atomic_write_retry(
+                                    &relay_path,
+                                    format!("{reply_val}\n").as_bytes(),
+                                );
+                            }
+                        }
+                    }
+
+                    // Poll pending OpenCode messages for delivery.
+                    if oc_session_ready && has_pending_msgs && !cur_session.is_empty() {
+                        if let Some(ep) = lease.as_ref().and_then(|l| l.svc.clone()).or_else(|| owner_ep.clone()) {
+                            let msgs_snapshot: Vec<String> = {
+                                let st = state.lock().await;
+                                st.jobs
+                                    .get(&job_id)
+                                    .and_then(|j| j.state.messages.as_ref())
+                                    .map(|ms| {
+                                        ms.iter()
+                                            .filter(|m| !m.delivered && m.withdrawn != Some(true))
+                                            .map(|m| m.id.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let mut delivered_ids = Vec::new();
+                            let base = format!("/api/session/{}", percent_encode(&cur_session));
+                            for mid in msgs_snapshot {
+                                if let Ok(resp) = service_api(
+                                    &ep,
+                                    &format!("{base}/message/{}", percent_encode(&mid)),
+                                    "GET",
+                                    None,
+                                    Duration::from_secs(2),
+                                )
+                                .await
+                                {
+                                    let data = resp.get("data");
+                                    if data.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("user")
+                                        && data.and_then(|d| d.get("id")).and_then(Value::as_str) == Some(mid.as_str())
+                                    {
+                                        delivered_ids.push(mid);
+                                    }
+                                }
+                            }
+                            if !delivered_ids.is_empty() {
+                                let mut st = state.lock().await;
+                                if let Some(j) = st.jobs.get_mut(&job_id) {
+                                    if let Some(ref mut ms) = j.state.messages {
+                                        for m in ms.iter_mut() {
+                                            if delivered_ids.contains(&m.id) {
+                                                m.delivered = true;
+                                            }
+                                        }
+                                    }
+                                    let snap = j.state.clone();
+                                    st.store.save_state(&snap);
+                                }
+                            }
+                        }
+                    }
+
+                    // Silent step probe.
+                    let quiet_ms = now.saturating_sub(last_ev);
+                    if !cur_session.is_empty()
+                        && acc.step_open
+                        && acc.flights.is_empty()
+                        && !probe_busy
+                        && quiet_ms >= probe_every
+                        && now.saturating_sub(probe_at) >= probe_every
+                    {
+                        probe_busy = true;
+                        let p_exe = exe.clone();
+                        let p_ses = cur_session.clone();
+                        let p_profile = profile.clone();
+                        let p_mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
+                            Some(ep) => OcMode::Endpoint(ep),
+                            None => OcMode::from_service_mode(Some(service_mode)),
+                        };
+                        let p_tx = probe_tx.clone();
+                        tokio::spawn(async move {
+                            let found = match session_messages(&p_exe, &p_ses, &p_mode, &p_profile).await {
+                                Ok(data) => find_running_tool(&data, now_ms()),
+                                Err(_) => Some(InFlight {
+                                    label: "a tool call (OpenCode could not say which)".into(),
+                                    since: last_ev,
+                                    unknown: Some(true),
+                                    background: None,
+                                    count: None,
+                                }),
+                            };
+                            let _ = p_tx.send((last_ev, found));
+                        });
+                    }
+
+                    // Idle check.
+                    let flight = acc.flight_now(probe_flight.as_ref());
+                    let (limit_ms, expired) = idle_verdict(quiet_ms, idle_ms, tool_idle_ms, flight.is_some());
+                    if expired && !(probe_busy && probe_answered != last_ev) {
+                        let reason = idle_reason(limit_ms, flight.as_ref(), now);
+                        abort_reason = Some(("timeout", reason, false));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Handle abort (cancel or timeout).
+        if let Some((status, reason, fast)) = abort_reason {
+            let mut killed = false;
+            {
+                let st = state.lock().await;
+                if let Some(j) = st.jobs.get(&job_id) {
+                    killed = kill_job_tree(&j.state);
+                }
+            }
+            if !killed && exit_code.is_none() {
+                kill_pid_tree(child_pid);
+                let _ = child.start_kill();
+            }
+            {
+                let mut st = state.lock().await;
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.tree_kill_requested = killed;
+                    j.state.in_flight = None;
+                }
+            }
+            let cur_ses = {
+                let st = state.lock().await;
+                st.jobs
+                    .get(&job_id)
+                    .map(|j| j.state.session.clone())
+                    .unwrap_or_default()
+            };
+
+            let note = if fast {
+                if let Some(ref l) = lease {
+                    l.abandon();
+                }
+                if !cur_ses.is_empty() {
+                    if let Some(ref ep) = lease.as_ref().and_then(|l| l.svc.clone()).or_else(|| owner_ep.clone()) {
+                        let _ = Profile::interrupt(ep, &cur_ses).await;
+                    }
+                }
+                clear_job_messages(
+                    &state,
+                    &job_id,
+                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                )
+                .await;
+                resume_note(false, &cur_ses, None, None)
+            } else if cur_ses.is_empty() {
+                if let Some(ref l) = lease {
+                    if l.svc.is_some() {
+                        l.abandon();
+                    }
+                }
+                resume_note(false, "", None, None)
+            } else {
+                let mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
+                    Some(ep) => OcMode::Endpoint(ep),
+                    None => OcMode::from_service_mode(Some(service_mode)),
+                };
+                let (interrupted, busy) = stop_session(&exe, &cur_ses, &mode, &profile).await;
+                clear_job_messages(
+                    &state,
+                    &job_id,
+                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                )
+                .await;
+                resume_note(false, &cur_ses, interrupted, busy)
+            };
+
+            let reply = {
+                let mut st = state.lock().await;
+                let mut js = st
+                    .jobs
+                    .get(&job_id)
+                    .map(|j| j.state.clone())
+                    .unwrap_or_default();
+                let s = build_summary(&mut js, &acc, status, &reason, &note);
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.state = js;
+                }
+                s
+            };
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(&mut st, &job_id, status, reply, false);
+            return;
+        }
+
+        // Normal child exit: evaluate result or auto-resume on service drop.
+        let code = exit_code.unwrap_or(1);
+        let text = clean_text(&acc.texts.join("\n\n"));
+        let ok = code == 0 && !text.is_empty() && acc.errors.is_empty();
+
+        let (cur_ses, running_at) = {
+            let st = state.lock().await;
+            let js = st.jobs.get(&job_id).map(|j| &j.state);
+            (
+                js.map(|s| s.session.clone()).unwrap_or_default(),
+                js.and_then(|s| s.running).unwrap_or(started),
+            )
+        };
+        let left_ms = timeout_ms.saturating_sub(now_ms().saturating_sub(running_at));
+        let mut drop_check = acc.errors.clone();
+        drop_check.push(acc.stderr.clone());
+
+        if !ok
+            && !cur_ses.is_empty()
+            && resumed_count < max_resumes
+            && left_ms > resume_wait_ms + 30_000
+            && service_dropped(&drop_check)
+        {
+            oc_session_ready = false;
+            resumed_count += 1;
+            let note_str = format!(
+                "OpenCode's service dropped this job's connection {}; it went on in the same session each time",
+                if resumed_count == 1 {
+                    "once".to_string()
+                } else {
+                    format!("{resumed_count} times")
+                }
+            );
+            if let Some(ref mut lf) = log_file {
+                let last_two: Vec<&String> = acc.errors.iter().rev().take(2).rev().collect();
+                let entry = json!({
+                    "type": "bridge",
+                    "note": "connection to the service lost; resuming the session",
+                    "errors": last_two,
+                });
+                let _ = writeln!(lf, "{entry}");
+            }
+            acc.errors.clear();
+            acc.texts.clear();
+            acc.flights.clear();
+            acc.background = None;
+            acc.step_open = false;
+            probe_flight = None;
+
+            {
+                let mut st = state.lock().await;
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.state.extra.insert("resumed".into(), json!(resumed_count));
+                    j.state.note = Some(note_str);
+                    j.state.last_event = Some(now_ms());
+                    let snap = j.state.clone();
+                    st.store.save_state(&snap);
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(resume_wait_ms)) => {}
+                Some(kind) = cancel_rx.recv() => {
+                    let reason = match kind {
+                        JobCancel::User => "stopped by `cancel`",
+                        JobCancel::Shutdown => "its Claude session closed",
+                    };
+                    release_lease(&mut lease);
+                    let mut st = state.lock().await;
+                    finish_job(&mut st, &job_id, "cancelled", reason.into(), false);
+                    return;
+                }
+            }
+
+            let reconnect_res: Result<Child, String> = async {
+                if lease.as_ref().and_then(|l| l.svc.as_ref()).is_some() {
+                    let repl = profile
+                        .acquire(AcquireOptions {
+                            continuing: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.message)?;
+                    if repl.svc.is_none() {
+                        repl.release();
+                        return Err("No worker session service to verify the earlier run.".into());
+                    }
+                    if let Some(old) = lease.take() {
+                        old.release();
+                    }
+                    repl.track(&cur_ses);
+                    lease = Some(repl);
+                }
+                let target_mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
+                    Some(ep) => OcMode::Endpoint(ep),
+                    None => OcMode::from_service_mode(Some(service_mode)),
+                };
+                let busy = session_busy(&exe, &cur_ses, &target_mode, &profile).await;
+                if busy.is_none()
+                    || (busy == Some(true)
+                        && stop_session(&exe, &cur_ses, &target_mode, &profile).await.1
+                            != Some(false))
+                {
+                    return Err("Previous run could not be confirmed idle.".into());
+                }
+                if lease.is_none() {
+                    owner_ep = owner_endpoint();
+                }
+                let cleared = clear_job_messages(
+                    &state,
+                    &job_id,
+                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                )
+                .await;
+                if !cleared {
+                    return Err(
+                        "Could not clear this run's pending messages before reconnecting.".into(),
+                    );
+                }
+                let re_args = build_oc_args(Some(&cur_ses), &[], lease.as_ref());
+                spawn_opencode_child(&exe, &re_args, &cwd, lease.as_ref(), &profile, &job_id)
+            }
+            .await;
+
+            match reconnect_res {
+                Ok(new_child) => {
+                    child = new_child;
+                    child_pid = child.id().unwrap_or(0);
+                    let new_birth = process_birth(child_pid).ok().flatten();
+                    {
+                        let mut st = state.lock().await;
+                        if let Some(j) = st.jobs.get_mut(&job_id) {
+                            j.state.child_pid = Some(child_pid);
+                            j.state.child_birth = new_birth;
+                            j.state.last_event = Some(now_ms());
+                            let snap = j.state.clone();
+                            st.store.save_state(&snap);
+                        }
+                    }
+                    next_prompt = stdin_for(RESUME_PROMPT);
+                    continue 'attempt;
+                }
+                Err(err) => {
+                    acc.errors.push(format!("spawn failed: {err}"));
+                    let note = resume_note(false, &cur_ses, None, None);
+                    let reply = {
+                        let mut st = state.lock().await;
+                        let mut js = st
+                            .jobs
+                            .get(&job_id)
+                            .map(|j| j.state.clone())
+                            .unwrap_or_default();
+                        let s = build_summary(
+                            &mut js,
+                            &acc,
+                            "failed",
+                            "could not start opencode again after its service dropped the connection",
+                            &note,
+                        );
+                        if let Some(j) = st.jobs.get_mut(&job_id) {
+                            j.state = js;
+                        }
+                        s
+                    };
+                    release_lease(&mut lease);
+                    let mut st = state.lock().await;
+                    finish_job(&mut st, &job_id, "failed", reply, false);
+                    return;
+                }
+            }
+        }
+
+        if !ok {
+            let reason = if code == 0 {
+                if !text.is_empty() {
+                    "the agent reported errors".to_string()
+                } else {
+                    "empty reply".to_string()
+                }
+            } else {
+                format!("opencode exited {code}")
+            };
+            let note = if cur_ses.is_empty() {
+                resume_note(false, "", None, None)
+            } else {
+                let mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
+                    Some(ep) => OcMode::Endpoint(ep),
+                    None => OcMode::from_service_mode(Some(service_mode)),
+                };
+                let (interrupted, busy) = stop_session(&exe, &cur_ses, &mode, &profile).await;
+                clear_job_messages(
+                    &state,
+                    &job_id,
+                    lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+                )
+                .await;
+                resume_note(false, &cur_ses, interrupted, busy)
+            };
+            let reply = {
+                let mut st = state.lock().await;
+                let mut js = st
+                    .jobs
+                    .get(&job_id)
+                    .map(|j| j.state.clone())
+                    .unwrap_or_default();
+                js.in_flight = None;
+                let s = build_summary(&mut js, &acc, "failed", &reason, &note);
+                if let Some(j) = st.jobs.get_mut(&job_id) {
+                    j.state = js;
+                }
+                s
+            };
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(&mut st, &job_id, "failed", reply, false);
+            return;
+        }
+
+        // Success!
+        clear_job_messages(
+            &state,
+            &job_id,
+            lease.as_ref().and_then(|l| l.svc.as_ref()).or(owner_ep.as_ref()),
+        )
+        .await;
+
+        let final_reply = {
+            let mut st = state.lock().await;
+            let now = now_ms();
+            let mut js = st
+                .jobs
+                .get(&job_id)
+                .map(|j| j.state.clone())
+                .unwrap_or_default();
+            js.in_flight = None;
+            let total_ms = now.saturating_sub(js.running.unwrap_or(js.started));
+            let peak = acc
+                .peak_idle
+                .max(now.saturating_sub(js.last_event.unwrap_or(js.started)));
+            js.extra.insert("tools".into(), json!(acc.tools));
+            js.extra.insert("peakIdleMs".into(), json!(peak));
+            let stats_str = stats_line(
+                acc.tools as usize,
+                total_ms as i64,
+                peak as i64,
+                &js.last_tool,
+            );
+
+            let mut footer = String::from("\n\n---\n");
+            if !js.session.is_empty() {
+                footer.push_str(&format!(
+                    "session: {} (pass as `session` to continue this conversation) · cost ${:.4} · reasoning {} tok\n",
+                    js.session, acc.cost, acc.reasoning
+                ));
+            }
+            footer.push_str(&format!("stats: {stats_str}"));
+            if resumed_count > 0 {
+                if let Some(ref n) = js.note {
+                    footer.push_str(&format!("\nnote: {n}"));
+                }
+            }
+            let prev_cfg = js
+                .extra
+                .get("previousConfig")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(ref pn) = js.profile_note {
+                if !pn.is_empty() && !prev_cfg {
+                    footer.push_str(&format!("\nworker service: {pn}"));
+                }
+            }
+            let capped = cap(&text, max_reply.saturating_sub(footer.len()), &js.log);
+            if let Some(j) = st.jobs.get_mut(&job_id) {
+                j.state = js;
+            }
+            format!("{capped}{footer}")
+        };
+
+        release_lease(&mut lease);
+        let mut st = state.lock().await;
+        finish_job(&mut st, &job_id, "done", final_reply, true);
+        return;
+    }
+}
+
+async fn clear_job_messages(
+    state: &Arc<Mutex<ServerState>>,
+    job_id: &str,
+    svc: Option<&ServiceEndpoint>,
+) -> bool {
+    let mut js = {
+        let st = state.lock().await;
+        let Some(j) = st.jobs.get(job_id) else {
+            return true;
+        };
+        if !has_opencode_pending(&j.state) {
+            return true;
+        }
+        j.state.clone()
+    };
+    let cleared = withdraw_opencode_messages(state, &mut js, svc).await;
+    let mut st = state.lock().await;
+    if let Some(j) = st.jobs.get_mut(job_id) {
+        j.state.messages = js.messages;
+        if !cleared {
+            j.state.note = Some(
+                "OpenCode could not verify removal of pending messages; the bridge will retry cleanup before resuming the session.".into(),
+            );
+        }
+        let snap = j.state.clone();
+        st.store.save_state(&snap);
+    }
+    cleared
+}
+
+async fn handle_opencode_steer(
+    state: &Arc<Mutex<ServerState>>,
+    job_id: &str,
+    req_id: &str,
+    text: &str,
+    ready: bool,
+    svc: Option<&ServiceEndpoint>,
+) -> Result<String, String> {
+    if !ready {
+        return Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        );
+    }
+    let Some(ep) = svc else {
+        return Err("The job's OpenCode service identity is unavailable.".into());
+    };
+    let session = {
+        let st = state.lock().await;
+        st.jobs
+            .get(job_id)
+            .map(|j| j.state.session.clone())
+            .unwrap_or_default()
+    };
+    if session.is_empty() {
+        return Err(
+            "OpenCode has no running session for this job yet or the run just ended.".into(),
+        );
+    }
+    let active_resp = service_api(ep, "/api/session/active", "GET", None, Duration::from_secs(4))
+        .await?;
+    let data = active_resp.get("data");
+    let is_active = match data {
+        Some(Value::Array(arr)) => arr.iter().any(|e| {
+            e.as_str()
+                .or_else(|| e.get("sessionID").and_then(Value::as_str))
+                .or_else(|| e.get("id").and_then(Value::as_str))
+                == Some(session.as_str())
+        }),
+        Some(Value::Object(map)) => map.contains_key(&session),
+        _ => false,
+    };
+    if !is_active {
+        return Err("The job's OpenCode session is no longer active.".into());
+    }
+
+    let message_id = format!("msg_{req_id}");
+    {
+        let mut st = state.lock().await;
+        let snap_opt = if let Some(j) = st.jobs.get_mut(job_id) {
+            j.state.messages.get_or_insert_with(Vec::new).push(JobMessage {
+                id: message_id.clone(),
+                delivered: false,
+                withdrawn: None,
+                unconfirmed: None,
+            });
+            Some(j.state.clone())
+        } else {
+            None
+        };
+        let saved = match snap_opt {
+            Some(snap) => {
+                if !st.store.save_state(&snap) {
+                    if let Some(j) = st.jobs.get_mut(job_id) {
+                        if let Some(ref mut ms) = j.state.messages {
+                            ms.pop();
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
+        };
+        if !saved {
+            return Err("Could not record the OpenCode message for cleanup.".into());
+        }
+    }
+
+    let resp = service_api(
+        ep,
+        &format!("/api/session/{}/prompt", percent_encode(&session)),
+        "POST",
+        Some(&json!({
+            "id": message_id,
+            "text": text,
+            "delivery": "steer",
+            "resume": false,
+        })),
+        Duration::from_secs(6),
+    )
+    .await?;
+    let admitted_id = resp
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(Value::as_str);
+    if admitted_id != Some(message_id.as_str()) {
+        return Err("OpenCode did not confirm admission of the message.".into());
+    }
+    Ok("admitted".into())
+}

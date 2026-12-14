@@ -38,24 +38,44 @@ pub fn matches(pid: u32, expected_birth: &str) -> io::Result<bool> {
 pub fn alive(pid: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::SYNCHRONIZE,
-        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
+        System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     };
     if pid == 0 {
         return false;
     }
-    // SAFETY: The handle is checked and closed before returning.
+    // SAFETY: Handles are checked and closed before returning.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
         if handle.is_null() {
             let code = io::Error::last_os_error().raw_os_error();
-            return code == Some(ERROR_ACCESS_DENIED as i32)
-                && code != Some(ERROR_INVALID_PARAMETER as i32);
+            if code == Some(ERROR_INVALID_PARAMETER as i32) {
+                return false;
+            }
+            if code == Some(ERROR_ACCESS_DENIED as i32) {
+                let q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !q.is_null() {
+                    let mut exit_code: u32 = 0;
+                    let ok = GetExitCodeProcess(q, &mut exit_code) != 0;
+                    CloseHandle(q);
+                    return !ok || exit_code == STILL_ACTIVE as u32;
+                }
+                return true;
+            }
+            return false;
         }
+        let mut exit_code: u32 = 0;
+        let got_exit = GetExitCodeProcess(handle, &mut exit_code) != 0;
         let state = WaitForSingleObject(handle, 0);
         CloseHandle(handle);
+        if got_exit && exit_code != STILL_ACTIVE as u32 {
+            return false;
+        }
         state == WAIT_TIMEOUT || state != WAIT_OBJECT_0
     }
 }
