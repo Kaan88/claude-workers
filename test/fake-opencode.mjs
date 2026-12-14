@@ -71,7 +71,13 @@ if (/^claude(\.exe)?$/i.test(basename(process.execPath))) {
   };
   for await (const line of createInterface({ input: process.stdin })) {
     const frame = JSON.parse(line);
-    appendFileSync(join(process.env.FAKE_DIR, "claude.log"), JSON.stringify({ argv, frame }) + "\n");
+    appendFileSync(join(process.env.FAKE_DIR, "claude.log"), JSON.stringify({
+      argv, frame,
+      env: {
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null,
+        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
+      },
+    }) + "\n");
     if (!initial) {
       initial = frame;
       out({ type: "system", subtype: "init" });
@@ -308,15 +314,22 @@ async function main() {
     appendFileSync(join(dir, "api.log"), `${op} ${params.sessionID || ""}\n`);
     const ses = params.sessionID;
     if (op === "integration.list") return out({data:rows()});
-    if (op === "model.list")
+    if (op === "model.list") {
+      const extraLimits = process.env.FAKE_MODEL_LIMITS ? JSON.parse(process.env.FAKE_MODEL_LIMITS) : {};
+      const withLimit = (providerID, id, entry) => {
+        const cfgLimit = config.providers?.[providerID]?.models?.[id]?.limit ?? config.provider?.[providerID]?.models?.[id]?.limit;
+        const limit = cfgLimit ?? extraLimits[`${providerID}/${id}`];
+        return limit ? { ...entry, limit } : entry;
+      };
       return out({
         data: [
-          { providerID: "fake", id: "model", type: "chat", status: "active", variants: [{ id: "low" }, { id: "high" }], cost: [{ input: 1, output: 1 }], settings: {} },
-          { providerID: "lan", id: "local", type: "chat", status: "active", variants: [], cost: [], settings: { baseURL: "http://127.0.0.1:9/v1" } },
+          withLimit("fake", "model", { providerID: "fake", id: "model", type: "chat", status: "active", variants: [{ id: "low" }, { id: "high" }], cost: [{ input: 1, output: 1 }], settings: {} }),
+          withLimit("lan", "local", { providerID: "lan", id: "local", type: "chat", status: "active", variants: [], cost: [], settings: { baseURL: "http://127.0.0.1:9/v1" } }),
           ...Object.entries(config.providers ?? {}).flatMap(([providerID, provider]) =>
-            Object.keys(provider.models ?? {}).map(id => ({ providerID, id, type: "chat", status: "active" }))),
+            Object.keys(provider.models ?? {}).map(id => withLimit(providerID, id, { providerID, id, type: "chat", status: "active" }))),
         ],
       });
+    }
     if (op === "agent.list")
       return out({ data: [
         { id: "deepseek-flash", mode: "primary", description: "Fake agent.", model: { providerID: "fake", id: "model" }, permissions: (process.env.FAKE_PROJECT_AGENT_RULES ? readJson(process.env.FAKE_PROJECT_AGENT_RULES)[params.directory] : null) ?? guarded },

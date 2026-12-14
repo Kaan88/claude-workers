@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { birth, independentNode, legacyBridge, legacyWorker, matches, memo, ownsPort, systemRoot } from "./process-identity.mjs";
+import { effectiveMaxContext, workerSettings } from "./worker-config.mjs";
 
 export function findOpencode() {
   if (process.env.OPENCODE_EXE) return process.env.OPENCODE_EXE;
@@ -45,6 +46,7 @@ const dst = paths.OPENCODE_CONFIG_DIR;
 const registration = join(paths.XDG_STATE_HOME, "opencode", "service.json");
 const contract = join(home, "job-service.json");
 const manifest = join(root, "generation.json");
+const modelLimitsFile = join(root, "model-limits.json");
 const leases = join(root, "clients");
 export const workerFile = resolve(process.env.WORKERS_FILE || join(home, "workers.json"));
 const exe = findOpencode();
@@ -81,14 +83,138 @@ export function withoutMagic(config) {
     return name === magic || name?.startsWith?.(`${magic}@`);
   };
   const keys = ["plugins", "plugin"].filter(k => config[k]?.some?.(isMagic));
-  if (!keys.length) return null;
+  const compactionOff = config?.compaction?.auto === false;
+  if (!keys.length && !compactionOff) return null;
   const lean = { ...config, compaction: { ...config.compaction, auto: true } };
-  delete lean.compaction.prune;
+  if (keys.length) delete lean.compaction.prune;
   for (const k of keys) {
     lean[k] = config[k].filter(e => !isMagic(e));
     if (!lean[k].length) delete lean[k];
   }
   return lean;
+}
+function modelRefString(ref) {
+  if (typeof ref === "string") return ref.split("#")[0].trim();
+  if (ref && typeof ref === "object" && ref.providerID && (ref.id || ref.model))
+    return `${ref.providerID}/${ref.id || ref.model}`;
+  return "";
+}
+export function ownerModelContext(cfg, ref) {
+  const slash = String(ref || "").indexOf("/");
+  if (slash <= 0) return null;
+  const provider = ref.slice(0, slash), id = ref.slice(slash + 1);
+  for (const key of ["providers", "provider"]) {
+    const ctx = cfg?.[key]?.[provider]?.models?.[id]?.limit?.context;
+    if (typeof ctx === "number" && Number.isInteger(ctx) && ctx > 0) return ctx;
+  }
+  return null;
+}
+export function sourceModelContext(ref) {
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const file = join(src, name);
+    if (!existsSync(file)) continue;
+    try {
+      const ctx = ownerModelContext(parseConfig(readFileSync(file, "utf8")), ref);
+      if (ctx) return ctx;
+    } catch { /* unreadable source config */ }
+  }
+  return null;
+}
+export function knownModelLimits() {
+  try {
+    const raw = optional(modelLimitsFile);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out = Object.create(null);
+    for (const [k, v] of Object.entries(raw))
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) out[k.toLowerCase()] = v;
+    return out;
+  } catch { return {}; }
+}
+export function activeCappedModels() {
+  try {
+    const raw = optional(manifest)?.cappedModels;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+export function recordModelLimits(models) {
+  if (!Array.isArray(models) || !models.length) return false;
+  const known = knownModelLimits();
+  const capped = activeCappedModels();
+  let changed = false;
+  for (const m of models) {
+    if (!m?.providerID || !m?.id) continue;
+    const ctx = m.limit?.context;
+    if (typeof ctx !== "number" || !Number.isInteger(ctx) || ctx <= 0) continue;
+    const key = `${m.providerID}/${m.id}`.toLowerCase();
+    if (capped[key] === ctx) continue;
+    if (known[key] !== ctx) {
+      known[key] = ctx;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+      atomic(modelLimitsFile, known);
+    } catch { /* best effort */ }
+  }
+  return changed;
+}
+export function needsCapRefresh(ref, cap) {
+  if (!(cap > 0) || !ref?.includes("/")) return false;
+  const key = ref.toLowerCase();
+  const win = sourceModelContext(ref) ?? knownModelLimits()[key] ?? null;
+  if (!win || win <= cap) return false;
+  const active = activeCappedModels()[key];
+  return !(typeof active === "number" && active > 0 && active <= cap);
+}
+export function resolveOpenCodeCaps(cfg, workersRaw, knownLimits = {}) {
+  const settings = workerSettings(workersRaw || {});
+  const byLower = new Map();
+  for (const w of Object.values(settings.list)) {
+    if (w.runs !== "opencode") continue;
+    const cap = effectiveMaxContext(w, settings.maxContext);
+    if (!(cap > 0)) continue;
+    const ref = w.model
+      || modelRefString((cfg?.agents || cfg?.agent)?.[w.agent]?.model)
+      || modelRefString(cfg?.model);
+    if (!ref || !ref.includes("/")) continue;
+    const key = ref.toLowerCase();
+    const win = ownerModelContext(cfg, ref) ?? knownLimits[key] ?? null;
+    if (!win || win <= cap) continue;
+    const existing = byLower.get(key);
+    if (!existing || cap < existing.cap) byLower.set(key, { ref: existing?.ref || ref, cap });
+  }
+  const caps = {};
+  for (const { ref, cap } of byLower.values()) caps[ref] = cap;
+  return caps;
+}
+export function workerOpenCodeConfig(config, modelCaps = {}) {
+  const entries = Object.entries(modelCaps).filter(([ref, cap]) =>
+    typeof ref === "string" && ref.indexOf("/") > 0 && typeof cap === "number" && Number.isInteger(cap) && cap > 0);
+  const lean = withoutMagic(config);
+  if (!lean && !entries.length) return null;
+  const doc = lean ? { ...lean } : { ...config, compaction: { ...config?.compaction, auto: true } };
+  for (const [ref, cap] of entries) {
+    const slash = ref.indexOf("/");
+    const provider = ref.slice(0, slash), id = ref.slice(slash + 1);
+    const key = doc.provider && Object.hasOwn(doc.provider, provider) && !(doc.providers && Object.hasOwn(doc.providers, provider))
+      ? "provider" : "providers";
+    const container = doc[key] && typeof doc[key] === "object" ? { ...doc[key] } : {};
+    const prov = container[provider] && typeof container[provider] === "object" ? { ...container[provider] } : {};
+    const models = prov.models && typeof prov.models === "object" ? { ...prov.models } : {};
+    const model = models[id] && typeof models[id] === "object" ? { ...models[id] } : {};
+    const limit = model.limit && typeof model.limit === "object" ? { ...model.limit } : {};
+    limit.context = cap;
+    if (typeof limit.input === "number" && limit.input > cap) limit.input = cap;
+    if (typeof limit.output === "number" && limit.output > cap) limit.output = cap;
+    model.limit = limit;
+    models[id] = model;
+    prov.models = models;
+    container[provider] = prov;
+    doc[key] = container;
+  }
+  return doc;
 }
 // Strip comments and trailing commas without changing strings (URLs and instructions often contain both).
 function parseConfig(text) {
@@ -124,8 +250,17 @@ function providerSecrets(cfg, name) {
   for (const k of ["providers","provider"]) visit(cfg[k],[k]);
   return values;
 }
+function readWorkersRaw() {
+  try {
+    const raw = JSON.parse(readFileSync(workerFile, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
 function snapshot() {
   const files = new Map(), digest = createHash("sha256").update(JSON.stringify([src, dst]));
+  const workersRaw = readWorkersRaw(), knownLimits = knownModelLimits();
+  const cappedModels = Object.create(null);
+  let sawConfig = false;
   function walk(dir, prefix, parents = new Set()) {
     const real = canonical(dir);
     if (parents.has(real) || [root,dst].some(p=>inside(canonical(p),real) || (prefix && inside(real,canonical(p))))) return;
@@ -140,19 +275,31 @@ function snapshot() {
       if (!entry?.isFile()) continue;
       let bytes = readFileSync(file);
       if (/^opencode\.jsonc?$/.test(name)) {
+        sawConfig = true;
         let cfg;
         try { cfg = parseConfig(bytes.toString()); } catch { throw Error(`Could not parse ${name} for workers.`); }
-        const lean = withoutMagic(cfg), doc=lean || cfg;
+        const caps = resolveOpenCodeCaps(cfg, workersRaw, knownLimits);
+        for (const [ref, cap] of Object.entries(caps)) cappedModels[ref.toLowerCase()] = cap;
+        const transformed = workerOpenCodeConfig(cfg, caps), doc = transformed || cfg;
         const values=providerSecrets(doc,name);
         digest.update(JSON.stringify(values));
-        if (lean || Object.keys(values).length) bytes = Buffer.from(JSON.stringify(doc, null, 2) + "\n");
+        if (transformed || Object.keys(values).length) bytes = Buffer.from(JSON.stringify(doc, null, 2) + "\n");
       }
       digest.update(JSON.stringify([name, bytes.length])).update(bytes);
       files.set(name, bytes);
     }
   }
   if (existsSync(src)) walk(src, "");
-  return { files, hash: digest.digest("hex") };
+  if (!sawConfig) {
+    const caps = resolveOpenCodeCaps({}, workersRaw, knownLimits);
+    if (Object.keys(caps).length) {
+      for (const [ref, cap] of Object.entries(caps)) cappedModels[ref.toLowerCase()] = cap;
+      const bytes = Buffer.from(JSON.stringify(workerOpenCodeConfig({}, caps), null, 2) + "\n");
+      digest.update(JSON.stringify(["opencode.json", bytes.length])).update(bytes);
+      files.set("opencode.json", bytes);
+    }
+  }
+  return { files, hash: digest.digest("hex"), cappedModels };
 }
 function install(snap, previous) {
   mkdirSync(dst, { recursive: true, mode: 0o700 });
@@ -171,7 +318,7 @@ function install(snap, previous) {
 
 function installGeneration(snap, previous) {
   install(snap, previous);
-  const gen = { hash: snap.hash, files: [...snap.files.keys()], pid: null };
+  const gen = { hash: snap.hash, files: [...snap.files.keys()], pid: null, cappedModels: snap.cappedModels || {} };
   atomic(manifest, gen);
   return gen;
 }
