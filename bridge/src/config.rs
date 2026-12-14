@@ -2729,132 +2729,329 @@ where
     node_tmpdir_with(get_env).join("claude-workers")
 }
 
-/// Rejects regex constructs whose Rust `fancy-regex` semantics diverge from JavaScript
-/// `new RegExp(pat, "i")` (e.g., character-class set operations `&&`, `--`, `~~`, nested/POSIX
-/// character classes, inline flags, atomic groups, possessive quantifiers, and Rust-only escapes).
-fn validate_js_compatible_regex(pat: &str) -> Result<(), String> {
-    let chars: Vec<char> = pat.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut in_class = false;
-    let mut class_start = false;
-    let mut after_caret = false;
-    let mut escaped = false;
+const JS_WHITESPACE_INNER: &str =
+    " \\t\\n\\r\\x0c\\x0b\\u{00A0}\\u{1680}\\u{2000}-\\u{200A}\\u{2028}\\u{2029}\\u{202F}\\u{205F}\\u{3000}\\u{FEFF}";
+
+fn push_escaped_class_byte(out: &mut String, b: u8) {
+    match b {
+        b'\\' | b']' | b'[' | b'-' | b'^' | b'&' | b'~' => {
+            out.push('\\');
+            out.push(b as char);
+        }
+        0x09 => out.push_str("\\t"),
+        0x0a => out.push_str("\\n"),
+        0x0d => out.push_str("\\r"),
+        0x0c => out.push_str("\\x0c"),
+        0x0b => out.push_str("\\x0b"),
+        c if c < 0x20 || c == 0x7f => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\x{c:02x}");
+        }
+        c => out.push(c as char),
+    }
+}
+
+fn push_icase_class_byte(out: &mut String, b: u8) {
+    push_escaped_class_byte(out, b);
+    if b.is_ascii_alphabetic() {
+        push_escaped_class_byte(out, b ^ 0x20);
+    }
+}
+
+/// Validates and translates a JavaScript `new RegExp(pat, "i")` pattern into a case-sensitive
+/// Rust `fancy-regex` pattern with exact ECMA-262 matching semantics for the supported subset.
+///
+/// Any construct whose Rust `fancy-regex` behavior can diverge from JavaScript (non-ASCII
+/// characters and Unicode case folding, backreferences `\1`..`\9` / `\k<...>`, legacy JS identity
+/// escapes like `\e`, character-class set operations `&&`/`--`/`~~`, nested/POSIX classes,
+/// inline flags, atomic groups, possessive quantifiers, negated shorthands inside classes) is
+/// explicitly rejected so an exclusion can never silently become weaker than Node's.
+fn translate_js_icase_regex(pat: &str) -> Result<String, String> {
+    if !pat.is_ascii() {
+        return Err(
+            "non-ASCII characters in exclusion regex have different case-folding semantics in JavaScript RegExp"
+                .into(),
+        );
+    }
+    let bytes = pat.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len * 2);
+    let mut i = 0usize;
 
     while i < len {
-        let c = chars[i];
-        if escaped {
-            if in_class {
-                if matches!(c, 'p' | 'P') {
-                    return Err(format!(
-                        "escape \\{c} inside a character class has different semantics in JavaScript RegExp"
-                    ));
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                let Some(&c) = bytes.get(i + 1) else {
+                    return Err("trailing backslash in exclusion regex".into());
+                };
+                match c {
+                    b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'['
+                    | b']' | b'{' | b'}' | b'|' | b'-' => {
+                        out.push('\\');
+                        out.push(c as char);
+                    }
+                    b'/' => out.push('/'),
+                    b't' => out.push_str("\\t"),
+                    b'n' => out.push_str("\\n"),
+                    b'r' => out.push_str("\\r"),
+                    b'f' => out.push_str("\\x0c"),
+                    b'v' => out.push_str("\\x0b"),
+                    b'd' => out.push_str("[0-9]"),
+                    b'D' => out.push_str("[^0-9]"),
+                    b'w' => out.push_str("[A-Za-z0-9_]"),
+                    b'W' => out.push_str("[^A-Za-z0-9_]"),
+                    b's' => {
+                        out.push('[');
+                        out.push_str(JS_WHITESPACE_INNER);
+                        out.push(']');
+                    }
+                    b'S' => {
+                        out.push_str("[^");
+                        out.push_str(JS_WHITESPACE_INNER);
+                        out.push(']');
+                    }
+                    b'b' => {
+                        out.push_str("(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))");
+                    }
+                    b'B' => {
+                        out.push_str("(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))");
+                    }
+                    b'1'..=b'9' => {
+                        return Err(format!(
+                            "backreference \\{} has different unmatched-capture semantics in JavaScript RegExp",
+                            c as char
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "escape \\{} has divergent or unsupported semantics in JavaScript RegExp",
+                            c as char
+                        ));
+                    }
                 }
-            } else if matches!(c, 'A' | 'z' | 'Z' | 'G' | 'p' | 'P') {
-                return Err(format!(
-                    "escape \\{c} has different semantics in JavaScript RegExp"
-                ));
+                i += 2;
             }
-            escaped = false;
-            class_start = false;
-            after_caret = false;
-            i += 1;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if in_class {
-            if c == '^' && class_start && !after_caret {
-                after_caret = true;
+            b'[' => {
                 i += 1;
-                continue;
-            }
-            if c == ']' {
-                if class_start {
+                let negated = if bytes.get(i) == Some(&b'^') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                if bytes.get(i) == Some(&b']') {
                     return Err(
                         "character class starting with ']' has different semantics in JavaScript RegExp and Rust regex"
                             .into(),
                     );
                 }
-                in_class = false;
-                class_start = false;
-                after_caret = false;
-                i += 1;
-                continue;
-            }
-            if c == '[' {
-                return Err(
-                    "unescaped '[' inside character class (nested or POSIX class) has different semantics in JavaScript RegExp; escape it as \\["
-                        .into(),
-                );
-            }
-            if i + 1 < len && chars[i + 1] == c && matches!(c, '&' | '-' | '~') {
-                return Err(format!(
-                    "character class operator '{c}{c}' has different semantics in JavaScript RegExp and Rust regex; escape '{c}' as \\{c}"
-                ));
-            }
-            class_start = false;
-            after_caret = false;
-            i += 1;
-            continue;
-        }
 
-        if c == '[' {
-            in_class = true;
-            class_start = true;
-            after_caret = false;
-            i += 1;
-            continue;
-        }
-        if c == '(' && i + 1 < len && chars[i + 1] == '?' {
-            let next = chars.get(i + 2).copied();
-            let ok = match next {
-                Some(':' | '=' | '!') => true,
-                Some('<') => {
-                    // (?<=, (?<!, or (?<name>
-                    matches!(chars.get(i + 3).copied(), Some('=' | '!'))
-                        || chars
-                            .get(i + 3)
-                            .copied()
-                            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+                #[derive(Copy, Clone)]
+                enum ClassAtom {
+                    Byte(u8),
+                    Shorthand(&'static str),
                 }
-                _ => false,
-            };
-            if !ok {
-                return Err(
-                    "unsupported group syntax '(?...' whose JavaScript RegExp semantics cannot be guaranteed"
-                        .into(),
-                );
+
+                let parse_class_atom = |idx: &mut usize| -> Result<ClassAtom, String> {
+                    let ch = bytes[*idx];
+                    if ch == b'[' {
+                        return Err(
+                            "unescaped '[' inside character class (nested or POSIX class) has different semantics in JavaScript RegExp; escape it as \\["
+                                .into(),
+                        );
+                    }
+                    if *idx + 1 < len
+                        && bytes[*idx + 1] == ch
+                        && matches!(ch, b'&' | b'-' | b'~')
+                    {
+                        return Err(format!(
+                            "character class operator '{0}{0}' has different semantics in JavaScript RegExp and Rust regex; escape '{0}' as \\{0}",
+                            ch as char
+                        ));
+                    }
+                    if ch == b'\\' {
+                        let Some(&esc) = bytes.get(*idx + 1) else {
+                            return Err("unterminated escape inside character class".into());
+                        };
+                        *idx += 2;
+                        return match esc {
+                            b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')'
+                            | b'[' | b']' | b'{' | b'}' | b'|' | b'/' | b'-' | b'&' | b'~' => {
+                                Ok(ClassAtom::Byte(esc))
+                            }
+                            b't' => Ok(ClassAtom::Byte(0x09)),
+                            b'n' => Ok(ClassAtom::Byte(0x0a)),
+                            b'r' => Ok(ClassAtom::Byte(0x0d)),
+                            b'f' => Ok(ClassAtom::Byte(0x0c)),
+                            b'v' => Ok(ClassAtom::Byte(0x0b)),
+                            b'd' => Ok(ClassAtom::Shorthand("0-9")),
+                            b'w' => Ok(ClassAtom::Shorthand("A-Za-z0-9_")),
+                            b's' => Ok(ClassAtom::Shorthand(JS_WHITESPACE_INNER)),
+                            _ => Err(format!(
+                                "escape \\{} inside a character class has divergent or unsupported semantics in JavaScript RegExp",
+                                esc as char
+                            )),
+                        };
+                    }
+                    *idx += 1;
+                    Ok(ClassAtom::Byte(ch))
+                };
+
+                out.push('[');
+                if negated {
+                    out.push('^');
+                }
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b']' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    let first = parse_class_atom(&mut i)?;
+                    if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] != b']' {
+                        if bytes[i + 1] == b'-' {
+                            return Err(
+                                "character class operator '--' has different semantics in JavaScript RegExp and Rust regex; escape '-' as \\-"
+                                    .into(),
+                            );
+                        }
+                        i += 1; // consume '-'
+                        let second = parse_class_atom(&mut i)?;
+                        match (first, second) {
+                            (ClassAtom::Byte(lo), ClassAtom::Byte(hi)) if lo <= hi => {
+                                for c in lo..=hi {
+                                    push_icase_class_byte(&mut out, c);
+                                }
+                            }
+                            _ => {
+                                return Err(
+                                    "invalid or shorthand character-class range has divergent JavaScript RegExp semantics"
+                                        .into(),
+                                );
+                            }
+                        }
+                    } else {
+                        match first {
+                            ClassAtom::Byte(c) => push_icase_class_byte(&mut out, c),
+                            ClassAtom::Shorthand(s) => out.push_str(s),
+                        }
+                    }
+                }
+                if !closed {
+                    return Err("unterminated character class".into());
+                }
+                out.push(']');
             }
-        }
-        if matches!(c, '*' | '+' | '?' | '}') && i + 1 < len && chars[i + 1] == '+' {
-            // Check that '+' after '}' is after a repetition quantifier rather than a literal '}'
-            if c != '}' || (i > 0 && chars[..i].iter().rev().any(|&ch| ch == '{')) {
-                // Distinguish a+b from a++: here c is already a quantifier (*, +, ?, }) followed by +.
-                if c != '?' || (i > 0 && !matches!(chars[i - 1], '(' | '[')) {
+            b'(' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    match bytes.get(i + 2).copied() {
+                        Some(b':' | b'=' | b'!') => {
+                            out.push('(');
+                            out.push('?');
+                            out.push(bytes[i + 2] as char);
+                            i += 3;
+                        }
+                        Some(b'<') => {
+                            if matches!(bytes.get(i + 3).copied(), Some(b'=' | b'!')) {
+                                out.push_str("(?<");
+                                out.push(bytes[i + 3] as char);
+                                i += 4;
+                            } else if bytes
+                                .get(i + 3)
+                                .copied()
+                                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$')
+                            {
+                                let start = i + 3;
+                                let mut j = start + 1;
+                                while j < len
+                                    && (bytes[j].is_ascii_alphanumeric()
+                                        || bytes[j] == b'_'
+                                        || bytes[j] == b'$')
+                                {
+                                    j += 1;
+                                }
+                                if bytes.get(j) != Some(&b'>') {
+                                    return Err(
+                                        "unsupported or malformed named group syntax in exclusion regex"
+                                            .into(),
+                                    );
+                                }
+                                out.push_str("(?<");
+                                out.push_str(&pat[start..j]);
+                                out.push('>');
+                                i = j + 1;
+                            } else {
+                                return Err(
+                                    "unsupported group syntax '(?...' whose JavaScript RegExp semantics cannot be guaranteed"
+                                        .into(),
+                                );
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "unsupported group syntax '(?...' whose JavaScript RegExp semantics cannot be guaranteed"
+                                    .into(),
+                            );
+                        }
+                    }
+                } else {
+                    out.push('(');
+                    i += 1;
+                }
+            }
+            b'.' => {
+                out.push_str("[^\\n\\r\\u{2028}\\u{2029}]");
+                i += 1;
+            }
+            b'*' | b'+' | b'?' => {
+                if bytes.get(i + 1) == Some(&b'+') {
                     return Err("possessive quantifier is not valid in JavaScript RegExp".into());
                 }
+                out.push(b as char);
+                i += 1;
+            }
+            b'}' => {
+                if bytes.get(i + 1) == Some(&b'+')
+                    && bytes[..i].iter().rev().any(|&ch| ch == b'{')
+                {
+                    return Err("possessive quantifier is not valid in JavaScript RegExp".into());
+                }
+                out.push('}');
+                i += 1;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' => {
+                let lo = b.to_ascii_lowercase() as char;
+                let hi = b.to_ascii_uppercase() as char;
+                out.push('[');
+                out.push(lo);
+                out.push(hi);
+                out.push(']');
+                i += 1;
+            }
+            _ => {
+                out.push(b as char);
+                i += 1;
             }
         }
-        i += 1;
     }
-    Ok(())
+    Ok(out)
 }
 
 pub fn compile_exclude_regex(pat: &str) -> (Option<fancy_regex::Regex>, Option<String>) {
-    if let Err(reason) = validate_js_compatible_regex(pat) {
-        return (
-            None,
-            Some(format!(
-                "Invalid WORKERS_OPENCODE_MODEL_EXCLUDE regex ({pat:?}): {reason}"
-            )),
-        );
-    }
-    let wrapped = format!("(?i){pat}");
-    match fancy_regex::Regex::new(&wrapped) {
+    let translated = match translate_js_icase_regex(pat) {
+        Ok(t) => t,
+        Err(reason) => {
+            return (
+                None,
+                Some(format!(
+                    "Invalid WORKERS_OPENCODE_MODEL_EXCLUDE regex ({pat:?}): {reason}"
+                )),
+            );
+        }
+    };
+    match fancy_regex::Regex::new(&translated) {
         Ok(re) => (Some(re), None),
         Err(e) => (
             None,
@@ -3281,10 +3478,17 @@ mod tests {
             r"^claude-code/[[:alpha:]]+$",
             r"^claude-code/[a[b]]+$",
             r"^claude-code/[]$",
+            r"^claude-code/[^]+$",
             r"(?-i)^claude-code/opus$",
             r"(?>claude-code/opus)",
             r"\Aclaude-code/opus",
             r"^claude-code/a++$",
+            r"^(foo)?\1claude-code/sonnet$",
+            r"^claude-code/sonn\et$",
+            "^claude-code/(?!\u{017f}onnet$)",
+            r"^claude-code/(?<g>foo)\k<g>$",
+            r"^claude-code/[\b]$",
+            r"^claude-code/[\W]+$",
         ] {
             let (re_d, err_d) = compile_exclude_regex(divergent);
             assert!(
@@ -3307,6 +3511,17 @@ mod tests {
         let (re_ok, err_ok) = compile_exclude_regex(r"^claude-code/[a-z\&]+$");
         assert!(err_ok.is_none());
         assert!(re_ok.unwrap().is_match("claude-code/sonnet").unwrap());
+
+        // ASCII negative lookahead must NOT fold Unicode 'ſ' (U+017F) to 's' (matching JS RegExp).
+        let (re_neg, err_neg) = compile_exclude_regex(r"^claude-code/(?!sonnet$)");
+        assert!(err_neg.is_none());
+        let re_neg = re_neg.unwrap();
+        assert!(!re_neg.is_match("claude-code/sonnet").unwrap());
+        assert!(!re_neg.is_match("CLAUDE-CODE/SONNET").unwrap());
+        assert!(
+            re_neg.is_match("claude-code/\u{017f}onnet").unwrap(),
+            "U+017F must not fold to ASCII 's'"
+        );
     }
 
     #[test]
