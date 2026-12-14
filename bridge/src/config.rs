@@ -2259,7 +2259,132 @@ where
     node_tmpdir_with(get_env).join("claude-workers")
 }
 
+/// Rejects regex constructs whose Rust `fancy-regex` semantics diverge from JavaScript
+/// `new RegExp(pat, "i")` (e.g., character-class set operations `&&`, `--`, `~~`, nested/POSIX
+/// character classes, inline flags, atomic groups, possessive quantifiers, and Rust-only escapes).
+fn validate_js_compatible_regex(pat: &str) -> Result<(), String> {
+    let chars: Vec<char> = pat.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut after_caret = false;
+    let mut escaped = false;
+
+    while i < len {
+        let c = chars[i];
+        if escaped {
+            if in_class {
+                if matches!(c, 'p' | 'P') {
+                    return Err(format!(
+                        "escape \\{c} inside a character class has different semantics in JavaScript RegExp"
+                    ));
+                }
+            } else if matches!(c, 'A' | 'z' | 'Z' | 'G' | 'p' | 'P') {
+                return Err(format!(
+                    "escape \\{c} has different semantics in JavaScript RegExp"
+                ));
+            }
+            escaped = false;
+            class_start = false;
+            after_caret = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_class {
+            if c == '^' && class_start && !after_caret {
+                after_caret = true;
+                i += 1;
+                continue;
+            }
+            if c == ']' {
+                if class_start {
+                    return Err(
+                        "character class starting with ']' has different semantics in JavaScript RegExp and Rust regex"
+                            .into(),
+                    );
+                }
+                in_class = false;
+                class_start = false;
+                after_caret = false;
+                i += 1;
+                continue;
+            }
+            if c == '[' {
+                return Err(
+                    "unescaped '[' inside character class (nested or POSIX class) has different semantics in JavaScript RegExp; escape it as \\["
+                        .into(),
+                );
+            }
+            if i + 1 < len && chars[i + 1] == c && matches!(c, '&' | '-' | '~') {
+                return Err(format!(
+                    "character class operator '{c}{c}' has different semantics in JavaScript RegExp and Rust regex; escape '{c}' as \\{c}"
+                ));
+            }
+            class_start = false;
+            after_caret = false;
+            i += 1;
+            continue;
+        }
+
+        if c == '[' {
+            in_class = true;
+            class_start = true;
+            after_caret = false;
+            i += 1;
+            continue;
+        }
+        if c == '(' && i + 1 < len && chars[i + 1] == '?' {
+            let next = chars.get(i + 2).copied();
+            let ok = match next {
+                Some(':' | '=' | '!') => true,
+                Some('<') => {
+                    // (?<=, (?<!, or (?<name>
+                    matches!(chars.get(i + 3).copied(), Some('=' | '!'))
+                        || chars
+                            .get(i + 3)
+                            .copied()
+                            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(
+                    "unsupported group syntax '(?...' whose JavaScript RegExp semantics cannot be guaranteed"
+                        .into(),
+                );
+            }
+        }
+        if matches!(c, '*' | '+' | '?' | '}') && i + 1 < len && chars[i + 1] == '+' {
+            // Check that '+' after '}' is after a repetition quantifier rather than a literal '}'
+            if c != '}' || (i > 0 && chars[..i].iter().rev().any(|&ch| ch == '{')) {
+                // Distinguish a+b from a++: here c is already a quantifier (*, +, ?, }) followed by +.
+                if c != '?' || (i > 0 && !matches!(chars[i - 1], '(' | '[')) {
+                    return Err(
+                        "possessive quantifier is not valid in JavaScript RegExp".into(),
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 pub fn compile_exclude_regex(pat: &str) -> (Option<fancy_regex::Regex>, Option<String>) {
+    if let Err(reason) = validate_js_compatible_regex(pat) {
+        return (
+            None,
+            Some(format!(
+                "Invalid WORKERS_OPENCODE_MODEL_EXCLUDE regex ({pat:?}): {reason}"
+            )),
+        );
+    }
     let wrapped = format!("(?i){pat}");
     match fancy_regex::Regex::new(&wrapped) {
         Ok(re) => (Some(re), None),
@@ -2677,5 +2802,41 @@ mod tests {
         assert!(cfg
             .switched_off("claude-code/opus")
             .contains("Invalid WORKERS_OPENCODE_MODEL_EXCLUDE"));
+
+        // Expressions whose Rust regex semantics diverge from JS RegExp must be rejected
+        // (fail-closed with a clear error) rather than silently relaxing exclusions.
+        for divergent in [
+            r"^claude-code/[a-z&&s]+$",
+            r"^claude-code/[a-z--o]+$",
+            r"^claude-code/[a-z~~s]+$",
+            r"^claude-code/[[:alpha:]]+$",
+            r"^claude-code/[a[b]]+$",
+            r"^claude-code/[]$",
+            r"(?-i)^claude-code/opus$",
+            r"(?>claude-code/opus)",
+            r"\Aclaude-code/opus",
+            r"^claude-code/a++$",
+        ] {
+            let (re_d, err_d) = compile_exclude_regex(divergent);
+            assert!(
+                re_d.is_none(),
+                "divergent pattern {divergent:?} must not compile silently"
+            );
+            assert!(
+                err_d.is_some(),
+                "divergent pattern {divergent:?} must produce an explicit error"
+            );
+            cfg.exclude_re = re_d;
+            cfg.exclude_error = err_d;
+            assert_eq!(
+                cfg.off_reason("claude-code/sonnet"),
+                "WORKERS_OPENCODE_MODEL_EXCLUDE"
+            );
+        }
+
+        // Escaped '&' inside character class is unambiguous and accepted.
+        let (re_ok, err_ok) = compile_exclude_regex(r"^claude-code/[a-z\&]+$");
+        assert!(err_ok.is_none());
+        assert!(re_ok.unwrap().is_match("claude-code/sonnet").unwrap());
     }
 }
