@@ -32,6 +32,52 @@ struct QuotaWindow {
     reset_label: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct TightestQuota {
+    pub plan: String,
+    pub runner: WorkerRuns,
+    pub group_name: Option<String>,
+    pub name: String,
+    pub remaining: f64,
+    pub resets_at: f64,
+    pub rejected: bool,
+    pub reset_label: String,
+}
+
+pub fn quota_plan(runs: WorkerRuns, model: Option<&str>) -> &'static str {
+    if runs != WorkerRuns::Antigravity {
+        return runs.as_str();
+    }
+    match model {
+        Some(m) if !m.is_empty() && !m.starts_with("gemini-") => "antigravity/3p",
+        _ => "antigravity/gemini",
+    }
+}
+
+pub fn quota_text(entry: &TightestQuota, show_plan: bool) -> String {
+    let title = match entry.runner {
+        WorkerRuns::Codex => "Codex",
+        WorkerRuns::Claude => "Claude",
+        WorkerRuns::Antigravity => "Antigravity",
+        WorkerRuns::OpenCode => "",
+    };
+    let tier = if entry.runner == WorkerRuns::Antigravity {
+        entry.group_name.as_deref()
+    } else if show_plan {
+        entry.plan.split_once('/').map(|(_, t)| t)
+    } else {
+        None
+    };
+    let percent = ((entry.remaining * 10_000.0).round() / 100.0) + 0.0;
+    let tier_part = tier
+        .filter(|t| !t.is_empty())
+        .map_or_else(String::new, |t| format!(" {t}"));
+    format!(
+        "{title}{tier_part} {} limit {percent}% left, resets {}",
+        entry.name, entry.reset_label
+    )
+}
+
 impl WorkerQuotas {
     pub fn read(file: PathBuf) -> Self {
         fs::read(file)
@@ -48,15 +94,25 @@ impl WorkerQuotas {
         self.label_at(runs?, model, now)
     }
 
-    fn label_at(&self, runs: WorkerRuns, model: Option<&str>, now: f64) -> Option<String> {
+    pub fn tightest(&self, runs: WorkerRuns, model: Option<&str>) -> Option<TightestQuota> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        self.tightest_at(runs, model, now)
+    }
+
+    pub fn tightest_at(
+        &self,
+        runs: WorkerRuns,
+        model: Option<&str>,
+        now_secs: f64,
+    ) -> Option<TightestQuota> {
         let runner = runs.as_str();
-        let title = match runs {
-            WorkerRuns::Codex => "Codex",
-            WorkerRuns::Claude => "Claude",
-            WorkerRuns::Antigravity => "Antigravity",
-            WorkerRuns::OpenCode => return None,
-        };
-        let plan = if runs == WorkerRuns::Antigravity {
+        if runs == WorkerRuns::OpenCode {
+            return None;
+        }
+        let (plan_key, plan) = if runs == WorkerRuns::Antigravity {
             let keys = match model {
                 Some(model) if !model.is_empty() && !model.starts_with("gemini-") => {
                     ["antigravity/3p", "antigravity/claude-and-gpt-models"]
@@ -64,8 +120,8 @@ impl WorkerQuotas {
                 _ => ["antigravity/gemini", "antigravity/gemini-models"],
             };
             keys.iter()
-                .filter_map(|key| self.0.get(*key))
-                .max_by_key(|plan| plan.read_at)?
+                .filter_map(|key| self.0.get(*key).map(|p| ((*key).to_string(), p)))
+                .max_by_key(|(_, plan)| plan.read_at)?
         } else {
             self.0
                 .iter()
@@ -73,28 +129,33 @@ impl WorkerQuotas {
                     key.as_str() == runner
                         || key.split_once('/').is_some_and(|(kind, _)| kind == runner)
                 })
-                .max_by_key(|(_, plan)| plan.read_at)?
-                .1
+                .max_by_key(|(_, plan)| plan.read_at)
+                .map(|(k, p)| (k.clone(), p))?
         };
         let window = plan
             .windows
             .iter()
-            .filter(|window| window.resets_at > now && window.remaining.is_finite())
+            .filter(|window| window.resets_at > now_secs && window.remaining.is_finite())
             .min_by(|a, b| {
                 b.rejected
                     .cmp(&a.rejected)
                     .then(a.remaining.total_cmp(&b.remaining))
             })?;
-        let percent = (window.remaining * 10_000.0).round() / 100.0;
-        let group = plan
-            .group_name
-            .as_deref()
-            .filter(|_| runs == WorkerRuns::Antigravity);
-        let group = group.map_or_else(String::new, |name| format!(" {name}"));
-        Some(format!(
-            "{title}{group} {} limit {percent}% left, resets {}",
-            window.name, window.reset_label
-        ))
+        Some(TightestQuota {
+            plan: plan_key,
+            runner: runs,
+            group_name: plan.group_name.clone(),
+            name: window.name.clone(),
+            remaining: window.remaining,
+            resets_at: window.resets_at,
+            rejected: window.rejected,
+            reset_label: window.reset_label.clone(),
+        })
+    }
+
+    fn label_at(&self, runs: WorkerRuns, model: Option<&str>, now: f64) -> Option<String> {
+        let tight = self.tightest_at(runs, model, now)?;
+        Some(quota_text(&tight, false))
     }
 }
 
