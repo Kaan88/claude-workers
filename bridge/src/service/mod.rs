@@ -2053,6 +2053,18 @@ impl Profile {
                                 previous_config = true;
                                 note = previous_config_note.into();
                             } else if clients.iter().any(|f| f.ends_with("-private")) {
+                                let private_clients: Vec<&str> = clients
+                                    .iter()
+                                    .filter(|f| f.ends_with("-private"))
+                                    .map(String::as_str)
+                                    .collect();
+                                let started = *private_wait_started.get_or_insert_with(now_ms);
+                                if now_ms().saturating_sub(started) >= private_wait_limit {
+                                    return Err(ServiceError::msg(format!(
+                                        "Timed out waiting for standalone worker leases ({}) to finish so that the worker service can start.",
+                                        private_clients.join(", ")
+                                    )));
+                                }
                                 return wait_for_drain(drain_message, false, &mut drain_started);
                             }
                         }

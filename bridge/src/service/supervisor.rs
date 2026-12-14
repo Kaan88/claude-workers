@@ -14,7 +14,7 @@ use tokio::{
     process::{Child, Command},
     sync::oneshot,
 };
-use workers_core::identity::{check_match, process_birth, ProcessMatch};
+use workers_core::identity::{check_match, kill_verified_tree, process_birth, ProcessMatch};
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -307,44 +307,28 @@ pub async fn launch_independent_supervisor(
         .map_err(|_| "Cannot launch independent worker service.".into())
 }
 
-async fn ended(child: &mut Option<Child>, tree: bool) -> bool {
+async fn ended(child: &mut Option<Child>, tree: bool, birth: Option<&str>) -> bool {
     let Some(c) = child.as_mut() else {
         return true;
     };
-    if c.try_wait().ok().flatten().is_some() {
+    if matches!(c.try_wait(), Ok(Some(_))) {
         return true;
     }
     let Some(pid) = c.id() else {
         return true;
     };
-    #[cfg(windows)]
     if tree {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let sys = env::var("SystemRoot")
-            .or_else(|_| env::var("windir"))
-            .unwrap_or_else(|_| r"C:\Windows".into());
-        let taskkill = Path::new(&sys).join("System32").join("taskkill.exe");
-        let _ = std::process::Command::new(taskkill)
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .env_clear()
-            .env("SystemRoot", &sys)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let verified_killed = birth.is_some_and(|b| kill_verified_tree(pid, b));
+        if !verified_killed {
+            let _ = c.start_kill();
+        }
     } else {
         let _ = c.start_kill();
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (tree, pid);
-        let _ = c.start_kill();
-    }
-    tokio::time::timeout(Duration::from_secs(5), c.wait())
-        .await
-        .is_ok()
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), c.wait()).await,
+        Ok(Ok(_))
+    ) || matches!(c.try_wait(), Ok(Some(_)))
 }
 
 fn leases_mtime_ms(path: &Path) -> u64 {
@@ -429,7 +413,7 @@ pub async fn run_supervisor(
                         child = Some(c);
                     } else {
                         let mut tmp = Some(c);
-                        if !ended(&mut tmp, false).await {
+                        if !ended(&mut tmp, false, None).await {
                             return Err("Failed to record spawned worker service identity.".into());
                         }
                         gen.pid = None;
@@ -476,12 +460,27 @@ pub async fn run_supervisor(
             break;
         }
         let step_ms = if deaf.is_some() { 10_000 } else { 30_000 }.min(idle_ms);
-        let exited = tokio::select! {
-            _ = child.wait() => true,
-            _ = tokio::time::sleep(Duration::from_millis(step_ms)) => false,
+        enum WaitTick {
+            Exited,
+            WaitErr,
+            Tick,
+        }
+        let tick_evt = tokio::select! {
+            res = child.wait() => if res.is_ok() { WaitTick::Exited } else { WaitTick::WaitErr },
+            _ = tokio::time::sleep(Duration::from_millis(step_ms)) => WaitTick::Tick,
         };
-        if exited {
-            break;
+        match tick_evt {
+            WaitTick::Exited => break,
+            WaitTick::WaitErr => {
+                if matches!(child.try_wait(), Ok(Some(_)))
+                    || check_match(pid, &birth_stamp) == ProcessMatch::Dead
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            WaitTick::Tick => {}
         }
 
         let mut should_kill_hung = false;
@@ -559,7 +558,7 @@ pub async fn run_supervisor(
         }
         if should_kill_hung {
             let mut opt = Some(child);
-            let _ = ended(&mut opt, true).await;
+            let _ = ended(&mut opt, true, Some(&birth_stamp)).await;
             child = opt.expect("child");
         }
     }
