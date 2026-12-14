@@ -461,7 +461,7 @@ pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<Proces
             .unwrap_or(0);
         entries.push((pid, ppid, start, format!("{boot}:{start}")));
     }
-    let root = entries.iter().find(|e| e.0 == root_pid)?;
+    let root = entries.iter().find(|e| e.0 == root_pid)?.clone();
     if !same_birth(&root.3, root_birth) {
         return None;
     }

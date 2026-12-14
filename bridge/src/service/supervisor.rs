@@ -16,6 +16,7 @@ use tokio::{
 };
 use workers_core::identity::{check_match, kill_verified_tree, process_birth, ProcessMatch};
 
+#[cfg_attr(not(windows), allow(dead_code))] // the env handover runs only on Windows
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -64,6 +65,7 @@ fn is_sys_env_key(k: &str) -> bool {
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // the env handover runs only on Windows
 pub struct EnvOffer {
     pub port: u16,
     pub token: String,
@@ -71,12 +73,14 @@ pub struct EnvOffer {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // the env handover runs only on Windows
 impl EnvOffer {
     pub fn close(self) {
         self.task.abort();
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // the env handover runs only on Windows
 /// Offers `env` once over loopback TCP for a one-time 64-char hex token.
 /// Matches `process-identity.mjs:offerEnvironment`.
 pub async fn offer_environment(
