@@ -121,6 +121,10 @@ async function run(scenario, worker) {
     cc:{runs:"claude",model:"sonnet"}, ag:{runs:"antigravity",model:"gemini-4-neon"},
     cx:{runs:"codex",model:"gpt-6"}, oc:{runs:"opencode",agent:"build",model:"fake/model"}
   }}));
+  if (worker==="cx") {
+    writeFileSync(join(cwd,"models_cache.json"),JSON.stringify({models:[{slug:"gpt-6",default_reasoning_level:"low"}]}));
+    writeFileSync(join(cwd,"config.toml"),'"model_reasoning_effort" = "high"');
+  }
   const child = spawn(bridge,[],{env,cwd,windowsHide:true,stdio:["pipe","pipe","inherit"],timeout:20000});
   const closed = once(child,"close");
   const replies = lines(child.stdout)[Symbol.asyncIterator]();
@@ -149,6 +153,10 @@ async function run(scenario, worker) {
     }
     const result=await call("result",{job});
     const saved=JSON.parse(readFileSync(join(state,job+".json")));
+    if (worker==="cx" || worker==="ag") {
+      assert.equal(saved.effort,"high");
+      assert.equal(saved.effortDefault,true);
+    }
     if (scenario==="quota" || worker==="cx") {
       const next = await start();
       assert.doesNotMatch(next,/\bjob_\w+/);

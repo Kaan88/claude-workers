@@ -369,6 +369,13 @@ async fn run_limited(
         if let Some(job) = st.jobs.get_mut(&job_id) {
             job.state.wait_pool = None;
             job.state.wait_memory = None;
+            // Settings can change while waiting for a slot. Refresh the display
+            // value without ever turning an inferred default into a CLI override.
+            (job.state.effort, job.state.effort_default) = resolve_job_effort(
+                args.effort.as_deref(),
+                args.worker.as_ref(),
+                &job.state.model,
+            );
         }
         let prev_runner = args
             .session
@@ -543,6 +550,28 @@ mod tests {
             None
         );
 
+        for (config, expected) in [
+            (r#""model_reasoning_effort" = "high" # comment"#, "high"),
+            (
+                r#"instructions = """
+model_reasoning_effort = "low"
+""""#,
+                "medium",
+            ),
+            (
+                r#"profile = "chosen"
+model_reasoning_effort = "medium"
+[profiles.chosen]
+model_reasoning_effort = "xhigh""#,
+                "xhigh",
+            ),
+        ] {
+            fs::write(home.join("config.toml"), config).unwrap();
+            assert_eq!(
+                crate::config::codex_model_default_effort_at(home, "gpt-6.3-astra").as_deref(),
+                Some(expected)
+            );
+        }
         // A top-level model_reasoning_effort wins over the model's own default, as in Codex;
         // keys inside a [table] and look-alike keys do not count.
         fs::write(

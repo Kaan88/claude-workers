@@ -502,39 +502,26 @@ fn codex_default_model_at(home: &Path) -> String {
     codex_top_level_string_at(home, "model")
 }
 
-/// Reads a top-level string key (before any `[table]`) from `CODEX_HOME/config.toml`.
+/// Use the selected profile when present. Quoted keys, comments and multiline
+/// strings must be interpreted by TOML, never by searching individual lines.
 fn codex_top_level_string_at(home: &Path, key: &str) -> String {
-    let file = home.join("config.toml");
-    let Ok(text) = fs::read_to_string(file) else {
+    let Some(config) = fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+    else {
         return String::new();
     };
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            break;
-        }
-        let Some((name, val)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != key {
-            continue;
-        }
-        let val = val.trim();
-        if let Some(inner) = val
-            .strip_prefix('"')
-            .and_then(|s| s.split('"').next())
-            .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))
-        {
-            let trimmed = inner.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    String::new()
+    let profile = config
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| config.get("profiles")?.get(name));
+    profile
+        .and_then(|p| p.get(key))
+        .or_else(|| config.get(key))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
 }
 
 fn codex_cache_lookup_at(home: &Path, model: &str) -> Option<CodexCacheModel> {

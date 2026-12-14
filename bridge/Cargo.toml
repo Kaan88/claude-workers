@@ -18,6 +18,7 @@ workers-core = { path = "../crates/workers-core" }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-std", "io-util", "process", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 regex = "1"
 fancy-regex = "0.14"
 getrandom = "0.3"
