@@ -129,7 +129,7 @@ await test("the server's files hold no old name, and the bridge reference table 
   const text = (name) => readFileSync(new URL(name, root), "utf8");
   const guide = text("docs/bridge.md");
   // Settings added after the migration are documented under their current names.
-  const currentOnly = ["WORKERS_CONFIG_DRAIN_WAIT_MS"];
+  const currentOnly = ["WORKERS_CONFIG_DRAIN_WAIT_MS", "WORKERS_MIN_FREE_MB"];
   const old = new RegExp(`\\b(${[...Object.keys(VARIABLES), ...Object.keys(TOOLS)].join("|")})\\b|mcp__opencode|BRIDGE_|opencode-agent|claude-flash-bridge`);
   for (const file of ["server.mjs", "job-service.mjs", "process-identity.mjs", "bridge-auth.mjs", "supervisor.mjs", "worker-config.mjs"]) {
     const lines = text(file).split("\n");
