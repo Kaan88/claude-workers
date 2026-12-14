@@ -158,6 +158,7 @@ await test("a queued job's line gives its place among those waiting for the same
   assert.match(bridge.listLine(queued[2], queued, 13000), /^job_a_2 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s, place 2\/2 waiting for the machine$/);
   const run = { id: "job_a_3", status: "running", owner: process.pid, model: "m", started: 0, running: 1000, lastEvent: 9000, lastTool: "shell", session: "ses_1", inFlight: { label: 'shell "x"', since: 4000 } };
   assert.match(bridge.listLine(run, [], 13000), /running 12s · last tool shell · last output 4s ago · in flight: shell "x" for 9s · session ses_1$/);
+  assert.match(bridge.listLine({ ...run, model: "antigravity/gemini-4-neon", effort: "medium" }, [], 13000), /^job_a_3 running · antigravity\/gemini-4-neon medium · /);
 });
 
 await test("a setting that is no number falls back to its default instead of becoming NaN", () => {
@@ -1103,6 +1104,14 @@ await test("Antigravity refuses a worker's conflicting effort before launching a
     assert.match(refused.text, /gemini-4-hydrogen-high.*conflicts.*bare model family "gemini-4-hydrogen"/);
   }
   assert.equal(existsSync(join(srv.env.FAKE_DIR, "agy.log")), false);
+}));
+
+await test("a job records the effort it started with in its saved state", () => withAgy("job-effort", { WORKERS_ALLOW_ANY: "1" }, async (srv) => {
+  const id = await srv.run({ prompt: "effort", model: "antigravity/gemini-4-hydrogen", effort: "medium" });
+  assert.match((await srv.result(id)).text, /^PONG/);
+  const saved = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, `${id}.json`), "utf8"));
+  assert.equal(saved.effort, "medium");
+  assert.match(bridge.listLine({ ...saved, status: "running", running: saved.started }, []), new RegExp(`^${id} running · antigravity/gemini-4-hydrogen medium · `));
 }));
 
 await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {

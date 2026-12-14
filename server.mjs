@@ -1702,6 +1702,8 @@ function startJob(args) {
   const ref = resolveModel(args);
   const local = findModel(ref)?.local ? localPool(ref) : null;
   state.model = ref;
+  const effort = args.effort || args._w?.effort; // empty: the CLI's own default
+  if (effort) state.effort = String(effort);
   job.promise = limited(job, local, () => (job.cancelled ? finish(job, "cancelled", "cancelled before it started") : runAgent(job, args)));
   jobs.set(id, job);
   clearCancel(id); // a request left for an earlier job of this id is not for this one
@@ -3348,9 +3350,10 @@ const poolSize = (pool) => (pool === "all" ? MAX_CONCURRENT : LOCAL_CONCURRENT);
 
 // One line per job. `queued` is every queued job, oldest first: a job's place is its rank among those waiting for the same pool.
 export function listLine(s, queued, now = Date.now()) {
-  if (s.status === "lost") return `${s.id} lost · ${s.model || "model?"} · owner pid ${s.owner}`;
+  const model = `${s.model || "model?"}${s.effort ? ` ${s.effort}` : ""}`;
+  if (s.status === "lost") return `${s.id} lost · ${model} · owner pid ${s.owner}`;
   const owner = `owner pid ${s.owner} alive`;
-  const head = `${s.id} ${s.status} · ${s.model || "model?"} · ${owner} · started ${clock(s.started)}`;
+  const head = `${s.id} ${s.status} · ${model} · ${owner} · started ${clock(s.started)}`;
   if (s.status === "queued") {
     if (s.profileNote) return `${head} · queued ${secs(now - s.started)} · ${s.profileNote}`;
     if (!s.waitPool) return `${head} · queued ${secs(now - s.started)}, about to start`;
