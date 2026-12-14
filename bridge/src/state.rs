@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use workers_core::{
-    identity::{alive, kill_verified_tree, matches, ChildJob},
+    identity::{alive, check_match, kill_verified_tree, ChildJob, ProcessMatch},
     workers::WorkerRuns,
 };
 
@@ -1081,7 +1081,7 @@ impl StateStore {
                 let child_alive = st
                     .child_pid
                     .zip(st.child_birth.as_deref())
-                    .is_some_and(|(p, b)| matches(p, b).unwrap_or(true));
+                    .is_some_and(|(p, b)| check_match(p, b) != ProcessMatch::Dead);
                 if st.is_pending() || child_alive {
                     continue;
                 }

@@ -14,7 +14,7 @@ use tokio::{
     process::{Child, Command},
     sync::oneshot,
 };
-use workers_core::identity::{matches as process_matches, process_birth};
+use workers_core::identity::{check_match, process_birth, ProcessMatch};
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -493,7 +493,7 @@ pub async fn run_supervisor(
                 if cur.pid != Some(pid) || cur.birth.as_deref() != Some(birth_stamp.as_str()) {
                     return Ok(());
                 }
-                if !process_matches(pid, &birth_stamp).unwrap_or(false) {
+                if check_match(pid, &birth_stamp) != ProcessMatch::Alive {
                     return Ok(());
                 }
                 let svc = profile.endpoint_for(&cur, port);

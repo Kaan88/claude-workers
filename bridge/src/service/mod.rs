@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::process::Command;
 use workers_core::{
-    identity::{legacy_bridge, legacy_worker, matches as process_matches, process_birth},
+    identity::{check_match, legacy_bridge, legacy_worker, process_birth, ProcessMatch},
     jsonc::{decode_jsonc, is_secret_key_name, provider_secrets, without_magic, Sha256},
     lock::atomic_write_retry,
     paths::home_path,
@@ -72,7 +72,7 @@ pub struct ConfigDrain {
     pub fallbacks: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub hash: String,
@@ -658,30 +658,44 @@ impl Profile {
             ticket: 0,
         };
 
-        let read_peers = || -> Vec<(String, AdmissionTicket)> {
+        let read_peers = || -> Result<Vec<(String, AdmissionTicket)>, ServiceError> {
             let mut out = Vec::new();
-            let Ok(entries) = fs::read_dir(&self.admission) else {
-                return out;
-            };
-            for entry in entries.flatten() {
+            let entries = fs::read_dir(&self.admission)
+                .map_err(|e| ServiceError::msg(format!("Could not read admission dir: {e}")))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    ServiceError::msg(format!("Could not read admission entry: {e}"))
+                })?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name == id || name.ends_with(".tmp") {
                     continue;
                 }
                 let p = entry.path();
-                let Ok(text) = fs::read_to_string(&p) else {
-                    continue;
+                let text = match fs::read_to_string(&p) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        return Err(ServiceError::msg(format!(
+                            "Invalid worker profile file: {name}"
+                        )));
+                    }
                 };
-                let Ok(rec) = serde_json::from_str::<AdmissionTicket>(&text) else {
-                    continue;
-                };
-                if !process_matches(rec.pid, &rec.birth).unwrap_or(false) {
-                    let _ = fs::remove_file(&p);
-                    continue;
+                let rec = serde_json::from_str::<AdmissionTicket>(&text).map_err(|_| {
+                    ServiceError::msg(format!("Invalid worker profile file: {name}"))
+                })?;
+                match check_match(rec.pid, &rec.birth) {
+                    ProcessMatch::Alive => out.push((name, rec)),
+                    ProcessMatch::Dead => {
+                        let _ = fs::remove_file(&p);
+                    }
+                    ProcessMatch::Unknown => {
+                        return Err(ServiceError::msg(
+                            "Cannot verify worker process creation time.",
+                        ));
+                    }
                 }
-                out.push((name, rec));
             }
-            out
+            Ok(out)
         };
 
         atomic_json(&file, &ticket)?;
@@ -693,7 +707,7 @@ impl Profile {
         }
         let _guard = Guard(file.clone());
 
-        let max_ticket = read_peers()
+        let max_ticket = read_peers()?
             .iter()
             .map(|(_, r)| r.ticket)
             .max()
@@ -703,7 +717,7 @@ impl Profile {
 
         let until = now_ms() + 120_000;
         loop {
-            let blocked = read_peers().iter().any(|(name, r)| {
+            let blocked = read_peers()?.iter().any(|(name, r)| {
                 r.ticket == 0
                     || r.ticket < ticket.ticket
                     || (r.ticket == ticket.ticket && name.as_str() < id.as_str())
@@ -800,16 +814,17 @@ impl Profile {
                     "An older bridge (3.4.0, process {pid}) is still using the worker profile. Close or restart the Claude session that runs it, then retry."
                 )));
             }
-            let owner_alive = rec
+            // Fail closed: both Alive and Unknown protect the lease from abandonment or interrupt.
+            let owner_active = rec
                 .as_ref()
                 .and_then(|r| r.pid.map(|p| (p, r.birth.as_str())))
-                .is_some_and(|(p, b)| process_matches(p, b).unwrap_or(false));
-            let child_alive = f.ends_with("-private")
+                .is_some_and(|(p, b)| check_match(p, b) != ProcessMatch::Dead);
+            let child_active = f.ends_with("-private")
                 && rec
                     .as_ref()
                     .and_then(|r| r.child.as_ref())
-                    .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false));
-            if owner_alive || child_alive {
+                    .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead);
+            if owner_active || child_active {
                 clients.push(f);
                 if let Some(ses) = rec.and_then(|r| r.session) {
                     held.insert(ses);
@@ -906,7 +921,7 @@ impl Profile {
                     } else if rec
                         .child
                         .as_ref()
-                        .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false))
+                        .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead)
                     {
                         if let Some(name) = file.file_name() {
                             clients.push(name.to_string_lossy().into_owned());
@@ -916,7 +931,7 @@ impl Profile {
                 } else if rec
                     .child
                     .as_ref()
-                    .is_some_and(|c| process_matches(c.pid, &c.birth).unwrap_or(false))
+                    .is_some_and(|c| check_match(c.pid, &c.birth) != ProcessMatch::Dead)
                 {
                     if let Some(name) = file.file_name() {
                         clients.push(name.to_string_lossy().into_owned());
@@ -977,10 +992,10 @@ impl Profile {
         }
 
         let end = now_ms() + 3000;
-        while process_matches(svc.pid, &svc.birth).unwrap_or(false) && now_ms() < end {
+        while check_match(svc.pid, &svc.birth) != ProcessMatch::Dead && now_ms() < end {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        if process_matches(svc.pid, &svc.birth).unwrap_or(false) {
+        if check_match(svc.pid, &svc.birth) != ProcessMatch::Dead {
             return Ok(false);
         }
         self.forget(gen)?;
@@ -1013,7 +1028,7 @@ impl Profile {
                     || gen.stopping.is_some()
                     || gen.pid != Some(svc.pid)
                     || gen.birth.as_deref() != Some(svc.birth.as_str())
-                    || !process_matches(svc.pid, &svc.birth).unwrap_or(false)
+                    || check_match(svc.pid, &svc.birth) != ProcessMatch::Alive
                     || !self.readers(Some(svc)).await?.is_empty()
                 {
                     return Ok(());
@@ -1244,57 +1259,66 @@ impl Profile {
                         }
                     }
 
-                    let gen_matches = gen
+                    let gen_status = gen
                         .as_ref()
                         .and_then(|g| g.pid.zip(g.birth.as_deref()))
-                        .is_some_and(|(p, b)| process_matches(p, b).unwrap_or(false));
+                        .map(|(p, b)| check_match(p, b))
+                        .unwrap_or(ProcessMatch::Dead);
 
-                    if gen_matches {
-                        let g = gen.as_mut().expect("checked");
-                        if let Some(stopping_at) = g.stopping {
-                            if now_ms().saturating_sub(stopping_at) < 15_000 {
-                                return Ok(None);
-                            }
-                            g.stopping = None;
-                            self.write_manifest(g)?;
-                        }
-                        let ep = self.endpoint(g);
-                        let is_ok = match &ep {
-                            Some(e) => {
-                                self.healthy(
-                                    e,
-                                    Duration::from_millis(if waited > 0 { 6000 } else { 1500 }),
-                                )
-                                .await
-                            }
-                            None => false,
-                        };
-                        if !is_ok {
-                            waited += 1;
-                            if now_ms() < deadline {
-                                return Ok(None);
-                            }
+                    match gen_status {
+                        ProcessMatch::Unknown => {
                             return Err(ServiceError::msg(
-                                "Worker service is alive but not responding; jobs.db is reserved. Its supervisor ends a service that stays silent; retry in a few minutes.",
+                                "Cannot verify worker process creation time.",
                             ));
                         }
-                        svc = ep;
-                    } else {
-                        if let Some(g) = gen.as_mut() {
-                            if g.birth.is_none() {
-                                if let (Some(r), Some(port)) = (self.registered(), g.port) {
-                                    if r.url == format!("http://127.0.0.1:{port}")
-                                        && legacy_worker(r.pid, port)
-                                    {
-                                        return Err(ServiceError::msg(format!(
-                                            "A worker service that this bridge did not start is running unsupervised (process {}, port {}), most likely left by an older bridge (3.4.0). Close or restart every Claude session that still runs the old bridge, end that process, then retry.",
-                                            r.pid, port
-                                        )));
+                        ProcessMatch::Alive => {
+                            let g = gen.as_mut().expect("checked");
+                            if let Some(stopping_at) = g.stopping {
+                                if now_ms().saturating_sub(stopping_at) < 15_000 {
+                                    return Ok(None);
+                                }
+                                g.stopping = None;
+                                self.write_manifest(g)?;
+                            }
+                            let ep = self.endpoint(g);
+                            let is_ok = match &ep {
+                                Some(e) => {
+                                    self.healthy(
+                                        e,
+                                        Duration::from_millis(if waited > 0 { 6000 } else { 1500 }),
+                                    )
+                                    .await
+                                }
+                                None => false,
+                            };
+                            if !is_ok {
+                                waited += 1;
+                                if now_ms() < deadline {
+                                    return Ok(None);
+                                }
+                                return Err(ServiceError::msg(
+                                    "Worker service is alive but not responding; jobs.db is reserved. Its supervisor ends a service that stays silent; retry in a few minutes.",
+                                ));
+                            }
+                            svc = ep;
+                        }
+                        ProcessMatch::Dead => {
+                            if let Some(g) = gen.as_mut() {
+                                if g.birth.is_none() {
+                                    if let (Some(r), Some(port)) = (self.registered(), g.port) {
+                                        if r.url == format!("http://127.0.0.1:{port}")
+                                            && legacy_worker(r.pid, port)
+                                        {
+                                            return Err(ServiceError::msg(format!(
+                                                "A worker service that this bridge did not start is running unsupervised (process {}, port {}), most likely left by an older bridge (3.4.0). Close or restart every Claude session that still runs the old bridge, end that process, then retry.",
+                                                r.pid, port
+                                            )));
+                                        }
                                     }
                                 }
-                            }
-                            if g.pid.is_some() || g.stopping.is_some() {
-                                self.forget(g)?;
+                                if g.pid.is_some() || g.stopping.is_some() {
+                                    self.forget(g)?;
+                                }
                             }
                         }
                     }
@@ -1983,36 +2007,44 @@ pub struct ServiceLease {
 }
 
 impl ServiceLease {
-    pub fn track(&self, session: &str) {
+    pub fn track(&self, session: &str) -> Result<(), ServiceError> {
         if self.svc.is_none() || session.is_empty() {
-            return;
+            return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
         if g.rec.session.as_deref() != Some(session) {
             g.rec.session = Some(session.to_string());
-            let _ = atomic_json(&self.file, &g.rec);
+            atomic_json(&self.file, &g.rec)?;
         }
+        Ok(())
     }
 
-    pub fn starting(&self, title: &str, session: Option<&str>) {
+    pub fn starting(&self, title: &str, session: Option<&str>) -> Result<(), ServiceError> {
         if self.svc.is_none() {
-            return;
+            return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
         g.rec.title = Some(title.to_string());
         g.rec.session = session.filter(|s| !s.is_empty()).map(str::to_string);
-        let _ = atomic_json(&self.file, &g.rec);
+        atomic_json(&self.file, &g.rec)
     }
 
-    pub fn bind_client(&self, pid: u32) {
-        let Ok(Some(stamp)) = process_birth(pid) else {
-            return;
+    pub fn bind_client(&self, pid: u32) -> Result<(), ServiceError> {
+        let stamp = match process_birth(pid) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                return Err(ServiceError::msg(format!(
+                    "Cannot verify worker client process creation time: {e}"
+                )));
+            }
         };
         let mut g = self.inner.lock().unwrap();
         if !g.released && !g.abandoned {
             g.rec.child = Some(LeaseChild { pid, birth: stamp });
-            let _ = atomic_json(&self.file, &g.rec);
+            atomic_json(&self.file, &g.rec)?;
         }
+        Ok(())
     }
 
     pub fn abandon(&self) {
@@ -2422,5 +2454,135 @@ mod tests {
             "magic-context must be stripped"
         );
         assert!(written.contains("{env:WORKERS_PROVIDER_"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_corrupt_admission_ticket_propagates_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = test_profile(dir.path());
+        fs::create_dir_all(&profile.admission).unwrap();
+        let bad = profile.admission.join("corrupt-peer");
+        fs::write(&bad, "{not valid json").unwrap();
+
+        let err = profile
+            .locked(|| async { Ok::<(), ServiceError>(()) })
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("Invalid worker profile file"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(bad.exists(), "corrupt admission ticket must not be discarded");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unknown_identity_fails_closed_in_admission_readers_and_acquire() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = test_profile(dir.path());
+        fs::create_dir_all(&profile.admission).unwrap();
+        fs::create_dir_all(&profile.leases).unwrap();
+
+        // 1. Admission ticket owned by unverifiable PID 4 must fail closed and NOT be deleted.
+        let peer_ticket = profile.admission.join("peer-sys");
+        fs::write(
+            &peer_ticket,
+            r#"{"pid":4,"birth":"639000000000000000","ticket":1}"#,
+        )
+        .unwrap();
+        let err = profile
+            .locked(|| async { Ok::<(), ServiceError>(()) })
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("Cannot verify"),
+            "expected verification error, got: {}",
+            err.message
+        );
+        assert!(
+            peer_ticket.exists(),
+            "unverifiable peer admission ticket must not be discarded"
+        );
+        fs::remove_file(&peer_ticket).unwrap();
+
+        // 2. Lease owned by unverifiable PID 4 must be kept in `clients` (never marked stale).
+        let lease_file = profile.leases.join("4-abc-service");
+        fs::write(
+            &lease_file,
+            r#"{"pid":4,"birth":"639000000000000000","session":"ses_1"}"#,
+        )
+        .unwrap();
+        let clients = profile.readers(None).await.unwrap();
+        assert!(
+            clients.iter().any(|c| c == "4-abc-service"),
+            "unverifiable lease must be kept as active client: {clients:?}"
+        );
+        assert!(
+            lease_file.exists(),
+            "unverifiable lease file must not be removed"
+        );
+        fs::remove_file(&lease_file).unwrap();
+
+        // 3. Manifest referencing unverifiable PID 4 must fail closed and NOT forget generation.
+        let gen = Manifest {
+            hash: "abc".into(),
+            pid: Some(4),
+            birth: Some("639000000000000000".into()),
+            port: Some(41234),
+            ..Default::default()
+        };
+        profile.write_manifest(&gen).unwrap();
+        let err = profile
+            .acquire(AcquireOptions::default())
+            .await
+            .err()
+            .expect("acquire must fail closed on unknown service pid");
+        assert!(
+            err.message.contains("Cannot verify"),
+            "expected verification error, got: {}",
+            err.message
+        );
+        let after = profile.read_manifest().unwrap().unwrap();
+        assert_eq!(
+            after.pid,
+            Some(4),
+            "manifest must not be forgotten when service identity is unknown"
+        );
+    }
+
+    #[test]
+    fn lease_update_failures_are_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = test_profile(dir.path());
+        // Target an existing directory so atomic_json cannot replace it with a file.
+        let blocked_path = dir.path().join("blocked-lease-dir");
+        fs::create_dir_all(&blocked_path).unwrap();
+        let lease = ServiceLease {
+            profile,
+            svc: Some(ServiceEndpoint {
+                pid: std::process::id(),
+                url: "http://127.0.0.1:1".into(),
+                password: "p".into(),
+                birth: "1".into(),
+            }),
+            note: String::new(),
+            previous_config: false,
+            file: blocked_path,
+            inner: Arc::new(StdMutex::new(LeaseInner {
+                rec: LeaseRecord {
+                    pid: Some(std::process::id()),
+                    birth: "1".into(),
+                    title: None,
+                    session: None,
+                    child: None,
+                },
+                abandoned: false,
+                released: false,
+            })),
+        };
+        assert!(lease.starting("claude-delegate j1", None).is_err());
+        assert!(lease.track("ses_1").is_err());
+        assert!(lease.bind_client(std::process::id()).is_err());
     }
 }

@@ -26,7 +26,10 @@ use tokio::{
     sync::{mpsc, oneshot, Mutex, Notify},
 };
 use workers_core::{
-    identity::{matches, process_birth, process_descendants, ProcessRecord},
+    identity::{
+        check_match, kill_verified_tree, process_birth, process_descendants, ProcessMatch,
+        ProcessRecord,
+    },
     paths::home_path,
     quota::{parse_codex_quota, record_quotas},
 };
@@ -484,7 +487,7 @@ pub async fn cleanup_codex_temp(
         let active = !is_closed()
             || records
                 .iter()
-                .any(|r| matches(r.pid, &r.birth).unwrap_or(true));
+                .any(|r| check_match(r.pid, &r.birth) != ProcessMatch::Dead);
         if !active {
             remove_codex_temp(temp);
             return;
@@ -1856,7 +1859,7 @@ pub async fn run_codex(
             }
             if let CodexTreeState::Captured(ref descendants) = codex_tree {
                 for rec in descendants {
-                    if workers_core::identity::kill_verified_tree(rec.pid, &rec.birth) {
+                    if kill_verified_tree(rec.pid, &rec.birth) {
                         tree_killed = true;
                     }
                 }
@@ -1906,7 +1909,7 @@ pub async fn run_codex(
             }
             if let CodexTreeState::Captured(ref descendants) = codex_tree {
                 for rec in descendants {
-                    workers_core::identity::kill_verified_tree(rec.pid, &rec.birth);
+                    kill_verified_tree(rec.pid, &rec.birth);
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

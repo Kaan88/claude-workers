@@ -265,7 +265,11 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
             .map_err(|e| format!("Failed to spawn opencode auth: {e}"))?;
         if svc.is_none() {
             if let Some(pid) = child.id() {
-                lease.bind_client(pid);
+                if let Err(e) = lease.bind_client(pid) {
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    return Err(format!("Failed to bind auth client to lease: {}", e.message));
+                }
             }
         }
         let status = tokio::time::timeout(Duration::from_secs(600), child.wait())

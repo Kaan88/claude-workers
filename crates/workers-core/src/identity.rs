@@ -19,7 +19,39 @@ pub fn same_birth(a: &str, b: &str) -> bool {
             && coarse(a) == coarse(b))
 }
 
+/// Three-valued process identity check against a recorded `(pid, birth)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessMatch {
+    /// Confirmed alive and its creation time matches the recorded birth stamp.
+    Alive,
+    /// Confirmed absent (exited) or replaced by a different process instance.
+    Dead,
+    /// Identity could not be verified (e.g. access denied or transient OS error).
+    /// Callers must fail closed and never treat `Unknown` as proof of death.
+    Unknown,
+}
+
+/// Checks whether a live process matches a recorded birth stamp, distinguishing
+/// confirmed-dead from unverifiable (`Unknown`).
+pub fn check_match(pid: u32, expected_birth: &str) -> ProcessMatch {
+    if pid == 0 || expected_birth.is_empty() {
+        return ProcessMatch::Dead;
+    }
+    match process_birth(pid) {
+        Ok(Some(actual)) => {
+            if same_birth(&actual, expected_birth) {
+                ProcessMatch::Alive
+            } else {
+                ProcessMatch::Dead
+            }
+        }
+        Ok(None) => ProcessMatch::Dead,
+        Err(_) => ProcessMatch::Unknown,
+    }
+}
+
 /// Checks whether a live process matches a recorded birth stamp.
+/// Propagates OS/permission errors rather than treating unreadable processes as dead.
 pub fn matches(pid: u32, expected_birth: &str) -> io::Result<bool> {
     if pid == 0 || expected_birth.is_empty() {
         return Ok(false);
@@ -27,7 +59,6 @@ pub fn matches(pid: u32, expected_birth: &str) -> io::Result<bool> {
     match process_birth(pid) {
         Ok(Some(actual)) => Ok(same_birth(&actual, expected_birth)),
         Ok(None) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -910,7 +941,7 @@ pub fn command_line(pid: u32) -> Option<String> {
 /// Checks whether `pid` is a live 3.4.0 Node bridge (`server.mjs` or `bridge-auth.mjs`).
 /// Matches `process-identity.mjs:legacyBridge`.
 pub fn legacy_bridge(pid: u32) -> bool {
-    if process_birth(pid).ok().flatten().is_none() {
+    if !alive(pid) {
         return false;
     }
     let Some(cmd) = command_line(pid) else {
@@ -994,8 +1025,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn matches_system_pid_returns_false_not_error() {
-        assert!(!matches(4, "1").unwrap());
+    fn check_match_system_pid_is_unknown_and_matches_errors() {
+        assert_eq!(check_match(4, "1"), ProcessMatch::Unknown);
+        assert!(matches(4, "1").is_err());
     }
 
     #[cfg(windows)]

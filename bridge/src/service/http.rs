@@ -4,7 +4,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use workers_core::identity::{matches as process_matches, owns_port};
+use workers_core::identity::{check_match, owns_port, ProcessMatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEndpoint {
@@ -213,7 +213,7 @@ pub async fn service_api(
     let Some(port) = parse_loopback_port(&svc.url) else {
         return Err("Worker service listener could not be verified.".into());
     };
-    if !process_matches(svc.pid, &svc.birth).unwrap_or(false) {
+    if check_match(svc.pid, &svc.birth) != ProcessMatch::Alive {
         return Err("Worker service listener could not be verified.".into());
     }
 
@@ -231,7 +231,7 @@ pub async fn service_api(
     // Authenticate on this exact connection. Checking a listener then opening
     // a second socket would let a port rebound race inherit its Basic header.
     if !owns_port(svc.pid, port, Some(local_port))
-        || !process_matches(svc.pid, &svc.birth).unwrap_or(false)
+        || check_match(svc.pid, &svc.birth) != ProcessMatch::Alive
     {
         return Err("Worker service listener could not be verified.".into());
     }

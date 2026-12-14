@@ -1180,7 +1180,18 @@ pub async fn run_opencode(
         "claude-delegate".to_string()
     };
     if let Some(ref l) = lease {
-        l.starting(&title, args.session.as_deref());
+        if let Err(e) = l.starting(&title, args.session.as_deref()) {
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                format!("Failed to record worker service lease: {}", e.message),
+                false,
+            );
+            return;
+        }
     }
 
     let build_oc_args = |ses: Option<&str>, attach: &[String], lease_ref: Option<&ServiceLease>| {
@@ -1257,7 +1268,24 @@ pub async fn run_opencode(
     let mut child_job = attach_child_job(&child);
     let mut child_pid = child.id().unwrap_or(0);
     if let Some(ref l) = lease {
-        l.bind_client(child_pid);
+        if let Err(e) = l.bind_client(child_pid) {
+            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+            if !job_killed {
+                let _ = child.kill().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            drop(log_file);
+            release_lease(&mut lease);
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                format!("Failed to bind worker client to service lease: {}", e.message),
+                false,
+            );
+            return;
+        }
     }
     let child_birth = process_birth(child_pid).ok().flatten();
 
@@ -1442,24 +1470,37 @@ pub async fn run_opencode(
                             } else {
                                 None
                             };
-                            let mut st = state.lock().await;
-                            if let Some(j) = st.jobs.get_mut(&job_id) {
-                                let prev_ev = j.state.last_event.unwrap_or(j.state.started);
-                                acc.peak_idle = acc.peak_idle.max(now.saturating_sub(prev_ev));
-                                j.state.last_event = Some(now);
-                                if let Some(ref ev) = event {
-                                    acc.absorb(&mut j.state, ev);
-                                    if !j.state.session.is_empty() {
-                                        if ev.get("sessionID").and_then(Value::as_str) == Some(j.state.session.as_str()) {
-                                            oc_session_ready = true;
-                                        }
-                                        if let Some(ref l) = lease {
-                                            l.track(&j.state.session);
-                                        } else if owner_ep.is_none() {
-                                            owner_ep = owner_endpoint();
+                            let mut lease_track_err: Option<String> = None;
+                            {
+                                let mut st = state.lock().await;
+                                if let Some(j) = st.jobs.get_mut(&job_id) {
+                                    let prev_ev = j.state.last_event.unwrap_or(j.state.started);
+                                    acc.peak_idle = acc.peak_idle.max(now.saturating_sub(prev_ev));
+                                    j.state.last_event = Some(now);
+                                    if let Some(ref ev) = event {
+                                        acc.absorb(&mut j.state, ev);
+                                        if !j.state.session.is_empty() {
+                                            if ev.get("sessionID").and_then(Value::as_str) == Some(j.state.session.as_str()) {
+                                                oc_session_ready = true;
+                                            }
+                                            if let Some(ref l) = lease {
+                                                if let Err(e) = l.track(&j.state.session) {
+                                                    lease_track_err = Some(e.message);
+                                                }
+                                            } else if owner_ep.is_none() {
+                                                owner_ep = owner_endpoint();
+                                            }
                                         }
                                     }
                                 }
+                            }
+                            if let Some(err) = lease_track_err {
+                                abort_reason = Some((
+                                    "failed",
+                                    format!("Failed to persist worker session lease: {err}"),
+                                    false,
+                                ));
+                                break;
                             }
                             dirty = true;
                         }
@@ -1895,7 +1936,10 @@ pub async fn run_opencode(
                     if let Some(old) = lease.take() {
                         old.release();
                     }
-                    repl.track(&cur_ses);
+                    if let Err(e) = repl.track(&cur_ses) {
+                        repl.release();
+                        return Err(format!("Failed to update replacement lease: {}", e.message));
+                    }
                     lease = Some(repl);
                 }
                 let target_mode = match lease.as_ref().and_then(|l| l.svc.clone()) {
@@ -1937,6 +1981,40 @@ pub async fn run_opencode(
                     child = new_child;
                     child_job = attach_child_job(&child);
                     child_pid = child.id().unwrap_or(0);
+                    if let Some(ref l) = lease {
+                        if let Err(e) = l.bind_client(child_pid) {
+                            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+                            if !job_killed {
+                                let _ = child.kill().await;
+                            }
+                            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            acc.errors.push(format!(
+                                "Failed to bind reconnected worker client to lease: {}",
+                                e.message
+                            ));
+                            let note = resume_note(false, &cur_ses, None, None);
+                            let reply = {
+                                let st = state.lock().await;
+                                let mut js = st
+                                    .jobs
+                                    .get(&job_id)
+                                    .map(|j| j.state.clone())
+                                    .unwrap_or_default();
+                                build_summary(
+                                    &mut js,
+                                    &acc,
+                                    "failed",
+                                    "could not bind reconnected opencode client to its service lease",
+                                    &note,
+                                )
+                            };
+                            drop(log_file);
+                            release_lease(&mut lease);
+                            let mut st = state.lock().await;
+                            finish_job(&mut st, &job_id, "failed", reply, false);
+                            return;
+                        }
+                    }
                     let new_birth = process_birth(child_pid).ok().flatten();
                     {
                         let mut st = state.lock().await;
