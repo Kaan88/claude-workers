@@ -15,7 +15,7 @@ use workers_core::{
     },
 };
 
-pub const VERSION: &str = "4.5.1";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MIN_MS: u64 = 60 * 1000;
 pub const MAX_TIMEOUT_MS: u64 = 4 * 60 * MIN_MS;
 #[allow(dead_code)] // Used in Phase 1b job lifecycle

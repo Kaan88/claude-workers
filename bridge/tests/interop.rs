@@ -116,6 +116,23 @@ fn file_url(path: &Path) -> String {
     }
 }
 
+/// The Rust bridge has its own version (5.x) while server.mjs stays at 4.x as the reference;
+/// everything else in a response must still be byte-identical.
+fn without_server_version(raw: String) -> String {
+    let marker = "\"name\":\"claude-workers\",\"version\":\"";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(at) = rest.find(marker) {
+        let start = at + marker.len();
+        out.push_str(&rest[..start]);
+        let end = rest[start..].find('"').map_or(rest.len(), |e| start + e);
+        out.push_str("<version>");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
 fn initialize_and_tools_list_are_byte_identical_to_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -208,8 +225,8 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
         "clientInfo": { "name": "interop-test", "version": "1.0" }
     });
     assert_eq!(
-        rust_srv.rpc_raw("initialize", init_params.clone()),
-        node_srv.rpc_raw("initialize", init_params),
+        without_server_version(rust_srv.rpc_raw("initialize", init_params.clone())),
+        without_server_version(node_srv.rpc_raw("initialize", init_params)),
         "initialize response must be byte-identical to Node"
     );
     assert_eq!(
@@ -243,8 +260,8 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
         }
     });
     assert_eq!(
-        rust_srv.rpc_raw("server/discover", modern_meta.clone()),
-        node_srv.rpc_raw("server/discover", modern_meta.clone()),
+        without_server_version(rust_srv.rpc_raw("server/discover", modern_meta.clone())),
+        without_server_version(node_srv.rpc_raw("server/discover", modern_meta.clone())),
         "server/discover response must be byte-identical to Node"
     );
     assert_eq!(
