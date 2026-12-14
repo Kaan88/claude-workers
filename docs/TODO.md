@@ -41,13 +41,11 @@ Using `excludeDefaultComponents: true` also drops per-run prompt overhead from ~
 ~420–680 tokens (verified with `agy 1.5.30`).
 
 What is left:
-- **Owner decision on Google's terms:** see [antigravity-gateway-terms.md](research/antigravity-gateway-terms.md).
-  Google's Antigravity Additional Terms of Service explicitly prohibit "repurposing the Antigravity
-  harness to act as a raw model proxy for an external agent loop or inference backend" and sharing
-  individual entitlements across users. Decide whether to enable `--agy-model` in production.
-- **Manual server setup (Linux, if enabled):** as the user that runs `model-gateway`, install `agy`
-  (putting it at an absolute path such as `~/.local/bin/agy`), run `agy login --no-browser` and
-  complete the OAuth code paste, verify `agy models` succeeds, add `--agy /home/<user>/.local/bin/agy`
-  and `--agy-model <family>` (e.g. `gemini-4-neon`) to the systemd unit / `gateway.conf`, and
-  occasionally prune saved conversations with `agy conversations clean` (`agy 1.5.30` has no
-  no-session flag).
+- **Terms:** Google prohibits this use ([antigravity-gateway-terms.md](research/antigravity-gateway-terms.md)).
+  The owner accepted the risk for a secondary Google account on 2026-12-14. Keep gateway keys to the owner:
+  sharing one plan across users is a separate violation.
+- **Deployed 2026-12-14** on the LAN server with `--agy-model gemini-4-neon-medium` (gateway `b6e83af`, agy 1.5.30).
+  Plain and streamed chat requests answered. Sign in with the SSH variables hidden (see the gateway docs,
+  "Signing in on a server over SSH").
+- **Left:** prune saved conversations now and then with `agy conversations clean` (agy 1.5.30 has no
+  no-session flag); Google's own tools-through-MCP path is checked only on Windows.

@@ -1246,6 +1246,17 @@ refused at startup.
 > raw model proxy for an external agent loop or inference backend" and sharing entitlements across
 > multiple users.
 
+**Signing in on a server over SSH.** `agy` picks its credential store from its environment. In an
+SSH session it saves and reads one file. Without the SSH variables, which is how systemd starts
+the gateway, it tries the desktop keyring and then a different file. A sign-in made only over SSH
+therefore looks absent to the gateway: requests fail with "authentication failed or timed out",
+and agy's log says "not logged in and no controlling terminal". Sign in with the SSH variables
+hidden, as the gateway's user:
+
+    env -u SSH_CLIENT -u SSH_CONNECTION -u SSH_TTY ~/.local/bin/agy login --no-browser
+
+and check it the same way with `agy login --status`. (Found with `agy 1.5.30` on Linux, 2026-12-14.)
+
 What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
 
 - **Lockdown and system prompt.** Each run writes a workspace custom agent
