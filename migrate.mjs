@@ -178,7 +178,7 @@ const mentions = (command, dir) => spellings(resolve(dir)).some((p) => (win ? co
 // The processes started from a folder (a server, a supervisor, a sign-in), by their command lines.
 export async function runningFrom(dir, processes = commandLines) {
   const out = [];
-  for (const [pid, command] of await processes()) if (pid !== process.pid && /\.mjs/.test(command) && mentions(command, dir)) out.push(pid);
+  for (const [pid, command] of await processes()) if (pid !== process.pid && /(?:\.mjs|workers-bridge(?:\.exe)?)/i.test(command) && mentions(command, dir)) out.push(pid);
   return out;
 }
 
@@ -232,7 +232,7 @@ export function rewritePaths(dir, pairs) {
 // names go, at user scope and in every project's local scope, and "workers" is registered for `server`, with the
 // old entry's variables under their new names. A project's choice to switch the server off moves to the new name.
 // Returns { missing } or { error }, or { changed, removed: [...], carried: [...], notes: [...] }.
-export function migrateRegistration(file, { node, server, env = {}, pairs = [], stamp, desktop = false }) {
+export function migrateRegistration(file, { node, server, command = node, args = [server], env = {}, pairs = [], stamp, desktop = false }) {
   // Claude Desktop is installed but has no config file yet: it gets one
   const fresh = desktop && !existsSync(file) && existsSync(dirname(file));
   if (!fresh && !existsSync(file)) return { missing: true };
@@ -269,7 +269,7 @@ export function migrateRegistration(file, { node, server, env = {}, pairs = [], 
   }
   const carried = translateEnv(old?.env, pairs);
   const cur = servers[SERVER] && typeof servers[SERVER] === "object" ? servers[SERVER] : null;
-  servers[SERVER] = { ...(desktop ? {} : { type: "stdio" }), ...cur, command: node, args: [server], env: { ...carried, ...cur?.env, ...env } };
+  servers[SERVER] = { ...(desktop ? {} : { type: "stdio" }), ...cur, command, args, env: { ...carried, ...cur?.env, ...env } };
   if (JSON.stringify(c) === before) return { changed: false, removed, carried: [], notes };
   if (fresh) writeFileSync(file, text);
   replaceFile(file, JSON.stringify(c, null, 2) + (text.endsWith("\n") ? "\n" : ""), stamp);
@@ -376,10 +376,15 @@ export async function retireInstall({ dir, here, processes = commandLines }) {
 // (OPENCODE_EXE when OpenCode is not on PATH). force: go on although the old installation is in use.
 // Returns { refused: [...reasons] } and has changed nothing, or
 // { summary: [...lines], server, registered: [...files], accounts: [...folders] }.
-export async function migrate({ home, tmp, here, node = process.execPath, desktop = "", env = {}, force = false, processes = commandLines, stamp = new Date().toISOString().replace(/[:.]/g, "-"), now = Date.now() }) {
+export async function migrate({ home, tmp, here, node = process.execPath, rust = false, desktop = "", env = {}, force = false, processes = commandLines, stamp = new Date().toISOString().replace(/[:.]/g, "-"), now = Date.now() }) {
   const at = layout(home, tmp);
   const fromOld = samePath(here, at.oldInstall);
-  const server = join(fromOld ? at.install : here, "server.mjs");
+  const targetDir = fromOld ? at.install : here;
+  const server = join(targetDir, "server.mjs");
+  const rustBin = join(targetDir, process.platform === "win32" ? "workers-bridge.exe" : "workers-bridge");
+  const regCommand = rust ? rustBin : node;
+  const regArgs = rust ? [] : [server];
+  const regTarget = rust ? rustBin : server;
   const pairs = [
     [at.oldSettings, at.settings],
     [at.oldInstall, at.install],
@@ -421,7 +426,7 @@ export async function migrate({ home, tmp, here, node = process.execPath, deskto
   const registered = [];
   const projects = new Set();
   for (const [file, isDesktop] of [...accounts.map((dir) => [claudeJsonOf(dir, at.standard), false]), ...(desktop ? [[desktop, true]] : [])]) {
-    const r = migrateRegistration(file, { node, server, env, pairs, stamp, desktop: isDesktop });
+    const r = migrateRegistration(file, { node, server, command: regCommand, args: regArgs, env, pairs, stamp, desktop: isDesktop });
     if (r.missing) continue;
     if (r.error) {
       left.push(`${file} could not be read as JSON (${r.error}): register "${SERVER}" there by hand`);
@@ -431,7 +436,7 @@ export async function migrate({ home, tmp, here, node = process.execPath, deskto
     if (!isDesktop) for (const dir of Object.keys(readJson(file)?.projects || {})) projects.add(dir);
     if (r.changed)
       changed.push(
-        `${file}: "${SERVER}" registered for ${server}` +
+        `${file}: "${SERVER}" registered for ${regTarget}` +
           (r.removed.length ? `; removed ${r.removed.join(", ")}` : "") +
           (r.carried.length ? `; carried over ${r.carried.join(", ")}` : "") +
           ` (backup .bak-${stamp})`,

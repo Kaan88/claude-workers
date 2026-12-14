@@ -28,7 +28,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop
+          workspaces: |
+            desktop
+            bridge
       - name: Install Inno Setup
         shell: pwsh
         run: |

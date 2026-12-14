@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $manifestPath = Join-Path $root 'desktop\Cargo.toml'
+$bridgeManifestPath = Join-Path $root 'bridge\Cargo.toml'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw
 if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'No version in desktop\Cargo.toml.' }
 $version = $Matches[1]
@@ -18,18 +19,26 @@ $version = $Matches[1]
 $target = $env:CARGO_TARGET_DIR
 if (!$target) {
     $target = Join-Path $root 'desktop\target'
+    $bridgeTarget = Join-Path $root 'bridge\target'
 } elseif (![IO.Path]::IsPathRooted($target)) {
     $target = Join-Path $root $target
+    $bridgeTarget = $target
+} else {
+    $bridgeTarget = $target
 }
 if (!$SkipBuild) {
     Push-Location $root
     try {
         cargo build --manifest-path $manifestPath --target-dir $target --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'The desktop app did not build.' }
+        cargo build --manifest-path $bridgeManifestPath --target-dir $bridgeTarget --release --locked
+        if ($LASTEXITCODE -ne 0) { throw 'The Rust bridge did not build.' }
     } finally { Pop-Location }
 }
 $appExe = Join-Path $target 'release\model-gateway-desktop.exe'
 if (!(Test-Path -LiteralPath $appExe -PathType Leaf)) { throw "Missing $appExe." }
+$bridgeExe = Join-Path $bridgeTarget 'release\workers-bridge.exe'
+if (!(Test-Path -LiteralPath $bridgeExe -PathType Leaf)) { throw "Missing $bridgeExe." }
 if ($VerifyVersion) {
     $fileVersion = (Get-Item -LiteralPath $appExe).VersionInfo.FileVersion
     if ($fileVersion -cne $version) { throw "Desktop exe version is '$fileVersion'; expected '$version'." }
@@ -47,7 +56,7 @@ if (!$OutDir) { $OutDir = Join-Path $root 'dist' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
-& $Iscc "/DAppVersion=$version" "/DAppExe=$appExe" "/O$OutDir" (Join-Path $PSScriptRoot 'claude-workers.iss')
+& $Iscc "/DAppVersion=$version" "/DAppExe=$appExe" "/DBridgeExe=$bridgeExe" "/O$OutDir" (Join-Path $PSScriptRoot 'claude-workers.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)." }
 $installer = Get-Item -LiteralPath (Join-Path $OutDir "claude-workers-setup-$version.exe")
 Write-Host "Installer: $($installer.FullName) ($([math]::Round($installer.Length / 1MB, 2)) MB)"

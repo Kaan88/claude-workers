@@ -13,6 +13,12 @@ set -euo pipefail
 
 REPO="https://github.com/Kaan88/claude-workers"
 DIR="$HOME/.claude/mcp-servers/workers"
+INSTALL_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --rust|--node) INSTALL_ARGS+=("$arg") ;;
+  esac
+done
 say() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN  %s\033[0m\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -71,7 +77,8 @@ for (const f of [p.join(os.homedir(), ".claude.json"), desktop]) {
   try {
     const m = JSON.parse(fs.readFileSync(f, "utf8")).mcpServers || {};
     for (const s of [m.workers, m.opencode, m["deepseek-flash"]]) {
-      const server = ((s && s.args) || []).find((a) => /server\.mjs$/.test(a));
+      const server = ((s && s.args) || []).find((a) => /server\.mjs$/.test(a))
+        || (s && !(s.args && s.args.length) && /workers-bridge(?:\.exe)?$/i.test(s.command || "") ? s.command : null);
       if (server && fs.existsSync(server) && !same(p.dirname(server), before)) found.push([s === m.workers ? 0 : 1, p.dirname(server)]);
     }
   } catch {}
@@ -117,11 +124,11 @@ say "Registering the bridge"
 cd "$DIR"
 # Piped setup still uses the controlling terminal for the interactive sign-in and picker.
 if [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
-  node install.mjs --signin </dev/tty
+  node install.mjs --signin "${INSTALL_ARGS[@]}" </dev/tty
   if [ -f workers.mjs ]; then
     node workers.mjs add --offer </dev/tty ||
       warn "Worker setup did not finish. Run node workers.mjs add from $DIR to try again."
   fi
 else
-  node install.mjs </dev/null
+  node install.mjs "${INSTALL_ARGS[@]}" </dev/null
 fi

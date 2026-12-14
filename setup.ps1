@@ -10,7 +10,9 @@ param(
     [switch]$InstallOpenCode,
     [switch]$InstallCodex,
     [switch]$InstallGit,
-    [switch]$RegisterOnly
+    [switch]$RegisterOnly,
+    [switch]$Rust,
+    [switch]$Node
 )
 
 # One-step setup and update of Claude Workers (the bridge) on Windows:
@@ -184,7 +186,8 @@ for (const f of [p.join(os.homedir(), ".claude.json"), desktop]) {
   try {
     const m = JSON.parse(fs.readFileSync(f, "utf8")).mcpServers || {};
     for (const s of [m.workers, m.opencode, m["deepseek-flash"]]) {
-      const server = ((s && s.args) || []).find((a) => /server\.mjs$/.test(a));
+      const server = ((s && s.args) || []).find((a) => /server\.mjs$/.test(a))
+        || (s && !(s.args && s.args.length) && /workers-bridge(?:\.exe)?$/i.test(s.command || "") ? s.command : null);
       if (server && fs.existsSync(server) && !same(p.dirname(server), before)) found.push([s === m.workers ? 0 : 1, p.dirname(server)]);
     }
   } catch {}
@@ -275,6 +278,9 @@ function Install-BundledBridge {
             } else {
                 $names = @(Get-ChildItem -LiteralPath $source -File -Filter '*.mjs' | Select-Object -ExpandProperty Name) +
                     @('setup.ps1', 'setup.sh')
+                if (Test-Path -LiteralPath (Join-Path $source 'workers-bridge.exe') -PathType Leaf) {
+                    $names += 'workers-bridge.exe'
+                }
                 foreach ($name in $names) { Copy-Item -LiteralPath (Join-Path $source $name) -Destination $stage }
             }
             foreach ($name in $required) {
@@ -321,6 +327,8 @@ function Install-BundledBridge {
         $env:Path = (Split-Path -Parent $claude.Exe) + ';' + $env:Path
         $flags = @('--skip-smoke', '--bridge-dir', $target)
         if ($RegisterOnly) { $flags += '--register-only' }
+        if ($Rust) { $flags += '--rust' }
+        if ($Node) { $flags += '--node' }
         & $node.Exe (Join-Path $source 'install.mjs') @flags | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Bridge registration failed with exit code $LASTEXITCODE." }
         return $true
@@ -481,7 +489,11 @@ $interactive = [Environment]::UserInteractive -and
     -not ([Environment]::GetCommandLineArgs() -match '^[-/]non')
 Push-Location $Dir
 try {
-    if ($interactive) { node install.mjs --signin } else { node install.mjs }
+    $installFlags = @()
+    if ($interactive) { $installFlags += '--signin' }
+    if ($Rust) { $installFlags += '--rust' }
+    if ($Node) { $installFlags += '--node' }
+    node install.mjs @installFlags
     if ($LASTEXITCODE -eq 0 -and $interactive -and (Test-Path -LiteralPath 'workers.mjs' -PathType Leaf)) {
         node workers.mjs add --offer
         if ($LASTEXITCODE -ne 0) { Warn 'Worker setup did not finish. Run node workers.mjs add from the bridge folder to try again.' }
