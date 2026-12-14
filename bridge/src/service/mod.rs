@@ -472,9 +472,79 @@ fn self_birth_cached() -> Result<String, ServiceError> {
     Ok(stamp)
 }
 
-/// Reproduces Node/ICU default (`en-US` DUCET) `String.prototype.localeCompare` ordering
-/// for config directory filenames so Node and Rust compute identical OpenCode config hashes.
+/// Reproduces Node/ICU default `String.prototype.localeCompare` ordering for config directory
+/// filenames so Node and Rust compute identical OpenCode config hashes.
+///
+/// On Windows 10 1903+ / Windows 11, delegates directly to the OS's built-in `icu.dll`
+/// (`ucol_open(NULL)` / `ucol_strcoll`), which uses the exact same ICU default-locale collation
+/// engine as V8/Node's `localeCompare`. Falls back to a deterministic ASCII+Unicode table when
+/// `icu.dll` is unavailable.
 pub fn icu_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    if let Some(ord) = windows_icu_strcoll(a, b) {
+        return ord;
+    }
+    icu_locale_cmp_fallback(a, b)
+}
+
+#[cfg(windows)]
+fn windows_icu_strcoll(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::ffi::c_void;
+
+    type UcolOpen = unsafe extern "C" fn(*const i8, *mut i32) -> *mut c_void;
+    type UcolStrcoll =
+        unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    struct IcuCollator {
+        coll: *mut c_void,
+        strcoll: UcolStrcoll,
+    }
+    // SAFETY: `coll` is only accessed while holding the enclosing `StdMutex`.
+    unsafe impl Send for IcuCollator {}
+
+    static COLLATOR: OnceLock<Option<StdMutex<IcuCollator>>> = OnceLock::new();
+    let lock = COLLATOR
+        .get_or_init(|| unsafe {
+            let name: Vec<u16> = "icu.dll\0".encode_utf16().collect();
+            let module = LoadLibraryW(name.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let open_ptr = GetProcAddress(module, b"ucol_open\0".as_ptr());
+            let strcoll_ptr = GetProcAddress(module, b"ucol_strcoll\0".as_ptr());
+            if open_ptr.is_null() || strcoll_ptr.is_null() {
+                return None;
+            }
+            let ucol_open: UcolOpen = std::mem::transmute(open_ptr);
+            let ucol_strcoll: UcolStrcoll = std::mem::transmute(strcoll_ptr);
+            let mut status: i32 = 0;
+            let coll = ucol_open(std::ptr::null(), &mut status);
+            if coll.is_null() || status > 0 {
+                return None;
+            }
+            Some(StdMutex::new(IcuCollator {
+                coll,
+                strcoll: ucol_strcoll,
+            }))
+        })
+        .as_ref()?;
+
+    let a16: Vec<u16> = a.encode_utf16().collect();
+    let b16: Vec<u16> = b.encode_utf16().collect();
+    let a_len = i32::try_from(a16.len()).ok()?;
+    let b_len = i32::try_from(b16.len()).ok()?;
+    let guard = lock.lock().ok()?;
+    let cmp = unsafe { (guard.strcoll)(guard.coll, a16.as_ptr(), a_len, b16.as_ptr(), b_len) };
+    Some(cmp.cmp(&0))
+}
+
+fn icu_locale_cmp_fallback(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     const ASCII_PRIMARY: &[u8] =
@@ -755,7 +825,7 @@ impl Profile {
             return out;
         };
         for (k, v) in map {
-            if let Some(c) = v.as_u64().filter(|&n| n > 0) {
+            if let Some(c) = workers_core::json_compat::js_positive_safe_int(&v) {
                 out.insert(k.to_ascii_lowercase(), c);
             }
         }
@@ -786,8 +856,7 @@ impl Profile {
             let Some(ctx) = m
                 .get("limit")
                 .and_then(|l| l.get("context"))
-                .and_then(Value::as_u64)
-                .filter(|&c| c > 0)
+                .and_then(workers_core::json_compat::js_positive_safe_int)
             else {
                 continue;
             };
@@ -955,13 +1024,15 @@ impl Profile {
                     let cfg = decode_jsonc(&text).map_err(|_| {
                         ServiceError::msg(format!("Could not parse {name} for workers."))
                     })?;
+                    let cfg = workers_core::json_compat::normalize_js_json_value(&cfg);
                     let caps = resolve_opencode_caps(&cfg, workers_raw, known_limits);
                     for (r, cap) in &caps {
                         capped_models.insert(r.to_ascii_lowercase(), *cap);
                     }
                     let transformed = worker_opencode_config(&cfg, &caps);
                     let changed_cfg = transformed.is_some();
-                    let mut doc = transformed.unwrap_or(cfg);
+                    let mut doc =
+                        workers_core::json_compat::normalize_js_json_value(&transformed.unwrap_or(cfg));
                     let values = provider_secrets(&mut doc, &name);
                     let vals_json =
                         serde_json::to_string(&Value::Object(values.clone())).unwrap_or_default();
@@ -1003,6 +1074,7 @@ impl Profile {
                     capped_models.insert(r.to_ascii_lowercase(), *cap);
                 }
                 if let Some(doc) = worker_opencode_config(&empty_cfg, &caps) {
+                    let doc = workers_core::json_compat::normalize_js_json_value(&doc);
                     let mut pretty = serde_json::to_string_pretty(&doc).unwrap_or_default();
                     pretty.push('\n');
                     let bytes = pretty.into_bytes();

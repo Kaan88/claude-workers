@@ -733,7 +733,7 @@ pub async fn fetch_catalog(
         let context = m
             .get("limit")
             .and_then(|l| l.get("context"))
-            .and_then(Value::as_u64)
+            .and_then(workers_core::json_compat::js_positive_safe_int)
             .unwrap_or(0);
         all_map.insert(
             r.clone(),

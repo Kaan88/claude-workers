@@ -1493,3 +1493,185 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
         "queued Codex job should be refused by quota reserve, got: {cx_res}"
     );
 }
+
+#[test]
+fn opencode_config_generation_bytes_and_hash_match_node_across_fixtures() {
+    let repo = repo_root();
+    let node = find_node();
+    let rust_bin = rust_bridge_bin();
+    let job_service_url = file_url(&repo.join("job-service.mjs"));
+
+    struct Fixture {
+        name: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        known_limits: Option<&'static str>,
+        workers_json: &'static str,
+    }
+
+    let fixtures = [
+        Fixture {
+            name: "ordinary_integer_cap",
+            files: &[(
+                "opencode.json",
+                "{\n  \"provider\": { \"fake\": { \"models\": { \"m\": { \"limit\": { \"context\": 500000, \"input\": 300000, \"output\": 12000 } } } } },\n  \"agent\": { \"a\": { \"model\": \"fake/m\" } }\n}\n",
+            )],
+            known_limits: None,
+            workers_json: r#"{"maxContext":250000,"workers":{"oc":{"runs":"opencode","agent":"a"}}}"#,
+        },
+        Fixture {
+            name: "integral_float_temperature",
+            files: &[(
+                "opencode.json",
+                "{\n  \"temperature\": 1.0,\n  \"provider\": { \"fake\": { \"models\": { \"m\": { \"limit\": { \"context\": 500000.0 } } } } },\n  \"agent\": { \"a\": { \"model\": \"fake/m\" } }\n}\n",
+            )],
+            known_limits: None,
+            workers_json: r#"{"maxContext":2.5e5,"workers":{"oc":{"runs":"opencode","agent":"a"}}}"#,
+        },
+        Fixture {
+            name: "numeric_object_keys",
+            files: &[(
+                "opencode.json",
+                "{\n  \"custom\": { \"20\": \"twenty\", \"1\": \"one\", \"a\": \"alpha\", \"01\": \"leading\", \"0\": \"zero\" },\n  \"provider\": { \"fake\": { \"models\": { \"m\": { \"limit\": { \"context\": 500000 } } } } },\n  \"agent\": { \"a\": { \"model\": \"fake/m\" } }\n}\n",
+            )],
+            known_limits: None,
+            workers_json: r#"{"maxContext":250000,"workers":{"oc":{"runs":"opencode","agent":"a"}}}"#,
+        },
+        Fixture {
+            name: "accented_filenames",
+            files: &[
+                (
+                    "opencode.json",
+                    "{\n  \"provider\": { \"fake\": { \"models\": { \"m\": { \"limit\": { \"context\": 500000 } } } } },\n  \"agent\": { \"a\": { \"model\": \"fake/m\" } }\n}\n",
+                ),
+                ("\u{00e9}.md", "accented\n"),
+                ("z.md", "zeta\n"),
+                ("E.md", "upper-e\n"),
+                ("a.md", "alpha\n"),
+            ],
+            known_limits: None,
+            workers_json: r#"{"maxContext":250000,"workers":{"oc":{"runs":"opencode","agent":"a"}}}"#,
+        },
+        Fixture {
+            name: "known_limits_no_source_config",
+            files: &[],
+            known_limits: Some(r#"{"fake/m":500000}"#),
+            workers_json: r#"{"maxContext":250000,"workers":{"oc":{"runs":"opencode","agent":"a","model":"fake/m"}}}"#,
+        },
+        Fixture {
+            name: "realistic_mixed_config",
+            files: &[
+                (
+                    "opencode.jsonc",
+                    "// Realistic owner config with comments, secrets, floats, numeric keys, and multiple workers\n{\n  \"compaction\": { \"auto\": false, \"prune\": false },\n  \"providers\": {\n    \"deepseek\": {\n      \"options\": { \"apiKey\": \"sk-secret-123\", \"timeout\": 30.0 },\n      \"models\": {\n        \"deepseek-flash\": {\n          \"limit\": { \"context\": 500000, \"input\": 300000, \"output\": 12000 },\n          \"variants\": { \"2\": { \"temp\": 0.0 }, \"1\": { \"temp\": 1.0 } }\n        }\n      }\n    }\n  },\n  \"agents\": {\n    \"flash\": { \"model\": \"deepseek/deepseek-flash\" },\n    \"tight\": { \"model\": \"deepseek/deepseek-flash\" }\n  }\n}\n",
+                ),
+                ("agents/caf\u{00e9}.md", "# cafe\n"),
+                ("agents/caz.md", "# caz\n"),
+            ],
+            known_limits: None,
+            workers_json: r#"{"maxContext":250000,"workers":{"w1":{"runs":"opencode","agent":"flash"},"w2":{"runs":"opencode","agent":"tight","maxContext":175000.0},"w3":{"runs":"opencode","agent":"flash","maxContext":0}}}"#,
+        },
+    ];
+
+    for fx in fixtures {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        for (rel, content) in fx.files {
+            let p = src.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, content).unwrap();
+        }
+        let workers_file = home.join("workers.json");
+        fs::write(&workers_file, fx.workers_json).unwrap();
+
+        let js_root = home.join("job-service");
+        let gen_file = js_root.join("generation.json");
+        let limits_file = js_root.join("model-limits.json");
+        let cfg_name = if fx.files.iter().any(|(n, _)| *n == "opencode.jsonc") {
+            "opencode.jsonc"
+        } else {
+            "opencode.json"
+        };
+        let cfg_dst = js_root.join("config").join(cfg_name);
+
+        let reset_js_root = || {
+            let _ = fs::remove_dir_all(&js_root);
+            fs::create_dir_all(&js_root).unwrap();
+            if let Some(lim) = fx.known_limits {
+                fs::write(&limits_file, lim).unwrap();
+            }
+            // Expired synthetic launch forces immediate standalone fallback without spawning a service.
+            fs::write(
+                &gen_file,
+                r#"{"hash":"seed","files":[],"pid":null,"launch":"expired","requested":1}"#,
+            )
+            .unwrap();
+        };
+
+        // 1. Run Node generator.
+        reset_js_root();
+        let script = format!(
+            "import {{ acquire }} from {:?}; const l = await acquire({{ waitForConfig: false }}); l.release();",
+            job_service_url
+        );
+        let node_out = Command::new(&node)
+            .args(["--input-type=module", "-e", &script])
+            .env("WORKERS_HOME", &home)
+            .env("OPENCODE_CONFIG_DIR", &src)
+            .env("WORKERS_FILE", &workers_file)
+            .env("OPENCODE_EXE", "nonexistent-opencode-exe")
+            .output()
+            .expect("run Node job-service.mjs");
+        assert!(
+            node_out.status.success(),
+            "[{}] Node generator failed: {}",
+            fx.name,
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let node_gen: Value =
+            serde_json::from_str(&fs::read_to_string(&gen_file).unwrap()).unwrap();
+        let node_hash = node_gen["hash"].as_str().unwrap().to_string();
+        let node_bytes = fs::read(&cfg_dst).expect("Node wrote generated config");
+
+        // 2. Run Rust generator on exact same paths via `workers-bridge auth status`
+        // (invokes Profile::acquire -> snapshot -> install_generation directly).
+        reset_js_root();
+        let _rust_out = Command::new(&rust_bin)
+            .args(["auth", "status"])
+            .env("WORKERS_STATE_DIR", &state)
+            .env("WORKERS_HOME", &home)
+            .env("WORKERS_FILE", &workers_file)
+            .env("OPENCODE_CONFIG_DIR", &src)
+            .env("OPENCODE_EXE", "nonexistent-opencode-exe")
+            .output()
+            .expect("run Rust workers-bridge auth status");
+        let rust_gen: Value =
+            serde_json::from_str(&fs::read_to_string(&gen_file).unwrap()).unwrap();
+        let rust_hash = rust_gen["hash"].as_str().unwrap().to_string();
+        assert_ne!(
+            rust_hash, "seed",
+            "[{}] Rust did not install generation",
+            fx.name
+        );
+        let rust_bytes = fs::read(&cfg_dst).expect("Rust wrote generated config");
+
+        assert_eq!(
+            String::from_utf8_lossy(&rust_bytes),
+            String::from_utf8_lossy(&node_bytes),
+            "[{}] generated {cfg_name} bytes differ between Rust and Node",
+            fx.name
+        );
+        assert_eq!(
+            rust_hash, node_hash,
+            "[{}] generation hash differs between Rust and Node",
+            fx.name
+        );
+    }
+}

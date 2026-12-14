@@ -1080,7 +1080,7 @@ fn check_worker_fields(worker: &Map<String, Value>, parsed: &WorkerEntry) -> Res
                 }
                 WorkerRuns::Claude | WorkerRuns::OpenCode => false,
             },
-            "maxContext" => raw_val.as_u64() == parsed.max_context,
+            "maxContext" => crate::config::valid_max_context(raw_val) == parsed.max_context,
             _ => true,
         };
         if !matches {

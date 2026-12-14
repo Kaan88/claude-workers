@@ -16,6 +16,94 @@ use std::borrow::Cow;
 /// staying well below recursive `Value::drop` stack limits even in unoptimized debug builds.
 pub const MAX_ITERATIVE_JSON_DEPTH: usize = 1024;
 
+/// JavaScript `Number.MAX_SAFE_INTEGER` (2^53 - 1).
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Matches JavaScript `typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER`.
+/// Accepts integer JSON literals as well as mathematically integral floats such as `80000.0` or `4e5`.
+pub fn js_nonneg_safe_int(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return (n <= MAX_SAFE_INTEGER).then_some(n);
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f >= 0.0 && f <= MAX_SAFE_INTEGER as f64 && f.fract() == 0.0 {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+/// Matches JavaScript `typeof v === "number" && Number.isInteger(v) && v > 0 && v <= Number.MAX_SAFE_INTEGER`.
+pub fn js_positive_safe_int(value: &Value) -> Option<u64> {
+    js_nonneg_safe_int(value).filter(|&n| n > 0)
+}
+
+/// ECMA-262 `IsArrayIndex` (canonical base-10 integer in `0..=u32::MAX - 1`, no leading zeros).
+fn js_array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n: u64 = key.parse().ok()?;
+    if n < u64::from(u32::MAX) {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a `serde_json::Value` so `serde_json::to_string` / `to_string_pretty` matches
+/// Node's `JSON.stringify`:
+/// - Mathematically integral floats (e.g. `1.0`, `4e5`, `-0.0`) become integer JSON numbers (`1`, `400000`, `0`).
+/// - Object keys follow ECMA-262 `OrdinaryOwnPropertyKeys`: array-index keys (`0..=4294967294`)
+///   in ascending numeric order first, followed by all other keys in original insertion order.
+pub fn normalize_js_json_value(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            if n.is_u64() || n.is_i64() {
+                return Value::Number(n.clone());
+            }
+            if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    return Value::Number(Number::from(0));
+                }
+                if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER as f64 {
+                    return Value::Number(Number::from(f as i64));
+                }
+            }
+            Value::Number(n.clone())
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(normalize_js_json_value).collect()),
+        Value::Object(map) => {
+            let mut indices: Vec<(u32, &String, &Value)> = Vec::new();
+            let mut others: Vec<(&String, &Value)> = Vec::new();
+            for (k, val) in map {
+                if let Some(idx) = js_array_index(k) {
+                    indices.push((idx, k, val));
+                } else {
+                    others.push((k, val));
+                }
+            }
+            indices.sort_by_key(|(idx, _, _)| *idx);
+            let mut out = Map::with_capacity(map.len());
+            for (_, k, val) in indices {
+                out.insert(k.clone(), normalize_js_json_value(val));
+            }
+            for (k, val) in others {
+                out.insert(k.clone(), normalize_js_json_value(val));
+            }
+            Value::Object(out)
+        }
+        _ => v.clone(),
+    }
+}
+
 /// Pre-pass for reading Node-written JSON records that may contain escaped unpaired UTF-16
 /// surrogates (for example a job label or reply cut inside an emoji by JavaScript `String.slice`).
 /// Replaces lone `\ud800`..`\udfff` escapes inside JSON string literals with `\ufffd` while
@@ -407,5 +495,38 @@ mod tests {
         assert!(parse_node_json_value(r#"{"type":"error","#).is_err());
         assert!(parse_node_json_value(r#"{"a":1} trailing"#).is_err());
         assert!(parse_node_json_value(r#"{"a":tru}"#).is_err());
+    }
+
+    #[test]
+    fn js_safe_int_matches_node_number_is_integer() {
+        let v: Value = serde_json::from_str(
+            r#"{"a":80000.0,"b":4e5,"c":0.0,"d":-0.0,"e":123.5,"f":-1,"g":9007199254740991,"h":9007199254740992,"i":"400000"}"#,
+        )
+        .unwrap();
+        assert_eq!(js_nonneg_safe_int(&v["a"]), Some(80_000));
+        assert_eq!(js_nonneg_safe_int(&v["b"]), Some(400_000));
+        assert_eq!(js_nonneg_safe_int(&v["c"]), Some(0));
+        assert_eq!(js_nonneg_safe_int(&v["d"]), Some(0));
+        assert_eq!(js_nonneg_safe_int(&v["e"]), None);
+        assert_eq!(js_nonneg_safe_int(&v["f"]), None);
+        assert_eq!(js_nonneg_safe_int(&v["g"]), Some(MAX_SAFE_INTEGER));
+        assert_eq!(js_nonneg_safe_int(&v["h"]), None);
+        assert_eq!(js_nonneg_safe_int(&v["i"]), None);
+        assert_eq!(js_positive_safe_int(&v["c"]), None);
+        assert_eq!(js_positive_safe_int(&v["b"]), Some(400_000));
+    }
+
+    #[test]
+    fn normalize_js_json_value_formats_integral_floats_and_orders_array_index_keys() {
+        let v: Value = serde_json::from_str(
+            r#"{"b":1.0,"20":"twenty","01":"leadzero","1":"one","neg":-0.0,"a":4e5,"frac":0.7,"4294967295":"maxu32","0":"zero"}"#,
+        )
+        .unwrap();
+        let norm = normalize_js_json_value(&v);
+        let s = serde_json::to_string(&norm).unwrap();
+        assert_eq!(
+            s,
+            r#"{"0":"zero","1":"one","20":"twenty","b":1,"01":"leadzero","neg":0,"a":400000,"frac":0.7,"4294967295":"maxu32"}"#
+        );
     }
 }

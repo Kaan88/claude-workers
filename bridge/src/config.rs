@@ -217,7 +217,7 @@ pub fn claude_model_window(model: &str) -> Option<u64> {
 }
 
 pub fn valid_max_context(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|&n| n <= MAX_SAFE_INTEGER)
+    workers_core::json_compat::js_nonneg_safe_int(value)
 }
 
 /// Parses CLI or form token counts such as "400000", "400k", "1m", or "0".
@@ -469,8 +469,7 @@ fn codex_models_cache_at(home: &Path) -> HashMap<String, u64> {
                 .unwrap_or("");
             let ctx = m
                 .get("context_window")
-                .and_then(Value::as_u64)
-                .filter(|&c| c > 0);
+                .and_then(workers_core::json_compat::js_positive_safe_int);
             if !slug.is_empty() {
                 if let Some(c) = ctx {
                     windows.insert(slug.to_ascii_lowercase(), c);
@@ -548,8 +547,7 @@ pub fn owner_model_context(cfg: &Value, r: &str) -> Option<u64> {
             .and_then(|m| m.get(id))
             .and_then(|m| m.get("limit"))
             .and_then(|l| l.get("context"))
-            .and_then(Value::as_u64)
-            .filter(|&c| c > 0)
+            .and_then(workers_core::json_compat::js_positive_safe_int)
         {
             return Some(ctx);
         }
@@ -1399,7 +1397,7 @@ impl Config {
             return out;
         };
         for (k, v) in map {
-            if let Some(c) = v.as_u64().filter(|&n| n > 0) {
+            if let Some(c) = workers_core::json_compat::js_positive_safe_int(&v) {
                 out.insert(k.to_ascii_lowercase(), c);
             }
         }
