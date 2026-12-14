@@ -1,5 +1,34 @@
 # To do
 
+## Round 5 follow-ups for the Windows bridge
+
+Likelihood estimates assume one per-user installation and closed Claude sessions during maintenance.
+
+| Issue | Likelihood | Proposed fix |
+| --- | --- | --- |
+| B1. Another writer replaces a profile after the final comparison | Low with Claude closed | Keep the actual displaced bytes during atomic replacement and reconcile late conflicts, including restoration. |
+| B3. Interruption leaves published entries without a receipt | Low, requires a crash or competing writer during publication | Persist a pending transaction before the first replacement and reconcile it on repair or uninstall. |
+| B4. An unrelated clone has the same legacy script suffix | Low | Restrict automatic migration to known installation and configured Claude roots. |
+| B4. Two installations share one user's receipt | Low, requires multiple installations | Bind the receipt to an installation and provide explicit ownership transfer for upgrades. |
+| B5. Initial standalone OpenCode fallback skips effective project permissions, also present in Node | Low, requires fallback and a permissive project override | Check the initial standalone agent through the same leased helper used on refresh. |
+| B6. Detached OpenCode grandchildren survive cancellation as in Node | Low, requires a detached process with an exited parent | Attach standalone and personal attempts, including reconnects, to per-job Windows Job Objects. |
+| 3.1. Process names miss Node-hosted Claude or orphaned Node bridges | Low with native Claude | Check verified Node command lines for known Claude and bridge entry points before cutover. |
+| 3.1. Legacy cleanup can miss locked scripts or delete local edits | Low | Compare packaged hashes, retain modified copies and report deletion failures. |
+| 3.1. New setup script replaces the old one before registration succeeds | Low, requires failed upgrade | Stage the script or retain the previous copy until registration succeeds. |
+| 3.3. Account inventory changes while registration is staged | Low | Recheck discovery inputs and retry if the target list changes. |
+| 3.3. Project-local registrations shadow the migrated entry | Low, requires a project override | Detect project references to legacy scripts and warn before retiring those files. |
+| Reinstall after uninstall loses per-entry environment settings | Likely on a fresh reinstall with custom settings | Offer selective recovery of values such as `WORKERS_TASKS` from private profile backups. |
+| 4.1. A custom short Codex shutdown deadline drops trailing quota frames | Low with default settings | Reserve a bounded read-drain interval before flushing quota writes. |
+| 4.2. A second Claude result masks an earlier failure | Low, seen in a synthetic stream | Track terminal errors by turn and test legitimate steered multi-result sessions. |
+| 4.5. Damaged leases or a failed retirement write lose child protection | Low, requires damaged state or repeated I/O failure | Treat unreadable identity records conservatively and make retirement recovery durable. |
+| 4.6. A rejected OpenCode steering request can permanently block session reuse | Low, requires failed admission and inconclusive cleanup | Clear definitive rejections and add a recovery check for ambiguous delivery. |
+| 4.7. Unsupported model exclusions disable unrelated runners | Low, requires an unsupported pattern | Report the offending policy and restrict the refusal to affected models or runners. |
+| 5. Desktop repair shows a generic registration failure | Occasional on malformed or conflicting profiles | Surface the affected filename and bridge diagnostic in the setup result. |
+| 5. Desktop status and sign-in can select different executables | Low, requires an explicit bridge override | Share executable selection and show the active override in status. |
+| 5. Rewriting a profile rounds unrelated floating-point values | Low user impact | Patch only the registration subtree and preserve unrelated JSON tokens. |
+| 5. Bridge guide overstates legacy migration and manual registration coverage | Occasional for manual installs | Document the recognized paths, receipt ownership and supported registration commands. |
+| 5. The prerequisite wizard requires Claude Code for Desktop-only users | Likely for Desktop-only installs | Allow registration against a detected Desktop profile without selecting Claude Code. |
+
 ## Codex settings page (Workers side of the app)
 
 Settings that decide what Codex workers can do, editable in the UI instead of by hand in `~/.codex/config.toml`
