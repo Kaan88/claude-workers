@@ -96,3 +96,82 @@ test("install.mjs rejects conflicting flags and missing Rust binary", async () =
   await assert.rejects(p.run("--rust"), { stderr: /Rust bridge binary not found/ });
   assert.equal(readFileSync(p.claudeJson, "utf8"), before);
 });
+
+test("setup.ps1 -Rust passes only --rust and -Node passes only --node without variable shadowing", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows PowerShell check");
+    return;
+  }
+  const setupPs1 = fileURLToPath(new URL("../setup.ps1", import.meta.url));
+  const scriptText = readFileSync(setupPs1, "utf8");
+  // Static check: no local assignment shadowing the [switch]$Node or [switch]$Rust parameters.
+  assert.doesNotMatch(scriptText, /\$(?:node|rust)\s*=/i, "setup.ps1 must not assign to $node/$rust");
+
+  // Dynamic check in an isolated PowerShell scope using the real setup.ps1 AST for Install-BundledBridge:
+  // stub out filesystem/prerequisite calls and capture exact flags passed to install.mjs.
+  const bundleDir = mkdtempSync(join(root, "ps-bundle-"));
+  const targetDir = mkdtempSync(join(root, "ps-target-"));
+  const fakeClaude = join(bundleDir, "fake-claude.cmd");
+  const argsLog = join(bundleDir, "install-args.json");
+  writeFileSync(join(bundleDir, "server.mjs"), 'const VERSION = "4.5.1";\n');
+  for (const f of [
+    "bridge-auth.mjs", "install.mjs", "job-service.mjs", "migrate.mjs",
+    "process-identity.mjs", "quota.mjs", "supervisor.mjs", "worker-config.mjs",
+    "worker-config-edit.mjs", "workers.mjs", "setup.ps1", "setup.sh",
+  ]) {
+    writeFileSync(join(bundleDir, f), "// stub\n");
+  }
+  // Stub install.mjs writes its argv JSON to argsLog.
+  writeFileSync(
+    join(bundleDir, "install.mjs"),
+    `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`,
+  );
+  // Pre-seed targetDir/.git so Install-BundledBridge skips copying over stub files.
+  writeFileSync(join(targetDir, "server.mjs"), 'const VERSION = "4.5.1";\n');
+  writeFileSync(join(targetDir, ".git"), "stub\n");
+  writeFileSync(fakeClaude, "@echo off\r\necho claude 2.0.0\r\n");
+
+  // Run the real Install-BundledBridge function body extracted via PowerShell AST across all three switch modes.
+  const extractAndRun = async (switchExpr) => {
+    const psQuote = (s) => `'${s.replaceAll("'", "''")}'`;
+    const harnessFile = join(bundleDir, "harness.ps1");
+    const psCheck = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(setupPs1)}, [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) { throw "Parse errors in setup.ps1: $($errs -join '; ')" }
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-BundledBridge' }, $true)
+if (-not $fn) { throw 'Install-BundledBridge not found' }
+$header = @'
+param([switch]$Bundled, [switch]$UpdateBridge, [switch]$RegisterOnly, [switch]$Rust, [switch]$Node)
+$Dir = ${psQuote(targetDir)}
+$prereqById = @{ node = @{ Id = 'node' }; claude = @{ Id = 'claude' } }
+$findRegistered = ''
+function Refresh-Path {}
+function Say($m) {}
+function Bridge-Version($p) { [version]'4.5.1' }
+function Read-Prerequisite($p) {
+  if ($p.Id -eq 'node') { return [pscustomobject]@{ Ready = $true; Exe = ${psQuote(process.execPath)} } }
+  return [pscustomobject]@{ Ready = $true; Exe = ${psQuote(fakeClaude)} }
+}
+'@
+Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $fn.Extent.Text + "\`n[void](Install-BundledBridge)\`n") -Encoding UTF8
+& ${psQuote(harnessFile)} ${switchExpr}
+`;
+    rmSync(argsLog, { force: true });
+    await execute("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psCheck]);
+    return JSON.parse(readFileSync(argsLog, "utf8"));
+  };
+
+  const rustFlags = await extractAndRun("-Bundled -RegisterOnly -Rust");
+  assert.ok(rustFlags.includes("--rust"), `expected --rust in ${JSON.stringify(rustFlags)}`);
+  assert.ok(!rustFlags.includes("--node"), `unexpected --node with -Rust: ${JSON.stringify(rustFlags)}`);
+
+  const nodeFlags = await extractAndRun("-Bundled -RegisterOnly -Node");
+  assert.ok(nodeFlags.includes("--node"), `expected --node in ${JSON.stringify(nodeFlags)}`);
+  assert.ok(!nodeFlags.includes("--rust"), `unexpected --rust with -Node: ${JSON.stringify(nodeFlags)}`);
+
+  const defaultFlags = await extractAndRun("-Bundled -RegisterOnly");
+  assert.ok(!defaultFlags.includes("--rust"), `unexpected --rust by default: ${JSON.stringify(defaultFlags)}`);
+  assert.ok(!defaultFlags.includes("--node"), `unexpected --node by default: ${JSON.stringify(defaultFlags)}`);
+});

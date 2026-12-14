@@ -218,9 +218,9 @@ function Install-BundledBridge {
 
     # Reuse the terminal setup's registration lookup when Node is already available.
     $target = $Dir
-    $node = Read-Prerequisite $prereqById.node
-    if ($node.Ready) {
-        $registered = $findRegistered | & $node.Exe -
+    $nodePrereq = Read-Prerequisite $prereqById.node
+    if ($nodePrereq.Ready) {
+        $registered = $findRegistered | & $nodePrereq.Exe -
         if ($LASTEXITCODE -ne 0) { throw 'Could not check the existing bridge registration.' }
         if ($registered) { $target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($registered.Trim())) }
     }
@@ -321,15 +321,15 @@ function Install-BundledBridge {
             Say "Using the existing bridge in $target"
         }
 
-        $claude = Read-Prerequisite $prereqById.claude
-        if (!$node.Ready -or !$claude.Ready) { return $false }
-        $env:CLAUDE_EXE = $claude.Exe
-        $env:Path = (Split-Path -Parent $claude.Exe) + ';' + $env:Path
+        $claudePrereq = Read-Prerequisite $prereqById.claude
+        if (!$nodePrereq.Ready -or !$claudePrereq.Ready) { return $false }
+        $env:CLAUDE_EXE = $claudePrereq.Exe
+        $env:Path = (Split-Path -Parent $claudePrereq.Exe) + ';' + $env:Path
         $flags = @('--skip-smoke', '--bridge-dir', $target)
         if ($RegisterOnly) { $flags += '--register-only' }
         if ($Rust) { $flags += '--rust' }
         if ($Node) { $flags += '--node' }
-        & $node.Exe (Join-Path $source 'install.mjs') @flags | Out-Host
+        & $nodePrereq.Exe (Join-Path $source 'install.mjs') @flags | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Bridge registration failed with exit code $LASTEXITCODE." }
         return $true
     } finally {
