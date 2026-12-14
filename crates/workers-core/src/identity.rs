@@ -369,6 +369,241 @@ pub fn process_descendants(_root_pid: u32, _root_birth: &str) -> Option<Vec<Proc
     None
 }
 
+/// Terminates `(root_pid, root_birth)` and its verified descendants.
+/// On Windows, opens and retains every process handle from creation-time verification through
+/// `TerminateProcess` so PID reuse cannot redirect termination to an unrelated process, and
+/// rejects descendants whose creation time precedes their verified parent's creation time.
+/// Returns `false` (and terminates nothing) when the root cannot be verified.
+#[cfg(windows)]
+pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
+    use std::collections::{HashMap, HashSet};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        Storage::FileSystem::SYNCHRONIZE,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            },
+        },
+    };
+
+    if root_pid == 0 || root_birth.is_empty() || root_pid == std::process::id() {
+        return false;
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Handle was returned by OpenProcess and is owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let open_verified = |pid: u32| -> Option<(OwnedHandle, u64, String)> {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        // SAFETY: Handle is wrapped in OwnedHandle immediately and closed on every exit path.
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if h.is_null() {
+                return None;
+            }
+            let guard = OwnedHandle(h);
+            if WaitForSingleObject(guard.0, 0) != WAIT_TIMEOUT {
+                return None;
+            }
+            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+            if GetProcessTimes(guard.0, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+                return None;
+            }
+            let birth_ticks = ticks(created) + 504_911_232_000_000_000;
+            Some((guard, birth_ticks, birth_ticks.to_string()))
+        }
+    };
+
+    // Open and verify the root first, holding its handle open through termination.
+    let Some((root_handle, root_ticks, actual_root_birth)) = open_verified(root_pid) else {
+        return false;
+    };
+    if !same_birth(&actual_root_birth, root_birth) {
+        return false;
+    }
+
+    // Snapshot parent -> children links.
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: Snapshot handle is checked and closed; entry.dwSize is initialized.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    children
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push(entry.th32ProcessID);
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+    }
+
+    // Walk descendants, retaining a verified handle for every descendant born at or after its
+    // verified parent so neither stale parent PIDs nor PID reuse can hit unrelated processes.
+    let mut verified: Vec<(u32, u64, OwnedHandle)> = vec![(root_pid, root_ticks, root_handle)];
+    let mut seen: HashSet<u32> = HashSet::new();
+    seen.insert(root_pid);
+    let mut i = 0;
+    while i < verified.len() {
+        let parent_pid = verified[i].0;
+        let parent_ticks = verified[i].1;
+        i += 1;
+        if let Some(kids) = children.get(&parent_pid) {
+            for &kid in kids {
+                if !seen.insert(kid) {
+                    continue;
+                }
+                let Some((kid_handle, kid_ticks, _)) = open_verified(kid) else {
+                    continue;
+                };
+                if kid_ticks < parent_ticks {
+                    continue;
+                }
+                verified.push((kid, kid_ticks, kid_handle));
+            }
+        }
+    }
+
+    // Terminate leaves first, then parents, then root, using only the verified handles.
+    for (_, _, handle) in verified.iter().rev() {
+        // SAFETY: Handle was opened with PROCESS_TERMINATE and verified above.
+        unsafe {
+            TerminateProcess(handle.0, 1);
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
+    use std::process::{Command, Stdio};
+    if root_pid == 0 || root_birth.is_empty() || root_pid == std::process::id() {
+        return false;
+    }
+    if !matches!(matches(root_pid, root_birth), Ok(true)) {
+        return false;
+    }
+    let group = Command::new("kill")
+        .args(["-9", &format!("-{root_pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !group.is_ok_and(|s| s.success()) {
+        let _ = Command::new("kill")
+            .args(["-9", &root_pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    true
+}
+
+/// Windows Job Object attached to a locally spawned worker child.
+/// Gives kernel-enforced, PID-race-free termination of the child and all its descendants.
+#[cfg(windows)]
+pub struct ChildJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: A Windows Job Object HANDLE may be used from any thread and is closed once on Drop.
+#[cfg(windows)]
+unsafe impl Send for ChildJob {}
+#[cfg(windows)]
+unsafe impl Sync for ChildJob {}
+
+#[cfg(windows)]
+impl ChildJob {
+    /// Creates an anonymous Job Object and assigns the raw process handle to it.
+    /// Returns `None` if creation or assignment fails.
+    pub fn attach_raw_handle(process_handle: *mut std::ffi::c_void) -> Option<Self> {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW},
+        };
+        if process_handle.is_null() {
+            return None;
+        }
+        // SAFETY: Null attributes/name create an anonymous job object; handle is checked and
+        // closed on error or Drop.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            if AssignProcessToJobObject(job, process_handle as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    /// Terminates every process in the job object (the child and all its descendants).
+    pub fn terminate(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if self.handle.is_null() {
+            return false;
+        }
+        // SAFETY: `self.handle` is a live job object handle owned by `Self`.
+        unsafe { TerminateJobObject(self.handle, 1) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: Handle is owned by `Self` and closed once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ChildJob;
+
+#[cfg(not(windows))]
+impl ChildJob {
+    pub fn terminate(&self) -> bool {
+        false
+    }
+}
+
 // These stamps match process-identity.mjs: .NET ticks, Linux boot ID and /proc
 // start tick, or the C-locale ps start time. Errors leave a lock owner's status unknown.
 #[cfg(windows)]
@@ -761,5 +996,130 @@ mod tests {
     #[test]
     fn matches_system_pid_returns_false_not_error() {
         assert!(!matches(4, "1").unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_verified_tree_refuses_wrong_birth_and_kills_verified_descendants() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // Unrelated sibling process we own: must never be touched.
+        let mut sibling = Command::new("node")
+            .args(["-e", "setTimeout(() => {}, 30000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sibling node");
+
+        // Parent that spawns a harmless grandchild and prints grandchild PID.
+        let mut parent = Command::new("node")
+            .args([
+                "-e",
+                "const {spawn}=require('child_process');\
+                 const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});\
+                 console.log(c.pid);\
+                 setTimeout(()=>{},30000);",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn parent node");
+
+        let mut line = String::new();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+        let parent_pid = parent.id();
+        let parent_birth = process_birth(parent_pid)
+            .expect("parent birth io")
+            .expect("parent birth some");
+
+        assert!(alive(parent_pid));
+        assert!(alive(grandchild_pid));
+        assert!(alive(sibling.id()));
+
+        // Wrong birth stamp must be refused and leave both parent and grandchild alive.
+        assert!(!kill_verified_tree(parent_pid, "1"));
+        assert!(alive(parent_pid));
+        assert!(alive(grandchild_pid));
+
+        // Verified birth stamp must terminate both parent and grandchild, sparing sibling.
+        assert!(kill_verified_tree(parent_pid, &parent_birth));
+        let _ = parent.wait();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (alive(parent_pid) || alive(grandchild_pid)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive(parent_pid), "parent should be terminated");
+        assert!(!alive(grandchild_pid), "grandchild should be terminated");
+        assert!(alive(sibling.id()), "unrelated sibling must remain alive");
+
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_job_terminates_tree_and_spares_sibling() {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut sibling = Command::new("node")
+            .args(["-e", "setTimeout(() => {}, 30000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sibling node");
+
+        let mut parent = Command::new("node")
+            .args([
+                "-e",
+                "setTimeout(() => {\
+                   const {spawn}=require('child_process');\
+                   const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});\
+                   console.log(c.pid);\
+                 }, 50);\
+                 setTimeout(()=>{},30000);",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn parent node");
+
+        let job = ChildJob::attach_raw_handle(parent.as_raw_handle()).expect("attach job object");
+
+        let mut line = String::new();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+        let parent_pid = parent.id();
+
+        assert!(alive(parent_pid));
+        assert!(alive(grandchild_pid));
+        assert!(job.terminate());
+        let _ = parent.wait();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (alive(parent_pid) || alive(grandchild_pid)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive(parent_pid), "parent in job should be terminated");
+        assert!(
+            !alive(grandchild_pid),
+            "grandchild in job should be terminated"
+        );
+        assert!(alive(sibling.id()), "unrelated sibling must remain alive");
+
+        let _ = sibling.kill();
+        let _ = sibling.wait();
     }
 }

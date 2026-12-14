@@ -3,7 +3,7 @@ use crate::{
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
     mcp::ServerState,
     state::{
-        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, kill_pid_tree,
+        attach_child_job, cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree,
         now_ms, resume_note, secs, stats_line, strip_ansi, tool_label, InFlight, JobMessage,
         JobState, LAST_TEXT_MAX,
     },
@@ -1077,6 +1077,7 @@ pub async fn run_codex(
         }
     };
 
+    let child_job = attach_child_job(&child);
     let child_pid = child.id().unwrap_or(0);
     let child_birth = if child_pid > 0 {
         process_birth(child_pid).ok().flatten()
@@ -1841,24 +1842,21 @@ pub async fn run_codex(
             rpc.fail_all("Codex app-server closed the connection.")
                 .await;
 
-            // Kill app-server tree and any captured descendants.
+            // Kill app-server tree and any captured descendants via verified handles / Job Object.
             let mut tree_killed = {
                 let st = state.lock().await;
                 st.jobs
                     .get(&job_id)
                     .is_some_and(|j| kill_job_tree(&j.state))
             };
+            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+            tree_killed |= job_killed;
             if !tree_killed && child.try_wait().ok().flatten().is_none() {
-                if child_pid > 0 {
-                    kill_pid_tree(child_pid);
-                    tree_killed = true;
-                }
                 let _ = child.kill().await;
             }
             if let CodexTreeState::Captured(ref descendants) = codex_tree {
                 for rec in descendants {
-                    if matches(rec.pid, &rec.birth).unwrap_or(false) {
-                        kill_pid_tree(rec.pid);
+                    if workers_core::identity::kill_verified_tree(rec.pid, &rec.birth) {
                         tree_killed = true;
                     }
                 }
@@ -1902,17 +1900,13 @@ pub async fn run_codex(
                     .get(&job_id)
                     .is_some_and(|j| kill_job_tree(&j.state))
             };
-            if !tree_killed && child.try_wait().ok().flatten().is_none() {
-                if child_pid > 0 {
-                    kill_pid_tree(child_pid);
-                }
+            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+            if !tree_killed && !job_killed && child.try_wait().ok().flatten().is_none() {
                 let _ = child.kill().await;
             }
             if let CodexTreeState::Captured(ref descendants) = codex_tree {
                 for rec in descendants {
-                    if matches(rec.pid, &rec.birth).unwrap_or(false) {
-                        kill_pid_tree(rec.pid);
-                    }
+                    workers_core::identity::kill_verified_tree(rec.pid, &rec.birth);
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

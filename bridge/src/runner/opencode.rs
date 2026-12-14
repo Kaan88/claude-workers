@@ -12,7 +12,7 @@ use crate::{
         AcquireOptions, ConfigJob, Profile, ServiceLease,
     },
     state::{
-        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, kill_pid_tree,
+        attach_child_job, cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree,
         now_ms, resume_note, stats_line, strip_ansi, tool_label, InFlight, JobMessage, JobState,
         LAST_TEXT_MAX,
     },
@@ -1254,6 +1254,7 @@ pub async fn run_opencode(
             }
         };
 
+    let mut child_job = attach_child_job(&child);
     let mut child_pid = child.id().unwrap_or(0);
     if let Some(ref l) = lease {
         l.bind_client(child_pid);
@@ -1718,14 +1719,14 @@ pub async fn run_opencode(
                     killed = kill_job_tree(&j.state);
                 }
             }
-            if !killed && exit_code.is_none() {
-                kill_pid_tree(child_pid);
+            let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+            if !killed && !job_killed && exit_code.is_none() {
                 let _ = child.start_kill();
             }
             {
                 let mut st = state.lock().await;
                 if let Some(j) = st.jobs.get_mut(&job_id) {
-                    j.tree_kill_requested = killed;
+                    j.tree_kill_requested = killed || job_killed;
                     j.state.in_flight = None;
                 }
             }
@@ -1934,6 +1935,7 @@ pub async fn run_opencode(
             match reconnect_res {
                 Ok(new_child) => {
                     child = new_child;
+                    child_job = attach_child_job(&child);
                     child_pid = child.id().unwrap_or(0);
                     let new_birth = process_birth(child_pid).ok().flatten();
                     {

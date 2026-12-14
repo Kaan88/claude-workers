@@ -4,7 +4,7 @@ use crate::{
     mcp::ServerState,
     runner::agy::{scan_message_relays, READ_ONLY_NOTE},
     state::{
-        cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree, kill_pid_tree,
+        attach_child_job, cap, clean_text, flight_phrase, idle_reason, idle_verdict, kill_job_tree,
         now_ms, random_uuid, resume_note, secs, stats_line, strip_ansi, tool_label, InFlight,
         JobMessage, JobState, LAST_TEXT_MAX,
     },
@@ -758,6 +758,7 @@ pub async fn run_claude(
         }
     };
 
+    let child_job = attach_child_job(&child);
     let child_pid = child.id().unwrap_or(0);
     let child_birth = if child_pid > 0 {
         process_birth(child_pid).ok().flatten()
@@ -1195,10 +1196,8 @@ pub async fn run_claude(
                 .get(&job_id)
                 .is_some_and(|j| kill_job_tree(&j.state))
         };
-        if !tree_killed {
-            if child_pid > 0 {
-                kill_pid_tree(child_pid);
-            }
+        let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
+        if !tree_killed && !job_killed {
             let _ = child.kill().await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1207,7 +1206,7 @@ pub async fn run_claude(
         let mut st = state.lock().await;
         let now = now_ms();
         let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
-            job.tree_kill_requested = tree_killed || child_pid > 0;
+            job.tree_kill_requested = tree_killed || job_killed;
             job.state.in_flight = None;
             let note = resume_note(true, &job.state.session, None, None);
             build_summary(&mut job.state, &acc, status, &reason, &note, now)

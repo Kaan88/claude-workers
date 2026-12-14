@@ -4,8 +4,6 @@ use crate::config::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-#[cfg(not(windows))]
-use std::process::{Command, Stdio};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -15,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use workers_core::{
-    identity::{alive, matches},
+    identity::{alive, kill_verified_tree, matches, ChildJob},
     workers::WorkerRuns,
 };
 
@@ -655,85 +653,17 @@ pub fn oc_session(s: &JobState) -> &str {
     }
 }
 
-pub fn kill_pid_tree(pid: u32) {
-    if pid == 0 {
-        return;
-    }
+/// Attaches a Windows Job Object to a child process spawned directly by this bridge.
+/// Returns `None` on non-Windows or if attachment is unavailable.
+pub fn attach_child_job(child: &tokio::process::Child) -> Option<ChildJob> {
     #[cfg(windows)]
     {
-        // Terminate the root and any descendant processes directly via Win32 APIs (instant,
-        // works inside sandboxes where taskkill.exe may hang or be unavailable).
-        terminate_windows_tree(pid);
+        child.raw_handle().and_then(ChildJob::attach_raw_handle)
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-9", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-}
-
-#[cfg(windows)]
-fn terminate_windows_tree(root_pid: u32) {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
-        },
-    };
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    // SAFETY: Snapshot handle is checked and closed; dwSize is initialized.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap != INVALID_HANDLE_VALUE {
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    children
-                        .entry(entry.th32ParentProcessID)
-                        .or_default()
-                        .push(entry.th32ProcessID);
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-        }
-    }
-    let mut queue = vec![root_pid];
-    let mut seen = HashSet::new();
-    seen.insert(root_pid);
-    let mut i = 0;
-    while i < queue.len() {
-        let p = queue[i];
-        i += 1;
-        if let Some(kids) = children.get(&p) {
-            for &kid in kids {
-                if seen.insert(kid) {
-                    queue.push(kid);
-                }
-            }
-        }
-    }
-    // Terminate children first, then root.
-    for &p in queue.iter().rev() {
-        // SAFETY: Handle is checked and closed.
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, p);
-            if !h.is_null() {
-                TerminateProcess(h, 1);
-                CloseHandle(h);
-            }
-        }
+        let _ = child;
+        None
     }
 }
 
@@ -744,13 +674,7 @@ pub fn kill_job_tree(s: &JobState) -> bool {
     let Some(birth) = s.child_birth.as_deref().filter(|b| !b.is_empty()) else {
         return false;
     };
-    match matches(pid, birth) {
-        Ok(true) => {
-            kill_pid_tree(pid);
-            true
-        }
-        _ => false,
-    }
+    kill_verified_tree(pid, birth)
 }
 
 /// Shared state directory operations (interop with Node bridges).
