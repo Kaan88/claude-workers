@@ -1095,7 +1095,8 @@ pub async fn run_agy(
                                         .map(|a| a.iter().collect())
                                         .unwrap_or_default();
                                     let rstatus = body.get("status").and_then(Value::as_str).unwrap_or("");
-                                    if matches!(rstatus, "WAITING" | "RUNNING") {
+                                    let intermediate = matches!(rstatus, "WAITING" | "RUNNING");
+                                    if intermediate && denied.is_empty() {
                                         continue;
                                     }
                                     results_count += 1;
@@ -1125,9 +1126,10 @@ pub async fn run_agy(
                                         record_refused(&mut acc.refused, &display_parts);
                                     }
                                     // A denial can accompany a genuine backend error. Only a
-                                    // successful refusal-only turn is eligible for continuation.
+                                    // refusal without an independent failure can be continued.
+                                    // Agy may be waiting for our reply before it can finish.
                                     let error = body.get("error").filter(|e| !e.is_null() && *e != "");
-                                    if rstatus != "SUCCESS" || error.is_some() {
+                                    if (!intermediate && rstatus != "SUCCESS") || error.is_some() {
                                         let detail = error
                                             .and_then(|e| {
                                                 e.get("message")
@@ -1330,6 +1332,15 @@ pub async fn run_agy(
         }
     };
 
+    // Terminal result errors take the early failure path, unlike stderr-only errors.
+    acc.stderr = clean_agy(&acc.stderr);
+    if std::iter::once(&acc.stderr)
+        .chain(&acc.errors)
+        .any(|line| line.to_ascii_lowercase().contains("authentication required"))
+    {
+        acc.errors.push(AGY_SIGN_IN.into());
+    }
+
     // Abort path (cancel, timeout, or early auto-mode/turn failure)
     if let Some((status, reason)) = abort_reason {
         drop(stdin_tx);
@@ -1352,7 +1363,6 @@ pub async fn run_agy(
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         drop(log_file);
-        acc.stderr = clean_agy(&acc.stderr);
 
         let mut st = state.lock().await;
         let now = now_ms();
@@ -1376,14 +1386,6 @@ pub async fn run_agy(
     let exit_code = exit_code.unwrap_or(1);
     drop(log_file);
 
-    acc.stderr = clean_agy(&acc.stderr);
-    let combined = format!("{}\n{}", acc.stderr, acc.errors.join("\n"));
-    if combined
-        .to_ascii_lowercase()
-        .contains("authentication required")
-    {
-        acc.errors.push(AGY_SIGN_IN.into());
-    }
     if exit_code != 0 && acc.stderr.trim().is_empty() && acc.errors.is_empty() {
         acc.errors
             .push("Antigravity exited without an error message.".into());

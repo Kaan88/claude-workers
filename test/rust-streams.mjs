@@ -67,12 +67,15 @@ async function fake() {
       const error = {type:"result",subtype:"error",is_error:true,result:"backend failed"};
       if (mode === "surrogate") return out({...error,result:"fail\ud83d"});
       process.stdout.write(JSON.stringify(error));
+    } else if (mode === "auth-error") {
+      return out({event:"result",result:{status:"ERROR",error:{message:"Authentication required"}}});
     } else if (mode.startsWith("refusal")) {
       writeFileSync("turns", String(count));
       const denied = count === 1 || mode.startsWith("refusal-repeat");
       const mixed = mode === "refusal-error" && denied;
       out({event:"result",result:{
-        status:mixed?"ERROR":"SUCCESS",
+        status:mixed?"ERROR":denied && mode==="refusal-waiting"?"WAITING":
+          denied && mode==="refusal-running"?"RUNNING":"SUCCESS",
         response:denied?"PRELIM":mode==="refusal-empty"?"":"continued",
         ...(denied?{denied_actions:[{display_name:"git push"}]}:{}),
         ...(mixed?{error:{message:"model backend failed"}}:{})
@@ -141,7 +144,8 @@ async function run(scenario, worker) {
   const call = async (name,args) => (await request("tools/call",{name,arguments:args})).content[0].text;
   try {
     await request("initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"test",version:"0"}});
-    const start = () => call("run",{worker,prompt:"test",allow_edits:scenario!=='refusal-repeat-ro'});
+    const start = () => call("run",{worker,prompt:"test",
+      allow_edits:!["refusal-repeat-ro","refusal-waiting","refusal-running"].includes(scenario)});
     const reply = await start();
     assert.match(reply,/\bjob_\w+/);
     const job = reply.match(/\bjob_\w+/)[0];
@@ -166,8 +170,9 @@ async function run(scenario, worker) {
       assert.match(result,/Refused commands: git push/);
       assert.equal(Number(readFileSync(join(cwd,"turns"))),scenario.startsWith("refusal-repeat")?4:scenario==="refusal-error"?1:2);
       if (scenario==="refusal-error") assert.match(result,/model backend failed/);
-      if (scenario==="refusal-ok") assert.match(result,/^continued/);
+      if (["refusal-ok","refusal-waiting","refusal-running"].includes(scenario)) assert.match(result,/^continued/);
     }
+    if (scenario==="auth-error") assert.match(result,/run agy once in a terminal to sign in/);
     return {result,saved};
   } finally {
     child.stdin.end();
@@ -176,6 +181,7 @@ async function run(scenario, worker) {
 }
 
 for (const [scenario,worker,expected] of [
+  ["refusal-waiting","ag","done"], ["refusal-running","ag","done"], ["auth-error","ag","failed"],
   ["refusal-error","ag","failed"], ["refusal-ok","ag","done"], ["refusal-empty","ag","failed"],
   ["refusal-repeat","ag","failed"], ["refusal-repeat-ro","ag","failed"],
   ["eof","cc","failed"], ["eof","ag","done"], ["surrogate","cc","failed"],
