@@ -1140,3 +1140,167 @@ process.exit(0);
         "cancel during reconnect must interrupt server-side session; calls:\n{calls}"
     );
 }
+
+#[test]
+fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let node = find_node();
+    let server_mjs = repo_root().join("server.mjs");
+
+    // 1. Synthetic orphaned running job -> Node reconciles it (writing real fractional mtimeMs
+    //    into `finished`), plus completed & pending jobs with fractional fields and pending messages.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::write(
+        state_dir.join("job_orphan_1.json"),
+        serde_json::to_string(&json!({
+            "id": "job_orphan_1",
+            "owner": 999999999u64,
+            "instance": "dead0001",
+            "status": "running",
+            "started": now_ms - 5000,
+            "running": now_ms - 4000,
+            "lastEvent": now_ms - 3000,
+            "timeoutMs": 60000.5,
+            "idleMs": 15000.25,
+            "serviceMode": "worker",
+            "session": "ses_orphan",
+            "messages": [{ "id": "m1", "delivered": false }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("job_done_1.json"),
+        serde_json::to_string(&json!({
+            "id": "job_done_1",
+            "owner": 999999999u64,
+            "status": "done",
+            "ok": true,
+            "started": (now_ms - 4000) as f64 + 0.5,
+            "finished": (now_ms - 1000) as f64 + 0.1943,
+            "timeoutMs": 30000.5,
+            "idleMs": 10000.25,
+            "reply": "node completed ok"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Live pending job owned by current test process so neither bridge marks it lost.
+    let live_pid = std::process::id();
+    let inst_dir = state_dir.join("instances");
+    fs::create_dir_all(&inst_dir).unwrap();
+    fs::write(inst_dir.join(live_pid.to_string()), "live1234").unwrap();
+    fs::write(
+        state_dir.join("job_pend_1.json"),
+        serde_json::to_string(&json!({
+            "id": "job_pend_1",
+            "owner": live_pid,
+            "instance": "live1234",
+            "status": "running",
+            "started": (now_ms - 2000) as f64 + 0.25,
+            "running": (now_ms - 1500) as f64 + 0.75,
+            "timeoutMs": 60000.5,
+            "idleMs": 15000.5,
+            "serviceMode": "worker",
+            "messages": [{ "id": "m_pend", "delivered": false }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let workers_file = home_dir.join("workers.json");
+    fs::write(
+        &workers_file,
+        r#"{"default":"cl","workers":{"cl":{"runs":"claude","model":"sonnet"}}}"#,
+    )
+    .unwrap();
+    let shared_env = vec![
+        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+        ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+        ("WORKERS_INSIDE_WORKER", String::new()),
+    ];
+
+    // Let Node reconcile the orphaned job first.
+    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+    node_srv.rpc("initialize", json!({}));
+    let (node_list, nl_err) = node_srv.call_tool("list", json!({}));
+    assert!(!nl_err, "Node list failed: {node_list}");
+    assert!(node_list.contains("job_orphan_1"), "Node list missing orphan: {node_list}");
+    assert!(node_list.contains("job_pend_1"), "Node list missing pending: {node_list}");
+
+    // Now Rust reads all three (including the Node-reconciled orphan with fractional finished).
+    let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
+    rust_srv.rpc("initialize", json!({}));
+    let (r_orphan, ro_err) = rust_srv.call_tool("result", json!({ "job": "job_orphan_1" }));
+    assert!(
+        ro_err && r_orphan.contains("status: lost") && !r_orphan.contains("unknown job"),
+        "Rust must recognize Node-reconciled orphan job as lost: {r_orphan}"
+    );
+    let (r_done, rd_err) = rust_srv.call_tool("result", json!({ "job": "job_done_1" }));
+    assert!(!rd_err, "Rust rejected Node completed job: {r_done}");
+    assert!(r_done.contains("node completed ok"), "got: {r_done}");
+    let (r_list, rl_err) = rust_srv.call_tool("list", json!({}));
+    assert!(!rl_err, "Rust list failed: {r_list}");
+    assert!(r_list.contains("job_pend_1"), "Rust list missing pending: {r_list}");
+
+    // Reverse direction: Rust-format completed & lost records read cleanly by Node.
+    fs::write(
+        state_dir.join("job_done_2.json"),
+        serde_json::to_string(&json!({
+            "id": "job_done_2",
+            "owner": 999999999u64,
+            "status": "done",
+            "ok": true,
+            "started": now_ms - 3000,
+            "finished": now_ms - 500,
+            "timeoutMs": 30000,
+            "idleMs": 10000,
+            "reply": "rust completed ok"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (n_done, nd_err) = node_srv.call_tool("result", json!({ "job": "job_done_2" }));
+    assert!(!nd_err, "Node rejected Rust completed job: {n_done}");
+    assert!(n_done.contains("rust completed ok"), "got: {n_done}");
+    drop(node_srv);
+    drop(rust_srv);
+
+    // 2. Windows default state dir parity: TEMP wins over TMP when WORKERS_STATE_DIR is unset.
+    #[cfg(windows)]
+    {
+        let temp_a = tmp.path().join("win_temp_a");
+        let tmp_b = tmp.path().join("win_tmp_b");
+        fs::create_dir_all(&temp_a).unwrap();
+        fs::create_dir_all(&tmp_b).unwrap();
+        let split_env = vec![
+            ("WORKERS_STATE_DIR", String::new()),
+            ("TEMP", temp_a.to_string_lossy().into_owned()),
+            ("TMP", tmp_b.to_string_lossy().into_owned()),
+            ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
+            ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
+            ("WORKERS_INSIDE_WORKER", String::new()),
+        ];
+        let mut r2 = McpClient::spawn(&rust_bridge_bin(), &[], &split_env);
+        r2.rpc("initialize", json!({}));
+        assert!(
+            temp_a.join("claude-workers").join("instances").exists(),
+            "Rust must use TEMP\\claude-workers when TEMP != TMP"
+        );
+        assert!(
+            !tmp_b.join("claude-workers").exists(),
+            "Rust must NOT use TMP\\claude-workers when TEMP is set"
+        );
+        drop(r2);
+    }
+}

@@ -12,17 +12,68 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct WorkerQuotas(BTreeMap<String, PlanReading>);
+pub struct WorkerQuotas(BTreeMap<String, Value>);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanReading {
-    read_at: u64,
+    read_at: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     group_name: Option<String>,
     windows: Vec<QuotaWindow>,
+}
+
+fn decode_plan_read_at(val: &Value) -> Option<f64> {
+    val.as_object()?
+        .get("readAt")?
+        .as_f64()
+        .filter(|v| v.is_finite())
+}
+
+fn decode_plan_reading(val: &Value) -> Option<PlanReading> {
+    let obj = val.as_object()?;
+    let read_at = obj.get("readAt")?.as_f64().filter(|v| v.is_finite())?;
+    let group_name = obj
+        .get("groupName")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let raw_windows = obj.get("windows")?.as_array()?;
+    let windows = raw_windows
+        .iter()
+        .filter_map(|w| {
+            let wo = w.as_object()?;
+            let remaining = wo.get("remaining")?.as_f64().filter(|v| v.is_finite())?;
+            let resets_at = wo.get("resetsAt")?.as_f64().filter(|v| v.is_finite())?;
+            let rejected = wo
+                .get("rejected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let name = wo
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let reset_label = wo
+                .get("resetLabel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(QuotaWindow {
+                name,
+                remaining,
+                resets_at,
+                rejected,
+                reset_label,
+            })
+        })
+        .collect();
+    Some(PlanReading {
+        read_at,
+        group_name,
+        windows,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,7 +143,11 @@ impl WorkerQuotas {
     pub fn read(file: PathBuf) -> Self {
         fs::read(file)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| match v {
+                Value::Object(map) => Some(Self(map.into_iter().collect())),
+                _ => None,
+            })
             .unwrap_or_default()
     }
 
@@ -122,7 +177,7 @@ impl WorkerQuotas {
         if runs == WorkerRuns::OpenCode {
             return None;
         }
-        let (plan_key, plan) = if runs == WorkerRuns::Antigravity {
+        let (plan_key, raw_plan) = if runs == WorkerRuns::Antigravity {
             let keys = match model {
                 Some(model) if !model.is_empty() && !model.starts_with("gemini-") => {
                     ["antigravity/3p", "antigravity/claude-and-gpt-models"]
@@ -130,18 +185,30 @@ impl WorkerQuotas {
                 _ => ["antigravity/gemini", "antigravity/gemini-models"],
             };
             keys.iter()
-                .filter_map(|key| self.0.get(*key).map(|p| ((*key).to_string(), p)))
-                .max_by_key(|(_, plan)| plan.read_at)?
+                .filter_map(|key| {
+                    let v = self.0.get(*key)?;
+                    let ra = decode_plan_read_at(v)?;
+                    Some(((*key).to_string(), v, ra))
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(k, v, _)| (k, v))?
         } else {
             self.0
                 .iter()
-                .filter(|(key, _)| {
-                    key.as_str() == runner
+                .filter_map(|(key, v)| {
+                    if key.as_str() == runner
                         || key.split_once('/').is_some_and(|(kind, _)| kind == runner)
+                    {
+                        let ra = decode_plan_read_at(v)?;
+                        Some((key.clone(), v, ra))
+                    } else {
+                        None
+                    }
                 })
-                .max_by_key(|(_, plan)| plan.read_at)
-                .map(|(k, p)| (k.clone(), p))?
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(k, v, _)| (k, v))?
         };
+        let plan = decode_plan_reading(raw_plan)?;
         let window = plan
             .windows
             .iter()
@@ -164,10 +231,12 @@ impl WorkerQuotas {
     }
 
     pub fn has_recent_antigravity_quota(&self, now_ms: u64, max_age_ms: u64) -> bool {
+        let now = now_ms as f64;
+        let max_age = max_age_ms as f64;
         self.0.iter().any(|(plan, reading)| {
             plan.starts_with("antigravity/")
-                && reading.read_at <= now_ms
-                && now_ms - reading.read_at < max_age_ms
+                && decode_plan_read_at(reading)
+                    .is_some_and(|read_at| read_at <= now && now - read_at < max_age)
         })
     }
 
@@ -412,18 +481,22 @@ pub fn record_quotas(file: &Path, entries: &[QuotaEntry]) -> io::Result<()> {
             if readings
                 .0
                 .get(&entry.plan)
-                .is_some_and(|existing| existing.read_at > read_at)
+                .and_then(decode_plan_read_at)
+                .is_some_and(|existing_at| existing_at > read_at as f64)
             {
                 continue;
             }
-            readings.0.insert(
-                entry.plan.clone(),
-                PlanReading {
-                    read_at,
-                    group_name: entry.group_name.clone(),
-                    windows: entry.windows.clone(),
-                },
-            );
+            let val = serde_json::json!({
+                "readAt": read_at,
+                "windows": entry.windows,
+            });
+            let mut val = val;
+            if let Some(ref gn) = entry.group_name {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("groupName".into(), Value::String(gn.clone()));
+                }
+            }
+            readings.0.insert(entry.plan.clone(), val);
             changed = true;
         }
         if changed {
@@ -635,11 +708,16 @@ pub fn worker_quota_file(paths: &LocalPaths) -> PathBuf {
     };
     let state = setting("WORKERS_STATE_DIR").unwrap_or_else(|| {
         let temp = if cfg!(windows) {
-            setting("TEMP").or_else(|| setting("TMP"))
+            setting("TEMP").or_else(|| setting("TMP")).or_else(|| {
+                setting("SystemRoot")
+                    .or_else(|| setting("windir"))
+                    .map(|root| root.join("temp"))
+            })
         } else {
             setting("TMPDIR")
                 .or_else(|| setting("TMP"))
                 .or_else(|| setting("TEMP"))
+                .or_else(|| Some(PathBuf::from("/tmp")))
         };
         temp.unwrap_or_else(env::temp_dir).join("claude-workers")
     });
@@ -827,5 +905,52 @@ mod tests {
         assert!(rej.windows[0].rejected);
         assert_eq!(rej.windows[0].remaining, 0.0);
         assert_eq!(rej.windows[0].name, "weekly with overage");
+    }
+
+    #[test]
+    fn malformed_sibling_entry_does_not_hide_valid_readings_or_get_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.json");
+        fs::write(
+            &file,
+            r#"{
+              "claude": {
+                "readAt": 1700000000000.5,
+                "windows": [
+                  { "name": "5-hour", "remaining": 0.01, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }
+                ]
+              },
+              "future-runner": { "readAt": 1700000000001 }
+            }"#,
+        )
+        .unwrap();
+
+        let quotas = WorkerQuotas::read(file.clone());
+        let tightest = quotas
+            .tightest_at(WorkerRuns::Claude, None, 1_700_000_000.0)
+            .expect("valid claude reading must not be hidden by malformed sibling");
+        assert!((tightest.remaining - 0.01).abs() < 1e-9);
+
+        // Recording another plan must preserve BOTH existing claude AND future-runner entries.
+        let codex = QuotaEntry {
+            plan: "codex/pro".into(),
+            group_name: None,
+            windows: vec![QuotaWindow {
+                name: "weekly".into(),
+                remaining: 0.75,
+                resets_at: 4_102_444_800.0,
+                rejected: false,
+                reset_label: "Dec 20".into(),
+            }],
+        };
+        record_quotas(&file, &[codex]).unwrap();
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(raw.get("claude").is_some(), "claude reading must be preserved");
+        assert!(
+            raw.get("future-runner").is_some(),
+            "unknown/malformed entry must be preserved"
+        );
+        assert!(raw.get("codex/pro").is_some(), "new reading must be written");
     }
 }

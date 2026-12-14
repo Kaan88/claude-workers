@@ -2199,11 +2199,52 @@ fn strip_model_tail(s: &str) -> String {
 
 // ---- Path & executable discovery ----
 
+/// Matches Node's `os.tmpdir()` precedence (`TEMP` before `TMP` on Windows; `TMPDIR`, `TMP`, `TEMP`, `/tmp` on Unix).
+pub fn node_tmpdir_with<F>(get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |name: &str| get_env(name).filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    {
+        let mut path = non_empty("TEMP")
+            .or_else(|| non_empty("TMP"))
+            .or_else(|| {
+                non_empty("SystemRoot")
+                    .or_else(|| non_empty("windir"))
+                    .map(|root| format!("{root}\\temp"))
+            })
+            .unwrap_or_else(|| env::temp_dir().to_string_lossy().into_owned());
+        if path.len() > 1 && path.ends_with('\\') && !path.ends_with(":\\") {
+            path.pop();
+        }
+        PathBuf::from(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut path = non_empty("TMPDIR")
+            .or_else(|| non_empty("TMP"))
+            .or_else(|| non_empty("TEMP"))
+            .unwrap_or_else(|| "/tmp".to_string());
+        if path.len() > 1 && path.ends_with('/') {
+            path.pop();
+        }
+        PathBuf::from(path)
+    }
+}
+
+pub fn resolve_default_state_dir_with<F>(get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(explicit) = get_env("WORKERS_STATE_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    node_tmpdir_with(get_env).join("claude-workers")
+}
+
 fn init_state_dir() -> PathBuf {
-    let dir = env::var_os("WORKERS_STATE_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join("claude-workers"));
+    let dir = resolve_default_state_dir_with(|k| env::var(k).ok());
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -2537,5 +2578,41 @@ mod tests {
             .map(|s| (*s).into())
             .collect();
         assert_eq!(compact_ids(&ids), vec!["gpt-6-sol{,-fast,-flex}"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_state_dir_prefers_temp_before_tmp_on_windows() {
+        let dir = resolve_default_state_dir_with(|k| match k {
+            "TEMP" => Some(r"C:\TempA\".into()),
+            "TMP" => Some(r"C:\TmpB".into()),
+            _ => None,
+        });
+        assert_eq!(dir, PathBuf::from(r"C:\TempA").join("claude-workers"));
+
+        let fallback_tmp = resolve_default_state_dir_with(|k| match k {
+            "TMP" => Some(r"C:\TmpOnly".into()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_tmp,
+            PathBuf::from(r"C:\TmpOnly").join("claude-workers")
+        );
+
+        let fallback_sys = resolve_default_state_dir_with(|k| match k {
+            "SystemRoot" => Some(r"C:\Windows".into()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_sys,
+            PathBuf::from(r"C:\Windows\temp").join("claude-workers")
+        );
+
+        let explicit = resolve_default_state_dir_with(|k| match k {
+            "WORKERS_STATE_DIR" => Some(r"D:\explicit-state".into()),
+            "TEMP" => Some(r"C:\TempA".into()),
+            _ => None,
+        });
+        assert_eq!(explicit, PathBuf::from(r"D:\explicit-state"));
     }
 }

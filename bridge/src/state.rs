@@ -393,16 +393,86 @@ fn strip_latin_diacritic(c: char) -> char {
     }
 }
 
+fn value_to_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            Some(f.round() as u64)
+        } else {
+            None
+        }
+    } else if let Some(i) = v.as_i64() {
+        u64::try_from(i).ok()
+    } else {
+        None
+    }
+}
+
+fn de_u64_tolerant<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(value_to_u64(&val).unwrap_or(0))
+}
+
+fn de_opt_u64_tolerant<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val.as_ref().and_then(value_to_u64))
+}
+
+fn de_u32_tolerant<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(value_to_u64(&val)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+fn de_opt_u32_tolerant<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val
+        .as_ref()
+        .and_then(value_to_u64)
+        .and_then(|n| u32::try_from(n).ok()))
+}
+
+fn de_opt_usize_tolerant<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val
+        .as_ref()
+        .and_then(value_to_u64)
+        .and_then(|n| usize::try_from(n).ok()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InFlight {
+    #[serde(default)]
     pub label: String,
+    #[serde(default, deserialize_with = "de_u64_tolerant")]
     pub since: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_usize_tolerant"
+    )]
     pub count: Option<usize>,
 }
 
@@ -424,28 +494,44 @@ pub struct JobMessage {
 pub struct JobState {
     #[serde(default)]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_tolerant")]
     pub owner: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_tolerant")]
     pub started: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_tolerant"
+    )]
     pub running: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_tolerant"
+    )]
     pub finished: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_tolerant"
+    )]
     pub last_event: Option<u64>,
     #[serde(default)]
     pub directory: String,
     #[serde(default)]
     pub session: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_tolerant")]
     pub timeout_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_tolerant")]
     pub idle_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_tolerant"
+    )]
     pub tool_idle_ms: Option<u64>,
     #[serde(default)]
     pub last_tool: String,
@@ -469,7 +555,11 @@ pub struct JobState {
     pub wait_pool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_memory: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u32_tolerant"
+    )]
     pub child_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_birth: Option<String>,
@@ -677,6 +767,13 @@ pub fn kill_job_tree(s: &JobState) -> bool {
     kill_verified_tree(pid, birth)
 }
 
+/// Distinguishes a readable job record from a missing file or an unreadable/unparseable record.
+pub enum ReadStateOutcome {
+    Found(JobState),
+    Missing,
+    Unreadable,
+}
+
 /// Shared state directory operations (interop with Node bridges).
 pub struct StateStore {
     pub state_dir: PathBuf,
@@ -808,16 +905,32 @@ impl StateStore {
         }
     }
 
-    pub fn read_state(&self, id: &str) -> Option<JobState> {
+    pub fn read_state_checked(&self, id: &str) -> ReadStateOutcome {
         if !is_valid_job_id(id) {
-            return None;
+            return ReadStateOutcome::Missing;
         }
-        let raw = fs::read_to_string(self.state_path(id)).ok()?;
-        let val: Value = serde_json::from_str(&raw).ok()?;
+        let raw = match fs::read_to_string(self.state_path(id)) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => return ReadStateOutcome::Missing,
+            Err(_) => return ReadStateOutcome::Unreadable,
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return ReadStateOutcome::Unreadable;
+        };
         if !val.is_object() || val.get("status").and_then(Value::as_str).is_none() {
-            return None;
+            return ReadStateOutcome::Unreadable;
         }
-        serde_json::from_value(val).ok()
+        match serde_json::from_value::<JobState>(val) {
+            Ok(s) => ReadStateOutcome::Found(s),
+            Err(_) => ReadStateOutcome::Unreadable,
+        }
+    }
+
+    pub fn read_state(&self, id: &str) -> Option<JobState> {
+        match self.read_state_checked(id) {
+            ReadStateOutcome::Found(s) => Some(s),
+            ReadStateOutcome::Missing | ReadStateOutcome::Unreadable => None,
+        }
     }
 
     pub fn save_state(&self, state: &JobState) -> bool {
@@ -1018,14 +1131,21 @@ impl StateStore {
             let p = self.state_dir.join(f);
             let mtime = mtime_ms(&p);
             if mtime > 0 && now.saturating_sub(mtime) > max_age_ms {
-                if let Some(s) = self.read_state(id) {
-                    if !self.owner_gone(&s, now)
-                        || s.is_pending()
-                        || s.status == "lost"
-                        || s.opencode_pending_count() > 0
-                    {
+                match self.read_state_checked(id) {
+                    ReadStateOutcome::Found(s) => {
+                        if !self.owner_gone(&s, now)
+                            || s.is_pending()
+                            || s.status == "lost"
+                            || s.opencode_pending_count() > 0
+                        {
+                            continue;
+                        }
+                    }
+                    ReadStateOutcome::Unreadable => {
+                        // Never treat a parse-failed or unreadable record as absent during cleanup.
                         continue;
                     }
+                    ReadStateOutcome::Missing => {}
                 }
                 if fs::remove_file(&p).is_ok() {
                     n += 1;
@@ -1077,14 +1197,20 @@ impl StateStore {
             if mtime == 0 || now.saturating_sub(mtime) <= max_age_ms {
                 continue;
             }
-            if let Some(st) = self.read_state(id) {
-                let child_alive = st
-                    .child_pid
-                    .zip(st.child_birth.as_deref())
-                    .is_some_and(|(p, b)| check_match(p, b) != ProcessMatch::Dead);
-                if st.is_pending() || child_alive {
+            match self.read_state_checked(id) {
+                ReadStateOutcome::Found(st) => {
+                    let child_alive = st
+                        .child_pid
+                        .zip(st.child_birth.as_deref())
+                        .is_some_and(|(p, b)| check_match(p, b) != ProcessMatch::Dead);
+                    if st.is_pending() || child_alive {
+                        continue;
+                    }
+                }
+                ReadStateOutcome::Unreadable => {
                     continue;
                 }
+                ReadStateOutcome::Missing => {}
             }
             if fs::canonicalize(&path)
                 .ok()
@@ -1611,7 +1737,7 @@ impl StateStore {
         let raw = fs::read_to_string(path).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         let instance = val.get("instance")?.as_str()?.to_string();
-        let deadline = val.get("deadline")?.as_u64()?;
+        let deadline = val.get("deadline").and_then(value_to_u64)?;
         let text = val.get("text")?.as_str()?.to_string();
         Some((instance, deadline, text))
     }
@@ -1956,5 +2082,59 @@ mod tests {
             "3 tool calls · total 12s · peak idle 2s · last tool (none)"
         );
         assert_eq!(clean_text("  §12§ hello §3§world  "), "hello world");
+    }
+
+    #[test]
+    fn fractional_node_timestamps_and_cleanup_protect_unreadable_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().to_path_buf());
+
+        // Node-formatted lost job with fractional finished (statSync.mtimeMs), fractional timeouts,
+        // fractional inFlight.since, and pending OpenCode message.
+        let node_json = r#"{
+            "id": "job_frac_1",
+            "owner": 999999,
+            "instance": "deadbeef",
+            "status": "lost",
+            "started": 1797266366100.25,
+            "running": 1797266366200.75,
+            "finished": 1797266366540.1943,
+            "lastEvent": 1797266366400.5,
+            "timeoutMs": 60000.5,
+            "idleMs": 15000.25,
+            "toolIdleMs": 30000.75,
+            "serviceMode": "worker",
+            "inFlight": { "label": "running bash", "since": 1797266366300.5 },
+            "messages": [{ "id": "m1", "delivered": false }]
+        }"#;
+        fs::write(store.state_path("job_frac_1"), node_json).unwrap();
+
+        let parsed = store
+            .read_state("job_frac_1")
+            .expect("fractional Node state must parse");
+        assert_eq!(parsed.status, "lost");
+        assert_eq!(parsed.finished, Some(1_797_266_366_540));
+        assert_eq!(parsed.timeout_ms, 60_001);
+        assert_eq!(parsed.idle_ms, 15_000);
+        assert_eq!(parsed.tool_idle_ms, Some(30_001));
+        assert_eq!(parsed.opencode_pending_count(), 1);
+
+        // Unparseable state file must NEVER be treated as absent by prune_files or prune_codex_temps.
+        let bad_state = store.state_path("job_bad_1");
+        fs::write(&bad_state, "{corrupt json").unwrap();
+        let codex_tmp_dir = dir.path().join("codex-tmp").join("job_bad_1-abc123");
+        fs::create_dir_all(&codex_tmp_dir).unwrap();
+
+        let far_future = now_ms() + 10 * 24 * 60 * 60 * 1000;
+        store.prune_files(1.0, far_future);
+        assert!(
+            bad_state.exists(),
+            "prune_files must not delete an unreadable job record"
+        );
+        store.prune_codex_temps(1.0, far_future);
+        assert!(
+            codex_tmp_dir.exists(),
+            "prune_codex_temps must not delete temp dir for an unreadable job record"
+        );
     }
 }
