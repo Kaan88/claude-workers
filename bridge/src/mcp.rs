@@ -1612,9 +1612,7 @@ pub(crate) async fn cancel_job(state: Arc<Mutex<ServerState>>, id: String) -> (S
                     let msg = if rl.is_empty() {
                         format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.")
                     } else {
-                        format!(
-                            "{id} stopped ({how}). Edits it made stay on disk{ses_note}.\n{rl}"
-                        )
+                        format!("{id} stopped ({how}). Edits it made stay on disk{ses_note}.\n{rl}")
                     };
                     return (msg.trim().to_string(), false);
                 }
@@ -2203,7 +2201,9 @@ mod tests {
             .unwrap();
         assert!(wdesc.contains("Which worker does the job (default agy-pro)."));
         assert!(wdesc.contains("agy-pro (Antigravity CLI on gemini-4-hydrogen, uses the Antigravity plan, effort high, the default): Fast coder."));
-        assert!(wdesc.contains("cc-rev (Claude Code opus, uses the Claude plan, read-only, context 1M): Reviewer."));
+        assert!(wdesc.contains(
+            "cc-rev (Claude Code opus, uses the Claude plan, read-only, context 1M): Reviewer."
+        ));
         assert_eq!(tool["inputSchema"]["required"], json!(["prompt"]));
     }
 

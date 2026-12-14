@@ -268,7 +268,11 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
             .map_err(|e| format!("Failed to spawn opencode auth: {e}"))?;
         let child_pid = child.id().unwrap_or(0);
         let child_birth = (child_pid > 0)
-            .then(|| workers_core::identity::process_birth(child_pid).ok().flatten())
+            .then(|| {
+                workers_core::identity::process_birth(child_pid)
+                    .ok()
+                    .flatten()
+            })
             .flatten();
         if svc.is_none() && child_pid > 0 {
             if let Err(e) = lease.bind_client(child_pid) {

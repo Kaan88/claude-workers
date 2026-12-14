@@ -44,9 +44,7 @@ pub async fn run_bounded_standalone_output(
     spawn_prefix: &str,
 ) -> Result<std::process::Output, String> {
     cmd.kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{spawn_prefix}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{spawn_prefix}: {e}"))?;
     let child_pid = child.id().unwrap_or(0);
     let child_birth = (child_pid > 0)
         .then(|| process_birth(child_pid).ok().flatten())
@@ -3330,7 +3328,9 @@ mod tests {
             .readers(None)
             .await
             .expect_err("non-NotFound lease directory read_dir error must fail closed");
-        assert!(err.message.contains("Cannot enumerate worker lease directory"));
+        assert!(err
+            .message
+            .contains("Cannot enumerate worker lease directory"));
     }
 
     #[tokio::test]

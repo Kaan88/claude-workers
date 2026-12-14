@@ -1125,11 +1125,18 @@ async fn cmd_add(args: &[String]) -> Result<(), String> {
     let mut make_default = parsed_args.values.get("default") == Some(&Value::Bool(true));
     let mut worker = Map::new();
     for (k, v) in &parsed_args.values {
-        if !matches!(k.as_str(), "read-only" | "default" | "offer" | "max-context") {
+        if !matches!(
+            k.as_str(),
+            "read-only" | "default" | "offer" | "max-context"
+        ) {
             worker.insert(k.clone(), v.clone());
         }
     }
-    if let Some(raw_cap) = parsed_args.values.get("max-context").and_then(Value::as_str) {
+    if let Some(raw_cap) = parsed_args
+        .values
+        .get("max-context")
+        .and_then(Value::as_str)
+    {
         let parsed_cap = parse_max_context_input(raw_cap).ok_or_else(|| {
             "Invalid --max-context value. Enter a non-negative integer token count (e.g. 400000, 400k, or 0).".to_string()
         })?;

@@ -324,7 +324,9 @@ pub fn workers(file: &Value) -> Vec<WorkerView<'_>> {
 }
 
 pub fn default_max_context(file: &Value) -> Option<u64> {
-    file.get("maxContext").and_then(Value::as_u64).filter(|n| *n > 0)
+    file.get("maxContext")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
 }
 
 pub fn set_default_max_context(file: &mut Value, max_context: Option<u64>) {
@@ -376,10 +378,10 @@ pub fn parse_max_context_input(raw: &str) -> Result<Option<u64>, String> {
 
 pub fn format_context_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
-        if tokens % 1_000_000 == 0 {
+        if tokens.is_multiple_of(1_000_000) {
             return format!("{}M", tokens / 1_000_000);
         }
-        if tokens % 100_000 == 0 {
+        if tokens.is_multiple_of(100_000) {
             return format!("{:.1}M", tokens as f64 / 1_000_000.0);
         }
     }

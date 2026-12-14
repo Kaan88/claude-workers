@@ -1085,10 +1085,9 @@ pub async fn run_opencode(
                             a.clone()
                         } else if pick_edits {
                             pick_def_agent.clone()
-                        } else if agents
-                            .iter()
-                            .any(|a| a.get("id").and_then(Value::as_str) == Some(pick_ro_agent.as_str()))
-                        {
+                        } else if agents.iter().any(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(pick_ro_agent.as_str())
+                        }) {
                             pick_ro_agent.clone()
                         } else {
                             pick_def_agent.clone()
@@ -1544,8 +1543,8 @@ pub async fn run_opencode(
     let mut msg_poll_busy = false;
     let (msg_poll_tx, mut msg_poll_rx) = mpsc::channel::<Vec<String>>(4);
 
-    let relay_receipts: Arc<Mutex<HashMap<String, (u64, Result<String, String>)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type OcRelayReceipts = Arc<Mutex<HashMap<String, (u64, Result<String, String>)>>>;
+    let relay_receipts: OcRelayReceipts = Arc::new(Mutex::new(HashMap::new()));
     let relay_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut next_prompt = stdin_for(&args.prompt);
 

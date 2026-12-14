@@ -262,10 +262,10 @@ pub fn format_tokens(tokens: u64) -> String {
         return String::new();
     }
     if tokens >= 1_000_000 {
-        if tokens % 1_000_000 == 0 {
+        if tokens.is_multiple_of(1_000_000) {
             return format!("{}M", tokens / 1_000_000);
         }
-        if tokens % 100_000 == 0 {
+        if tokens.is_multiple_of(100_000) {
             return format!("{:.1}M", tokens as f64 / 1_000_000.0);
         }
     }
@@ -2835,9 +2835,7 @@ fn validate_js_compatible_regex(pat: &str) -> Result<(), String> {
             if c != '}' || (i > 0 && chars[..i].iter().rev().any(|&ch| ch == '{')) {
                 // Distinguish a+b from a++: here c is already a quantifier (*, +, ?, }) followed by +.
                 if c != '?' || (i > 0 && !matches!(chars[i - 1], '(' | '[')) {
-                    return Err(
-                        "possessive quantifier is not valid in JavaScript RegExp".into(),
-                    );
+                    return Err("possessive quantifier is not valid in JavaScript RegExp".into());
                 }
             }
         }
@@ -3319,12 +3317,24 @@ mod tests {
         assert_eq!(parse_max_context_input("-10"), None);
         assert_eq!(parse_max_context_input("abc"), None);
 
-        let cx_sol = compute_context_cap(WorkerRuns::Codex, "gpt-6.2-sol", Some(500_000), 400_000, false);
+        let cx_sol = compute_context_cap(
+            WorkerRuns::Codex,
+            "gpt-6.2-sol",
+            Some(500_000),
+            400_000,
+            false,
+        );
         assert!(cx_sol.applied);
         assert_eq!(cx_sol.codex_limit, Some(400_000));
         assert_eq!(cx_sol.fact, "context 500k, compacts at 400k");
 
-        let cx_small = compute_context_cap(WorkerRuns::Codex, "gpt-6.3-astra", Some(272_000), 400_000, false);
+        let cx_small = compute_context_cap(
+            WorkerRuns::Codex,
+            "gpt-6.3-astra",
+            Some(272_000),
+            400_000,
+            false,
+        );
         assert!(!cx_small.applied);
         assert_eq!(cx_small.codex_limit, None);
         assert_eq!(cx_small.fact, "context 272k");
@@ -3346,7 +3356,13 @@ mod tests {
             ]
         );
 
-        let agy = compute_context_cap(WorkerRuns::Antigravity, "gemini-4-neon", None, 400_000, false);
+        let agy = compute_context_cap(
+            WorkerRuns::Antigravity,
+            "gemini-4-neon",
+            None,
+            400_000,
+            false,
+        );
         assert!(!agy.supported);
         assert_eq!(agy.fact, "context cap not supported by agy");
     }

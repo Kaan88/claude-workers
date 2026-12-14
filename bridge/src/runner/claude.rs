@@ -1,7 +1,5 @@
 use crate::{
-    config::{
-        compute_context_cap, effective_max_context, js_num, resolve_path, CLAUDE_PROVIDER,
-    },
+    config::{compute_context_cap, effective_max_context, js_num, resolve_path, CLAUDE_PROVIDER},
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
     mcp::ServerState,
     runner::agy::{scan_message_relays, READ_ONLY_NOTE},
@@ -27,11 +25,7 @@ use tokio::{
     process::Command,
     sync::{mpsc, Mutex},
 };
-use workers_core::{
-    identity::process_birth,
-    paths::home_path,
-    quota::parse_claude_quota,
-};
+use workers_core::{identity::process_birth, paths::home_path, quota::parse_claude_quota};
 
 pub const CLAUDE_LONG_COMMANDS: &str = "You run as a headless background job: nobody reads your messages until you give your final report. Start a command that may take longer than 10 minutes (a cold build, a full test suite) with run_in_background and a timeout long enough for it, not in the foreground. While it runs, go on with other work or end your turn: the job stays open, and you are told when the command ends. Do not poll it with sleep or start a second copy. Give the final report only when the work is done.";
 
@@ -870,8 +864,8 @@ pub async fn run_claude(
     let mut stdout_done = false;
     let mut stderr_done = false;
     let mut exit_code: Option<i32> = None;
-    let relay_receipts: Arc<Mutex<HashMap<String, (u64, (String, bool))>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type ClaudeRelayReceipts = Arc<Mutex<HashMap<String, (u64, (String, bool))>>>;
+    let relay_receipts: ClaudeRelayReceipts = Arc::new(Mutex::new(HashMap::new()));
     let relay_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     struct ClaudeStdinItem {

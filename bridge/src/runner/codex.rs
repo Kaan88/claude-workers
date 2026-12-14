@@ -2561,11 +2561,7 @@ mod tests {
         let rpc = RpcClient::new(tx);
         let start = std::time::Instant::now();
         let err = rpc
-            .request(
-                "turn/steer",
-                json!({}),
-                Some(Duration::from_millis(120)),
-            )
+            .request("turn/steer", json!({}), Some(Duration::from_millis(120)))
             .await
             .expect_err("blocked stdin write must time out");
         assert!(err.message.contains("Codex did not confirm turn/steer."));

@@ -325,8 +325,11 @@ fn snapshot_processes() -> Option<Vec<ProcessSnapEntry>> {
                 // SAFETY: `offset + min_size <= valid_bytes`, and `NtQuerySystemInformation`
                 // aligns entries within the 8-byte aligned buffer; `read_unaligned` is safe even
                 // if an offset is only 4-byte aligned.
-                let info =
-                    unsafe { base.add(offset).cast::<SystemProcessInformation>().read_unaligned() };
+                let info = unsafe {
+                    base.add(offset)
+                        .cast::<SystemProcessInformation>()
+                        .read_unaligned()
+                };
                 let pid = u32::try_from(info.unique_process_id).unwrap_or(0);
                 let ppid = u32::try_from(info.inherited_from_unique_process_id).unwrap_or(0);
                 let birth_ticks = if info.create_time > 0 {
@@ -1209,7 +1212,9 @@ mod tests {
     #[test]
     fn snapshot_processes_matches_own_pid_and_birth_ticks() {
         let me = std::process::id();
-        let birth = process_birth(me).expect("own birth io").expect("own birth some");
+        let birth = process_birth(me)
+            .expect("own birth io")
+            .expect("own birth some");
         let entries = snapshot_processes().expect("atomic process snapshot");
         let entry = entries
             .iter()
