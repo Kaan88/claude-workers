@@ -18,7 +18,13 @@ Setup checks all discovered account files before applying changes. A conflicting
 
 Changed profiles have adjacent `.bak-*` backups. The per-user receipt in `~/.config/claude-workers/bridge-registration.json` records each installed entry. Keep both private because they can contain environment values. Uninstall skips entries that have since changed. Review differences before restoring individual settings from a backup.
 
-To return to 0.5.1, close Claude again, run `workers-bridge.exe uninstall` from the installed app's `bridge` folder, then reinstall the [0.5.1 Windows installer](https://github.com/Kaan88/claude-workers/releases/tag/v0.5.1). That release requires Node and registers the Node bridge. Verify the registration and any custom environment variables in each account before restarting Claude. Keep your worker settings and state files.
+### Returning to 0.5.1
+
+Finish jobs, close Claude Code and quit Claude Desktop from the tray. Copy `{app}\bridge\workers-bridge.exe` to a private folder outside the installation, such as `%LOCALAPPDATA%\ClaudeWorkersRollback`. Keep your worker settings, state files, backups and registration receipt.
+
+1. Reinstall [0.5.1 for Windows](https://github.com/Kaan88/claude-workers/releases/tag/v0.5.1) over the current installation. That version requires Node.js. Leave the Rust registrations in place until Node setup succeeds so it can carry forward their environment settings.
+2. Run `& "$env:LOCALAPPDATA\ClaudeWorkersRollback\workers-bridge.exe" uninstall` in PowerShell using the saved copy. It skips the entries Node replaced and removes only unchanged entries owned by the Rust receipt.
+3. Before reopening Claude, check the primary and every additional account's `.claude.json` and the Claude Desktop configuration. Confirm that each `workers` command runs Node with the correct `server.mjs` and that `env` still includes `WORKERS_TASKS` and your other custom values. Recover missing settings from the private backups.
 
 On Windows, cancelling a worker can stop its entire process tree, including detached grandchildren. Normal completion permits detached processes to continue.
 
