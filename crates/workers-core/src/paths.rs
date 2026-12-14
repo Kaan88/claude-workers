@@ -131,7 +131,9 @@ impl LocalPaths {
     }
 
     pub fn default_bridge_exe(&self) -> PathBuf {
-        self.home.join(".claude/mcp-servers/workers").join(BRIDGE_BIN)
+        self.home
+            .join(".claude/mcp-servers/workers")
+            .join(BRIDGE_BIN)
     }
 
     pub fn current_bridge_server(&self) -> PathBuf {

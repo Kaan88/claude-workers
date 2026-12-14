@@ -80,7 +80,7 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
 }
 
 fn parse_uninstall_args(args: &[String]) -> Result<bool, String> {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" | "help" => return Ok(true),
             other => {
@@ -111,11 +111,7 @@ struct InstallEnv {
 
 impl InstallEnv {
     fn from_process() -> Self {
-        let var_path = |k: &str| {
-            env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        let var_path = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let var_str = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
         Self {
             home: home_path(),
@@ -151,8 +147,11 @@ impl InstallEnv {
 
     fn desktop_config(&self) -> Option<PathBuf> {
         if cfg!(windows) {
-            (!self.appdata.as_os_str().is_empty())
-                .then(|| self.appdata.join("Claude").join("claude_desktop_config.json"))
+            (!self.appdata.as_os_str().is_empty()).then(|| {
+                self.appdata
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            })
         } else if cfg!(target_os = "macos") {
             Some(
                 self.home
@@ -213,10 +212,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 fn claude_json_of(dir: &Path, standard: &Path) -> PathBuf {
     if same_path(dir, standard) {
-        standard
-            .parent()
-            .unwrap_or(standard)
-            .join(".claude.json")
+        standard.parent().unwrap_or(standard).join(".claude.json")
     } else {
         dir.join(".claude.json")
     }
@@ -310,18 +306,16 @@ fn find_opencode(ctx: &InstallEnv) -> Option<PathBuf> {
     if !ctx.program_files.as_os_str().is_empty() {
         extra.push(ctx.program_files.join("OpenCode"));
     }
-    extra
-        .into_iter()
-        .map(|d| d.join(exe))
-        .find(|p| p.is_file())
+    extra.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
 fn opencode_env(ctx: &InstallEnv) -> (Option<PathBuf>, BTreeMap<String, String>) {
     let opencode = find_opencode(ctx);
     let on_path = match &opencode {
         Some(found) if ctx.opencode_exe.is_none() => match &ctx.persistent_path {
-            Some(persistent) => opencode_in_dirs(env::split_paths(persistent))
-                .is_some_and(|p| same_path(&p, found)),
+            Some(persistent) => {
+                opencode_in_dirs(env::split_paths(persistent)).is_some_and(|p| same_path(&p, found))
+            }
             None => {
                 let mut dirs: Vec<PathBuf> = env::split_paths(&ctx.path_var).collect();
                 dirs.push(ctx.home.join(".local").join("bin"));
@@ -403,10 +397,7 @@ fn register_file(
         .and_then(Value::as_object_mut)
         .expect("mcpServers object");
 
-    let cur = servers
-        .get(SERVER_NAME)
-        .and_then(Value::as_object)
-        .cloned();
+    let cur = servers.get(SERVER_NAME).and_then(Value::as_object).cloned();
     let mut next_env = Map::new();
     if let Some(existing_env) = cur
         .as_ref()
@@ -790,7 +781,10 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
                 if same_path(file, &standard_json) {
                     standard_registered = true;
                 }
-                println!("ok    \"{SERVER_NAME}\" is already registered in {}", file.display());
+                println!(
+                    "ok    \"{SERVER_NAME}\" is already registered in {}",
+                    file.display()
+                );
             }
             RegisterOutcome::Updated { backed_up } => {
                 if same_path(file, &standard_json) {
@@ -983,7 +977,11 @@ mod tests {
                 "reviewer": { "runs": "claude", "model": "sonnet" }
             }
         });
-        fs::write(&workers_json, serde_json::to_string_pretty(&workers_doc).unwrap()).unwrap();
+        fs::write(
+            &workers_json,
+            serde_json::to_string_pretty(&workers_doc).unwrap(),
+        )
+        .unwrap();
 
         let claude_json = ctx.home.join(".claude.json");
         fs::write(
@@ -1033,23 +1031,38 @@ mod tests {
 
         let expected_exe = clean_path(&bridge).to_string_lossy().into_owned();
 
-        let main_doc: Value = serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        let main_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
         assert_eq!(main_doc["mcpServers"]["workers"]["type"], "stdio");
         assert_eq!(main_doc["mcpServers"]["workers"]["command"], expected_exe);
         assert_eq!(main_doc["mcpServers"]["workers"]["args"], json!([]));
-        assert_eq!(main_doc["mcpServers"]["workers"]["env"]["WORKERS_TASKS"], "1");
-        assert_eq!(main_doc["mcpServers"]["workers"]["env"]["WORKERS_WAIT_SECONDS"], "120");
+        assert_eq!(
+            main_doc["mcpServers"]["workers"]["env"]["WORKERS_TASKS"],
+            "1"
+        );
+        assert_eq!(
+            main_doc["mcpServers"]["workers"]["env"]["WORKERS_WAIT_SECONDS"],
+            "120"
+        );
         assert_eq!(main_doc["mcpServers"]["other"]["command"], "other-mcp");
         assert!(ctx.home.join(".claude.json.bak-test-stamp").is_file());
 
-        let work_doc: Value = serde_json::from_str(&fs::read_to_string(&work_claude_json).unwrap()).unwrap();
+        let work_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&work_claude_json).unwrap()).unwrap();
         assert_eq!(work_doc["mcpServers"]["workers"]["command"], expected_exe);
         assert_eq!(work_doc["mcpServers"]["workers"]["args"], json!([]));
-        assert_eq!(work_doc["mcpServers"]["workers"]["env"]["WORKERS_CLAUDE"], "0");
+        assert_eq!(
+            work_doc["mcpServers"]["workers"]["env"]["WORKERS_CLAUDE"],
+            "0"
+        );
 
-        let desktop_doc: Value = serde_json::from_str(&fs::read_to_string(&desktop_file).unwrap()).unwrap();
+        let desktop_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&desktop_file).unwrap()).unwrap();
         assert!(desktop_doc["mcpServers"]["workers"].get("type").is_none());
-        assert_eq!(desktop_doc["mcpServers"]["workers"]["command"], expected_exe);
+        assert_eq!(
+            desktop_doc["mcpServers"]["workers"]["command"],
+            expected_exe
+        );
         assert_eq!(desktop_doc["mcpServers"]["workers"]["args"], json!([]));
 
         // workers.json stays intact
@@ -1059,7 +1072,12 @@ mod tests {
         );
         // --register-only does not create opencode.json or settings.json
         assert!(!ctx.home.join(".claude").join("settings.json").exists());
-        assert!(!ctx.home.join(".config").join("opencode").join("opencode.json").exists());
+        assert!(!ctx
+            .home
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json")
+            .exists());
     }
 
     #[test]
@@ -1104,11 +1122,13 @@ mod tests {
 
         execute_uninstall(&ctx);
 
-        let main_doc: Value = serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        let main_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
         assert!(main_doc["mcpServers"].get("workers").is_none());
         assert_eq!(main_doc["mcpServers"]["keep"]["command"], "keep-mcp");
 
-        let desktop_doc: Value = serde_json::from_str(&fs::read_to_string(&desktop_file).unwrap()).unwrap();
+        let desktop_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&desktop_file).unwrap()).unwrap();
         assert!(desktop_doc["mcpServers"].get("workers").is_none());
     }
 
@@ -1122,11 +1142,16 @@ mod tests {
                 "workers": { "type": "stdio", "command": "/usr/local/bin/other-tool", "args": [] }
             }
         });
-        fs::write(&claude_json, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        fs::write(
+            &claude_json,
+            serde_json::to_string_pretty(&original).unwrap(),
+        )
+        .unwrap();
 
         execute_uninstall(&ctx);
 
-        let after: Value = serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
         assert_eq!(after, original);
     }
 
@@ -1137,7 +1162,11 @@ mod tests {
         let bridge = fake_bridge_exe(dir.path());
         let temp_bin = dir.path().join("temp-bin");
         fs::create_dir_all(&temp_bin).unwrap();
-        let oc = temp_bin.join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        let oc = temp_bin.join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
         fs::write(&oc, b"stub").unwrap();
         ctx.path_var = env::join_paths([&temp_bin]).unwrap();
         ctx.persistent_path = Some(OsString::new());
@@ -1162,7 +1191,9 @@ mod tests {
         ctx.persistent_path = Some(env::join_paths([&temp_bin]).unwrap());
         execute_install(&ctx, &opts).unwrap();
         let doc2: Value = serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
-        assert!(doc2["mcpServers"]["workers"]["env"].get("OPENCODE_EXE").is_none());
+        assert!(doc2["mcpServers"]["workers"]["env"]
+            .get("OPENCODE_EXE")
+            .is_none());
     }
 
     #[test]
@@ -1191,7 +1222,10 @@ mod tests {
         assert!(oc_text.contains("// Keep owner comment"));
         let oc_val = decode_jsonc(&oc_text).unwrap();
         assert_eq!(oc_val["agents"]["custom"]["model"], "a/b");
-        assert_eq!(oc_val["agents"]["deepseek-flash"]["model"], DEFAULT_AGENT_MODEL);
+        assert_eq!(
+            oc_val["agents"]["deepseek-flash"]["model"],
+            DEFAULT_AGENT_MODEL
+        );
 
         let settings: Value = serde_json::from_str(
             &fs::read_to_string(ctx.home.join(".claude").join("settings.json")).unwrap(),
@@ -1212,7 +1246,10 @@ mod tests {
             let p = dir.path().join("fake-claude.cmd");
             fs::write(
                 &p,
-                format!("@echo off\r\necho %*>\"{}\"\r\nexit /b 0\r\n", log.display()),
+                format!(
+                    "@echo off\r\necho %*>\"{}\"\r\nexit /b 0\r\n",
+                    log.display()
+                ),
             )
             .unwrap();
             p
@@ -1221,7 +1258,11 @@ mod tests {
         let fake_claude = {
             use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join("fake-claude.sh");
-            fs::write(&p, format!("#!/bin/sh\necho \"$@\" > \"{}\"\n", log.display())).unwrap();
+            fs::write(
+                &p,
+                format!("#!/bin/sh\necho \"$@\" > \"{}\"\n", log.display()),
+            )
+            .unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
@@ -1236,7 +1277,10 @@ mod tests {
 
         let recorded = fs::read_to_string(&log).unwrap();
         let expected_exe = clean_path(&bridge).to_string_lossy().into_owned();
-        assert!(recorded.contains("mcp add --scope user workers --"), "got: {recorded}");
+        assert!(
+            recorded.contains("mcp add --scope user workers --"),
+            "got: {recorded}"
+        );
         assert!(recorded.contains(&expected_exe), "got: {recorded}");
     }
 }
