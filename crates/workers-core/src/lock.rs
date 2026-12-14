@@ -367,12 +367,27 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// on transient Windows sharing violations (`EPERM`/`EACCES`/`EBUSY`/ERROR_SHARING_VIOLATION).
 /// Matches `job-service.mjs:atomicText`.
 pub fn atomic_write_retry(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_retry_checked(path, bytes, || Ok::<(), io::Error>(()))
+}
+
+/// Atomically writes `bytes` to `path` via a `.tmp` sibling, retrying `rename` on transient
+/// Windows sharing violations and invoking `before_replace` before EVERY rename attempt.
+/// Matches `job-service.mjs:atomicText` + `replace`.
+pub fn atomic_write_retry_checked<E, F>(
+    path: &Path,
+    bytes: &[u8],
+    mut before_replace: F,
+) -> Result<(), E>
+where
+    F: FnMut() -> Result<(), E>,
+    E: From<io::Error>,
+{
     fs::create_dir_all(parent(path))?;
     let seq = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let now = since_epoch(SystemTime::now()).as_nanos();
     let mut tmp_name = path
         .file_name()
-        .ok_or(io::ErrorKind::InvalidInput)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
         .to_os_string();
     tmp_name.push(format!(".{}-{now}-{seq}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
@@ -391,10 +406,14 @@ pub fn atomic_write_retry(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(e.into());
     }
 
     for n in 0u64.. {
+        if let Err(err) = before_replace() {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         match fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -402,7 +421,7 @@ pub fn atomic_write_retry(path: &Path, bytes: &[u8]) -> io::Result<()> {
                     || matches!(e.raw_os_error(), Some(5 | 32 | 33 | 16));
                 if !retryable || n >= 80 {
                     let _ = fs::remove_file(&tmp);
-                    return Err(e);
+                    return Err(e.into());
                 }
                 thread::sleep(Duration::from_millis((2 + n).min(25)));
             }
@@ -607,5 +626,40 @@ mod tests {
             scope.spawn(take);
         });
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn atomic_write_retry_checked_aborts_when_before_replace_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("workers.json");
+        fs::write(&target, "external edit").unwrap();
+
+        #[derive(Debug)]
+        struct TestErr;
+        impl From<io::Error> for TestErr {
+            fn from(_: io::Error) -> Self {
+                Self
+            }
+        }
+
+        let mut checks = 0usize;
+        let res = atomic_write_retry_checked(&target, b"stale overwrite", || {
+            checks += 1;
+            let cur = fs::read_to_string(&target).unwrap_or_default();
+            if cur != "original" {
+                return Err(TestErr);
+            }
+            Ok(())
+        });
+        assert!(res.is_err());
+        assert_eq!(checks, 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external edit");
+        // No leftover .tmp files.
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "temp file should be cleaned up on abort");
     }
 }

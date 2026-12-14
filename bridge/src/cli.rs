@@ -22,7 +22,7 @@ use tokio::{
     sync::{mpsc, Mutex},
 };
 use workers_core::{
-    lock::{atomic_write_retry, worker_target, LockError, WorkerFileLock},
+    lock::{atomic_write_retry_checked, worker_target, LockError, WorkerFileLock},
     workers::{
         valid_cli_model, WorkerRuns, AGY_EFFORTS, CODEX_EFFORTS, WORKER_EFFORTS, WORKER_MODELS,
     },
@@ -444,16 +444,24 @@ where
         }
     }
 
-    lock.commit::<(), CommitErr>(|| {
-        let current_target =
-            worker_target(&cfg.workers_file).map_err(|e| CommitErr::Msg(e.to_string()))?;
-        let current_text = worker_text(&target).map_err(CommitErr::Msg)?;
-        if current_target != target || current_text != saved_text {
-            return Err(CommitErr::Msg(
-                "The workers file changed on disk. Retry with the current file.".into(),
-            ));
+    impl From<std::io::Error> for CommitErr {
+        fn from(e: std::io::Error) -> Self {
+            Self::Msg(e.to_string())
         }
-        atomic_write_retry(&target, output.as_bytes()).map_err(|e| CommitErr::Msg(e.to_string()))
+    }
+
+    lock.commit::<(), CommitErr>(|| {
+        atomic_write_retry_checked(&target, output.as_bytes(), || {
+            let current_target =
+                worker_target(&cfg.workers_file).map_err(|e| CommitErr::Msg(e.to_string()))?;
+            let current_text = worker_text(&target).map_err(CommitErr::Msg)?;
+            if current_target != target || current_text != saved_text {
+                return Err(CommitErr::Msg(
+                    "The workers file changed on disk. Retry with the current file.".into(),
+                ));
+            }
+            Ok(())
+        })
     })
     .map_err(|e| match e {
         CommitErr::Lock(le) => format_lock_error(le, &target),

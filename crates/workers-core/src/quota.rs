@@ -553,9 +553,10 @@ fn strip_trailing_models(name: &str) -> String {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with("models") {
-        let prefix = &trimmed[..trimmed.len() - 6];
-        if prefix.ends_with(char::is_whitespace) {
-            return prefix.trim_end().to_string();
+        if let Some(prefix) = trimmed.get(..trimmed.len() - 6) {
+            if prefix.ends_with(char::is_whitespace) {
+                return prefix.trim_end().to_string();
+            }
         }
     }
     trimmed.to_string()
@@ -585,7 +586,7 @@ fn parse_iso8601_secs(s: &str) -> Option<f64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     let mut frac = 0.0f64;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
@@ -603,8 +604,11 @@ fn parse_iso8601_secs(s: &str) -> Option<f64> {
         let tz = &rest[1..];
         let (tzh, tzm) = if let Some((h, m)) = tz.split_once(':') {
             (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
-        } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+        } else if tz.len() == 4 && tz.is_ascii() {
+            (
+                tz.get(0..2)?.parse::<i64>().ok()?,
+                tz.get(2..4)?.parse::<i64>().ok()?,
+            )
         } else {
             return None;
         };
@@ -952,5 +956,21 @@ mod tests {
             "unknown/malformed entry must be preserved"
         );
         assert!(raw.get("codex/pro").is_some(), "new reading must be written");
+    }
+
+    #[test]
+    fn unicode_reset_timestamp_and_group_name_do_not_panic() {
+        // Multi-byte UTF-8 timezone "+💥" (4 bytes) previously panicked on tz[0..2].
+        let val = serde_json::json!({
+            "groups": [{
+                "name": "é models",
+                "remainingFraction": 0.5,
+                "resetTime": "2026-12-20T18:00:00+💥"
+            }]
+        });
+        let entries = parse_antigravity_quota(&val);
+        assert!(entries.is_empty());
+        assert!(parse_iso8601_secs("2026-12-20T18:00:00+💥").is_none());
+        assert!(parse_iso8601_secs("2026-12-20T18:00:00+0200").is_some());
     }
 }

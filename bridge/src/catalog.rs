@@ -67,7 +67,7 @@ pub fn is_free_model(m: &Value) -> bool {
         return false;
     }
     let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-    if id.len() >= 5 && id[id.len() - 5..].eq_ignore_ascii_case("-free") {
+    if id.len() >= 5 && id.as_bytes()[id.len() - 5..].eq_ignore_ascii_case(b"-free") {
         return true;
     }
     let cost = m

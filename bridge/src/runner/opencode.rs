@@ -203,6 +203,39 @@ pub fn find_running_tool(data: &Value, now: u64) -> Option<InFlight> {
     walk(data, 0, now)
 }
 
+pub const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a single `\n`-terminated line into `out`, retaining at most `max_bytes` bytes
+/// and discarding overflow bytes up to `\n` so an unbounded line cannot exhaust memory.
+/// Returns total bytes consumed from `reader` (0 on EOF).
+pub async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_nl) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if out.len() < max_bytes {
+            let take = consume.min(max_bytes - out.len());
+            out.extend_from_slice(&chunk[..take]);
+        }
+        reader.consume(consume);
+        total = total.saturating_add(consume);
+        if found_nl {
+            return Ok(total);
+        }
+    }
+}
+
 /// Checks whether OpenCode's errors/stderr indicate a background service drop.
 /// Matches `server.mjs:serviceDropped`.
 pub fn service_dropped(errors: &[String]) -> bool {
@@ -1362,7 +1395,9 @@ pub async fn run_opencode(
     let mut probe_at: u64 = 0;
     let mut probe_flight: Option<InFlight> = None;
     let mut probe_answered: u64 = 0;
-    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, Option<InFlight>)>();
+    let (probe_tx, mut probe_rx) = mpsc::channel::<(u64, Option<InFlight>)>(8);
+    let mut msg_poll_busy = false;
+    let (msg_poll_tx, mut msg_poll_rx) = mpsc::channel::<Vec<String>>(4);
 
     let mut relay_receipts: HashMap<String, (u64, Result<String, String>)> = HashMap::new();
     let mut next_prompt = stdin_for(&args.prompt);
@@ -1384,20 +1419,22 @@ pub async fn run_opencode(
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+        let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
+        let (err_tx, mut err_rx) = mpsc::channel::<String>(32);
 
         if let Some(out) = stdout {
             let ltx = line_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out);
-                let mut line = String::new();
+                let mut buf = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    match read_capped_line(&mut reader, &mut buf, MAX_STREAM_LINE_BYTES).await {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let _ = ltx.send(line.clone());
+                            let s = String::from_utf8_lossy(&buf).into_owned();
+                            if ltx.send(s).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1414,7 +1451,9 @@ pub async fn run_opencode(
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let s = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            let _ = etx.send(s);
+                            if etx.send(s).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1542,6 +1581,23 @@ pub async fn run_opencode(
                         Err(_) => 1,
                     });
                 }
+                Some(delivered_ids) = msg_poll_rx.recv() => {
+                    msg_poll_busy = false;
+                    if !delivered_ids.is_empty() {
+                        let mut st = state.lock().await;
+                        if let Some(j) = st.jobs.get_mut(&job_id) {
+                            if let Some(ref mut ms) = j.state.messages {
+                                for m in ms.iter_mut() {
+                                    if delivered_ids.contains(&m.id) {
+                                        m.delivered = true;
+                                    }
+                                }
+                            }
+                            let snap = j.state.clone();
+                            st.store.save_state(&snap);
+                        }
+                    }
+                }
                 Some((asked, found)) = probe_rx.recv() => {
                     probe_busy = false;
                     probe_at = now_ms();
@@ -1653,8 +1709,9 @@ pub async fn run_opencode(
                         }
                     }
 
-                    // Poll pending OpenCode messages for delivery.
-                    if oc_session_ready && has_pending_msgs && !cur_session.is_empty() {
+                    // Poll pending OpenCode messages for delivery in background so slow service
+                    // responses never stall stdout draining, cancellation or deadlines.
+                    if oc_session_ready && has_pending_msgs && !cur_session.is_empty() && !msg_poll_busy {
                         if let Some(ep) = lease.as_ref().and_then(|l| l.svc.clone()).or_else(|| owner_ep.clone()) {
                             let msgs_snapshot: Vec<String> = {
                                 let st = state.lock().await;
@@ -1669,39 +1726,32 @@ pub async fn run_opencode(
                                     })
                                     .unwrap_or_default()
                             };
-                            let mut delivered_ids = Vec::new();
-                            let base = format!("/api/session/{}", percent_encode(&cur_session));
-                            for mid in msgs_snapshot {
-                                if let Ok(resp) = service_api(
-                                    &ep,
-                                    &format!("{base}/message/{}", percent_encode(&mid)),
-                                    "GET",
-                                    None,
-                                    Duration::from_secs(2),
-                                )
-                                .await
-                                {
-                                    let data = resp.get("data");
-                                    if data.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("user")
-                                        && data.and_then(|d| d.get("id")).and_then(Value::as_str) == Some(mid.as_str())
-                                    {
-                                        delivered_ids.push(mid);
-                                    }
-                                }
-                            }
-                            if !delivered_ids.is_empty() {
-                                let mut st = state.lock().await;
-                                if let Some(j) = st.jobs.get_mut(&job_id) {
-                                    if let Some(ref mut ms) = j.state.messages {
-                                        for m in ms.iter_mut() {
-                                            if delivered_ids.contains(&m.id) {
-                                                m.delivered = true;
+                            if !msgs_snapshot.is_empty() {
+                                msg_poll_busy = true;
+                                let m_tx = msg_poll_tx.clone();
+                                let base = format!("/api/session/{}", percent_encode(&cur_session));
+                                tokio::spawn(async move {
+                                    let mut delivered_ids = Vec::new();
+                                    for mid in msgs_snapshot {
+                                        if let Ok(resp) = service_api(
+                                            &ep,
+                                            &format!("{base}/message/{}", percent_encode(&mid)),
+                                            "GET",
+                                            None,
+                                            Duration::from_secs(2),
+                                        )
+                                        .await
+                                        {
+                                            let data = resp.get("data");
+                                            if data.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("user")
+                                                && data.and_then(|d| d.get("id")).and_then(Value::as_str) == Some(mid.as_str())
+                                            {
+                                                delivered_ids.push(mid);
                                             }
                                         }
                                     }
-                                    let snap = j.state.clone();
-                                    st.store.save_state(&snap);
-                                }
+                                    let _ = m_tx.send(delivered_ids).await;
+                                });
                             }
                         }
                     }
@@ -1735,7 +1785,7 @@ pub async fn run_opencode(
                                     count: None,
                                 }),
                             };
-                            let _ = p_tx.send((last_ev, found));
+                            let _ = p_tx.send((last_ev, found)).await;
                         });
                     }
 
@@ -2820,5 +2870,39 @@ mod tests {
         ]));
         assert!(service_dropped(&["Background service exited".into()]));
         assert!(!service_dropped(&["model not found".into()]));
+    }
+
+    #[test]
+    fn unicode_model_id_does_not_panic_is_free_model() {
+        // "éabcd" is 6 UTF-8 bytes; byte index len()-5 == 1 splits 'é' and previously panicked.
+        assert!(!crate::catalog::is_free_model(&json!({
+            "providerID": "opencode",
+            "id": "éabcd",
+            "cost": [{ "input": 1.0, "output": 1.0 }]
+        })));
+        assert!(crate::catalog::is_free_model(&json!({
+            "providerID": "opencode",
+            "id": "é-FREE",
+            "cost": [{ "input": 1.0, "output": 1.0 }]
+        })));
+    }
+
+    #[tokio::test]
+    async fn read_capped_line_caps_oversized_lines_and_advances_to_next() {
+        let input = format!("{}\nsecond\n", "A".repeat(128));
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut buf = Vec::new();
+
+        let n1 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        assert_eq!(n1, 129);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(&buf, b"AAAAAAAAAAAAAAAA");
+
+        let n2 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        assert_eq!(n2, 7);
+        assert_eq!(&buf, b"second\n");
+
+        let n3 = read_capped_line(&mut reader, &mut buf, 16).await.unwrap();
+        assert_eq!(n3, 0);
     }
 }

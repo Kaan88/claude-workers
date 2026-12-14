@@ -315,7 +315,8 @@ pub async fn refresh_agy_quota(state: &Arc<Mutex<ServerState>>) {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) {
                 let entries = parse_antigravity_quota(&val);
-                let _ = record_quotas(&quota_file, &entries);
+                let qf = quota_file.clone();
+                let _ = tokio::task::spawn_blocking(move || record_quotas(&qf, &entries)).await;
             }
         }
     }

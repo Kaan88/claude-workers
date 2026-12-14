@@ -813,6 +813,7 @@ pub async fn run_claude(
     let mut stderr_done = false;
     let mut exit_code: Option<i32> = None;
     let mut relay_receipts: HashMap<String, (u64, (String, bool))> = HashMap::new();
+    let mut quota_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // Dedicated async stdin writer task so blocked writes never stall cancellation or deadlines.
     let (stdin_err_tx, mut stdin_err_rx) = mpsc::channel::<(bool, String)>(4);
@@ -1000,7 +1001,10 @@ pub async fn run_claude(
                         if is_quota {
                             if let Some(ev) = parsed.as_ref() {
                                 if let Some(entry) = parse_claude_quota(ev) {
-                                    let _ = record_quotas(&quota_file, &[entry]);
+                                    let qf = quota_file.clone();
+                                    quota_handles.push(tokio::task::spawn_blocking(move || {
+                                        let _ = record_quotas(&qf, &[entry]);
+                                    }));
                                 }
                             }
                             continue;
@@ -1259,6 +1263,9 @@ pub async fn run_claude(
     }
     let exit_code = exit_code.unwrap_or(1);
     drop(log_file);
+    for h in quota_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(6), h).await;
+    }
 
     if !acc.claude_error.is_empty() {
         acc.errors.push(acc.claude_error.clone());

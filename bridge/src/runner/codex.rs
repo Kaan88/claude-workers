@@ -39,6 +39,11 @@ pub const CODEX_READ_ONLY_NOTE: &str = "READ-ONLY TASK: do not create, modify or
 pub const CODEX_SANDBOX_NOTE: &str = "SANDBOX: your commands can write only inside the working folder and your temp folder. A build or tool that writes elsewhere (for example Cargo's shared build folder set in ~/.cargo/config.toml, or a package cache) fails in the sandbox with \"Access is denied\" or \"Operation not permitted\". Run such commands with escalated permissions (outside the sandbox) and a one-line justification; the reviewer approves them. Do not move or redirect build folders to get around this.";
 
 const CODEX_QUOTA_MARKER: &str = "account/rateLimits/updated";
+pub const CODEX_STEER_WINDOW_MS: u64 = 8500;
+
+pub fn codex_relay_window_ok(deadline_ms: u64, now_ms: u64) -> bool {
+    deadline_ms.saturating_sub(now_ms) >= CODEX_STEER_WINDOW_MS
+}
 
 pub fn is_image_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -1016,7 +1021,13 @@ pub async fn run_codex(
     };
 
     let net = allow_edits || worker.as_ref().is_some_and(|w| w.network);
-    let token = if net { gh_token() } else { String::new() };
+    let token = if net {
+        tokio::task::spawn_blocking(gh_token)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let spec = codex_build_spec(
         allow_edits,
         &model_ref,
@@ -1355,6 +1366,7 @@ pub async fn run_codex(
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = [0u8; 4096];
+    let mut quota_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     enum LoopOutcome {
         Closed,
@@ -1468,7 +1480,10 @@ pub async fn run_codex(
                         if is_quota {
                             if let Some(ev) = parsed.as_ref() {
                                 if let Some(entry) = parse_codex_quota(ev) {
-                                    let _ = record_quotas(&quota_file, &[entry]);
+                                    let qf = quota_file.clone();
+                                    quota_handles.push(tokio::task::spawn_blocking(move || {
+                                        let _ = record_quotas(&qf, &[entry]);
+                                    }));
                                 }
                             }
                             continue;
@@ -1763,7 +1778,7 @@ pub async fn run_codex(
                     let inflight_s = relay_in_flight.clone();
                     let text_s = stdin_for_codex(&req_text, allow_edits);
                     tokio::spawn(async move {
-                        let (reply_text, reply_err) = if deadline.saturating_sub(now_ms()) < 1000 {
+                        let (reply_text, reply_err) = if !codex_relay_window_ok(deadline, now_ms()) {
                             (
                                 "The message was not sent because its relay deadline was too close."
                                     .to_string(),
@@ -1930,6 +1945,9 @@ pub async fn run_codex(
 
     rpc.fail_all("Codex app-server closed the connection.")
         .await;
+    for h in quota_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(6), h).await;
+    }
     let exit_code = child.try_wait().ok().flatten().and_then(|s| s.code());
     let turn_completed = shared.lock().await.completed;
     let turn_requested = shared.lock().await.turn_requested;
@@ -2312,5 +2330,13 @@ mod tests {
         assert!(edit.prompt.starts_with(CODEX_SANDBOX_NOTE));
         assert!(edit.prompt.contains("Be brief."));
         assert!(edit.prompt.ends_with("Files to read first:\nspec.md"));
+    }
+
+    #[test]
+    fn codex_relay_window_matches_node_8500ms() {
+        assert!(!codex_relay_window_ok(10_000, 8_000)); // 2s left < 8.5s
+        assert!(!codex_relay_window_ok(18_499, 10_000)); // 8499ms left < 8.5s
+        assert!(codex_relay_window_ok(18_500, 10_000)); // 8500ms left == 8.5s
+        assert!(codex_relay_window_ok(30_000, 10_000));
     }
 }
