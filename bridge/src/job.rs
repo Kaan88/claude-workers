@@ -145,12 +145,8 @@ pub fn start_job(
         .filter(|m| m.local)
         .map(|_| local_pool(&model_ref));
 
-    let effort = args.effort.clone().filter(|s| !s.is_empty()).or_else(|| {
-        args.worker
-            .as_ref()
-            .map(|w| w.effort.clone())
-            .filter(|s| !s.is_empty())
-    });
+    let (effort, effort_default) =
+        resolve_job_effort(args.effort.as_deref(), args.worker.as_ref(), &model_ref);
 
     let label = if slug.is_empty() {
         None
@@ -183,6 +179,7 @@ pub fn start_job(
         worker: args.worker.as_ref().map(|w| w.name.clone()),
         model: model_ref.clone(),
         effort,
+        effort_default,
         wait_pool: None,
         wait_memory: None,
         child_pid: None,
@@ -474,4 +471,120 @@ pub fn prune_jobs(st: &mut ServerState) {
                 .finished
                 .is_none_or(|f| now.saturating_sub(f) <= KEEP_MS)
     });
+}
+
+fn resolve_job_effort(
+    explicit_effort: Option<&str>,
+    worker: Option<&WorkerEntry>,
+    model_ref: &str,
+) -> (Option<String>, Option<bool>) {
+    if let Some(eff) = explicit_effort
+        .filter(|s| !s.is_empty())
+        .or_else(|| worker.map(|w| w.effort.as_str()).filter(|s| !s.is_empty()))
+    {
+        return (Some(eff.to_string()), None);
+    }
+    match crate::config::runner_from_model(model_ref) {
+        WorkerRuns::Codex => {
+            let raw = crate::config::codex_model(model_ref);
+            match crate::config::codex_model_default_effort(raw) {
+                Some(eff) => (Some(eff), Some(true)),
+                None => (None, None),
+            }
+        }
+        WorkerRuns::Antigravity => {
+            let raw = crate::config::agy_model(model_ref);
+            crate::runner::agy::agy_default_effort(raw)
+        }
+        WorkerRuns::OpenCode | WorkerRuns::Claude => (None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn codex_default_effort_reads_models_cache_and_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(
+            home.join("models_cache.json"),
+            r#"{
+                "models": [
+                    { "slug": "gpt-6.3-astra", "default_reasoning_level": "medium", "context_window": 272000 },
+                    { "slug": "gpt-6.2-sol", "default_reasoning_level": "low", "context_window": 500000 },
+                    { "slug": "gpt-no-level", "context_window": 128000 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(home.join("config.toml"), "model = \"gpt-6.2-sol\"\n").unwrap();
+
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "gpt-6.3-astra").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "GPT-6.3-ASTRA").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "gpt-no-level"),
+            None
+        );
+        assert_eq!(
+            crate::config::codex_model_default_effort_at(home, "unknown"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_job_effort_prefers_explicit_and_leaves_claude_opencode_unset() {
+        let worker_with_effort = WorkerEntry {
+            name: "w".into(),
+            runs: WorkerRuns::Antigravity,
+            read_only: false,
+            description: String::new(),
+            model: "gemini-4-neon".into(),
+            effort: "low".into(),
+            agent: String::new(),
+            instructions: String::new(),
+            network: false,
+            max_context: None,
+        };
+        assert_eq!(
+            resolve_job_effort(
+                Some("xhigh"),
+                Some(&worker_with_effort),
+                "antigravity/gemini-4-neon"
+            ),
+            (Some("xhigh".into()), None)
+        );
+        assert_eq!(
+            resolve_job_effort(None, Some(&worker_with_effort), "antigravity/gemini-4-neon"),
+            (Some("low".into()), None)
+        );
+        assert_eq!(
+            resolve_job_effort(None, None, "antigravity/gemini-4-neon"),
+            (Some("high".into()), Some(true))
+        );
+        assert_eq!(
+            resolve_job_effort(None, None, "antigravity/gemini-4-neon-low"),
+            (Some("low".into()), None)
+        );
+        assert_eq!(
+            resolve_job_effort(None, None, "claude-code/sonnet"),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_job_effort(None, None, "deepseek/deepseek-flash"),
+            (None, None)
+        );
+    }
 }

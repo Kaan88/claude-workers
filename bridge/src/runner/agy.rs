@@ -37,6 +37,84 @@ pub const AGY_SANDBOX_NOTE: &str =
 pub const AGY_SIGN_IN: &str =
     "Antigravity authentication required; run agy once in a terminal to sign in";
 
+/// Default reasoning effort for unsuffixed Antigravity model families.
+/// Neither `agy models` nor Antigravity's local settings/cache files publish per-model defaults.
+const AGY_MODEL_DEFAULT_EFFORTS: &[(&str, &str)] = &[("gemini-4-neon", "high")];
+const AGY_FALLBACK_DEFAULT_EFFORT: &str = "medium";
+
+/// Extracts the effort carried by a suffixed Antigravity model id (e.g. `gemini-4-neon-high`).
+pub fn agy_model_suffix_effort(model: &str) -> Option<String> {
+    let (family, suffix) = model.trim().rsplit_once('-')?;
+    if family.is_empty() {
+        return None;
+    }
+    let lower = suffix.to_ascii_lowercase();
+    workers_core::workers::AGY_EFFORTS
+        .iter()
+        .any(|&e| e == lower)
+        .then_some(lower)
+}
+
+fn agy_unsuffixed_default_effort(model: &str) -> &'static str {
+    let lower = model.trim().to_ascii_lowercase();
+    AGY_MODEL_DEFAULT_EFFORTS
+        .iter()
+        .find(|(family, _)| *family == lower)
+        .map(|(_, effort)| *effort)
+        .unwrap_or(AGY_FALLBACK_DEFAULT_EFFORT)
+}
+
+fn agy_settings_model_effort(home: &Path) -> Option<String> {
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let model = val.get("model").and_then(Value::as_str)?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(open) = model.rfind('(') {
+        if let Some(inner) = model[open + 1..].strip_suffix(')') {
+            let eff = inner.trim().to_ascii_lowercase();
+            if workers_core::workers::AGY_EFFORTS.iter().any(|&e| e == eff) {
+                return Some(eff);
+            }
+        }
+    }
+    if !model.chars().any(char::is_whitespace) {
+        if let Some(eff) = agy_model_suffix_effort(model) {
+            return Some(eff);
+        }
+        return Some(agy_unsuffixed_default_effort(model).to_string());
+    }
+    None
+}
+
+/// Resolves `(effort, effort_default)` for an Antigravity model when neither call nor worker
+/// set an explicit effort.
+pub fn agy_default_effort_at(home: &Path, model: &str) -> (Option<String>, Option<bool>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return match agy_settings_model_effort(home) {
+            Some(eff) => (Some(eff), Some(true)),
+            None => (None, None),
+        };
+    }
+    if let Some(eff) = agy_model_suffix_effort(trimmed) {
+        return (Some(eff), None);
+    }
+    (
+        Some(agy_unsuffixed_default_effort(trimmed).to_string()),
+        Some(true),
+    )
+}
+
+pub fn agy_default_effort(model: &str) -> (Option<String>, Option<bool>) {
+    agy_default_effort_at(&workers_core::paths::home_path(), model)
+}
+
 const AGY_INSPECTION_ARGS: &str = r"(?:[ \t]+[^\r\n;&|<>$`(){}]*)?";
 
 const AGY_INSPECTION_COMMANDS: &[(&str, bool)] = &[
@@ -1558,5 +1636,71 @@ mod tests {
         record_refused(&mut refused, &[]);
         record_refused(&mut refused, &[]);
         assert_eq!(refused, vec!["git push", "write_file", "a tool"]);
+    }
+
+    #[test]
+    fn agy_default_effort_covers_table_suffix_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon"),
+            (Some("high".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-hydrogen"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-carbon"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "claude-sonnet-5-5"),
+            (Some("medium".into()), Some(true))
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon-high"),
+            (Some("high".into()), None)
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-neon-low"),
+            (Some("low".into()), None)
+        );
+        assert_eq!(
+            agy_default_effort_at(home, "gemini-4-hydrogen-xhigh"),
+            (Some("xhigh".into()), None)
+        );
+
+        // No settings.json -> unknown for antigravity/default
+        assert_eq!(agy_default_effort_at(home, ""), (None, None));
+
+        // settings.json with display label carrying effort
+        let settings = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, r#"{"model":"Gemini 4 Neon (Medium)"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("medium".into()), Some(true))
+        );
+
+        // Non-effort parenthetical label is not misparsed as an effort
+        fs::write(&settings, r#"{"model":"Orchestrator (Carbon)"}"#).unwrap();
+        assert_eq!(agy_default_effort_at(home, ""), (None, None));
+
+        // Model id in settings.json
+        fs::write(&settings, r#"{"model":"gemini-4-neon"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("high".into()), Some(true))
+        );
+        fs::write(&settings, r#"{"model":"gemini-4-neon-low"}"#).unwrap();
+        assert_eq!(
+            agy_default_effort_at(home, ""),
+            (Some("low".into()), Some(true))
+        );
     }
 }

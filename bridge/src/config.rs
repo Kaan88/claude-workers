@@ -451,14 +451,19 @@ pub fn codex_home_dir() -> PathBuf {
         .unwrap_or_else(|| home_path().join(".codex"))
 }
 
-fn codex_models_cache_at(home: &Path) -> HashMap<String, u64> {
-    let mut windows = HashMap::new();
+struct CodexCacheModel {
+    context_window: Option<u64>,
+    default_reasoning_level: Option<String>,
+}
+
+fn codex_models_cache_at(home: &Path) -> HashMap<String, CodexCacheModel> {
+    let mut models = HashMap::new();
     let file = home.join("models_cache.json");
     let Ok(raw_text) = fs::read_to_string(file) else {
-        return windows;
+        return models;
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw_text) else {
-        return windows;
+        return models;
     };
     if let Some(arr) = val.get("models").and_then(Value::as_array) {
         for m in arr {
@@ -467,18 +472,31 @@ fn codex_models_cache_at(home: &Path) -> HashMap<String, u64> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let ctx = m
+            if slug.is_empty() {
+                continue;
+            }
+            let context_window = m
                 .get("context_window")
                 .and_then(Value::as_u64)
                 .filter(|&c| c > 0);
-            if !slug.is_empty() {
-                if let Some(c) = ctx {
-                    windows.insert(slug.to_ascii_lowercase(), c);
-                }
+            let default_reasoning_level = m
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            if context_window.is_some() || default_reasoning_level.is_some() {
+                models.insert(
+                    slug.to_ascii_lowercase(),
+                    CodexCacheModel {
+                        context_window,
+                        default_reasoning_level,
+                    },
+                );
             }
         }
     }
-    windows
+    models
 }
 
 fn codex_default_model_at(home: &Path) -> String {
@@ -514,15 +532,11 @@ fn codex_default_model_at(home: &Path) -> String {
     String::new()
 }
 
-/// Reads the known context window for a Codex model from `CODEX_HOME/models_cache.json`
-/// (falling back to the top-level `model` in `CODEX_HOME/config.toml`).
-/// Matches `server.mjs:codexModelWindow`.
-pub fn codex_model_window(model: &str) -> Option<u64> {
-    let home = codex_home_dir();
+fn codex_cache_lookup_at(home: &Path, model: &str) -> Option<CodexCacheModel> {
     let id = {
         let trimmed = model.trim();
         if trimmed.is_empty() {
-            codex_default_model_at(&home)
+            codex_default_model_at(home)
         } else {
             trimmed.to_string()
         }
@@ -530,9 +544,24 @@ pub fn codex_model_window(model: &str) -> Option<u64> {
     if id.is_empty() {
         return None;
     }
-    codex_models_cache_at(&home)
-        .get(&id.to_ascii_lowercase())
-        .copied()
+    codex_models_cache_at(home).remove(&id.to_ascii_lowercase())
+}
+
+/// Reads the known context window for a Codex model from `CODEX_HOME/models_cache.json`
+/// (falling back to the top-level `model` in `CODEX_HOME/config.toml`).
+/// Matches `server.mjs:codexModelWindow`.
+pub fn codex_model_window(model: &str) -> Option<u64> {
+    codex_cache_lookup_at(&codex_home_dir(), model).and_then(|e| e.context_window)
+}
+
+/// Reads the known default reasoning effort for a Codex model from `CODEX_HOME/models_cache.json`
+/// (falling back to the top-level `model` in `CODEX_HOME/config.toml`).
+pub fn codex_model_default_effort_at(home: &Path, model: &str) -> Option<String> {
+    codex_cache_lookup_at(home, model).and_then(|e| e.default_reasoning_level)
+}
+
+pub fn codex_model_default_effort(model: &str) -> Option<String> {
+    codex_model_default_effort_at(&codex_home_dir(), model)
 }
 
 pub fn owner_model_context(cfg: &Value, r: &str) -> Option<u64> {
