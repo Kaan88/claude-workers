@@ -1334,10 +1334,10 @@ pub async fn run_agy(
 
     // Terminal result errors take the early failure path, unlike stderr-only errors.
     acc.stderr = clean_agy(&acc.stderr);
-    if std::iter::once(&acc.stderr)
-        .chain(&acc.errors)
-        .any(|line| line.to_ascii_lowercase().contains("authentication required"))
-    {
+    if std::iter::once(&acc.stderr).chain(&acc.errors).any(|line| {
+        line.to_ascii_lowercase()
+            .contains("authentication required")
+    }) {
         acc.errors.push(AGY_SIGN_IN.into());
     }
 
