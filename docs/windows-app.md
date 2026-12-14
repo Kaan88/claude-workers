@@ -18,6 +18,8 @@ Setup checks all discovered account files before applying changes. A conflicting
 
 Changed profiles have adjacent `.bak-*` backups. The per-user receipt in `~/.config/claude-workers/bridge-registration.json` records each installed entry. Keep both private because they can contain environment values. Uninstall skips entries that have since changed. Review differences before restoring individual settings from a backup.
 
+Before replacing or removing files, Windows setup asks leftover bridges in this installation to exit. The supervisor can stop an idle OpenCode service once its clients have finished. Close Claude Code and quit Claude Desktop before uninstalling too. If a profile is unreadable or a modified entry still points to the executable being removed, back up and correct the indicated file, then choose **Retry**. **Cancel** leaves the app installed. Silent uninstall returns 1 when a check fails.
+
 ### Returning to 0.5.1
 
 Finish jobs, close Claude Code and quit Claude Desktop from the tray. Copy `{app}\bridge\workers-bridge.exe` to a private folder outside the installation, such as `%LOCALAPPDATA%\ClaudeWorkersRollback`. Keep your worker settings, state files, backups and registration receipt.

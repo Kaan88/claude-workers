@@ -27,9 +27,10 @@ Options:
   --exe <path>     Register a specific workers-bridge binary instead of the running executable";
 
 const UNINSTALL_HELP: &str = "\
-Usage: workers-bridge uninstall
+Usage: workers-bridge uninstall [--removing-exe]
 
-Removes only unchanged registrations recorded by this installation. Leaves workers.json and user settings intact.";
+Removes only unchanged registrations recorded by this installation. Leaves workers.json and user settings intact.
+Use --removing-exe before deleting this executable to stop if a modified registration still needs it.";
 
 struct InstallOptions {
     register_only: bool,
@@ -72,20 +73,6 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
         i += 1;
     }
     Ok(opts)
-}
-
-fn parse_uninstall_args(args: &[String]) -> Result<bool, String> {
-    if let Some(arg) = args.first() {
-        match arg.as_str() {
-            "-h" | "--help" | "help" => return Ok(true),
-            other => {
-                return Err(format!(
-                    "Unknown uninstall option {other}.\n\n{UNINSTALL_HELP}"
-                ));
-            }
-        }
-    }
-    Ok(false)
 }
 
 #[derive(Clone, Debug)]
@@ -387,24 +374,25 @@ fn legacy(entry: &Value, exe: &Path) -> bool {
     })
 }
 
-struct Registration<'a> {
-    exe: &'a Path,
-    vars: &'a BTreeMap<String, String>,
+enum Registration<'a> {
+    Install {
+        exe: &'a Path,
+        vars: &'a BTreeMap<String, String>,
+    },
+    Uninstall {
+        removing: Option<&'a Path>,
+    },
 }
 
-fn plan(
-    ctx: &InstallEnv,
-    receipt_file: &Path,
-    install: Option<&Registration>,
-) -> Result<Vec<Edit>, String> {
+fn plan(ctx: &InstallEnv, receipt_file: &Path, action: &Registration) -> Result<Vec<Edit>, String> {
     let original = source(receipt_file)?;
     let mut receipt: Receipt = match original.as_deref() {
         Some(text) => serde_json::from_str(text)
             .map_err(|e| format!("Invalid receipt {}: {e}", receipt_file.display()))?,
-        None if install.is_none() => return Ok(vec![]),
+        None if matches!(action, Registration::Uninstall { .. }) => return Ok(vec![]),
         None => Receipt::default(),
     };
-    let targets = if install.is_some() {
+    let targets = if matches!(action, Registration::Install { .. }) {
         targets(&ctx.home, ctx.workers_file(), ctx.desktop_config())?
     } else {
         receipt.entries.keys().cloned().collect()
@@ -431,8 +419,8 @@ fn plan(
             .cloned()
             .and_then(|key| receipt.entries.remove(&key));
         let owned = current.is_some() && current == previous.as_ref();
-        if let Some(reg) = install {
-            if current.is_some_and(|v| !owned && !legacy(v, reg.exe)) {
+        if let Registration::Install { exe, vars } = *action {
+            if current.is_some_and(|v| !owned && !legacy(v, exe)) {
                 return Err(format!(
                     "Conflicting or modified workers registration in {}. Left unchanged.",
                     file.display()
@@ -442,7 +430,7 @@ fn plan(
             if !ctx.desktop_config().is_some_and(|d| same_path(&d, &file)) {
                 entry["type"] = json!("stdio");
             }
-            entry["command"] = json!(reg.exe);
+            entry["command"] = json!(exe);
             entry["args"] = json!([]);
             let env = entry
                 .as_object_mut()
@@ -451,7 +439,7 @@ fn plan(
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or_else(|| format!("Invalid workers env in {}", file.display()))?;
-            for (k, v) in reg.vars {
+            for (k, v) in vars {
                 env.entry(k).or_insert_with(|| json!(v));
             }
             receipt.entries.insert(file.clone(), entry.clone());
@@ -463,6 +451,21 @@ fn plan(
         } else if owned {
             servers.shift_remove(SERVER_NAME);
         } else {
+            if let Registration::Uninstall {
+                removing: Some(exe),
+            } = action
+            {
+                if current
+                    .and_then(|v| v.get("command"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| same_path(Path::new(cmd), exe))
+                {
+                    return Err(format!(
+                        "Modified workers registration in {} still uses {}. Back it up and remove or redirect it before uninstalling.",
+                        file.display(), exe.display()
+                    ));
+                }
+            }
             println!("skip  {} no longer has the recorded entry", file.display());
             continue;
         }
@@ -512,17 +515,19 @@ fn commit_edits(edits: &mut [Edit]) -> Result<bool, String> {
     result
 }
 
-fn registrations(ctx: &InstallEnv, install: Option<Registration>) -> Result<(), String> {
+fn registrations(ctx: &InstallEnv, action: Registration) -> Result<(), String> {
     let receipt = ctx
         .home
         .join(".config/claude-workers/bridge-registration.json");
-    if install.is_none() && !receipt.try_exists().map_err(|e| e.to_string())? {
+    if matches!(action, Registration::Uninstall { .. })
+        && !receipt.try_exists().map_err(|e| e.to_string())?
+    {
         return Ok(());
     }
     fs::create_dir_all(receipt.parent().unwrap()).map_err(|e| e.to_string())?;
     let _lock = WorkerFileLock::acquire(&receipt).map_err(|e| e.to_string())?;
     for _ in 0..3 {
-        let mut edits = plan(ctx, &receipt, install.as_ref())?;
+        let mut edits = plan(ctx, &receipt, &action)?;
         if commit_edits(&mut edits)? {
             for edit in edits.iter().filter(|e| e.file != receipt) {
                 println!("ok    Verified {}", edit.file.display())
@@ -687,10 +692,10 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
 
     registrations(
         ctx,
-        Some(Registration {
+        Registration::Install {
             exe: &exe,
             vars: &server_env,
-        }),
+        },
     )?;
     if !opts.register_only {
         match configure_opencode_agent(ctx) {
@@ -711,8 +716,8 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
     Ok(())
 }
 
-fn execute_uninstall(ctx: &InstallEnv) -> Result<(), String> {
-    registrations(ctx, None)
+fn execute_uninstall(ctx: &InstallEnv, removing: Option<&Path>) -> Result<(), String> {
+    registrations(ctx, Registration::Uninstall { removing })
 }
 
 pub fn run_install(args: &[String]) -> i32 {
@@ -738,19 +743,26 @@ pub fn run_install(args: &[String]) -> i32 {
 }
 
 pub fn run_uninstall(args: &[String]) -> i32 {
-    match parse_uninstall_args(args) {
-        Ok(true) => {
+    let removing = match args {
+        [] => None,
+        [arg] if matches!(arg.as_str(), "-h" | "--help" | "help") => {
             println!("{UNINSTALL_HELP}");
             return 0;
         }
-        Ok(false) => {}
-        Err(msg) => {
-            eprintln!("{msg}");
+        [arg] if arg == "--removing-exe" => match env::current_exe() {
+            Ok(path) => Some(clean_path(&path)),
+            Err(e) => {
+                eprintln!("Cannot identify the executable being removed: {e}");
+                return 1;
+            }
+        },
+        _ => {
+            eprintln!("Unknown uninstall options.\n\n{UNINSTALL_HELP}");
             return 1;
         }
-    }
+    };
     let ctx = InstallEnv::from_process();
-    match execute_uninstall(&ctx) {
+    match execute_uninstall(&ctx, removing.as_deref()) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -941,7 +953,7 @@ mod tests {
             },
         )
         .unwrap();
-        execute_uninstall(&ctx).unwrap();
+        execute_uninstall(&ctx, None).unwrap();
 
         let main_doc: Value =
             serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
@@ -969,7 +981,7 @@ mod tests {
         )
         .unwrap();
 
-        execute_uninstall(&ctx).unwrap();
+        execute_uninstall(&ctx, None).unwrap();
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
@@ -1065,17 +1077,17 @@ mod tests {
         fs::write(&file, "{}").unwrap();
         let desktop = ctx.desktop_config().unwrap();
         fs::create_dir_all(desktop.parent().unwrap()).unwrap();
-        let reg = Registration {
+        let reg = Registration::Install {
             exe: &bridge,
             vars: &BTreeMap::new(),
         };
         let receipt = ctx.home.join("receipt.json");
-        let mut edits = plan(&ctx, &receipt, Some(&reg)).unwrap();
+        let mut edits = plan(&ctx, &receipt, &reg).unwrap();
         fs::write(&desktop, r#"{"revision":1}"#).unwrap();
         assert!(!commit_edits(&mut edits).unwrap());
         assert_eq!(source(&file).unwrap().unwrap(), "{}");
         assert!(!receipt.exists());
-        registrations(&ctx, Some(reg)).unwrap();
+        registrations(&ctx, reg).unwrap();
         assert_eq!(
             object(&desktop, source(&desktop).unwrap().as_deref()).unwrap()["revision"],
             1

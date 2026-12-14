@@ -14,6 +14,7 @@ var
   SummaryText, FailedLinks: String;
   ResultsReceived, SetupFailureCode: Integer;
   ProgressLogIssue: String;
+  UnregisterDetail: String;
 
 procedure SetPrerequisite(Index: Integer; Id, Name, Purpose, Flag: String);
 begin
@@ -232,6 +233,12 @@ begin
   SetupLog.Update;
 end;
 
+function MaintenanceSilent: Boolean;
+begin
+  if IsUninstaller then Result := UninstallSilent
+  else Result := WizardSilent;
+end;
+
 { Claude Code and Desktop both ship Claude.exe. Include the Desktop aliases.
   Treat an unavailable process inventory as unsafe to proceed. }
 function ClaudeClosed: Boolean;
@@ -254,7 +261,7 @@ begin
     else
       MessageText := 'Setup could not check running Claude processes. Check Windows PowerShell and retry.';
     Log(MessageText);
-    if WizardSilent then Exit;
+    if MaintenanceSilent then Exit;
   until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
 end;
 
@@ -315,8 +322,58 @@ begin
     MessageText := 'Could not stop workers-bridge.exe in ' + ExpandConstant('{app}\bridge') +
       '. Finish any remaining worker jobs and choose Retry, or Cancel to keep the installation.';
     Log(MessageText);
-    if WizardSilent then Exit;
+    if MaintenanceSilent then Exit;
   until MsgBox(MessageText, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+procedure UnregisterOutput(const S: String; const Error, FirstLine: Boolean);
+begin
+  Log(S);
+  if (S <> '') and (Copy(S, 1, 4) <> 'ok  ') and (Copy(S, 1, 4) <> 'skip') then
+    UnregisterDetail := UnregisterDetail + S + #13#10;
+end;
+
+function UnregisterBridge: Boolean;
+var
+  Exe, Detail: String;
+  Code: Integer;
+begin
+  Result := False;
+  Exe := ExpandConstant('{app}\bridge\workers-bridge.exe');
+  repeat
+    if not ReadyForMaintenance then Exit;
+    { Claude could have reopened during the shutdown wait. }
+    if not ClaudeClosed then Exit;
+    UnregisterDetail := '';
+    Code := -1;
+    try
+      if not ExecAndLogOutput(Exe, 'uninstall --removing-exe', ExtractFileDir(Exe), SW_HIDE,
+        ewWaitUntilTerminated, Code, @UnregisterOutput) then
+        UnregisterDetail := Exe + #13#10 + SysErrorMessage(Code)
+      else if Code = 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    except
+      UnregisterDetail := Exe + #13#10 + GetExceptionMessage;
+    end;
+    Detail := Format('Could not unregister the workers bridge (exit %d).', [Code]) + #13#10 +
+      Trim(UnregisterDetail) + #13#10#13#10 +
+      'Correct the problem and choose Retry, or Cancel to keep the installation.';
+    Log(Detail);
+    if UninstallSilent then Exit;
+  until MsgBox(Detail, mbError, MB_RETRYCANCEL) <> IDRETRY;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    if not UnregisterBridge then
+    begin
+      Log('Stopping uninstall before removing application files.');
+      Abort;
+    end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

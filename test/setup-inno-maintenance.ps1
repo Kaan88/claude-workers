@@ -10,6 +10,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('cw-maintenance-' + [Guid]::NewGui
 $app = Join-Path $root 'test app'
 $exe = Join-Path $app 'bridge\workers-bridge.exe'
 $profileDir = Join-Path $root 'home'
+$fake = Join-Path $root 'opencode.exe'
 $children = @()
 $saved = @{}
 function Set-FixtureVariable($Name, $Value) {
@@ -86,7 +87,6 @@ Source: "workers-bridge.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
     # Launch a real supervisor with a fake service bound only to loopback.
     $service = Join-Path $profileDir 'job-service'
     New-Item -ItemType Directory -Path $service -Force | Out-Null
-    $fake = Join-Path $root 'opencode.exe'
     Copy-Item -LiteralPath (Get-Command node.exe).Source -Destination $fake
     Set-FixtureVariable OPENCODE_EXE $fake
     Set-FixtureVariable FAKE_DIR $service
@@ -112,6 +112,44 @@ Source: "workers-bridge.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
         throw 'Expected clean supervisor retirement and an idle manifest.'
     }
     Write-Host 'PASS: other installation untouched, bridge and supervisor exited gracefully'
+    $uninstaller = Join-Path $app 'unins000.exe'
+    $account = Join-Path $profileDir 'second'
+    New-Item -ItemType Directory -Path $account | Out-Null
+    $second = Join-Path $account '.claude.json'
+    $primary = Join-Path $profileDir '.claude.json'
+    [IO.File]::WriteAllText($env:WORKERS_FILE, (@{claudeAccounts=@($account)} | ConvertTo-Json))
+    & $exe install --register-only
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $second)) { throw 'Temporary account registration failed.' }
+    $original = [IO.File]::ReadAllText($primary)
+    $registered = [IO.File]::ReadAllText($second)
+    $leftover = Start-FixtureBridge $exe
+    Set-FixtureVariable CW_TEST_BUSY 'claude'
+    Invoke-Fixture $uninstaller 'claude-open' 1
+    if ($leftover.HasExited -or [IO.File]::ReadAllText($primary) -ne $original) {
+        throw 'Uninstall changed a running installation.'
+    }
+    Set-FixtureVariable CW_TEST_BUSY ''
+    [IO.File]::WriteAllText($second, '{')
+    Invoke-Fixture $uninstaller 'bad-account' 1
+    if (!(Test-Path -LiteralPath $exe) -or !$leftover.HasExited -or
+        [IO.File]::ReadAllText($primary) -ne $original -or
+        !(Select-String -LiteralPath (Join-Path $root 'bad-account.log') -SimpleMatch $second -Quiet)) {
+        throw 'Expected checked unregister failure with filename and intact installation.'
+    }
+    $edited = $registered | ConvertFrom-Json -AsHashtable
+    $edited.mcpServers.workers.env.WORKERS_TASKS = '1'
+    [IO.File]::WriteAllText($second, ($edited | ConvertTo-Json -Depth 8))
+    Invoke-Fixture $uninstaller 'modified-account' 1
+    if (!(Test-Path -LiteralPath $exe) -or [IO.File]::ReadAllText($primary) -ne $original -or
+        !(Select-String -LiteralPath (Join-Path $root 'modified-account.log') -SimpleMatch $second -Quiet)) {
+        throw 'Uninstall would strand a modified registration.'
+    }
+    [IO.File]::WriteAllText($second, $registered)
+    Invoke-Fixture $uninstaller 'uninstall'
+    if ((Test-Path -LiteralPath $exe) -or (Get-Content -Raw -LiteralPath $primary | ConvertFrom-Json).mcpServers.workers -or
+        (Get-Content -Raw -LiteralPath $second | ConvertFrom-Json).mcpServers.workers) {
+        throw 'Installation or registrations still present.'
+    }
 } finally {
     if ($fake -and (Test-Path -LiteralPath $fake)) {
         Get-Process -Name opencode -ErrorAction SilentlyContinue | Where-Object Path -eq $fake |

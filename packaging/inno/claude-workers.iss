@@ -58,8 +58,5 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-Filename: "{app}\bridge\workers-bridge.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterWorkersBridge"
-
 [Code]
 #include "prerequisites.iss"
