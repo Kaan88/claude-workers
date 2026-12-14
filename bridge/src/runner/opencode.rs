@@ -1314,7 +1314,10 @@ pub async fn run_opencode(
                 &mut st,
                 &job_id,
                 "failed",
-                format!("Failed to bind worker client to service lease: {}", e.message),
+                format!(
+                    "Failed to bind worker client to service lease: {}",
+                    e.message
+                ),
                 false,
             );
             return;
@@ -2035,38 +2038,40 @@ pub async fn run_opencode(
                 finish_job(&mut st, &job_id_str, status, reply, false);
             };
 
-            let check_abort_now = |cancel_rx: &mut mpsc::UnboundedReceiver<JobCancel>,
-                                   state: &Arc<tokio::sync::Mutex<ServerState>>| {
-                let job_id = job_id.clone();
-                let timeout_ms = timeout_ms;
-                let state = state.clone();
-                let rx_res = cancel_rx.try_recv().ok();
-                async move {
-                    if let Some(kind) = rx_res {
-                        let (reason, fast) = match kind {
-                            JobCancel::User => ("stopped by `cancel`".to_string(), false),
-                            JobCancel::Shutdown => ("its Claude session closed".to_string(), true),
+            let check_abort_now =
+                |cancel_rx: &mut mpsc::UnboundedReceiver<JobCancel>,
+                 state: &Arc<tokio::sync::Mutex<ServerState>>| {
+                    let job_id = job_id.clone();
+                    let state = state.clone();
+                    let rx_res = cancel_rx.try_recv().ok();
+                    async move {
+                        if let Some(kind) = rx_res {
+                            let (reason, fast) = match kind {
+                                JobCancel::User => ("stopped by `cancel`".to_string(), false),
+                                JobCancel::Shutdown => {
+                                    ("its Claude session closed".to_string(), true)
+                                }
+                            };
+                            return Some(("cancelled", reason, fast));
+                        }
+                        if tokio::time::Instant::now() >= wall_deadline {
+                            return Some((
+                                "timeout",
+                                format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
+                                false,
+                            ));
+                        }
+                        let peer_cancelled = {
+                            let st = state.lock().await;
+                            st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
+                                || st.store.cancel_asked(&job_id)
                         };
-                        return Some(("cancelled", reason, fast));
+                        if peer_cancelled {
+                            return Some(("cancelled", "stopped by `cancel`".to_string(), false));
+                        }
+                        None
                     }
-                    if tokio::time::Instant::now() >= wall_deadline {
-                        return Some((
-                            "timeout",
-                            format!("wall-clock limit {}s", timeout_ms as f64 / 1000.0),
-                            false,
-                        ));
-                    }
-                    let peer_cancelled = {
-                        let st = state.lock().await;
-                        st.jobs.get(&job_id).is_some_and(|j| j.cancelled)
-                            || st.store.cancel_asked(&job_id)
-                    };
-                    if peer_cancelled {
-                        return Some(("cancelled", "stopped by `cancel`".to_string(), false));
-                    }
-                    None
-                }
-            };
+                };
 
             // Backoff wait: keep cancellation (local + peer) and wall-clock deadline observable.
             let backoff_end = tokio::time::Instant::now() + Duration::from_millis(resume_wait_ms);
@@ -2409,7 +2414,8 @@ pub async fn run_opencode(
                         if !job_killed {
                             let _ = new_child.kill().await;
                         }
-                        let _ = tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), new_child.wait()).await;
                         drop(log_file);
                         reconnect_abort(
                             st_kind,
@@ -2437,7 +2443,8 @@ pub async fn run_opencode(
                             if !job_killed {
                                 let _ = child.kill().await;
                             }
-                            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                             acc.errors.push(format!(
                                 "Failed to bind reconnected worker client to lease: {}",
                                 e.message

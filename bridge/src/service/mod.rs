@@ -2526,7 +2526,10 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
-        assert!(bad.exists(), "corrupt admission ticket must not be discarded");
+        assert!(
+            bad.exists(),
+            "corrupt admission ticket must not be discarded"
+        );
     }
 
     #[cfg(windows)]
@@ -2661,10 +2664,14 @@ mod tests {
             password: "personal-secret".into(),
             birth: "wrong".into(),
         };
-        let err = http::direct_http_json(&fake_ep, "GET", "/api/session/active", Duration::from_secs(2))
-            .await
-            .err()
-            .expect("must reject unverified personal service listener");
+        let err = http::direct_http_json(
+            &fake_ep,
+            "GET",
+            "/api/session/active",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("must reject unverified personal service listener");
         assert!(err.contains("verified"), "got: {err}");
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         srv.abort();
@@ -2761,7 +2768,11 @@ mod tests {
         let xdg_state_home = root.join("state");
         let xdg_data_home = root.join("data");
         let profile = Profile {
-            exe: dir.path().join("no-opencode.exe").to_string_lossy().into_owned(),
+            exe: dir
+                .path()
+                .join("no-opencode.exe")
+                .to_string_lossy()
+                .into_owned(),
             home: home.clone(),
             home_overridden: true,
             root: root.clone(),

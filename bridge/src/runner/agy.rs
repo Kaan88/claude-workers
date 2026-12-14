@@ -962,7 +962,7 @@ pub async fn run_agy(
                                             let cont_text = format!(
                                                 "The bridge refused {display}: this is a READ-ONLY job; only inspection commands run and files cannot be changed. Do not retry refused actions. Continue the task without it and give your report."
                                             );
-                                            if let Some(ref tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
+                                            if let Some(tx) = stdin_tx.as_ref().filter(|_| !stdin_closed && !stdin_broken) {
                                                 let frame = json!({ "event": "user", "message": { "content": cont_text } });
                                                 let line = format!("{frame}\n");
                                                 pending_turns.push_back(PendingTurn { id: None });

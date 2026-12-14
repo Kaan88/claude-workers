@@ -860,7 +860,11 @@ fn write_node_shim(dir: &Path, name: &str, node: &Path, script: &Path) -> PathBu
         let p = dir.join(format!("{name}.cmd"));
         fs::write(
             &p,
-            format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), script.display()),
+            format!(
+                "@echo off\r\n\"{}\" \"{}\" %*\r\n",
+                node.display(),
+                script.display()
+            ),
         )
         .unwrap();
         p
@@ -871,7 +875,11 @@ fn write_node_shim(dir: &Path, name: &str, node: &Path, script: &Path) -> PathBu
         let p = dir.join(name);
         fs::write(
             &p,
-            format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node.display(), script.display()),
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
+                node.display(),
+                script.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -932,7 +940,10 @@ setTimeout(() => {}, 30000);
     .unwrap();
 
     let env = vec![
-        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
         ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
         ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
         ("CLAUDE_EXE", claude_shim.to_string_lossy().into_owned()),
@@ -1067,7 +1078,10 @@ process.exit(0);
     .unwrap();
 
     let env = vec![
-        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
         ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
         ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
         ("OPENCODE_EXE", oc_shim.to_string_lossy().into_owned()),
@@ -1224,7 +1238,10 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
     )
     .unwrap();
     let shared_env = vec![
-        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
         ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
         ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
         ("WORKERS_INSIDE_WORKER", String::new()),
@@ -1235,8 +1252,14 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
     node_srv.rpc("initialize", json!({}));
     let (node_list, nl_err) = node_srv.call_tool("list", json!({}));
     assert!(!nl_err, "Node list failed: {node_list}");
-    assert!(node_list.contains("job_orphan_1"), "Node list missing orphan: {node_list}");
-    assert!(node_list.contains("job_pend_1"), "Node list missing pending: {node_list}");
+    assert!(
+        node_list.contains("job_orphan_1"),
+        "Node list missing orphan: {node_list}"
+    );
+    assert!(
+        node_list.contains("job_pend_1"),
+        "Node list missing pending: {node_list}"
+    );
 
     // Now Rust reads all three (including the Node-reconciled orphan with fractional finished).
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
@@ -1251,7 +1274,10 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
     assert!(r_done.contains("node completed ok"), "got: {r_done}");
     let (r_list, rl_err) = rust_srv.call_tool("list", json!({}));
     assert!(!rl_err, "Rust list failed: {r_list}");
-    assert!(r_list.contains("job_pend_1"), "Rust list missing pending: {r_list}");
+    assert!(
+        r_list.contains("job_pend_1"),
+        "Rust list missing pending: {r_list}"
+    );
 
     // Reverse direction: Rust-format completed & lost records read cleanly by Node.
     fs::write(
@@ -1369,7 +1395,10 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
 
     let missing_exe = tmp.path().join("does-not-exist-cli.exe");
     let env = vec![
-        ("WORKERS_STATE_DIR", state_dir.to_string_lossy().into_owned()),
+        (
+            "WORKERS_STATE_DIR",
+            state_dir.to_string_lossy().into_owned(),
+        ),
         ("WORKERS_HOME", home_dir.to_string_lossy().into_owned()),
         ("WORKERS_FILE", workers_file.to_string_lossy().into_owned()),
         ("WORKERS_MAX_CONCURRENT", "1".into()),
@@ -1377,7 +1406,10 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
         ("WORKERS_MIN_FREE_MEMORY_MB", "0".into()),
         ("CLAUDE_EXE", missing_exe.to_string_lossy().into_owned()),
         ("CODEX_EXE", missing_exe.to_string_lossy().into_owned()),
-        ("WORKERS_OPENCODE_MODEL_EXCLUDE", r"^claude-code/(?!opus$)".into()),
+        (
+            "WORKERS_OPENCODE_MODEL_EXCLUDE",
+            r"^claude-code/(?!opus$)".into(),
+        ),
         ("WORKERS_INSIDE_WORKER", String::new()),
     ];
 

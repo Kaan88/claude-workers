@@ -769,7 +769,7 @@ pub fn kill_job_tree(s: &JobState) -> bool {
 
 /// Distinguishes a readable job record from a missing file or an unreadable/unparseable record.
 pub enum ReadStateOutcome {
-    Found(JobState),
+    Found(Box<JobState>),
     Missing,
     Unreadable,
 }
@@ -921,14 +921,14 @@ impl StateStore {
             return ReadStateOutcome::Unreadable;
         }
         match serde_json::from_value::<JobState>(val) {
-            Ok(s) => ReadStateOutcome::Found(s),
+            Ok(s) => ReadStateOutcome::Found(Box::new(s)),
             Err(_) => ReadStateOutcome::Unreadable,
         }
     }
 
     pub fn read_state(&self, id: &str) -> Option<JobState> {
         match self.read_state_checked(id) {
-            ReadStateOutcome::Found(s) => Some(s),
+            ReadStateOutcome::Found(s) => Some(*s),
             ReadStateOutcome::Missing | ReadStateOutcome::Unreadable => None,
         }
     }
@@ -1427,7 +1427,7 @@ impl StateStore {
             Some(s.clone())
         } else {
             match self.read_state_checked(&info.job) {
-                ReadStateOutcome::Found(s) => Some(s),
+                ReadStateOutcome::Found(s) => Some(*s),
                 // Treat an unreadable job record conservatively (never as finished).
                 ReadStateOutcome::Unreadable | ReadStateOutcome::Missing => None,
             }
@@ -2167,7 +2167,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            store.try_take("all", 1, "job_new_1", &HashMap::new()).is_none(),
+            store
+                .try_take("all", 1, "job_new_1", &HashMap::new())
+                .is_none(),
             "live owner slot with unreadable job record must not be reclaimed"
         );
 

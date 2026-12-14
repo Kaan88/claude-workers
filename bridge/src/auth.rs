@@ -268,7 +268,10 @@ async fn run_inner(args: &[String]) -> Result<i32, String> {
                 if let Err(e) = lease.bind_client(pid) {
                     let _ = child.kill().await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    return Err(format!("Failed to bind auth client to lease: {}", e.message));
+                    return Err(format!(
+                        "Failed to bind auth client to lease: {}",
+                        e.message
+                    ));
                 }
             }
         }

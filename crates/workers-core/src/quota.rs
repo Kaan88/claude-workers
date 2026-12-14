@@ -46,10 +46,7 @@ fn decode_plan_reading(val: &Value) -> Option<PlanReading> {
             let wo = w.as_object()?;
             let remaining = wo.get("remaining")?.as_f64().filter(|v| v.is_finite())?;
             let resets_at = wo.get("resetsAt")?.as_f64().filter(|v| v.is_finite())?;
-            let rejected = wo
-                .get("rejected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let rejected = wo.get("rejected").and_then(Value::as_bool).unwrap_or(false);
             let name = wo
                 .get("name")
                 .and_then(Value::as_str)
@@ -950,12 +947,18 @@ mod tests {
         record_quotas(&file, &[codex]).unwrap();
 
         let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert!(raw.get("claude").is_some(), "claude reading must be preserved");
+        assert!(
+            raw.get("claude").is_some(),
+            "claude reading must be preserved"
+        );
         assert!(
             raw.get("future-runner").is_some(),
             "unknown/malformed entry must be preserved"
         );
-        assert!(raw.get("codex/pro").is_some(), "new reading must be written");
+        assert!(
+            raw.get("codex/pro").is_some(),
+            "new reading must be written"
+        );
     }
 
     #[test]
