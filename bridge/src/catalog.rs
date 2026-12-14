@@ -541,32 +541,8 @@ pub async fn missing_sign_in(
     {
         return Ok(String::new());
     }
-    let helper_cmd = env::current_exe()
-        .ok()
-        .and_then(|exe_path| {
-            let mut cur = exe_path.parent();
-            for _ in 0..4 {
-                if let Some(dir) = cur {
-                    let cand = dir.join("bridge-auth.mjs");
-                    if cand.exists() {
-                        return Some(format!("node \"{}\"", cand.display()));
-                    }
-                    cur = dir.parent();
-                }
-            }
-            None
-        })
-        .or_else(|| {
-            let cand = env::current_dir().ok()?.join("bridge-auth.mjs");
-            cand.exists()
-                .then(|| format!("node \"{}\"", cand.display()))
-        })
-        .unwrap_or_else(|| {
-            let self_exe = env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "workers-bridge".into());
-            format!("\"{self_exe}\" auth")
-        });
+    let exe = env::current_exe().unwrap_or_else(|_| "workers-bridge".into());
+    let helper_cmd = format!("\"{}\" auth", exe.display());
     Ok(format!(
         "Worker provider \"{provider}\" {}. Sign in for workers in Claude Workers › Workers, or run: {helper_cmd} login {provider}",
         if status == "Sign in again" {

@@ -10,6 +10,9 @@ $source = $source.Replace('$ErrorActionPreference = "Continue"', @'
 if (!$env:CW_SETUP_TEST_ROOT -or !(Test-Path -LiteralPath (Join-Path $env:CW_SETUP_TEST_ROOT '.fixture'))) {
     throw 'Missing fixture guard.'
 }
+function Get-Process {
+    if (Test-Path -LiteralPath (Join-Path $env:CW_SETUP_TEST_ROOT 'busy')) { [pscustomobject]@{ ProcessName = 'Claude' } }
+}
 Set-Variable HOME -Value $env:CW_SETUP_TEST_ROOT -Force
 $env:USERPROFILE = $HOME
 $env:APPDATA = $HOME
@@ -131,14 +134,23 @@ try {
     if (Test-Path -LiteralPath (Join-Path $dir 'calls.txt')) { throw 'Unselected tools must stay untouched.' }
     Write-Host 'PASS: bundled setup skips bridge cleanly when Claude Code is missing'
 
+    $dir = New-Case 'desktop-only'
+    New-Item -ItemType Directory -Path (Join-Path $dir 'Claude') | Out-Null
+    New-Item -ItemType File -Path (Join-Path $dir 'busy') | Out-Null
+    Assert-Result (Run-Setup $dir @('-Bundled','-SelectPrerequisites','-RegisterOnly')) 1 'Close Claude Code'
+    if (Test-Path -LiteralPath (Join-Path $dir 'registration.txt')) { throw 'Registration ran while Claude was busy.' }
+    Remove-Item -LiteralPath (Join-Path $dir 'busy')
+    Assert-Result (Run-Setup $dir @('-Bundled','-SelectPrerequisites','-RegisterOnly')) 0 'CW\|bridge\|installed'
+    Write-Host 'PASS: desktop-only registration waits for Claude to exit'
+
     $dir = New-Case 'register-selected'
     Fake-Version $dir 'fresh' 'claude' '2.1.336'
     Fake-Manager $dir 'winget' @('echo %CW_SETUP_TEST_ROOT%\fresh>"%CW_SETUP_TEST_ROOT%\registry-path.txt"', 'exit /b 0')
     $run = Run-Setup $dir @('-Bundled', '-SelectPrerequisites', '-InstallClaude', '-RegisterOnly')
     Assert-Result $run 0 'CW\|claude\|installed\|2\.1\.336\|'
     Assert-Result $run 0 'CW\|bridge\|installed\|\|Registered as workers'
-    if ((Get-Content -LiteralPath (Join-Path $dir 'registration.txt') -Raw) -notmatch 'install --skip-smoke --register-only') {
-        throw 'Bridge registration did not invoke workers-bridge install --skip-smoke --register-only.'
+    if ((Get-Content -LiteralPath (Join-Path $dir 'registration.txt') -Raw) -notmatch 'install --register-only') {
+        throw 'Bridge registration did not invoke workers-bridge install --register-only.'
     }
     Write-Host 'PASS: selected Claude Code enables workers-bridge registration in the same run without Node'
 

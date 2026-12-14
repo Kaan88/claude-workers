@@ -16,6 +16,8 @@ impl App {
             "Bridge setup is running"
         } else {
             match state {
+                Some(b) if b.installed && b.version.is_none() => "Bridge file found · version check failed",
+                Some(b) if b.installed && !b.claude_code && !b.claude_desktop => "Bridge file found · registration needed",
                 Some(b) if b.installed => "Installed · workers",
                 Some(_) => "Bridge is not installed on this PC",
                 None => "Installation, registration, and runtime checks",
@@ -77,6 +79,10 @@ impl App {
             "Registered",
             "Unregistered",
         );
+        match &b.accounts {
+            Ok((ready, total)) => v.text(&format!("Claude Code accounts using this bridge · {ready} of {total}"), if ready == total { Level::Plain } else { Level::Warn }),
+            Err(e) => v.notice(e, Level::Warn, None),
+        }
         self.runtime_buttons(v);
     }
 
@@ -177,11 +183,11 @@ impl App {
                 let mut rows = vec![
                     Row::Text("Bundled Rust bridge".into()),
                     Row::Text(format!("Installation folder · {}", b.dir.display())),
-                    Row::Text("Setup registers workers once Claude Code is ready. Use the checklist to install tools.".into()),
+                    Row::Text("Close Claude Code and Claude Desktop before repairing registration. Worker settings are preserved.".into()),
                     Row::Text("After setup finishes, start a new Claude Code session.".into()),
                 ];
                 if let Some(path) = &b.unmigrated {
-                    rows.push(Row::Text(format!("Setup migrates {} when earlier jobs have finished.", path.display())));
+                    rows.push(Row::Text(format!("Manually migrate the old settings in {} before setup. See docs/bridge.md.", path.display())));
                 }
                 let label = b.setup_label();
                 self.begin_form();
@@ -300,7 +306,7 @@ mod tests {
         };
         let status = |row| BridgeStatus {
             dir: dir.path().into(), installed: true, version: Some("4.5.1".into()), bundled_version: Some("4.5.1".into()),
-            git_checkout: false, claude_code: false, claude_desktop: false, prerequisites: Ok(vec![row]), unmigrated: None,
+            git_checkout: false, claude_code: false, claude_desktop: false, accounts: Ok((0, 1)), prerequisites: Ok(vec![row]), unmigrated: None,
         };
         app.bridge_done(status(missing.clone()));
         app.start_prerequisite(Prerequisite::Claude).unwrap();

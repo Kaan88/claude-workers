@@ -238,6 +238,7 @@ $header = @'
 param([switch]$Bundled, [switch]$RegisterOnly)
 $prereqById = @{ claude = @{ Id = 'claude' } }
 function Refresh-Path {}
+function Get-Process {}
 function Read-Prerequisite($p) { [pscustomobject]@{ Ready = $true; Exe = ${psQuote(fakeClaude)} } }
 '@
 Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $body + "\`n[void](Install-BundledBridge)\`n") -Encoding UTF8
@@ -249,10 +250,10 @@ Set-Content -LiteralPath ${psQuote(harnessFile)} -Value ($header + "\`n" + $body
   };
 
   const regOnly = await runHarness("-Bundled -RegisterOnly");
-  assert.match(regOnly, /^install --skip-smoke --register-only$/);
+  assert.match(regOnly, /^install --register-only$/);
 
   const full = await runHarness("-Bundled");
-  assert.match(full, /^install --skip-smoke$/);
+  assert.match(full, /^install$/);
 });
 
 test("preflight rejects unrelated and malformed targets before changing anything", async () => {
@@ -303,4 +304,17 @@ test("receipt survives account list changes and protects modified registrations"
   await p.run("uninstall");
   assert.deepEqual(JSON.parse(readFileSync(p.claudeJson)),changed);
   assert.equal(JSON.parse(readFileSync(account)).mcpServers.workers,undefined);
+});
+
+test("legacy settings cannot be hidden by creation of a receipt", async () => {
+  const p = setupProfile();
+  mkdirSync(join(p.home,".config","opencode-bridge"),{recursive:true});
+  await assert.rejects(p.run("install","--register-only"), /Pre-4.0 settings/);
+  assert.equal(existsSync(join(p.home,".config","claude-workers")),false);
+});
+test("removed compatibility flags are diagnosed",async()=>{
+  const p=setupProfile();
+  for (const flag of ["--signin","--skip-smoke"]) {
+    await assert.rejects(p.run("install",flag), /Unknown install option/);
+  }
 });

@@ -214,13 +214,7 @@ bypass the supervised service. So 3.5.0 refuses to work beside it and says why:
 
 An old bridge that is open but idle cannot be seen until it starts a job.
 
-**Upgrading a running 3.3 installation:** let current jobs finish and hold new submissions. Before changing the
-live bridge, quit any older Config Studio instance and launch the new Studio build with `STUDIO_WORKER_AUTH_HELPER`
-set to the absolute path of the staged `bridge-auth.mjs`. Use the usual bridge folder (not a temporary profile).
-Sign in to DeepSeek and OpenAI on **Workers** and check both statuses. Then deploy the whole bridge release
-(including `job-service.mjs` and `bridge-auth.mjs`), reconnect the MCP bridge in each Claude session, and try one
-short job per provider. The staged sign-ins stay in the worker DB. Launch Studio normally after the upgrade.
-No personal OpenCode service restart is needed.
+For settings older than 4.0, follow [the manual migration instructions](#manual-migration-from-before-400) before upgrading.
 
 For an OpenCode worker the bridge reads the agent's model and its effort levels from OpenCode
 (`opencode api model.list` / `agent.list`, cached per project folder), so `effort` is checked per model and a wrong
@@ -490,8 +484,7 @@ A number that is no number (a typo) falls back to the default.
 Until 4.0.0 this was the "OpenCode bridge" (repository `claude-flash-bridge`), registered in Claude as `opencode`.
 Since Claude Code and Codex became workers too, the names said the wrong thing. 4.0.0 renames everything at once and
 keeps no old name alive: the server does not answer to the old tool names, read the old variables or look in the
-old folders. **Run the setup once** ("Install or update in one step", or `node install.mjs`); it moves an existing
-installation, as described under "What the setup moves" below.
+old folders. The current Rust installer requires manual migration of pre-4.0 settings.
 
 | What | Before | Since 4.0.0 |
 |---|---|---|
@@ -506,7 +499,7 @@ installation, as described under "What the setup moves" below.
 | Desktop app | `OpenCodeConfigStudio.exe`, identifier `app.opencode-config-studio`, package `opencode-config-studio` | `WorkersStudio.exe`, `app.workers-studio`, `workers-studio` |
 
 Unchanged: `workers.json` and its keys, `job-service.json` and its fields, job ids (`job_…`), the worker kinds
-(`opencode`, `claude`, `codex`), the tools' parameters, the names of the server's files (`bridge-auth.mjs` too).
+(`opencode`, `claude`, `codex`), the tools' parameters.
 
 ### Variables
 
@@ -559,49 +552,20 @@ These keep their names, because they are OpenCode's, Claude Code's or Codex's ow
 is: `OPENCODE_EXE`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DB`, `OPENCODE_PASSWORD`, `OPENCODE_SERVER_PASSWORD`,
 `OPENCODE_SERVICE_FILE` (where OpenCode's own service keeps its registration), `XDG_CONFIG_HOME`,
 `XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_EXE`, `CLAUDE_CONFIG_DIR`, `CODEX_EXE`, `CODEX_HOME`; and the desktop app's
-`OPENCODE_GUI_CONFIG` and `STUDIO_WORKER_AUTH_HELPER`. New: `WORKERS_MIGRATE_FORCE` (below).
+`OPENCODE_GUI_CONFIG`. Use `WORKERS_BRIDGE_BIN` to select an absolute path to the worker sign-in executable.
 
-### What the setup moves
+### Manual migration from before 4.0.0
 
-`install.mjs`, which the setup scripts and the Claude Workers app's Bridge page run, migrates an installation from before 4.0.0
-before it does anything else. It can be run again: what is already moved is left as it is, and a file is written
-only when its content changes.
+The Rust installer handles the usual 0.5.x registration change. It does not move older profiles or rename permission rules.
 
-1. **It refuses while the old installation is in use**, and changes nothing: its worker service or the service's
-   supervisor is running, a job or sign-in holds its worker profile, or a job in its state folder is queued or
-   running and that job's server is alive. Let the jobs finish (or cancel them), close the Claude sessions that
-   use the old server, wait for the worker service to stop (ten minutes after the last job) and run the setup
-   again. `WORKERS_MIGRATE_FORCE=1` goes on anyway; jobs still running are then lost.
-2. **Settings.** `~/.config/opencode-bridge` is moved to `~/.config/claude-workers` (renamed in place on the same
-   volume): the worker list, the worker service's config, state, history and sign-ins. Paths into the old folders
-   that its JSON files hold are rewritten; the databases are not edited. If both folders exist, neither is touched
-   and the setup says so: compare them and delete the old one.
-3. **Install folder.** The setup scripts install into `~/.claude/mcp-servers/workers` (a bridge registered
-   somewhere else, such as a clone of your own, stays where it is). `~/.claude/mcp-servers/opencode-agent` is
-   removed, unless a process still runs from it or it is a git clone with changes of yours; the setup says which.
-4. **Registrations.** The entries `opencode` and `deepseek-flash` are removed from Claude Code (user scope and
-   every project's local scope) and from Claude Desktop, and `workers` is registered for the new folder with the
-   old entry's variables under their new names. This is done in the configuration file of every Claude account:
-   the standard `~/.claude.json` and the `.claude.json` in each folder of `claudeAccounts`. A project that had
-   switched the server off keeps it switched off. A project entry's own variables are not carried over; the setup
-   names them. A project's `.mcp.json` is left alone and reported.
-5. **Permission rules.** In each account's `settings.json` and `settings.local.json`,
-   `mcp__opencode__opencode_run` becomes `mcp__workers__run` (and so on, also `mcp__opencode` alone and
-   `mcp__opencode__*`), in permission rules, hook matchers and any other string, after a backup
-   (`.bak-<time>`); nothing else in the file changes. Your prose is not edited: lines of `CLAUDE.md`, agents,
-   commands, rules and skills that name the old tools are listed, and so are a project's own `CLAUDE.md` and
-   `.claude/settings*.json`. Edit those by hand (the [working-mode prompt](../WORKING-MODE.md) changed too).
-6. **A summary** of what was moved, changed and left, and what is left for you: restart every Claude Code session
-   and fully quit and reopen Claude Desktop. A session that is still open keeps the old server until then.
-
-A 4.0.0 server on an installation that was not migrated (the old settings folder is there, the new one is not)
-reads nothing from the old folder: `list` says that the setup has to run, and `run` is refused with the same words.
-The Claude Workers app says so on its Bridge page and saves no worker list until then.
-
-Not moved: the job records in `<tmp>/opencode-agent` (a continued `session` is no longer led back to the worker
-that started it: name the worker), and Studio's window state, which belonged to the old app identifier.
+1. Let all jobs finish, close Claude and wait for the worker service to stop. Back up both settings folders, Claude account files and permission settings.
+2. Move the old settings into `~/.config/claude-workers` if the new location is absent. If both folders exist, compare them and resolve conflicts first. Update embedded paths in configuration files. Leave the databases intact.
+3. Use the tables above to update environment names, project registrations, tool permissions, hooks and prompts for each account. Review obsolete `opencode` and `deepseek-flash` entries individually.
+4. Run `workers-bridge install --register-only` with Claude closed. Verify the Workers entry in each account before restarting Claude. See [Windows cutover and recovery](windows-app.md#upgrading-and-recovering-on-windows).
 
 ## Tests
+
+For Rust stream and registration coverage run `node --test test/rust-streams.mjs test/install-rust.mjs` against a release build. Node is a development test dependency. The following suites cover the historical reference implementation.
 
 `node test/test.mjs` (no dependencies, about five minutes; it also runs `test/coordination.mjs` and `test/migrate.mjs`, the migration against homes made for the test). It checks the rules on their own (queue places, idle
 limits, the stats line) and then drives the server over MCP stdio against `test/fake-opencode.mjs`, a stand-in

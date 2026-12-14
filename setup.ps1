@@ -165,10 +165,12 @@ function Install-BundledBridge {
     }
 
     $claudePrereq = Read-Prerequisite $prereqById.claude
-    if (!$claudePrereq.Ready) { return $false }
-    $env:CLAUDE_EXE = $claudePrereq.Exe
-    $env:Path = (Split-Path -Parent $claudePrereq.Exe) + ';' + $env:Path
-    $flags = @('install', '--skip-smoke')
+    if (!$claudePrereq.Ready -and !($env:APPDATA -and (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Claude') -PathType Container))) { return $false }
+    # Check again after prerequisite installation. This also protects desktop repair.
+    if (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'claude','Claude Desktop','ClaudeDesktop','claude-desktop' }) {
+        throw 'Close Claude Code and quit Claude Desktop from the tray before registering.'
+    }
+    $flags = @('install')
     if ($RegisterOnly) { $flags += '--register-only' }
     & $bridgeExe @flags | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Bridge registration failed with exit code $LASTEXITCODE." }
@@ -205,7 +207,7 @@ if ($ProbePrerequisites -or $explicit) {
     if (!$PrerequisitesOnly -and $Bundled) {
         try {
             if (Install-BundledBridge) {
-                Emit-SetupResult 'bridge' 'installed' '' 'Registered as workers in Claude Code.'
+                Emit-SetupResult 'bridge' 'installed' '' 'Registered as workers in the available Claude profiles.'
             } else {
                 $failed = $true
                 Emit-SetupResult 'bridge' 'skipped' '' 'Bridge is in place. Finish Claude Code above, then run Bridge setup in the app.'
@@ -246,9 +248,11 @@ Say "Registering $BridgeExe"
 $interactive = [Environment]::UserInteractive -and
     -not [Console]::IsInputRedirected -and
     -not ([Environment]::GetCommandLineArgs() -match '^[-/]non')
-$installFlags = @('install')
-if ($interactive) { $installFlags += '--signin' } else { $installFlags += '--skip-smoke' }
-& $BridgeExe @installFlags
+if (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'claude','Claude Desktop','ClaudeDesktop','claude-desktop' }) {
+    throw 'Close Claude Code and quit Claude Desktop before registering.'
+}
+& $BridgeExe install
+if ($LASTEXITCODE -ne 0) { throw "Bridge registration failed with exit code $LASTEXITCODE." }
 if ($LASTEXITCODE -eq 0 -and $interactive) {
     & $BridgeExe cli add --offer
     if ($LASTEXITCODE -ne 0) { Warn "Worker setup did not finish. Run `"$BridgeExe`" cli add to try again." }

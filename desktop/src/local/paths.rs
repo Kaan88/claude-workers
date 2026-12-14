@@ -6,7 +6,7 @@ pub use workers_core::paths::{
 pub(super) fn check_migrated(paths: &LocalPaths) -> Result<(), String> {
     if let Some(old) = paths.unmigrated() {
         return Err(format!(
-            "This PC still has the bridge's settings from before version 4.0.0 in {}. Run the setup on the Bridge page first: it moves them to {}. Nothing was saved or started.",
+            "This PC still has the bridge's settings from before version 4.0.0 in {}. Manually migrate them to {} first. See docs/bridge.md. Nothing was saved or started.",
             old.display(),
             paths.settings_dir.display()
         ));

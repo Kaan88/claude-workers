@@ -150,7 +150,7 @@ pub fn install_prerequisite(item: Prerequisite) -> Result<PrerequisiteStatus, St
 }
 
 pub fn bridge_install() -> Result<String, String> {
-    let output = run_setup(&["-Bundled", "-SelectPrerequisites"])?;
+    let output = run_setup(&["-Bundled", "-SelectPrerequisites", "-RegisterOnly"])?;
     let text = String::from_utf8_lossy(&output.stdout);
     let bridge = text.lines().filter_map(SetupRecord::parse).find(|report| report.id == "bridge");
     match bridge {

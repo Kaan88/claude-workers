@@ -205,15 +205,14 @@ pub struct BridgeStatus {
     pub git_checkout: bool,
     pub claude_code: bool,
     pub claude_desktop: bool,
+    pub accounts: Result<(usize, usize), String>,
     pub prerequisites: Result<Vec<super::PrerequisiteStatus>, String>,
     pub unmigrated: Option<PathBuf>,
 }
 
 impl BridgeStatus {
     pub fn setup_label(&self) -> &'static str {
-        if self.unmigrated.is_some() {
-            "Migrate earlier installation"
-        } else if !self.installed {
+        if !self.installed {
             "Install bridge"
         } else {
             "Run bundled setup"
@@ -285,7 +284,20 @@ fn bridge_status_with(
     let code = registered_server(&paths.claude_code_config).filter(|path| path.is_file());
     let desktop = registered_server(&paths.claude_desktop_config).filter(|path| path.is_file());
     let server = code.as_ref().or(desktop.as_ref()).unwrap_or(&default);
-    let installed = server.is_file();
+    let accounts = workers_core::registration::targets(paths.home(), paths.workers.clone(), Some(paths.claude_desktop_config.clone()))
+        .map(|files| {
+            let mut total = 0;
+            let mut ready = 0;
+            for file in files {
+                if file == paths.claude_desktop_config { continue; }
+                total += 1;
+                if registered_server(&file).is_some_and(|exe| exe.is_file() && workers_core::registration::same_path(&exe, server)) {
+                    ready += 1;
+                }
+            }
+            (ready, total)
+        });
+    let installed = server.is_absolute() && server.is_file();
     let version = installed.then(|| bridge_exe_version(server)).flatten();
     let dir = server.parent().unwrap_or_else(|| Path::new("")).to_owned();
     BridgeStatus {
@@ -295,7 +307,8 @@ fn bridge_status_with(
         version,
         bundled_version: Some(BUNDLED_BRIDGE_VERSION.to_string()),
         claude_code: code.is_some(),
-        claude_desktop: desktop.is_some(),
+        claude_desktop: desktop.as_ref().is_some_and(|exe| workers_core::registration::same_path(exe, server)),
+        accounts,
         prerequisites,
         unmigrated: paths.unmigrated(),
     }
@@ -713,6 +726,12 @@ mod tests {
         assert!(status.claude_code);
         assert!(!status.claude_desktop);
         assert_eq!(status.dir, reg_dir);
+        assert_eq!(status.accounts, Ok((1, 1)));
+        let second = home.join("secondary");
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir_all(&paths.settings_dir).unwrap();
+        fs::write(&paths.workers, serde_json::json!({"claudeAccounts":[second]}).to_string()).unwrap();
+        assert_eq!(bridge_status_with(&paths, Some(bundled_exe.clone()), Ok(vec![])).accounts, Ok((1, 2)));
 
         // worker_helper_with invokes workers-bridge auth directly (never node) with profile paths.
         fs::create_dir_all(&paths.settings_dir).unwrap();

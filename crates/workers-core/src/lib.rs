@@ -9,4 +9,5 @@ pub mod jsonc;
 pub mod lock;
 pub mod paths;
 pub mod quota;
+pub mod registration;
 pub mod workers;

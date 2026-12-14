@@ -105,7 +105,7 @@ impl LocalPaths {
         path.display().to_string()
     }
 
-    /// Earlier settings that bridge setup must migrate before workers can be saved.
+    /// Earlier settings requiring manual migration before workers can be saved.
     pub fn unmigrated(&self) -> Option<PathBuf> {
         let old = self.home.join(".config/opencode-bridge");
         (!self.workers_overridden
@@ -171,7 +171,13 @@ fn is_rust_bridge_binary(path: &str) -> bool {
 }
 
 pub fn registered_server(file: &Path) -> Option<PathBuf> {
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    let (program, _) = registration(file)?;
+    Some(program)
+}
+
+fn registration(file: &Path) -> Option<(PathBuf, serde_json::Value)> {
+    let text = fs::read_to_string(file).ok()?;
+    let value = crate::registration::object(file, Some(&text)).ok()?;
     let server = &value["mcpServers"]["workers"];
     let command = server["command"].as_str()?;
     let no_args = match server.get("args") {
@@ -179,41 +185,24 @@ pub fn registered_server(file: &Path) -> Option<PathBuf> {
         Some(serde_json::Value::Array(arr)) => arr.is_empty(),
         Some(_) => false,
     };
-    if no_args && is_rust_bridge_binary(command) {
-        return Some(PathBuf::from(command));
+    if no_args
+        && Path::new(command).is_absolute()
+        && is_rust_bridge_binary(command)
+        && server.get("type").is_none_or(|t| t == "stdio")
+        && server.get("url").is_none()
+    {
+        return Some((PathBuf::from(command), server["env"].clone()));
     }
     None
 }
 
 pub fn registered_mcp_command(paths: &LocalPaths) -> Result<std::process::Command, String> {
     for path in [&paths.claude_code_config, &paths.claude_desktop_config] {
-        let Ok(bytes) = fs::read(path) else { continue };
-        let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Some((program, env)) = registration(path) else {
             continue;
         };
-        let server = &config["mcpServers"]["workers"];
-        let Some(program) = server["command"].as_str() else {
-            continue;
-        };
-        let args = match server.get("args") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(v) => {
-                let Some(arr) = v.as_array() else {
-                    continue;
-                };
-                arr.iter()
-                    .map(serde_json::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or("The bridge registration has invalid arguments.")?
-            }
-        };
-        let is_rust_bridge =
-            args.is_empty() && Path::new(program).is_absolute() && is_rust_bridge_binary(program);
-        if !is_rust_bridge {
-            continue;
-        }
         let mut command = std::process::Command::new(program);
-        for (name, value) in server["env"].as_object().into_iter().flatten() {
+        for (name, value) in env.as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
                 command.env(name, value);
             }
@@ -322,10 +311,7 @@ mod tests {
             r#"{"mcpServers":{"workers":{"command":"workers-bridge.exe","args":[]}}}"#,
         )
         .unwrap();
-        assert_eq!(
-            registered_server(&file),
-            Some(PathBuf::from("workers-bridge.exe"))
-        );
+        assert_eq!(registered_server(&file), None);
         assert!(registered_mcp_command(&paths).is_err());
     }
 

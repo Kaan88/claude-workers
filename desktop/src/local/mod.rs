@@ -1,7 +1,7 @@
 //! Blocking, UI-independent backend for the Claude Workers desktop app.
 //!
 //! Config destinations are resolved from Studio's fixed paths and launch environment.
-//! Legacy settings are read-only and the pre-4.0 migration guard defers to bridge setup.
+//! Legacy settings are read-only and pre-4.0 settings require manual migration.
 //! Saves check content revisions, serialize in-process writers, and replace flushed
 //! files atomically. Backups and staged content are private before any bytes are written.
 //!

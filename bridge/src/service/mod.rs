@@ -764,7 +764,7 @@ impl Profile {
         let old = home_path().join(".config").join("opencode-bridge");
         if old.exists() {
             format!(
-                "This installation has not been migrated to 4.0.0: its settings are still in {}, which this version does not read (it uses {}). Run the setup once (README, \"Install or update in one step\", or `node install.mjs` in the install folder); it moves the settings, the registrations and the permission rules to the new names. Then restart the Claude sessions.",
+                "Pre-4.0 settings remain in {}. Back them up and migrate them manually to {} before running workers. See docs/bridge.md, Renamed in 4.0.0.",
                 old.display(),
                 self.home.display()
             )

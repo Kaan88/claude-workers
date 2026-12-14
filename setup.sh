@@ -76,9 +76,9 @@ fi
 # 4. Register the Rust bridge and optionally add a worker.
 say "Registering $BRIDGE_BIN"
 if [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
-  "$BRIDGE_BIN" install --signin </dev/tty
+  "$BRIDGE_BIN" install </dev/tty
   "$BRIDGE_BIN" cli add --offer </dev/tty ||
     warn "Worker setup did not finish. Run \"$BRIDGE_BIN\" cli add to try again."
 else
-  "$BRIDGE_BIN" install --skip-smoke </dev/null
+  "$BRIDGE_BIN" install </dev/null
 fi

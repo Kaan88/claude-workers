@@ -9,29 +9,27 @@ use std::{
 use workers_core::{
     jsonc::{decode_jsonc, patch_jsonc},
     paths::{home_path, opencode_config_path},
+    registration::{object, same_path, source, strip_verbatim, targets},
 };
 
 const SERVER_NAME: &str = "workers";
 const DEFAULT_AGENT_MODEL: &str = "deepseek/deepseek-flash#high";
 
 const INSTALL_HELP: &str = "\
-Usage: workers-bridge install [--register-only] [--skip-smoke] [--signin] [--exe <path>]
+Usage: workers-bridge install [--register-only] [--exe <path>]
 
 Registers the Claude Workers MCP bridge in Claude Code (every configured account)
-and Claude Desktop, replacing any earlier Node.js registration while preserving
+and Claude Desktop, migrating recognized Node registrations while preserving
 existing environment variables.
 
 Options:
   --register-only  Update MCP registrations only (leave OpenCode and Claude settings untouched)
-  --skip-smoke     Skip any post-install check
-  --signin         Accepted for setup script compatibility
   --exe <path>     Register a specific workers-bridge binary instead of the running executable";
 
 const UNINSTALL_HELP: &str = "\
 Usage: workers-bridge uninstall
 
-Removes the Claude Workers MCP registration from Claude Code (every configured
-account) and Claude Desktop. Leaves workers.json and user settings intact.";
+Removes only unchanged registrations recorded by this installation. Leaves workers.json and user settings intact.";
 
 struct InstallOptions {
     register_only: bool,
@@ -53,7 +51,6 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
                 return Ok(opts);
             }
             "--register-only" => opts.register_only = true,
-            "--skip-smoke" | "--signin" => {}
             "--exe" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -165,43 +162,9 @@ impl InstallEnv {
     }
 }
 
-fn strip_verbatim(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
 fn clean_path(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     strip_verbatim(&resolved)
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    let na = strip_verbatim(a).to_string_lossy().replace('\\', "/");
-    let nb = strip_verbatim(b).to_string_lossy().replace('\\', "/");
-    let na = na.trim_end_matches('/');
-    let nb = nb.trim_end_matches('/');
-    if cfg!(windows) {
-        na.eq_ignore_ascii_case(nb)
-    } else {
-        na == nb
-    }
-}
-
-fn claude_json_of(dir: &Path, standard: &Path) -> PathBuf {
-    if same_path(dir, standard) {
-        standard.parent().unwrap_or(standard).join(".claude.json")
-    } else {
-        dir.join(".claude.json")
-    }
 }
 
 fn opencode_in_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -296,23 +259,6 @@ fn opencode_env(ctx: &InstallEnv) -> (Option<PathBuf>, BTreeMap<String, String>)
 
 use workers_core::lock::{StagedFile, WorkerFileLock};
 
-fn source(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
-    }
-}
-
-fn object(file: &Path, text: Option<&str>) -> Result<Value, String> {
-    let doc: Value = serde_json::from_str(text.unwrap_or("{}").trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("Invalid JSON in {}: {e}", file.display()))?;
-    if !doc.is_object() {
-        return Err(format!("Expected an object in {}", file.display()));
-    }
-    Ok(doc)
-}
-
 struct Edit {
     file: PathBuf,
     before: Option<String>,
@@ -387,7 +333,7 @@ impl Edit {
 }
 
 fn backup_and_replace(file: &Path, before: &str, after: &str, backup: bool) -> Result<(), String> {
-    if Edit::prepare(file, Some(before.into()), after.into())?.publish(backup)? {
+    if Edit::prepare(file, backup.then(|| before.into()), after.into())?.publish(backup)? {
         Ok(())
     } else {
         Err(format!("{} changed during setup", file.display()))
@@ -441,80 +387,6 @@ fn legacy(entry: &Value, exe: &Path) -> bool {
     })
 }
 
-fn add_path(paths: &mut Vec<PathBuf>, path: PathBuf) -> Result<(), String> {
-    if !path.is_absolute() {
-        return Err(format!("Expected absolute path: {}", path.display()));
-    }
-    if !paths.iter().any(|p| same_path(p, &path)) {
-        if paths.len() >= 1024 {
-            return Err("Too many linked Claude accounts or workers files".into());
-        }
-        paths.push(path);
-    }
-    Ok(())
-}
-
-fn discover(ctx: &InstallEnv) -> Result<Vec<PathBuf>, String> {
-    let standard = ctx.standard_claude_dir();
-    let mut targets = vec![claude_json_of(&standard, &standard)];
-    if let Some(d) = ctx.desktop_config() {
-        if d.parent()
-            .unwrap()
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
-            add_path(&mut targets, d)?;
-        }
-    }
-    let mut files = Vec::new();
-    add_path(&mut files, ctx.workers_file())?;
-    let (mut i, mut j) = (0, 0);
-    while i < targets.len() || j < files.len() {
-        while i < targets.len() {
-            let target = &targets[i];
-            i += 1;
-            let doc = object(target, source(target)?.as_deref())?;
-            if let Some(vars) = doc
-                .get("mcpServers")
-                .and_then(|m| m.get(SERVER_NAME))
-                .and_then(|s| s.get("env"))
-            {
-                let setting = |key: &str| {
-                    vars.get(key)
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                };
-                if let Some(f) = setting("WORKERS_FILE")
-                    .or_else(|| setting("WORKERS_HOME").map(|d| d.join("workers.json")))
-                {
-                    add_path(&mut files, f)?
-                }
-            }
-        }
-        while j < files.len() {
-            let file = &files[j];
-            j += 1;
-            let doc = object(file, source(file)?.as_deref())?;
-            if let Some(accounts) = doc.get("claudeAccounts") {
-                let invalid = || format!("Invalid claudeAccounts in {}", file.display());
-                for account in accounts.as_array().ok_or_else(invalid)? {
-                    let dir = Path::new(account.as_str().ok_or_else(invalid)?);
-                    if !dir.is_absolute() || (!same_path(dir, &standard) && !dir.is_dir()) {
-                        return Err(format!(
-                            "Invalid Claude account folder in {}: {}",
-                            file.display(),
-                            dir.display()
-                        ));
-                    }
-                    add_path(&mut targets, claude_json_of(dir, &standard))?;
-                }
-            }
-        }
-    }
-    Ok(targets)
-}
-
 struct Registration<'a> {
     exe: &'a Path,
     vars: &'a BTreeMap<String, String>,
@@ -533,7 +405,7 @@ fn plan(
         None => Receipt::default(),
     };
     let targets = if install.is_some() {
-        discover(ctx)?
+        targets(&ctx.home, ctx.workers_file(), ctx.desktop_config())?
     } else {
         receipt.entries.keys().cloned().collect()
     };
@@ -669,14 +541,14 @@ fn configure_claude_settings(ctx: &InstallEnv) -> Result<bool, String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
         }
-        fs::write(&settings, "{}\n")
-            .map_err(|e| format!("Could not create {}: {e}", settings.display()))?;
     }
-    let text = fs::read_to_string(&settings)
-        .map_err(|e| format!("Could not read {}: {e}", settings.display()))?;
+    let text = source(&settings)?.unwrap_or_else(|| "{}".into());
     let mut doc = decode_jsonc(&text)?;
     let before = serde_json::to_string(&doc).unwrap_or_default();
-    if !doc.get("env").is_some_and(Value::is_object) {
+    if !doc.is_object() || doc.get("env").is_some_and(|v| !v.is_object()) {
+        return Err("Invalid Claude settings or env".into());
+    }
+    if doc.get("env").is_none() {
         doc.as_object_mut()
             .expect("settings object")
             .insert("env".into(), Value::Object(Map::new()));
@@ -709,18 +581,23 @@ fn configure_opencode_agent(ctx: &InstallEnv) -> Result<bool, String> {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
         }
-        fs::write(
-            &oc_config,
-            "{ \"$schema\": \"https://opencode.ai/config.json\" }\n",
-        )
-        .map_err(|e| format!("Could not create {}: {e}", oc_config.display()))?;
     }
-    let text = fs::read_to_string(&oc_config)
-        .map_err(|e| format!("Could not read {}: {e}", oc_config.display()))?;
+    let text = source(&oc_config)?
+        .unwrap_or_else(|| r#"{"$schema":"https://opencode.ai/config.json"}"#.into());
     let mut doc = decode_jsonc(&text)?;
     let before = serde_json::to_string(&doc).unwrap_or_default();
 
-    let root = doc.as_object_mut().expect("opencode config object");
+    if doc
+        .get("agent")
+        .and_then(|a| a.get("deepseek-flash"))
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let root = doc.as_object_mut().ok_or("Invalid OpenCode config")?;
+    if root.get("agents").is_some_and(|a| !a.is_object()) {
+        return Err("Invalid OpenCode agents".into());
+    }
     if !root.get("agents").is_some_and(Value::is_object) {
         root.insert("agents".into(), Value::Object(Map::new()));
     }
@@ -729,24 +606,12 @@ fn configure_opencode_agent(ctx: &InstallEnv) -> Result<bool, String> {
         .and_then(Value::as_object_mut)
         .expect("agents object");
 
-    let mut agent = agents
-        .get("deepseek-flash")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    agent.shift_remove("permissions");
-    let mode = agent
-        .get("mode")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("subagent")
-        .to_string();
-    let model = agent
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_AGENT_MODEL)
-        .to_string();
+    if agents.contains_key("deepseek-flash") {
+        return Ok(false);
+    }
+    let mut agent = Map::new();
+    let mode = "subagent".to_owned();
+    let model = DEFAULT_AGENT_MODEL.to_owned();
     agent.insert(
         "description".into(),
         Value::String(
@@ -804,6 +669,14 @@ fn execute_install(ctx: &InstallEnv, opts: &InstallOptions) -> Result<(), String
         }
     };
 
+    // Creating the receipt directory must not mask an unmigrated settings folder.
+    if ctx.workers_home.is_none()
+        && ctx.workers_file.is_none()
+        && !ctx.settings_dir().exists()
+        && ctx.home.join(".config/opencode-bridge").is_dir()
+    {
+        return Err("Pre-4.0 settings found. Back up and migrate them manually before registration (docs/bridge.md, Renamed in 4.0.0).".into());
+    }
     let (opencode, server_env) = opencode_env(ctx);
     match opencode {
         Some(ref p) => println!("ok    OpenCode: {}", p.display()),

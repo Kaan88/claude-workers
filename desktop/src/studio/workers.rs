@@ -283,7 +283,7 @@ impl App {
         }
         if let Some(path) = &self.studio.unmigrated {
             v.notice(
-                &format!("Run bridge setup to migrate the old settings folder at {}.", path.display()),
+                &format!("Manually migrate the old settings folder at {}. See docs/bridge.md.", path.display()),
                 Level::Warn,
                 Some(("Open Bridge", Action::OpenBridge)),
             );
