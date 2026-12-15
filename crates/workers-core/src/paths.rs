@@ -220,9 +220,8 @@ mod tests {
     fn only_current_bridge_registration_is_found_and_code_has_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(".claude.json");
-        let desktop_dir = dir.path().join("Claude");
-        fs::create_dir_all(&desktop_dir).unwrap();
-        let desktop_file = desktop_dir.join("claude_desktop_config.json");
+        let desktop_file = LocalPaths::for_home(dir.path(), dir.path()).claude_desktop_config;
+        fs::create_dir_all(desktop_file.parent().unwrap()).unwrap();
         fs::write(
             &file,
             r#"{"mcpServers":{"opencode":{"args":["C:/old/server.mjs"]},"workers":{"command":"node","args":["C:/new/server.mjs"]}}}"#,

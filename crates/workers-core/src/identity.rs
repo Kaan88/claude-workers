@@ -231,8 +231,92 @@ pub fn ancestors(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn ancestors(_pid: u32) -> Vec<u32> {
-    Vec::new()
+pub fn ancestors(pid: u32) -> Vec<u32> {
+    let Some(table) = ps_table() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = pid;
+    while out.len() < 64 {
+        let Some(child) = table.iter().find(|e| e.pid == cur) else {
+            break;
+        };
+        let Some(parent) = table.iter().find(|e| e.pid == child.ppid) else {
+            break;
+        };
+        if parent.pid == 0
+            || parent.pid == cur
+            || out.contains(&parent.pid)
+            || parent.start > child.start
+        {
+            break;
+        }
+        out.push(parent.pid);
+        cur = parent.pid;
+    }
+    out
+}
+
+/// One line of `ps -axo pid=,ppid=,stat=,lstart=` (macOS and the BSDs).
+#[cfg(any(test, not(any(windows, target_os = "linux"))))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PsEntry {
+    pid: u32,
+    ppid: u32,
+    /// Sorts by time: year, month, day, then "HH:MM:SS".
+    start: (u32, usize, u32, String),
+    /// The `lstart` text itself, as `process_birth` returns it.
+    birth: String,
+}
+
+#[cfg(any(test, not(any(windows, target_os = "linux"))))]
+fn parse_ps_line(line: &str) -> Option<PsEntry> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut rest = line.trim();
+    let mut next = || {
+        let end = rest.find(char::is_whitespace)?;
+        let field = &rest[..end];
+        rest = rest[end..].trim_start();
+        Some(field)
+    };
+    let pid = next()?.parse().ok()?;
+    let ppid = next()?.parse().ok()?;
+    if next()?.starts_with('Z') {
+        return None;
+    }
+    let birth = rest;
+    let date: Vec<&str> = birth.split_ascii_whitespace().collect();
+    let [_, month, day, time, year] = date[..] else {
+        return None;
+    };
+    Some(PsEntry {
+        pid,
+        ppid,
+        start: (
+            year.parse().ok()?,
+            MONTHS.iter().position(|m| *m == month)?,
+            day.parse().ok()?,
+            time.into(),
+        ),
+        birth: birth.into(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn ps_table() -> Option<Vec<PsEntry>> {
+    let output = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-axo", "pid=,ppid=,stat=,lstart="])
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_ps_line)
+            .collect()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,8 +580,38 @@ pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<Proces
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn process_descendants(_root_pid: u32, _root_birth: &str) -> Option<Vec<ProcessRecord>> {
-    None
+pub fn process_descendants(root_pid: u32, root_birth: &str) -> Option<Vec<ProcessRecord>> {
+    if root_pid == 0 || root_birth.is_empty() {
+        return None;
+    }
+    let table = ps_table()?;
+    let root = table.iter().find(|e| e.pid == root_pid)?;
+    if !same_birth(&root.birth, root_birth) {
+        return None;
+    }
+    let mut tree = vec![root];
+    let mut idx = 0;
+    while idx < tree.len() {
+        let parent = tree[idx];
+        idx += 1;
+        for entry in &table {
+            if entry.ppid == parent.pid
+                && entry.start >= parent.start
+                && !tree.iter().any(|e| e.pid == entry.pid)
+            {
+                tree.push(entry);
+            }
+        }
+    }
+    Some(
+        tree.into_iter()
+            .skip(1)
+            .map(|e| ProcessRecord {
+                pid: e.pid,
+                birth: e.birth.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// Terminates `(root_pid, root_birth)` and its verified descendants.
@@ -631,30 +745,43 @@ pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
     root_killed
 }
 
+/// Terminates `(root_pid, root_birth)`, the process group it leads, and its verified descendants.
+/// Returns `false` if the root cannot be verified or could not be signalled while still alive.
 #[cfg(not(windows))]
 pub fn kill_verified_tree(root_pid: u32, root_birth: &str) -> bool {
-    use std::process::{Command, Stdio};
     if root_pid == 0 || root_birth.is_empty() || root_pid == std::process::id() {
         return false;
     }
+    let Ok(root) = i32::try_from(root_pid) else {
+        return false;
+    };
+    // Taken before the root dies: its children are re-parented when it does.
+    let descendants = process_descendants(root_pid, root_birth).unwrap_or_default();
     if !matches!(matches(root_pid, root_birth), Ok(true)) {
         return false;
     }
-    let group = Command::new("kill")
-        .args(["-9", &format!("-{root_pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !group.is_ok_and(|s| s.success()) {
-        let _ = Command::new("kill")
-            .args(["-9", &root_pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    // SAFETY: getpgid and kill take plain integers. A negative pid names the group `root` leads, and
+    // the calling process is never in it unless it was started by `root`.
+    let root_killed = unsafe {
+        let target = if libc::getpgid(root) == root {
+            -root
+        } else {
+            root
+        };
+        libc::kill(target, libc::SIGKILL) == 0
+    };
+    for rec in descendants {
+        let Ok(pid) = i32::try_from(rec.pid) else {
+            continue;
+        };
+        if rec.pid != std::process::id() && matches!(matches(rec.pid, &rec.birth), Ok(true)) {
+            // SAFETY: as above.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
-    true
+    root_killed || matches!(matches(root_pid, root_birth), Ok(false))
 }
 
 /// Windows Job Object attached to a locally spawned worker child.
@@ -1128,6 +1255,72 @@ mod tests {
     }
 
     #[test]
+    fn ps_lines_parse_and_sort_by_start_time() {
+        let early = parse_ps_line("  501     1 Ss   Mon Dec  7 09:05:01 2026    ").unwrap();
+        let late = parse_ps_line("  777   501 S+   Tue Dec 15 08:00:00 2026").unwrap();
+        assert_eq!((early.pid, early.ppid), (501, 1));
+        assert_eq!(early.birth, "Mon Dec  7 09:05:01 2026");
+        assert_eq!(late.ppid, 501);
+        assert!(early.start < late.start);
+        assert_eq!(parse_ps_line("778 501 Z+ Tue Dec 15 08:00:00 2026"), None);
+        assert_eq!(parse_ps_line("not a process line"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestors_start_with_the_parent() {
+        assert_eq!(
+            ancestors(std::process::id()).first(),
+            Some(&std::os::unix::process::parent_id())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_verified_tree_refuses_wrong_birth_and_kills_descendants() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        // Once inside the test's own process group, once leading its own.
+        for leader in [false, true] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 60 & echo $!; wait"])
+                .stdout(Stdio::piped());
+            if leader {
+                cmd.process_group(0);
+            }
+            let mut root = cmd.spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(root.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let kid: u32 = line.trim().parse().unwrap();
+            let birth = process_birth(root.id()).unwrap().unwrap();
+            let kid_birth = process_birth(kid).unwrap().unwrap();
+            assert_eq!(
+                process_descendants(root.id(), &birth),
+                Some(vec![ProcessRecord {
+                    pid: kid,
+                    birth: kid_birth.clone()
+                }])
+            );
+            assert!(!kill_verified_tree(root.id(), "different-birth"));
+            assert!(root.try_wait().unwrap().is_none());
+            assert!(kill_verified_tree(root.id(), &birth));
+            root.wait().unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while matches(kid, &kid_birth).unwrap_or(true) {
+                assert!(
+                    Instant::now() < end,
+                    "descendant survived, leader: {leader}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
     fn same_birth_matches_approximate_ticks() {
         assert!(same_birth("639313328597334684", "~639313328597334680"));
         assert!(same_birth("~10", "19"));
@@ -1139,6 +1332,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn check_match_system_pid_is_unknown_and_matches_errors() {
+        if process_birth(4).is_ok() {
+            return; // an elevated account, as on CI runners, can read the System process
+        }
         assert_eq!(check_match(4, "1"), ProcessMatch::Unknown);
         assert!(matches(4, "1").is_err());
     }
