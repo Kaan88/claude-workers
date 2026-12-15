@@ -1184,6 +1184,8 @@ pub async fn run_codex(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    #[cfg(unix)]
+    cmd.process_group(0); // so that cancelling reaches everything it started
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {

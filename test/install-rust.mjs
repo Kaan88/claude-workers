@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-const root = mkdtempSync(join(tmpdir(), "workers-install-rust-"));
+// The bridge writes resolved paths; the temp folder can be a link (macOS) or a short name (Windows runners).
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "workers-install-rust-")));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 const rustBinName = process.platform === "win32" ? "workers-bridge.exe" : "workers-bridge";
 
 function resolveBridgeBin() {
-  if (process.env.WORKERS_BRIDGE_BIN) return process.env.WORKERS_BRIDGE_BIN;
+  if (process.env.WORKERS_BRIDGE_BIN) return resolve(process.env.WORKERS_BRIDGE_BIN);
   const localCandidates = [
     join(repoRoot, "bridge", "target", "release", rustBinName),
     join(repoRoot, "bridge", "target", "debug", rustBinName),

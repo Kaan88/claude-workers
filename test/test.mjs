@@ -8,7 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ancestors, birth, processDescendants } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const serverFile = join(here, "..", "server.mjs");
 const bridgeBin = process.env.WORKERS_BRIDGE_BIN || "";
-const root = mkdtempSync(join(tmpdir(), "bridge-test-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "bridge-test-"))); // macOS: /var is a link
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
 let passed = 0;

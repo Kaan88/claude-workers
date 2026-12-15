@@ -3225,6 +3225,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn unknown_identity_fails_closed_in_admission_readers_and_acquire() {
+        if process_birth(4).is_ok() {
+            return; // an elevated account, as on CI runners, can read the System process
+        }
         let dir = tempfile::tempdir().unwrap();
         let profile = test_profile(dir.path());
         fs::create_dir_all(&profile.admission).unwrap();

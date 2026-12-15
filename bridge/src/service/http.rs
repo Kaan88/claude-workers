@@ -196,6 +196,27 @@ pub async fn http_request_on_stream(
         .map_err(|_| "Worker OpenCode API request timed out.".to_string())?
 }
 
+/// Checks that `pid` holds the server end of our connection from `local_port`. Linux and macOS show
+/// a connection as the server's only once it has accepted it, which can be just after our connect
+/// returns, so ask again there for up to a second.
+async fn owns_connection(
+    pid: u32,
+    port: u16,
+    local_port: u16,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let end = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+    loop {
+        if owns_port(pid, port, Some(local_port)) {
+            return true;
+        }
+        if cfg!(windows) || tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Socket-pinned HTTP Basic auth request to a verified worker OpenCode service.
 /// Connects first, verifies OS socket ownership + process birth on the EXACT connected socket,
 /// and only then sends the `Authorization: Basic` header.
@@ -230,7 +251,7 @@ pub async fn service_api(
 
     // Authenticate on this exact connection. Checking a listener then opening
     // a second socket would let a port rebound race inherit its Basic header.
-    if !owns_port(svc.pid, port, Some(local_port))
+    if !owns_connection(svc.pid, port, local_port, deadline).await
         || check_match(svc.pid, &svc.birth) != ProcessMatch::Alive
     {
         return Err("Worker service listener could not be verified.".into());
@@ -297,7 +318,7 @@ pub async fn direct_http_json(
         .local_addr()
         .map_err(|_| "OpenCode service listener could not be verified.")?
         .port();
-    if !owns_port(svc.pid, port, Some(local_port))
+    if !owns_connection(svc.pid, port, local_port, deadline).await
         || check_match(svc.pid, &svc.birth) != ProcessMatch::Alive
     {
         return Err("OpenCode service listener could not be verified.".into());

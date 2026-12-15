@@ -481,6 +481,7 @@ name = "workers-core"
 version = "0.1.0"
 dependencies = [
  "jsonc-parser",
+ "libc",
  "serde",
  "serde_json",
  "windows-sys",
