@@ -1,6 +1,6 @@
 name: bridge-platforms
 
-# Checks that the Rust bridge and workers-core build cleanly on Linux, macOS and Windows.
+# Lints and tests the Rust bridge and workers-core on Linux, macOS and Windows.
 # Started by hand only (Actions tab, "Run workflow"), like the gateway workflow, so it uses no
 # runner time unless asked. Releases ship Windows only; macOS and Linux build from source (setup.sh).
 on:
@@ -37,3 +37,49 @@ jobs:
       - name: bridge
         working-directory: bridge
         run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      WORKERS_BRIDGE_BIN: ${{ github.workspace }}/bridge/target/release/workers-bridge${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4 # the fake worker CLIs in the tests are Node scripts
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            bridge
+            crates/workers-core
+      - name: Build
+        id: build
+        working-directory: bridge
+        run: cargo build --release --locked
+      # Each suite runs even when an earlier one failed, so one run shows every failure.
+      - name: workers-core
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: crates/workers-core
+        run: cargo test --no-fail-fast
+      - name: bridge
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: bridge
+        run: cargo test --locked --no-fail-fast
+      - name: Outside-in suite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node test/test.mjs
+      - name: CLI
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node test/workers-cli.mjs
+      - name: Streams
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node test/rust-streams.mjs
+      - name: Installer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node test/install-rust.mjs
