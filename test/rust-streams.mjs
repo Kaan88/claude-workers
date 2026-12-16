@@ -76,7 +76,8 @@ async function fake() {
       out({event:"result",result:{
         status:mixed?"ERROR":denied && mode==="refusal-waiting"?"WAITING":
           denied && mode==="refusal-running"?"RUNNING":"SUCCESS",
-        response:denied?"PRELIM":mode==="refusal-empty"?"":"continued",
+        // A refusal repeated with an answer is taken as final, so these repeats carry none.
+        response:denied?(mode.startsWith("refusal-repeat")?"":"PRELIM"):mode==="refusal-empty"?"":"continued",
         ...(denied?{denied_actions:[{display_name:"git push"}]}:{}),
         ...(mixed?{error:{message:"model backend failed"}}:{})
       }});
