@@ -153,6 +153,7 @@ async function main(args) {
   let repeatDeny = false;
   let denyName = "git push";
   let slowFirst = false;
+  let staleDeny = false;
 
   emit("init", { cwd: process.cwd(), model: option("--model"), permission_mode: option("--mode") || "request-review" });
 
@@ -206,6 +207,28 @@ async function main(args) {
         response: "",
         denied_actions: [{ action: "command", display_name: denyName }],
         usage: { total_tokens: 100, thinking_tokens: 10 },
+      });
+      continue;
+    }
+    if (text.includes("FAKE:stale-deny")) {
+      staleDeny = true;
+    }
+    if (staleDeny && turn === 1) {
+      emit("result", {
+        status: "SUCCESS",
+        response: "",
+        denied_actions: [{ action: "command", display_name: "Bash" }],
+        usage: { total_tokens: 100, thinking_tokens: 10 },
+      });
+      continue;
+    }
+    if (staleDeny) {
+      // Real Antigravity lists the conversation's earlier refusals on every later result.
+      emit("result", {
+        status: "SUCCESS",
+        response: "FULL REPORT",
+        denied_actions: [{ action: "command", display_name: "Bash" }],
+        usage: { total_tokens: turn * 100, thinking_tokens: turn * 10 },
       });
       continue;
     }
@@ -421,6 +444,45 @@ fn agy_edit_job_resumes_after_refusal_and_stops_after_four() {
                 })
         }),
         "expected read-only continuation text"
+    );
+
+    // 3b. Antigravity repeats an answered refusal on the final report: the report is the reply.
+    let job_stale = client.run_job(json!({
+        "prompt": "FAKE:stale-deny",
+        "worker": "agy"
+    }));
+    let (reply_stale, err_stale) = client.call_tool("result", json!({ "job": job_stale }));
+    assert!(
+        !err_stale,
+        "expected the report after a repeated refusal: {reply_stale}"
+    );
+    assert!(
+        reply_stale.contains("FULL REPORT"),
+        "expected the report: {reply_stale}"
+    );
+    assert!(
+        reply_stale.contains("Refused commands: Bash"),
+        "expected refused commands line: {reply_stale}"
+    );
+    let log_stale = read_agy_log(&fake_dir);
+    let stale_session = log_stale
+        .iter()
+        .find(|row| {
+            row["frame"]["message"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("FAKE:stale-deny"))
+        })
+        .map(|row| row["session"].clone())
+        .expect("stale job in the fake's log");
+    let stale_turns: Vec<&str> = log_stale
+        .iter()
+        .filter(|row| row["session"] == stale_session)
+        .filter_map(|row| row["frame"]["message"]["content"].as_str())
+        .collect();
+    assert_eq!(
+        stale_turns.len(),
+        2,
+        "expected one continuation only: {stale_turns:?}"
     );
 
     // 4. Genuine non-SUCCESS status without denied_actions still fails without resuming.

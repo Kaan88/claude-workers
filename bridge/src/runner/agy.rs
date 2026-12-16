@@ -365,6 +365,16 @@ fn agy_denied_names(denied: &[&Value]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `display_parts` names a refusal not yet in `refused`.
+fn is_new_refusal(refused: &[String], display_parts: &[String]) -> bool {
+    if display_parts.is_empty() {
+        return !refused.iter().any(|r| r == "a tool");
+    }
+    display_parts
+        .iter()
+        .any(|name| !refused.iter().any(|r| r == name))
+}
+
 fn record_refused(refused: &mut Vec<String>, display_parts: &[String]) {
     if display_parts.is_empty() {
         if !refused.iter().any(|r| r == "a tool") {
@@ -1124,6 +1134,13 @@ pub async fn run_agy(
                                     }
 
                                     let display_parts = agy_denied_names(&denied);
+                                    // Antigravity lists a conversation's earlier refusals again on
+                                    // every later result. A refusal already answered, on a result
+                                    // that carries an answer, is the final report: keep it.
+                                    let needs_continuation = !denied.is_empty()
+                                        && (intermediate
+                                            || answer.is_empty()
+                                            || is_new_refusal(&acc.refused, &display_parts));
                                     if !denied.is_empty() {
                                         record_refused(&mut acc.refused, &display_parts);
                                     }
@@ -1144,7 +1161,7 @@ pub async fn run_agy(
                                         acc.errors.push(detail);
                                         break Some(("failed", "Antigravity reported an error".into()));
                                     }
-                                    if !denied.is_empty() {
+                                    if needs_continuation {
                                         if resumes_count >= 3 {
                                             break Some(("failed", "Antigravity stopped on refused commands.".into()));
                                         }
@@ -1619,6 +1636,22 @@ mod tests {
     fn clean_agy_strips_powershell_drive_noise() {
         let noisy = "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.\r\nPONG";
         assert_eq!(clean_agy(noisy), "PONG");
+    }
+
+    #[test]
+    fn only_unseen_refusals_are_new() {
+        let mut refused = Vec::new();
+        assert!(is_new_refusal(&refused, &["Bash".into()]));
+        assert!(is_new_refusal(&refused, &[]));
+        record_refused(&mut refused, &["Bash".into()]);
+        assert!(!is_new_refusal(&refused, &["Bash".into()]));
+        assert!(is_new_refusal(
+            &refused,
+            &["Bash".into(), "git push".into()]
+        ));
+        assert!(is_new_refusal(&refused, &[]));
+        record_refused(&mut refused, &[]);
+        assert!(!is_new_refusal(&refused, &[]));
     }
 
     #[test]
