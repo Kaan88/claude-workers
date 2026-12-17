@@ -31,6 +31,21 @@ for (const name of ["opencode", "codex", "agy"]) {
 }
 const execute = promisify(execFile);
 
+test("Switch can identify the pinned CLI reader in the built bridge without launching it", async () => {
+  const id = readFileSync(new URL("../bridge/claude-cli-reader.txt", import.meta.url), "utf8").trim();
+  assert.match(id, /^[a-f0-9]{64}$/);
+  const marker = `workers-cli-v1:${id}:end`;
+  const image = readFileSync(bridgeBin);
+  const prefix = Buffer.from("workers-cli-v1:");
+  let hits = 0;
+  for (let i = image.indexOf(prefix); i !== -1; i = image.indexOf(prefix, i + 1)) {
+    assert.equal(image.toString("utf8", i, i + marker.length), marker);
+    hits++;
+  }
+  assert.ok(hits > 0);
+  assert.equal((await execute(bridgeBin, ["--claude-cli-reader"], {env: profile().env})).stdout.trim(), marker);
+});
+
 function profile() {
   const home = mkdtempSync(join(root, "home-"));
   const file = join(home, "workers.json");
