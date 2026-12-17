@@ -7,6 +7,8 @@ API, which doesn't count against your Claude usage limits), Claude Code itself i
 OpenAI's Codex CLI (on your ChatGPT plan, with image generation), or Google's Antigravity CLI (on your Antigravity plan).
 Claude plans and reviews; the workers do the hands-on work.
 
+The legacy Node.js bridge (`server.mjs`) has been retired. Use `workers-bridge` for new installations and upgrades.
+
 ## What does what
 
 | Piece | What it is |
@@ -565,14 +567,18 @@ The Rust installer handles the usual 0.5.x registration change. It does not move
 
 ## Tests
 
-For Rust stream and registration coverage run `node --test test/rust-streams.mjs test/install-rust.mjs` against a release build. Node is a development test dependency. The following suites cover the historical reference implementation.
+Run `cargo test --locked --manifest-path bridge/Cargo.toml` for Rust tests, including the frozen protocol and configuration fixtures in `bridge/tests/fixtures`. The interoperability tests run two Rust processes against shared state.
 
-`node test/test.mjs` (no dependencies, about five minutes; it also runs `test/coordination.mjs` and `test/migrate.mjs`, the migration against homes made for the test). It checks the rules on their own (queue places, idle
-limits, the stats line) and then drives the server over MCP stdio against `test/fake-opencode.mjs`, a stand-in
-for the `opencode` and `codex` executables, so no model is called. Run it on a machine that is not busy: several
-tests time the start of the worker service.
+Build the release binary, set `WORKERS_BRIDGE_BIN` to its absolute path, then run:
 
-Run `node --test test/workers-cli.mjs` for terminal configuration and test-job coverage with fake runtimes.
+```sh
+node test/test.mjs
+node test/workers-cli.mjs
+node test/rust-streams.mjs
+node test/install-rust.mjs
+```
+
+Node.js 24 runs the test harness and fake worker CLIs. The installed bridge runs without Node.js. Several tests time service startup; use an unloaded machine.
 
 ## The working-mode prompt
 

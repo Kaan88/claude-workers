@@ -1,26 +1,41 @@
-// Tests for the bridge. Run: node test/test.mjs
-// Part 1 checks the rules that need no process (queue places, idle limits, the result line).
-// Part 2 drives the real server over MCP stdio against test/fake-opencode.mjs, so no model is called.
-import assert from "node:assert/strict";
-import { antigravityQuota, tightestQuota } from "../quota.mjs";
+// Drive the Rust MCP server against fake worker CLIs. Set WORKERS_BRIDGE_BIN to the release executable.
 import { commandPermission } from "./fake-agy.mjs";
+import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { ancestors, birth, processDescendants } from "../process-identity.mjs";
+import { birth } from "./birth.mjs";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const serverFile = join(here, "..", "server.mjs");
-const bridgeBin = process.env.WORKERS_BRIDGE_BIN || "";
+const bridgeBin = process.env.WORKERS_BRIDGE_BIN;
+assert.ok(bridgeBin && existsSync(bridgeBin), "Set WORKERS_BRIDGE_BIN to the Rust bridge executable");
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "bridge-test-"))); // macOS: /var is a link
+const scratchId = statSync(root, { bigint: true });
+function removeScratch() {
+  const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+  if (!current) return;
+  if (!current.isDirectory() || current.dev !== scratchId.dev || current.ino !== scratchId.ino || realpathSync.native(root) !== root) {
+    throw Error(`Test directory changed; refusing cleanup: ${root}`);
+  }
+  rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+}
+// Also cover an exception during setup or a premature exit between tests.
+function onExit() {
+  try {
+    removeScratch();
+  } catch (e) {
+    console.error(`Bridge test cleanup failed: ${root}`, e);
+    process.exitCode ||= 1;
+  }
+}
+process.once("exit", onExit);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
 let passed = 0;
-let skipped = 0;
 async function test(name, fn) {
   const t = Date.now();
   try {
@@ -31,14 +46,6 @@ async function test(name, fn) {
     failed++;
     console.log(`FAIL ${name}\n     ${String(e.stack || e).split("\n").join("\n     ")}`);
   }
-}
-async function nodeTest(name, fn) {
-  if (bridgeBin) {
-    skipped++;
-    console.log(`skip ${name} — skipped (Node only)`);
-    return;
-  }
-  return test(name, fn);
 }
 const alive = (pid) => {
   try {
@@ -56,7 +63,7 @@ async function until(what, fn, ms = 15000) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-// ---------- part 1: the rules ----------
+// Isolate the test profiles.
 
 process.env.WORKERS_NO_MAIN = "1";
 process.env.WORKERS_STATE_DIR = join(root, "unit-state");
@@ -68,168 +75,29 @@ delete process.env.WORKERS_OPENCODE_CONFIG_DIR;
 // the tests may themselves run inside a worker's job: their servers are not that worker's
 delete process.env.WORKERS_INSIDE_WORKER;
 delete process.env.WORKERS_ALLOW_NESTED;
-const bridge = bridgeBin ? null : await import(pathToFileURL(serverFile).href);
 
 const permissionCases = JSON.parse(readFileSync(join(here, "agent-permission-fixtures.json"), "utf8"));
-await nodeTest("desktop and bridge share agent admission and read-only worker fixtures", () => {
-  for (const item of permissionCases) {
-    assert.equal(bridge.guardedAgent(item.agent), item.guarded, item.name);
-    assert.equal(bridge.workerDeclinesEdits(item.worker, true), item.declinesEditJob, item.name);
-    assert.equal(bridge.workerDeclinesEdits(item.worker, false), false, item.name);
-  }
-});
-
-await nodeTest("a queue place is free when its heartbeat stopped, its server died or its job ended", () => {
-  const live = { ageMs: 1000, ownerAlive: true, jobStatus: "running" };
-  assert.equal(bridge.slotIsStale(live), false);
-  assert.equal(bridge.slotIsStale({ ...live, jobStatus: "queued" }), false);
-  assert.equal(bridge.slotIsStale({ ...live, jobStatus: "" }), false, "a job with no state file yet keeps its place");
-  assert.equal(bridge.slotIsStale({ ...live, ageMs: 31000 }), true, "no heartbeat for 30 s");
-  assert.equal(bridge.slotIsStale({ ...live, ownerAlive: false }), true);
-  for (const status of ["done", "failed", "timeout", "cancelled", "lost"]) assert.equal(bridge.slotIsStale({ ...live, jobStatus: status }), true, `${status} never holds a place`);
-});
-
-await nodeTest("the idle limit is the longer one only while a tool call is in flight", () => {
-  const limits = { idleMs: 1200e3, toolIdleMs: 2700e3 };
-  const flight = { label: 'shell "cargo build"', since: 0 };
-  assert.deepEqual(bridge.idleVerdict({ ...limits, quietMs: 1199e3, flight: null }), { limitMs: 1200e3, expired: false });
-  assert.deepEqual(bridge.idleVerdict({ ...limits, quietMs: 1201e3, flight: null }), { limitMs: 1200e3, expired: true });
-  assert.deepEqual(bridge.idleVerdict({ ...limits, quietMs: 1201e3, flight }), { limitMs: 2700e3, expired: false });
-  assert.deepEqual(bridge.idleVerdict({ ...limits, quietMs: 2701e3, flight }), { limitMs: 2700e3, expired: true });
-  assert.equal(bridge.idleVerdict({ idleMs: 3000e3, toolIdleMs: 2700e3, quietMs: 2800e3, flight }).expired, false, "never shorter than the plain limit");
-});
-
-await nodeTest("the timeout reason names the tool in flight and for how long", () => {
-  assert.equal(bridge.idleReason({ limitMs: 1200e3, flight: null }), "no output for 1200s, no tool call in flight");
-  assert.equal(
-    bridge.idleReason({ limitMs: 2700e3, flight: { label: 'shell "cargo build"', since: 1000 }, now: 2711e3 }),
-    'no output for 2700s while tool shell "cargo build" was in flight for 2710s',
-  );
-  assert.match(bridge.idleReason({ limitMs: 2700e3, flight: { unknown: true, label: "x", since: 0 } }), /open step \(OpenCode could not say which tool/);
-});
-
-await nodeTest("background work a turn left running is read from both runtimes' events and keeps its start time", () => {
-  const build = "export CARGO_TARGET_DIR=E:/t CARGO_BUILD_JOBS=2\ncargo clippy --workspace --all-targets";
-  const oc = bridge.backgroundUpdate({ type: "background_wait", jobs: [{ id: "sh_1", kind: "shell", title: build }, { id: "sh_2", kind: "shell", title: "cargo test" }] }, null, 5000);
-  assert.deepEqual(oc, { label: 'background shell "export CARGO_TARGET_DIR=E:/t CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-t" and 1 more', since: 5000, background: true, count: 2 });
-  const cc = { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash", description: "cargo build" }] };
-  assert.deepEqual(bridge.backgroundUpdate(cc, oc, 9000), { label: 'background shell "cargo build"', since: 5000, background: true, count: 1 }, "a change of the list keeps when the work began");
-  assert.equal(bridge.backgroundUpdate({ ...cc, tasks: [] }, oc), null, "an empty list: nothing left in the background");
-  assert.equal(bridge.backgroundUpdate({ type: "background_wait", jobs: [] }, oc), null);
-  assert.equal(bridge.backgroundUpdate({ type: "step_finish" }, oc), undefined, "other events change nothing");
-  assert.equal(bridge.backgroundUpdate({ type: "system", subtype: "init" }, oc), undefined);
-  assert.equal(bridge.backgroundUpdate({ type: "background_wait", jobs: "x" }, oc), undefined);
-  assert.equal(bridge.backgroundUpdate({ type: "background_wait", jobs: [{ kind: "subagent" }] }, null, 1).label, "background subagent");
-  // it counts as a flight: the longer limit applies, and the reason says what was still running
-  assert.equal(bridge.idleVerdict({ idleMs: 1200e3, toolIdleMs: 2700e3, quietMs: 1300e3, flight: oc }).expired, false);
-  assert.equal(
-    bridge.idleReason({ limitMs: 2700e3, flight: { label: 'background shell "cargo build"', since: 1000, background: true }, now: 2711e3 }),
-    'no output for 2700s while background shell "cargo build" had been running for 2710s',
-  );
-});
-
-await nodeTest("a Claude Code worker on an edit job is told how to run a long command", () => {
-  assert.match(bridge.CLAUDE_LONG_COMMANDS, /run_in_background and a timeout long enough/);
-  assert.match(bridge.CLAUDE_LONG_COMMANDS, /Do not poll it with sleep/);
-});
-
-await nodeTest("a tool is labelled with its name and the first 80 characters of its command", () => {
-  assert.equal(bridge.toolLabel("shell", { command: "cargo   build\n --release" }), 'shell "cargo build --release"');
-  assert.equal(bridge.toolLabel("shell", { command: "x".repeat(200) }), `shell "${"x".repeat(80)}"`);
-  assert.equal(bridge.toolLabel("read", { path: "a/b.rs" }), 'read "a/b.rs"');
-  assert.equal(bridge.toolLabel("ctx_reduce", {}), "ctx_reduce");
-  assert.equal(bridge.toolLabel("task", undefined), "task");
-});
-
-await nodeTest("a running tool call is found in a session's newest messages", () => {
-  const tool = (status, name = "shell") => ({ type: "tool", id: "t", name, state: { status, input: { command: "cargo test" } }, time: { created: 5e12, ran: 6e12 } });
-  assert.equal(bridge.findRunningTool([{ type: "assistant", content: [{ type: "text", text: "hi" }, tool("completed")] }]), null);
-  assert.equal(bridge.findRunningTool([{ type: "assistant", content: [tool("streaming")] }]), null, "input still being written is the model's turn");
-  assert.deepEqual(bridge.findRunningTool([{ type: "assistant", content: [tool("completed", "read"), tool("running")] }]), { label: 'shell "cargo test"', since: 6e12 });
-  assert.equal(bridge.findRunningTool([{ content: [{ ...tool("running"), time: {} }] }], 42).since, 42);
-  assert.equal(bridge.findRunningTool(null), null);
-  assert.equal(bridge.findRunningTool("nonsense"), null);
-});
-
-await nodeTest("the result line gives tool calls, total time, peak idle and the last tool", () => {
-  assert.equal(bridge.statsLine({ tools: 14, totalMs: 512400, peakIdleMs: 203000, lastTool: "shell" }), "14 tool calls · total 512s · peak idle 203s · last tool shell");
-  assert.equal(bridge.statsLine({ tools: 1, totalMs: 900, peakIdleMs: 0, lastTool: "" }), "1 tool call · total 1s · peak idle 0s · last tool (none)");
-});
-
-await nodeTest("the resume note says whether the session can be continued", () => {
-  assert.match(bridge.resumeNote({ session: "ses_1", interrupted: true, busy: false }), /idle \(its run was interrupted\); it can be continued right away/);
-  assert.match(bridge.resumeNote({ session: "ses_1", interrupted: false, busy: true }), /STILL BUSY.*list.*cancel/);
-  assert.match(bridge.resumeNote({ session: "ses_1", interrupted: null, busy: null }), /could not be asked.*wait a minute/);
-  assert.match(bridge.resumeNote({ claude: true, session: "0b7e0000-0000-4000-8000-000000000000" }), /process tree was killed.*right away/);
-  assert.match(bridge.resumeNote({ session: "" }), /no session was created/);
-});
-
-await nodeTest("a queued job's line gives its place among those waiting for the same pool", () => {
-  const q = (id, started, waitPool) => ({ id, status: "queued", owner: process.pid, model: "fake/model", started, waitPool });
-  const queued = [q("job_a_1", 1000, "all"), q("job_b_1", 2000, "local-x"), q("job_a_2", 3000, "all")];
-  assert.match(bridge.listLine(queued[2], queued, 13000), /^job_a_2 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s, place 2\/2 waiting for the machine$/);
-  const memQ = { id: "job_m_1", status: "queued", owner: process.pid, model: "fake/model", started: 3000, waitPool: "", waitMemory: "waiting for free memory (1.4 GB free, needs 2 GB)" };
-  assert.match(bridge.listLine(memQ, [memQ], 13000), /^job_m_1 queued · fake\/model · owner pid \d+ alive · started \d\d:\d\d:\d\d · queued 10s · waiting for free memory \(1\.4 GB free, needs 2 GB\)$/);
-  assert.equal(bridge.memoryWait({ freeBytes: 1434 * 1024 * 1024, minFreeMb: 2048, activeJobs: 1 }), "waiting for free memory (1.4 GB free, needs 2 GB)");
-  assert.equal(bridge.memoryWait({ freeBytes: 1434 * 1024 * 1024, minFreeMb: 2048, activeJobs: 0 }), "", "single-job exception");
-  assert.equal(bridge.memoryWait({ freeBytes: 512 * 1024 * 1024, minFreeMb: 0, activeJobs: 2 }), "", "0 turns the check off");
-  assert.equal(bridge.memoryWait({ freeBytes: 2048 * 1024 * 1024, minFreeMb: 2048, activeJobs: 1 }), "", "enough free memory");
-  const run = { id: "job_a_3", status: "running", owner: process.pid, model: "m", started: 0, running: 1000, lastEvent: 9000, lastTool: "shell", session: "ses_1", inFlight: { label: 'shell "x"', since: 4000 } };
-  assert.match(bridge.listLine(run, [], 13000), /running 12s · last tool shell · last output 4s ago · in flight: shell "x" for 9s · session ses_1$/);
-  assert.match(bridge.listLine({ ...run, model: "antigravity/gemini-4-neon", effort: "medium" }, [], 13000), /^job_a_3 running · antigravity\/gemini-4-neon medium · /);
-});
-
-await nodeTest("a setting that is no number falls back to its default instead of becoming NaN", () => {
-  const env = { A: "abc", B: "", C: "0", D: "7", E: "-3", F: "Infinity" };
-  assert.equal(bridge.envNumber("A", 10, 1, env), 10, "a typo would otherwise queue every job for ever");
-  assert.equal(bridge.envNumber("B", 10, 1, env), 10);
-  assert.equal(bridge.envNumber("missing", 10, 1, env), 10);
-  assert.equal(bridge.envNumber("C", 10, 0, env), 0, "0 is a value where 0 is allowed");
-  assert.equal(bridge.envNumber("C", 10, 1, env), 10);
-  assert.equal(bridge.envNumber("D", 10, 1, env), 7);
-  assert.equal(bridge.envNumber("E", 10, 0, env), 10);
-  assert.equal(bridge.envNumber("F", 10, 0, env), 10);
-});
-
-await nodeTest("a job's server counts as alive only while it keeps its own file fresh, not by its process id alone", async () => {
-  // a live process that is no bridge: what a reused process id looks like
-  const other = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { stdio: "ignore", env: { ...process.env, NODE_OPTIONS: "" } });
-  try {
-    await until("the process to be up", () => alive(other.pid));
-    assert.equal(bridge.ownerAlive({ owner: other.pid }), true, "a job of a server from before the tokens is judged by the id, as it was");
-    assert.equal(bridge.ownerAlive({ owner: other.pid, instance: "abc" }), false, "alive, but not the server that ran the job");
-    const dir = join(process.env.WORKERS_STATE_DIR, "instances");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, String(other.pid)), "abc");
-    assert.equal(bridge.ownerAlive({ owner: other.pid, instance: "abc" }), true);
-    assert.equal(bridge.ownerAlive({ owner: other.pid, instance: "abc" }, Date.now() + 31000), false, "its file went stale: the server hangs or is gone");
-    assert.equal(bridge.ownerAlive({ owner: other.pid, instance: "another server's" }), false);
-    assert.equal(bridge.ownerAlive({ owner: 0, instance: "abc" }), false);
-  } finally {
-    other.kill();
-  }
-});
-
-await nodeTest("the line of parent processes is read, nearest first", async () => {
-  const line = await ancestors();
-  assert.equal(line[0], process.ppid);
-  assert.ok(!line.includes(process.pid) && new Set(line).size === line.length, JSON.stringify(line));
-  assert.deepEqual(await ancestors(999999999), []);
-});
-
-// ---------- part 2: the server over MCP stdio, against the fake opencode ----------
+// ---------- the server over MCP stdio, against the fake opencode ----------
 
 const fakeDir = join(root, "fake");
 const binDir = join(root, "bin");
 mkdirSync(fakeDir, { recursive: true });
 mkdirSync(binDir, { recursive: true });
 const fakeExe = join(binDir, process.platform === "win32" ? "opencode.exe" : "opencode");
-try {
-  linkSync(process.execPath, fakeExe);
-} catch {
-  copyFileSync(process.execPath, fakeExe); // another volume
+// The installed Node may be on another drive or deny hard links. Once we have
+// one local executable, link the other fake CLIs to it inside this test root.
+function fakeCli(path) {
+  const source = path === fakeExe ? process.execPath : fakeExe;
+  try {
+    linkSync(source, path);
+  } catch (e) {
+    if (!["EXDEV", "EACCES", "EPERM", "ENOTSUP", "EMLINK", "ENOSYS"].includes(e.code)) throw e;
+    copyFileSync(source, path, constants.COPYFILE_EXCL);
+  }
 }
+fakeCli(fakeExe);
 
+const serviceHomes = new Set([join(root, "old-home", ".config", "claude-workers")]);
 class Server {
   constructor(name, env = {}) {
     this.next = 1;
@@ -242,7 +110,7 @@ class Server {
         NODE_OPTIONS: `--import ${pathToFileURL(join(here, "fake-opencode.mjs")).href}`,
         FAKE_DIR: fakeDir,
         FAKE_REAL_NODE: process.execPath,
-        FAKE_SERVER: bridgeBin || serverFile,
+        FAKE_SERVER: bridgeBin,
         WORKERS_STATE_DIR: join(root, name),
         WORKERS_NO_MAIN: "",
         WORKERS_TASKS: "",
@@ -258,11 +126,11 @@ class Server {
         OPENCODE_CONFIG_DIR: join(root, "no-oc-config"), // the user's real OpenCode config stays out of the tests
         ...env,
     };
-    this.child = bridgeBin
-      ? /\.(cmd|bat)$/i.test(bridgeBin)
+    const home = this.env.WORKERS_HOME;
+    if (home && home.startsWith(root + sep) && resolve(home) === home) serviceHomes.add(home);
+    this.child = /\.(cmd|bat)$/i.test(bridgeBin)
         ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bridgeBin], { stdio: ["pipe", "pipe", "inherit"], env: this.env })
-        : spawn(bridgeBin, [], { stdio: ["pipe", "pipe", "inherit"], env: this.env })
-      : spawn(process.execPath, [serverFile], { stdio: ["pipe", "pipe", "inherit"], env: this.env });
+        : spawn(bridgeBin, [], { stdio: ["pipe", "pipe", "inherit"], env: this.env });
     let buf = "";
     this.child.stdout.on("data", (d) => {
       buf += d;
@@ -316,7 +184,9 @@ async function stopFakeService(home) {
   const file = join(home, "job-service", "state", "opencode", "service.json");
   if (!existsSync(file)) return;
   const svc = JSON.parse(readFileSync(file, "utf8"));
-  await fetch(svc.url+"/test/stop",{signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  assert.match(svc.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const res = await fetch(svc.url+"/test/stop",{redirect:"error",signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  assert.ok(res.ok, `Fake service shutdown failed (${res.status})`);
 }
 
 const one = new Server("state-one");
@@ -341,27 +211,6 @@ await test("message rejects empty input and unknown jobs", async () => {
   const unknown = await one.call("message", { job: "job_unknown_1", text: "follow up" });
   assert.equal(unknown.isError, true);
   assert.match(unknown.text, /Unknown job/);
-});
-
-await nodeTest("message relay retries the reply write without resending, skips late requests and dispatches peers independently", async () => {
-  const receipts = new Map();
-  const request = { deadline: 15000 };
-  let sent = 0;
-  let result;
-  const send = () => { sent++; return ["written"]; };
-  await assert.rejects(bridge.relayMessageOnce(receipts, "one", request, send, () => { throw Error("file busy"); }, 8500, () => 1000), /file busy/);
-  await bridge.relayMessageOnce(receipts, "one", request, send, (reply) => { result = reply; }, 8500, () => 3000);
-  assert.equal(sent, 1);
-  assert.deepEqual(result, ["written"]);
-  await bridge.relayMessageOnce(receipts, "late", request, send, (reply) => { result = reply; }, 8500, () => 7000);
-  assert.equal(sent, 1);
-  assert.match(result[0], /not sent.*deadline/);
-  let release;
-  const blocked = bridge.relayMessageOnce(receipts, "slow", request, () => new Promise((resolve) => { release = resolve; }), () => {}, 8500, () => 1000);
-  await bridge.relayMessageOnce(receipts, "fast", request, send, (reply) => { result = reply; }, 8500, () => 1000);
-  assert.deepEqual(result, ["written"]);
-  release(["written"]);
-  await blocked;
 });
 
 await test("OpenCode messages are admitted and tracked from either bridge without launching another run", async () => {
@@ -417,7 +266,7 @@ await test("OpenCode messages are admitted and tracked from either bridge withou
 
 await test("Claude keeps input open across results, correlates steering UUIDs, and resumes the session", async () => {
   const exe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
-  try { linkSync(process.execPath, exe); } catch { copyFileSync(process.execPath, exe); }
+  fakeCli(exe);
   const dir = join(root, "claude-steer-fake");
   mkdirSync(dir, { recursive: true });
   const file = join(root, "claude-steer-workers.json");
@@ -945,7 +794,7 @@ listed.stop();
 // ---- Antigravity stream-json ----
 
 const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
-try { linkSync(process.execPath, agyExe); } catch { copyFileSync(process.execPath, agyExe); }
+fakeCli(agyExe);
 
 async function withAgy(name, env, run) {
   const dir = join(root, "agy-" + name);
@@ -977,18 +826,6 @@ async function withAgy(name, env, run) {
   }
 }
 
-await nodeTest("Antigravity read-only rules match whole inspection commands and explicitly deny writes", () => {
-  const settings = bridge.agyReadOnlySettings(false);
-  for (const cmd of ["git log --oneline -5", "git grep -n foo", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
-    assert.equal(commandPermission(settings, cmd), "allow", cmd);
-  for (const cmd of ["echo hi > a", "Remove-Item a", "git commit -m x", "git diff --output=x", "cargo build",
-    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x",
-    "git grep -Ocalc foo", "git grep -nO calc foo", "git grep --open-files-in-pager=calc foo", "git grep --open calc foo"])
-    assert.equal(commandPermission(settings, cmd), "deny", cmd);
-  for (const cmd of ["unlisted-tool", "rg foo; rm a", "git status\nrm a", "rg $(whoami)", "rg foo | cat"])
-    assert.equal(commandPermission(settings, cmd), "ask", cmd);
-});
-
 await test("Antigravity chooses CLI flags, reports usage and edits, cleans display text, and scrubs the environment", () => withAgy("settings", {}, async (srv, calls) => {
   const job = await srv.run({ prompt: "FAKE:write FAKE:noise", worker: "agy", allow_edits: true, files: ["README.md"] });
   const final = await srv.result(job);
@@ -1007,8 +844,16 @@ await test("Antigravity chooses CLI flags, reports usage and edits, cleans displ
   assert.deepEqual(edit.args, ["--input-format", "stream-json", "--output-format", "stream-json", "--mode", "auto",
     "--model", "gemini-4-hydrogen-high", "--effort", "high", "--agent", "reviewer", "--print="]);
   assert.match(editFrame.frame.message.content, /^SANDBOX:.*Never move or redirect build folders\.\n\nReport findings first\.[\s\S]*Files to read first:\n.*README.md$/);
-  if (!bridgeBin) assert.deepEqual(JSON.parse(read.args[read.args.indexOf("--settings") + 1]), bridge.agyReadOnlySettings(true));
-  else assert.equal(JSON.parse(read.args[read.args.indexOf("--settings") + 1]).toolPermission, "request-review");
+  const settings = JSON.parse(read.args[read.args.indexOf("--settings") + 1]);
+  assert.equal(settings.toolPermission, "request-review");
+  for (const cmd of ["git log --oneline -5", "git grep -n foo", "rg foo", "Get-Content x", "GIT branch --show-current", "cargo metadata", "node --test", "npm test"])
+    assert.equal(commandPermission(settings, cmd), "allow", cmd);
+  for (const cmd of ["echo hi > a", "Remove-Item a", "git commit -m x", "git diff --output=x", "cargo build",
+    "git branch topic", "git branch --show-current --list", "rg --pre=cmd foo", "cargo test --target-dir x",
+    "git grep -Ocalc foo", "git grep -nO calc foo", "git grep --open-files-in-pager=calc foo", "git grep --open calc foo"])
+    assert.equal(commandPermission(settings, cmd), "deny", cmd);
+  for (const cmd of ["unlisted-tool", "rg foo; rm a", "git status\nrm a", "rg $(whoami)", "rg foo | cat"])
+    assert.equal(commandPermission(settings, cmd), "ask", cmd);
   assert.ok(!read.args.includes("--mode"));
   assert.match(readFrame.frame.message.content, /^READ-ONLY TASK/);
   const readState = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, ro + ".json"), "utf8"));
@@ -1028,7 +873,7 @@ await test("Antigravity continues a read-only turn after soft denial up to three
   assert.match(first.text, /^Continued after refusal/);
   const final = await srv.result(await srv.run({ prompt: "FAKE:repeat-deny", worker: "agy" }));
   // The Rust bridge fails a job whose refusals never led to a successful continuation; Node reported it as done.
-  assert.equal(final.isError, Boolean(bridgeBin), final.text);
+  assert.equal(final.isError, true, final.text);
   assert.match(final.text, /stopped on refused commands/);
   const resumes = calls().filter(row => /^The bridge refused "?Bash"?:/.test(row.frame?.message.content ?? ""));
   assert.equal(resumes.length, 4);
@@ -1140,21 +985,6 @@ await test("Antigravity applies the reserve and labels to each model group indep
   }
 });
 
-await nodeTest("Antigravity derives quota keys from bucket prefixes and falls back to group slugs", () => {
-  const bucket = { remaining_fraction: 0.5, reset_time: "2099-12-20T22:14:19Z" };
-  const groups = [
-    { name: "Other Models", buckets: [{ ...bucket, id: "some-group-daily", window: "daily" }] },
-    { name: "  Claude and GPT models  ", buckets: [{ ...bucket, window: "hourly" }] },
-  ];
-  const readings = antigravityQuota({ command: { data: { groups } } });
-  assert.deepEqual(readings.map(({ plan, windows }) => [plan, windows[0].name]), [
-    ["antigravity/some-group", "daily"], ["antigravity/claude-and-gpt-models", "hourly"],
-  ]);
-  const stored = Object.fromEntries(readings.map(({ plan, ...reading }) => [plan, { ...reading, readAt: Date.now() }]));
-  assert.equal(tightestQuota(stored, "antigravity", "claude-sonnet-5-5").groupName, "Claude and GPT");
-  assert.equal(tightestQuota(stored, "antigravity", "gemini-4-neon"), null);
-});
-
 await test("Antigravity refuses a worker's conflicting effort before launching agy", () => withAgy("conflicting-effort", {}, async srv => {
   const file = srv.env.WORKERS_FILE;
   const config = JSON.parse(readFileSync(file, "utf8"));
@@ -1173,7 +1003,6 @@ await test("a job records the effort it started with in its saved state", () => 
   assert.match((await srv.result(id)).text, /^PONG/);
   const saved = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, `${id}.json`), "utf8"));
   assert.equal(saved.effort, "medium");
-  if (!bridgeBin) assert.match(bridge.listLine({ ...saved, status: "running", running: saved.started }, []), new RegExp(`^${id} running · antigravity/gemini-4-hydrogen medium · `));
 }));
 
 await test("Antigravity accepts a direct model reference in allow-any mode", () => withAgy("model-ref", { WORKERS_ALLOW_ANY: "1" }, async (srv, calls) => {
@@ -1201,12 +1030,12 @@ await test("Antigravity accepts a direct model reference in allow-any mode", () 
 await test("plan readings from concurrent Codex and Claude jobs are private and shared with other bridge instances", async () => {
   const claude = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
   if (!existsSync(claude)) {
-    try { linkSync(process.execPath, claude); } catch { copyFileSync(process.execPath, claude); }
+    fakeCli(claude);
   }
   const quotaBin = join(root, "quota-bin");
   mkdirSync(quotaBin);
   const codex = join(quotaBin, process.platform === "win32" ? "codex.exe" : "codex");
-  try { linkSync(process.execPath, codex); } catch { copyFileSync(process.execPath, codex); }
+  fakeCli(codex);
   await withAgy("shared-quota", {
     WORKERS_CLAUDE: "1", CLAUDE_EXE: claude, FAKE_CLAUDE_NODE: claude,
     WORKERS_CODEX: "1", CODEX_EXE: codex,
@@ -1289,53 +1118,8 @@ await test("Antigravity ignores expired usage and honors a disabled or custom re
   });
 });
 
-await nodeTest("Codex's events are read: the wrapped command, the last message as the reply, a notice is no error", () => {
-  assert.equal(bridge.codexCommand('"C:\\\\Users\\\\me\\\\pwsh.exe" -Command \'git status\''), "git status");
-  assert.equal(bridge.codexCommand('"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -NoProfile -Command "git status"'), "git status");
-  assert.equal(bridge.codexCommand('bash -lc "npm test"'), "npm test");
-  assert.equal(bridge.codexCommand('bash -lc "ls -la"'), "ls -la");
-  assert.equal(bridge.codexCommand("cargo build"), "cargo build");
-  assert.equal(bridge.codexCommand("pwsh -Command 'a' ; 'b'"), "'a' ; 'b'");
-  assert.equal(bridge.codexCommand('bash -lc "a" ; "b"'), '"a" ; "b"');
-  assert.equal(bridge.codexCommand("pwsh -Command 'echo ''x'''"), "echo 'x'");
-  assert.equal(bridge.codexCommand("bash -lc 'echo ''x'''"), "'echo ''x'''");
-  assert.equal(bridge.codexCommand('bash -lc "echo \\"x\\""'), 'echo "x"');
-  assert.equal(bridge.codexCommand('pwsh -Command "echo `"x`""'), 'echo "x"');
-  assert.equal(bridge.codexCommand('pwsh -Command "echo ""x"""'), 'echo "x"');
-  assert.equal(bridge.codexCommand("bash -x script.sh"), "bash -x script.sh");
-  const evilStart = Date.now(); // CodeQL: a run of "--\t-" once made the flag pattern backtrack exponentially
-  assert.equal(bridge.codexCommand("bash -" + "--\t-".repeat(5000) + "x"), "bash -" + "--\t-".repeat(5000) + "x");
-  assert.ok(Date.now() - evilStart < 1000);
-  assert.equal(bridge.codexCommand("pwsh -NoProfile -File build.ps1"), "pwsh -NoProfile -File build.ps1");
-  assert.equal(bridge.codexCommand('cmd /c "echo hi"'), "echo hi");
-  assert.equal(bridge.codexCommand('cmd /c "a" & "b"'), '"a" & "b"');
-  const job = { state: { session: "", files: [], lastTool: "", retry: "" } };
-  const acc = { texts: [], errors: [], cost: 0, reasoning: 0, tools: 0, flights: new Map() };
-  const take = (ev) => bridge.absorbCodex(job, acc, ev);
-  take({ type: "thread.started", thread_id: "01a2376e-be0e-7fb0-92e7-bcaae2a5cd7c" });
-  take({ type: "item.completed", item: { id: "i0", type: "error", message: "ignored setting" } });
-  take({ type: "turn.started" });
-  take({ type: "item.completed", item: { id: "i1", type: "agent_message", text: "first" } });
-  take({ type: "item.started", item: { id: "i2", type: "command_execution", command: "bash -lc 'npm test'" } });
-  assert.equal([...acc.flights.values()][0].label, 'shell "npm test"');
-  take({ type: "item.completed", item: { id: "i2", type: "command_execution", command: "bash -lc 'npm test'", exit_code: 0 } });
-  take({ type: "item.completed", item: { id: "i3", type: "file_change", changes: [{ path: "a.js", kind: "update" }, { path: "b.js", kind: "add" }] } });
-  take({ type: "item.completed", item: { id: "i4", type: "agent_message", text: "last" } });
-  take({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 3, reasoning_output_tokens: 2 } });
-  assert.equal(job.state.session, "01a2376e-be0e-7fb0-92e7-bcaae2a5cd7c");
-  assert.deepEqual([acc.final, acc.tools, acc.flights.size, acc.errors.length, acc.tokens, acc.reasoning], ["last", 2, 0, 0, 13, 2]);
-  assert.deepEqual(job.state.files, ["a.js", "b.js"]);
-  take({ type: "turn.failed", error: { message: "no" } });
-  assert.deepEqual(acc.errors, ["no"]);
-  assert.deepEqual(bridge.codexImages("ses_x"), [], "only a Codex session has an image folder");
-});
-
 const codexExe = join(binDir, process.platform === "win32" ? "codex.exe" : "codex");
-try {
-  linkSync(process.execPath, codexExe);
-} catch {
-  copyFileSync(process.execPath, codexExe);
-}
+fakeCli(codexExe);
 const codexFile = join(root, "workers-codex.json");
 writeFileSync(
   codexFile,
@@ -1378,13 +1162,8 @@ await test("a Codex worker is listed, uses app-server with its model and effort,
   assert.equal(call.turn.cwd, call.cwd);
   assert.equal(call.turn.effort, "high");
   assert.deepEqual(call.turn.input[1], { type: "localImage", path: ref });
-  if (!bridgeBin) {
-    assert.equal(call.prompt, `${bridge.CODEX_SANDBOX_NOTE}\n\nBe brief.\n\nFAKE:image draw it\n\nFiles to read first:\n${spec}`);
-    assert.match(bridge.CODEX_SANDBOX_NOTE, /escalated permissions/, "an edit job is told how to build outside its sandbox");
-  } else {
-    assert.match(call.prompt, /escalated permissions[\s\S]*\n\nBe brief\.\n\nFAKE:image draw it\n\nFiles to read first:\n/);
-    assert.ok(call.prompt.endsWith(spec));
-  }
+  assert.match(call.prompt, /escalated permissions[\s\S]*\n\nBe brief\.\n\nFAKE:image draw it\n\nFiles to read first:\n/);
+  assert.ok(call.prompt.endsWith(spec));
   assert.deepEqual(call.claude, [], "the host session's CLAUDE_* variables and the keys of other providers are not passed on");
   const temp = call.temp[0];
   assert.deepEqual(call.temp, [temp, temp, temp]);
@@ -1536,24 +1315,6 @@ await test("an unexpected Codex app-server exit keeps temp while a descendant co
     if (started && await birth(pid) === started) process.kill(pid);
   }
 });
-await nodeTest("a recorded Codex root that disappears before its snapshot keeps its temp directory", async () => {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-  const exited = new Promise(resolve => child.once("exit", resolve));
-  const dir = mkdtempSync(join(root, "codex-capture-"));
-  try {
-    const record = { pid: child.pid, birth: await until("app-server identity", () => birth(child.pid)) };
-    assert.deepEqual(await processDescendants(record), [], "a verified root can have no descendants");
-    assert.equal(await processDescendants({ ...record, birth: "reused" }), null);
-    child.kill();
-    await exited;
-    const snapshot = await processDescendants(record);
-    assert.equal(snapshot, null, "the recorded root has vanished from the process table");
-    await bridge.cleanupCodexTemp(dir, snapshot, () => true, true);
-    assert.ok(existsSync(dir), "a missing root does not prove there were no descendants");
-  } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  }
-});
 await test("a second bridge relays a Codex message to the process that owns the turn", async () => {
   const peer = new Server("state-codex", { WORKERS_HOME: cx.env.WORKERS_HOME });
   try {
@@ -1614,14 +1375,6 @@ await test("an argument that is not what its name says is refused before anythin
   assert.match(call.argv.join(" "), /sandbox_mode="read-only"/, "the text false is not true");
   assert.equal(call.resume, false, "an empty session starts a new thread");
   // the rules themselves
-  if (!bridgeBin) {
-    assert.equal(bridge.checkArgs({ prompt: "x" }), "");
-    assert.equal(bridge.checkArgs({ prompt: " " }), "prompt is required (a string)");
-    assert.equal(bridge.checkArgs({ prompt: "x", session: "ses_abc123" }), "");
-    assert.equal(bridge.checkArgs({ prompt: "x", session: "01a2376e-be0e-7fb0-92e7-bcaae2a5cd7c" }), "");
-    assert.match(bridge.checkArgs({ prompt: "x", model: "-m" }), /may not begin with a dash/);
-    assert.match(bridge.checkArgs({ prompt: "x", agent: "a\nb" }), /control character/);
-  }
 });
 await test("a copy of the bridge that a Codex worker starts refuses to run workers", async () => {
   const r = await cx.result(await cx.run({ prompt: "FAKE:nest", worker: "cx", allow_edits: true }));
@@ -1654,22 +1407,6 @@ await test("a state folder deleted under a running server is made again: the nex
   assert.ok(existsSync(join(root, "state-codex", "slots")));
 });
 cx.stop();
-
-await nodeTest("a read-only Claude Code job is denied the tools that write, whatever the user's own settings allow", () => {
-  // Tried with Claude Code 2.1.333: with the allowed list alone, a Write the user's settings allow wrote a file
-  // and `git diff --no-index --output=x a b` wrote one too; with the denied list both are refused.
-  const ro = bridge.claudeArgs({ model: "claude-code/sonnet", effort: "low", instructions: "Report bugs only." }).join(" ");
-  assert.equal(
-    ro,
-    "-p --output-format stream-json --input-format stream-json --verbose --strict-mcp-config --permission-mode dontAsk --model sonnet --effort low --append-system-prompt Report bugs only. " +
-      "--disallowedTools Edit Write MultiEdit NotebookEdit Bash(git diff*--output*) Bash(git log*--output*) Bash(git show*--output*) " +
-      "--allowedTools Read Grep Glob WebFetch WebSearch Bash(git status*) Bash(git diff*) Bash(git log*) Bash(git show*)",
-  );
-  // an edit job: auto mode, nothing denied, and a session is resumed
-  const edit = bridge.claudeArgs({ allow_edits: true, model: "claude-code/opus", session: "0b7e0000-0000-4000-8000-000000000000" });
-  assert.deepEqual(edit.slice(0, 13), ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto", "--model", "opus", "--resume", "0b7e0000-0000-4000-8000-000000000000"]);
-  assert.deepEqual(edit.slice(13), ["--append-system-prompt", bridge.CLAUDE_LONG_COMMANDS]);
-});
 
 await test("without WORKERS_TASKS the newer protocol is unknown, so a client falls back to initialize", async () => {
   const off = new Server("state-tasks-off");
@@ -1737,138 +1474,12 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, bridgeBin ? "5.0.0" : "4.5.2");
+  const manifest = readFileSync(join(here, "..", "bridge", "Cargo.toml"), "utf8");
+  const version = manifest.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(version, "bridge/Cargo.toml must have a version");
+  const expectedVersion = version[1];
+  assert.equal((await t.start()).serverInfo.version, expectedVersion);
   t.stop();
-});
-
-await nodeTest("a Claude worker's account follows the setting: same, other, or a named folder", () => {
-  const home = join(root, "home");
-  const std = join(home, ".claude");
-  const work = join(home, ".claude-accounts", "work", "cli");
-  const accounts = [std, work];
-  const uuidOf = (d) => (d === std ? "uuid-main" : d === work ? "uuid-work" : "");
-  const pick = (o) => bridge.workerConfigDir({ accounts, home, uuidOf, ...o });
-  // "" is the standard login, with no CLAUDE_CONFIG_DIR at all
-  assert.equal(pick({ use: "same" }), "");
-  assert.equal(pick({ use: "same", hostDir: work }), work);
-  assert.equal(pick({ use: "same", hostUuid: "uuid-work" }), work);
-  assert.equal(pick({ use: "same", hostUuid: "uuid-unknown" }), "");
-  assert.equal(pick({ use: "other" }), work);
-  assert.equal(pick({ use: "other", hostDir: work }), "");
-  // a desktop session of the second account runs on the standard folder: its account id tells
-  assert.equal(pick({ use: "other", hostUuid: "uuid-work" }), "");
-  assert.equal(pick({ use: "other", hostUuid: "uuid-main" }), work);
-  assert.equal(pick({ use: "other", hostUuid: "uuid-unknown" }), work);
-  assert.equal(pick({ use: work }), work);
-  assert.equal(pick({ use: std.toUpperCase(), hostDir: work }), "");
-  // a folder that is not one of the accounts is not used
-  assert.equal(pick({ use: join(home, "elsewhere"), hostDir: work }), work);
-  // nothing to choose from: the host's own
-  assert.equal(bridge.workerConfigDir({ accounts: [], use: "other", hostDir: work, home }), work);
-  assert.equal(bridge.workerConfigDir({ accounts: [std], use: "other", home, uuidOf }), "");
-  assert.equal(bridge.workerConfigDir(), "");
-});
-await nodeTest("the wait is 50 s unless set, and a worker entry is read strictly", () => {
-  assert.equal(bridge.serviceDropped(['{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly."}']), true);
-  assert.equal(bridge.serviceDropped(['{"name":"APIError","message":"Insufficient balance"}', ""]), false);
-  assert.equal(bridge.waitLimit({ env: NaN }), 50, "under the 60 s after which the desktop app drops a call and closes the server");
-  assert.equal(bridge.waitLimit({ env: 600 }), 600, "WORKERS_WAIT_SECONDS decides");
-  assert.equal(bridge.readWorker("x", { runs: "opencode" }), null, "an OpenCode worker needs an agent");
-  assert.equal(bridge.readWorker("bad name", { runs: "claude", model: "opus" }), null);
-  assert.equal(bridge.readWorker("x", { model: "opus" }), null, "no runs: not a worker of the new list");
-  assert.deepEqual(bridge.readWorker("x", { model: "opus", effort: "high" }, true), { name: "x", runs: "claude", readOnly: false, description: "", model: "opus", effort: "high", instructions: "" });
-  assert.deepEqual(bridge.readWorker("y", { runs: "opencode", agent: "a", model: "p/m#high" }), { name: "y", runs: "opencode", readOnly: false, description: "", agent: "a", model: "p/m", effort: "" });
-});
-
-await nodeTest("the job's config leaves Magic Context out, enforces native compaction, and caps OpenCode models", () => {
-  const magic = "@cortexkit/opencode-magic-context@latest";
-  assert.equal(bridge.withoutMagic({ plugins: ["other"] }), null, "no plugin and compaction not disabled: nothing to change");
-  assert.deepEqual(
-    bridge.withoutMagic({ plugins: ["other"], compaction: { auto: false, keep: { tokens: 1000 } } }),
-    { plugins: ["other"], compaction: { auto: true, keep: { tokens: 1000 } } },
-    "compaction.auto: false is turned on even when Magic Context is absent",
-  );
-  const lean = bridge.withoutMagic({ model: "m", plugins: [magic, "other"], compaction: { auto: false, prune: false, keep: 3 } });
-  assert.deepEqual(lean, { model: "m", plugins: ["other"], compaction: { auto: true, keep: 3 } });
-  assert.deepEqual(bridge.withoutMagic({ plugin: [["@cortexkit/opencode-magic-context", {}]] }), { compaction: { auto: true } }, "the older key, an entry with options, an emptied list dropped");
-
-  const ownerCfg = {
-    compaction: { auto: false },
-    providers: {
-      gw: { models: { opus: { limit: { context: 1_000_000, output: 128_000 } }, small: { limit: { context: 128_000 } } } },
-    },
-    agents: {
-      opus: { model: "gw/opus" },
-      small: { model: "gw/small" },
-      sol: { model: "openai/gpt-6.2-sol" },
-    },
-  };
-  const workersRaw = {
-    maxContext: 400_000,
-    workers: {
-      w1: { runs: "opencode", agent: "opus" },
-      w2: { runs: "opencode", agent: "small" },
-      w3: { runs: "opencode", agent: "sol" },
-      w4: { runs: "opencode", agent: "opus", maxContext: 300_000 },
-      w5: { runs: "opencode", agent: "sol", maxContext: 0 },
-    },
-  };
-  const caps = bridge.resolveOpenCodeCaps(ownerCfg, workersRaw, { "openai/gpt-6.2-sol": 500_000 });
-  assert.deepEqual(caps, { "gw/opus": 300_000, "openai/gpt-6.2-sol": 400_000 });
-  const capped = bridge.workerOpenCodeConfig(ownerCfg, caps);
-  assert.equal(capped.compaction.auto, true);
-  assert.equal(capped.providers.gw.models.opus.limit.context, 300_000);
-  assert.equal(capped.providers.gw.models.opus.limit.output, 128_000);
-  assert.equal(capped.providers.gw.models.small.limit.context, 128_000);
-  assert.equal(capped.providers.openai.models["gpt-6.2-sol"].limit.context, 400_000);
-  assert.equal(ownerCfg.providers.gw.models.opus.limit.context, 1_000_000, "owner config object is never mutated");
-});
-
-await nodeTest("context cap computation per runner and maxContext validation", () => {
-  assert.equal(bridge.workerSettings({ maxContext: 400_000, workers: {} }).maxContext, 400_000);
-  assert.equal(bridge.workerSettings({ maxContext: -1, workers: {} }).maxContext, 0);
-  assert.equal(bridge.workerSettings({ maxContext: "400k", workers: {} }).maxContext, 0);
-  assert.equal(bridge.workerSettings({ maxContext: 1.5, workers: {} }).maxContext, 0);
-  assert.equal(bridge.readWorker("w", { runs: "codex", maxContext: 250_000 }).maxContext, 250_000);
-  assert.equal(bridge.readWorker("w", { runs: "codex", maxContext: 0 }).maxContext, 0);
-  assert.equal("maxContext" in bridge.readWorker("w", { runs: "codex", maxContext: -5 }), false);
-  assert.equal(bridge.effectiveMaxContext({ maxContext: 0 }, 400_000), 0);
-  assert.equal(bridge.effectiveMaxContext({ maxContext: 200_000 }, 400_000), 200_000);
-  assert.equal(bridge.effectiveMaxContext({}, 400_000), 400_000);
-  assert.equal(bridge.parseMaxContextInput("400k"), 400_000);
-  assert.equal(bridge.parseMaxContextInput("1m"), 1_000_000);
-  assert.equal(bridge.parseMaxContextInput("0"), 0);
-  assert.equal(bridge.parseMaxContextInput("-10"), null);
-
-  // Codex: 500k capped to 400k; 272k untouched; unknown still capped
-  const cxSol = bridge.computeContextCap({ runs: "codex", model: "gpt-6.2-sol", window: 500_000, cap: 400_000 });
-  assert.deepEqual([cxSol.applied, cxSol.codexLimit, cxSol.fact], [true, 400_000, "context 500k, compacts at 400k"]);
-  const cxAstra = bridge.computeContextCap({ runs: "codex", model: "gpt-6.3-astra", window: 272_000, cap: 400_000 });
-  assert.deepEqual([cxAstra.applied, cxAstra.codexLimit, cxAstra.fact], [false, null, "context 272k"]);
-  const cxUnknown = bridge.computeContextCap({ runs: "codex", model: "gpt-x", window: null, cap: 400_000 });
-  assert.deepEqual([cxUnknown.applied, cxUnknown.codexLimit, cxUnknown.fact], [true, 400_000, "compacts at 400k"]);
-
-  // OpenCode: separate service caps when window > cap; personal mode does not cap
-  const ocCapped = bridge.computeContextCap({ runs: "opencode", window: 1_000_000, cap: 400_000 });
-  assert.deepEqual([ocCapped.applied, ocCapped.openCodeLimit, ocCapped.fact], [true, 400_000, "context 1M, compacts at 400k"]);
-  const ocSmall = bridge.computeContextCap({ runs: "opencode", window: 128_000, cap: 400_000 });
-  assert.deepEqual([ocSmall.applied, ocSmall.openCodeLimit, ocSmall.fact], [false, null, "context 128k"]);
-  const ocPersonal = bridge.computeContextCap({ runs: "opencode", window: 500_000, cap: 400_000, personalOpenCode: true });
-  assert.deepEqual([ocPersonal.applied, ocPersonal.supported, ocPersonal.openCodeLimit], [false, false, null]);
-
-  // Claude Code: 1M aliases get CLAUDE_CODE_AUTO_COMPACT_WINDOW; haiku 200k untouched at 400k; <100k combines floor + pct
-  const ccOpus = bridge.computeContextCap({ runs: "claude", model: "opus", cap: 400_000 });
-  assert.equal(ccOpus.applied, true);
-  assert.deepEqual(ccOpus.env, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" });
-  assert.equal(ccOpus.fact, "context 1M, compacts at 400k");
-  const ccHaiku = bridge.computeContextCap({ runs: "claude", model: "haiku", cap: 400_000 });
-  assert.deepEqual([ccHaiku.applied, ccHaiku.env, ccHaiku.fact], [false, {}, "context 200k"]);
-  const ccLow = bridge.computeContextCap({ runs: "claude", model: "haiku", cap: 80_000 });
-  assert.deepEqual(ccLow.env, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000", CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "80" });
-
-  // Antigravity: unsupported
-  const agy = bridge.computeContextCap({ runs: "antigravity", model: "gemini-4-neon", cap: 400_000 });
-  assert.deepEqual([agy.applied, agy.supported, agy.fact], [false, false, "context cap not supported by agy"]);
 });
 
 await test("context caps apply to Codex launch/thread config, OpenCode worker copy, Claude env, and worker-list facts", async () => {
@@ -1879,7 +1490,7 @@ await test("context caps apply to Codex launch/thread config, OpenCode worker co
   const fakeCapDir = join(capDir, "fake");
   const claudeExe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
   if (!existsSync(claudeExe)) {
-    try { linkSync(process.execPath, claudeExe); } catch { copyFileSync(process.execPath, claudeExe); }
+    fakeCli(claudeExe);
   }
   mkdirSync(ocSrc, { recursive: true });
   mkdirSync(cxHome, { recursive: true });
@@ -2146,20 +1757,20 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
   const last = JSON.parse(readFileSync(join(fakeDir,"run.log"),"utf8").trim().split("\n").at(-1));
   assert.ok(last.args.includes("--standalone") && last.db.startsWith(fallback.env.WORKERS_HOME));
   writeFileSync(`${last.db}.missing`,"fake");
-  assert.match((await fallback.result(await fallback.run({prompt:"FAKE:quick"}))).text,bridgeBin ? /provider "fake".*workers-bridge(\.exe)?" auth login fake/ : /provider "fake".*bridge-auth.mjs/);
+  assert.match((await fallback.result(await fallback.run({prompt:"FAKE:quick"}))).text,/provider "fake".*workers-bridge(\.exe)?" auth login fake/);
   fallback.stop();
   const srv = new Server("signin", { WORKERS_HOME:join(root,"signin-profile") });
   await srv.rpc("tools/list",{});
-  const db = join(srv.env.WORKERS_HOME, "job-service","jobs.db"), helper = join(here,"..","bridge-auth.mjs");
-  const auth = (...args) => promisify(execFile)(process.execPath,[helper,...args],{env:srv.env,timeout:15000});
+  const db = join(srv.env.WORKERS_HOME, "job-service","jobs.db");
+  const auth = (...args) => promisify(execFile)(bridgeBin,["auth",...args],{env:srv.env,timeout:15000});
   writeFileSync(`${db}.missing`,"fake");
   const before = readFileSync(join(fakeDir,"run.log"),"utf8");
   const result = await srv.result(await srv.run({prompt:"FAKE:quick"}));
-  assert.match(result.text,bridgeBin ? /provider "fake".*Claude Workers › Workers.*workers-bridge(\.exe)?" auth login fake/ : /provider "fake".*Claude Workers › Workers.*bridge-auth.mjs" login fake/);
+  assert.match(result.text,/provider "fake".*Claude Workers › Workers.*workers-bridge(\.exe)?" auth login fake/);
   assert.equal(readFileSync(join(fakeDir,"run.log"),"utf8"),before);
   assert.deepEqual(JSON.parse((await auth("status")).stdout).providers,[{id:"fake",status:"Missing",key:true,stored:false}]);
   const key = randomBytes(32);
-  const sent = execFile(process.execPath,[helper,"key","fake"],{env:srv.env},()=>{});
+  const sent = execFile(bridgeBin,["auth","key","fake"],{env:srv.env},()=>{});
   sent.stdin.end(key.toString("hex")); key.fill(0);
   assert.equal(await new Promise(done=>sent.on("exit",done)),0);
   assert.match((await auth("status")).stdout,/Signed in/);
@@ -2168,7 +1779,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
     inherited:{runs:"opencode",agent:"deepseek-flash"}, override:{runs:"opencode",agent:"deepseek-flash",model:"openai/gpt"},
     off:{runs:"opencode",disabled:true,model:"other/model"},claude:{runs:"claude",model:"opus"},
   }}));
-  const status = await promisify(execFile)(process.execPath,[helper,"status"],{env:{...srv.env, WORKERS_FILE:overrideFile}});
+  const status = await promisify(execFile)(bridgeBin,["auth","status"],{env:{...srv.env, WORKERS_FILE:overrideFile}});
   assert.deepEqual(JSON.parse(status.stdout).providers.map(p=>p.id),["fake","openai"]);
   for (const a of [["list"],["login","fake"],["logout","fake"]]) await auth(...a);
   const actions = readFileSync(join(fakeDir,"auth.log"),"utf8").trim().split("\n").map(x=>JSON.parse(x));
@@ -2184,7 +1795,7 @@ await test("unavailable service falls back to standalone with worker DB; sign-in
 
 await test("shutdown interrupts all held sessions even with coordinator admission blocked",async()=>{
   const dir=join(root,"close-fake"), home=join(root,"close-profile");
-  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home,FAKE_BUSY_PROGRESS:"1"});
+  const srv=new Server("close-state",{FAKE_DIR:dir,WORKERS_HOME:home});
   const lock=join(home,"job-service","admission","test-holder");
   try {
     const ids=await Promise.all(Array.from({length:5},()=>srv.run({prompt:"FAKE:hang:60000"})));
@@ -2192,7 +1803,6 @@ await test("shutdown interrupts all held sessions even with coordinator admissio
       const states=ids.map(id=>JSON.parse(readFileSync(join(root,"close-state",id+".json"))));
       return states.every(s=>s.status==="running" && s.session) && states.map(s=>s.session);
     });
-    if (!bridgeBin) assert.ok(ids.some(id => id + ".json" === readFileSync(join(dir,"blocked-progress"),"utf8")));
     writeFileSync(lock,JSON.stringify({pid:process.pid,birth:await birth(process.pid),ticket:1}));
     const exit=new Promise(ok=>srv.child.once("exit",ok));
     srv.stop(); await Promise.race([exit,sleep(10000)]);
@@ -2215,13 +1825,6 @@ await test("refuses a duplicate resume and routes pre-upgrade leftovers to perso
 });
 
 await test("a label becomes the tail of the job id; the job answers to both forms and an unlabelled id is as before", async () => {
-  if (!bridgeBin) {
-    assert.equal(bridge.labelSlug("Card fixes"), "card-fixes");
-    assert.equal(bridge.labelSlug("  --Öğe düzeltme: #2!  "), "oge-duzeltme-2");
-    assert.equal(bridge.labelSlug("x".repeat(40) + " y"), "x".repeat(32));
-    assert.equal(bridge.labelSlug("a".repeat(31) + " b c"), "a".repeat(31), "no hyphen left at the cut");
-    for (const none of ["", "   ", "!!!", undefined, 7, null]) assert.equal(bridge.labelSlug(none), "");
-  }
   const srv = new Server("label-state", { FAKE_DIR: join(root, "label-fake"), WORKERS_HOME: join(root, "label-profile") });
   const peer = new Server("label-state", { FAKE_DIR: join(root, "label-fake"), WORKERS_HOME: join(root, "label-profile") });
   try {
@@ -2372,11 +1975,11 @@ await test("an installation that was not migrated: list says so, run is refused,
   try {
     await srv.start();
     const list = (await srv.call("list")).text;
-    assert.match(list, bridgeBin ? /^NOT MIGRATED: Pre-4\.0 settings remain in .*migrate them manually/ : /^NOT MIGRATED: This installation has not been migrated to 4\.0\.0/);
+    assert.match(list, /^NOT MIGRATED: Pre-4\.0 settings remain in .*migrate them manually/);
     assert.ok(list.includes(old) && !list.includes("only-in-old"), list);
     const r = await srv.call("run", { prompt: "x" });
     assert.equal(r.isError, true);
-    assert.match(r.text, bridgeBin ? /^Pre-4\.0 settings remain in .*migrate them manually/s : /^This installation has not been migrated to 4\.0\.0.*Run the setup once/s);
+    assert.match(r.text, /^Pre-4\.0 settings remain in .*migrate them manually/s);
     await srv.rpc("tools/list", {});
     assert.equal(existsSync(join(home, ".config", "claude-workers")), false, "nothing makes the new folder before the setup has moved the old one");
     // once the folder is there (the setup moved it) nothing more is said
@@ -2387,18 +1990,6 @@ await test("an installation that was not migrated: list says so, run is refused,
   }
 });
 
-await nodeTest("the migration from the names of before 4.0.0 (test/migrate.mjs)", async () => {
-  const { stdout } = await promisify(execFile)(process.execPath, [join(here, "migrate.mjs")], { timeout: 120000 });
-  assert.match(stdout, /migration tests passed/);
-});
-
-await nodeTest("the coordination regressions (test/coordination.mjs)", async () => {
-  const env = { ...process.env };
-  for (const k of ["WORKERS_NO_MAIN", "WORKERS_STATE_DIR", "WORKERS_CLAUDE", "WORKERS_HOME"]) delete env[k];
-  const { stdout } = await promisify(execFile)(process.execPath, [join(here, "coordination.mjs")], { env, timeout: 240000 });
-  assert.match(stdout, /coordination regression tests passed/);
-});
-
 for (const pid of strays) {
   try {
     process.kill(pid);
@@ -2407,20 +1998,20 @@ for (const pid of strays) {
   }
 }
 await sleep(500);
-// Only the fakes with a registration created in this test's unique scratch root.
-for (const folder of ["workers","lean-profile","capped-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
-  await stopFakeService(join(root, folder));
-}
-try {
-  rmSync(root, { recursive: true, force: true });
-} catch {
-  // a file still open on Windows: the temp folder is cleaned by the system
-}
+// Close every fake service even if a different service has already failed.
+await test("stop all registered test services", async () => {
+  const results = await Promise.allSettled([...serviceHomes].map(stopFakeService));
+  const failures = results.filter(r => r.status === "rejected");
+  if (failures.length) throw failures[0].reason;
+});
+process.off("exit", onExit);
+await test("remove the bridge test directory", () => {
+  removeScratch();
+  assert.ok(!existsSync(root), `Test directory remains: ${root}`);
+});
 console.log(
   failed
     ? `\n${failed} test(s) FAILED`
-    : skipped
-      ? `\nall ${passed} black-box tests passed (${skipped} skipped (Node only))`
-      : "\nall tests passed",
+    : `\nall ${passed} black-box tests passed`,
 );
 process.exit(failed ? 1 : 0);

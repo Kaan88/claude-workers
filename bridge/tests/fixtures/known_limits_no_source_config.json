@@ -1,0 +1,6 @@
+{
+  "config": "{\n  \"compaction\": {\n    \"auto\": true\n  },\n  \"providers\": {\n    \"fake\": {\n      \"models\": {\n        \"m\": {\n          \"limit\": {\n            \"context\": 250000\n          }\n        }\n      }\n    }\n  }\n}\n",
+  "order": [
+    "opencode.json"
+  ]
+}

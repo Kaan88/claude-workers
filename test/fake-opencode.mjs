@@ -21,24 +21,10 @@
 import childProcess, { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
-import fs, { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-
-if (process.env.FAKE_BUSY_PROGRESS && basename(process.argv[1] || "") === "server.mjs") {
-  const rename = fs.renameSync;
-  let blocked = false;
-  fs.renameSync = (from, to) => {
-    if (!blocked && /^job_.*_4\.json$/.test(basename(to)) && JSON.parse(readFileSync(from, "utf8")).session) {
-      blocked = true;
-      writeFileSync(join(process.env.FAKE_DIR, "blocked-progress"), basename(to));
-      throw Object.assign(Error("Simulated Windows sharing violation"), { code: "EPERM" });
-    }
-    return rename(from, to);
-  };
-  syncBuiltinESMExports();
-}
 
 if (process.env.FAKE_CLAUDE_NODE && !/^claude(\.exe)?$/i.test(basename(process.execPath))) {
   const spawn = childProcess.spawn;
@@ -153,9 +139,7 @@ async function fakeCodex() {
   const nested = async () => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|WORKERS_STATE_DIR|WORKERS_FILE|WORKERS_HOME|OPENCODE_CONFIG_DIR)$/i.test(key)));
     const server = process.env.FAKE_SERVER;
-    const srv = /\.mjs$/i.test(server)
-      ? childProcess.spawn(process.env.FAKE_REAL_NODE, [server], { env, stdio: ["pipe", "pipe", "ignore"] })
-      : /\.(cmd|bat)$/i.test(server)
+    const srv = /\.(cmd|bat)$/i.test(server)
         ? childProcess.spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", server], { env, stdio: ["pipe", "pipe", "ignore"] })
         : childProcess.spawn(server, [], { env, stdio: ["pipe", "pipe", "ignore"] });
     const reader = createInterface({ input: srv.stdout });
