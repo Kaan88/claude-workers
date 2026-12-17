@@ -8,15 +8,34 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ancestors, birth, processDescendants } from "../process-identity.mjs";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverFile = join(here, "..", "server.mjs");
 const bridgeBin = process.env.WORKERS_BRIDGE_BIN || "";
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "bridge-test-"))); // macOS: /var is a link
+const scratchId = statSync(root, { bigint: true });
+function removeScratch() {
+  const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+  if (!current) return;
+  if (!current.isDirectory() || current.dev !== scratchId.dev || current.ino !== scratchId.ino || realpathSync.native(root) !== root) {
+    throw Error(`Test directory changed; refusing cleanup: ${root}`);
+  }
+  rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+}
+// Also cover an exception during setup or a premature exit between tests.
+function onExit() {
+  try {
+    removeScratch();
+  } catch (e) {
+    console.error(`Bridge test cleanup failed: ${root}`, e);
+    process.exitCode ||= 1;
+  }
+}
+process.once("exit", onExit);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
 let passed = 0;
@@ -224,12 +243,20 @@ const binDir = join(root, "bin");
 mkdirSync(fakeDir, { recursive: true });
 mkdirSync(binDir, { recursive: true });
 const fakeExe = join(binDir, process.platform === "win32" ? "opencode.exe" : "opencode");
-try {
-  linkSync(process.execPath, fakeExe);
-} catch {
-  copyFileSync(process.execPath, fakeExe); // another volume
+// The installed Node may be on another drive or deny hard links. Once we have
+// one local executable, link the other fake CLIs to it inside this test root.
+function fakeCli(path) {
+  const source = path === fakeExe ? process.execPath : fakeExe;
+  try {
+    linkSync(source, path);
+  } catch (e) {
+    if (!["EXDEV", "EACCES", "EPERM", "ENOTSUP", "EMLINK", "ENOSYS"].includes(e.code)) throw e;
+    copyFileSync(source, path, constants.COPYFILE_EXCL);
+  }
 }
+fakeCli(fakeExe);
 
+const serviceHomes = new Set([join(root, "old-home", ".config", "claude-workers")]);
 class Server {
   constructor(name, env = {}) {
     this.next = 1;
@@ -258,6 +285,8 @@ class Server {
         OPENCODE_CONFIG_DIR: join(root, "no-oc-config"), // the user's real OpenCode config stays out of the tests
         ...env,
     };
+    const home = this.env.WORKERS_HOME;
+    if (home && home.startsWith(root + sep) && resolve(home) === home) serviceHomes.add(home);
     this.child = bridgeBin
       ? /\.(cmd|bat)$/i.test(bridgeBin)
         ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bridgeBin], { stdio: ["pipe", "pipe", "inherit"], env: this.env })
@@ -316,7 +345,9 @@ async function stopFakeService(home) {
   const file = join(home, "job-service", "state", "opencode", "service.json");
   if (!existsSync(file)) return;
   const svc = JSON.parse(readFileSync(file, "utf8"));
-  await fetch(svc.url+"/test/stop",{signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  assert.match(svc.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const res = await fetch(svc.url+"/test/stop",{redirect:"error",signal:AbortSignal.timeout(5000),headers:{authorization:`Basic ${Buffer.from("opencode:"+svc.password).toString("base64")}`}});
+  assert.ok(res.ok, `Fake service shutdown failed (${res.status})`);
 }
 
 const one = new Server("state-one");
@@ -417,7 +448,7 @@ await test("OpenCode messages are admitted and tracked from either bridge withou
 
 await test("Claude keeps input open across results, correlates steering UUIDs, and resumes the session", async () => {
   const exe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
-  try { linkSync(process.execPath, exe); } catch { copyFileSync(process.execPath, exe); }
+  fakeCli(exe);
   const dir = join(root, "claude-steer-fake");
   mkdirSync(dir, { recursive: true });
   const file = join(root, "claude-steer-workers.json");
@@ -945,7 +976,7 @@ listed.stop();
 // ---- Antigravity stream-json ----
 
 const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
-try { linkSync(process.execPath, agyExe); } catch { copyFileSync(process.execPath, agyExe); }
+fakeCli(agyExe);
 
 async function withAgy(name, env, run) {
   const dir = join(root, "agy-" + name);
@@ -1201,12 +1232,12 @@ await test("Antigravity accepts a direct model reference in allow-any mode", () 
 await test("plan readings from concurrent Codex and Claude jobs are private and shared with other bridge instances", async () => {
   const claude = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
   if (!existsSync(claude)) {
-    try { linkSync(process.execPath, claude); } catch { copyFileSync(process.execPath, claude); }
+    fakeCli(claude);
   }
   const quotaBin = join(root, "quota-bin");
   mkdirSync(quotaBin);
   const codex = join(quotaBin, process.platform === "win32" ? "codex.exe" : "codex");
-  try { linkSync(process.execPath, codex); } catch { copyFileSync(process.execPath, codex); }
+  fakeCli(codex);
   await withAgy("shared-quota", {
     WORKERS_CLAUDE: "1", CLAUDE_EXE: claude, FAKE_CLAUDE_NODE: claude,
     WORKERS_CODEX: "1", CODEX_EXE: codex,
@@ -1331,11 +1362,7 @@ await nodeTest("Codex's events are read: the wrapped command, the last message a
 });
 
 const codexExe = join(binDir, process.platform === "win32" ? "codex.exe" : "codex");
-try {
-  linkSync(process.execPath, codexExe);
-} catch {
-  copyFileSync(process.execPath, codexExe);
-}
+fakeCli(codexExe);
 const codexFile = join(root, "workers-codex.json");
 writeFileSync(
   codexFile,
@@ -1737,7 +1764,14 @@ await test("with WORKERS_TASKS a job is an MCP task: the run returns at once and
   assert.match(gone.result.content[0].text, /^status: cancelled/);
 
   // the older protocol still works on the same server
-  assert.equal((await t.start()).serverInfo.version, bridgeBin ? "5.0.0" : "4.5.2");
+  let expectedVersion = "4.5.2";
+  if (bridgeBin) {
+    const manifest = readFileSync(join(here, "..", "bridge", "Cargo.toml"), "utf8");
+    const version = manifest.match(/^version\s*=\s*"([^"]+)"/m);
+    assert.ok(version, "bridge/Cargo.toml must have a version");
+    expectedVersion = version[1];
+  }
+  assert.equal((await t.start()).serverInfo.version, expectedVersion);
   t.stop();
 });
 
@@ -1879,7 +1913,7 @@ await test("context caps apply to Codex launch/thread config, OpenCode worker co
   const fakeCapDir = join(capDir, "fake");
   const claudeExe = join(binDir, process.platform === "win32" ? "claude.exe" : "claude");
   if (!existsSync(claudeExe)) {
-    try { linkSync(process.execPath, claudeExe); } catch { copyFileSync(process.execPath, claudeExe); }
+    fakeCli(claudeExe);
   }
   mkdirSync(ocSrc, { recursive: true });
   mkdirSync(cxHome, { recursive: true });
@@ -2407,15 +2441,17 @@ for (const pid of strays) {
   }
 }
 await sleep(500);
-// Only the fakes with a registration created in this test's unique scratch root.
-for (const folder of ["workers","lean-profile","capped-profile","signin-profile","close-profile","resume-profile","get-profile-service","deadline-profile","label-profile","steer-profile",join("old-home", ".config", "claude-workers")]) {
-  await stopFakeService(join(root, folder));
-}
-try {
-  rmSync(root, { recursive: true, force: true });
-} catch {
-  // a file still open on Windows: the temp folder is cleaned by the system
-}
+// Close every fake service even if a different service has already failed.
+await test("stop all registered test services", async () => {
+  const results = await Promise.allSettled([...serviceHomes].map(stopFakeService));
+  const failures = results.filter(r => r.status === "rejected");
+  if (failures.length) throw failures[0].reason;
+});
+process.off("exit", onExit);
+await test("remove the bridge test directory", () => {
+  removeScratch();
+  assert.ok(!existsSync(root), `Test directory remains: ${root}`);
+});
 console.log(
   failed
     ? `\n${failed} test(s) FAILED`
