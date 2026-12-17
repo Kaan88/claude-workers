@@ -4,34 +4,26 @@ import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { birth } from "../process-identity.mjs";
+import { birth } from "./birth.mjs";
 
+const bridgeBin = process.env.WORKERS_BRIDGE_BIN;
+assert.ok(bridgeBin && existsSync(bridgeBin), "Set WORKERS_BRIDGE_BIN to the Rust bridge executable");
 const root = mkdtempSync(join(tmpdir(), "workers-cli-"));
 after(() => rmSync(root, { recursive: true, force: true }));
-const cli = fileURLToPath(new URL("../workers.mjs", import.meta.url));
-const cliBin = process.env.WORKERS_CLI_BIN || process.env.WORKERS_BRIDGE_BIN || "";
+const cliBin = process.env.WORKERS_CLI_BIN || bridgeBin;
 const cliPrefix = process.env.WORKERS_CLI_ARGS_PREFIX
   ? process.env.WORKERS_CLI_ARGS_PREFIX.split(/\s+/).filter(Boolean)
   : /^workers-bridge(?:\.exe)?$/i.test(basename(cliBin))
     ? ["cli"]
     : [];
-const spawnCli = (args, options) => cliBin
-  ? /\.(cmd|bat)$/i.test(cliBin)
+const spawnCli = (args, options) => /\.(cmd|bat)$/i.test(cliBin)
     ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", cliBin, ...cliPrefix, ...args], options)
-    : spawn(cliBin, [...cliPrefix, ...args], options)
-  : spawn(process.execPath, [cli, ...args], options);
-const execCli = (args, options) => cliBin
-  ? /\.(cmd|bat)$/i.test(cliBin)
+    : spawn(cliBin, [...cliPrefix, ...args], options);
+const execCli = (args, options) => /\.(cmd|bat)$/i.test(cliBin)
     ? execute(process.env.ComSpec || "cmd.exe", ["/d", "/c", cliBin, ...cliPrefix, ...args], options)
-    : execute(cliBin, [...cliPrefix, ...args], options)
-  : execute(process.execPath, [cli, ...args], options);
+    : execute(cliBin, [...cliPrefix, ...args], options);
 const fixture = new URL("./fake-opencode.mjs", import.meta.url);
-const tty = join(root, "tty.mjs");
-writeFileSync(tty, 'if (process.argv[1]?.endsWith("workers.mjs")) {\n' +
-  '  Object.defineProperty(process.stdin, "isTTY", { value: true });\n' +
-  '  Object.defineProperty(process.stdout, "isTTY", { value: true });\n}\n');
 const exe = {};
 for (const name of ["opencode", "codex", "agy"]) {
   exe[name] = join(root, name + (process.platform === "win32" ? ".exe" : ""));
@@ -68,9 +60,7 @@ function profile() {
 
 function guide(p, args, input) {
   const child = spawnCli(args, {
-    env: cliBin
-      ? { ...p.env, WORKERS_FORCE_TTY: "1" }
-      : { ...p.env, NODE_OPTIONS: p.env.NODE_OPTIONS + " --import " + pathToFileURL(tty).href },
+    env: { ...p.env, WORKERS_FORCE_TTY: "1" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let content = "", rest = "", errors = "", sent = 0;
@@ -338,12 +328,11 @@ test("registration pins an OpenCode executable found only on setup's temporary P
   const original = '{"agents":{"kept":{"model":"original"}}}';
   writeFileSync(profiles, original);
   writeFileSync(config, '{"mcpServers":{}}');
-  const installer = fileURLToPath(new URL("../install.mjs", import.meta.url));
   const env = {
     ...p.env, OPENCODE_EXE: "", WORKERS_SETUP_PERSISTENT_PATH: "",
     PATH: dirname(exe.opencode) + (process.platform === "win32" ? ";" : ":") + p.env.PATH,
   };
-  await execute(process.execPath, [installer, "--register-only", "--bridge-dir", dirname(installer)], { env });
+  await execute(bridgeBin, ["install", "--register-only"], { env });
   assert.equal(JSON.parse(readFileSync(config, "utf8")).mcpServers.workers.env.OPENCODE_EXE, exe.opencode);
   assert.equal(readFileSync(profiles, "utf8"), original);
 });

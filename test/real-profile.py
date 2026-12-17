@@ -35,11 +35,16 @@ assert b"deepseek/deepseek-flash" in cli("models","--standalone",stdout=subproce
 bridge="--bridge" in sys.argv
 if bridge:
     env.update(WORKERS_HOME=str(base/"bridge"),OPENCODE_EXE=exe,WORKERS_OPENCODE_SERVICE_IDLE_MS="2000")
-    module=(pathlib.Path(__file__).resolve().parents[1]/"job-service.mjs").as_uri()
-    code=f"import {{acquire}} from '{module}'; const l=await acquire(); if(!l.svc) process.exit(2);console.log(l.svc.pid);process.stdin.resume();process.stdin.on('end',()=>l.release());"
-    holder=subprocess.Popen([shutil.which("node"),"--input-type=module","-e",code],cwd=base,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    pid=int(holder.stdout.readline())
+    # Hold a lease while the scratch CLI waits for input. An empty pipe
+    # produces an empty-input error on EOF before any update can be sent.
+    binary=str(pathlib.Path(os.environ["WORKERS_BRIDGE_BIN"]).resolve(strict=True))
+    holder=subprocess.Popen([binary,"auth","key","scratch"],cwd=base,env=env,stdin=subprocess.PIPE,stderr=subprocess.PIPE)
     reg=base/"bridge"/"job-service"/"state"/"opencode"/"service.json"
+    for _ in range(300):
+        if holder.poll() is not None: raise RuntimeError("scratch lease exited")
+        if reg.exists(): break
+        time.sleep(.1)
+    pid=json.loads(reg.read_bytes())["pid"]
     worker_cfg=(base/"bridge"/"job-service"/"config"/"opencode.json").read_text()
     assert "test-placeholder" not in worker_cfg
 else:

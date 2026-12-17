@@ -2058,6 +2058,87 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn idle_deadline_depends_on_in_flight_work() {
+        for (quiet, active, expected) in [
+            (1199, false, (1200, false)),
+            (1200, false, (1200, false)),
+            (1201, false, (1200, true)),
+            (1201, true, (2700, false)),
+            (2701, true, (2700, true)),
+        ] {
+            assert_eq!(idle_verdict(quiet, 1200, 2700, active), expected);
+        }
+        assert_eq!(idle_verdict(2800, 3000, 2700, true), (3000, false));
+    }
+
+    #[test]
+    fn timeout_describes_the_running_tool_or_background_work() {
+        assert_eq!(tool_label("task", None), "task");
+        assert_eq!(
+            tool_label("read", Some(&"x".repeat(120))),
+            format!("read \"{}\"", "x".repeat(80))
+        );
+        let mut tool: InFlight = serde_json::from_value(serde_json::json!({
+            "label": tool_label("shell", Some("  cargo\n build  ")), "since": 1000
+        }))
+        .unwrap();
+        assert_eq!(
+            idle_reason(1_200_000, None, 0),
+            "no output for 1200s, no tool call in flight"
+        );
+        assert_eq!(
+            idle_reason(2_700_000, Some(&tool), 2_711_000),
+            "no output for 2700s while tool shell \"cargo build\" was in flight for 2710s"
+        );
+        tool.background = Some(true);
+        assert!(
+            idle_reason(2_700_000, Some(&tool), 2_711_000).ends_with("had been running for 2710s")
+        );
+        tool.unknown = Some(true);
+        assert!(idle_reason(2_700_000, Some(&tool), 2_711_000).contains("open step"));
+    }
+
+    #[test]
+    fn resume_guidance_distinguishes_busy_idle_and_unknown_sessions() {
+        assert!(resume_note(false, "", None, None).contains("no session was created"));
+        assert!(resume_note(true, "s", None, None).contains("process tree was killed"));
+        assert!(resume_note(false, "s", Some(true), Some(false))
+            .contains("idle (its run was interrupted)"));
+        assert!(resume_note(false, "s", None, None).contains("wait a minute"));
+        let busy = resume_note(false, "s", Some(false), Some(true));
+        for text in ["STILL BUSY", "list", "cancel"] {
+            assert!(busy.contains(text));
+        }
+    }
+
+    #[test]
+    fn owner_identity_requires_a_matching_fresh_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let token = dir.path().join("instances").join(pid.to_string());
+        assert!(instance_alive(dir.path(), pid, None, 30_000, now_ms()));
+        assert!(!instance_alive(
+            dir.path(),
+            pid,
+            Some("abc"),
+            30_000,
+            now_ms()
+        ));
+        fs::create_dir(token.parent().unwrap()).unwrap();
+        fs::write(&token, "abc").unwrap();
+        let now = mtime_ms(&token);
+        assert!(instance_alive(dir.path(), pid, Some("abc"), 30_000, now));
+        assert!(!instance_alive(dir.path(), pid, Some("xyz"), 30_000, now));
+        assert!(!instance_alive(
+            dir.path(),
+            pid,
+            Some("abc"),
+            30_000,
+            now + 30_001
+        ));
+    }
+
     fn sample_job(id: &str, status: &str) -> JobState {
         JobState {
             id: id.into(),

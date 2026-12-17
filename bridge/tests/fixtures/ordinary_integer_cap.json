@@ -1,0 +1,7 @@
+{
+  "config": "{\n  \"provider\": {\n    \"fake\": {\n      \"models\": {\n        \"m\": {\n          \"limit\": {\n            \"context\": 250000,\n            \"input\": 250000,\n            \"output\": 12000\n          }\n        }\n      }\n    }\n  },\n  \"agent\": {\n    \"a\": {\n      \"model\": \"fake/m\"\n    }\n  },\n  \"compaction\": {\n    \"auto\": true\n  }\n}\n",
+  "order": [
+    "opencode.json"
+  ],
+  "values": "{}"
+}

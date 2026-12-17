@@ -116,7 +116,7 @@ fn file_url(path: &Path) -> String {
     }
 }
 
-/// The Rust bridge has its own version (5.x) while server.mjs stays at 4.x as the reference;
+/// The legacy MCP fixtures use a placeholder for the bridge version;
 /// everything else in a response must still be byte-identical.
 fn without_server_version(raw: String) -> String {
     let marker = "\"name\":\"claude-workers\",\"version\":\"";
@@ -134,15 +134,9 @@ fn without_server_version(raw: String) -> String {
 }
 
 #[test]
-fn initialize_and_tools_list_are_byte_identical_to_node() {
+fn mcp_responses_match_legacy_fixtures() {
     let dir = tempfile::tempdir().unwrap();
-    let root = repo_root();
-    let node = find_node();
-    let server_mjs = root.join("server.mjs");
-
-    let state_node = dir.path().join("state-node");
     let state_rust = dir.path().join("state-rust");
-    fs::create_dir_all(&state_node).unwrap();
     fs::create_dir_all(&state_rust).unwrap();
 
     let workers_file = dir.path().join("workers.json");
@@ -160,7 +154,7 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
     )
     .unwrap();
 
-    // Shared quota readings far in the future so both bridges render identical quota strings.
+    // Fixed quota readings keep the protocol fixture deterministic.
     let quota_json = r#"{
   "antigravity/gemini": {
     "readAt": 1700000000000,
@@ -172,7 +166,6 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
     "windows": [{ "name": "5-hour", "remaining": 0.72, "resetsAt": 4102444800, "rejected": false, "resetLabel": "18:00" }]
   }
 }"#;
-    fs::write(state_node.join("quota.json"), quota_json).unwrap();
     fs::write(state_rust.join("quota.json"), quota_json).unwrap();
 
     let base_env = |state_dir: &Path, tasks: &str| -> Vec<(&str, String)> {
@@ -212,11 +205,6 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
     };
 
     // 1. Standard MCP (2025-06-18)
-    let mut node_srv = McpClient::spawn(
-        &node,
-        &[server_mjs.to_str().unwrap()],
-        &base_env(&state_node, ""),
-    );
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &base_env(&state_rust, ""));
 
     let init_params = json!({
@@ -225,29 +213,23 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
         "clientInfo": { "name": "interop-test", "version": "1.0" }
     });
     assert_eq!(
-        without_server_version(rust_srv.rpc_raw("initialize", init_params.clone())),
-        without_server_version(node_srv.rpc_raw("initialize", init_params)),
-        "initialize response must be byte-identical to Node"
+        without_server_version(rust_srv.rpc_raw("initialize", init_params)),
+        include_str!("fixtures/initialize.json").trim_end(),
+        "initialize response must be byte-identical to the fixture"
     );
     assert_eq!(
         rust_srv.rpc_raw("tools/list", json!({})),
-        node_srv.rpc_raw("tools/list", json!({})),
-        "tools/list response must be byte-identical to Node"
+        include_str!("fixtures/tools-list.json").trim_end(),
+        "tools/list response must be byte-identical to the fixture"
     );
     assert_eq!(
         rust_srv.rpc_raw("ping", json!({})),
-        node_srv.rpc_raw("ping", json!({})),
-        "ping response must be byte-identical to Node"
+        include_str!("fixtures/ping.json").trim_end(),
+        "ping response must be byte-identical to the fixture"
     );
-    drop(node_srv);
     drop(rust_srv);
 
     // 2. Tasks protocol (WORKERS_TASKS=1, 2026-07-28)
-    let mut node_srv = McpClient::spawn(
-        &node,
-        &[server_mjs.to_str().unwrap()],
-        &base_env(&state_node, "1"),
-    );
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &base_env(&state_rust, "1"));
 
     let modern_meta = json!({
@@ -261,22 +243,21 @@ fn initialize_and_tools_list_are_byte_identical_to_node() {
     });
     assert_eq!(
         without_server_version(rust_srv.rpc_raw("server/discover", modern_meta.clone())),
-        without_server_version(node_srv.rpc_raw("server/discover", modern_meta.clone())),
-        "server/discover response must be byte-identical to Node"
+        include_str!("fixtures/server-discover-tasks.json").trim_end(),
+        "server/discover response must be byte-identical to the fixture"
     );
     assert_eq!(
         rust_srv.rpc_raw("tools/list", modern_meta.clone()),
-        node_srv.rpc_raw("tools/list", modern_meta),
-        "2026-07-28 tools/list response must be byte-identical to Node"
+        include_str!("fixtures/tools-list-tasks.json").trim_end(),
+        "2026-07-28 tools/list response must be byte-identical to the fixture"
     );
 }
 
 #[test]
-fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
+fn two_bridges_list_read_and_cancel_jobs_in_shared_state() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let node = find_node();
-    let server_mjs = root.join("server.mjs");
     let fake_agy_mjs = root.join("test").join("fake-agy.mjs");
 
     let state_dir = dir.path().join("shared-state");
@@ -337,12 +318,12 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
         ("WORKERS_INSIDE_WORKER", String::new()),
     ];
 
-    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+    let mut peer_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
 
-    // 1. Node starts a quick fake-agy job; Rust reads its result on the shared state dir.
-    let (start_text, is_err) = node_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
-    assert!(!is_err, "Node run failed: {start_text}");
+    // 1. The peer starts a quick fake-agy job; Rust reads its result on the shared state dir.
+    let (start_text, is_err) = peer_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
+    assert!(!is_err, "peer run failed: {start_text}");
     let job_id = start_text
         .strip_prefix("started ")
         .and_then(|s| s.split([' ', ',']).next())
@@ -357,9 +338,9 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
         "expected PONG from Rust result, got: {result_text}"
     );
 
-    // 2. Node starts a 3s fake-agy job (`FAKE:steer`); Rust sees it in `list` and cancels it via `.cancel`.
-    let (slow_text, slow_err) = node_srv.call_tool("run", json!({ "prompt": "FAKE:steer" }));
-    assert!(!slow_err, "Node slow run failed: {slow_text}");
+    // 2. The peer starts a 3s fake-agy job (`FAKE:steer`); Rust sees it in `list` and cancels it via `.cancel`.
+    let (slow_text, slow_err) = peer_srv.call_tool("run", json!({ "prompt": "FAKE:steer" }));
+    assert!(!slow_err, "peer slow run failed: {slow_text}");
     let slow_id = slow_text
         .strip_prefix("started ")
         .and_then(|s| s.split([' ', ',']).next())
@@ -381,7 +362,7 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
     }
     assert!(
         saw_running,
-        "Rust list did not see Node's running job {slow_id}"
+        "Rust list did not see peer's running job {slow_id}"
     );
 
     let (cancel_text, cancel_err) = rust_srv.call_tool("cancel", json!({ "job": slow_id }));
@@ -391,7 +372,7 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
         "unexpected cancel text: {cancel_text}"
     );
 
-    // 3. Reverse direction: Rust runs a fake-agy job; Node sees it in `list` and gets its `result`.
+    // 3. Reverse direction: Rust runs a fake-agy job; peer sees it in `list` and gets its `result`.
     let (rust_start, rust_err) = rust_srv.call_tool(
         "run",
         json!({ "prompt": "FAKE:steer FAKE:answer from-rust", "label": "Card fixes" }),
@@ -409,33 +390,33 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
     let short_id = rust_job_id.strip_suffix("-card-fixes").unwrap().to_string();
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut node_saw_running = false;
+    let mut peer_saw_running = false;
     while Instant::now() < deadline {
-        let (list_text, list_err) = node_srv.call_tool("list", json!({}));
+        let (list_text, list_err) = peer_srv.call_tool("list", json!({}));
         assert!(!list_err);
         if list_text.contains(&format!(
             "{rust_job_id} running · antigravity/gemini-4-hydrogen medium"
         )) {
-            node_saw_running = true;
+            peer_saw_running = true;
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
     assert!(
-        node_saw_running,
-        "Node list did not see Rust's running job {rust_job_id}"
+        peer_saw_running,
+        "Peer list did not see Rust's running job {rust_job_id}"
     );
 
-    // Node fetches result using the short id (without the label slug).
-    let (node_res, node_res_err) =
-        node_srv.call_tool("result", json!({ "job": short_id, "wait_seconds": 15 }));
-    assert!(!node_res_err, "Node result failed: {node_res}");
+    // peer fetches result using the short id (without the label slug).
+    let (peer_res, peer_res_err) =
+        peer_srv.call_tool("result", json!({ "job": short_id, "wait_seconds": 15 }));
+    assert!(!peer_res_err, "peer result failed: {peer_res}");
     assert!(
-        node_res.starts_with("from-rust"),
-        "expected from-rust reply via Node result, got: {node_res}"
+        peer_res.starts_with("from-rust"),
+        "expected from-rust reply via peer result, got: {peer_res}"
     );
 
-    // 4. Reverse cancel: Rust runs a slow job; Node cancels it via `.cancel` file.
+    // 4. Reverse cancel: Rust runs a slow job; peer cancels it via `.cancel` file.
     let (rust_slow, rust_slow_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:steer" }));
     assert!(!rust_slow_err, "Rust slow run failed: {rust_slow}");
     let rust_slow_id = rust_slow
@@ -445,18 +426,18 @@ fn node_runs_job_and_rust_lists_reads_result_and_cancels_on_same_state_dir() {
         .to_string();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        let (list_text, _) = node_srv.call_tool("list", json!({}));
+        let (list_text, _) = peer_srv.call_tool("list", json!({}));
         if list_text.contains(&format!("{rust_slow_id} running")) {
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let (node_cancel, node_cancel_err) =
-        node_srv.call_tool("cancel", json!({ "job": rust_slow_id }));
-    assert!(!node_cancel_err, "Node cancel failed: {node_cancel}");
+    let (peer_cancel, peer_cancel_err) =
+        peer_srv.call_tool("cancel", json!({ "job": rust_slow_id }));
+    assert!(!peer_cancel_err, "peer cancel failed: {peer_cancel}");
     assert!(
-        node_cancel.contains(&format!("{rust_slow_id} cancelled by its own server")),
-        "unexpected Node cancel text: {node_cancel}"
+        peer_cancel.contains(&format!("{rust_slow_id} cancelled by its own server")),
+        "unexpected peer cancel text: {peer_cancel}"
     );
 }
 
@@ -573,11 +554,10 @@ fn rust_agy_tasks_queue_and_memory_admission() {
 }
 
 #[test]
-fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
+fn rust_runs_codex_job_seen_steered_and_collected_from_peer_bridge() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let node = find_node();
-    let server_mjs = root.join("server.mjs");
     let fake_opencode_mjs = root.join("test").join("fake-opencode.mjs");
 
     let state_dir = dir.path().join("codex-interop-state");
@@ -640,9 +620,9 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
     ];
 
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
-    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+    let mut peer_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
 
-    // Rust starts a live Codex job; Node sees it in `list`, steers it via `.message` relay, and reads its `result`.
+    // Rust starts a live Codex job; peer sees it in `list`, steers it via `.message` relay, and reads its `result`.
     let (start_text, start_err) =
         rust_srv.call_tool("run", json!({ "worker": "cx", "prompt": "FAKE:steer" }));
     assert!(!start_err, "Rust Codex run failed: {start_text}");
@@ -655,7 +635,7 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_running = false;
     while Instant::now() < deadline {
-        let (list_text, list_err) = node_srv.call_tool("list", json!({}));
+        let (list_text, list_err) = peer_srv.call_tool("list", json!({}));
         assert!(!list_err);
         if list_text.contains(&format!("{job_id} running · codex/gpt-test high"))
             && list_text.contains("last tool shell")
@@ -667,19 +647,19 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
     }
     assert!(
         saw_running,
-        "Node list did not see Rust's running Codex job {job_id}"
+        "Peer list did not see Rust's running Codex job {job_id}"
     );
 
-    let (msg_text, msg_err) = node_srv.call_tool(
+    let (msg_text, msg_err) = peer_srv.call_tool(
         "message",
         json!({ "job": job_id, "text": "FROM NODE BRIDGE" }),
     );
-    assert!(!msg_err, "Node message relay failed: {msg_text}");
+    assert!(!msg_err, "peer message relay failed: {msg_text}");
     assert_eq!(msg_text, "accepted for turn");
 
     let (res_text, res_err) =
-        node_srv.call_tool("result", json!({ "job": job_id, "wait_seconds": 15 }));
-    assert!(!res_err, "Node result failed: {res_text}");
+        peer_srv.call_tool("result", json!({ "job": job_id, "wait_seconds": 15 }));
+    assert!(!res_err, "peer result failed: {res_text}");
     assert!(
         res_text.starts_with("FROM NODE BRIDGE\n"),
         "expected steered Codex reply, got: {res_text}"
@@ -691,11 +671,10 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_node_bridge() {
 }
 
 #[test]
-fn mixed_node_and_rust_share_one_opencode_service() {
+fn two_bridges_share_one_opencode_service() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let node = find_node();
-    let server_mjs = root.join("server.mjs");
     let fake_opencode_mjs = root.join("test").join("fake-opencode.mjs");
 
     let oc_exe = dir.path().join(if cfg!(windows) {
@@ -737,7 +716,7 @@ fn mixed_node_and_rust_share_one_opencode_service() {
     ];
 
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
-    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
+    let mut peer_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
 
     // 1. Rust runs an OpenCode job, launching the shared OpenCode service.
     let (r_start, r_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
@@ -752,18 +731,18 @@ fn mixed_node_and_rust_share_one_opencode_service() {
     assert!(!r_res_err, "Rust OpenCode result failed: {r_res}");
     assert!(r_res.starts_with("PONG"), "unexpected Rust reply: {r_res}");
 
-    // 2. Node runs an OpenCode job through the exact same shared OpenCode service.
-    let (n_start, n_err) = node_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
-    assert!(!n_err, "Node OpenCode run failed: {n_start}");
+    // 2. peer runs an OpenCode job through the exact same shared OpenCode service.
+    let (n_start, n_err) = peer_srv.call_tool("run", json!({ "prompt": "FAKE:quick" }));
+    assert!(!n_err, "peer OpenCode run failed: {n_start}");
     let n_id = n_start
         .strip_prefix("started ")
         .and_then(|s| s.split([' ', ',']).next())
-        .expect("node job id")
+        .expect("peer job id")
         .to_string();
     let (n_res, n_res_err) =
-        node_srv.call_tool("result", json!({ "job": n_id, "wait_seconds": 20 }));
-    assert!(!n_res_err, "Node OpenCode result failed: {n_res}");
-    assert!(n_res.starts_with("PONG"), "unexpected Node reply: {n_res}");
+        peer_srv.call_tool("result", json!({ "job": n_id, "wait_seconds": 20 }));
+    assert!(!n_res_err, "peer OpenCode result failed: {n_res}");
+    assert!(n_res.starts_with("PONG"), "unexpected peer reply: {n_res}");
 
     // Both bridges must have shared ONE service instance.
     let services_log = fs::read_to_string(fake_dir.join("services.log")).unwrap_or_default();
@@ -777,7 +756,7 @@ fn mixed_node_and_rust_share_one_opencode_service() {
         "expected exactly one shared OpenCode service, got: {services_log}"
     );
 
-    // 3. Rust starts a steering OpenCode job; Node steers it via cross-bridge relay.
+    // 3. Rust starts a steering OpenCode job; peer steers it via cross-bridge relay.
     let (s_start, s_err) = rust_srv.call_tool("run", json!({ "prompt": "FAKE:steer:2500" }));
     assert!(!s_err, "Rust steer run failed: {s_start}");
     let s_id = s_start
@@ -805,11 +784,11 @@ fn mixed_node_and_rust_share_one_opencode_service() {
         "Rust OpenCode steer job never recorded session"
     );
 
-    let (msg_text, msg_err) = node_srv.call_tool(
+    let (msg_text, msg_err) = peer_srv.call_tool(
         "message",
         json!({ "job": s_id, "text": "FROM NODE TO RUST OC" }),
     );
-    assert!(!msg_err, "Node -> Rust OpenCode steer failed: {msg_text}");
+    assert!(!msg_err, "peer -> Rust OpenCode steer failed: {msg_text}");
     assert_eq!(msg_text, "admitted");
 
     let (steer_res, steer_err) =
@@ -847,7 +826,7 @@ fn mixed_node_and_rust_share_one_opencode_service() {
 
     // 5. Shut down the fake OpenCode service cleanly.
     drop(rust_srv);
-    drop(node_srv);
+    drop(peer_srv);
     let reg = home_dir
         .join("job-service")
         .join("state")
@@ -1173,18 +1152,14 @@ process.exit(0);
 }
 
 #[test]
-fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
+fn legacy_state_fixtures_and_windows_state_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
     let home_dir = tmp.path().join("home");
     fs::create_dir_all(&state_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
 
-    let node = find_node();
-    let server_mjs = repo_root().join("server.mjs");
-
-    // 1. Synthetic orphaned running job -> Node reconciles it (writing real fractional mtimeMs
-    //    into `finished`), plus completed & pending jobs with fractional fields and pending messages.
+    // Legacy fractional timestamps and pending messages must survive reconciliation.
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1264,30 +1239,30 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
         ("WORKERS_INSIDE_WORKER", String::new()),
     ];
 
-    // Let Node reconcile the orphaned job first.
-    let mut node_srv = McpClient::spawn(&node, &[server_mjs.to_str().unwrap()], &shared_env);
-    node_srv.rpc("initialize", json!({}));
-    let (node_list, nl_err) = node_srv.call_tool("list", json!({}));
-    assert!(!nl_err, "Node list failed: {node_list}");
+    // Let peer reconcile the orphaned job first.
+    let mut peer_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
+    peer_srv.rpc("initialize", json!({}));
+    let (peer_list, nl_err) = peer_srv.call_tool("list", json!({}));
+    assert!(!nl_err, "Peer list failed: {peer_list}");
     assert!(
-        node_list.contains("job_orphan_1"),
-        "Node list missing orphan: {node_list}"
+        peer_list.contains("job_orphan_1"),
+        "Peer list missing orphan: {peer_list}"
     );
     assert!(
-        node_list.contains("job_pend_1"),
-        "Node list missing pending: {node_list}"
+        peer_list.contains("job_pend_1"),
+        "Peer list missing pending: {peer_list}"
     );
 
-    // Now Rust reads all three (including the Node-reconciled orphan with fractional finished).
+    // Now Rust reads all three (including the peer-reconciled orphan).
     let mut rust_srv = McpClient::spawn(&rust_bridge_bin(), &[], &shared_env);
     rust_srv.rpc("initialize", json!({}));
     let (r_orphan, ro_err) = rust_srv.call_tool("result", json!({ "job": "job_orphan_1" }));
     assert!(
         ro_err && r_orphan.contains("status: lost") && !r_orphan.contains("unknown job"),
-        "Rust must recognize Node-reconciled orphan job as lost: {r_orphan}"
+        "Rust must recognize peer-reconciled orphan job as lost: {r_orphan}"
     );
     let (r_done, rd_err) = rust_srv.call_tool("result", json!({ "job": "job_done_1" }));
-    assert!(!rd_err, "Rust rejected Node completed job: {r_done}");
+    assert!(!rd_err, "Rust rejected peer completed job: {r_done}");
     assert!(r_done.contains("node completed ok"), "got: {r_done}");
     let (r_list, rl_err) = rust_srv.call_tool("list", json!({}));
     assert!(!rl_err, "Rust list failed: {r_list}");
@@ -1296,7 +1271,7 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
         "Rust list missing pending: {r_list}"
     );
 
-    // Reverse direction: Rust-format completed & lost records read cleanly by Node.
+    // Reverse direction: a second bridge reads a completed record.
     fs::write(
         state_dir.join("job_done_2.json"),
         serde_json::to_string(&json!({
@@ -1313,10 +1288,10 @@ fn bidirectional_node_rust_state_fixtures_and_windows_state_dir() {
         .unwrap(),
     )
     .unwrap();
-    let (n_done, nd_err) = node_srv.call_tool("result", json!({ "job": "job_done_2" }));
-    assert!(!nd_err, "Node rejected Rust completed job: {n_done}");
+    let (n_done, nd_err) = peer_srv.call_tool("result", json!({ "job": "job_done_2" }));
+    assert!(!nd_err, "peer rejected Rust completed job: {n_done}");
     assert!(n_done.contains("rust completed ok"), "got: {n_done}");
-    drop(node_srv);
+    drop(peer_srv);
     drop(rust_srv);
 
     // 2. Windows default state dir parity: TEMP wins over TMP when WORKERS_STATE_DIR is unset.
@@ -1512,11 +1487,8 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
 }
 
 #[test]
-fn opencode_config_generation_bytes_and_hash_match_node_across_fixtures() {
-    let repo = repo_root();
-    let node = find_node();
+fn opencode_config_generation_bytes_and_hash_match_legacy_fixtures() {
     let rust_bin = rust_bridge_bin();
-    let job_service_url = file_url(&repo.join("job-service.mjs"));
 
     struct Fixture {
         name: &'static str,
@@ -1608,19 +1580,18 @@ fn opencode_config_generation_bytes_and_hash_match_node_across_fixtures() {
         let workers_file = home.join("workers.json");
         fs::write(&workers_file, fx.workers_json).unwrap();
 
-        let js_root = home.join("job-service");
-        let gen_file = js_root.join("generation.json");
-        let limits_file = js_root.join("model-limits.json");
+        let service_root = home.join("job-service");
+        let gen_file = service_root.join("generation.json");
+        let limits_file = service_root.join("model-limits.json");
         let cfg_name = if fx.files.iter().any(|(n, _)| *n == "opencode.jsonc") {
             "opencode.jsonc"
         } else {
             "opencode.json"
         };
-        let cfg_dst = js_root.join("config").join(cfg_name);
+        let cfg_dst = service_root.join("config").join(cfg_name);
 
-        let reset_js_root = || {
-            let _ = fs::remove_dir_all(&js_root);
-            fs::create_dir_all(&js_root).unwrap();
+        {
+            fs::create_dir_all(&service_root).unwrap();
             if let Some(lim) = fx.known_limits {
                 fs::write(&limits_file, lim).unwrap();
             }
@@ -1630,36 +1601,42 @@ fn opencode_config_generation_bytes_and_hash_match_node_across_fixtures() {
                 r#"{"hash":"seed","files":[],"pid":null,"launch":"expired","requested":1}"#,
             )
             .unwrap();
-        };
+        }
 
-        // 1. Run Node generator.
-        reset_js_root();
-        let script = format!(
-            "import {{ acquire }} from {:?}; const l = await acquire({{ waitForConfig: false }}); l.release();",
-            job_service_url
+        // Paths are part of the digest, so a fixed hash would depend on the capture machine.
+        // Freeze the legacy file order and bytes, then add this run's temporary paths.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{}.json", fx.name));
+        let expected: Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+        let expected_bytes = expected["config"].as_str().unwrap().as_bytes();
+        let mut digest = workers_core::jsonc::Sha256::new();
+        digest.update(
+            json!([src, service_root.join("config")])
+                .to_string()
+                .as_bytes(),
         );
-        let node_out = Command::new(&node)
-            .args(["--input-type=module", "-e", &script])
-            .env("WORKERS_HOME", &home)
-            .env("OPENCODE_CONFIG_DIR", &src)
-            .env("WORKERS_FILE", &workers_file)
-            .env("OPENCODE_EXE", "nonexistent-opencode-exe")
-            .output()
-            .expect("run Node job-service.mjs");
-        assert!(
-            node_out.status.success(),
-            "[{}] Node generator failed: {}",
-            fx.name,
-            String::from_utf8_lossy(&node_out.stderr)
-        );
-        let node_gen: Value =
-            serde_json::from_str(&fs::read_to_string(&gen_file).unwrap()).unwrap();
-        let node_hash = node_gen["hash"].as_str().unwrap().to_string();
-        let node_bytes = fs::read(&cfg_dst).expect("Node wrote generated config");
+        for item in expected["order"].as_array().unwrap() {
+            let name = item.as_str().unwrap();
+            let bytes = if name == cfg_name {
+                if let Some(values) = expected["values"].as_str() {
+                    digest.update(values.as_bytes());
+                }
+                expected_bytes
+            } else {
+                fx.files
+                    .iter()
+                    .find(|(path, _)| *path == name)
+                    .unwrap()
+                    .1
+                    .as_bytes()
+            };
+            let relative = name.replace('/', std::path::MAIN_SEPARATOR_STR);
+            digest.update(json!([relative, bytes.len()]).to_string().as_bytes());
+            digest.update(bytes);
+        }
+        let expected_hash = digest.finalize_hex();
 
-        // 2. Run Rust generator on exact same paths via `workers-bridge auth status`
-        // (invokes Profile::acquire -> snapshot -> install_generation directly).
-        reset_js_root();
         let _rust_out = Command::new(&rust_bin)
             .args(["auth", "status"])
             .env("WORKERS_STATE_DIR", &state)
@@ -1681,16 +1658,16 @@ fn opencode_config_generation_bytes_and_hash_match_node_across_fixtures() {
 
         assert_eq!(
             String::from_utf8_lossy(&rust_bytes),
-            String::from_utf8_lossy(&node_bytes),
-            "[{}] generated {cfg_name} bytes differ between Rust and Node",
+            String::from_utf8_lossy(expected_bytes),
+            "[{}] generated {cfg_name} bytes differ from the legacy fixture",
             fx.name
         );
         // The hash covers the files in name order. Only Windows has the ICU collation Node uses, so
         // elsewhere names with accents may sort differently.
         if cfg!(windows) || fx.files.iter().all(|(name, _)| name.is_ascii()) {
             assert_eq!(
-                rust_hash, node_hash,
-                "[{}] generation hash differs between Rust and Node",
+                rust_hash, expected_hash,
+                "[{}] generation hash differs from the legacy fixture",
                 fx.name
             );
         }

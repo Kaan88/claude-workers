@@ -2,7 +2,7 @@
 import ctypes, json, os, pathlib, shutil, subprocess, tempfile, time
 from ctypes import wintypes as w
 
-repo = pathlib.Path(__file__).resolve().parents[1]
+binary = str(pathlib.Path(os.environ["WORKERS_BRIDGE_BIN"]).resolve(strict=True))
 exe = shutil.which("opencode.exe")
 node = shutil.which("node.exe")
 assert exe and node and os.name == "nt"
@@ -34,10 +34,17 @@ def exercise(old, job_kill=False):
     for k in ["USERPROFILE","HOME","XDG_DATA_HOME","XDG_STATE_HOME","XDG_CONFIG_HOME","XDG_CACHE_HOME","OPENCODE_CONFIG_DIR","WORKERS_HOME"]:
         (base/k).mkdir()
         env[k]=str(base/k)
-    env.update(OPENCODE_DB=str(base/"scratch.db"), OPENCODE_EXE=exe, WORKERS_OPENCODE_SERVICE_IDLE_MS="4000", PWD=str(base))
+    env.update(WORKERS_BRIDGE_BIN=binary, OPENCODE_DB=str(base/"scratch.db"), OPENCODE_EXE=exe, WORKERS_OPENCODE_SERVICE_IDLE_MS="4000", PWD=str(base))
     reg=base/"XDG_STATE_HOME"/"opencode"/"service.json" if old else base/"WORKERS_HOME"/"job-service"/"state"/"opencode"/"service.json"
-    code=("import {spawn} from 'node:child_process'; spawn(process.env.OPENCODE_EXE,['serve','--service','--hostname','127.0.0.1','--port','0'],{detached:true,stdio:'ignore'}).unref();" if old else
-          f"import {{acquire}} from '{(repo/'job-service.mjs').as_uri()}'; const lease=await acquire(); if (!lease.svc) process.exit(2);")
+    if old:
+        code = ("import {spawn} from 'node:child_process'; "
+                "spawn(process.env.OPENCODE_EXE,['serve','--service','--hostname','127.0.0.1','--port','0'],{detached:true,stdio:'ignore'}).unref();")
+    else:
+        # The scratch bridge holds a service lease while waiting on an empty
+        # pipe. No bytes are written to it and the profile is disposable.
+        code = ("import {spawn} from 'node:child_process'; "
+                "const holder=spawn(process.env.WORKERS_BRIDGE_BIN,['auth','key','scratch'],{stdio:['pipe','ignore','inherit']});"
+                "holder.on('exit',()=>process.exit(2));")
     p=subprocess.Popen([node,"--input-type=module","-e","await new Promise(ok=>process.stdin.once('data',ok));"+code+"console.log('ready');setInterval(()=>{},10000);"],cwd=base,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     handle=job=None
     try:

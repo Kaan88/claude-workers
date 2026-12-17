@@ -5,7 +5,7 @@ Have Claude Code hand off code reviews, edits, or research to **workers** runnin
 - **Workers bridge** is the MCP server named `workers` inside Claude Code. It starts jobs and returns their results.
 - **Claude Workers app** is the Windows interface for adding workers, managing sign-ins, and setting up the bridge.
 
-The **Node.js bridge is deprecated**. Use the native Rust bridge included in the Windows installer or built by `setup.sh` on macOS and Linux. Node.js is still used for development tests.
+The **Node.js bridge has been retired**. Use the native Rust bridge included in the Windows installer or built by `setup.sh` on macOS and Linux. Node.js is still used for development tests.
 
 ## What you need
 

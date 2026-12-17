@@ -3371,7 +3371,7 @@ mod tests {
     }
 
     #[test]
-    fn icu_locale_cmp_and_snapshot_hash_match_node_job_service() {
+    fn icu_locale_cmp_and_snapshot_hash_preserve_legacy_order() {
         let mut names = vec![
             "agent-foo.md",
             "agent_foo.md",
@@ -3403,8 +3403,6 @@ mod tests {
             ]
         );
 
-        // Compare the actual SHA-256 config hash produced by Rust `Profile::snapshot()` against
-        // Node's `job-service.mjs` on a real config directory with `_` vs `-` and mixed case.
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let src = dir.path().join("src");
@@ -3417,45 +3415,33 @@ mod tests {
         fs::write(src.join("agents").join("a-beta.md"), "lower-hyphen\n").unwrap();
         fs::write(src.join("opencode.json"), r#"{"model":"openai/gpt-5"}"#).unwrap();
 
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let job_service_url = {
-            let s = repo_root
-                .join("job-service.mjs")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if s.starts_with('/') {
-                format!("file://{s}")
-            } else {
-                format!("file:///{s}")
-            }
-        };
-        let out = std::process::Command::new("node")
-            .args([
-                "-e",
-                &format!(
-                    "import({url}).then(async m => {{ const l = await m.acquire({{}}); l.release(); }})",
-                    url = serde_json::to_string(&job_service_url).unwrap()
-                ),
-            ])
-            .env("WORKERS_HOME", &home)
-            .env("OPENCODE_CONFIG_DIR", &src)
-            .env("OPENCODE_EXE", dir.path().join("no-opencode.exe"))
-            .output()
-            .expect("run node job-service.mjs");
-        assert!(
-            out.status.success(),
-            "node job-service.mjs failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        // The digest includes the run-specific source and destination. Feed the
+        // legacy traversal order explicitly so a collation change fails this test.
+        let mut expected = Sha256::new();
+        expected.update(
+            json!([src, home.join("job-service").join("config")])
+                .to_string()
+                .as_bytes(),
         );
-        let gen_path = home.join("job-service").join("generation.json");
-        let node_gen: Value =
-            serde_json::from_str(&fs::read_to_string(&gen_path).unwrap()).unwrap();
-        let node_hash = node_gen["hash"].as_str().expect("node hash");
+        for name in [
+            "A_beta.md",
+            "a-beta.md",
+            "agent_foo.md",
+            "agent-foo.md",
+            "agent.foo.md",
+            "opencode.json",
+        ] {
+            let path = if name == "opencode.json" {
+                expected.update(b"{}");
+                PathBuf::from(name)
+            } else {
+                Path::new("agents").join(name)
+            };
+            let bytes = fs::read(src.join(&path)).unwrap();
+            expected.update(json!([path, bytes.len()]).to_string().as_bytes());
+            expected.update(&bytes);
+        }
 
-        // Build matching Rust Profile with the exact same `home` and `src`.
         let root = home.join("job-service");
         let dst = root.join("config");
         let xdg_state_home = root.join("state");
@@ -3484,8 +3470,9 @@ mod tests {
         };
         let rust_hash = profile.snapshot().unwrap().hash;
         assert_eq!(
-            rust_hash, node_hash,
-            "Rust and Node job-service.mjs must compute identical config hashes"
+            rust_hash,
+            expected.finalize_hex(),
+            "config hash must retain the legacy traversal order"
         );
     }
 

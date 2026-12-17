@@ -1,0 +1,9 @@
+{
+  "config": "{\n  \"compaction\": {\n    \"auto\": true,\n    \"prune\": false\n  },\n  \"providers\": {\n    \"deepseek\": {\n      \"options\": {\n        \"apiKey\": \"{env:WORKERS_PROVIDER_9e82fb9e9aa8c340ad5aa5c5}\",\n        \"timeout\": 30\n      },\n      \"models\": {\n        \"deepseek-flash\": {\n          \"limit\": {\n            \"context\": 175000,\n            \"input\": 175000,\n            \"output\": 12000\n          },\n          \"variants\": {\n            \"1\": {\n              \"temp\": 1\n            },\n            \"2\": {\n              \"temp\": 0\n            }\n          }\n        }\n      }\n    }\n  },\n  \"agents\": {\n    \"flash\": {\n      \"model\": \"deepseek/deepseek-flash\"\n    },\n    \"tight\": {\n      \"model\": \"deepseek/deepseek-flash\"\n    }\n  }\n}\n",
+  "order": [
+    "agents/café.md",
+    "agents/caz.md",
+    "opencode.jsonc"
+  ],
+  "values": "{\"WORKERS_PROVIDER_9e82fb9e9aa8c340ad5aa5c5\":\"sk-secret-123\"}"
+}
