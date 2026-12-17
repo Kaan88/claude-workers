@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
@@ -333,6 +333,8 @@ test("registration pins an OpenCode executable found only on setup's temporary P
     PATH: dirname(exe.opencode) + (process.platform === "win32" ? ";" : ":") + p.env.PATH,
   };
   await execute(bridgeBin, ["install", "--register-only"], { env });
-  assert.equal(JSON.parse(readFileSync(config, "utf8")).mcpServers.workers.env.OPENCODE_EXE, exe.opencode);
+  // The installer canonicalizes PATH entries, including Windows 8.3 aliases like RUNNER~1.
+  const pinned = JSON.parse(readFileSync(config, "utf8")).mcpServers.workers.env.OPENCODE_EXE;
+  assert.equal(pinned, realpathSync.native(exe.opencode));
   assert.equal(readFileSync(profiles, "utf8"), original);
 });
