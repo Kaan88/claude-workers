@@ -1185,7 +1185,20 @@ impl StateStore {
 
     pub fn pending_states(&self, shared: &[JobState]) -> Vec<JobState> {
         let mut list: Vec<JobState> = shared.iter().filter(|s| s.is_pending()).cloned().collect();
-        list.sort_by_key(|s| s.started);
+        // Directory iteration and the local job map have no submission order.
+        // Job IDs end in a decimal sequence and an optional "-label".
+        list.sort_by(|a, b| {
+            fn key(job: &JobState) -> (u64, u32, Option<u64>, &str) {
+                let sequence = job
+                    .id
+                    .split('-')
+                    .next()
+                    .and_then(|s| s.rsplit_once('_'))
+                    .and_then(|(_, n)| n.parse().ok());
+                (job.started, job.owner, sequence, &job.id)
+            }
+            key(a).cmp(&key(b))
+        });
         list
     }
 
@@ -2083,6 +2096,29 @@ mod tests {
             message_relay: None,
             messages: None,
             extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn pending_states_break_same_millisecond_ties_by_numeric_job_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().to_owned());
+        let mut earlier = sample_job("job_ab_20", "running");
+        earlier.started -= 1;
+        let mut jobs = vec![
+            sample_job("job_ab_10-a-label", "queued"),
+            sample_job("job_ab_3", "queued"),
+            earlier,
+            sample_job("job_ab_2", "queued"),
+        ];
+        for _ in 0..jobs.len() {
+            let pending = store.pending_states(&jobs);
+            let ids: Vec<_> = pending.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["job_ab_20", "job_ab_2", "job_ab_3", "job_ab_10-a-label"]
+            );
+            jobs.rotate_left(1);
         }
     }
 
