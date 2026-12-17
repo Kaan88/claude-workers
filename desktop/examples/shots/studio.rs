@@ -325,6 +325,7 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     }));
     app.local_done(Reply::WorkerQuota(quota_file.clone(), local::WorkerQuotas::read(quota_file)));
     pair(&mut app, dir, "workers");
+    modal(&mut app, dir, "claude-mode", Action::ClaudeMode);
     modal(&mut app, dir, "edit-antigravity-worker", Action::Worker(Some("agy-reviewer".into())));
     super::shot_sized(&mut app, dir, "worker-sign-ins", 1240.0, 820.0);
     app.scroll[Page::Workers.index()] = 385.0;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -20,6 +20,79 @@ async function fake() {
   const args = process.argv.slice(1);
   const command = basename(args[0] || "");
   const threadId = randomUUID(), turn = { id: "turn_1", status: "interrupted" };
+  if (cli === "claude" && mode.startsWith("terminal")) {
+    assert.ok(process.stdin.isTTY && process.stdout.isTTY);
+    assert.ok(!args.includes("-p") && !args.includes("stream-json"));
+    assert.ok(args.includes("--strict-mcp-config"));
+    const resume = args.includes("--resume");
+    if (resume) {
+      assert.ok(!args.includes("--name") && !args.includes("--session-id"));
+    } else {
+      assert.match(args[args.indexOf("--name")+1],/^Worker job_/);
+    }
+    assert.equal(args[args.indexOf("--permission-mode")+1], "dontAsk");
+    assert.equal(args.at(-2),"--");
+    assert.ok(args.at(-1).endsWith("\n\ntest"));
+    const sessionId = args[args.indexOf(resume ? "--resume" : "--session-id")+1];
+    const dir = join(process.env.HOME,".claude","projects","project");
+    mkdirSync(dir,{recursive:true});
+    const file = join(dir,sessionId+".jsonl");
+    const row = data => JSON.stringify({sessionId,entrypoint:"cli",...data})+"\n";
+    const user = content => row({type:"user",message:{content}});
+    const answer = text => row({type:"assistant",message:{id:randomUUID(),stop_reason:"end_turn",content:[{type:"text",text}]}});
+    const end = row({type:"system",subtype:"turn_duration"});
+    if (resume) {
+      assert.ok(readFileSync(file,"utf8").includes("FINAL ✓"));
+      appendFileSync(file,user(args.at(-1))+answer("RESUMED")+end);
+      return delay(15000);
+    }
+    writeFileSync(file,answer("OLD")+end+user(args.at(-1)));
+    console.log("FAKE SCREEN ANSWER");
+    if (["terminal-steer","terminal-dialog","terminal-mid"].includes(mode)) {
+      process.stdin.setRawMode(true);
+      const draw = text => process.stdout.write("\x1b[?2004h\x1b[2J\x1b[H────────────\r\n> "+text+
+        "\r\n────────────\r\n  ⏵⏵ don't ask on · esc to interrupt\x1b[2;"+(3+text.length)+"H");
+      draw("");
+      writeFileSync("ready","1");
+      let buf="", pending="",count=0;
+      process.stdin.on("data",chunk=>{
+        buf+=chunk.toString();
+        if (!pending && buf.includes("\x1b[201~")) {
+          const paste=buf.match(/\x1b\[200~(.*?)\x1b\[201~/s);
+          assert.ok(paste);
+          pending=paste[1];
+          assert.match(pending,/^Worker follow-up [a-f0-9-]+: check [12]$/);
+          buf="";
+          if (mode==="terminal-dialog") process.stdout.write("\x1b[2J\x1b[HApprove command?");
+          else draw(pending);
+        } else if (pending && buf.includes("\r")) {
+          writeFileSync("entered","1");
+          const text=pending;
+          pending=buf="";
+          draw("");
+          if (mode==="terminal-mid") {
+            appendFileSync(file,row({type:"attachment",attachment:{type:"queued_command",
+              commandMode:"prompt",origin:{kind:"human"},humanTurn:true,prompt:text}})+answer("MID")+end);
+            return;
+          }
+          if (!count++) appendFileSync(file,answer("FIRST")+end);
+          setTimeout(()=>appendFileSync(file,user(text)+answer("FOLLOW "+count)+end),350);
+        }
+      });
+      return delay(15000);
+    }
+    if (mode==="terminal-error") return;
+    if (mode==="terminal-cancel") {
+      writeFileSync("ready","1");
+      return delay(15000);
+    }
+    appendFileSync(file,row({type:"user",toolUseResult:{backgroundTaskId:"b1"}})+answer("WAITING")+end);
+    await delay(450);
+    appendFileSync(file,user("<task-notification>\n<task-id>b1</task-id>")+answer("FINAL ✓")+end.slice(0,12));
+    await delay(450);
+    appendFileSync(file,end.slice(12));
+    return delay(15000);
+  }
   if (cli === "agy") {
     if (command === "usage") return out({ command: { data: { groups: [] } } });
     out({ event: "init", conversation_id: randomUUID(), init: { cwd: process.cwd() } });
@@ -121,7 +194,8 @@ async function run(scenario, worker) {
     WORKERS_MIN_FREE_MB:"0", WORKERS_SHUTDOWN_MS:"500",
     NODE_OPTIONS:"--import "+import.meta.url, CW_STREAM_CASE:scenario
   };
-  writeFileSync(env.WORKERS_FILE, JSON.stringify({magicContextInJobs:true,quotaReserve:10,workers:{
+  const claudeMode = scenario.startsWith("terminal") ? "cli" : undefined;
+  writeFileSync(env.WORKERS_FILE, JSON.stringify({claudeMode,magicContextInJobs:true,quotaReserve:10,workers:{
     cc:{runs:"claude",model:"sonnet"}, ag:{runs:"antigravity",model:"gemini-4-neon"},
     cx:{runs:"codex",model:"gpt-6"}, oc:{runs:"opencode",agent:"build",model:"fake/model"}
   }}));
@@ -145,12 +219,27 @@ async function run(scenario, worker) {
   const call = async (name,args) => (await request("tools/call",{name,arguments:args})).content[0].text;
   try {
     await request("initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"test",version:"0"}});
+    if (worker==="cc") {
+      const tools = await request("tools/list",{});
+      const description = tools.tools.find(t=>t.name==="run").inputSchema.properties.worker.description;
+      assert.equal(description.includes("interactive CLI:"),scenario.startsWith("terminal"));
+    }
     const start = () => call("run",{worker,prompt:"test",
-      allow_edits:!["refusal-repeat-ro","refusal-waiting","refusal-running"].includes(scenario)});
+      allow_edits:!scenario.startsWith("terminal") && !["refusal-repeat-ro","refusal-waiting","refusal-running"].includes(scenario)});
     const reply = await start();
+    if (scenario.startsWith("terminal")) assert.match(reply,/message .*queues a follow-up/);
     assert.match(reply,/\bjob_\w+/);
     const job = reply.match(/\bjob_\w+/)[0];
-    if (worker==="cx") {
+    if (["terminal-steer","terminal-dialog","terminal-mid"].includes(scenario)) {
+      for(let i=0;i<150 && !existsSync(join(cwd,"ready"));i++) await delay(20);
+      assert.ok(existsSync(join(cwd,"ready")));
+      for (const text of ["bad\x1b[201~","x".repeat(513)]) {
+        assert.match(await call("message",{job,text}),/plain text/);
+      }
+      assert.equal(await call("message",{job,text:"check 1"}),"queued");
+      if (scenario==="terminal-steer") assert.equal(await call("message",{job,text:"check 2"}),"queued");
+    }
+    if (worker==="cx" || scenario==="terminal-cancel") {
       for(let i=0;i<150 && !existsSync(join(cwd,"ready"));i++) await delay(20);
       assert.ok(existsSync(join(cwd,"ready")));
       await delay(100);
@@ -158,6 +247,26 @@ async function run(scenario, worker) {
     }
     const result=await call("result",{job});
     const saved=JSON.parse(readFileSync(join(state,job+".json")));
+    if (scenario==="terminal-mid") {
+      assert.match(result,/^MID/);
+      assert.equal(saved.messages[0].delivered,true);
+    }
+    if (scenario==="terminal-dialog") {
+      assert.equal(existsSync(join(cwd,"entered")),false);
+      assert.match(result,/input box/);
+      assert.equal(saved.messages[0].unconfirmed,true);
+    }
+    if (scenario==="terminal-steer") {
+      assert.match(result,/FIRST\s+FOLLOW 1\s+FOLLOW 2/);
+      assert.deepEqual(saved.messages.map(m=>m.delivered),[true,true]);
+    }
+    if (scenario==="terminal" && saved.status==="done") {
+      const next=await call("run",{worker,prompt:"test",session:saved.session});
+      const resumed=await call("result",{job:next.match(/\bjob_\w+/)[0]});
+      assert.match(resumed,/^RESUMED/);
+      assert.doesNotMatch(resumed,/OLD|WAITING|FINAL/);
+      assert.ok(resumed.includes("session: "+saved.session));
+    }
     if (worker==="cx" || worker==="ag") {
       assert.equal(saved.effort,"high");
       assert.equal(saved.effortDefault,true);
@@ -182,6 +291,9 @@ async function run(scenario, worker) {
 }
 
 for (const [scenario,worker,expected] of [
+  ["terminal","cc","done"], ["terminal-error","cc","failed"], ["terminal-cancel","cc","cancelled"],
+  ["terminal-steer","cc","done"], ["terminal-dialog","cc","failed"],
+  ["terminal-mid","cc","done"],
   ["refusal-waiting","ag","done"], ["refusal-running","ag","done"], ["auth-error","ag","failed"],
   ["refusal-error","ag","failed"], ["refusal-ok","ag","done"], ["refusal-empty","ag","failed"],
   ["refusal-repeat","ag","failed"], ["refusal-repeat-ro","ag","failed"],
@@ -190,5 +302,10 @@ for (const [scenario,worker,expected] of [
 ]) test(worker+" "+scenario,async()=>{
   const {result,saved}=await run(scenario,worker);
   assert.equal(saved.status,expected,result);
+  if (scenario==="terminal") {
+    assert.match(result,/^FINAL ✓/);
+    assert.doesNotMatch(result,/OLD|WAITING|FAKE SCREEN|cost \$/);
+    assert.match(result,/session: [a-f0-9-]{36}/);
+  }
   if (scenario==="eof") assert.match(result,worker==="cc"?/backend failed/:/OK/);
 });

@@ -22,6 +22,8 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 regex = "1"
 fancy-regex = "0.14"
 getrandom = "0.3"
+portable-pty = "0.9"
+claude-cli-compat = { git = "https://github.com/Kaan88/claude-switch.git", rev = "548cd0942d392f6e6c467eb309d37b0a64e360a2" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time"] }

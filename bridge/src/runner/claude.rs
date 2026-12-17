@@ -1,3 +1,5 @@
+mod terminal;
+
 use crate::{
     config::{compute_context_cap, effective_max_context, js_num, resolve_path, CLAUDE_PROVIDER},
     job::{finish_job, JobArgs, JobCancel, SteerRequest},
@@ -68,6 +70,25 @@ pub fn claude_args(
         "--input-format".into(),
         "stream-json".into(),
         "--verbose".into(),
+    ];
+    args.extend(common_args(
+        allow_edits,
+        model,
+        effort,
+        session,
+        instructions,
+    ));
+    args
+}
+
+fn common_args(
+    allow_edits: bool,
+    model: &str,
+    effort: &str,
+    session: &str,
+    instructions: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "--strict-mcp-config".into(),
         "--permission-mode".into(),
         if allow_edits { "auto" } else { "dontAsk" }.into(),
@@ -593,7 +614,7 @@ fn user_frame(id: &str, text: &str) -> String {
     format!("{frame}\n")
 }
 
-/// Runs a Claude Code (`claude -p --input-format stream-json --output-format stream-json`) job end-to-end.
+/// Both transports share admission, permissions, account selection and result formatting.
 pub async fn run_claude(
     state: Arc<Mutex<ServerState>>,
     job_id: String,
@@ -615,6 +636,7 @@ pub async fn run_claude(
         worker,
         accounts,
         use_account,
+        claude_mode,
         cwd,
         log_path,
         max_reply,
@@ -696,6 +718,7 @@ pub async fn run_claude(
             w,
             ws.accounts,
             ws.use_account,
+            ws.claude_mode,
             cwd,
             log_path,
             st.cfg.max_reply,
@@ -706,16 +729,11 @@ pub async fn run_claude(
         )
     };
 
-    let cli_args = claude_args(
-        allow_edits,
-        &model_ref,
-        &effort,
-        args.session.as_deref().unwrap_or(""),
-        worker
-            .as_ref()
-            .map(|w| w.instructions.as_str())
-            .unwrap_or(""),
-    );
+    let session = args.session.as_deref().unwrap_or("");
+    let instructions = worker
+        .as_ref()
+        .map(|w| w.instructions.as_str())
+        .unwrap_or("");
 
     let mut prompt = args.prompt.clone();
     if !args.files.is_empty() {
@@ -756,6 +774,38 @@ pub async fn run_claude(
     )
     .env;
     let env_vars = claude_env(&cwd, &accounts, &use_account, &job_id, &claude_cap_env);
+    match claude_mode.as_str() {
+        "cli" => {
+            let spec = terminal::Launch {
+                exe,
+                cwd,
+                env_vars,
+                log_file,
+                initial_text,
+                args: common_args(allow_edits, &model_ref, &effort, session, instructions),
+                session: session.to_owned(),
+                timeout_ms,
+                idle_ms,
+                tool_idle_ms,
+                max_reply,
+            };
+            terminal::run(state, job_id, spec, cancel_rx, steer_rx).await;
+            return;
+        }
+        "json" => {}
+        _ => {
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                "workers.json: claudeMode must be cli or json".into(),
+                false,
+            );
+            return;
+        }
+    }
+    let cli_args = claude_args(allow_edits, &model_ref, &effort, session, instructions);
     let mut cmd = Command::new(&exe);
     // Test hook: when node.exe is hard-linked as claude.exe, prepend "--" so node passes "-p" through.
     if env::var("FAKE_CLAUDE_NODE").ok().as_deref() == Some(exe.as_str()) {
@@ -801,38 +851,7 @@ pub async fn run_claude(
         None
     };
 
-    let transitioned = {
-        let mut st = state.lock().await;
-        let now = now_ms();
-        let can_run = st
-            .jobs
-            .get(&job_id)
-            .is_some_and(|j| j.state.is_pending() && !j.cancelled)
-            && !st.store.cancel_asked(&job_id)
-            && st.store.holds_slot_for(&job_id);
-        if can_run {
-            if let Some(job) = st.jobs.get_mut(&job_id) {
-                job.state.status = "running".into();
-                job.state.child_pid = (child_pid > 0).then_some(child_pid);
-                job.state.child_birth = child_birth.clone();
-                job.state.running = Some(now);
-                job.state.last_event = Some(now);
-                job.state.message_relay = Some(true);
-                let snap = job.state.clone();
-                st.store.save_state(&snap);
-            }
-            true
-        } else {
-            finish_job(
-                &mut st,
-                &job_id,
-                "cancelled",
-                "cancelled before it started".into(),
-                false,
-            );
-            false
-        }
-    };
+    let transitioned = mark_running(&state, &job_id, child_pid, child_birth, true).await;
     if !transitioned {
         let job_killed = child_job.as_ref().is_some_and(|cj| cj.terminate());
         if !job_killed {
@@ -1504,24 +1523,73 @@ pub async fn run_claude(
         return;
     }
 
-    let reply = if let Some(job) = st.jobs.get_mut(&job_id) {
+    complete(&mut st, &job_id, &acc, &text, max_reply, Some(acc.cost));
+}
+
+async fn mark_running(
+    state: &Mutex<ServerState>,
+    job_id: &str,
+    pid: u32,
+    birth: Option<String>,
+    relay: bool,
+) -> bool {
+    let mut st = state.lock().await;
+    if !st
+        .jobs
+        .get(job_id)
+        .is_some_and(|j| j.state.is_pending() && !j.cancelled)
+        || st.store.cancel_asked(job_id)
+        || !st.store.holds_slot_for(job_id)
+    {
+        finish_job(
+            &mut st,
+            job_id,
+            "cancelled",
+            "cancelled before it started".into(),
+            false,
+        );
+        return false;
+    }
+    let now = now_ms();
+    let s = &mut st.jobs.get_mut(job_id).expect("pending job").state;
+    s.status = "running".into();
+    s.child_pid = (pid > 0).then_some(pid);
+    s.child_birth = birth;
+    s.running = Some(now);
+    s.last_event = Some(now);
+    s.message_relay = Some(relay);
+    let snap = s.clone();
+    st.store.save_state(&snap);
+    true
+}
+
+fn complete(
+    st: &mut ServerState,
+    job_id: &str,
+    acc: &ClaudeAcc,
+    text: &str,
+    max_reply: usize,
+    cost: Option<f64>,
+) {
+    let reply = if let Some(job) = st.jobs.get_mut(job_id) {
         job.state.in_flight = None;
-        let stats_str = build_stats(&mut job.state, &acc, now);
+        let stats_str = build_stats(&mut job.state, acc, now_ms());
         let session_line = if job.state.session.is_empty() {
             String::new()
         } else {
+            let cost = cost.map(|n| format!(" · cost ${n:.4}")).unwrap_or_default();
             format!(
-                "session: {} (pass as `session` to continue this conversation) · cost ${:.4}\n",
-                job.state.session, acc.cost
+                "session: {} (pass as `session` to continue this conversation){cost}\n",
+                job.state.session
             )
         };
         let footer = format!("\n\n---\n{session_line}stats: {stats_str}");
         let body_max = max_reply.saturating_sub(footer.chars().count());
-        format!("{}{footer}", cap(&text, body_max, &job.state.log))
+        format!("{}{footer}", cap(text, body_max, &job.state.log))
     } else {
         return;
     };
-    finish_job(&mut st, &job_id, "done", reply, true);
+    finish_job(st, job_id, "done", reply, true);
 }
 
 #[cfg(test)]

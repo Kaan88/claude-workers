@@ -48,11 +48,18 @@ in the session inbox. OpenCode normally reads it at the next model step after cu
 goes idle before pickup, the bridge withdraws its pending messages. If cleanup cannot be verified, the bridge
 retries cleanup before starting another job on that session. Private standalone jobs refuse messages.
 
-For Claude Code, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
+For Claude Code in the default JSON mode, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
 the current tool calls finish, or in the next turn if the current one ends first. `result` marks messages delivered
 when Claude reports their UUIDs, which can be several in one result. Separate turns produce separate answers in
 the job result. After a result, Claude gets a grace period for any queued turn to start. A follow-up with no
 receipt after that period is reported as unconfirmed.
+
+In Claude CLI mode, `queued` means the bridge accepted a short follow-up (up to 512 UTF-8 bytes,
+six lines, no other control characters). The bridge submits one at a time through the terminal.
+Claude decides when to pick it up. Delivery requires a matching user message or a matching
+mid-turn `queued_command` attachment in the job's transcript.
+The job waits for the follow-up answer and includes separate completed turns in order. If the
+composer or delivery cannot be verified, check the job summary before resuming with `session`.
 
 For Antigravity, `message` writes a queued instruction. It runs as the next turn after the current turn's result, and the job includes each turn’s answer.
 
@@ -283,8 +290,25 @@ before. Give a job whose builds can stay silent for longer a larger `tool_idle_s
 
 ## Claude Code workers
 
-A worker with `runs: "claude"` runs Claude Code's own CLI (`claude -p`) through the same jobs: `result`,
+A worker with `runs: "claude"` runs Claude Code through the same jobs: `result`,
 `cancel`, the shared limits, and `session` to continue.
+
+Set **`"claudeMode": "cli"`** at the top level of `workers.json` to launch interactive Claude Code
+in a private terminal for each Claude job. Omit it or use `"json"` for the default `claude -p` stream.
+This setting affects the bridge's Claude Code workers only. It never enables disabled workers.
+An [upstream report](https://github.com/anthropics/claude-code/issues/97074) describes higher plan
+usage in print mode; the bridge makes no guarantee about the difference.
+
+- CLI mode sends the initial request as a positional argument after `--`. It can be visible to local
+  process inspection and is subject to OS command-line length limits. Use JSON mode for sensitive or long prompts.
+- Sign in and review folder trust in Claude Code first. For steering, the bridge checks the rendered
+  input box before pasting and checks the echoed message before sending Enter.
+  It requires local transcript recording. If the prompt is missing after 30 seconds, the job fails.
+  It never retries in print mode.
+- The bridge follows the selected account's session transcript, waits for the current prompt's
+  `end_turn` answer and `turn_duration` record, and waits for recorded background shell tasks.
+  Changes to Claude Code's transcript or terminal layout can break this mode. Dollar costs and fresh
+  quota readings require JSON mode. Existing quota reserve checks still apply at launch.
 
 - It runs on your Claude plan with Claude Code's full toolset and your CLAUDE.md files, but loads no MCP servers
   (`--strict-mcp-config`), so a worker can't start this bridge again.
@@ -371,7 +395,7 @@ The `worker` parameter description in `run` includes each worker's effective win
 
 ## Plan quota
 
-Codex and Claude Code report quota in their job streams. The bridge stores the latest readings per
+Codex and Claude Code (JSON mode) report quota in their job streams. The bridge stores the latest readings per
 plan in `quota.json` in its job state directory (`WORKERS_STATE_DIR`). Each reading has a timestamp
 and the remaining quota and reset time for each reported window. Worker descriptions in `list`
 and the Windows Workers page show the tightest current window. OpenCode workers have no quota

@@ -24,6 +24,15 @@ const AGY_MANUAL_MODEL: u16 = 71;
 const NETWORK: u16 = 72;
 const MAX_CONTEXT: u16 = 73;
 const DEFAULT_MAX_CONTEXT: u16 = 74;
+const CLAUDE_MODE: u16 = 75;
+const MODES: &[(&str, &str)] = &[("json", "Print JSON (-p)"), ("cli", "Interactive CLI")];
+
+fn claude_mode(file: &Value) -> &'static str {
+    match file.get("claudeMode") {
+        None => "json",
+        Some(value) => MODES.iter().find(|(key, _)| value == *key).map_or("", |m| m.0),
+    }
+}
 
 #[cfg(test)]
 mod editor_tests {
@@ -60,6 +69,11 @@ mod editor_tests {
             app.studio_action(Action::ToggleWorker(name.into()));
             expected["workers"][name]["disabled"] = json!(true);
         }
+        save_workers(&mut app, &expected);
+    }
+
+    fn save_workers(app: &mut App, expected: &Value) {
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
         let _guard = local::SAVE_TEST.lock().unwrap();
         app.studio_action(Action::ReviewSave);
         for job in app.take_local_jobs() {
@@ -73,7 +87,33 @@ mod editor_tests {
         assert!(report.is_ok(), "{:?}", report.err());
         app.save_done(draft, report);
         let saved: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
-        assert_eq!(saved, expected);
+        assert_eq!(&saved, expected);
+    }
+
+    #[test]
+    fn claude_mode_round_trip_preserves_workers_and_instructions() {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let mut expected = json!({"workers": {
+            "review": {"runs":"claude", "model":"haiku", "disabled":true, "instructions":"Review only."},
+            "other": {"runs":"codex", "readOnly":true}
+        }});
+        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
+        std::fs::write(&paths.workers, expected.to_string()).unwrap();
+        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
+        app.studio_action(Action::ClaudeMode);
+        assert_eq!(app.input(CLAUDE_MODE), "json");
+        pick(&mut app, CLAUDE_MODE, "cli");
+        app.submit_studio().unwrap();
+        expected["claudeMode"] = json!("cli");
+        save_workers(&mut app, &expected);
+        app.install_draft(LocalDraft::open(paths).unwrap());
+        app.studio_action(Action::ClaudeMode);
+        assert_eq!(app.input(CLAUDE_MODE), "cli");
+        pick(&mut app, CLAUDE_MODE, "json");
+        app.submit_studio().unwrap();
+        expected["claudeMode"] = json!("json");
+        save_workers(&mut app, &expected);
     }
 
     #[test]
@@ -271,6 +311,17 @@ impl App {
                     pal.muted,
                     v.x + v.w - hint_x,
                 );
+            }
+            v.y += 44.0;
+            let mode = claude_mode(d.workers());
+            let caption = MODES.iter().find(|m| m.0 == mode).map_or("Invalid mode", |m| m.1);
+            let label = "Claude Code mode";
+            let x = v.x + label_w.max(v.p.measure(Face::Ui, 13.0, label) + 14.0);
+            v.p.text(Face::Ui, 13.0, v.x, v.y + 16.0, label, pal.text, x - v.x);
+            v.select(Rect::new(x, v.y, 154.0, 32.0), caption, Action::ClaudeMode);
+            let hint_x = x + 168.0;
+            if v.x + v.w > hint_x + 180.0 {
+                v.p.text(Face::Ui, 12.5, hint_x, v.y + 16.0, "All Claude Code workers", pal.muted, v.x + v.w - hint_x);
             }
             v.y += 44.0;
         }
@@ -554,6 +605,22 @@ impl App {
                         .map(|w| Choice::new(w.name, w.name)),
                 );
                 self.open_picker("Default worker for Claude", choices, PickTarget::DefaultWorker);
+            }
+            Action::ClaudeMode => {
+                let mode = claude_mode(self.workers_document());
+                self.begin_form();
+                self.form_input(CLAUDE_MODE, mode, false);
+                self.open_form(Form::new(
+                    "Claude Code mode",
+                    Edit::ClaudeMode,
+                    "Apply to draft",
+                    vec![
+                        Row::Choice("Launch mode", CLAUDE_MODE, options(MODES)),
+                        Row::Text("Applies to existing and new Claude Code workers. Disabled workers stay disabled. Save changes and reconnect the bridge to refresh agent instructions.".into()),
+                        Row::Text("Print JSON supports quota updates. Use it for long or sensitive prompts.".into()),
+                        Row::Text("Interactive CLI requires a trusted folder and local transcripts. Initial prompts appear on the command line. Live messages queue up to 512 bytes and 6 lines each.".into()),
+                    ],
+                ));
             }
             Action::DefaultMaxContext => {
                 let current = local::default_max_context(self.workers_document())
@@ -867,6 +934,13 @@ impl App {
     pub(super) fn submit_worker_form(&mut self, form: &Form) -> Result<(), String> {
         match &form.edit {
             Edit::DeleteWorker(name) => local::delete_worker(self.draft_mut()?.workers_mut(), name),
+            Edit::ClaudeMode => {
+                let mode = self.input(CLAUDE_MODE);
+                if !MODES.iter().any(|m| m.0 == mode) {
+                    return Err("Choose a Claude Code mode.".into());
+                }
+                self.draft_mut()?.workers_mut()["claudeMode"] = json!(mode);
+            }
             Edit::DefaultMaxContext => {
                 let parsed = local::parse_max_context_input(&self.input(DEFAULT_MAX_CONTEXT))?;
                 local::set_default_max_context(self.draft_mut()?.workers_mut(), parsed);

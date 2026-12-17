@@ -116,6 +116,21 @@ test("list, add, default and remove preserve caller-owned data and serialize con
   assert.match(await p.cli("list"), /model-gateway-review \(default\)/);
 });
 
+test("existing and newly added Claude workers share the configured mode", async () => {
+  const p = profile();
+  const old = { runs: "claude", model: "haiku" };
+  p.write({workers:{old}});
+  assert.match(await p.cli("list"), /old .*print JSON/);
+  p.write({claudeMode:"cli",workers:{old,off:{...old,disabled:true}}});
+  await p.cli("add","review","--runs","claude","--model","sonnet","--read-only");
+  assert.equal(p.read().claudeMode,"cli");
+  assert.deepEqual(p.read().workers.old,old);
+  const list = await p.cli("list");
+  assert.match(list,/old .*interactive CLI.*haiku/);
+  assert.match(list,/review .*interactive CLI.*sonnet.*read-only/);
+  assert.match(list,/off\s+disabled/);
+});
+
 test("Antigravity add, list and read-only test use the selected worker", async () => {
   const p = profile();
   await p.cli("add", "agy-review", "--runs", "antigravity", "--model", "gemini-4-hydrogen", "--effort", "low",

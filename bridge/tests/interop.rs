@@ -22,6 +22,12 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // Never discover a personal Codex model cache or start the installed
+        // OpenCode service. Tests with their own shims override these below.
+        if let Some((_, home)) = env.iter().find(|(key, _)| *key == "WORKERS_HOME") {
+            cmd.env("CODEX_HOME", Path::new(home).join("codex"))
+                .env("OPENCODE_EXE", Path::new(home).join("no-opencode.exe"));
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }

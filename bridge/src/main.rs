@@ -53,6 +53,10 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(sub) = args.first().map(String::as_str) {
         match sub {
+            "--claude-cli-reader" => {
+                println!("{}", claude_cli_compat::MARKER);
+                return;
+            }
             "supervise" => {
                 let launch = args.get(1).map(String::as_str).unwrap_or("");
                 let env_port = args.get(2).and_then(|s| s.parse::<u16>().ok());

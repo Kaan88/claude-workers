@@ -112,6 +112,7 @@ pub enum Action {
     DeleteWorker(String),
     ToggleWorker(String),
     DefaultWorker,
+    ClaudeMode,
     DefaultMaxContext,
     Starters,
     SaveImportedWorkers,
@@ -226,6 +227,7 @@ enum Edit {
     Restart,
     Worker(Option<String>),
     DefaultMaxContext,
+    ClaudeMode,
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
@@ -836,6 +838,7 @@ impl App {
             | Action::ToggleWorker(_)
             | Action::DefaultWorker
             | Action::DefaultMaxContext
+            | Action::ClaudeMode
             | Action::Starters
             | Action::SaveImportedWorkers
             | Action::OpenWorkerAgent(_)
@@ -937,7 +940,7 @@ impl App {
             | Edit::SchemaRemove(_)
             | Edit::SchemaBranch(_)
             | Edit::Restart => self.submit_configuration_form(&form),
-            Edit::Worker(_) | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
+            Edit::Worker(_) | Edit::ClaudeMode | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
             Edit::BridgeSetup => self.submit_bridge_form(),

@@ -605,6 +605,7 @@ pub struct WorkerSettings {
     pub accounts: Vec<String>,
     #[allow(dead_code)] // Used in Phase 1b/2 Claude runner
     pub use_account: String,
+    pub claude_mode: String,
     pub magic: bool,
     pub quota_reserve: f64,
     pub max_context: u64,
@@ -617,6 +618,7 @@ impl Default for WorkerSettings {
             def: String::new(),
             accounts: Vec::new(),
             use_account: "same".into(),
+            claude_mode: "json".into(),
             magic: false,
             quota_reserve: 5.0,
             max_context: 0,
@@ -859,6 +861,10 @@ pub fn worker_settings(raw: &Value) -> WorkerSettings {
         def,
         accounts,
         use_account,
+        claude_mode: raw
+            .get("claudeMode")
+            .map_or("json", |v| v.as_str().unwrap_or(""))
+            .into(),
         magic,
         quota_reserve,
         max_context,
