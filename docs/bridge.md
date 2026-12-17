@@ -7,6 +7,8 @@ API, which doesn't count against your Claude usage limits), Claude Code itself i
 OpenAI's Codex CLI (on your ChatGPT plan, with image generation), or Google's Antigravity CLI (on your Antigravity plan).
 Claude plans and reviews; the workers do the hands-on work.
 
+**Deprecated:** The legacy Node.js bridge (`server.mjs`) remains in the repository for compatibility testing. Use `workers-bridge` for new installations and upgrades.
+
 ## What does what
 
 | Piece | What it is |
