@@ -451,6 +451,38 @@ Needs Rust/Cargo (when building from source) and Claude Code and/or Claude Deskt
    Sign in in Claude Workers › Workers or run `workers-bridge auth login deepseek`.
 3. Restart Claude Code / the desktop app.
 
+## OpenCode as the MCP client
+
+Use a bridge build whose `--help` lists `--opencode-mcp`. Older binaries can
+ignore unknown flags and expose the full catalog. Add this entry under
+`mcp.servers` in OpenCode 2, substituting absolute paths:
+
+```json
+{
+  "cliworkers": {
+    "type": "local",
+    "command": ["/path/to/workers-bridge", "--opencode-mcp"],
+    "environment": { "WORKERS_STATE_DIR": "/path/to/separate/job-state" },
+    "protocol": "legacy"
+  }
+}
+```
+
+The bridge reads the usual `workers.json` directly. Disabled and OpenCode
+workers are excluded from discovery and execution. Claude, Codex and
+Antigravity names receive `cc-`, `codex-` and `agy-` respectively unless
+already prefixed. An optional alias after the flag selects the default.
+Otherwise the configured default wins if available, then the first visible
+worker. Use the same alias to resume a job.
+
+The bridge checks global `opencode.json` and `opencode.jsonc` for agent and
+provider names. A duplicate alias or unreadable host configuration leaves
+the catalog empty until corrected. Project-specific names are outside this
+check. This mode skips OpenCode model discovery and disables arbitrary
+model selection, nested delegation and MCP tasks. The separate state path
+isolates job lists, slot counts and quota files. Claude's usual registration
+can continue to run without the flag.
+
 ## Updating sessions that are already open
 
 Each session runs its own copy of the server. After updating `workers-bridge`: in a session type `/mcp`, pick
@@ -501,7 +533,7 @@ Each session runs its own copy of the server. After updating `workers-bridge`: i
 | `WORKERS_WAIT_SECONDS` | 50 | how long one `result` call may wait; raise it only for a client that keeps a long call open |
 | `WORKERS_TASKS` | off | `1`: jobs run as MCP background tasks where the client offers them (see "Jobs as background tasks") |
 | `WORKERS_OPENCODE_RESUMES` | 2 | how often a job whose connection OpenCode's service dropped is carried on in its session; 0 switches it off |
-| `WORKERS_ALLOW_ANY` | off | `1`: no worker list; any OpenCode agent or model can be asked for with `agent` and `model`, as before 3.0 |
+| `WORKERS_ALLOW_ANY` | off | `1`: accept any OpenCode agent or model. Ignored in `--opencode-mcp` mode. |
 
 A number that is no number (a typo) falls back to the default.
 

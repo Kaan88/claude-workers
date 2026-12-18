@@ -1068,7 +1068,6 @@ mod tests {
     }
 
     #[test]
-
     fn concurrent_write_rolls_back_only_the_unchanged_targets() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_env(dir.path());

@@ -1626,9 +1626,9 @@ mod tests {
             "Inspect",
             Some(&w),
         );
-        assert!(ro_args.contains(&"--settings".to_string()));
-        assert!(!ro_args.contains(&"--mode".to_string()));
-        assert!(ro_args.contains(&"--conversation".to_string()));
+        assert!(ro_args.iter().any(|a| a == "--settings"));
+        assert!(!ro_args.iter().any(|a| a == "--mode"));
+        assert!(ro_args.iter().any(|a| a == "--conversation"));
         assert!(stdin_for_agy(&ro_prompt, false).starts_with("READ-ONLY TASK:"));
     }
 
