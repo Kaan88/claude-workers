@@ -1235,7 +1235,7 @@ mod tests {
         let cfg = serve(&["--host", "10.8.0.1", "--model", "claude-haiku-5-5", "--effort", "high"], &env);
         assert_eq!(cfg.keys.len(), 1);
         assert!(cfg.key_from_env);
-        assert!(cfg.models.contains(&"claude-haiku-5-5".to_string()));
+        assert!(cfg.models.iter().any(|model| model == "claude-haiku-5-5"));
         assert_eq!(cfg.effort.as_deref(), Some("high"));
         assert!(!format!("{cfg:?}").contains(KEY));
         assert!(parse(args(&["--effort", "--dangerously-skip-permissions"]), &no_env).is_err());
@@ -1276,7 +1276,7 @@ mod tests {
         assert!(cfg.is_codex("gpt-6.2-sol") && !cfg.is_codex("haiku") && !cfg.is_codex("m1"));
         let plain = serve(&[], &no_env);
         assert!(plain.codex.is_none() && !plain.is_codex("gpt-6.2-sol") && !plain.is_codex("default"));
-        assert!(!plain.models.contains(&"gpt-6.2-sol".to_string()));
+        assert!(!plain.models.iter().any(|model| model == "gpt-6.2-sol"));
         for (bad, says) in [
             (&["--codex-model", "gpt-6.2-sol"][..], "needs --codex"),
             (&["--codex", "codex"], "at least one --codex-model"),
@@ -1407,7 +1407,7 @@ mod tests {
         assert_eq!(cfg.limits.max_runs, 3);
         assert_eq!(cfg.limits.thinking, ThinkingMode::Always);
         assert_eq!(cfg.effort.as_deref(), Some("low"));
-        assert!(cfg.models.contains(&"claude-haiku-5-5".to_string()));
+        assert!(cfg.models.iter().any(|model| model == "claude-haiku-5-5"));
         let _ = std::fs::remove_file(file);
 
         let with_key = temp_file("cfgkey", &format!("key = {KEY}\n"));

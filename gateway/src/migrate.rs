@@ -1339,10 +1339,10 @@ WantedBy=default.target
             assert_eq!(service.enabled, [OLD_UNIT]);
             let tail: Vec<&str> = service.calls.iter().rev().take(3).rev().map(String::as_str).collect();
             assert_eq!(tail, ["daemon-reload", "enable kweb-bridge.service", "start kweb-bridge.service"]);
-            assert!(service.calls.contains(&"disable model-gateway.service".to_string()));
+            assert!(service.calls.iter().any(|call| call == "disable model-gateway.service"));
             // Stopped in both cases: a unit whose start failed would otherwise be tried again
             // (Restart=on-failure).
-            assert!(service.calls.contains(&"stop model-gateway.service".to_string()));
+            assert!(service.calls.iter().any(|call| call == "stop model-gateway.service"));
             // And the old service answers where it did.
             assert!(service.status(&install.places.old_state).is_some());
         }

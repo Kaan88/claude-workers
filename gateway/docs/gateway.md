@@ -1372,7 +1372,7 @@ results.
 
 ## Claude launch mode
 
-Use **Desktop → Limits → Claude mode** or `--claude-mode json|cli`.
+Use **Desktop → Gateway → Mode & limits → Claude mode** or `--claude-mode json|cli`.
 The default `json` runs Claude in print mode. `cli` runs a new interactive
 terminal for each eligible text request. Set `CLAUDE_CODE_OAUTH_TOKEN` or
 `ANTHROPIC_API_KEY` in the gateway environment before enabling it. A normal
