@@ -19,7 +19,7 @@ pub const TITLE_H: f32 = chrome::TITLE_H;
 pub const SIDEBAR_W: f32 = 212.0;
 pub const PAD: f32 = 32.0;
 pub const MAX_W: f32 = 1120.0;
-pub const NAV_H: f32 = 38.0;
+pub const NAV_H: f32 = 35.0;
 
 /// The app's mark: an arch over a road, our own drawing on the toolkit's 16 grid.
 pub const MARK: &str = "M4 13.5V8.5a4 4 0 0 1 8 0v5M2 13.5h12M8 13.5v-2.5";
@@ -29,6 +29,7 @@ const RAIL_CONTENT_H: f32 = RAIL_TOP_PAD + Page::GROUPS.len() as f32 * RAIL_GROU
 
 pub fn page_icon(page: Page) -> &'static str {
     match page {
+        Page::Home => MARK,
         Page::Overview => glyph::TREEMAP,
         Page::Activity => glyph::CLOCK,
         Page::Log => glyph::DOC,
@@ -274,7 +275,10 @@ impl App {
 
     /// The title row's chips: the link's state, then what the gateway reports.
     pub fn title_chips(&self) -> Vec<(String, Level)> {
-        let mut out = vec![self.conn_words()];
+        if !matches!(self.page, Page::Overview | Page::Access | Page::Keys | Page::Usage | Page::Limits | Page::Log) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
         if let Some(g) = self.running() {
             if g.public.configured {
                 out.push((
@@ -296,7 +300,6 @@ impl App {
                 out.push(("another version".into(), Level::Warn));
             }
         }
-        out.push((self.target_words(), Level::Plain));
         out
     }
 
@@ -319,7 +322,8 @@ impl App {
         }
         rail_find(ui, p, find_y);
         let (word, level) = self.conn_words();
-        rail_status(ui, p, h - 58.0, &word, level, &self.target_words());
+        rail_status(ui, p, h - 58.0, &format!("Gateway: {word}"), level, &self.target_words());
+        ui.hit(Rect::new(0.0, h - 65.0, SIDEBAR_W, 65.0), Act::Nav(Page::Overview));
     }
 
     pub fn wheel_rail(&mut self, dy: f32) {

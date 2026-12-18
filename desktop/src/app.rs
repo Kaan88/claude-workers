@@ -52,10 +52,11 @@ pub enum Page {
     Bridge,
     Setup,
     Settings,
+    Home,
 }
 
 impl Page {
-    pub const ALL: [Page; 14] = [
+    pub const ALL: [Page; 15] = [
         Self::Overview,
         Self::Activity,
         Self::Log,
@@ -70,30 +71,32 @@ impl Page {
         Self::Bridge,
         Self::Setup,
         Self::Settings,
+        Self::Home,
     ];
 
     pub const GROUPS: [(&str, &[Page]); 5] = [
-        ("Claude Workers", &[Self::Workers, Self::Bridge]),
+        ("Workspace", &[Self::Home, Self::Activity]),
+        ("Delegation", &[Self::Workers, Self::Bridge]),
         ("OpenCode", &[Self::Models, Self::Agents, Self::Configuration]),
-        ("Monitor", &[Self::Overview, Self::Activity, Self::Log]),
-        ("Gateway (optional)", &[Self::Keys, Self::Usage, Self::Limits, Self::Access, Self::Setup]),
+        ("Gateway", &[Self::Overview, Self::Limits, Self::Keys, Self::Usage, Self::Access, Self::Log, Self::Setup]),
         ("Application", &[Self::Settings]),
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Page::Overview => "Overview",
+            Page::Home => "Connections",
+            Page::Overview => "Server status",
             Page::Activity => "Activity",
-            Page::Keys => "Keys",
+            Page::Keys => "API keys",
             Page::Usage => "Usage",
             Page::Access => "Access",
-            Page::Limits => "Limits",
+            Page::Limits => "Mode & limits",
             Page::Log => "Log",
             Page::Models => "Models & providers",
             Page::Agents => "Agents",
-            Page::Configuration => "Configuration",
+            Page::Configuration => "Advanced settings",
             Page::Workers => "Workers",
-            Page::Bridge => "Bridge",
+            Page::Bridge => "Bridge setup",
             Page::Setup => "Set up the gateway",
             Page::Settings => "Settings",
         }
@@ -1392,6 +1395,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_sidebar_entry_opens_its_own_page_in_find() {
+        let pages: Vec<_> = Page::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()).collect();
+        assert_eq!(pages.len(), Page::ALL.len());
+        for page in Page::ALL {
+            assert_eq!(Page::ALL[page.index()], page);
+            assert_eq!(pages.iter().filter(|&&p| p == page).count(), 1);
+        }
+    }
+
+    #[test]
     fn confirmations_start_on_cancel_and_ignore_the_opening_click_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path().join("operator.conf"), mdshared_ui::theme::LIGHT, Instant::now());
@@ -1498,7 +1511,7 @@ keys = {}
             }
         };
         let view = LimitsView {
-            limits: vec![spec("max-runs"), spec("thinking")],
+            limits: vec![spec("max-runs"), spec("thinking"), spec("claude-mode")],
             config_file: Some("/srv/gateway.conf".into()),
             note: None,
         };
@@ -1508,11 +1521,15 @@ keys = {}
         assert!(app.saving_limits(), "saved by default when there is a file");
         app.set_field_text(FieldId::Limit(0), "12");
         app.activate(Act::LimitApply("max-runs".into()));
+        assert_eq!(app.limit_value("claude-mode").as_deref(), Some("json"));
+        app.activate(Act::LimitPick("claude-mode".into(), "cli".into()));
+        app.activate(Act::LimitApply("claude-mode".into()));
         app.activate(Act::LimitPick("thinking".into(), "always".into()));
         app.activate(Act::LimitsSaveEach);
         app.activate(Act::LimitApply("thinking".into()));
         let jobs: Vec<Job> = app.take_jobs().into_iter().map(|o| o.job).collect();
         assert!(jobs.contains(&Job::SetLimit { name: "max-runs".into(), value: "12".into(), save: true, plan: None }));
+        assert!(jobs.contains(&Job::SetLimit { name: "claude-mode".into(), value: "cli".into(), save: true, plan: None }));
         assert!(jobs.contains(&Job::SetLimit {
             name: "thinking".into(),
             value: "always".into(),

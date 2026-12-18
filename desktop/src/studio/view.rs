@@ -30,7 +30,7 @@ impl View<'_, '_> {
         }
     }
 
-    fn buttons_width(&mut self, buttons: &[(&str, Kind, Option<Action>)]) -> f32 {
+    pub(super) fn buttons_width(&mut self, buttons: &[(&str, Kind, Option<Action>)]) -> f32 {
         buttons.iter().map(|(label, kind, _)| button::width(self.p, label, *kind) + 8.0).sum::<f32>() - 8.0
     }
 
@@ -90,6 +90,8 @@ impl App {
             } else {
                 view.text("Reading local configuration…", Level::Plain);
             }
+        } else if self.page == Page::Home {
+            self.paint_connections(&mut view);
         } else if self.page == Page::Models {
             self.paint_models(&mut view);
         } else if self.page == Page::Agents {

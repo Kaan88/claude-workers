@@ -64,7 +64,7 @@ impl App {
     pub(super) fn paint_configuration(&mut self, v: &mut View) {
         if self.studio.config_tab == 1 {
             v.head(
-                "Configuration",
+                "Advanced settings",
                 "OpenCode settings for this PC",
                 &[(
                     if self.studio.schema_busy { "Checking…" } else { "Refresh schema" },
@@ -73,7 +73,7 @@ impl App {
                 )],
             );
         } else {
-            v.head("Configuration", "OpenCode settings for this PC", &[]);
+            v.head("Advanced settings", "OpenCode settings for this PC", &[]);
         }
         v.ui.selector(v.p, v.x, v.y, &["Context", "All settings", "Raw JSON"], self.studio.config_tab, |n| {
             act(Action::ConfigTab(n))

@@ -47,12 +47,17 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     let view = g.limits().unwrap();
     let get = |name: &str| view.limits.iter().find(|l| l.name == name).unwrap().clone();
     assert_eq!(view.config_file.as_deref(), Some(std::path::absolute(&conf).unwrap().to_str().unwrap()));
-    assert_eq!(view.limits.len(), 19);
+    assert_eq!(view.limits.len(), 20);
     let runs = get("max-runs");
     assert!(runs.live && !runs.on_command_line && runs.value == "4" && runs.unit == "runs", "{runs:?}");
     assert!(get("run-timeout").on_command_line);
     assert!(!get("max-body").live, "max-body changes only at a restart");
     assert_eq!(get("thinking").options, ["request", "always"]);
+    assert_eq!(get("claude-mode").options, ["json", "cli"]);
+    assert_eq!(get("claude-mode").value, "json");
+    let ask = g.set_limit_planned("claude-mode", "cli", true, None).unwrap_err();
+    g.set_limit_planned("claude-mode", "cli", true, ask.plan.as_deref()).unwrap();
+    assert_eq!(g.status().gateway.unwrap().limits["claude-mode"], "cli");
 
     // Asked first: the old value and the new, where it is saved; nothing is done yet.
     let asked = g.set_limit_planned("max-runs", "6", true, None).unwrap_err();
@@ -105,6 +110,7 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     let running = g.status().gateway.unwrap();
     assert_eq!(running.slots.max, 6);
     assert_eq!(running.limits["heartbeat"], 20);
+    assert_eq!(running.limits["claude-mode"], "cli");
     let _ = std::fs::remove_dir_all(files);
 }
 

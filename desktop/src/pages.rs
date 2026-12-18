@@ -85,7 +85,7 @@ impl App {
 
     fn overview(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32) -> f32 {
         let pal = self.pal;
-        let mut y = self.head(p, x, top, w, "Overview", &format!("The gateway {}", self.target_words()));
+        let mut y = self.head(p, x, top, w, "Server status", &format!("Gateway {}", self.target_words()));
         if self.conf_error.is_some()
             || self.status.as_ref().is_some_and(|s| s.conn != Conn::Up)
             || (self.status.is_none() && !self.conf.exists)
@@ -945,7 +945,7 @@ impl App {
             x,
             top,
             w,
-            "Limits",
+            "Mode & limits",
             "The gateway's own limits. A live one changes at once; runs in progress keep the limits they started with.",
         );
         if self.running().is_none() {
@@ -1004,14 +1004,28 @@ impl App {
         y += card_h + GAP;
 
         // Every limit: what it is, its value, and a control to change a live one.
-        let row_h = 64.0;
         let control_x = x + w - 330.0;
         for (i, l) in view.limits.iter().enumerate() {
+            let claude = l.name == "claude-mode";
+            let row_h = if claude {
+                76.0 + p.paragraph_height(Face::Ui, 12.0, w - 32.0, &l.help)
+            } else {
+                64.0
+            };
             let r = Rect::new(x, y, w, row_h);
             ui::card(p, &pal, r);
             let left_w = control_x - x - 150.0;
-            p.text(Face::Mono, 13.0, x + 16.0, y + 20.0, &l.name, pal.text, left_w);
-            let mut chip_x = x + 16.0 + p.measure(Face::Mono, 13.0, &l.name) + 10.0;
+            let label = if claude { "Claude mode" } else { &l.name };
+            p.text(
+                Face::Mono,
+                13.0,
+                x + 16.0,
+                y + 20.0,
+                label,
+                pal.text,
+                if claude { w - 32.0 } else { left_w },
+            );
+            let mut chip_x = x + 16.0 + p.measure(Face::Mono, 13.0, label) + 10.0;
             if l.live {
                 chip_x += ui.chip(p, chip_x, y + 20.0, "live", Level::Good) + 6.0;
             } else {
@@ -1020,7 +1034,19 @@ impl App {
             if l.on_command_line {
                 ui.chip(p, chip_x, y + 20.0, "on the command line", Level::Warn);
             }
-            p.text(Face::Ui, 12.0, x + 16.0, y + 44.0, &l.help, pal.muted, left_w);
+            if claude {
+                ui::para(p, x + 16.0, y + 68.0, w - 32.0, &l.help, 12.0, pal.muted);
+            } else {
+                p.text(
+                    Face::Ui,
+                    12.0,
+                    x + 16.0,
+                    y + 44.0,
+                    &l.help,
+                    pal.muted,
+                    left_w,
+                );
+            }
             // The value now.
             let now = match l.kind {
                 LimitKind::Seconds => {
@@ -1029,30 +1055,70 @@ impl App {
                 LimitKind::Number if !l.unit.is_empty() => format!("{} {}", l.value, l.unit),
                 _ => l.value.clone(),
             };
-            p.text_right(Face::Semibold, 13.0, control_x - 20.0, y + row_h / 2.0, &now, pal.text);
+            let cy = if claude { y + 47.0 } else { y + row_h / 2.0 };
+            p.text_right(Face::Semibold, 13.0, control_x - 20.0, cy, &now, pal.text);
             if !l.live {
-                p.text(Face::Ui, 12.5, control_x, y + row_h / 2.0, "changes at restart", pal.muted, 300.0);
+                p.text(
+                    Face::Ui,
+                    12.5,
+                    control_x,
+                    y + row_h / 2.0,
+                    "changes at restart",
+                    pal.muted,
+                    300.0,
+                );
                 y += row_h + 8.0;
                 continue;
             }
             let picked = self.limit_value(&l.name).unwrap_or_default();
-            let cy = y + row_h / 2.0;
             match l.kind {
                 LimitKind::Number | LimitKind::Seconds => {
                     let id = FieldId::Limit(i as u8);
-                    self.paint_field(ui, p, id, Rect::new(control_x, cy - 16.0, 150.0, 32.0), focused);
-                    let unit = if l.kind == LimitKind::Seconds { "seconds" } else { l.unit.as_str() };
+                    self.paint_field(
+                        ui,
+                        p,
+                        id,
+                        Rect::new(control_x, cy - 16.0, 150.0, 32.0),
+                        focused,
+                    );
+                    let unit = if l.kind == LimitKind::Seconds {
+                        "seconds"
+                    } else {
+                        l.unit.as_str()
+                    };
                     p.text(Face::Ui, 12.5, control_x + 158.0, cy, unit, pal.muted, 80.0);
                 }
                 LimitKind::Switch => {
                     let on = picked == "on";
                     let next = if on { "off" } else { "on" };
-                    let t = ui.switch(p, control_x, cy, on, Some(Act::LimitPick(l.name.clone(), next.to_string())));
-                    p.text(Face::Ui, 13.0, t.right() + 10.0, cy, &picked, pal.text, 60.0);
+                    let t = ui.switch(
+                        p,
+                        control_x,
+                        cy,
+                        on,
+                        Some(Act::LimitPick(l.name.clone(), next.to_string())),
+                    );
+                    p.text(
+                        Face::Ui,
+                        13.0,
+                        t.right() + 10.0,
+                        cy,
+                        &picked,
+                        pal.text,
+                        60.0,
+                    );
                 }
                 LimitKind::Choice => {
-                    let labels: Vec<&str> = l.options.iter().map(String::as_str).collect();
-                    let chosen = labels.iter().position(|o| *o == picked).unwrap_or(0);
+                    let labels: Vec<&str> = l
+                        .options
+                        .iter()
+                        .map(|s| match (claude, s.as_str()) {
+                            (true, "json") => "Print JSON",
+                            (true, "cli") => "Interactive CLI",
+                            (_, text) => text,
+                        })
+                        .collect();
+                    let chosen = l.options.iter().position(|o| *o == picked).unwrap_or(0);
                     let options = l.options.clone();
                     let name = l.name.clone();
                     ui.selector(p, control_x, cy - 14.0, &labels, chosen, move |k| {
@@ -1061,7 +1127,8 @@ impl App {
                 }
             }
             let changed = picked.trim() != l.value;
-            let busy = self.busy_any(|j| matches!(j, Job::SetLimit { name, .. } if *name == l.name));
+            let busy =
+                self.busy_any(|j| matches!(j, Job::SetLimit { name, .. } if *name == l.name));
             let aw = Ui::small_button_w(p, "Apply");
             ui.small_button(
                 p,

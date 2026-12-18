@@ -52,8 +52,18 @@ pub enum Reply {
     Route(local::RouteReport),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionView {
+    #[default]
+    Workers,
+    Agents,
+    Models,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    WorkerDefaults,
+    Connections(ConnectionView),
     TestRoute(Option<local::RouteTarget>),
     TestPath(usize),
     CancelRoute,
@@ -113,6 +123,7 @@ pub enum Action {
     ToggleWorker(String),
     DefaultWorker,
     ClaudeMode,
+    OpenCodeMcp,
     DefaultMaxContext,
     Starters,
     SaveImportedWorkers,
@@ -228,6 +239,7 @@ enum Edit {
     Worker(Option<String>),
     DefaultMaxContext,
     ClaudeMode,
+    OpenCodeMcp,
     DeleteWorker(String),
     AuthKey(String),
     AuthTerminal(String, bool),
@@ -317,6 +329,8 @@ const FIRST_FORM_FIELD: u16 = 10;
 
 #[derive(Default)]
 pub struct Studio {
+    show_worker_defaults: bool,
+    connections: ConnectionView,
     route: routes::TestDialog,
     route_pending: bool,
     wizard: connect::Wizard,
@@ -392,7 +406,7 @@ pub struct Studio {
 }
 
 pub fn is_local_page(page: Page) -> bool {
-    matches!(page, Page::Models | Page::Agents | Page::Configuration | Page::Workers | Page::Bridge)
+    matches!(page, Page::Home | Page::Models | Page::Agents | Page::Configuration | Page::Workers | Page::Bridge)
 }
 
 impl App {
@@ -833,12 +847,15 @@ impl App {
             | Action::RefreshSchema) => self.configuration_action(action),
             action @ (Action::Worker(_)
             | Action::WorkerMenu(_)
+            | Action::WorkerDefaults
+            | Action::Connections(_)
             | Action::SelectWorker(_)
             | Action::DeleteWorker(_)
             | Action::ToggleWorker(_)
             | Action::DefaultWorker
             | Action::DefaultMaxContext
             | Action::ClaudeMode
+            | Action::OpenCodeMcp
             | Action::Starters
             | Action::SaveImportedWorkers
             | Action::OpenWorkerAgent(_)
@@ -940,7 +957,7 @@ impl App {
             | Edit::SchemaRemove(_)
             | Edit::SchemaBranch(_)
             | Edit::Restart => self.submit_configuration_form(&form),
-            Edit::Worker(_) | Edit::ClaudeMode | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
+            Edit::Worker(_) | Edit::ClaudeMode | Edit::OpenCodeMcp | Edit::DefaultMaxContext | Edit::DeleteWorker(_) | Edit::AuthKey(_) | Edit::AuthTerminal(..) => {
                 self.submit_worker_form(&form)
             }
             Edit::BridgeSetup => self.submit_bridge_form(),

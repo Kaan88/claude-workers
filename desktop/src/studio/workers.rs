@@ -9,6 +9,8 @@ use mdshared_ui::{
 };
 use serde_json::{json, Value};
 
+mod connections;
+
 const NAME: u16 = 60;
 const RUNS: u16 = 61;
 const AGENT: u16 = 62;
@@ -25,6 +27,8 @@ const NETWORK: u16 = 72;
 const MAX_CONTEXT: u16 = 73;
 const DEFAULT_MAX_CONTEXT: u16 = 74;
 const CLAUDE_MODE: u16 = 75;
+const MCP_MODE: u16 = 76;
+const MCP_DEFAULT: u16 = 77;
 const MODES: &[(&str, &str)] = &[("json", "Print JSON (-p)"), ("cli", "Interactive CLI")];
 
 fn claude_mode(file: &Value) -> &'static str {
@@ -281,7 +285,7 @@ impl App {
             starters.as_object().is_some_and(|m| m.keys().all(|n| self.workers_document()["workers"].get(n).is_some()));
         v.head(
             "Workers",
-            "The workers Claude can run from this PC",
+            "Jobs you can delegate through the bridge",
             &[
                 ("New worker", Kind::Primary, Some(Action::Worker(None))),
                 ("Add starter set", Kind::Secondary, (!has_starters).then_some(Action::Starters)),
@@ -290,7 +294,12 @@ impl App {
         let default = local::default_worker(self.workers_document()).unwrap_or("First OpenCode worker").to_owned();
         let filter = self.studio_toolbar(v, "Default worker for Claude", &default, Action::DefaultWorker);
         let Some(d) = &self.studio.draft else { return };
-        {
+        let toggle = if self.studio.show_worker_defaults { "Hide settings" } else { "Worker settings" };
+        v.draw_buttons(v.x, v.y, &[(toggle, Kind::Secondary, Some(Action::WorkerDefaults))]);
+        let x = v.x + v.buttons_width(&[(toggle, Kind::Secondary, None)]) + 14.0;
+        v.p.text(Face::Ui, 13.0, x, v.y + 16.0, "Context limit, Claude mode and OpenCode access", v.ui.pal.muted, v.x + v.w - x);
+        v.y += 46.0;
+        if self.studio.show_worker_defaults {
             let pal = v.ui.pal;
             let y = v.y;
             let cap_value = local::default_max_context(d.workers())
@@ -322,6 +331,29 @@ impl App {
             let hint_x = x + 168.0;
             if v.x + v.w > hint_x + 180.0 {
                 v.p.text(Face::Ui, 12.5, hint_x, v.y + 16.0, "All Claude Code workers", pal.muted, v.x + v.w - hint_x);
+            }
+            v.y += 44.0;
+            let status = connections::access(d.opencode());
+            v.p.text(
+                Face::Ui,
+                13.0,
+                v.x,
+                v.y + 16.0,
+                "OpenCode MCP",
+                pal.text,
+                x - v.x,
+            );
+            v.select(Rect::new(x, v.y, 154.0, 32.0), status, Action::OpenCodeMcp);
+            if v.x + v.w > hint_x + 180.0 {
+                v.p.text(
+                    Face::Ui,
+                    12.5,
+                    hint_x,
+                    v.y + 16.0,
+                    "External workers only",
+                    pal.muted,
+                    v.x + v.w - hint_x,
+                );
             }
             v.y += 44.0;
         }
@@ -363,15 +395,10 @@ impl App {
             .collect();
         let selected =
             list.iter().position(|w| Some(w.name) == self.studio.worker.as_deref()).or((!list.is_empty()).then_some(0));
-        let wide = v.w >= 730.0;
-        let mut cols = vec![Col::new("Worker", if wide { 1.1 } else { 1.15 })];
+        let wide = v.w >= 840.0;
+        let mut cols = vec![Col::new("Worker", 1.0), Col::new("Model", 1.45)];
         if wide {
-            cols.push(Col::new("Runs", 1.0));
-        }
-        cols.push(Col::new("Effective target", 1.75));
-        cols.push(Col::new("Context", if wide { 1.15 } else { 1.25 }));
-        if wide {
-            cols.push(Col::new("Account", 0.95));
+            cols.push(Col::fixed("Context", 132.0));
         }
         cols.extend([Col::fixed("Enabled", 81.0), Col::fixed("Actions", if wide { 187.0 } else { 102.0 })]);
         let rows = list
@@ -388,25 +415,20 @@ impl App {
                     worker_val,
                     self.running().map(|g| g.listen.as_str()),
                 );
-                let ctx = local::resolve_worker_context(
-                    d.opencode(),
-                    d.workers(),
-                    worker_val,
-                    &self.studio.catalog,
-                    &self.studio.codex_catalog,
-                );
-                let mut row = vec![Cell::Mono(w.name.into())];
-                if wide {
-                    row.push(Cell::Text(runner(w.runs).into()));
-                }
-                let target = match self.studio.worker_quotas.worker_label(w.runs, w.model) {
-                    Some(quota) => Cell::MonoDetail(r.model, quota),
-                    None => Cell::Mono(r.model),
+                let via = match (w.runs, w.agent) {
+                    (Some(WorkerRuns::OpenCode), Some(agent)) => format!("OpenCode: {agent}"),
+                    _ => runner(w.runs).into(),
                 };
-                row.push(target);
-                row.push(Cell::Text(ctx.list_label()));
+                let mut row = vec![Cell::MonoDetail(w.name.into(), via), Cell::MonoDetail(r.model, r.account)];
                 if wide {
-                    row.push(Cell::Text(r.account));
+                    let ctx = local::resolve_worker_context(
+                        d.opencode(),
+                        d.workers(),
+                        worker_val,
+                        &self.studio.catalog,
+                        &self.studio.codex_catalog,
+                    );
+                    row.push(Cell::Text(ctx.list_label()));
                 }
                 let mut buttons =
                     vec![("Edit".into(), Kind::Secondary, Some(act(Action::Worker(Some(w.name.into())))))];
@@ -457,16 +479,6 @@ impl App {
                 );
             }
             v.heading(&format!("Selected worker · {}", w.name));
-            let source = if let Some(agent) = opencode_agent {
-                let a = local::ModelRef::parse(&d.opencode()["agents"][agent]["model"]);
-                if a.provider.is_empty() {
-                    r.account.clone()
-                } else {
-                    format!("{} · {}", r.account, a.provider)
-                }
-            } else {
-                r.account.clone()
-            };
             v.y += ui::pairs(
                 v.p,
                 &v.ui.pal,
@@ -474,8 +486,9 @@ impl App {
                 v.y,
                 v.w,
                 &[
-                    ("Account source", source),
-                    ("Runs", if wide { String::new() } else { runner(w.runs).into() }),
+                    ("OpenCode agent", opencode_agent.unwrap_or_default().into()),
+                    ("Model", r.model),
+                    ("Account source", r.account),
                     ("File edits", if w.read_only { "Never" } else { "When Claude allows" }.into()),
                     ("Description", w.description.unwrap_or("—").into()),
                     ("Effort", r.effort),
@@ -595,6 +608,11 @@ impl App {
 
     pub(super) fn workers_action(&mut self, a: Action) -> Result<(), String> {
         match a {
+            Action::WorkerDefaults => self.studio.show_worker_defaults = !self.studio.show_worker_defaults,
+            Action::Connections(view) => {
+                self.studio.connections = view;
+                self.scroll[Page::Home.index()] = 0.0;
+            }
             Action::SelectWorker(n) => self.studio.worker = Some(n),
             Action::DefaultWorker => {
                 let mut choices = vec![Choice::new("", "First OpenCode worker")];
@@ -605,6 +623,20 @@ impl App {
                         .map(|w| Choice::new(w.name, w.name)),
                 );
                 self.open_picker("Default worker for Claude", choices, PickTarget::DefaultWorker);
+            }
+            Action::OpenCodeMcp => {
+                let server = &self.config()["mcp"]["servers"]["cliworkers"];
+                let enabled = !server.is_null();
+                let default = server["command"][2].as_str().unwrap_or_default().to_owned();
+                self.begin_form();
+                self.form_input(MCP_MODE, if enabled { "on" } else { "off" }, false);
+                self.form_input(MCP_DEFAULT, &default, false);
+                self.open_form(Form::new("OpenCode MCP",Edit::OpenCodeMcp,"Apply to draft",vec![
+                    Row::Choice("CLI workers", MCP_MODE, options(&[("off","Off"),("on","On")])),
+                    Row::Input("Default alias (optional)", MCP_DEFAULT),
+                    Row::Text("OpenCode uses enabled Claude (cc-), Codex (codex-) and Antigravity (agy-) workers. OpenCode agents stay native. A name collision blocks the worker list.".into()),
+                    Row::Text("Save to update the cliworkers server in OpenCode. Its jobs are separate from Claude's. Gateway requests use the mode in Gateway > Mode & limits.".into()),
+                ]));
             }
             Action::ClaudeMode => {
                 let mode = claude_mode(self.workers_document());
@@ -934,6 +966,11 @@ impl App {
     pub(super) fn submit_worker_form(&mut self, form: &Form) -> Result<(), String> {
         match &form.edit {
             Edit::DeleteWorker(name) => local::delete_worker(self.draft_mut()?.workers_mut(), name),
+            Edit::OpenCodeMcp => {
+                let enabled = self.input(MCP_MODE) == "on";
+                let default = self.input(MCP_DEFAULT);
+                local::configure_opencode_mcp(self.draft_mut()?, enabled, default.trim())?;
+            }
             Edit::ClaudeMode => {
                 let mode = self.input(CLAUDE_MODE);
                 if !MODES.iter().any(|m| m.0 == mode) {

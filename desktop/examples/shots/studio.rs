@@ -6,7 +6,7 @@ use model_gateway_desktop::{
         self, BackendKind, BackendListing, BridgeStatus, CatalogModel, ConfigSchema, LocalDraft, LocalPaths,
         RouteReport, RouteStage, RouteTarget, ServedModel, WorkerAuthStatus, WorkerProviderAuth,
     },
-    studio::{Action, Reply, SchemaScope},
+    studio::{Action, ConnectionView, Reply, SchemaScope},
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Instant};
@@ -324,7 +324,28 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
         "antigravity": {"readAt": 1, "windows": [quota_window("weekly", 0.836)]},
     }));
     app.local_done(Reply::WorkerQuota(quota_file.clone(), local::WorkerQuotas::read(quota_file)));
+    app.show(Page::Home);
+    pair(&mut app, dir, "connections");
+    for view in [ConnectionView::Workers, ConnectionView::Agents, ConnectionView::Models] {
+        assert!(app.hits.iter().any(|(_, act)| act == &Act::Studio(Action::Connections(view))));
+    }
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Studio(Action::OpenCodeMcp)));
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Studio(Action::Worker(Some("gateway-reviewer".into())))));
+    emit(&mut app, Action::Connections(ConnectionView::Agents));
+    pair(&mut app, dir, "connections-agents");
+    emit(&mut app, Action::Connections(ConnectionView::Models));
+    pair(&mut app, dir, "connections-models");
+    emit(&mut app, Action::Connections(ConnectionView::Workers));
+    app.show(Page::Workers);
     pair(&mut app, dir, "workers");
+    assert!(app.hits.iter().any(|(_, act)| act == &Act::Studio(Action::WorkerDefaults)));
+    assert!(!app.hits.iter().any(|(_, act)| act == &Act::Studio(Action::ClaudeMode)));
+    emit(&mut app, Action::WorkerDefaults);
+    pair(&mut app, dir, "worker-settings");
+    for action in [Action::ClaudeMode, Action::OpenCodeMcp] {
+        assert!(app.hits.iter().any(|(_, act)| act == &Act::Studio(action.clone())));
+    }
+    modal(&mut app, dir, "opencode-mcp", Action::OpenCodeMcp);
     modal(&mut app, dir, "claude-mode", Action::ClaudeMode);
     modal(&mut app, dir, "edit-antigravity-worker", Action::Worker(Some("agy-reviewer".into())));
     super::shot_sized(&mut app, dir, "worker-sign-ins", 1240.0, 820.0);
