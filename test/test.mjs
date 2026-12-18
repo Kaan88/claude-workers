@@ -1028,8 +1028,9 @@ await test("Antigravity accepts a direct model reference in allow-any mode", () 
       args[args.indexOf("--effort") + 1] === effort));
   }
   const description = (await srv.rpc("tools/list")).result.tools.find(tool => tool.name === "run").description;
-  assert.match(description, /^agy \(.*Antigravity Gemini weekly limit/m);
-  assert.match(description, /^agy3p \(.*Antigravity Claude and GPT 5-hour limit/m);
+  assert.match(description, /^agy \(Antigravity CLI on gemini-4-hydrogen-high,/m);
+  assert.match(description, /^agy3p \(Antigravity CLI on claude-sonnet-5-5,/m);
+  assert.doesNotMatch(description, /% left, resets/);
 }));
 
 // ---- a worker that runs the Codex CLI, against the fake codex ----
