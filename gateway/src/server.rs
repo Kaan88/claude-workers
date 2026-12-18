@@ -335,10 +335,17 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     let unnamed_tunnel =
         !public && (req.headers().contains_key("cf-connecting-ip") || req.headers().contains_key("cf-ray"));
     if unnamed_tunnel {
-        if auth::unnamed_proxy_seen(peer.ip(), req.headers(), &state.config.trusted_proxies) {
-            log::line(format_args!("WARNING: this machine carries a proxy's client header but this machine is not one of the --trusted-proxy addresses. Refusing Cloudflare traffic until the proxy is configured."));
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::line(format_args!("WARNING: refusing Cloudflare traffic from an undeclared proxy. Verify the connecting peer before adding its address to --trusted-proxy."));
         }
-        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None, None);
+        let resp = proxy_refusal(
+            route,
+            protocol,
+            "Cloudflare traffic requires a configured trusted proxy.",
+            "untrusted_proxy",
+        );
+        return http::logged(resp, "api", method, route.label(), start, None, None);
     }
     if public && !state.public.is_on() {
         state.public.count_refusal();
@@ -445,23 +452,30 @@ impl Came {
 /// (the health routes and unknown paths alike, so nothing is told about what the gateway serves).
 /// Not to be tried again (`x-should-retry: false`, no `retry-after`).
 fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
-    let message = crate::public::OFF_MESSAGE;
+    proxy_refusal(route, protocol, crate::public::OFF_MESSAGE, "public_access_off")
+}
+
+fn proxy_refusal(route: Route, protocol: Protocol, message: &'static str, code: &'static str) -> Response<Body> {
     match route {
         Route::Root | Route::Health | Route::Healthz | Route::Other => {
             let mut resp = http::response(503, Some("text/plain"), Body::full(message));
             resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
             resp
         }
-        _ => public_off_error(protocol),
+        _ => proxy_error(protocol, message, code),
     }
 }
 
 fn public_off_error(protocol: Protocol) -> Response<Body> {
+    proxy_error(protocol, crate::public::OFF_MESSAGE, "public_access_off")
+}
+
+fn proxy_error(protocol: Protocol, message: &'static str, code: &'static str) -> Response<Body> {
     let kind = match protocol {
         Protocol::OpenAi(_) => "server_error",
         Protocol::Anthropic(_) => "api_error",
     };
-    error_response(protocol, 503, crate::public::OFF_MESSAGE, kind, "public_access_off", None, false)
+    error_response(protocol, 503, message, kind, code, None, false)
 }
 
 async fn dispatch(

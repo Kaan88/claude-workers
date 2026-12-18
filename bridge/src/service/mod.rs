@@ -728,6 +728,30 @@ fn active_sessions_accepts_both_protocols_and_rejects_unknown_status() {
     assert!(active_sessions(&json!({})).is_err());
 }
 
+// Older releases used mkdir with the user's umask. Do not adopt an existing
+// group-writable tree: another group member might have populated it. Keep the
+// replacement stable even if the old directory is subsequently removed.
+fn service_root(home: &Path) -> PathBuf {
+    let root = home.join("job-service");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let private = home.join("job-service-private");
+        if private.symlink_metadata().is_ok() {
+            return private;
+        }
+        if root.symlink_metadata().is_ok_and(|m| {
+            m.is_dir()
+                && m.uid() == rustix::process::geteuid().as_raw()
+                && m.mode() & 0o022 == 0o020
+        }) {
+            eprintln!("Using {} for new OpenCode jobs; the group-writable database in {} is left untouched.",private.display(),root.display());
+            return private;
+        }
+    }
+    root
+}
+
 impl Profile {
     pub fn from_env() -> Self {
         let user_home = home_path();
@@ -740,7 +764,7 @@ impl Profile {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| user_home.join(".config").join("claude-workers")),
         );
-        let root = home.join("job-service");
+        let root = service_root(&home);
         let dst = resolve_path(
             &env_non_empty("WORKERS_OPENCODE_CONFIG_DIR")
                 .map(PathBuf::from)
@@ -918,7 +942,9 @@ impl Profile {
             }
         }
         if changed {
-            let _ = fs::create_dir_all(&self.root);
+            if self.secure_root().is_err() {
+                return false;
+            }
             let sorted: BTreeMap<String, u64> = known.into_iter().collect();
             let _ = atomic_json(&self.model_limits_file, &sorted);
         }
@@ -1266,18 +1292,22 @@ impl Profile {
         }
     }
 
+    fn secure_root(&self) -> Result<(), ServiceError> {
+        #[cfg(unix)]
+        let result = crate::config::private_dir(&self.root, true);
+        #[cfg(not(unix))]
+        let result = fs::create_dir_all(&self.root);
+        result.map_err(|e|ServiceError::msg(format!("Cannot secure worker service directory {}: {e}. Verify ownership and contents; Unix requires a private directory (chmod 700).", self.root.display())))
+    }
+
     /// Lamport's bakery cross-process lock in `root/admission`.
-    /// Matches `job-service.mjs:locked` identically so Node and Rust coordinators share the same election.
     pub async fn locked<T, F, Fut>(&self, action: F) -> Result<T, ServiceError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, ServiceError>>,
     {
         let id = random_uuid();
-        #[cfg(unix)]
-        crate::config::private_dir(&self.root, true).map_err(|e| {
-            ServiceError::msg(format!("Cannot secure worker service directory: {e}"))
-        })?;
+        self.secure_root()?;
         fs::create_dir_all(&self.admission)
             .map_err(|e| ServiceError::msg(format!("Could not create admission dir: {e}")))?;
         let file = self.admission.join(&id);
@@ -2978,6 +3008,29 @@ mod tests {
             opencode_db,
             exe: "opencode".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_group_writable_service_gets_private_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = test_profile(dir.path());
+        let old = profile.root.clone();
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("jobs.db"), "original").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(profile.secure_root().is_err());
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o775)).unwrap();
+        profile.root = service_root(&profile.home);
+        assert_ne!(profile.root, old);
+        profile.secure_root().unwrap();
+        assert_eq!(
+            fs::metadata(&profile.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(old.join("jobs.db")).unwrap(), b"original");
+        assert_eq!(service_root(&profile.home), profile.root);
     }
 
     #[tokio::test]

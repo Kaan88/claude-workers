@@ -191,8 +191,8 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     assert_eq!(from(DIRECT, addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status, 503);
     assert_eq!(from(DIRECT, addr, "GET", "/v1/models", "", None).status, 401, "the key is still asked for");
     assert_eq!(from(DIRECT, addr, "OPTIONS", chat, preflight, None).status, 204, "a listed origin's preflight");
-    assert_eq!(gateway.log().matches("carries a proxy's client header").count(), 1, "{}", gateway.log());
-    assert!(gateway.log().contains("this machine is not one of the --trusted-proxy addresses"), "{}", gateway.log());
+    assert_eq!(gateway.log().matches("undeclared proxy").count(), 1, "{}", gateway.log());
+    assert!(gateway.log().contains("--trusted-proxy"), "{}", gateway.log());
 
     // The refused requests started no run, were counted against no key and no address, and are
     // not in the usage: only the counter of the switch knows them.
@@ -297,6 +297,7 @@ fn without_a_trusted_proxy_nothing_is_public_and_the_switch_says_so() {
         );
         let chat = from(source, gateway.addr, "POST", "/v1/chat/completions", &tunnelled(KEY), Some(&hello()));
         assert_eq!(chat.status, 503, "{}", chat.body);
+        assert!(chat.body.contains("untrusted_proxy"), "{}", chat.body);
     }
     assert_eq!(status(&state)["public"]["refused"], 0);
     // Said at the start too, when a gateway without a proxy finds the switch off.

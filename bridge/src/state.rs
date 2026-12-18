@@ -872,6 +872,7 @@ pub struct StateStore {
     pub collected: HashSet<String>,
     pub looked: HashMap<String, u64>,
     pub held: HashMap<PathBuf, String>,
+    peer_waiters: Option<(std::time::Instant, Vec<JobState>)>,
 }
 
 impl StateStore {
@@ -891,6 +892,7 @@ impl StateStore {
             collected: HashSet::new(),
             looked: HashMap::new(),
             held: HashMap::new(),
+            peer_waiters: None,
         };
         store.beat_instance();
         store
@@ -1429,8 +1431,29 @@ impl StateStore {
         Ok(file)
     }
 
-    pub fn earlier_waiter(&self, id: &str, local: Option<&str>) -> Option<String> {
-        let waiting = self.pending_states(&self.shared_states(now_ms()));
+    pub fn earlier_waiter(
+        &mut self,
+        id: &str,
+        local: Option<&str>,
+        own: &HashMap<String, JobState>,
+    ) -> Option<String> {
+        // Share the disk scan between jobs in one scheduling tick. Always use
+        // current in-memory records for this process, including cancellations.
+        if self
+            .peer_waiters
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            let peers = self
+                .shared_states(now_ms())
+                .into_iter()
+                .filter(|s| s.status == "queued" && !own.contains_key(&s.id))
+                .collect();
+            self.peer_waiters = Some((std::time::Instant::now(), peers));
+        }
+        let mut queued = self.peer_waiters.as_ref()?.1.clone();
+        queued.extend(own.values().filter(|s| s.status == "queued").cloned());
+        let waiting = self.pending_states(&queued);
         let pos = waiting.iter().position(|s| s.id == id)?;
         // The runner can still be preparing the CLI after it acquires its slot.
         // Such a job has already been admitted; leave other slots usable.
@@ -1472,9 +1495,9 @@ impl StateStore {
         size: usize,
         job_id: &str,
         own_states: &HashMap<String, JobState>,
-    ) -> Option<PathBuf> {
+    ) -> std::io::Result<Option<PathBuf>> {
         use std::io::Write;
-        let _guard = self.slot_guard().ok()?;
+        let _guard = self.slot_guard()?;
         let payload = serde_json::json!({ "pid": self.pid, "job": job_id }).to_string();
         let now = now_ms();
         for i in 0..size {
@@ -1486,19 +1509,17 @@ impl StateStore {
                     .open(&path)
                 {
                     Ok(mut file) => {
-                        if file.write_all(payload.as_bytes()).is_err() {
+                        if let Err(e) = file.write_all(payload.as_bytes()) {
                             drop(file);
                             let _ = fs::remove_file(&path);
-                            break;
+                            return Err(e);
                         }
                         drop(file);
                         self.held.insert(path.clone(), job_id.to_string());
-                        return Some(path);
+                        return Ok(Some(path));
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        if fs::create_dir_all(&self.slot_dir).is_err() {
-                            break;
-                        }
+                        fs::create_dir_all(&self.slot_dir)?;
                         continue;
                     }
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -1517,11 +1538,11 @@ impl StateStore {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => return Err(e),
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     pub fn holds_slot_for(&self, job_id: &str) -> bool {
@@ -2270,6 +2291,16 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_slot_lock_is_not_a_full_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(root.path().into());
+        fs::create_dir(root.path().join("slot-mutations.lock")).unwrap();
+        assert!(store
+            .try_take("all", 1, "job_lock_1", &HashMap::new())
+            .is_err());
+    }
+
+    #[test]
     fn earlier_shared_waiter_has_priority_until_admitted() {
         let root = tempfile::tempdir().unwrap();
         let mut store = StateStore::new(root.path().into());
@@ -2280,14 +2311,23 @@ mod tests {
             assert!(store.save_state(&job));
         }
         assert_eq!(
-            store.earlier_waiter("job_fifo_10", None).as_deref(),
+            store
+                .earlier_waiter("job_fifo_10", None, &HashMap::new())
+                .as_deref(),
             Some("all")
         );
-        assert_eq!(store.earlier_waiter("job_fifo_9", None), None);
+        assert_eq!(
+            store.earlier_waiter("job_fifo_9", None, &HashMap::new()),
+            None
+        );
         store
             .try_take("all", 2, "job_fifo_9", &HashMap::new())
+            .unwrap()
             .unwrap();
-        assert_eq!(store.earlier_waiter("job_fifo_10", None), None);
+        assert_eq!(
+            store.earlier_waiter("job_fifo_10", None, &HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -2299,16 +2339,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut store = StateStore::new(root.path().into());
         let jobs = HashMap::new();
-        let path = store.try_take("all", 1, "job_a_1", &jobs).unwrap();
+        let path = store.try_take("all", 1, "job_a_1", &jobs).unwrap().unwrap();
         fs::File::options()
             .write(true)
             .open(&path)
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
-        assert!(store.try_take("all", 1, "job_a_2", &jobs).is_none());
+        assert!(store
+            .try_take("all", 1, "job_a_2", &jobs)
+            .unwrap()
+            .is_none());
         assert!(store.release_slot(&path, "job_a_1"));
-        assert!(store.try_take("all", 1, "job_a_2", &jobs).is_some());
+        assert!(store
+            .try_take("all", 1, "job_a_2", &jobs)
+            .unwrap()
+            .is_some());
         for status in ["done", "failed", "timeout", "cancelled", "lost"] {
             assert!(slot_is_stale(true, status));
         }
@@ -2526,6 +2572,7 @@ mod tests {
         assert!(
             store
                 .try_take("all", 1, "job_new_1", &HashMap::new())
+                .unwrap()
                 .is_none(),
             "live owner slot with unreadable job record must not be reclaimed"
         );
@@ -2538,6 +2585,7 @@ mod tests {
         .unwrap();
         let taken = store
             .try_take("all", 1, "job_new_2", &HashMap::new())
+            .unwrap()
             .expect("dead owner slot should be reclaimed");
         assert_eq!(taken, slot);
         let info = store.slot_info(&slot).unwrap();
@@ -2553,6 +2601,7 @@ mod tests {
         // Job A takes the only machine slot.
         let slot_a = store
             .try_take("all", 1, "job_a", &HashMap::new())
+            .unwrap()
             .expect("job_a takes all.0");
         assert!(store.holds_slot_for("job_a"));
 
@@ -2564,6 +2613,7 @@ mod tests {
         // Job B acquires the same slot path all.0 under the same bridge PID.
         let slot_b = store
             .try_take("all", 1, "job_b", &HashMap::new())
+            .unwrap()
             .expect("job_b takes all.0");
         assert_eq!(slot_a, slot_b);
         assert!(store.holds_slot_for("job_b"));
@@ -2580,7 +2630,10 @@ mod tests {
             Some("job_b".to_string())
         );
         assert!(
-            store.try_take("all", 1, "job_c", &HashMap::new()).is_none(),
+            store
+                .try_take("all", 1, "job_c", &HashMap::new())
+                .unwrap()
+                .is_none(),
             "job_c must be blocked while job_b owns the only slot"
         );
 

@@ -284,11 +284,26 @@ async fn run_limited(
             let min_free_mb = st.cfg.min_free_mb;
             let test_free_mb = st.cfg.test_free_mb.clone();
 
-            let earlier = st.store.earlier_waiter(&job_id, local_pool_name.as_deref());
-            let own = local_pool_name
-                .as_deref()
-                .filter(|_| earlier.is_none())
-                .and_then(|lp| st.store.try_take(lp, local_conc, &job_id, &own_states));
+            let earlier = st
+                .store
+                .earlier_waiter(&job_id, local_pool_name.as_deref(), &own_states);
+            let own = if let Some(lp) = local_pool_name.as_deref().filter(|_| earlier.is_none()) {
+                match st.store.try_take(lp, local_conc, &job_id, &own_states) {
+                    Ok(slot) => slot,
+                    Err(e) => {
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "failed",
+                            format!("Cannot reserve a local worker slot: {e}"),
+                            false,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let mut wait_pool = if local_pool_name.is_some() && own.is_none() {
                 local_pool_name.clone().unwrap_or_default()
             } else {
@@ -300,7 +315,19 @@ async fn run_limited(
                 wait_pool = pool;
                 false
             } else if local_pool_name.is_none() || own.is_some() {
-                let all_slot = st.store.try_take("all", max_conc, &job_id, &own_states);
+                let all_slot = match st.store.try_take("all", max_conc, &job_id, &own_states) {
+                    Ok(slot) => slot,
+                    Err(e) => {
+                        finish_job(
+                            &mut st,
+                            &job_id,
+                            "failed",
+                            format!("Cannot reserve a machine worker slot: {e}"),
+                            false,
+                        );
+                        return;
+                    }
+                };
                 if let Some(ref all_path) = all_slot {
                     let active_others = st.store.in_use("all", &own_states).saturating_sub(1);
                     let free_bytes = free_memory_bytes(test_free_mb.as_deref());

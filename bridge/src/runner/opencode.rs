@@ -1248,11 +1248,6 @@ pub async fn run_opencode(
     }
 
     if personal && !args.allow_edits {
-        let name = state
-            .lock()
-            .await
-            .cfg
-            .pick_agent(args.agent.as_deref(), false);
         let agents = oc_cli(
             &exe,
             "agent.list",
@@ -1262,28 +1257,48 @@ pub async fn run_opencode(
             None,
             &profile,
         )
-        .await;
-        if !agents
-            .as_ref()
-            .ok()
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.iter().find(|agent| agent["id"] == name))
-            .is_some_and(guarded_agent)
-        {
-            let mut st = state.lock().await;
-            finish_job(
-                &mut st,
-                &job_id,
-                "failed",
-                format!(
-                    "Cannot verify read-only permissions for agent \"{name}\" in {}.",
-                    cwd.display()
-                ),
-                false,
-            );
-            return;
+        .await
+        .and_then(|value| {
+            let rows = value.as_array().ok_or("Invalid OpenCode agent list")?;
+            let name = args
+                .agent
+                .as_ref()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| {
+                    if rows.iter().any(|agent| agent["id"] == readonly_agent) {
+                        &readonly_agent
+                    } else {
+                        &default_agent
+                    }
+                });
+            let agent = rows
+                .iter()
+                .find(|agent| agent["id"] == *name)
+                .ok_or_else(|| format!("Unknown agent \"{name}\""))?;
+            if !guarded_agent(agent) {
+                return Err(format!(
+                    "Agent \"{name}\" can edit without asking or lacks permission rules"
+                ));
+            }
+            Ok(name.clone())
+        });
+        match agents {
+            Ok(name) => selected_agent = Some(name),
+            Err(reason) => {
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    format!(
+                        "Cannot verify read-only permissions in {}: {reason}.",
+                        cwd.display()
+                    ),
+                    false,
+                );
+                return;
+            }
         }
-        selected_agent = Some(name);
     }
     // Automatic resumption must not silently cross a policy change.
     let prepared_hash = lease

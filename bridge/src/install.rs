@@ -455,8 +455,18 @@ fn plan(ctx: &InstallEnv, receipt_file: &Path, action: &Registration) -> Result<
             {
                 if !current
                     .and_then(|entry| entry["command"].as_str())
-                    .is_some_and(|cmd| same_path(Path::new(cmd), exe))
+                    .is_some_and(|cmd| {
+                        same_path(Path::new(cmd), exe)
+                            || fs::canonicalize(cmd)
+                                .ok()
+                                .zip(fs::canonicalize(exe).ok())
+                                .is_some_and(|(a, b)| same_path(&a, &b))
+                    })
                 {
+                    eprintln!(
+                        "skip  {} still uses another bridge installation",
+                        file.display()
+                    );
                     receipt.entries.insert(file, previous.expect("owned entry"));
                     continue;
                 }
