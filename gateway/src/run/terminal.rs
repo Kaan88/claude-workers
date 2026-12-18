@@ -18,8 +18,78 @@ pub(super) fn eligible(input: &str) -> bool {
         && !input.chars().any(|c| c.is_control() && c != '\n')
 }
 
+// A fresh terminal collapses a large paste to a numbered chip and changes
+// the footer. Only accept that exact first paste in our own named editor.
+// Transcript::events still requires the entire submitted text before use.
+fn collapsed_echo(parser: &claude_cli_compat::Parser, expected: &str) -> bool {
+    let screen = parser.screen();
+    if !screen.bracketed_paste() {
+        return false;
+    }
+    let (height, width) = screen.size();
+    let rows: Vec<_> = screen.rows(0, width).skip(usize::from(height.saturating_sub(4))).collect();
+    let [top, input, bottom, footer] = rows.as_slice() else { return false };
+    let lines = expected.matches('\n').count();
+    let chip = match lines {
+        0 => "[Pasted text #1]".to_owned(),
+        1 => "[Pasted text #1 +1 line]".to_owned(),
+        n => format!("[Pasted text #1 +{n} lines]"),
+    };
+    claude_cli_compat::named_rule(top)
+        && top.ends_with(" Gateway ─")
+        && claude_cli_compat::rule(bottom)
+        && footer.trim() == "paste again to expand"
+        && input.strip_prefix('❯').is_some_and(|value| value.trim() == chip)
+}
+
+fn submit(
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    mut writer: impl Write,
+    mut tools: Option<std::sync::mpsc::Receiver<()>>,
+    expected: &str,
+) {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let Ok(paste) = claude_cli_compat::paste(expected) else { return };
+    let mut parser = claude_cli_compat::Parser::new(40, 120, 0);
+    let mut pasted = false;
+    let deadline = Instant::now() + Duration::from_secs(34);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(data) => {
+                parser.process(&data);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(ready) = &tools {
+            match ready.try_recv() {
+                Ok(()) => tools = None,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if !(claude_cli_compat::composer(parser.screen(), if pasted { expected } else { "" })
+            || pasted && collapsed_echo(&parser, expected))
+        {
+            continue;
+        }
+        let bytes = if pasted { b"\r".as_slice() } else { paste.as_bytes() };
+        if writer.write_all(bytes).and_then(|_| writer.flush()).is_err() {
+            return;
+        }
+        if pasted {
+            // Keep the Unix PTY writer alive until the reader exits.
+            while rx.recv().is_ok() {}
+            return;
+        }
+        pasted = true;
+    }
+}
+
 pub(super) struct Session {
     child: Option<Box<dyn Child + Send + Sync>>,
+    closed: std::sync::mpsc::Receiver<()>,
     master: Option<Box<dyn MasterPty + Send>>,
     projects: PathBuf,
     file: Option<File>,
@@ -94,10 +164,12 @@ impl Session {
             native_pty_system().openpty(PtySize { rows: 40, cols: 120, ..Default::default() }).map_err(|_| ())?;
         let mut reader = pair.master.try_clone_reader().map_err(|_| ())?;
         let writer = pair.master.take_writer().map_err(|_| ())?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .spawn(move || {
-                let mut parser = claude_cli_compat::Parser::new(40, 120, 0);
+                let _lifetime = closed_tx;
                 #[cfg(windows)]
                 let mut writer = writer;
                 #[cfg(windows)]
@@ -112,52 +184,33 @@ impl Session {
                             return;
                         }
                     } else {
-                        parser.process(&initial);
+                        let _ = tx.send(initial.to_vec());
                     }
                 }
-                let mut pending = Some(writer);
+                if writer_tx.send(writer).is_err() {
+                    return;
+                }
                 let mut block = [0; 8192];
                 while let Ok(n) = reader.read(&mut block) {
-                    if n == 0 {
+                    if n == 0 || tx.send(block[..n].to_vec()).is_err() {
                         break;
-                    }
-                    if pending.is_none() {
-                        continue;
-                    }
-                    parser.process(&block[..n]);
-                    if claude_cli_compat::composer(parser.screen(), "") {
-                        if let Some(writer) = pending.take() {
-                            let _ = tx.send(writer);
-                        }
                     }
                 }
             })
             .map_err(|_| ())?;
         let expected = input.trim().to_owned();
-        let paste = claude_cli_compat::paste(&expected).map_err(|_| ())?;
+        let echo = expected.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                if let Ok(mut writer) = rx.recv_timeout(Duration::from_secs(25)) {
-                    // The prompt can appear before the CLI connects to our MCP server.
-                    if let Some(tools) = tool_ready {
-                        if tools.recv_timeout(Duration::from_secs(10)).is_err() {
-                            return;
-                        }
-                    }
-                    if writer.write_all(paste.as_bytes()).and_then(|_| writer.flush()).is_err() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(300));
-                    let _ = writer.write_all(b"\r");
-                    let _ = writer.flush();
-                    // Dropping a Unix PTY writer sends EOF. Keep it until the reader exits.
-                    let _ = rx.recv();
+                if let Ok(writer) = writer_rx.recv() {
+                    submit(rx, writer, tool_ready, &echo);
                 }
             })
             .map_err(|_| ())?;
         let child = pair.slave.spawn_command(cmd).map_err(|_| ())?;
         Ok(Self {
             child: Some(child),
+            closed,
             master: Some(pair.master),
             projects: dir.cfg.join("projects"),
             file: None,
@@ -203,13 +256,18 @@ impl Session {
                     Err(_) => return Line::End,
                 }
             }
-            match self.child.as_mut().map(|c| c.try_wait()) {
-                Some(Ok(None)) => (),
-                Some(Ok(Some(_))) => {
-                    self.child = None;
+            // Do not reap the leader before stop() can kill its process group.
+            #[cfg(target_os = "linux")]
+            if let Some(pid) = self.child.as_ref().and_then(|child| child.process_id()) {
+                use rustix::process::{waitid, Pid, WaitId, WaitIdOptions as Options};
+                let Some(pid) = Pid::from_raw(pid as i32) else { return Line::End };
+                if matches!(waitid(WaitId::Pid(pid), Options::NOHANG | Options::NOWAIT | Options::EXITED), Ok(Some(_)))
+                {
                     return Line::End;
                 }
-                _ => return Line::End,
+            }
+            if self.closed.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
+                return Line::End;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -241,6 +299,10 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = child.process_id() {
+                let _ = super::kill_group(pid);
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -260,6 +322,20 @@ struct Transcript {
     finished: bool,
 }
 
+// Claude 2.1.346 wraps a collapsed paste in a single pair of matching tags.
+// Match the complete payload, including any embedded newlines or tags.
+fn prompt_matches(content: &str, expected: &str) -> bool {
+    if content == expected {
+        return true;
+    }
+    let Some((id, body)) = content.strip_prefix("\n\n<pasted_content id=\"").and_then(|s| s.split_once("\">\n")) else {
+        return false;
+    };
+    id.len() == 4
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && body.strip_prefix(expected).is_some_and(|tail| tail == format!("\n</pasted_content id=\"{id}\">\n"))
+}
+
 impl Transcript {
     fn events(&mut self, line: &str) -> Option<Vec<CliEvent>> {
         let v: Value = serde_json::from_str(line).ok()?;
@@ -277,7 +353,7 @@ impl Transcript {
         }
         if let Some(expected) = &self.expected {
             if kind == "user" {
-                if msg["content"].as_str()? != expected {
+                if !prompt_matches(msg["content"].as_str()?, expected) {
                     return None;
                 }
                 self.expected = None;
@@ -333,10 +409,76 @@ mod tests {
 
     #[test]
     fn terminal_sensitive_input_uses_print() {
+        assert!(eligible(&"a".repeat(5000)));
         assert!(eligible("hello\nworld"));
         for text in ["  /quit", "!command", "@file", "text\n@path", "a\x1b[201~", "a\tb", "x\ry", ""] {
             assert!(!eligible(text));
         }
+    }
+
+    #[test]
+    fn collapsed_receipt_requires_the_entire_prompt_and_matching_tags() {
+        let wrapped = "\n\n<pasted_content id=\"12e1\">\nhello\nworld\n</pasted_content id=\"12e1\">\n";
+        assert!(prompt_matches(wrapped, "hello\nworld"));
+        assert!(!prompt_matches(wrapped, "hello"));
+        assert!(!prompt_matches(wrapped, "world"));
+        assert!(!prompt_matches(&wrapped.replacen("12e1", "1234", 1), "hello\nworld"));
+        assert!(!prompt_matches(&format!("{wrapped}extra"), "hello\nworld"));
+    }
+
+    #[test]
+    fn collapsed_paste_needs_the_named_editor_matching_count_and_footer() {
+        let mut p = claude_cli_compat::Parser::new(40, 120, 0);
+        let draw = |name, number| {
+            format!("\x1b[2J\x1b[?2004h\x1b[37;1H──────── {name} ─\r\n❯ [Pasted text #{number} +200 lines]\r\n────────────\r\n  paste again to expand")
+        };
+        let input = "hello\n".repeat(200);
+        p.process(draw("Gateway", 1).as_bytes());
+        assert!(collapsed_echo(&p, &input));
+        assert!(!collapsed_echo(&p, "hello"));
+        p.process(b"\x1b[40;1H\x1b[2KApprove?");
+        assert!(!collapsed_echo(&p, &input));
+        p.process(draw("Gateway", 2).as_bytes());
+        assert!(!collapsed_echo(&p, &input));
+        p.process(draw("Other", 1).as_bytes());
+        assert!(!collapsed_echo(&p, &input));
+    }
+
+    #[test]
+    fn tool_readiness_does_not_submit_to_a_dialog_and_enter_requires_echo() {
+        use std::sync::mpsc::channel;
+        struct Output(std::sync::mpsc::Sender<Vec<u8>>);
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = channel();
+        let (ready, tools) = channel();
+        let (out, writes) = channel();
+        let thread = std::thread::spawn(move || submit(rx, Output(out), Some(tools), "hello"));
+        let editor = |text| {
+            format!(
+                "\x1b[2J\x1b[H\x1b[?2004h──────── Gateway ─\r\n❯ {text}\r\n────────────\r\n  ⏵⏵ don't ask on\x1b[2;3H"
+            )
+            .into_bytes()
+        };
+        tx.send(editor("")).unwrap();
+        tx.send(b"\x1b[2JApprove?".to_vec()).unwrap();
+        ready.send(()).unwrap();
+        assert!(writes.recv_timeout(Duration::from_millis(250)).is_err());
+        tx.send(editor("")).unwrap();
+        assert_eq!(writes.recv_timeout(Duration::from_secs(2)).unwrap(), b"\x1b[200~hello\x1b[201~");
+        tx.send(editor("other")).unwrap();
+        assert!(writes.recv_timeout(Duration::from_millis(400)).is_err());
+        tx.send(editor("hello")).unwrap();
+        assert_eq!(writes.recv_timeout(Duration::from_secs(2)).unwrap(), b"\r");
+        drop(tx);
+        thread.join().unwrap();
     }
 
     #[test]
@@ -377,6 +519,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a real Claude binary and loopback mock endpoint"]
     async fn installed_terminal() {
+        check_terminal("hello\nworld".into()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real Claude binary and loopback mock endpoint"]
+    async fn installed_terminal_large_paste() {
+        check_terminal(format!("{}end", "hello world\n".repeat(200))).await;
+    }
+
+    async fn check_terminal(input: String) {
         let port = std::env::var("MOCK_PORT").unwrap().parse::<u16>().unwrap();
         let mut command = std::process::Command::new(std::env::var_os("MOCK_CLAUDE").unwrap());
         command
@@ -389,7 +541,7 @@ mod tests {
         let dir = RunDir::create(&id).unwrap();
         assert!(dir.restrict().await);
         let cfg = dir.cfg.clone();
-        let mut session = Session::spawn(&command, "hello\nworld".into(), &dir, &id, 1 << 20, None).unwrap();
+        let mut session = Session::spawn(&command, input, &dir, &id, 1 << 20, None).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(45), async {
             let mut text = String::new();
             while let Line::Text(line) = session.next_line().await {

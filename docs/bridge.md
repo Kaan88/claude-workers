@@ -307,6 +307,9 @@ usage in print mode; the bridge makes no guarantee about the difference.
   It never retries in print mode.
 - The bridge follows the selected account's session transcript, waits for the current prompt's
   `end_turn` answer and `turn_duration` record, and waits for recorded background shell tasks.
+  To resume, use the same worker, directory and edit permission. The bridge must still have
+  the previous job's ownership record. Start a new session after that record expires or when
+  switching from a session started in print mode.
   Changes to Claude Code's transcript or terminal layout can break this mode. Dollar costs and fresh
   quota readings require JSON mode. Existing quota reserve checks still apply at launch.
 

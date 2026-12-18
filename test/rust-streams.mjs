@@ -196,7 +196,7 @@ async function run(scenario, worker) {
   };
   const claudeMode = scenario.startsWith("terminal") ? "cli" : undefined;
   writeFileSync(env.WORKERS_FILE, JSON.stringify({claudeMode,magicContextInJobs:true,quotaReserve:10,workers:{
-    cc:{runs:"claude",model:"sonnet"}, ag:{runs:"antigravity",model:"gemini-4-neon"},
+    cc:{runs:"claude",model:"sonnet"}, other:{runs:"claude",model:"sonnet"}, ag:{runs:"antigravity",model:"gemini-4-neon"},
     cx:{runs:"codex",model:"gpt-6"}, oc:{runs:"opencode",agent:"build",model:"fake/model"}
   }}));
   if (worker==="cx") {
@@ -266,6 +266,11 @@ async function run(scenario, worker) {
       assert.match(resumed,/^RESUMED/);
       assert.doesNotMatch(resumed,/OLD|WAITING|FINAL/);
       assert.ok(resumed.includes("session: "+saved.session));
+      for (const change of [{worker:"other"}, {allow_edits:true}, {directory:tmpdir()}, {session:"dc100000-0000-4000-8000-000000000000"}]) {
+        const denied=await call("run",{worker,prompt:"test",session:saved.session,...change});
+        const deniedJob=denied.match(/\bjob_\w+/)?.[0];
+        assert.match(deniedJob ? await call("result",{job:deniedJob}) : denied,/Claude CLI resume requires/);
+      }
     }
     if (worker==="cx" || worker==="ag") {
       assert.equal(saved.effort,"high");

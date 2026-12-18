@@ -194,8 +194,12 @@ pub fn merge(text: &str, pairs: &[(String, String)]) -> String {
             Some(_) => {}
         }
     }
-    let fresh: Vec<String> =
-        pairs.iter().zip(&written).filter(|(_, done)| !**done).map(|((n, v), _)| format!("{n} = {v}")).collect();
+    let fresh: Vec<String> = pairs
+        .iter()
+        .zip(&written)
+        .filter(|((n, v), done)| !**done && !(n == "claude-mode" && v == "json"))
+        .map(|((n, v), _)| format!("{n} = {v}"))
+        .collect();
     if !fresh.is_empty() {
         if !out.iter().any(|l| l.contains("model-gateway's limits")) {
             out.push(
@@ -232,6 +236,13 @@ pub fn live_pairs(l: &Limits) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_mode_stays_implicit_unless_replacing_a_saved_mode() {
+        let pairs = [("claude-mode".into(), "json".into())];
+        assert_eq!(merge("max-runs = 2\n", &pairs), "max-runs = 2\n");
+        assert_eq!(merge("claude-mode = cli\n", &pairs), "claude-mode = json\n");
+    }
 
     #[test]
     fn every_limit_has_a_spec_a_value_and_a_flag() {

@@ -490,7 +490,13 @@ fn commit_edits(edits: &mut [Edit]) -> Result<bool, String> {
     let result = (|| {
         let count = edits.len();
         for edit in edits.iter_mut() {
-            if !edit.publish(published + 1 < count)? {
+            if !edit.publish(
+                published + 1 < count
+                    || edit
+                        .file
+                        .file_name()
+                        .is_some_and(|s| s == "opencode.json" || s == "opencode.jsonc"),
+            )? {
                 return Ok(false);
             }
             published += 1;
@@ -515,11 +521,65 @@ fn commit_edits(edits: &mut [Edit]) -> Result<bool, String> {
     result
 }
 
+fn plan_opencode_removal(home: &Path, exe: &Path) -> Result<Vec<Edit>, String> {
+    let dedicated = exe
+        .with_file_name("opencode-v1")
+        .join(workers_core::paths::BRIDGE_BIN);
+    let config = home.join(".config");
+    let dir = config.join("opencode");
+    let mut edits = vec![];
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let file = dir.join(name);
+        let Some(text) = source(&file)? else { continue };
+        if !text.contains("cliworkers") && !text.contains("opencode-v1") {
+            continue;
+        }
+        let mut doc = decode_jsonc(&text)?;
+        let entry = &doc["mcp"]["servers"]["cliworkers"];
+        let args = &entry["command"];
+        let Some(path) = args[0].as_str() else {
+            continue;
+        };
+        if !same_path(Path::new(path), &dedicated) && !same_path(Path::new(path), exe) {
+            continue;
+        }
+        let env = &entry["environment"];
+        let paths_match = |key: &str, expected: PathBuf| {
+            env[key].as_str().is_some_and(|s| Path::new(s) == expected)
+        };
+        if !same_path(Path::new(path), &dedicated)
+            || args[1] != "--opencode-mcp"
+            || !args
+                .as_array()
+                .is_some_and(|a| (2..=3).contains(&a.len()) && a.iter().all(Value::is_string))
+            || entry
+                != &json!({"type":"local","protocol":"legacy","command":args,"environment":env})
+            || !env.as_object().is_some_and(|obj| obj.len() == 4)
+            || !paths_match("WORKERS_STATE_DIR", dir.join("worker-bridge/state"))
+            || !paths_match("WORKERS_HOME", config.join("claude-workers"))
+            || !paths_match("WORKERS_FILE", config.join("claude-workers/workers.json"))
+            || !paths_match("OPENCODE_CONFIG_DIR", dir.clone())
+        {
+            return Err(format!("Custom cliworkers registration in {} still uses this installation. Redirect or disable it before uninstalling.", file.display()));
+        }
+        doc["mcp"]["servers"]
+            .as_object_mut()
+            .ok_or("Invalid server map")?
+            .shift_remove("cliworkers");
+        let next = patch_jsonc(&text, &doc)?;
+        if decode_jsonc(&next)? != doc {
+            return Err("Could not verify the OpenCode registration edit".into());
+        }
+        edits.push(Edit::prepare(&file, Some(text), next)?);
+    }
+    Ok(edits)
+}
+
 fn registrations(ctx: &InstallEnv, action: Registration) -> Result<(), String> {
     let receipt = ctx
         .home
         .join(".config/claude-workers/bridge-registration.json");
-    if matches!(action, Registration::Uninstall { .. })
+    if matches!(action, Registration::Uninstall { removing: None })
         && !receipt.try_exists().map_err(|e| e.to_string())?
     {
         return Ok(());
@@ -528,6 +588,14 @@ fn registrations(ctx: &InstallEnv, action: Registration) -> Result<(), String> {
     let _lock = WorkerFileLock::acquire(&receipt).map_err(|e| e.to_string())?;
     for _ in 0..3 {
         let mut edits = plan(ctx, &receipt, &action)?;
+        if let Registration::Uninstall {
+            removing: Some(exe),
+        } = action
+        {
+            let mut oc = plan_opencode_removal(&ctx.home, exe)?;
+            oc.append(&mut edits);
+            edits = oc;
+        }
         if commit_edits(&mut edits)? {
             for edit in edits.iter().filter(|e| e.file != receipt) {
                 println!("ok    Verified {}", edit.file.display())
@@ -928,6 +996,37 @@ mod tests {
             .join("opencode")
             .join("opencode.json")
             .exists());
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_dedicated_opencode_server_and_preserves_comments() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_env(root.path());
+        let bridge = fake_bridge_exe(root.path());
+        let config = ctx.home.join(".config");
+        let dir = config.join("opencode");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opencode.jsonc");
+        let exe = bridge
+            .with_file_name("opencode-v1")
+            .join(workers_core::paths::BRIDGE_BIN);
+        let entry = json!({"type":"local","protocol":"legacy","command":[exe,"--opencode-mcp","cc-review"],
+            "environment":{"WORKERS_STATE_DIR":dir.join("worker-bridge/state"),"WORKERS_HOME":config.join("claude-workers"),
+            "WORKERS_FILE":config.join("claude-workers/workers.json"),"OPENCODE_CONFIG_DIR":dir}});
+        let mut doc = json!({"mcp":{"servers":{"keep":{},"cliworkers":entry}}});
+        doc["mcp"]["servers"]["cliworkers"]["enabled"] = json!(false);
+        fs::write(&file, doc.to_string()).unwrap();
+        assert!(execute_uninstall(&ctx, Some(&bridge)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), doc.to_string());
+        doc["mcp"]["servers"]["cliworkers"] = entry;
+        fs::write(&file, format!("// keep me\n{doc}")).unwrap();
+        execute_uninstall(&ctx, Some(&bridge)).unwrap();
+        let after = fs::read_to_string(file).unwrap();
+        assert!(after.contains("// keep me"));
+        assert_eq!(
+            decode_jsonc(&after).unwrap(),
+            json!({"mcp":{"servers":{"keep":{}}}})
+        );
     }
 
     #[test]

@@ -279,9 +279,10 @@ begin
   Command :=
     '$ErrorActionPreference=''Stop''; ' +
     '$image=[IO.Path]::Combine([Environment]::CurrentDirectory,''workers-bridge.exe''); ' +
+    '$oc=[IO.Path]::Combine([Environment]::CurrentDirectory,''opencode-v1'',''workers-bridge.exe''); ' +
     'function Get-InstalledBridge { ' +
     '  foreach ($p in (Get-Process | Where-Object ProcessName -eq ''workers-bridge'')) { ' +
-    '    try { $null=$p.Handle; if ($p.MainModule.FileName -ieq $image) { $p } } ' +
+    '    try { $null=$p.Handle; if ($p.MainModule.FileName -in @($image,$oc)) { $p } } ' +
     '    catch { if (!$p.HasExited) { throw } } ' +
     '  } ' +
     '}; ' +

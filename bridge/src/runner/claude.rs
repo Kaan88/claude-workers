@@ -701,6 +701,40 @@ pub async fn run_claude(
             .filter(|d| Path::new(d).is_dir())
             .map(PathBuf::from)
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if ws.claude_mode == "cli" {
+            let Ok(actual) = fs::canonicalize(&cwd) else {
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    "Cannot resolve the Claude working directory".into(),
+                    false,
+                );
+                return;
+            };
+            let owner = json!({"directory":actual,"allowEdits":allow_edits,"worker":w.as_ref().map(|worker| &worker.name)});
+            if args
+                .directory
+                .as_deref()
+                .is_some_and(|dir| !Path::new(dir).is_dir())
+                || args
+                    .session
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|sid| {
+                        !st.previous_session(sid).is_some_and(|prior| {
+                            !prior.is_pending() && prior.extra.get("claudeCliOwner") == Some(&owner)
+                        })
+                    })
+            {
+                finish_job(&mut st, &job_id, "failed",
+                    "Claude CLI resume requires a known, finished session with the same worker, directory and edit permission. Start a new session.".into(), false);
+                return;
+            }
+            if let Some(job) = st.jobs.get_mut(&job_id) {
+                job.state.extra.insert("claudeCliOwner".into(), owner);
+            }
+        }
         let (log_path, timeout_ms, idle_ms, tool_idle_ms) = {
             let js = &st.jobs.get(&job_id).expect("job exists").state;
             (

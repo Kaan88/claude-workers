@@ -288,7 +288,16 @@ pub fn configure_opencode_mcp(
         .parent()
         .ok_or("Missing OpenCode directory.")?
         .join("worker-bridge");
-    let mut candidates = vec![paths.default_bridge_exe()];
+    let home = paths.home();
+    let standard = home.join(".config/opencode");
+    let workers = home.join(".config/claude-workers");
+    if enabled && (paths.opencode.parent() != Some(standard.as_path())
+        || !matches!(paths.opencode.file_name().and_then(|s| s.to_str()), Some("opencode.json" | "opencode.jsonc"))
+        || paths.settings_dir != workers || paths.workers != workers.join("workers.json")
+        || paths.legacy_workers != home.join(".claude/claude-workers.json")) {
+        return Err("OpenCode MCP setup requires the standard OpenCode and Workers configuration paths.".into());
+    }
+    let mut candidates = Vec::new();
     // Only probe the known per-user installation, never an executable beside an
     // arbitrary OPENCODE_GUI_CONFIG override.
     let local = super::paths::home_path().join(".config/opencode/worker-bridge");
@@ -296,7 +305,7 @@ pub fn configure_opencode_mcp(
         candidates.push(local.join(BRIDGE_BIN));
     }
     if let Some(exe) = bundled_bridge_exe() {
-        candidates.insert(0, exe);
+        candidates.insert(0, exe.with_file_name("opencode-v1").join(BRIDGE_BIN));
     }
     let entry = &draft.opencode()["mcp"]["servers"]["cliworkers"];
     if let Some(exe) = entry["command"][0].as_str().map(PathBuf::from) {
@@ -350,9 +359,20 @@ fn edit_mcp(
         }
     }
     let current = config["mcp"]["servers"].get("cliworkers");
-    let server = |command: Value| json!({"type":"local","protocol":"legacy","command":command,"environment":{"WORKERS_STATE_DIR":state}});
+    let legacy = |command: Value| json!({"type":"local","protocol":"legacy","command":command,"environment":{"WORKERS_STATE_DIR":state}});
+    let server = |command: Value| {
+        let mut entry = legacy(command);
+        if let Some(dir) = state.parent().and_then(Path::parent) {
+            if let Some(config) = dir.parent() {
+                entry["environment"]["OPENCODE_CONFIG_DIR"] = json!(dir);
+                entry["environment"]["WORKERS_HOME"] = json!(config.join("claude-workers"));
+                entry["environment"]["WORKERS_FILE"] = json!(config.join("claude-workers/workers.json"));
+            }
+        }
+        entry
+    };
     if let Some(old) = current {
-        if old != &server(old["command"].clone())
+        if (old != &server(old["command"].clone()) && old != &legacy(old["command"].clone()))
             || old["command"][1] != "--opencode-mcp"
             || !old["command"]
                 .as_array()
@@ -389,9 +409,15 @@ fn opencode_mcp_round_trip_preserves_native_config() {
     let original = json!({"agents":{"local":{}},"providers":{"native":{}},"mcp":{"servers":{"other":{"type":"local"}}}});
     let mut cfg = original.clone();
     let exe = Some(Path::new(BRIDGE_BIN));
-    let state = Path::new("state");
+    let state = Path::new("sample-home/.config/opencode/worker-bridge/state");
     assert!(edit_mcp(&mut cfg, exe, "native", state).is_err());
     edit_mcp(&mut cfg, exe, "codex-fast", state).unwrap();
+    let environment = &cfg["mcp"]["servers"]["cliworkers"]["environment"];
+    assert_eq!(environment["WORKERS_STATE_DIR"], json!(state));
+    let config = Path::new("sample-home/.config");
+    assert_eq!(environment["OPENCODE_CONFIG_DIR"], json!(Path::new("sample-home/.config/opencode")));
+    assert_eq!(environment["WORKERS_FILE"], json!(config.join("claude-workers/workers.json")));
+    assert_eq!(environment["WORKERS_HOME"], json!(config.join("claude-workers")));
     assert_eq!(
         cfg["mcp"]["servers"]["cliworkers"]["command"],
         json!([BRIDGE_BIN, "--opencode-mcp", "codex-fast"])

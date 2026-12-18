@@ -18,7 +18,7 @@ The **Node.js bridge has been retired**. Use the native Rust bridge included in 
 
 ## Install
 
-**Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). On **What to install**, select the optional tools you want. Setup checks versions and reports any fixes. Open **Bridge** in the app to install or retry a tool and register the bridge.
+**Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). On **What to install**, select the optional tools you want. Setup checks versions and reports any fixes. Open **Bridge setup** in the app to install or retry a tool and register the bridge.
 
 **macOS and Linux.** Run this in a terminal to build (with Rust/Cargo) and install the Rust bridge. The bridge works on its own, with a guided terminal setup for adding workers.
 

@@ -49,6 +49,8 @@ Source: "..\..\setup.ps1"; DestName: "probe-prerequisites.ps1"; Flags: dontcopy
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 Source: "..\..\desktop\LICENSE"; DestDir: "{app}"; DestName: "desktop-LICENSE.txt"; Flags: ignoreversion
 Source: "{#BridgeExe}"; DestDir: "{app}\bridge"; DestName: "workers-bridge.exe"; Flags: ignoreversion
+; Older installers replace the main bridge with a binary that ignores --opencode-mcp.
+Source: "{#BridgeExe}"; DestDir: "{app}\bridge\opencode-v1"; DestName: "workers-bridge.exe"; Flags: ignoreversion
 Source: "..\..\setup.ps1"; DestDir: "{app}\bridge"; Flags: ignoreversion
 
 [Icons]
