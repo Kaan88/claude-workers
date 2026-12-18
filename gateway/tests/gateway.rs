@@ -303,8 +303,13 @@ fn a_parked_run_is_killed_when_the_follow_up_does_not_come() {
     );
     assert_eq!(s.calls.len(), 2);
     let pid = gateway.wait_records(1)[0]["pid"].as_u64().unwrap() as u32;
+    let deadline = Instant::now() + Duration::from_secs(10);
     assert!(wait_gone(pid, Duration::from_secs(10)), "the parked CLI was not killed");
-    assert!(gateway.log().contains("run ended: no tool results in time"));
+    // The gateway reaps the child and cleans up its directory before logging the reason.
+    while !gateway.log().contains("run ended: no tool results in time") {
+        assert!(Instant::now() < deadline, "missing follow-up timeout in gateway log: {}", gateway.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // The ids are gone with the run: a late follow-up becomes a fresh run.
     let late = gateway.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], true));
     assert_eq!(late.status, 200);
