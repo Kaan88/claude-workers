@@ -620,7 +620,7 @@ impl Default for WorkerSettings {
             use_account: "same".into(),
             claude_mode: "json".into(),
             magic: false,
-            quota_reserve: 5.0,
+            quota_reserve: 0.0,
             max_context: 0,
         }
     }
@@ -849,7 +849,7 @@ pub fn worker_settings(raw: &Value) -> WorkerSettings {
         .get("quotaReserve")
         .and_then(Value::as_f64)
         .filter(|&n| n.is_finite() && (0.0..=100.0).contains(&n))
-        .unwrap_or(5.0);
+        .unwrap_or(0.0);
 
     let max_context = raw
         .get("maxContext")
@@ -1408,7 +1408,7 @@ impl Config {
     }
 
     pub fn read_quotas(&self) -> WorkerQuotas {
-        WorkerQuotas::read(self.quota_file.clone())
+        WorkerQuotas::read_for_workers(self.quota_file.clone())
     }
 
     pub fn pick_agent(&self, agent: Option<&str>, allow_edits: bool) -> String {
@@ -1621,9 +1621,18 @@ impl Config {
         format!("{} ({}){desc}", w.name, facts.join(", "))
     }
 
-    pub fn worker_lines(&mut self, include: impl Fn(&WorkerEntry) -> bool) -> Vec<String> {
+    pub fn worker_lines(
+        &mut self,
+        live_list: bool,
+        include: impl Fn(&WorkerEntry) -> bool,
+    ) -> Vec<String> {
         let ws = self.worker_set();
-        let readings = self.read_quotas();
+        // MCP clients can retain tool descriptions for the entire conversation.
+        let readings = if live_list && ws.quota_reserve > 0.0 {
+            self.read_quotas()
+        } else {
+            WorkerQuotas::default()
+        };
         ws.workers
             .iter()
             .filter(|w| include(w))
@@ -1791,7 +1800,7 @@ impl Config {
     pub fn workers_text(&mut self) -> String {
         let claude = self.claude_workers();
         let codex = self.codex_workers();
-        let readings = self.read_quotas();
+        let readings = WorkerQuotas::default();
         let ws = self.worker_set();
         let agy: Vec<String> = ws
             .workers
@@ -1837,19 +1846,12 @@ impl Config {
             } else {
                 format!(", {ctx}")
             };
-            let qf = readings
-                .tightest(w.runs, None)
-                .map(|q| format!(", {}", quota_text(&q, false)))
-                .unwrap_or_default();
             let desc: String = if w.description.is_empty() {
                 String::new()
             } else {
                 format!(": {}", w.description.chars().take(90).collect::<String>())
             };
-            lines.push(format!(
-                "{} ({head}{eff}{ro}{net}{ctx_part}{qf}){desc}",
-                w.name
-            ));
+            lines.push(format!("{} ({head}{eff}{ro}{net}{ctx_part}){desc}", w.name));
         }
         format!(
             "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n{}\n\n",

@@ -104,7 +104,7 @@ pub fn build_worker_tool(cfg: &mut Config) -> Value {
     } else {
         format!(" (default {})", ws.def)
     };
-    let lines = cfg.worker_lines(|_| true);
+    let lines = cfg.worker_lines(false, |_| true);
     let mode_note = if ws.claude_mode == "cli"
         && ws
             .workers
@@ -595,11 +595,14 @@ impl ServerState {
             .collect();
         let who: Vec<String> = if self.cfg.allow_any {
             let mut v = vec!["Workers: any OpenCode agent or model (WORKERS_ALLOW_ANY)".into()];
-            v.extend(self.cfg.worker_lines(|w| w.runs != WorkerRuns::OpenCode));
+            v.extend(
+                self.cfg
+                    .worker_lines(true, |w| w.runs != WorkerRuns::OpenCode),
+            );
             v
         } else {
             let mut v = vec!["Workers:".into()];
-            v.extend(self.cfg.worker_lines(|_| true));
+            v.extend(self.cfg.worker_lines(true, |_| true));
             v
         };
         let old = self.cfg.unmigrated();

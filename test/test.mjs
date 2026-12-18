@@ -796,6 +796,11 @@ listed.stop();
 const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
 fakeCli(agyExe);
 
+function setReserve(srv, quotaReserve) {
+  const file = srv.env.WORKERS_FILE;
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), quotaReserve }));
+}
+
 async function withAgy(name, env, run) {
   const dir = join(root, "agy-" + name);
   mkdirSync(dir);
@@ -862,9 +867,9 @@ await test("Antigravity chooses CLI flags, reports usage and edits, cleans displ
   for (const call of [usage, edit, read]) assert.deepEqual(call.env, ["FAKE_KEEP"]);
   const stored = JSON.parse(readFileSync(join(srv.env.WORKERS_STATE_DIR, "quota.json"), "utf8"));
   assert.equal(stored["antigravity/gemini"].windows[0].remaining, 0.836);
-  assert.match((await srv.call("list")).text, /Antigravity Gemini weekly limit 83\.6% left, resets/);
+  assert.doesNotMatch((await srv.call("list")).text, /% left, resets/);
   const listed = await srv.rpc("tools/list");
-  assert.match(JSON.stringify(listed.result), /weekly limit 83\.6% left/);
+  assert.doesNotMatch(JSON.stringify(listed.result), /% left, resets/);
 }));
 
 await test("Antigravity continues a read-only turn after soft denial up to three times", () => withAgy("deny", {}, async (srv, calls) => {
@@ -932,8 +937,9 @@ await test("Antigravity maps reported errors, nonzero exit, authentication, and 
   });
 });
 
-await test("Antigravity caches its weekly quota across jobs and refuses below the 5% reserve", () =>
+await test("Antigravity caches its weekly quota across jobs and honors an explicit 5% reserve", () =>
   withAgy("quota", { FAKE_AGY_REMAINING: "0.04" }, async (srv, calls) => {
+    setReserve(srv, 5);
     for (let n = 0; n < 2; n++) {
       const result = await srv.result(await srv.run({ prompt: "quota" }));
       assert.equal(result.isError, true, result.text);
@@ -954,6 +960,7 @@ await test("Antigravity applies the reserve and labels to each model group indep
       FAKE_AGY_REMAINING: geminiLow ? "0.04" : "0.836",
       FAKE_AGY_3P_REMAINING: geminiLow ? "0.81" : "0.03",
     }, async srv => {
+      setReserve(srv, 5);
       const file = join(srv.env.WORKERS_STATE_DIR, "quota.json");
       writeFileSync(file, JSON.stringify({ antigravity: { readAt: Date.now(), windows: [
         { name: "weekly", remaining: 0, resetsAt: 4e9, rejected: true, resetLabel: "Dec 20" },
@@ -1037,6 +1044,7 @@ await test("plan readings from concurrent Codex and Claude jobs are private and 
   const codex = join(quotaBin, process.platform === "win32" ? "codex.exe" : "codex");
   fakeCli(codex);
   await withAgy("shared-quota", {
+    CODEX_HOME: quotaBin,
     WORKERS_CLAUDE: "1", CLAUDE_EXE: claude, FAKE_CLAUDE_NODE: claude,
     WORKERS_CODEX: "1", CODEX_EXE: codex,
     NODE_OPTIONS: "--import " + pathToFileURL(join(here, "fake-opencode.mjs")).href +
@@ -1065,10 +1073,14 @@ await test("plan readings from concurrent Codex and Claude jobs are private and 
       assert.deepEqual(stored["codex/pro"].windows.map(w => [w.name, w.remaining]), [["weekly", 0.54], ["5-hour", 0.03]]);
       assert.equal(stored.claude.windows.length, 3);
       assert.ok(stored.claude.readAt <= Date.now() && stored.claude.readAt > Date.now() - 60000);
+      assert.doesNotMatch((await peer.call("list")).text, /% left, resets/);
+      const advisory = await peer.result(await peer.run({worker: "cx", prompt: "FAKE:codex-quota:97"}));
+      assert.equal(advisory.isError, false, advisory.text);
+      setReserve(srv, 5);
       const listed = await peer.call("list");
       assert.match(listed.text, /Codex 5-hour limit 3% left, resets/);
       assert.match(listed.text, /Claude weekly with overage limit 3% left, resets/);
-      assert.match(JSON.stringify((await peer.rpc("tools/list")).result), /Codex 5-hour limit 3% left, resets/);
+      assert.doesNotMatch(JSON.stringify((await peer.rpc("tools/list")).result), /% left, resets/);
       for (const worker of ["cx", "cc"]) {
         const refused = await peer.call("run", { worker, prompt: "blocked" });
         assert.equal(refused.isError, true, refused.text);
@@ -1094,7 +1106,18 @@ await test("plan readings from concurrent Codex and Claude jobs are private and 
       writeFileSync(workerFile, JSON.stringify({ ...JSON.parse(readFileSync(workerFile, "utf8")), quotaReserve: 0 }));
       const bypassed = await peer.result(await peer.run({ worker: "cc", prompt: "reserve disabled" }));
       assert.equal(bypassed.isError, false, bypassed.text);
-      assert.match((await peer.call("list")).text, /Claude weekly with overage limit 0% left/);
+      assert.doesNotMatch((await peer.call("list")).text, /% left, resets/);
+
+      // Even with a reserve, a newer login invalidates the previous plan's unexpired quota.
+      setReserve(srv, 5);
+      stored["codex/pro"].readAt = Date.now() - 5000;
+      stored["codex/pro"].windows[1].resetsAt = 4e9;
+      writeFileSync(file, JSON.stringify(stored));
+      assert.match((await peer.call("list")).text, /Codex 5-hour limit 3% left/);
+      writeFileSync(join(quotaBin, "auth.json"), "{}");
+      assert.doesNotMatch((await peer.call("list")).text, /Codex 5-hour limit/);
+      const switched = await peer.result(await peer.run({worker: "cx", prompt: "after account switch"}));
+      assert.equal(switched.isError, false, switched.text);
     } finally {
       peer.stop();
     }

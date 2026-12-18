@@ -274,7 +274,7 @@ impl App {
         let file = self.studio.worker_quota_file.clone();
         self.studio.tasks.push(Box::new(move || {
             let file = file.unwrap_or_else(|| local::worker_quota_file(&local::LocalPaths::resolve()));
-            let quotas = local::WorkerQuotas::read(file.clone());
+            let quotas = local::WorkerQuotas::read_for_workers(file.clone());
             Reply::WorkerQuota(file, quotas)
         }));
     }

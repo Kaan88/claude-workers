@@ -136,6 +136,28 @@ pub fn quota_text(entry: &TightestQuota, show_plan: bool) -> String {
 }
 
 impl WorkerQuotas {
+    /// Apply login invalidation only to consumers, never to the writer's read-modify-write.
+    pub fn read_for_workers(file: PathBuf) -> Self {
+        let home = env::var_os("CODEX_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::paths::home_path().join(".codex"));
+        let mut quotas = Self::read(file);
+        // A login or token refresh can replace auth.json. Only inspect its timestamp.
+        if let Some(changed) = fs::metadata(home.join("auth.json"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            quotas.0.retain(|key, reading| {
+                !(key == "codex" || key.starts_with("codex/"))
+                    || decode_plan_read_at(reading)
+                        .is_some_and(|ms| ms >= changed.as_millis() as f64)
+            });
+        }
+        quotas
+    }
+
     pub fn read(file: PathBuf) -> Self {
         fs::read_to_string(file)
             .ok()
@@ -207,6 +229,11 @@ impl WorkerQuotas {
             best.map(|(k, v, _)| (k, v))?
         };
         let plan = decode_plan_reading(raw_plan)?;
+        // A weekly reset can be days away even after the account has changed.
+        let age_ms = now_secs * 1000.0 - plan.read_at.floor();
+        if !(0.0..900_000.0).contains(&age_ms) {
+            return None;
+        }
         let window = plan
             .windows
             .iter()
@@ -735,6 +762,17 @@ pub fn worker_quota_file(paths: &LocalPaths) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_rejection_expires_after_fifteen_minutes_even_before_reset() {
+        let quotas: WorkerQuotas = serde_json::from_str(
+            r#"{"codex/pro":{"readAt":10000,"windows":[{"name":"weekly","remaining":0.0,"resetsAt":500000,"rejected":true,"resetLabel":"later"}]}}"#,
+        ).unwrap();
+        let quota = |now| quotas.tightest_at(WorkerRuns::Codex, None, now);
+        assert!(quota(9.0).is_none());
+        assert!(quota(909.9).unwrap().rejected);
+        assert!(quota(910.0).is_none());
+    }
 
     #[test]
     fn tightest_fresh_window_is_shown_for_the_latest_plan() {

@@ -2548,7 +2548,7 @@ mod tests {
 
         let readings = WorkerQuotas::read(file);
         let tight = readings
-            .tightest_at(WorkerRuns::Claude, None, 1_700_000_000.0)
+            .tightest(WorkerRuns::Claude, None)
             .expect("recorded claude quota");
         assert!(
             (tight.remaining - 0.01).abs() < 1e-9,

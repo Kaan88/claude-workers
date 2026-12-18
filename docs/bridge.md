@@ -311,7 +311,7 @@ usage in print mode; the bridge makes no guarantee about the difference.
   the previous job's ownership record. Start a new session after that record expires or when
   switching between interactive and print mode.
   Changes to Claude Code's transcript or terminal layout can break this mode. Dollar costs and fresh
-  quota readings require JSON mode. Existing quota reserve checks still apply at launch.
+  quota readings require JSON mode. An explicitly configured quota reserve still applies at launch.
 
 - It runs on your Claude plan with Claude Code's full toolset and your CLAUDE.md files, but loads no MCP servers
   (`--strict-mcp-config`), so a worker can't start this bridge again.
@@ -400,14 +400,18 @@ The `worker` parameter description in `run` includes each worker's effective win
 
 Codex and Claude Code (JSON mode) report quota in their job streams. The bridge stores the latest readings per
 plan in `quota.json` in its job state directory (`WORKERS_STATE_DIR`). Each reading has a timestamp
-and the remaining quota and reset time for each reported window. Worker descriptions in `list`
-and the Windows Workers page show the tightest current window. OpenCode workers have no quota
-reading. Claude Code may only emit readings near its limits, and expired readings are ignored.
+and the remaining quota and reset time for each reported window. The Windows Workers page shows the
+tightest recent window. OpenCode workers have no reading. Claude Code may only report near its limits.
 
-New jobs are refused when a known window is below the reserve or the plan reports a rejection.
-The default reserve is 5%. Set `"quotaReserve": 10` at the top level of `workers.json` to keep
-10% in reserve, or `"quotaReserve": 0` to turn refusals off. This check applies only when starting
-jobs. The bridge keeps quota figures and timestamps without account identifiers.
+By default (`"quotaReserve": 0`), cached usage cannot block jobs and agents see no cached percentages.
+The provider can still reject a request. Set `"quotaReserve": 10` at the top level of `workers.json`
+to refuse new jobs below 10% or after a reported rejection. With a reserve, `list` shows recent
+readings. Tool descriptions omit them because clients can cache descriptions across account changes.
+
+Readings expire after 15 minutes or at the window reset, whichever comes first. A newer Codex
+`auth.json` also invalidates earlier Codex readings. The bridge checks only the file timestamp.
+Readings contain no account identifiers, so changes that leave that timestamp unchanged can go
+undetected until the next reading or expiry.
 
 ## A worker does not hand work on
 
