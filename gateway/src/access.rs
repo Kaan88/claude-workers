@@ -500,7 +500,8 @@ fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -
     };
     let text = format!(
         "Set the policies of the Access application \"{}\" ({}) to: {}? It has now: {}. Only the application's list \
-         of policies will be replaced. The application as it is now is saved first to a file in {}.",
+         of policies will be replaced. This request does not edit the other applications. The application as it is \
+         now is saved first to a file in {}.",
         app.name,
         app.domains.join(", "),
         list(chosen),

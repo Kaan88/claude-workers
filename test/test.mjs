@@ -490,6 +490,25 @@ await test("list shows every session's jobs, and any of them can be cancelled fr
   assert.match((await a.call("list")).text, /^No job is queued or running\.\n\nPlaces:\nthe machine: 0\/1 places held\n\nSessions still busy without a job: none\.\n\nWorkers: any OpenCode agent or model \(WORKERS_ALLOW_ANY\)\n\nThis server: client "test" 0, protocol 2025-06-18, MCP tasks not offered; one `result` call waits up to 50 s\.$/);
 });
 
+if (process.platform !== "win32") for (const signal of ["SIGTERM","SIGHUP"]) {
+  await test(`${signal} shuts down a running job and releases its slot`, async () => {
+    const srv = new Server(`state-${signal}`, {WORKERS_HOME:join(root,`home-${signal}`), FAKE_NO_SERVICE:"1"});
+    try {
+      await srv.start();
+      const id = await srv.run({prompt:"FAKE:hang:60000"});
+      const state = srv.env.WORKERS_STATE_DIR;
+      assert.equal(statSync(state).mode & 0o777,0o700);
+      const job = () => JSON.parse(readFileSync(join(state,id+".json"),"utf8"));
+      const pid = await until("child startup", () => job().childBirth && job().childPid);
+      srv.child.kill(signal);
+      await until("orderly bridge shutdown", () => srv.child.exitCode === 0);
+      await until("worker shutdown", async () => !await birth(pid));
+      assert.equal(job().status,"cancelled");
+      assert.deepEqual(readdirSync(join(state,"slots")),[]);
+    } finally {srv.stop();}
+  });
+}
+
 await test("list persists a lost job and drops its slot when its server exits", async () => {
   const job = await b.run({ prompt: "FAKE:hang:60000" });
   const file = join(a.env.WORKERS_STATE_DIR, `${job}.json`);

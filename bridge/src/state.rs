@@ -876,6 +876,8 @@ pub struct StateStore {
 
 impl StateStore {
     pub fn new(state_dir: PathBuf) -> Self {
+        #[cfg(unix)]
+        crate::config::private_dir(&state_dir, true).expect("private worker state directory");
         let slot_dir = state_dir.join("slots");
         let instance_dir = state_dir.join("instances");
         let _ = fs::create_dir_all(&slot_dir);
@@ -899,6 +901,10 @@ impl StateStore {
     }
 
     pub fn beat_instance(&self) {
+        #[cfg(unix)]
+        if crate::config::private_dir(&self.state_dir, false).is_err() {
+            return;
+        }
         let _ = fs::create_dir_all(&self.instance_dir);
         let _ = fs::write(self.instance_path(self.pid), &self.instance);
     }
@@ -1027,6 +1033,10 @@ impl StateStore {
     }
 
     pub fn save_state(&self, state: &JobState) -> bool {
+        #[cfg(unix)]
+        if crate::config::private_dir(&self.state_dir, false).is_err() {
+            return false;
+        }
         let target = self.state_path(&state.id);
         let tmp = PathBuf::from(format!("{}.{}.tmp", target.display(), self.pid));
         let Ok(payload) = serde_json::to_vec(state) else {
@@ -1035,6 +1045,9 @@ impl StateStore {
         for attempt in 0..2 {
             if let Err(e) = fs::write(&tmp, &payload) {
                 if e.kind() == ErrorKind::NotFound && attempt == 0 {
+                    #[cfg(unix)]
+                    let _ = crate::config::private_dir(&self.state_dir, false);
+                    #[cfg(not(unix))]
                     let _ = fs::create_dir_all(&self.state_dir);
                     continue;
                 }

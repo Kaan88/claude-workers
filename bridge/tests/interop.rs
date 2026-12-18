@@ -1040,6 +1040,13 @@ import {{ appendFileSync }} from "node:fs";
 const log = {};
 const args = process.argv.slice(2);
 appendFileSync(log, JSON.stringify(args) + "\n");
+if (args[0] === "api" && args[1] === "agent.list") {{
+  console.log(JSON.stringify({{data:[{{id:"general",permissions:[
+    {{action:"edit",resource:"*",effect:"ask"}},
+    {{action:"shell",resource:"*",effect:"ask"}}
+  ]}}]}}));
+  process.exit(0);
+}}
 if (args[0] === "run") {{
   process.stdout.write(JSON.stringify({{ type: "step_start", sessionID: "ses_reconn_1" }}) + "\n");
   process.stderr.write("connect ECONNREFUSED 127.0.0.1:4096\n");

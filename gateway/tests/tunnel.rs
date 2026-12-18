@@ -409,8 +409,9 @@ fn the_admin_channel_reports_who_came_through_the_tunnel() {
     assert_eq!(chat(PROXY, &cf("2001:db8:1:2:9::1", Some("wrong-key-secret-text"))), 401);
     assert_eq!(chat(PROXY, &cf("2001:db8:1:2::7", Some(KEY))), 401, "locked out, whatever it sends");
     assert_eq!(from(PROXY, addr, "GET", "/healthz", &cf("192.0.2.77", None), None).status, 200);
-    // A direct request is not public and is not in the table, whatever header it carries.
-    assert_eq!(chat(DIRECT, &cf("192.0.2.200", Some(KEY))), 200);
+    // Neither a direct request nor an untrusted Cloudflare header enters the table.
+    assert_eq!(chat(DIRECT, &bearer(KEY)), 200);
+    assert_eq!(chat(DIRECT, &cf("192.0.2.200", Some(KEY))), 503);
     // The proxy names nobody: the address is its own, and marked so.
     assert_eq!(chat(PROXY, &bearer(KEY)), 200);
     let v = recent();

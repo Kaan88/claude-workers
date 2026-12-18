@@ -64,7 +64,7 @@ subtle = "2.6"
 sha2 = "=0.11.3"
 
 [target.'cfg(windows)'.dependencies]
-workers-core = { path = "../crates/workers-core" }
+workers-core = { path = "../crates/workers-core", default-features = false }
 
 [dev-dependencies]
 # The tests of the admin channel's deadlines run on a paused clock.
