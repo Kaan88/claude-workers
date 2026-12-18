@@ -269,13 +269,17 @@ async function run(scenario, worker) {
       for (const change of [{worker:"other"}, {allow_edits:true}, {directory:tmpdir()}, {session:"dc100000-0000-4000-8000-000000000000"}]) {
         const denied=await call("run",{worker,prompt:"test",session:saved.session,...change});
         const deniedJob=denied.match(/\bjob_\w+/)?.[0];
-        assert.match(deniedJob ? await call("result",{job:deniedJob}) : denied,/Claude CLI resume requires/);
+        assert.match(deniedJob ? await call("result",{job:deniedJob}) : denied,/Claude resume requires/);
       }
       const cfg = JSON.parse(readFileSync(env.WORKERS_FILE,"utf8"));
       writeFileSync(env.WORKERS_FILE, JSON.stringify({...cfg,claudeMode:"json"}));
-      const switched = await call("run",{worker:"other",session:saved.session,prompt:"test",allow_edits:true});
-      const id = switched.match(/\bjob_\w+/)?.[0];
-      assert.match(id ? await call("result",{job:id}) : switched,/cannot resume in print mode/);
+      const catalog = await request("tools/list",{});
+      assert.ok(!catalog.tools.find(t=>t.name==="run").inputSchema.properties.worker.description.includes("interactive CLI:"));
+      for (const session of [saved.session, "cc100000-0000-4000-8000-000000000000"]) {
+        const switched = await call("run",{worker,session,prompt:"test"});
+        const id = switched.match(/\bjob_\w+/)?.[0];
+        assert.match(id ? await call("result",{job:id}) : switched,/Claude resume requires/);
+      }
     }
     if (worker==="cx" || worker==="ag") {
       assert.equal(saved.effort,"high");

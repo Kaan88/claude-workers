@@ -703,16 +703,7 @@ pub async fn run_claude(
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let resume = args.session.as_deref().filter(|s| !s.is_empty());
         let previous = resume.and_then(|sid| st.previous_session(sid));
-        if ws.claude_mode != "cli"
-            && previous
-                .as_ref()
-                .is_some_and(|prior| prior.extra.contains_key("claudeCliOwner"))
         {
-            finish_job(&mut st, &job_id, "failed",
-                "Claude CLI sessions cannot resume in print mode. Switch back to interactive CLI or start a new session.".into(), false);
-            return;
-        }
-        if ws.claude_mode == "cli" {
             let Ok(actual) = fs::canonicalize(&cwd) else {
                 finish_job(
                     &mut st,
@@ -723,22 +714,22 @@ pub async fn run_claude(
                 );
                 return;
             };
-            let owner = json!({"directory":actual,"allowEdits":allow_edits,"worker":w.as_ref().map(|worker| &worker.name)});
+            let owner = json!({"mode":ws.claude_mode,"directory":actual,"allowEdits":allow_edits,"worker":w.as_ref().map(|worker| &worker.name)});
             if args
                 .directory
                 .as_deref()
                 .is_some_and(|dir| !Path::new(dir).is_dir())
                 || (resume.is_some()
                     && !previous.is_some_and(|prior| {
-                        !prior.is_pending() && prior.extra.get("claudeCliOwner") == Some(&owner)
+                        !prior.is_pending() && prior.extra.get("claudeSessionOwner") == Some(&owner)
                     }))
             {
                 finish_job(&mut st, &job_id, "failed",
-                    "Claude CLI resume requires a known, finished session with the same worker, directory and edit permission. Start a new session.".into(), false);
+                    "Claude resume requires a known, finished session with the same mode, worker, directory and edit permission. Start a new session.".into(), false);
                 return;
             }
             if let Some(job) = st.jobs.get_mut(&job_id) {
-                job.state.extra.insert("claudeCliOwner".into(), owner);
+                job.state.extra.insert("claudeSessionOwner".into(), owner);
             }
         }
         let (log_path, timeout_ms, idle_ms, tool_idle_ms) = {
