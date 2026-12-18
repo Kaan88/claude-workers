@@ -80,7 +80,7 @@ checksum = "fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e"
 [[package]]
 name = "claude-cli-compat"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/claude-switch.git?rev=548cd0942d392f6e6c467eb309d37b0a64e360a2#548cd0942d392f6e6c467eb309d37b0a64e360a2"
+source = "git+https://github.com/Kaan88/claude-switch.git?rev=686de497d0af5c73cd2c03cdbcc361c058851f12#686de497d0af5c73cd2c03cdbcc361c058851f12"
 dependencies = [
  "serde_json",
  "sha2",
