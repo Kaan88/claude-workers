@@ -1532,7 +1532,7 @@ pub fn mcp_places(limits: &crate::config::Limits) -> usize {
 }
 
 /// Runs the gateway until Ctrl+C or SIGTERM.
-pub async fn run(config: Config) -> Result<(), String> {
+pub async fn run(mut config: Config) -> Result<(), String> {
     let public = TcpListener::bind(SocketAddr::new(config.host, config.port))
         .await
         .map_err(|_| format!("cannot listen on {}:{}", config.host, config.port))?;
@@ -1552,6 +1552,9 @@ pub async fn run(config: Config) -> Result<(), String> {
     // As the limit is at the start; each run sets it again from the limit as it is then.
     let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
+    if config.claude_catalog {
+        crate::claude_catalog::load(&mut config, &child_env).await;
+    }
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
     let agy_env = crate::agy::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
