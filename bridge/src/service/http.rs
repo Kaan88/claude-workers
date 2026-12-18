@@ -89,7 +89,7 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if pos + size > data.len() {
+        if size > data.len().saturating_sub(pos) {
             return Err("Truncated chunked HTTP body.".into());
         }
         out.extend_from_slice(&data[pos..pos + size]);
@@ -355,6 +355,9 @@ pub async fn probe_local_http(base_url: &str, timeout: Duration) -> bool {
         None => (rest, ""),
     };
     let (host, port) = if let Some(bracket_end) = authority.find(']') {
+        if !authority.starts_with('[') || bracket_end < 2 {
+            return false;
+        }
         let h = &authority[1..bracket_end];
         let p = authority[bracket_end + 1..]
             .strip_prefix(':')

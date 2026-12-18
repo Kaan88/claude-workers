@@ -24,6 +24,19 @@ use tokio::{
 // Setup has no access to a leftover bridge's stdin. Listen for a process-specific
 // Windows event so it can request the same orderly shutdown as an MCP disconnect.
 async fn installer_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = hup.recv() => return,
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

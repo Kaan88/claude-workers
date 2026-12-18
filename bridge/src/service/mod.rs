@@ -698,6 +698,36 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ServiceError>
         .map_err(|e| ServiceError::msg(format!("Could not write {}: {e}", path.display())))
 }
 
+fn active_sessions(response: &Value) -> Result<std::collections::BTreeSet<String>, ServiceError> {
+    let invalid = || ServiceError::msg("Cannot verify active OpenCode sessions");
+    match &response["data"] {
+        Value::Object(map) => Ok(map.keys().cloned().collect()),
+        Value::Array(rows) => rows
+            .iter()
+            .map(|row| {
+                row.as_str()
+                    .or_else(|| row["sessionID"].as_str())
+                    .or_else(|| row["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(invalid)
+            })
+            .collect(),
+        _ => Err(invalid()),
+    }
+}
+
+#[test]
+fn active_sessions_accepts_both_protocols_and_rejects_unknown_status() {
+    let ids = active_sessions(&json!({"data":{"ses_a":{},"ses_b":{}}})).unwrap();
+    assert_eq!(
+        ids,
+        active_sessions(&json!({"data":["ses_a",{"sessionID":"ses_b"}]})).unwrap()
+    );
+    assert!(active_sessions(&json!({"data":[{}]})).is_err());
+    assert!(active_sessions(&json!({})).is_err());
+}
+
 impl Profile {
     pub fn from_env() -> Self {
         let user_home = home_path();
@@ -1244,6 +1274,10 @@ impl Profile {
         Fut: Future<Output = Result<T, ServiceError>>,
     {
         let id = random_uuid();
+        #[cfg(unix)]
+        crate::config::private_dir(&self.root, true).map_err(|e| {
+            ServiceError::msg(format!("Cannot secure worker service directory: {e}"))
+        })?;
         fs::create_dir_all(&self.admission)
             .map_err(|e| ServiceError::msg(format!("Could not create admission dir: {e}")))?;
         let file = self.admission.join(&id);
@@ -1413,6 +1447,10 @@ impl Profile {
                 }
             };
             let rec: Option<LeaseRecord> = parse_node_json(&text).ok();
+            if rec.is_none() && !text.trim().is_empty() {
+                clients.push(f);
+                continue;
+            }
             let pid = f
                 .split('-')
                 .next()
@@ -1465,15 +1503,11 @@ impl Profile {
                 )
                 .await
                 .map_err(ServiceError::msg)?;
-                let active_map = active
-                    .get("data")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
+                let active_map = active_sessions(&active)?;
                 let mut session = rec.session.clone();
                 if session.is_none() {
                     if let Some(ref title) = rec.title {
-                        for id in active_map.keys() {
+                        for id in &active_map {
                             if held.contains(id) {
                                 continue;
                             }
@@ -1500,7 +1534,7 @@ impl Profile {
                     }
                 }
                 if let Some(ref ses) = session {
-                    if active_map.contains_key(ses) {
+                    if active_map.contains(ses) {
                         Self::interrupt(svc, ses).await.map_err(ServiceError::msg)?;
                         let end = now_ms() + 5000;
                         loop {
@@ -1513,10 +1547,7 @@ impl Profile {
                             )
                             .await
                             .map_err(ServiceError::msg)?;
-                            let still = cur
-                                .get("data")
-                                .and_then(Value::as_object)
-                                .is_some_and(|m| m.contains_key(ses));
+                            let still = active_sessions(&cur)?.contains(ses);
                             if !still {
                                 break;
                             }
@@ -1561,12 +1592,7 @@ impl Profile {
         )
         .await
         .map_err(ServiceError::msg)?;
-        let count = active
-            .get("data")
-            .and_then(Value::as_object)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if count > 0 {
+        if !active_sessions(&active)?.is_empty() {
             return Ok(false);
         }
         gen.stopping = Some(now_ms());
@@ -2504,6 +2530,9 @@ impl Profile {
         if days < 1 {
             return Err(ServiceError::msg("Specify a positive number of days."));
         }
+        let age = (days as u64)
+            .checked_mul(86_400_000)
+            .ok_or_else(|| ServiceError::msg("Prune interval too large"))?;
         let lease = self.acquire(AcquireOptions::default()).await?;
         let res = self
             .locked(|| async {
@@ -2522,12 +2551,7 @@ impl Profile {
                 )
                 .await
                 .map_err(ServiceError::msg)?;
-                let active_len = active
-                    .get("data")
-                    .and_then(Value::as_object)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                if active_len > 0 {
+                if !active_sessions(&active)?.is_empty() {
                     return Err(ServiceError::msg("Prune needs an idle worker service."));
                 }
                 let rows = service_api(
@@ -2544,9 +2568,13 @@ impl Profile {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let cutoff = now_ms().saturating_sub((days as u64) * 86_400_000);
+                let cutoff = now_ms().saturating_sub(age);
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 let mut n = 0usize;
                 for s in list {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
                     let archived = s
                         .get("time")
                         .and_then(|t| t.get("archived"))
@@ -2557,7 +2585,7 @@ impl Profile {
                         .and_then(|t| t.get("updated"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    if archived == 0 || !(updated < cutoff && archived < cutoff) {
+                    if archived == 0 || updated == 0 || !(updated < cutoff && archived < cutoff) {
                         continue;
                     }
                     let Some(id) = s.get("id").and_then(Value::as_str) else {

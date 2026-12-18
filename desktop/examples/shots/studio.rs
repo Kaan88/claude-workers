@@ -318,10 +318,11 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
         .map(|level| (format!("gemini-4-hydrogen-{}", level.to_ascii_lowercase()), format!("Gemini 4 Hydrogen ({level})")))
         .collect()))));
     let quota_file = work.join("quota.json");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     save_json(&quota_file, &json!({
-        "codex/pro": {"readAt": 1, "windows": [quota_window("weekly", 0.54)]},
-        "claude": {"readAt": 1, "windows": [quota_window("5-hour", 0.12)]},
-        "antigravity": {"readAt": 1, "windows": [quota_window("weekly", 0.836)]},
+        "codex/pro": {"readAt": now, "windows": [quota_window("weekly", 0.54)]},
+        "claude": {"readAt": now, "windows": [quota_window("5-hour", 0.12)]},
+        "antigravity/gemini": {"readAt": now, "windows": [quota_window("weekly", 0.836)]},
     }));
     app.local_done(Reply::WorkerQuota(quota_file.clone(), local::WorkerQuotas::read(quota_file)));
     app.show(Page::Home);

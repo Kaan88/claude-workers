@@ -3136,8 +3136,78 @@ pub fn compile_exclude_regex(pat: &str) -> (Option<fancy_regex::Regex>, Option<S
 
 fn init_state_dir() -> PathBuf {
     let dir = resolve_default_state_dir_with(|k| env::var(k).ok());
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(unix)]
+    {
+        let explicit = env::var("WORKERS_STATE_DIR").is_ok_and(|v| !v.is_empty());
+        if private_dir(&dir, !explicit).is_ok() {
+            return dir;
+        }
+        if !explicit {
+            let fallback = dir.with_file_name(format!(
+                "claude-workers-{}",
+                rustix::process::geteuid().as_raw()
+            ));
+            if private_dir(&fallback, true).is_ok() {
+                return fallback;
+            }
+        }
+        eprintln!("Unsafe or inaccessible worker state directory {}. Set WORKERS_STATE_DIR to a private directory (0700) owned by you.",dir.display());
+        std::process::exit(1);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+}
+
+#[cfg(unix)]
+pub fn private_dir(dir: &Path, managed: bool) -> std::io::Result<()> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    // Never adopt a directory into which another user could already have planted entries.
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        if !managed {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn private_state_refuses_links_and_writable_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("state");
+    private_dir(&dir, true).unwrap();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let link = root.path().join("alias");
+    symlink(&dir, &link).unwrap();
+    assert!(private_dir(&link, true).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_dir(&dir, false).is_err());
+    private_dir(&dir, true).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(private_dir(&dir, true).is_err());
 }
 
 pub fn resolve_path(p: &Path) -> PathBuf {

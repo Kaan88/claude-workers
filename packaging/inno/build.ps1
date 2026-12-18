@@ -45,6 +45,11 @@ if ($VerifyVersion) {
     $bridgeManifest = Get-Content -LiteralPath $bridgeManifestPath -Raw
     if ($bridgeManifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'No version in bridge\Cargo.toml.' }
     $bridgeVersion = $Matches[1]
+    $reader = (Get-Content -LiteralPath (Join-Path $root 'bridge/claude-cli-reader.txt') -Raw).Trim()
+    $marker = (& $bridgeExe --claude-cli-reader) -join ' '
+    if ($LASTEXITCODE -ne 0 -or $reader -cnotmatch '^[0-9a-f]{64}$' -or $marker -cne "workers-cli-v1:${reader}:end") {
+        throw "Bridge reader mismatch: $marker"
+    }
     $reported = (& $bridgeExe --version) -join ' '
     if ($LASTEXITCODE -ne 0 -or $reported.Trim() -cne "workers-bridge $bridgeVersion") {
         throw "Bridge exe reported '$reported'; expected 'workers-bridge $bridgeVersion'."

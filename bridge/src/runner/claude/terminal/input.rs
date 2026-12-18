@@ -150,6 +150,9 @@ impl Queue {
         started: bool,
         done: bool,
     ) -> Result<bool, String> {
+        if done {
+            self.ended = Some(std::time::Instant::now());
+        }
         if let Some(rx) = self.writing.as_mut() {
             use tokio::sync::oneshot::error::TryRecvError;
             match rx.try_recv() {
@@ -160,9 +163,6 @@ impl Queue {
                 Err(TryRecvError::Closed) => return Err("Claude terminal writer stopped".into()),
                 Err(TryRecvError::Empty) => {}
             }
-        }
-        if done {
-            self.ended = Some(std::time::Instant::now());
         }
         if self.active.is_none() && self.writing.is_none() && started {
             if let Some((id, text)) = self.waiting.pop_front() {
@@ -179,6 +179,10 @@ impl Queue {
             }
         }
         Ok(false)
+    }
+
+    pub(super) fn completed_before_delivery(&self) -> bool {
+        self.ended.is_some() && self.pending()
     }
 
     pub(super) fn expected(&self) -> Option<&str> {

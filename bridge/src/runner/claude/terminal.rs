@@ -194,6 +194,16 @@ pub(super) async fn run(
 ) {
     let start = || -> Result<_, String> {
         let transcript = Transcript::prepare(&spec)?;
+        #[cfg(windows)]
+        if Path::new(&spec.exe)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+        {
+            return Err(
+                "Interactive Claude requires a native executable, not a batch script.".into(),
+            );
+        }
         let mut cmd = CommandBuilder::new(&spec.exe);
         cmd.cwd(&spec.cwd);
         cmd.env_clear();
@@ -297,15 +307,28 @@ pub(super) async fn run(
             break ("timeout", "wall-clock limit".into());
         }
         let last = s.last_event;
+        let done = match transcript.advance(&mut spec.log_file, s, &mut acc) {
+            Ok(done) => done,
+            Err(e) => break ("failed", e),
+        };
         match transcript
-            .advance(&mut spec.log_file, s, &mut acc)
-            .and_then(|done| {
-                transcript
-                    .turn
-                    .queue
-                    .tick(&input, transcript.turn.reader.started, done)
-            }) {
+            .turn
+            .queue
+            .tick(&input, transcript.turn.reader.started, done)
+        {
             Ok(true) => break ("done", String::new()),
+            Err(e)
+                if transcript.turn.queue.completed_before_delivery()
+                    && !transcript.turn.previous.is_empty() =>
+            {
+                for m in s.messages.iter_mut().flatten().filter(|m| !m.delivered) {
+                    m.unconfirmed = Some(true);
+                }
+                break (
+                    "done",
+                    format!("Follow-up unconfirmed: {e}. The answer covers only completed turns."),
+                );
+            }
             Err(e) => break ("failed", e),
             _ => {}
         }
@@ -350,6 +373,9 @@ pub(super) async fn run(
     let mut st = state.lock().await;
     if status == "done" {
         transcript.turn.previous.push(transcript.turn.reader.answer);
+        if !reason.is_empty() {
+            transcript.turn.previous.insert(0, reason);
+        }
         complete(
             &mut st,
             &id,

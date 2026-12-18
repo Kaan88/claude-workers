@@ -27,7 +27,10 @@ have opencode && say "OpenCode $(opencode --version)" || warn "OpenCode not foun
 have codex && say "Codex CLI $(codex --version) (sign it in once with: codex login)" || warn "Codex CLI not found; install it from https://developers.openai.com/codex/cli if you use Codex workers."
 
 # 3. Source checkout and Rust build
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 BRIDGE_BIN=""
 if [ -n "$SCRIPT_DIR" ] && [ -x "$SCRIPT_DIR/workers-bridge" ]; then
   BRIDGE_BIN="$SCRIPT_DIR/workers-bridge"
@@ -35,24 +38,14 @@ else
   if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/bridge/Cargo.toml" ]; then
     SRC_DIR="$SCRIPT_DIR"
   else
-    SRC_DIR="$DIR/src"
-    if [ -d "$SRC_DIR/.git" ] && have git; then
-      say "Updating repository in $SRC_DIR"
-      git -C "$SRC_DIR" pull -q --ff-only 2>/dev/null || warn "Could not update repository (local changes or no network); using existing checkout."
-    elif have git; then
-      say "Cloning Claude Workers into $SRC_DIR"
-      mkdir -p "$(dirname "$SRC_DIR")"
-      rm -rf "$SRC_DIR"
-      git clone -q "$REPO" "$SRC_DIR"
-    else
-      say "Downloading Claude Workers into $SRC_DIR"
-      tmp="$(mktemp -d)"
-      curl -fsSL "$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$tmp"
-      rm -rf "$SRC_DIR"
-      mkdir -p "$SRC_DIR"
-      cp -R "$tmp"/claude-workers-main/. "$SRC_DIR"/
-      rm -rf "$tmp"
-    fi
+    release="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$REPO/releases/latest")"
+    tag="${release##*/}"
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Workers release tag" >&2; exit 1; }
+    SRC_DIR="$(mktemp -d)"
+    trap 'rm -rf -- "$SRC_DIR"' EXIT
+    say "Downloading Claude Workers $tag"
+    curl -fsSL "$REPO/archive/refs/tags/$tag.tar.gz" | tar -xz --strip-components=1 -C "$SRC_DIR"
+    cd "$SRC_DIR"
   fi
 
   if ! have cargo; then

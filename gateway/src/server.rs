@@ -330,6 +330,16 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     // Who a public request comes from, for the operator's table of recent addresses: what the
     // proxy names, as the lockout reads it, and nothing else of the request.
     let came = public.then(|| Came::of(&state, peer.ip(), req.headers())).flatten();
+    // A misconfigured tunnel must not turn into a direct LAN route. Never use
+    // untrusted headers to establish client identity or grant proxy privileges.
+    let unnamed_tunnel =
+        !public && (req.headers().contains_key("cf-connecting-ip") || req.headers().contains_key("cf-ray"));
+    if unnamed_tunnel {
+        if auth::unnamed_proxy_seen(peer.ip(), req.headers(), &state.config.trusted_proxies) {
+            log::line(format_args!("WARNING: this machine carries a proxy's client header but this machine is not one of the --trusted-proxy addresses. Refusing Cloudflare traffic until the proxy is configured."));
+        }
+        return http::logged(public_off(route, protocol), "api", method, route.label(), start, None, None);
+    }
     if public && !state.public.is_on() {
         state.public.count_refusal();
         if let Some(came) = &came {
@@ -1485,10 +1495,11 @@ pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
 /// The connections one address may have open on the client-facing listener at once: half of the
 /// places there are. A connection that says nothing keeps its place for the 10 s a request's
 /// head may take, so without a share one address that keeps opening them holds every place and
-/// nobody else gets in. This machine and the trusted proxies, through which everyone else's
-/// connections come, may have them all.
+/// nobody else gets in. Leave eight places for other peers when a trusted proxy is busy.
 fn address_share(ip: IpAddr, trusted: &[IpAddr]) -> usize {
-    if auth::canonical(ip).is_loopback() || auth::is_trusted(ip, trusted) {
+    if auth::is_trusted(ip, trusted) {
+        http::MAX_CONNECTIONS - 8
+    } else if auth::canonical(ip).is_loopback() {
         http::MAX_CONNECTIONS
     } else {
         http::MAX_CONNECTIONS / 2
@@ -1789,7 +1800,11 @@ mod tests {
         for one in ["192.168.1.20", "203.0.113.9", "2001:db8::1", "172.21.0.3"] {
             assert_eq!(address_share(ip(one), &trusted), 32, "{one}");
         }
-        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.21.0.2", "::ffff:172.21.0.2"] {
+        for proxy in ["172.21.0.2", "::ffff:172.21.0.2"] {
+            assert_eq!(address_share(ip(proxy), &trusted), 56);
+        }
+        assert_eq!(address_share(ip("::1"), &[ip("::1")]), 56);
+        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
             assert_eq!(address_share(ip(all), &trusted), 64, "{all}");
         }
     }

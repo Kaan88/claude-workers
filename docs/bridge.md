@@ -435,7 +435,9 @@ in the copy's registration lifts the refusal.
 curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh | bash
 ```
 
-`setup.sh` installs Claude Code if missing, builds `workers-bridge` from `bridge/Cargo.toml` with Cargo (requires Rust from [rustup.rs](https://rustup.rs)), installs it to `~/.claude/mcp-servers/workers/workers-bridge`, runs `workers-bridge install`, and offers `workers-bridge cli add --offer` in an interactive terminal.
+Piped setup downloads the latest tagged release into a temporary directory. Running a checked-out `setup.sh` directly uses that checkout. Setup installs Claude Code if missing, builds `workers-bridge` with Cargo (requires Rust from [rustup.rs](https://rustup.rs)), installs it to `~/.claude/mcp-servers/workers/workers-bridge`, runs `workers-bridge install`, and offers `workers-bridge cli add --offer` in an interactive terminal.
+
+On Unix, use a private directory owned by your user (mode 0700) for `WORKERS_STATE_DIR`. For the default location the bridge tries a per-user suffix if the shared temporary location is unsafe. Old state in an unsafe directory is not imported.
 
 ## Install by hand
 

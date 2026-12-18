@@ -143,7 +143,7 @@ fn without_server_version(raw: String) -> String {
 fn mcp_responses_match_legacy_fixtures() {
     let dir = tempfile::tempdir().unwrap();
     let state_rust = dir.path().join("state-rust");
-    fs::create_dir_all(&state_rust).unwrap();
+    create_private_state(&state_rust);
 
     let workers_file = dir.path().join("workers.json");
     fs::write(
@@ -269,7 +269,7 @@ fn two_bridges_list_read_and_cancel_jobs_in_shared_state() {
     let state_dir = dir.path().join("shared-state");
     let fake_dir = dir.path().join("fake-dir");
     let bin_dir = dir.path().join("bin");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&fake_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -457,7 +457,7 @@ fn rust_agy_tasks_queue_and_memory_admission() {
     let state_dir = dir.path().join("tasks-state");
     let fake_dir = dir.path().join("fake-dir");
     let bin_dir = dir.path().join("bin");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&fake_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -569,7 +569,7 @@ fn rust_runs_codex_job_seen_steered_and_collected_from_peer_bridge() {
     let state_dir = dir.path().join("codex-interop-state");
     let fake_dir = dir.path().join("fake-dir");
     let bin_dir = dir.path().join("bin");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&fake_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -696,7 +696,7 @@ fn two_bridges_share_one_opencode_service() {
     let home_dir = dir.path().join("home");
     let src_cfg = dir.path().join("src-cfg");
     let fake_dir = dir.path().join("fake");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&src_cfg).unwrap();
     fs::create_dir_all(&fake_dir).unwrap();
 
@@ -895,7 +895,7 @@ fn claude_and_agy_enforce_cancel_on_closed_pipes_and_blocked_stdin() {
     let state_dir = tmp.path().join("state");
     let home_dir = tmp.path().join("home");
     let work_dir = tmp.path().join("work");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
@@ -1026,7 +1026,7 @@ fn opencode_cancel_during_reconnect_backoff_interrupts_and_never_resumes() {
     let home_dir = tmp.path().join("home");
     let work_dir = tmp.path().join("work");
     let log_file = tmp.path().join("oc-calls.log");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
@@ -1162,7 +1162,7 @@ fn legacy_state_fixtures_and_windows_state_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
     let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&home_dir).unwrap();
 
     // Legacy fractional timestamps and pending messages must survive reconciliation.
@@ -1336,7 +1336,7 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
     let home_dir = tmp.path().join("home");
     let work_dir = tmp.path().join("work");
     let slots_dir = state_dir.join("slots");
-    fs::create_dir_all(&slots_dir).unwrap();
+    create_private_state(&slots_dir);
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
@@ -1465,11 +1465,11 @@ fn queued_claude_and_codex_recheck_quota_reserve_and_js_exclude_enforced() {
         &quota_file,
         serde_json::to_string(&json!({
             "claude": {
-                "readAt": now_ms + 1000,
+                "readAt": now_ms,
                 "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
             },
             "codex/pro": {
-                "readAt": now_ms + 1000,
+                "readAt": now_ms,
                 "windows": [{ "name": "5-hour", "remaining": 0.01, "resetsAt": resets_at, "rejected": false, "resetLabel": "18:00" }]
             },
             "other-future": { "readAt": now_ms + 2000 }
@@ -1574,7 +1574,7 @@ fn opencode_config_generation_bytes_and_hash_match_legacy_fixtures() {
         let state = dir.path().join("state");
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&state).unwrap();
+        create_private_state(&state);
 
         for (rel, content) in fx.files {
             let p = src.join(rel);
@@ -1678,4 +1678,14 @@ fn opencode_config_generation_bytes_and_hash_match_legacy_fixtures() {
             );
         }
     }
+}
+
+fn create_private_state(path: &std::path::Path) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path).unwrap();
 }

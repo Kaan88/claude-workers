@@ -260,7 +260,7 @@ fn setup_agy_bridge(tmp: &Path) -> (McpClient, PathBuf, PathBuf) {
     let state_dir = tmp.join("state");
     let fake_dir = tmp.join("fake");
     let bin_dir = tmp.join("bin");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&fake_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -541,4 +541,14 @@ fn agy_edit_job_resumes_after_refusal_and_stops_after_four() {
         reply_steer.contains("messages: 1 delivered, 0 pending"),
         "reply: {reply_steer}"
     );
+}
+
+fn create_private_state(path: &std::path::Path) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path).unwrap();
 }

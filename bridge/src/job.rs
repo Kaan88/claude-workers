@@ -284,8 +284,10 @@ async fn run_limited(
             let min_free_mb = st.cfg.min_free_mb;
             let test_free_mb = st.cfg.test_free_mb.clone();
 
+            let earlier = st.store.earlier_waiter(&job_id, local_pool_name.as_deref());
             let own = local_pool_name
                 .as_deref()
+                .filter(|_| earlier.is_none())
                 .and_then(|lp| st.store.try_take(lp, local_conc, &job_id, &own_states));
             let mut wait_pool = if local_pool_name.is_some() && own.is_none() {
                 local_pool_name.clone().unwrap_or_default()
@@ -294,7 +296,10 @@ async fn run_limited(
             };
             let mut wait_mem = String::new();
 
-            if local_pool_name.is_none() || own.is_some() {
+            if let Some(pool) = earlier {
+                wait_pool = pool;
+                false
+            } else if local_pool_name.is_none() || own.is_some() {
                 let all_slot = st.store.try_take("all", max_conc, &job_id, &own_states);
                 if let Some(ref all_path) = all_slot {
                     let active_others = st.store.in_use("all", &own_states).saturating_sub(1);

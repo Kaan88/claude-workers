@@ -1636,6 +1636,22 @@ await test("worker jobs check the project-effective rules and pass --auto only f
     assert.match((await worker.result(await worker.run({ prompt: "FAKE:quick", directory, allow_edits: true }))).text, /^PONG/);
     assert.ok(flags().includes("--auto"));
   } finally { worker.stop(); }
+  for (const personal of [false,true]) {
+    const file = join(root, `permissions-${personal}.json`);
+    writeFileSync(file, JSON.stringify({ magicContextInJobs: personal, workers: {
+      review: {runs: "opencode", agent: "deepseek-flash"},
+    }}));
+    const isolated = join(root, `deny-${personal}`);
+    const srv = new Server(`state-deny-${personal}`, {
+      FAKE_DIR: isolated, FAKE_PROJECT_AGENT_RULES: projectRules, FAKE_NO_SERVICE: "1",
+      WORKERS_FILE: file, WORKERS_HOME: join(root, `home-deny-${personal}`), WORKERS_ALLOW_ANY: "",
+    });
+    try {
+      const denied = await srv.result(await srv.run({worker:"review", prompt:"FAKE:quick", directory}));
+      assert.match(denied.text, /read-only/);
+      assert.equal(existsSync(join(isolated, "run.log")),false);
+    } finally {srv.stop();}
+  }
 });
 
 await test("config refresh drains the shared service before admitting new models or agents", async () => {

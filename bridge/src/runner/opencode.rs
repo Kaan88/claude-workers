@@ -1050,7 +1050,7 @@ pub async fn run_opencode(
             }
 
             let mut model_ref = args.model.clone().unwrap_or_default();
-            if l.svc.is_some() || cap_pass > 0 {
+            if !args.allow_edits || l.svc.is_some() || cap_pass > 0 {
                 let prep_res = async {
                     let data = if let Some(ref ep) = l.svc {
                         profile.warm(ep, &cwd).await?;
@@ -1070,8 +1070,7 @@ pub async fn run_opencode(
                             .ok_or("Missing OpenCode agent list")?
                             .take()
                     } else {
-                        // A refresh can fall back to standalone. Re-read its agent
-                        // and permissions under a separate child-bearing lease.
+                        // Standalone must check the project permissions even on its first pass.
                         let helper = l.fork_private_child().map_err(|e| e.message)?;
                         oc_cli(
                             &exe,
@@ -1248,6 +1247,44 @@ pub async fn run_opencode(
         }
     }
 
+    if personal && !args.allow_edits {
+        let name = state
+            .lock()
+            .await
+            .cfg
+            .pick_agent(args.agent.as_deref(), false);
+        let agents = oc_cli(
+            &exe,
+            "agent.list",
+            &[format!("directory={}", cwd.display())],
+            Duration::from_secs(8),
+            None,
+            None,
+            &profile,
+        )
+        .await;
+        if !agents
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.iter().find(|agent| agent["id"] == name))
+            .is_some_and(guarded_agent)
+        {
+            let mut st = state.lock().await;
+            finish_job(
+                &mut st,
+                &job_id,
+                "failed",
+                format!(
+                    "Cannot verify read-only permissions for agent \"{name}\" in {}.",
+                    cwd.display()
+                ),
+                false,
+            );
+            return;
+        }
+        selected_agent = Some(name);
+    }
     // Automatic resumption must not silently cross a policy change.
     let prepared_hash = lease
         .as_ref()
