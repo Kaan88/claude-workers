@@ -245,7 +245,9 @@ tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
 tunnel: OFF, public requests (through 172.21.0.2) are refused: 4 since the switch; 0 public runs still going
 ```
 
-It takes effect at once and is kept across restarts. Without a `--trusted-proxy` it says
+It takes effect at once and is kept across restarts. Requests carrying `CF-Connecting-IP`
+or `CF-Ray` from an undeclared proxy are refused even when the switch is on. Configure
+the exact peer addresses used by your tunnel. Without a `--trusted-proxy` it says
 `no trusted proxy configured, nothing is public (the switch has no effect)`. More in
 [Tunnel switch](#tunnel-switch-public-access).
 

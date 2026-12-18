@@ -42,7 +42,13 @@ impl CodexContextCatalog {
             .map(PathBuf::from)
             .unwrap_or_else(|| paths.home().join(".codex"));
         let mut cat = Self::from_dir(&dir);
-        let limits_file = paths.settings_dir.join("job-service").join("model-limits.json");
+        let root = paths.settings_dir.join("job-service");
+        #[cfg(unix)]
+        let root = {
+            let private = paths.settings_dir.join("job-service-private");
+            if private.is_dir() { private } else { root }
+        };
+        let limits_file = root.join("model-limits.json");
         cat.opencode_model_limits = load_opencode_model_limits(&limits_file);
         cat
     }

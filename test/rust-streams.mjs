@@ -50,7 +50,7 @@ async function fake() {
     }
     writeFileSync(file,answer("OLD")+end+user(args.at(-1)));
     console.log("FAKE SCREEN ANSWER");
-    if (["terminal-steer","terminal-dialog","terminal-mid"].includes(mode)) {
+    if (["terminal-steer","terminal-dialog","terminal-completed","terminal-mid"].includes(mode)) {
       process.stdin.setRawMode(true);
       const draw = text => process.stdout.write("\x1b[?2004h\x1b[2J\x1b[H────────────\r\n> "+text+
         "\r\n────────────\r\n  ⏵⏵ don't ask on · esc to interrupt\x1b[2;"+(3+text.length)+"H");
@@ -65,7 +65,8 @@ async function fake() {
           pending=paste[1];
           assert.match(pending,/^Worker follow-up [a-f0-9-]+: check [12]$/);
           buf="";
-          if (mode==="terminal-dialog") process.stdout.write("\x1b[2J\x1b[HApprove command?");
+          if (mode==="terminal-completed") appendFileSync(file,answer("BEGIN"+ "a".repeat(2400)+"END")+end);
+          if (mode==="terminal-dialog" || mode==="terminal-completed") process.stdout.write("\x1b[2J\x1b[HApprove command?");
           else draw(pending);
         } else if (pending && buf.includes("\r")) {
           writeFileSync("entered","1");
@@ -186,7 +187,7 @@ for (const name of ["claude","agy","codex","opencode"]) {
 async function run(scenario, worker) {
   const cwd = mkdtempSync(join(root,"case-"));
   const state = join(cwd,"state");
-  mkdirSync(state);
+  mkdirSync(state,{mode:0o700});
   const env = {
     ...tools, SystemRoot:process.env.SystemRoot, windir:process.env.windir, ComSpec:process.env.ComSpec,
     HOME:cwd, USERPROFILE:cwd, APPDATA:cwd, LOCALAPPDATA:cwd, TEMP:cwd,TMP:cwd,PATH:root,
@@ -232,7 +233,7 @@ async function run(scenario, worker) {
     if (scenario.startsWith("terminal")) assert.match(reply,/message .*queues a follow-up/);
     assert.match(reply,/\bjob_\w+/);
     const job = reply.match(/\bjob_\w+/)[0];
-    if (["terminal-steer","terminal-dialog","terminal-mid"].includes(scenario)) {
+    if (["terminal-steer","terminal-dialog","terminal-completed","terminal-mid"].includes(scenario)) {
       for(let i=0;i<150 && !existsSync(join(cwd,"ready"));i++) await delay(20);
       assert.ok(existsSync(join(cwd,"ready")));
       for (const text of ["bad\x1b[201~","x".repeat(513)]) {
@@ -252,6 +253,11 @@ async function run(scenario, worker) {
     if (scenario==="terminal-mid") {
       assert.match(result,/^MID/);
       assert.equal(saved.messages[0].delivered,true);
+    }
+    if (scenario==="terminal-completed") {
+      assert.match(result,/Follow-up unconfirmed:[\s\S]*BEGINa{2400}END/);
+      assert.equal(saved.messages[0].unconfirmed,true);
+      assert.equal(existsSync(join(cwd,"entered")),false);
     }
     if (scenario==="terminal-dialog") {
       assert.equal(existsSync(join(cwd,"entered")),false);
@@ -315,7 +321,7 @@ async function run(scenario, worker) {
 for (const [scenario,worker,expected] of [
   ["terminal","cc","done"], ["terminal-error","cc","failed"], ["terminal-cancel","cc","cancelled"],
   ["terminal-steer","cc","done"], ["terminal-dialog","cc","failed"],
-  ["terminal-mid","cc","done"],
+  ["terminal-mid","cc","done"], ["terminal-completed","cc","done"],
   ["refusal-waiting","ag","done"], ["refusal-running","ag","done"], ["auth-error","ag","failed"],
   ["refusal-error","ag","failed"], ["refusal-ok","ag","done"], ["refusal-empty","ag","failed"],
   ["refusal-repeat","ag","failed"], ["refusal-repeat-ro","ag","failed"],

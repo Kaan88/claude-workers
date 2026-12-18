@@ -620,7 +620,7 @@ impl Default for WorkerSettings {
             use_account: "same".into(),
             claude_mode: "json".into(),
             magic: false,
-            quota_reserve: 5.0,
+            quota_reserve: 0.0,
             max_context: 0,
         }
     }
@@ -849,7 +849,7 @@ pub fn worker_settings(raw: &Value) -> WorkerSettings {
         .get("quotaReserve")
         .and_then(Value::as_f64)
         .filter(|&n| n.is_finite() && (0.0..=100.0).contains(&n))
-        .unwrap_or(5.0);
+        .unwrap_or(0.0);
 
     let max_context = raw
         .get("maxContext")
@@ -1003,8 +1003,9 @@ impl Config {
         let legacy_workers_file = env_non_empty("WORKERS_CLAUDE_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude").join("claude-workers.json"));
-        let opencode_db = workers_home.join("job-service").join("jobs.db");
-        let model_limits_file = workers_home.join("job-service").join("model-limits.json");
+        let service_root = crate::service::service_root(&workers_home);
+        let opencode_db = service_root.join("jobs.db");
+        let model_limits_file = service_root.join("model-limits.json");
         let opencode_src = resolve_path(
             &env_non_empty("OPENCODE_CONFIG_DIR")
                 .map(PathBuf::from)
@@ -1408,7 +1409,7 @@ impl Config {
     }
 
     pub fn read_quotas(&self) -> WorkerQuotas {
-        WorkerQuotas::read(self.quota_file.clone())
+        WorkerQuotas::read_for_workers(self.quota_file.clone())
     }
 
     pub fn pick_agent(&self, agent: Option<&str>, allow_edits: bool) -> String {
@@ -1621,9 +1622,18 @@ impl Config {
         format!("{} ({}){desc}", w.name, facts.join(", "))
     }
 
-    pub fn worker_lines(&mut self, include: impl Fn(&WorkerEntry) -> bool) -> Vec<String> {
+    pub fn worker_lines(
+        &mut self,
+        live_list: bool,
+        include: impl Fn(&WorkerEntry) -> bool,
+    ) -> Vec<String> {
         let ws = self.worker_set();
-        let readings = self.read_quotas();
+        // MCP clients can retain tool descriptions for the entire conversation.
+        let readings = if live_list && ws.quota_reserve > 0.0 {
+            self.read_quotas()
+        } else {
+            WorkerQuotas::default()
+        };
         ws.workers
             .iter()
             .filter(|w| include(w))
@@ -1791,7 +1801,7 @@ impl Config {
     pub fn workers_text(&mut self) -> String {
         let claude = self.claude_workers();
         let codex = self.codex_workers();
-        let readings = self.read_quotas();
+        let readings = WorkerQuotas::default();
         let ws = self.worker_set();
         let agy: Vec<String> = ws
             .workers
@@ -1837,19 +1847,12 @@ impl Config {
             } else {
                 format!(", {ctx}")
             };
-            let qf = readings
-                .tightest(w.runs, None)
-                .map(|q| format!(", {}", quota_text(&q, false)))
-                .unwrap_or_default();
             let desc: String = if w.description.is_empty() {
                 String::new()
             } else {
                 format!(": {}", w.description.chars().take(90).collect::<String>())
             };
-            lines.push(format!(
-                "{} ({head}{eff}{ro}{net}{ctx_part}{qf}){desc}",
-                w.name
-            ));
+            lines.push(format!("{} ({head}{eff}{ro}{net}{ctx_part}){desc}", w.name));
         }
         format!(
             "NAMED WORKERS: when the user names one of these, call this tool with its name as `agent` (no `model` needed; `effort` overrides its default). They use the CLI indicated below:\n{}\n\n",
@@ -3134,8 +3137,78 @@ pub fn compile_exclude_regex(pat: &str) -> (Option<fancy_regex::Regex>, Option<S
 
 fn init_state_dir() -> PathBuf {
     let dir = resolve_default_state_dir_with(|k| env::var(k).ok());
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(unix)]
+    {
+        let explicit = env::var("WORKERS_STATE_DIR").is_ok_and(|v| !v.is_empty());
+        if private_dir(&dir, !explicit).is_ok() {
+            return dir;
+        }
+        if !explicit {
+            let fallback = dir.with_file_name(format!(
+                "claude-workers-{}",
+                rustix::process::geteuid().as_raw()
+            ));
+            if private_dir(&fallback, true).is_ok() {
+                return fallback;
+            }
+        }
+        eprintln!("Unsafe or inaccessible worker state directory {}. Set WORKERS_STATE_DIR to a private directory (0700) owned by you.",dir.display());
+        std::process::exit(1);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+}
+
+#[cfg(unix)]
+pub fn private_dir(dir: &Path, managed: bool) -> std::io::Result<()> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    // Never adopt a directory into which another user could already have planted entries.
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        if !managed {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn private_state_refuses_links_and_writable_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("state");
+    private_dir(&dir, true).unwrap();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let link = root.path().join("alias");
+    symlink(&dir, &link).unwrap();
+    assert!(private_dir(&link, true).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_dir(&dir, false).is_err());
+    private_dir(&dir, true).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(private_dir(&dir, true).is_err());
 }
 
 pub fn resolve_path(p: &Path) -> PathBuf {

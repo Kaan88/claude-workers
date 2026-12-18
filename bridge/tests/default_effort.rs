@@ -131,6 +131,7 @@ fn opencode_mcp_filters_discovery_and_dispatch_and_reloads_host_names() {
     ] {
         cmd.env(key, dir);
     }
+    cmd.env("WORKERS_STATE_DIR", dir.join("private-state"));
     cmd.env("WORKERS_ALLOW_ANY", "1").env("OPENCODE_EXE", &file);
     let mut client = McpClient::start(cmd, &[]);
     let schema = |client: &mut McpClient| {
@@ -243,7 +244,7 @@ fn saves_known_default_efforts_and_displays_them_in_list() {
     let fake_dir = tmp.path().join("fake");
     let bin_dir = tmp.path().join("bin");
     let codex_home = tmp.path().join("codex-home");
-    fs::create_dir_all(&state_dir).unwrap();
+    create_private_state(&state_dir);
     fs::create_dir_all(&fake_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&codex_home).unwrap();
@@ -457,4 +458,14 @@ fn saves_known_default_efforts_and_displays_them_in_list() {
         !args.iter().any(|a| a == "--effort"),
         "default effort must not inject --effort into CLI args: {args:?}"
     );
+}
+
+fn create_private_state(path: &std::path::Path) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path).unwrap();
 }

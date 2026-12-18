@@ -182,32 +182,30 @@ fn off_refuses_every_public_request_and_no_direct_one() {
     refused += 1;
     assert_eq!((models.status, models.json()["type"].as_str()), (503, Some("error")));
 
-    // Direct requests go on as before, with the proxy's header or without it: a header does not
-    // make a request public, only its peer does. (Such a header from this machine is named once
-    // in the log, as before.)
+    // Cloudflare traffic via an undeclared peer is refused without trusting its headers.
     assert_eq!(from(DIRECT, addr, "GET", "/healthz", "", None).status, 200);
     assert_eq!(from(DIRECT, addr, "HEAD", "/api/hello", "", None).status, 200);
     assert_eq!(from(DIRECT, addr, "GET", "/v1/models", &bearer(KEY), None).status, 200);
     assert_eq!(from(DIRECT, addr, "POST", chat, &bearer(KEY), Some(&hello())).status, 200);
-    assert_eq!(from(DIRECT, addr, "POST", chat, &tunnelled(KEY), Some(&hello())).status, 200);
-    assert_eq!(from(DIRECT, addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status, 200);
+    assert_eq!(from(DIRECT, addr, "POST", chat, &tunnelled(KEY), Some(&hello())).status, 503);
+    assert_eq!(from(DIRECT, addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status, 503);
     assert_eq!(from(DIRECT, addr, "GET", "/v1/models", "", None).status, 401, "the key is still asked for");
     assert_eq!(from(DIRECT, addr, "OPTIONS", chat, preflight, None).status, 204, "a listed origin's preflight");
-    assert_eq!(gateway.log().matches("carries a proxy's client header").count(), 1, "{}", gateway.log());
-    assert!(gateway.log().contains("this machine is not one of the --trusted-proxy addresses"), "{}", gateway.log());
+    assert_eq!(gateway.log().matches("undeclared proxy").count(), 1, "{}", gateway.log());
+    assert!(gateway.log().contains("--trusted-proxy"), "{}", gateway.log());
 
     // The refused requests started no run, were counted against no key and no address, and are
     // not in the usage: only the counter of the switch knows them.
-    assert_eq!(gateway.wait_records(runs_before + 2).len(), runs_before + 2, "two direct answers, nothing else");
+    assert_eq!(gateway.wait_records(runs_before + 1).len(), runs_before + 1, "one direct answer, nothing else");
     let now = status(&state);
     assert_eq!(now["public"]["on"], false);
     assert_eq!(now["public"]["refused"], refused);
     assert_eq!(now["locked_addresses"], 0, "{refused} refusals, a third of them with a wrong key, lock nobody out");
-    assert_eq!(now["stats"]["requests"].as_u64().unwrap(), counted_before + 8, "only the direct requests are counted");
+    assert_eq!(now["stats"]["requests"].as_u64().unwrap(), counted_before + 6, "only the direct requests are counted");
     assert_eq!(now["stats"]["errors"]["invalid_api_key"], 1, "the one direct request without a key");
     let (_, usage, _) = ctl(&["usage", "--json", "--days", "1"], &state);
     let usage: Value = serde_json::from_str(&usage).unwrap();
-    assert_eq!((usage["total"]["requests"].as_u64(), usage["total"]["errors"].as_u64()), (Some(4), Some(0)), "{usage}");
+    assert_eq!((usage["total"]["requests"].as_u64(), usage["total"]["errors"].as_u64()), (Some(3), Some(0)), "{usage}");
     let (_, text, _) = ctl(&["status"], &state);
     assert!(
         text.contains(&format!("tunnel: OFF, public requests (through 127.0.0.2) are refused: {refused} since")),
@@ -290,14 +288,16 @@ fn without_a_trusted_proxy_nothing_is_public_and_the_switch_says_so() {
         status(&state)["public"],
         json!({"on": false, "configured": false, "trusted_proxies": [], "refused": 0, "runs": 0})
     );
-    // Off, and still every request is served: none of them is public.
+    // No configured proxy: normal LAN traffic still works; Cloudflare traffic is refused.
     for source in [DIRECT, PROXY] {
+        assert_eq!(from(source, gateway.addr, "GET", "/healthz", "", None).status, 200);
         assert_eq!(
             from(source, gateway.addr, "GET", "/healthz", "CF-Connecting-IP: 203.0.113.9\r\n", None).status,
-            200
+            503
         );
         let chat = from(source, gateway.addr, "POST", "/v1/chat/completions", &tunnelled(KEY), Some(&hello()));
-        assert_eq!(chat.status, 200, "{}", chat.body);
+        assert_eq!(chat.status, 503, "{}", chat.body);
+        assert!(chat.body.contains("untrusted_proxy"), "{}", chat.body);
     }
     assert_eq!(status(&state)["public"]["refused"], 0);
     // Said at the start too, when a gateway without a proxy finds the switch off.
@@ -410,8 +410,9 @@ fn the_admin_channel_reports_who_came_through_the_tunnel() {
     assert_eq!(chat(PROXY, &cf("2001:db8:1:2:9::1", Some("wrong-key-secret-text"))), 401);
     assert_eq!(chat(PROXY, &cf("2001:db8:1:2::7", Some(KEY))), 401, "locked out, whatever it sends");
     assert_eq!(from(PROXY, addr, "GET", "/healthz", &cf("192.0.2.77", None), None).status, 200);
-    // A direct request is not public and is not in the table, whatever header it carries.
-    assert_eq!(chat(DIRECT, &cf("192.0.2.200", Some(KEY))), 200);
+    // Neither a direct request nor an untrusted Cloudflare header enters the table.
+    assert_eq!(chat(DIRECT, &bearer(KEY)), 200);
+    assert_eq!(chat(DIRECT, &cf("192.0.2.200", Some(KEY))), 503);
     // The proxy names nobody: the address is its own, and marked so.
     assert_eq!(chat(PROXY, &bearer(KEY)), 200);
     let v = recent();

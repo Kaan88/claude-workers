@@ -330,6 +330,23 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
     // Who a public request comes from, for the operator's table of recent addresses: what the
     // proxy names, as the lockout reads it, and nothing else of the request.
     let came = public.then(|| Came::of(&state, peer.ip(), req.headers())).flatten();
+    // A misconfigured tunnel must not turn into a direct LAN route. Never use
+    // untrusted headers to establish client identity or grant proxy privileges.
+    let unnamed_tunnel =
+        !public && (req.headers().contains_key("cf-connecting-ip") || req.headers().contains_key("cf-ray"));
+    if unnamed_tunnel {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::line(format_args!("WARNING: refusing Cloudflare traffic from an undeclared proxy. Verify the connecting peer before adding its address to --trusted-proxy."));
+        }
+        let resp = proxy_refusal(
+            route,
+            protocol,
+            "Cloudflare traffic requires a configured trusted proxy.",
+            "untrusted_proxy",
+        );
+        return http::logged(resp, "api", method, route.label(), start, None, None);
+    }
     if public && !state.public.is_on() {
         state.public.count_refusal();
         if let Some(came) = &came {
@@ -435,23 +452,30 @@ impl Came {
 /// (the health routes and unknown paths alike, so nothing is told about what the gateway serves).
 /// Not to be tried again (`x-should-retry: false`, no `retry-after`).
 fn public_off(route: Route, protocol: Protocol) -> Response<Body> {
-    let message = crate::public::OFF_MESSAGE;
+    proxy_refusal(route, protocol, crate::public::OFF_MESSAGE, "public_access_off")
+}
+
+fn proxy_refusal(route: Route, protocol: Protocol, message: &'static str, code: &'static str) -> Response<Body> {
     match route {
         Route::Root | Route::Health | Route::Healthz | Route::Other => {
             let mut resp = http::response(503, Some("text/plain"), Body::full(message));
             resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
             resp
         }
-        _ => public_off_error(protocol),
+        _ => proxy_error(protocol, message, code),
     }
 }
 
 fn public_off_error(protocol: Protocol) -> Response<Body> {
+    proxy_error(protocol, crate::public::OFF_MESSAGE, "public_access_off")
+}
+
+fn proxy_error(protocol: Protocol, message: &'static str, code: &'static str) -> Response<Body> {
     let kind = match protocol {
         Protocol::OpenAi(_) => "server_error",
         Protocol::Anthropic(_) => "api_error",
     };
-    error_response(protocol, 503, crate::public::OFF_MESSAGE, kind, "public_access_off", None, false)
+    error_response(protocol, 503, message, kind, code, None, false)
 }
 
 async fn dispatch(
@@ -1485,10 +1509,11 @@ pub fn body_budget_kib(max_body: usize, max_runs: usize) -> usize {
 /// The connections one address may have open on the client-facing listener at once: half of the
 /// places there are. A connection that says nothing keeps its place for the 10 s a request's
 /// head may take, so without a share one address that keeps opening them holds every place and
-/// nobody else gets in. This machine and the trusted proxies, through which everyone else's
-/// connections come, may have them all.
+/// nobody else gets in. Leave eight places for other peers when a trusted proxy is busy.
 fn address_share(ip: IpAddr, trusted: &[IpAddr]) -> usize {
-    if auth::canonical(ip).is_loopback() || auth::is_trusted(ip, trusted) {
+    if auth::is_trusted(ip, trusted) {
+        http::MAX_CONNECTIONS - 8
+    } else if auth::canonical(ip).is_loopback() {
         http::MAX_CONNECTIONS
     } else {
         http::MAX_CONNECTIONS / 2
@@ -1789,7 +1814,11 @@ mod tests {
         for one in ["192.168.1.20", "203.0.113.9", "2001:db8::1", "172.21.0.3"] {
             assert_eq!(address_share(ip(one), &trusted), 32, "{one}");
         }
-        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.21.0.2", "::ffff:172.21.0.2"] {
+        for proxy in ["172.21.0.2", "::ffff:172.21.0.2"] {
+            assert_eq!(address_share(ip(proxy), &trusted), 56);
+        }
+        assert_eq!(address_share(ip("::1"), &[ip("::1")]), 56);
+        for all in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
             assert_eq!(address_share(ip(all), &trusted), 64, "{all}");
         }
     }

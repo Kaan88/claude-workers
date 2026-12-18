@@ -24,6 +24,19 @@ use tokio::{
 // Setup has no access to a leftover bridge's stdin. Listen for a process-specific
 // Windows event so it can request the same orderly shutdown as an MCP disconnect.
 async fn installer_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = hup.recv() => return,
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -113,11 +126,7 @@ async fn main() {
     if args.first().is_some_and(|arg| arg == "--opencode-mcp") {
         cfg.enable_opencode_mcp(args.get(1).cloned());
     }
-    let mut watch_paths = vec![
-        cfg.workers_file.clone(),
-        cfg.legacy_workers_file.clone(),
-        cfg.quota_file.clone(),
-    ];
+    let mut watch_paths = vec![cfg.workers_file.clone(), cfg.legacy_workers_file.clone()];
     watch_paths.extend(cfg.host_configs());
     let keep_days = cfg.keep_days;
     let shutdown_ms = cfg.shutdown_ms;
@@ -182,7 +191,7 @@ async fn main() {
         });
     }
 
-    // Poll workers.json, legacy workers file, and quota.json every 3s for list_changed.
+    // Watch configuration changes only. Usage readings never change tool descriptions.
     {
         let st = state.clone();
         let tx_watch = tx.clone();

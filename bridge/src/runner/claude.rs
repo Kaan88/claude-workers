@@ -747,10 +747,21 @@ pub async fn run_claude(
                 .directory
                 .as_deref()
                 .is_some_and(|dir| !Path::new(dir).is_dir())
-                || (resume.is_some()
-                    && !previous.is_some_and(|prior| {
-                        !prior.is_pending() && prior.extra.get("claudeSessionOwner") == Some(&owner)
-                    }))
+            {
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    "The requested Claude working directory does not exist or is not a directory."
+                        .into(),
+                    false,
+                );
+                return;
+            }
+            if resume.is_some()
+                && !previous.is_some_and(|prior| {
+                    !prior.is_pending() && prior.extra.get("claudeSessionOwner") == Some(&owner)
+                })
             {
                 finish_job(&mut st, &job_id, "failed",
                     "Claude resume requires a known, finished session with the same mode, worker, directory and edit permission. Start a new session.".into(), false);

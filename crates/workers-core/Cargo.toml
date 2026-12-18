@@ -6,10 +6,16 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[features]
+# Desktop and bridge edit ordered config. The standalone Gateway needs only
+# process identity and relies on serde_json's default sorted serialization.
+default = ["config"]
+config = ["dep:serde_json", "dep:serde", "dep:jsonc-parser"]
+
 [dependencies]
-jsonc-parser = { version = "0.32", features = ["cst", "serde"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+jsonc-parser = { version = "0.32", features = ["cst", "serde"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["preserve_order"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

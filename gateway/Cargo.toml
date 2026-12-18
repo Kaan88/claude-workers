@@ -63,6 +63,9 @@ subtle = "2.6"
 # Hashes of the named keys (salted SHA-256, compared in constant time).
 sha2 = "=0.11.3"
 
+[target.'cfg(windows)'.dependencies]
+workers-core = { path = "../crates/workers-core", default-features = false }
+
 [dev-dependencies]
 # The tests of the admin channel's deadlines run on a paused clock.
 tokio = { version = "1", features = ["test-util"] }

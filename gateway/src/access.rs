@@ -149,12 +149,12 @@ fn all_pages(transport: &dyn Transport, settings: &Settings, path: &str) -> Resu
             serde_json::from_str(&response.body).map_err(|_| "Cloudflare's answer is not JSON".to_string())?;
         let list = v["result"].as_array().ok_or("Cloudflare's answer holds no list")?;
         items.extend(list.iter().cloned());
-        let pages = v["result_info"]["total_pages"].as_u64().unwrap_or(1);
-        if list.len() < 50 || page as u64 >= pages {
+        let pages = v["result_info"]["total_pages"].as_u64();
+        if pages.map_or(list.len() < 50, |last| page as u64 >= last) {
             return Ok(items);
         }
     }
-    Ok(items)
+    Err("Cloudflare returned too many pages to verify the full list".into())
 }
 
 /// The host of a domain as Access writes it: `host/path`, perhaps with a scheme or a port.
@@ -500,8 +500,8 @@ fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -
     };
     let text = format!(
         "Set the policies of the Access application \"{}\" ({}) to: {}? It has now: {}. Only the application's list \
-         of policies changes; the policies themselves, the other applications and everything else in Access stay \
-         as they are. The application as it is now is saved first to a file in {}.",
+         of policies will be replaced. This request does not edit the other applications. The application as it is \
+         now is saved first to a file in {}.",
         app.name,
         app.domains.join(", "),
         list(chosen),
@@ -509,6 +509,10 @@ fn question(app: &App, chosen: &[Policy], settings: &Settings, backups: &Path) -
         backups.display()
     );
     let mut warnings = Vec::new();
+    if app.policies.iter().any(|p| !p.reusable) {
+        warnings
+            .push("This application has policies that cannot be reused. Replacing the list may remove them.".into());
+    }
     if !chosen.iter().any(|p| p.lets_in) {
         warnings.push(format!(
             "none of these policies lets anyone in (none is a bypass or allow policy that includes someone), so \

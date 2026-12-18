@@ -1050,7 +1050,7 @@ pub async fn run_opencode(
             }
 
             let mut model_ref = args.model.clone().unwrap_or_default();
-            if l.svc.is_some() || cap_pass > 0 {
+            if !args.allow_edits || l.svc.is_some() || cap_pass > 0 {
                 let prep_res = async {
                     let data = if let Some(ref ep) = l.svc {
                         profile.warm(ep, &cwd).await?;
@@ -1070,8 +1070,7 @@ pub async fn run_opencode(
                             .ok_or("Missing OpenCode agent list")?
                             .take()
                     } else {
-                        // A refresh can fall back to standalone. Re-read its agent
-                        // and permissions under a separate child-bearing lease.
+                        // Standalone must check the project permissions even on its first pass.
                         let helper = l.fork_private_child().map_err(|e| e.message)?;
                         oc_cli(
                             &exe,
@@ -1248,6 +1247,59 @@ pub async fn run_opencode(
         }
     }
 
+    if personal && !args.allow_edits {
+        let agents = oc_cli(
+            &exe,
+            "agent.list",
+            &[format!("directory={}", cwd.display())],
+            Duration::from_secs(8),
+            None,
+            None,
+            &profile,
+        )
+        .await
+        .and_then(|value| {
+            let rows = value.as_array().ok_or("Invalid OpenCode agent list")?;
+            let name = args
+                .agent
+                .as_ref()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| {
+                    if rows.iter().any(|agent| agent["id"] == readonly_agent) {
+                        &readonly_agent
+                    } else {
+                        &default_agent
+                    }
+                });
+            let agent = rows
+                .iter()
+                .find(|agent| agent["id"] == *name)
+                .ok_or_else(|| format!("Unknown agent \"{name}\""))?;
+            if !guarded_agent(agent) {
+                return Err(format!(
+                    "Agent \"{name}\" can edit without asking or lacks permission rules"
+                ));
+            }
+            Ok(name.clone())
+        });
+        match agents {
+            Ok(name) => selected_agent = Some(name),
+            Err(reason) => {
+                let mut st = state.lock().await;
+                finish_job(
+                    &mut st,
+                    &job_id,
+                    "failed",
+                    format!(
+                        "Cannot verify read-only permissions in {}: {reason}.",
+                        cwd.display()
+                    ),
+                    false,
+                );
+                return;
+            }
+        }
+    }
     // Automatic resumption must not silently cross a policy change.
     let prepared_hash = lease
         .as_ref()
@@ -3651,7 +3703,6 @@ mod tests {
     async fn settle_steering_admissions_awaits_inflight_admission_and_rejects_queued() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
         let mut cfg = crate::config::Config::from_env();
         cfg.state_dir = state_dir;
         let state = Arc::new(Mutex::new(ServerState::new(cfg)));

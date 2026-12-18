@@ -553,6 +553,7 @@ dependencies = [
  "subtle",
  "tokio",
  "webp-rust",
+ "workers-core",
 ]
 
 [[package]]
@@ -1023,6 +1024,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
 dependencies = [
  "winapi",
+]
+
+[[package]]
+name = "workers-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]

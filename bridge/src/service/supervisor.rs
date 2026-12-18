@@ -1,6 +1,5 @@
 use super::{http::service_api, Profile};
 use crate::state::{now_ms, random_hex};
-use serde_json::Value;
 use std::{
     collections::HashMap,
     env, fs,
@@ -550,8 +549,8 @@ pub async fn run_supervisor(
                 )
                 .await
                 .ok()
-                .and_then(|v| v.get("data").and_then(Value::as_object).map(|m| m.len()))
-                .unwrap_or(0);
+                .and_then(|v| super::active_sessions(&v).ok().map(|ids| ids.len()))
+                .unwrap_or(1);
                 if has_readers || active_count > 0 {
                     idle_since = None;
                 } else {

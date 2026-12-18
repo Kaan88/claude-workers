@@ -88,6 +88,8 @@ fn submit(
 }
 
 pub(super) struct Session {
+    #[cfg(windows)]
+    job: workers_core::identity::ChildJob,
     child: Option<Box<dyn Child + Send + Sync>>,
     closed: std::sync::mpsc::Receiver<()>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -208,7 +210,18 @@ impl Session {
             })
             .map_err(|_| ())?;
         let child = pair.slave.spawn_command(cmd).map_err(|_| ())?;
+        #[cfg(windows)]
+        let job = match child.as_raw_handle().and_then(workers_core::identity::ChildJob::attach_raw_handle) {
+            Some(job) => job,
+            None => {
+                let mut child = child;
+                let _ = child.kill();
+                return Err(());
+            }
+        };
         Ok(Self {
+            #[cfg(windows)]
+            job,
             child: Some(child),
             closed,
             master: Some(pair.master),
@@ -266,6 +279,10 @@ impl Session {
                     return Line::End;
                 }
             }
+            #[cfg(windows)]
+            if !matches!(self.child.as_mut().map(|child| child.try_wait()), Some(Ok(None))) {
+                return Line::End;
+            }
             if self.closed.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
                 return Line::End;
             }
@@ -279,6 +296,8 @@ impl Session {
 
     pub(super) async fn stop(&mut self) {
         self.file = None;
+        #[cfg(windows)]
+        self.job.terminate();
         let child = self.child.take();
         let master = self.master.take();
         let _ = tokio::task::spawn_blocking(move || {
@@ -288,7 +307,7 @@ impl Session {
                     let _ = super::kill_group(pid);
                 }
                 let _ = child.kill();
-                let _ = child.wait();
+                reap(child.as_mut());
             }
             drop(master);
         })
@@ -296,15 +315,24 @@ impl Session {
     }
 }
 
+fn reap(child: &mut (dyn Child + Send + Sync)) {
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            self.job.terminate();
             #[cfg(unix)]
             if let Some(pid) = child.process_id() {
                 let _ = super::kill_group(pid);
             }
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = std::thread::Builder::new().spawn(move || reap(child.as_mut()));
         }
     }
 }

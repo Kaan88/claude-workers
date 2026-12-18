@@ -703,10 +703,7 @@ pub struct SlotInfo {
     pub job: String,
 }
 
-pub fn slot_is_stale(age_ms: u64, owner_alive: bool, job_status: &str) -> bool {
-    if age_ms > SLOT_STALE_MS {
-        return true;
-    }
+pub fn slot_is_stale(owner_alive: bool, job_status: &str) -> bool {
     if !owner_alive {
         return true;
     }
@@ -875,10 +872,13 @@ pub struct StateStore {
     pub collected: HashSet<String>,
     pub looked: HashMap<String, u64>,
     pub held: HashMap<PathBuf, String>,
+    peer_waiters: Option<(std::time::Instant, Vec<JobState>)>,
 }
 
 impl StateStore {
     pub fn new(state_dir: PathBuf) -> Self {
+        #[cfg(unix)]
+        crate::config::private_dir(&state_dir, true).expect("private worker state directory");
         let slot_dir = state_dir.join("slots");
         let instance_dir = state_dir.join("instances");
         let _ = fs::create_dir_all(&slot_dir);
@@ -892,6 +892,7 @@ impl StateStore {
             collected: HashSet::new(),
             looked: HashMap::new(),
             held: HashMap::new(),
+            peer_waiters: None,
         };
         store.beat_instance();
         store
@@ -902,12 +903,18 @@ impl StateStore {
     }
 
     pub fn beat_instance(&self) {
+        #[cfg(unix)]
+        if crate::config::private_dir(&self.state_dir, false).is_err() {
+            return;
+        }
         let _ = fs::create_dir_all(&self.instance_dir);
         let _ = fs::write(self.instance_path(self.pid), &self.instance);
     }
 
     pub fn cleanup_on_exit(&self) {
-        let _ = fs::remove_file(self.instance_path(self.pid));
+        let Ok(_guard) = self.slot_guard() else {
+            return;
+        };
         for (path, job_id) in &self.held {
             if self
                 .slot_info(path)
@@ -916,6 +923,7 @@ impl StateStore {
                 let _ = fs::remove_file(path);
             }
         }
+        let _ = fs::remove_file(self.instance_path(self.pid));
     }
 
     pub fn state_path(&self, id: &str) -> PathBuf {
@@ -1027,6 +1035,10 @@ impl StateStore {
     }
 
     pub fn save_state(&self, state: &JobState) -> bool {
+        #[cfg(unix)]
+        if crate::config::private_dir(&self.state_dir, false).is_err() {
+            return false;
+        }
         let target = self.state_path(&state.id);
         let tmp = PathBuf::from(format!("{}.{}.tmp", target.display(), self.pid));
         let Ok(payload) = serde_json::to_vec(state) else {
@@ -1035,6 +1047,9 @@ impl StateStore {
         for attempt in 0..2 {
             if let Err(e) = fs::write(&tmp, &payload) {
                 if e.kind() == ErrorKind::NotFound && attempt == 0 {
+                    #[cfg(unix)]
+                    let _ = crate::config::private_dir(&self.state_dir, false);
+                    #[cfg(not(unix))]
                     let _ = fs::create_dir_all(&self.state_dir);
                     continue;
                 }
@@ -1403,6 +1418,61 @@ impl StateStore {
 
     // ---- Slot files ----
 
+    // Lock a stable file outside slots/ so replacement of a slot cannot invalidate
+    // the lock. All creators, reclaimers and releasers use this same critical section.
+    fn slot_guard(&self) -> std::io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.state_dir.join("slot-mutations.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub fn earlier_waiter(
+        &mut self,
+        id: &str,
+        local: Option<&str>,
+        own: &HashMap<String, JobState>,
+    ) -> Option<String> {
+        // Share the disk scan between jobs in one scheduling tick. Always use
+        // current in-memory records for this process, including cancellations.
+        if self
+            .peer_waiters
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            let peers = self
+                .shared_states(now_ms())
+                .into_iter()
+                .filter(|s| s.status == "queued" && !own.contains_key(&s.id))
+                .collect();
+            self.peer_waiters = Some((std::time::Instant::now(), peers));
+        }
+        let mut queued = self.peer_waiters.as_ref()?.1.clone();
+        queued.extend(own.values().filter(|s| s.status == "queued").cloned());
+        let waiting = self.pending_states(&queued);
+        let pos = waiting.iter().position(|s| s.id == id)?;
+        // The runner can still be preparing the CLI after it acquires its slot.
+        // Such a job has already been admitted; leave other slots usable.
+        let admitted: std::collections::HashSet<_> = fs::read_dir(&self.slot_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("all."))
+            .filter_map(|e| self.slot_info(&e.path()).map(|i| i.job))
+            .collect();
+        waiting[..pos].iter().find_map(|s| {
+            if s.status != "queued" || admitted.contains(&s.id) {
+                return None;
+            }
+            let pool = s.wait_pool.as_deref().unwrap_or("all");
+            (pool == "all" || Some(pool) == local).then(|| pool.to_owned())
+        })
+    }
+
     pub fn slot_info(&self, path: &Path) -> Option<SlotInfo> {
         let raw = fs::read_to_string(path).ok()?;
         parse_node_json(&raw).ok()
@@ -1425,8 +1495,9 @@ impl StateStore {
         size: usize,
         job_id: &str,
         own_states: &HashMap<String, JobState>,
-    ) -> Option<PathBuf> {
+    ) -> std::io::Result<Option<PathBuf>> {
         use std::io::Write;
+        let _guard = self.slot_guard()?;
         let payload = serde_json::json!({ "pid": self.pid, "job": job_id }).to_string();
         let now = now_ms();
         for i in 0..size {
@@ -1438,19 +1509,17 @@ impl StateStore {
                     .open(&path)
                 {
                     Ok(mut file) => {
-                        if file.write_all(payload.as_bytes()).is_err() {
+                        if let Err(e) = file.write_all(payload.as_bytes()) {
                             drop(file);
                             let _ = fs::remove_file(&path);
-                            break;
+                            return Err(e);
                         }
                         drop(file);
                         self.held.insert(path.clone(), job_id.to_string());
-                        return Some(path);
+                        return Ok(Some(path));
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        if fs::create_dir_all(&self.slot_dir).is_err() {
-                            break;
-                        }
+                        fs::create_dir_all(&self.slot_dir)?;
                         continue;
                     }
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -1469,11 +1538,11 @@ impl StateStore {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => return Err(e),
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     pub fn holds_slot_for(&self, job_id: &str) -> bool {
@@ -1483,6 +1552,9 @@ impl StateStore {
     /// Releases a single-use slot owned by `(self.pid, job_id)`.
     /// Never removes a slot that was already released or re-acquired by another job.
     pub fn release_slot(&mut self, path: &Path, job_id: &str) -> bool {
+        let Ok(_guard) = self.slot_guard() else {
+            return false;
+        };
         if self.held.get(path).map(String::as_str) != Some(job_id) {
             return false;
         }
@@ -1535,11 +1607,9 @@ impl StateStore {
         let Some(info) = self.slot_info(path) else {
             return false;
         };
-        let mtime = mtime_ms(path);
-        if mtime == 0 {
+        if self.held.contains_key(path) {
             return false;
         }
-        let age_ms = now.saturating_sub(mtime);
         let state = if info.job.is_empty() {
             None
         } else if let Some(s) = own_states.get(&info.job) {
@@ -1556,7 +1626,7 @@ impl StateStore {
             None => alive(info.pid),
         };
         let status = state.as_ref().map(|s| s.status.as_str()).unwrap_or("");
-        slot_is_stale(age_ms, owner_still_there, status)
+        slot_is_stale(owner_still_there, status)
     }
 
     pub fn slot_stale(&self, path: &Path, now: u64) -> bool {
@@ -1564,6 +1634,9 @@ impl StateStore {
     }
 
     pub fn free_slots(&self, job_id: &str) -> usize {
+        let Ok(_guard) = self.slot_guard() else {
+            return 0;
+        };
         let mut n = 0;
         let now = now_ms();
         let Ok(entries) = fs::read_dir(&self.slot_dir) else {
@@ -2218,14 +2291,72 @@ mod tests {
     }
 
     #[test]
-    fn slot_is_stale_matches_node_tests() {
-        assert!(!slot_is_stale(1000, true, "running"));
-        assert!(!slot_is_stale(1000, true, "queued"));
-        assert!(!slot_is_stale(1000, true, ""));
-        assert!(slot_is_stale(31000, true, "running"));
-        assert!(slot_is_stale(1000, false, "running"));
+    fn inaccessible_slot_lock_is_not_a_full_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(root.path().into());
+        fs::create_dir(root.path().join("slot-mutations.lock")).unwrap();
+        assert!(store
+            .try_take("all", 1, "job_lock_1", &HashMap::new())
+            .is_err());
+    }
+
+    #[test]
+    fn earlier_shared_waiter_has_priority_until_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(root.path().into());
+        for id in ["job_fifo_10", "job_fifo_9"] {
+            let mut job = sample_job(id, "queued");
+            job.owner = store.pid;
+            job.instance = Some(store.instance.clone());
+            assert!(store.save_state(&job));
+        }
+        assert_eq!(
+            store
+                .earlier_waiter("job_fifo_10", None, &HashMap::new())
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            store.earlier_waiter("job_fifo_9", None, &HashMap::new()),
+            None
+        );
+        store
+            .try_take("all", 2, "job_fifo_9", &HashMap::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.earlier_waiter("job_fifo_10", None, &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn live_slots_survive_clock_jumps() {
+        assert!(!slot_is_stale(true, "running"));
+        assert!(!slot_is_stale(true, "queued"));
+        assert!(!slot_is_stale(true, ""));
+        assert!(slot_is_stale(false, "running"));
+        let root = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(root.path().into());
+        let jobs = HashMap::new();
+        let path = store.try_take("all", 1, "job_a_1", &jobs).unwrap().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        assert!(store
+            .try_take("all", 1, "job_a_2", &jobs)
+            .unwrap()
+            .is_none());
+        assert!(store.release_slot(&path, "job_a_1"));
+        assert!(store
+            .try_take("all", 1, "job_a_2", &jobs)
+            .unwrap()
+            .is_some());
         for status in ["done", "failed", "timeout", "cancelled", "lost"] {
-            assert!(slot_is_stale(1000, true, status));
+            assert!(slot_is_stale(true, status));
         }
     }
 
@@ -2441,6 +2572,7 @@ mod tests {
         assert!(
             store
                 .try_take("all", 1, "job_new_1", &HashMap::new())
+                .unwrap()
                 .is_none(),
             "live owner slot with unreadable job record must not be reclaimed"
         );
@@ -2453,6 +2585,7 @@ mod tests {
         .unwrap();
         let taken = store
             .try_take("all", 1, "job_new_2", &HashMap::new())
+            .unwrap()
             .expect("dead owner slot should be reclaimed");
         assert_eq!(taken, slot);
         let info = store.slot_info(&slot).unwrap();
@@ -2468,6 +2601,7 @@ mod tests {
         // Job A takes the only machine slot.
         let slot_a = store
             .try_take("all", 1, "job_a", &HashMap::new())
+            .unwrap()
             .expect("job_a takes all.0");
         assert!(store.holds_slot_for("job_a"));
 
@@ -2479,6 +2613,7 @@ mod tests {
         // Job B acquires the same slot path all.0 under the same bridge PID.
         let slot_b = store
             .try_take("all", 1, "job_b", &HashMap::new())
+            .unwrap()
             .expect("job_b takes all.0");
         assert_eq!(slot_a, slot_b);
         assert!(store.holds_slot_for("job_b"));
@@ -2495,7 +2630,10 @@ mod tests {
             Some("job_b".to_string())
         );
         assert!(
-            store.try_take("all", 1, "job_c", &HashMap::new()).is_none(),
+            store
+                .try_take("all", 1, "job_c", &HashMap::new())
+                .unwrap()
+                .is_none(),
             "job_c must be blocked while job_b owns the only slot"
         );
 
@@ -2548,7 +2686,7 @@ mod tests {
 
         let readings = WorkerQuotas::read(file);
         let tight = readings
-            .tightest_at(WorkerRuns::Claude, None, 1_700_000_000.0)
+            .tightest(WorkerRuns::Claude, None)
             .expect("recorded claude quota");
         assert!(
             (tight.remaining - 0.01).abs() < 1e-9,
