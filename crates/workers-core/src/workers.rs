@@ -144,6 +144,12 @@ pub fn check_workers(file: &Value) -> Result<(), String> {
     if !file.is_object() || file.get("workers").is_some_and(|list| !list.is_object()) {
         return Err("The workers file must contain an object of named workers.".into());
     }
+    if file
+        .get("claudeMode")
+        .is_some_and(|v| v != "json" && v != "cli")
+    {
+        return Err("Claude mode must be json or cli.".into());
+    }
     if let Some(value) = file.get("maxContext").filter(|v| !v.is_null()) {
         if crate::json_compat::js_nonneg_safe_int(value).is_none() {
             return Err("Max context must be a whole number of tokens (0 for no cap).".into());
@@ -486,6 +492,20 @@ pub fn set_worker_service(file: &mut Value, service: WorkerService) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_mode_must_be_absent_or_an_explicit_transport() {
+        for file in [
+            json!({}),
+            json!({"claudeMode":"json"}),
+            json!({"claudeMode":"cli"}),
+        ] {
+            assert!(check_workers(&file).is_ok());
+        }
+        for invalid in [json!(null), json!(true), json!(""), json!("CLI")] {
+            assert!(check_workers(&json!({"claudeMode":invalid})).is_err());
+        }
+    }
 
     #[test]
     fn worker_names_runners_models_efforts_and_starters_validate() {

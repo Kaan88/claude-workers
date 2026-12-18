@@ -43,6 +43,8 @@ async function fake() {
     const end = row({type:"system",subtype:"turn_duration"});
     if (resume) {
       assert.ok(readFileSync(file,"utf8").includes("FINAL ✓"));
+      writeFileSync("resuming","1");
+      for(let i=0;i<250 && !existsSync("continue-resume");i++) await delay(20);
       appendFileSync(file,user(args.at(-1))+answer("RESUMED")+end);
       return delay(15000);
     }
@@ -262,6 +264,12 @@ async function run(scenario, worker) {
     }
     if (scenario==="terminal" && saved.status==="done") {
       const next=await call("run",{worker,prompt:"test",session:saved.session});
+      for(let i=0;i<150 && !existsSync(join(cwd,"resuming"));i++) await delay(20);
+      assert.ok(existsSync(join(cwd,"resuming")));
+      const duplicate=await call("run",{worker,prompt:"test",session:saved.session});
+      const duplicateId=duplicate.match(/\bjob_\w+/)?.[0];
+      assert.match(duplicateId ? await call("result",{job:duplicateId}) : duplicate,/already resuming/);
+      writeFileSync(join(cwd,"continue-resume"),"1");
       const resumed=await call("result",{job:next.match(/\bjob_\w+/)[0]});
       assert.match(resumed,/^RESUMED/);
       assert.doesNotMatch(resumed,/OLD|WAITING|FINAL/);

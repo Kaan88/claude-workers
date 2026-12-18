@@ -614,6 +614,22 @@ fn user_frame(id: &str, text: &str) -> String {
     format!("{frame}\n")
 }
 
+// Keep the file in place: unlinking it on release can split contenders across
+// two different inodes. The OS releases the lock if the bridge crashes.
+fn claim_resume(dir: &Path, sid: &str) -> std::io::Result<fs::File> {
+    if !crate::config::is_uuid(sid) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("claude-resume-{}.lock", sid.to_ascii_lowercase())))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
 /// Both transports share admission, permissions, account selection and result formatting.
 pub async fn run_claude(
     state: Arc<Mutex<ServerState>>,
@@ -628,6 +644,7 @@ pub async fn run_claude(
     };
     quota_writer.flush().await;
 
+    let _resume_claim;
     let (
         exe,
         allow_edits,
@@ -702,6 +719,17 @@ pub async fn run_claude(
             .map(PathBuf::from)
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let resume = args.session.as_deref().filter(|s| !s.is_empty());
+        _resume_claim = match resume
+            .map(|sid| claim_resume(&st.store.state_dir, sid))
+            .transpose()
+        {
+            Ok(claim) => claim,
+            Err(_) => {
+                finish_job(&mut st, &job_id, "failed",
+                    "Claude session is already resuming or could not be locked. Check the session and try again.".into(), false);
+                return;
+            }
+        };
         let previous = resume.and_then(|sid| st.previous_session(sid));
         {
             let Ok(actual) = fs::canonicalize(&cwd) else {
@@ -1626,6 +1654,19 @@ fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_claim_excludes_other_handles_until_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "ba000000-0000-4000-8000-000000000000";
+        let first = claim_resume(root.path(), sid).unwrap();
+        assert!(claim_resume(root.path(), &sid.to_uppercase()).is_err());
+        assert!(claim_resume(root.path(), "../other").is_err());
+        let other = claim_resume(root.path(), "bb000000-0000-4000-8000-000000000000").unwrap();
+        drop(first);
+        assert!(claim_resume(root.path(), sid).is_ok());
+        drop(other);
+    }
 
     #[test]
     fn claude_args_enforces_read_only_and_edit_modes() {
