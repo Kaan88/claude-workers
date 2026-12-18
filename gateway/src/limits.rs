@@ -63,7 +63,7 @@ pub const SPECS: [Spec; 20] = [
         min: 0,
         max: 0,
         options: &["json", "cli"],
-        help: "Claude: json prints responses. cli uses a temporary transcript and needs CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Images and terminal-sensitive prompts use json.",
+        help: "Claude: cli uses the gateway user's Claude login and a temporary transcript. Explicit credentials take priority. Images and terminal-sensitive prompts use json.",
     },
     number("max-runs", "runs", 1, 1024, "CLI runs at the same time, waiting ones included (each some 200 to 250 MB)"),
     number("max-body", "bytes", 1, 1 << 30, "largest request body"),

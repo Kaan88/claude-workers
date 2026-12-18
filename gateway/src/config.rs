@@ -242,7 +242,7 @@ OPTIONS
                                 command line come after the file's and win.
     --claude <path>             the Claude CLI to run [default: claude]
     --claude-mode <json|cli>    json: print mode (default); cli: isolated interactive terminal
-                                for text with an explicit OAuth token or API key; images and
+                                for text using the CLI login or explicit credentials; images and
                                 terminal-sensitive input use json. Temporary transcripts on disk.
     --codex <path>              the Codex CLI to run for the --codex-model models [default:
                                 none, and no Codex model is offered]
@@ -940,11 +940,6 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         _ => None,
     };
 
-    if limits.claude_mode == ClaudeMode::Cli && credential.is_none() {
-        return Err(
-            "interactive Claude needs CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY in the gateway environment".into()
-        );
-    }
     Ok(Command::Serve(Box::new(Config {
         host,
         port,
@@ -1130,15 +1125,15 @@ mod tests {
     }
 
     #[test]
-    fn interactive_claude_requires_an_explicit_credential() {
+    fn interactive_claude_accepts_cli_login_or_explicit_credentials() {
         assert_eq!(serve(&[], &no_env).limits.claude_mode, ClaudeMode::Json);
         for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
             let cfg = serve(&["--claude-mode", "cli"], &|k| (k == key).then(|| "fake".into()));
             assert_eq!(cfg.limits.claude_mode, ClaudeMode::Cli);
         }
-        assert!(parse(args(&["--state-dir", "unused", "--claude-mode", "cli"]), &no_env)
-            .unwrap_err()
-            .contains("CLAUDE_CODE_OAUTH_TOKEN"));
+        let cfg = serve(&["--claude-mode", "cli"], &no_env);
+        assert_eq!(cfg.limits.claude_mode, ClaudeMode::Cli);
+        assert!(cfg.credential.is_none());
         assert!(apply_limit(&mut Limits::default(), "--claude-mode", "wrong".into()).is_err());
     }
 

@@ -87,6 +87,19 @@ fn submit(
     }
 }
 
+// Resolve the login before redirecting HOME and CLAUDE_CONFIG_DIR. Claude owns
+// the secure store (including refresh); never copy credentials into a run.
+fn login_dir(command: &std::process::Command) -> Option<PathBuf> {
+    let env = |key: &str| command.get_envs().find(|(name, _)| *name == key)?.1.filter(|v| !v.is_empty());
+    if env("ANTHROPIC_API_KEY").is_some() || env("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
+        return None;
+    }
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let dir =
+        env("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| env(home).map(|p| PathBuf::from(p).join(".claude")))?;
+    std::path::absolute(dir).ok()
+}
+
 pub(super) struct Session {
     #[cfg(windows)]
     job: workers_core::identity::ChildJob,
@@ -139,6 +152,9 @@ impl Session {
             "CLAUDE_CONFIG_DIR",
         ] {
             cmd.env(key, &dir.cfg);
+        }
+        if let Some(login) = login_dir(command) {
+            cmd.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", login);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("DISABLE_AUTOUPDATER", "1");
@@ -434,6 +450,21 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_uses_original_profile_unless_credentials_are_explicit() {
+        let home = std::env::temp_dir().join("gateway-test-home");
+        let mut command = std::process::Command::new("claude");
+        command.env_clear().env("HOME", &home).env("USERPROFILE", &home);
+        assert_eq!(login_dir(&command), Some(home.join(".claude")));
+        command.env("CLAUDE_CONFIG_DIR", home.join("account-b"));
+        assert_eq!(login_dir(&command), Some(home.join("account-b")));
+        for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            command.env(key, "explicit");
+            assert_eq!(login_dir(&command), None);
+            command.env_remove(key);
+        }
+    }
 
     #[test]
     fn terminal_sensitive_input_uses_print() {
