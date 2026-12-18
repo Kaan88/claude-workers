@@ -12,7 +12,7 @@ conversation, and a request that does nothing costs as much as one that does. Th
 - When this conversation has grown long and the next task does not need its history, say so and suggest a fresh session.
 
 ### Workers
-The MCP server `workers` has four tools: `run`, `result`, `cancel` and `list` (you see them as `mcp__workers__run`
+The MCP server `workers` has five tools: `run`, `result`, `message`, `cancel` and `list` (you see them as `mcp__workers__run`
 and so on). `run` hands a task to a worker; its `worker` parameter lists the workers I have set up, each with what
 runs it and whether it uses my Claude plan. Nothing else can be run: there is no `model` or `agent` to pass.
 
@@ -42,6 +42,11 @@ one diff (roughly under 300 changed lines).
 `effort`: leave it out for the worker's usual level. Use `low` for summaries, lookups and mechanical edits; `max` for
 hard bugs, tricky algorithms, or a fix round after a failed attempt. A level the worker's model lacks is refused with
 the valid ones.
+
+For Claude Code workers marked **interactive CLI**, keep secrets out of the prompt because it appears
+on the command line. Use `message` for short corrections while running (512 bytes, 6 lines).
+`queued` means the bridge accepted it; check delivery with `list` or `result`. After completion pass `session` with the
+same worker, directory and edit permission for follow-ups.
 
 ### Waiting
 `run` returns at once with a job id. Start every job you need, then call `result` with all

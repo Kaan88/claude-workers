@@ -17,7 +17,10 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(program: &Path, env: &[(&str, String)]) -> Self {
-        let mut cmd = Command::new(program);
+        Self::start(Command::new(program), env)
+    }
+
+    fn start(mut cmd: Command, env: &[(&str, String)]) -> Self {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -92,6 +95,74 @@ impl Drop for McpClient {
 
 fn rust_bridge_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_workers-bridge"))
+}
+
+#[test]
+fn opencode_mcp_filters_discovery_and_dispatch_and_reloads_host_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("workers.json");
+    let raw = json!({"default":"native","workers":{
+        "native":{"runs":"opencode","agent":"native"},
+        "review":{"runs":"codex","model":"gpt"},
+        "cc-fast":{"runs":"claude","model":"haiku"}
+    }})
+    .to_string();
+    fs::write(&file, &raw).unwrap();
+    let mut cmd = Command::new(rust_bridge_bin());
+    cmd.env_clear()
+        .current_dir(dir)
+        .args(["--opencode-mcp", "cc-fast"]);
+    for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "WORKERS_HOME",
+        "WORKERS_STATE_DIR",
+        "OPENCODE_CONFIG_DIR",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        cmd.env(key, dir);
+    }
+    cmd.env("WORKERS_ALLOW_ANY", "1").env("OPENCODE_EXE", &file);
+    let mut client = McpClient::start(cmd, &[]);
+    let schema = |client: &mut McpClient| {
+        let reply = client.rpc("tools/list", json!({}));
+        let run = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "run")
+            .unwrap();
+        run["inputSchema"]["properties"]["worker"].clone()
+    };
+    let worker = schema(&mut client);
+    assert_eq!(worker["enum"], json!(["codex-review", "cc-fast"]));
+    assert!(worker["description"]
+        .as_str()
+        .unwrap()
+        .contains("default cc-fast"));
+    for name in ["native", "review"] {
+        let (text, err) = client.call_tool("run", json!({"worker":name,"prompt":"test"}));
+        assert!(err && text.contains("unknown worker"), "{text}");
+    }
+    let host = dir.join("opencode.jsonc");
+    fs::write(&host, "// clash\n{\"agents\":{\"codex-review\":{}}}").unwrap();
+    assert_eq!(schema(&mut client)["enum"], json!([]));
+    fs::remove_file(host).unwrap();
+    assert_eq!(schema(&mut client), worker);
+    let (list, err) = client.call_tool("list", json!({}));
+    assert!(!err && list.contains("codex-review"), "{list}");
+    assert!(!list.contains("Sessions still busy"), "{list}");
+    assert_eq!(fs::read_to_string(file).unwrap(), raw);
+    assert!(!dir.join("job-service").exists());
 }
 
 fn find_node() -> PathBuf {

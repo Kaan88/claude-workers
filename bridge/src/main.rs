@@ -5,6 +5,7 @@ mod config;
 mod install;
 mod job;
 mod mcp;
+mod opencode_mcp;
 mod runner;
 mod service;
 mod state;
@@ -53,6 +54,10 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(sub) = args.first().map(String::as_str) {
         match sub {
+            "--claude-cli-reader" => {
+                println!("{}", claude_cli_compat::MARKER);
+                return;
+            }
             "supervise" => {
                 let launch = args.get(1).map(String::as_str).unwrap_or("");
                 let env_port = args.get(2).and_then(|s| s.parse::<u16>().ok());
@@ -94,6 +99,7 @@ async fn main() {
                        auth       Manage worker profile sign-ins (list, login, logout, status, key, prune)\n  \
                        install    Register workers-bridge in Claude Code and Claude Desktop\n  \
                        uninstall  Remove the workers registration from Claude Code and Claude Desktop\n  \
+                       --opencode-mcp [default-alias]  Serve external CLI workers only\n  \
                        --version  Print the bridge version",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -103,12 +109,16 @@ async fn main() {
         }
     }
 
-    let cfg = Config::from_env();
-    let watch_paths = [
+    let mut cfg = Config::from_env();
+    if args.first().is_some_and(|arg| arg == "--opencode-mcp") {
+        cfg.enable_opencode_mcp(args.get(1).cloned());
+    }
+    let mut watch_paths = vec![
         cfg.workers_file.clone(),
         cfg.legacy_workers_file.clone(),
         cfg.quota_file.clone(),
     ];
+    watch_paths.extend(cfg.host_configs());
     let keep_days = cfg.keep_days;
     let shutdown_ms = cfg.shutdown_ms;
     let state = Arc::new(Mutex::new(ServerState::new(cfg)));
@@ -177,11 +187,7 @@ async fn main() {
         let st = state.clone();
         let tx_watch = tx.clone();
         tokio::spawn(async move {
-            let mut mtimes = [
-                mtime_ms(&watch_paths[0]),
-                mtime_ms(&watch_paths[1]),
-                mtime_ms(&watch_paths[2]),
-            ];
+            let mut mtimes: Vec<_> = watch_paths.iter().map(|p| mtime_ms(p)).collect();
             let mut interval = tokio::time::interval(Duration::from_secs(3));
             interval.tick().await;
             loop {

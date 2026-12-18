@@ -502,6 +502,13 @@ fn cmd_list() -> Result<(), String> {
             let info = if let Some(w) = settings.get(name) {
                 let mut parts: Vec<String> = Vec::new();
                 parts.push(titled_runs(w.runs).into());
+                if w.runs == WorkerRuns::Claude {
+                    parts.push(match settings.claude_mode.as_str() {
+                        "cli" => "interactive CLI".into(),
+                        "json" => "print JSON".into(),
+                        _ => "invalid claudeMode".into(),
+                    });
+                }
                 if !w.agent.is_empty() {
                     parts.push(w.agent.clone());
                 }

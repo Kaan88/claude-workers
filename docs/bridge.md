@@ -48,11 +48,18 @@ in the session inbox. OpenCode normally reads it at the next model step after cu
 goes idle before pickup, the bridge withdraws its pending messages. If cleanup cannot be verified, the bridge
 retries cleanup before starting another job on that session. Private standalone jobs refuse messages.
 
-For Claude Code, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
+For Claude Code in the default JSON mode, `written` means the worker's streaming input pipe accepted the frame. Claude reads it after
 the current tool calls finish, or in the next turn if the current one ends first. `result` marks messages delivered
 when Claude reports their UUIDs, which can be several in one result. Separate turns produce separate answers in
 the job result. After a result, Claude gets a grace period for any queued turn to start. A follow-up with no
 receipt after that period is reported as unconfirmed.
+
+In Claude CLI mode, `queued` means the bridge accepted a short follow-up (up to 512 UTF-8 bytes,
+six lines, no other control characters). The bridge submits one at a time through the terminal.
+Claude decides when to pick it up. Delivery requires a matching user message or a matching
+mid-turn `queued_command` attachment in the job's transcript.
+The job waits for the follow-up answer and includes separate completed turns in order. If the
+composer or delivery cannot be verified, check the job summary before resuming with `session`.
 
 For Antigravity, `message` writes a queued instruction. It runs as the next turn after the current turn's result, and the job includes each turn’s answer.
 
@@ -283,8 +290,28 @@ before. Give a job whose builds can stay silent for longer a larger `tool_idle_s
 
 ## Claude Code workers
 
-A worker with `runs: "claude"` runs Claude Code's own CLI (`claude -p`) through the same jobs: `result`,
+A worker with `runs: "claude"` runs Claude Code through the same jobs: `result`,
 `cancel`, the shared limits, and `session` to continue.
+
+Set **`"claudeMode": "cli"`** at the top level of `workers.json` to launch interactive Claude Code
+in a private terminal for each Claude job. Omit it or use `"json"` for the default `claude -p` stream.
+This setting affects the bridge's Claude Code workers only. It never enables disabled workers.
+An [upstream report](https://github.com/anthropics/claude-code/issues/97074) describes higher plan
+usage in print mode; the bridge makes no guarantee about the difference.
+
+- CLI mode sends the initial request as a positional argument after `--`. It can be visible to local
+  process inspection and is subject to OS command-line length limits. Use JSON mode for sensitive or long prompts.
+- Sign in and review folder trust in Claude Code first. For steering, the bridge checks the rendered
+  input box before pasting and checks the echoed message before sending Enter.
+  It requires local transcript recording. If the prompt is missing after 30 seconds, the job fails.
+  It never retries in print mode.
+- The bridge follows the selected account's session transcript, waits for the current prompt's
+  `end_turn` answer and `turn_duration` record, and waits for recorded background shell tasks.
+  To resume, use the same worker, directory and edit permission. The bridge must still have
+  the previous job's ownership record. Start a new session after that record expires or when
+  switching between interactive and print mode.
+  Changes to Claude Code's transcript or terminal layout can break this mode. Dollar costs and fresh
+  quota readings require JSON mode. Existing quota reserve checks still apply at launch.
 
 - It runs on your Claude plan with Claude Code's full toolset and your CLAUDE.md files, but loads no MCP servers
   (`--strict-mcp-config`), so a worker can't start this bridge again.
@@ -371,7 +398,7 @@ The `worker` parameter description in `run` includes each worker's effective win
 
 ## Plan quota
 
-Codex and Claude Code report quota in their job streams. The bridge stores the latest readings per
+Codex and Claude Code (JSON mode) report quota in their job streams. The bridge stores the latest readings per
 plan in `quota.json` in its job state directory (`WORKERS_STATE_DIR`). Each reading has a timestamp
 and the remaining quota and reset time for each reported window. Worker descriptions in `list`
 and the Windows Workers page show the tightest current window. OpenCode workers have no quota
@@ -427,6 +454,38 @@ Needs Rust/Cargo (when building from source) and Claude Code and/or Claude Deskt
    Sign in in Claude Workers › Workers or run `workers-bridge auth login deepseek`.
 3. Restart Claude Code / the desktop app.
 
+## OpenCode as the MCP client
+
+Use a bridge build whose `--help` lists `--opencode-mcp`. Older binaries can
+ignore unknown flags and expose the full catalog. Add this entry under
+`mcp.servers` in OpenCode 2, substituting absolute paths:
+
+```json
+{
+  "cliworkers": {
+    "type": "local",
+    "command": ["/path/to/workers-bridge", "--opencode-mcp"],
+    "environment": { "WORKERS_STATE_DIR": "/path/to/separate/job-state" },
+    "protocol": "legacy"
+  }
+}
+```
+
+The bridge reads the usual `workers.json` directly. Disabled and OpenCode
+workers are excluded from discovery and execution. Claude, Codex and
+Antigravity names receive `cc-`, `codex-` and `agy-` respectively unless
+already prefixed. An optional alias after the flag selects the default.
+Otherwise the configured default wins if available, then the first visible
+worker. Use the same alias to resume a job.
+
+The bridge checks global `opencode.json` and `opencode.jsonc` for agent and
+provider names. A duplicate alias or unreadable host configuration leaves
+the catalog empty until corrected. Project-specific names are outside this
+check. This mode skips OpenCode model discovery and disables arbitrary
+model selection, nested delegation and MCP tasks. The separate state path
+isolates job lists, slot counts and quota files. Claude's usual registration
+can continue to run without the flag.
+
 ## Updating sessions that are already open
 
 Each session runs its own copy of the server. After updating `workers-bridge`: in a session type `/mcp`, pick
@@ -477,7 +536,7 @@ Each session runs its own copy of the server. After updating `workers-bridge`: i
 | `WORKERS_WAIT_SECONDS` | 50 | how long one `result` call may wait; raise it only for a client that keeps a long call open |
 | `WORKERS_TASKS` | off | `1`: jobs run as MCP background tasks where the client offers them (see "Jobs as background tasks") |
 | `WORKERS_OPENCODE_RESUMES` | 2 | how often a job whose connection OpenCode's service dropped is carried on in its session; 0 switches it off |
-| `WORKERS_ALLOW_ANY` | off | `1`: no worker list; any OpenCode agent or model can be asked for with `agent` and `model`, as before 3.0 |
+| `WORKERS_ALLOW_ANY` | off | `1`: accept any OpenCode agent or model. Ignored in `--opencode-mcp` mode. |
 
 A number that is no number (a typo) falls back to the default.
 

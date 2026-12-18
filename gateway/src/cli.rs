@@ -1,4 +1,4 @@
-//! Starting the Claude CLI safely: its arguments, its scrubbed environment and its directory.
+//! The default print transport, scrubbed environment and per-run directory.
 //!
 //! The safety design of `dev/claude_bridge.py` is kept: every built-in tool off (`--tools ""`),
 //! MCP servers only from the gateway's own config (or none), no setting sources, no session
@@ -34,26 +34,27 @@ pub fn arguments(
     mcp_config: Option<&Path>,
     stream_json: bool,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+    let mut args: Vec<OsString> =
+        ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+    args.extend(common_arguments(model, effort, system, mcp_config));
     if stream_json {
         args.push("--input-format".into());
         args.push("stream-json".into());
     }
+    args
+}
+
+pub(crate) fn common_arguments(
+    model: &str,
+    effort: Option<&str>,
+    system: SystemArg<'_>,
+    mcp_config: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> =
+        ["--tools", "", "--strict-mcp-config", "--setting-sources", ""].iter().map(OsString::from).collect();
     if let Some(path) = mcp_config {
         args.push("--mcp-config".into());
         args.push(path.as_os_str().to_owned());
@@ -236,7 +237,7 @@ impl RunDir {
     /// what it inherits from the temporary directory. Called before anything is written into
     /// it. Where it cannot be done the files rely on the temporary directory, and the log says
     /// so once. Elsewhere the directory was made with mode 700 and nothing is left to do.
-    pub async fn restrict(&self) {
+    pub async fn restrict(&self) -> bool {
         #[cfg(windows)]
         {
             let root = self.root.clone();
@@ -249,7 +250,10 @@ impl RunDir {
                      and system prompt rely on the permissions of the temporary directory"
                 ));
             }
+            restricted
         }
+        #[cfg(not(windows))]
+        true
     }
 
     /// Writes a file into `cfg/` that only the gateway's user can read.

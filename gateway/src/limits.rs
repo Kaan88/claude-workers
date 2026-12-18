@@ -55,7 +55,16 @@ const fn seconds(name: &'static str, help: &'static str) -> Spec {
 }
 
 /// Every limit, in the order of `--help`.
-pub const SPECS: [Spec; 19] = [
+pub const SPECS: [Spec; 20] = [
+    Spec {
+        name: "claude-mode",
+        kind: Kind::Choice,
+        unit: "",
+        min: 0,
+        max: 0,
+        options: &["json", "cli"],
+        help: "Claude: json prints responses. cli uses a temporary transcript and needs CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Images and terminal-sensitive prompts use json.",
+    },
     number("max-runs", "runs", 1, 1024, "CLI runs at the same time, waiting ones included (each some 200 to 250 MB)"),
     number("max-body", "bytes", 1, 1 << 30, "largest request body"),
     number("max-messages", "messages", 1, 1_000_000, "most messages in one request"),
@@ -126,6 +135,7 @@ pub fn value_of(l: &Limits, name: &str) -> Option<String> {
         "ignore-max-tokens-from" => l.ignore_max_tokens_from.to_string(),
         "client-note" => (if l.client_note { "on" } else { "off" }).to_string(),
         "thinking" => l.thinking.as_str().to_string(),
+        "claude-mode" => l.claude_mode.as_str().to_string(),
         "followup-timeout" => l.followup_timeout.as_secs().to_string(),
         "run-timeout" => l.run_timeout.as_secs().to_string(),
         "auth-failures" => l.auth_failures.to_string(),
@@ -184,8 +194,12 @@ pub fn merge(text: &str, pairs: &[(String, String)]) -> String {
             Some(_) => {}
         }
     }
-    let fresh: Vec<String> =
-        pairs.iter().zip(&written).filter(|(_, done)| !**done).map(|((n, v), _)| format!("{n} = {v}")).collect();
+    let fresh: Vec<String> = pairs
+        .iter()
+        .zip(&written)
+        .filter(|((n, v), done)| !**done && !(n == "claude-mode" && v == "json"))
+        .map(|((n, v), _)| format!("{n} = {v}"))
+        .collect();
     if !fresh.is_empty() {
         if !out.iter().any(|l| l.contains("model-gateway's limits")) {
             out.push(
@@ -222,6 +236,13 @@ pub fn live_pairs(l: &Limits) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_mode_stays_implicit_unless_replacing_a_saved_mode() {
+        let pairs = [("claude-mode".into(), "json".into())];
+        assert_eq!(merge("max-runs = 2\n", &pairs), "max-runs = 2\n");
+        assert_eq!(merge("claude-mode = cli\n", &pairs), "claude-mode = json\n");
+    }
 
     #[test]
     fn every_limit_has_a_spec_a_value_and_a_flag() {

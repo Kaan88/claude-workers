@@ -105,6 +105,16 @@ pub fn build_worker_tool(cfg: &mut Config) -> Value {
         format!(" (default {})", ws.def)
     };
     let lines = cfg.worker_lines(|_| true);
+    let mode_note = if ws.claude_mode == "cli"
+        && ws
+            .workers
+            .iter()
+            .any(|w| w.runs == workers_core::workers::WorkerRuns::Claude)
+    {
+        " Claude Code workers use interactive CLI: avoid secrets in command-line prompts. `message` queues short follow-ups (512 bytes, 6 lines); check delivery with `list` or `result`. After completion reuse `session` with the same worker, directory and edit permission."
+    } else {
+        ""
+    };
     let efforts = cfg.worker_efforts();
 
     let mut common = common_props(cfg);
@@ -117,7 +127,7 @@ pub fn build_worker_tool(cfg: &mut Config) -> Value {
         json!({
             "type": "string",
             "enum": names,
-            "description": format!("Which worker does the job{def_note}. When the user names one, use it.\n{}", lines.join("\n")),
+            "description": format!("Which worker does the job{def_note}. When the user names one, use it.{mode_note}\n{}", lines.join("\n")),
         }),
     );
     for (k, v) in common {
@@ -997,8 +1007,16 @@ pub async fn handle_message(
                                 }
                                 Ok((Some(task_val), String::new()))
                             } else {
+                                let follow_up = if runner_from_model(&resolved_model)
+                                    == workers_core::workers::WorkerRuns::Claude
+                                    && st.cfg.worker_set().claude_mode == "cli"
+                                {
+                                    format!(" Claude CLI mode: message {{ job: \"{job_id}\", text }} queues a follow-up; use session after completion.")
+                                } else {
+                                    format!(" To steer it meanwhile: message {{ job: \"{job_id}\", text }}.")
+                                };
                                 let msg = format!(
-                                    "started {job_id}{on}{waiting}, limit {}s, idle {}s. Wait for it with one call: result {{ job: \"{job_id}\" }} (or several ids at once as `jobs`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply. To steer it meanwhile: message {{ job: \"{job_id}\", text }}.",
+                                    "started {job_id}{on}{waiting}, limit {}s, idle {}s. Wait for it with one call: result {{ job: \"{job_id}\" }} (or several ids at once as `jobs`); it returns when the job ends. Nothing wakes you when a job ends: do not end your turn before you have its reply.{follow_up}",
                                     js_num(job_state.timeout_ms as f64 / 1000.0),
                                     js_num(job_state.idle_ms as f64 / 1000.0),
                                 );
@@ -1831,6 +1849,9 @@ async fn demand_catalog(
 ) -> Option<watch::Receiver<Option<bool>>> {
     let need_refresh = {
         let mut st = state.lock().await;
+        if st.cfg.opencode_mcp.is_some() {
+            return None;
+        }
         let mode = st.cfg.worker_set().magic;
         if st.catalog_mode != Some(mode) {
             if st.catalog_mode.is_some() {
@@ -1931,6 +1952,9 @@ pub(crate) async fn run_problem_async(
             session.as_deref(),
             |_| prev_runner_map,
         );
+        if kind == WorkerRuns::OpenCode && st.cfg.opencode_mcp.is_some() {
+            return Err("OpenCode workers are unavailable in --opencode-mcp mode".into());
+        }
         (resolved_worker, prev_runner_map, kind)
     };
 
@@ -2062,7 +2086,7 @@ pub(crate) async fn run_problem_async(
 }
 
 async fn list_text_async(state: Arc<Mutex<ServerState>>) -> String {
-    let (exe, profile, personal, running_sessions, all_ended) = {
+    let (exe, profile, personal, external_only, running_sessions, all_ended) = {
         let mut st = state.lock().await;
         let now = now_ms();
         let shared: Vec<JobState> = st
@@ -2087,13 +2111,14 @@ async fn list_text_async(state: Arc<Mutex<ServerState>>) -> String {
             st.cfg.opencode_exe.clone(),
             st.profile.clone(),
             st.cfg.worker_set().magic,
+            st.cfg.opencode_mcp.is_some(),
             running,
             ended,
         )
     };
 
     let oc_path = Path::new(&exe);
-    let busy_lines = if !oc_path.exists() && oc_path.is_absolute() {
+    let busy_lines = if external_only || (!oc_path.exists() && oc_path.is_absolute()) {
         Vec::new()
     } else {
         let mode = if personal {

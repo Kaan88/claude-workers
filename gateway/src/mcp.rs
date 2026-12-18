@@ -87,6 +87,9 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                         "inputSchema": t.parameters})
                 })
                 .collect();
+            if let Some(tx) = &run.terminal_tools {
+                let _ = tx.try_send(());
+            }
             rpc(id, Ok(json!({ "tools": tools })))
         }
         Some("tools/call") => {

@@ -378,6 +378,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
          \x20             followup-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
          client note   {}\n\
+         claude-mode   {}\n\
          thinking      {}\n",
         c.host,
         c.port,
@@ -426,6 +427,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
         } else {
             "off"
         },
+        l.claude_mode.as_str(),
         match l.thinking {
             crate::config::ThinkingMode::Request => {
                 "request (a Claude run thinks when its request asks for thinking or for an effort above low)"

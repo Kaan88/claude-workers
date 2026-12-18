@@ -96,6 +96,32 @@ Choose an existing agent and sign in for its model. Terminal setup creates `deep
 }
 ```
 
+### Claude Code in an interactive terminal
+
+To use interactive Claude Code for bridge workers, put `claudeMode` alongside `workers`:
+
+```json
+{
+  "claudeMode": "cli",
+  "workers": {
+    "reviewer": { "runs": "claude", "model": "sonnet", "readOnly": true }
+  }
+}
+```
+
+The default is `"json"` (`claude -p`). [CLI mode](bridge.md#claude-code-workers) passes prompts
+on the command line and requires local transcripts. Use `session` for follow-ups. It does not refresh
+the bridge's quota readings.
+
+In the desktop app, choose **Workers → Claude Code mode → Interactive CLI**, apply to the draft,
+save, then reconnect the bridge to refresh the agent's tool descriptions. Choose **Print JSON (-p)**
+to switch back. Existing and new `runs: "claude"` entries share this setting. Add a worker as usual in the Workers
+page or with `workers-bridge cli add review --runs claude --model haiku --read-only`.
+`workers-bridge cli list` shows `interactive CLI` or `print JSON` for enabled Claude workers.
+Disabled entries stay disabled. To continue a task, pass the same worker, directory, edit permission
+and session ID with just the follow-up. Claude starts another process and resumes the saved conversation.
+The provider determines which input tokens are still cached.
+
 ### Claude Code on another account
 
 Sign in to the other account by running `claude` with `CLAUDE_CONFIG_DIR` set to its folder. Replace

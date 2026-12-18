@@ -37,6 +37,8 @@ path = "src/bin/fake_ssh.rs"
 test = false
 
 [dependencies]
+portable-pty = "0.9"
+claude-cli-compat = { git = "https://github.com/Kaan88/claude-switch.git", rev = "686de497d0af5c73cd2c03cdbcc361c058851f12" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
