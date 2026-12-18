@@ -78,6 +78,29 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     app.use_local_page_fixtures();
     app.status = Some(status());
     app.location.as_mut().expect("fixture admin connection").remote = Some("192.168.1.3".into());
+    app.show(Page::Keys);
+    app.activate(Act::NewKey);
+    app.set_field_text(FieldId::KeyLabel, "test-client");
+    app.set_field_text(FieldId::KeyModels, "haiku");
+    if let Some(g) = app.status.as_mut().and_then(|s| s.gateway.as_mut()) {
+        g.config.agy_models = vec!["gemini-4-neon".into(), "gemini-4-carbon".into()];
+        g.models.extend(g.config.agy_models.iter().cloned());
+        g.models.extend(["claude-opus-5-5".into(), "claude-sonnet-5-5".into()]);
+    }
+    app.activate(Act::ChooseModels);
+    use model_gateway_desktop::key_models::Choice;
+    app.activate(Act::ModelChoice(Choice::Group(1)));
+    app.activate(Act::ModelChoice(Choice::ToggleGroup));
+    app.activate(Act::ModelChoice(Choice::Group(0)));
+    pair(&mut app, dir, "key-model-picker");
+    app.activate(Act::DialogYes);
+    assert_eq!(
+        app.field_text(FieldId::KeyModels),
+        MODELS[5..].iter().fold("haiku".to_string(), |s, id| format!("{s},{id}"))
+    );
+    pair(&mut app, dir, "key-models");
+    app.close_dialog();
+    app.status = Some(status());
     app.show(Page::Models);
     let _ = app.take_jobs();
     let _ = app.take_local_jobs();

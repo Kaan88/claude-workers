@@ -155,6 +155,8 @@ pub enum Act {
     CancelRun(String),
     EndRun(String),
     NewKey,
+    ChooseModels,
+    ModelChoice(crate::key_models::Choice),
     RotateKey(String),
     RevokeKey(String),
     PruneKeys,
@@ -223,6 +225,7 @@ pub enum Dialog {
     SetupConfirm(Box<Request>),
     /// A new key's label and limits; with `edit`, the limits of the key with that id and label.
     NewKey {
+        picker: Option<crate::key_models::Picker>,
         edit: Option<(String, String)>,
         routes: [bool; 4],
         expiry: usize,
@@ -406,7 +409,7 @@ impl App {
         fields.insert(FieldId::KeyLabel, field("phone"));
         fields.insert(FieldId::KeyExpires, field("never"));
         fields.insert(FieldId::KeyMaxRuns, field("the gateway's default"));
-        fields.insert(FieldId::KeyModels, field("all, or e.g. haiku,sonnet"));
+        fields.insert(FieldId::KeyModels, field("All models"));
         fields.insert(FieldId::RotateDays, field("keep the expiry it has"));
         let settings = SettingsPage::new(&conf);
         let mut app = App {
@@ -727,8 +730,14 @@ impl App {
                 for id in [FieldId::KeyLabel, FieldId::KeyExpires, FieldId::KeyMaxRuns, FieldId::KeyModels] {
                     self.set_field_text(id, "");
                 }
-                self.dialog =
-                    Some(Dialog::NewKey { edit: None, routes: [false; 4], expiry: 0, error: None, busy: false });
+                self.dialog = Some(Dialog::NewKey {
+                    picker: None,
+                    edit: None,
+                    routes: [false; 4],
+                    expiry: 0,
+                    error: None,
+                    busy: false,
+                });
                 self.focus = Some(FieldId::KeyLabel);
             }
             Act::EditKey(id) => {
@@ -740,6 +749,7 @@ impl App {
                 self.set_field_text(FieldId::KeyExpires, "");
                 let routes = ROUTES.map(|r| k.routes.as_ref().is_some_and(|rs| rs.iter().any(|x| x == r)));
                 self.dialog = Some(Dialog::NewKey {
+                    picker: None,
                     edit: Some((k.id.clone(), k.label.clone())),
                     routes,
                     expiry: 0,
@@ -747,6 +757,18 @@ impl App {
                     busy: false,
                 });
                 self.focus = Some(FieldId::KeyMaxRuns);
+            }
+            Act::ChooseModels => {
+                let choices = crate::key_models::Picker::new(self.running(), &self.field_text(FieldId::KeyModels));
+                if let Some(Dialog::NewKey { picker, busy: false, .. }) = &mut self.dialog {
+                    self.focus = None;
+                    *picker = Some(choices);
+                }
+            }
+            Act::ModelChoice(choice) => {
+                if let Some(Dialog::NewKey { picker: Some(picker), .. }) = &mut self.dialog {
+                    picker.choose(choice);
+                }
             }
             Act::Expiry(i) => {
                 if let Some(Dialog::NewKey { expiry, .. }) = &mut self.dialog {
@@ -936,6 +958,11 @@ impl App {
     }
 
     pub fn close_dialog(&mut self) {
+        if let Some(Dialog::NewKey { picker, .. }) = &mut self.dialog {
+            if picker.take().is_some() {
+                return;
+            }
+        }
         if matches!(self.dialog, Some(Dialog::Local)) {
             self.studio_action(crate::studio::Action::Back);
             return;
@@ -962,6 +989,12 @@ impl App {
 
     fn dialog_yes(&mut self) {
         match self.dialog.clone() {
+            Some(Dialog::NewKey { picker: Some(picker), .. }) => {
+                if let Some(value) = picker.value() {
+                    self.set_field_text(FieldId::KeyModels, &value);
+                    self.close_dialog();
+                }
+            }
             Some(Dialog::Local) => self.studio_action(crate::studio::Action::Submit),
             Some(Dialog::SetupConfirm(request)) => {
                 self.close_dialog();
@@ -1468,6 +1501,39 @@ keys = {}
         )
         .unwrap();
         (App::new(conf, mdshared_ui::theme::LIGHT, Instant::now()), dir)
+    }
+
+    #[test]
+    fn cancelling_or_applying_the_picker_keeps_the_key_edit_open() {
+        use crate::key_models::Choice;
+        let (mut app, dir) = app();
+        let _ = app.take_jobs();
+        app.dialog = Some(Dialog::NewKey {
+            picker: None,
+            edit: Some(("abcd1234".into(), "phone".into())),
+            routes: [false, true, false, false],
+            expiry: 2,
+            error: None,
+            busy: false,
+        });
+        app.set_field_text(FieldId::KeyExpires, "9");
+        app.set_field_text(FieldId::KeyModels, "haiku,retired");
+        app.activate(Act::ChooseModels);
+        app.activate(Act::ModelChoice(Choice::All(true)));
+        app.activate(Act::DialogNo);
+        assert_eq!(app.field_text(FieldId::KeyModels), "haiku,retired");
+        app.activate(Act::ChooseModels);
+        app.activate(Act::ModelChoice(Choice::Model("retired".into())));
+        app.activate(Act::DialogYes);
+        assert!(app.take_jobs().is_empty());
+        assert!(matches!(app.dialog, Some(Dialog::NewKey { picker: None, edit: Some(_), .. })));
+        app.activate(Act::DialogYes);
+        let jobs = app.take_jobs();
+        let Job::UpdateKey { edit, .. } = &jobs[0].job else { panic!("expected edit") };
+        assert_eq!(edit.models.as_deref().unwrap(), ["haiku"]);
+        assert_eq!(edit.routes.as_deref().unwrap(), ["responses"]);
+        assert_eq!(edit.expires_days, Some(9));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
