@@ -488,7 +488,7 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
 }
 
 /// The limits that can be changed while the gateway runs.
-pub const LIVE_LIMITS: [&str; 15] = [
+pub const LIVE_LIMITS: [&str; 16] = [
     "max-runs",
     "max-messages",
     "max-tools",
@@ -504,11 +504,15 @@ pub const LIVE_LIMITS: [&str; 15] = [
     "heartbeat",
     "client-note",
     "thinking",
+    "claude-mode",
 ];
 
 /// Changes one limit (checked as on the command line). A lower `max-runs` takes its slots back
 /// as runs end (see `State::resize_slots`); a running run keeps the limits it started with.
 pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
+    if name == "claude-mode" && value == "cli" && state.config.credential.is_none() {
+        return Err("Set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY in the gateway environment and restart before enabling interactive Claude.".into());
+    }
     if !LIVE_LIMITS.contains(&name) {
         return Err(format!("{name} cannot be changed while running (live: {})", LIVE_LIMITS.join(", ")));
     }
@@ -591,6 +595,7 @@ fn limits_json(l: &Limits) -> Value {
         "max-image-bytes": l.max_image_bytes, "output-tokens": l.output_tokens,
         "ignore-max-tokens-from": l.ignore_max_tokens_from, "client-note": l.client_note,
         "thinking": l.thinking.as_str(),
+        "claude-mode": l.claude_mode.as_str(),
         "followup-timeout": l.followup_timeout.as_secs(), "run-timeout": l.run_timeout.as_secs(),
         "auth-failures": l.auth_failures, "lockout": l.lockout.as_secs(), "heartbeat": l.heartbeat.as_secs(),
     })

@@ -92,7 +92,7 @@ impl Usage {
         self
     }
 
-    fn of(v: Option<&Value>) -> Usage {
+    pub(crate) fn of(v: Option<&Value>) -> Usage {
         let n = |k: &str| v.and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
         let split = |from: &Value, k: &str| from.get("cache_creation").and_then(|c| c.get(k)).and_then(Value::as_u64);
         // A turn's start names the split itself; its end names it for each of its API calls.

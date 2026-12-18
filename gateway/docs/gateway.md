@@ -1370,15 +1370,34 @@ categories. A completed turn that otherwise produces no image returns 502 `no_im
 CLI and gateway failures use the shared run error mapping. A failed request returns no partial
 results.
 
+## Claude launch mode
+
+Use **Desktop → Limits → Claude mode** or `--claude-mode json|cli`.
+The default `json` runs Claude in print mode. `cli` runs a new interactive
+terminal for each eligible text request. Set `CLAUDE_CODE_OAUTH_TOKEN` or
+`ANTHROPIC_API_KEY` in the gateway environment before enabling it. A normal
+Claude login alone is insufficient because each terminal uses a private profile.
+Desktop changes affect new runs; save to the gateway config to keep the choice
+after restarting. A command-line flag overrides the saved choice at startup.
+
+Interactive mode writes a temporary transcript and delivers completed content
+blocks instead of token deltas. Cleanup runs when the request ends; a crash
+or cleanup failure can leave data on disk. Use JSON when that is unacceptable.
+Images, `@` references, command-like prompts and control characters other than
+newlines use print mode. A failed terminal request is never retried in print mode.
+Desktop's **Workers → Claude Code mode** and **Workers → OpenCode MCP** are
+independent of the gateway.
+
 ## Safety model
 
 What the CLI can do:
 
 - every built-in tool is off (`--tools ""`), MCP servers come only from the gateway's own config
   (`--strict-mcp-config`), only the gateway's tools are allowed, no settings are read
-  (`--setting-sources ""`), no session is kept (`--no-session-persistence`);
+  (`--setting-sources ""`); print mode uses `--no-session-persistence`, while
+  interactive mode uses a per-run profile as described above;
 - it runs in a new, empty temporary directory, removed after the run;
-- the conversation goes on standard input, never on the command line; the system prompt goes
+- the conversation goes on standard input or through a private terminal, never on the command line; the system prompt goes
   in a private file (`--system-prompt-file`), never on the command line either; the only
   request values on the command line are the model name and the effort, both from fixed lists;
 - its environment starts empty: only `PATH`, the home and temp directories, the locale, the few
@@ -1719,7 +1738,7 @@ machine, raise it for many clients.
 
 Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow-public`,
 `--trusted-proxy <ip>` (repeatable), `--client-ip-header`, `--cors-origin <origin>` (repeatable),
-`--key-file`, `--keys`, `--state-dir`, `--config`, `--claude <path>`, `--model <name>`
+`--key-file`, `--keys`, `--state-dir`, `--config`, `--claude <path>`, `--claude-mode <json|cli>`, `--model <name>`
 (repeatable), `--codex <path>`, `--codex-model <id>` (repeatable), `--image-model <id>`, `--effort`,
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,

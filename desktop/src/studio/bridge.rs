@@ -31,7 +31,7 @@ impl App {
             }
         };
         v.head(
-            "Bridge",
+            "Bridge setup",
             subtitle,
             &[(if check.is_some() { "Check again" } else { "Checking…" }, Kind::Secondary, check)],
         );

@@ -241,6 +241,9 @@ OPTIONS
                                 `allow-public = true`); # starts a comment line. Options on the
                                 command line come after the file's and win.
     --claude <path>             the Claude CLI to run [default: claude]
+    --claude-mode <json|cli>    json: print mode (default); cli: isolated interactive terminal
+                                for text with an explicit OAuth token or API key; images and
+                                terminal-sensitive input use json. Temporary transcripts on disk.
     --codex <path>              the Codex CLI to run for the --codex-model models [default:
                                 none, and no Codex model is offered]
     --codex-model <id>          a model the Codex CLI serves (repeatable), for example
@@ -378,11 +381,28 @@ pub struct Limits {
     /// Whether a Claude run thinks only when its request asks (see [`crate::cli::thinking_tokens`]).
     /// Not a bound either.
     pub thinking: ThinkingMode,
+    pub claude_mode: ClaudeMode,
     pub followup_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
     pub lockout: Duration,
     pub heartbeat: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClaudeMode {
+    #[default]
+    Json,
+    Cli,
+}
+
+impl ClaudeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Cli => "cli",
+        }
+    }
 }
 
 /// `--thinking`: when the Claude CLI's model thinks before it answers.
@@ -427,6 +447,7 @@ impl Default for Limits {
             ignore_max_tokens_from: 32_000,
             client_note: true,
             thinking: ThinkingMode::Request,
+            claude_mode: ClaudeMode::Json,
             followup_timeout: Duration::from_secs(1800),
             run_timeout: Duration::from_secs(10800),
             auth_failures: 5,
@@ -919,6 +940,11 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         _ => None,
     };
 
+    if limits.claude_mode == ClaudeMode::Cli && credential.is_none() {
+        return Err(
+            "interactive Claude needs CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY in the gateway environment".into()
+        );
+    }
     Ok(Command::Serve(Box::new(Config {
         host,
         port,
@@ -948,7 +974,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
 }
 
 /// The flags that set a limit.
-pub const LIMIT_FLAGS: [&str; 19] = [
+pub const LIMIT_FLAGS: [&str; 20] = [
     "--max-runs",
     "--max-body",
     "--max-messages",
@@ -963,6 +989,7 @@ pub const LIMIT_FLAGS: [&str; 19] = [
     "--ignore-max-tokens-from",
     "--client-note",
     "--thinking",
+    "--claude-mode",
     "--followup-timeout",
     "--run-timeout",
     "--auth-failures",
@@ -998,6 +1025,13 @@ pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), S
                 Some("off" | "false" | "no" | "0") => false,
                 _ => return Err("--client-note is on or off".into()),
             }
+        }
+        "--claude-mode" => {
+            limits.claude_mode = match v.to_str() {
+                Some("json") => ClaudeMode::Json,
+                Some("cli") => ClaudeMode::Cli,
+                _ => return Err("--claude-mode is json or cli".into()),
+            };
         }
         "--thinking" => {
             limits.thinking = match v.to_str() {
@@ -1093,6 +1127,19 @@ mod tests {
             Ok(Command::Serve(cfg)) => cfg,
             other => panic!("expected serve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn interactive_claude_requires_an_explicit_credential() {
+        assert_eq!(serve(&[], &no_env).limits.claude_mode, ClaudeMode::Json);
+        for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            let cfg = serve(&["--claude-mode", "cli"], &|k| (k == key).then(|| "fake".into()));
+            assert_eq!(cfg.limits.claude_mode, ClaudeMode::Cli);
+        }
+        assert!(parse(args(&["--state-dir", "unused", "--claude-mode", "cli"]), &no_env)
+            .unwrap_err()
+            .contains("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(apply_limit(&mut Limits::default(), "--claude-mode", "wrong".into()).is_err());
     }
 
     #[test]

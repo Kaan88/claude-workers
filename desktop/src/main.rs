@@ -18,7 +18,7 @@ fn main() {
     let path = conf::default_path(&env).unwrap_or_else(|| PathBuf::from("operator.conf"));
     let dark = platform::system_is_dark();
     let mut app = App::new(path, if dark { DARK } else { LIGHT }, Instant::now());
-    app.show(Page::Bridge);
+    app.show(Page::Home);
     let config = Config::new("Claude Workers")
         .size(1180.0, 780.0)
         .min_size(880.0, 560.0)

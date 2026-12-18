@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::agy;
+mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
 use crate::codex_rollout;
@@ -317,6 +318,7 @@ pub struct RunHandle {
     key: Option<Secret>,
     pub tools: Vec<ToolDef>,
     mcp_tx: mpsc::Sender<McpCall>,
+    pub(crate) terminal_tools: Option<std::sync::mpsc::SyncSender<()>>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
     abort: Notify,
@@ -922,7 +924,8 @@ pub(crate) async fn start(
     let effort = req.effort.as_deref().or(state.config.effort.as_deref());
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
-    dir.restrict().await;
+    let private = dir.restrict().await;
+    let mut interactive = false;
     // Always in a private file: the system prompt is request content and must not show on the
     // CLI's command line, where other users of the machine could read it.
     let system_file = if system.is_empty() {
@@ -1024,6 +1027,11 @@ pub(crate) async fn start(
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
             let stream_json = prompt.images() > 0;
             let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+            interactive =
+                limits.claude_mode == crate::config::ClaudeMode::Cli && !stream_json && terminal::eligible(&input);
+            if interactive && !private {
+                return Err(StartError::Internal);
+            }
             let mcp_config = if req.tools.is_empty() {
                 None
             } else {
@@ -1033,7 +1041,11 @@ pub(crate) async fn start(
             let system_arg = system_file.as_deref().map(SystemArg::File).unwrap_or(SystemArg::None);
             let mut command = tokio::process::Command::new(&state.config.claude);
             command
-                .args(cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json))
+                .args(if interactive {
+                    cli::common_arguments(&req.model, effort, system_arg, mcp_config.as_deref())
+                } else {
+                    cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json)
+                })
                 .env_clear()
                 .envs(state.child_env.iter().cloned());
             // Every turn gets the gateway's budget, so thinking never cuts an answer short. A small
@@ -1068,6 +1080,12 @@ pub(crate) async fn start(
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let (mcp_tx, mcp_rx) = mpsc::channel(16);
+    let (terminal_tools, tool_ready) = if interactive && !req.tools.is_empty() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
         run_id,
@@ -1076,6 +1094,7 @@ pub(crate) async fn start(
         key,
         tools: req.tools.clone(),
         mcp_tx,
+        terminal_tools,
         follow_tx,
         parked: Mutex::new(None),
         abort: Notify::new(),
@@ -1087,35 +1106,51 @@ pub(crate) async fn start(
     });
     state.registry.insert_run(&handle, place);
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            state.registry.remove_run(&handle);
-            dir.remove().await;
-            return Err(StartError::Cli);
-        }
-    };
-    state.stats.run_started(&req.model);
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        state.registry.remove_run(&handle);
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        dir.remove().await;
-        return Err(StartError::Internal);
-    };
-    // Written from its own task, so a long prompt cannot block reading the answer.
-    let stdin_lease = image.clone();
-    tokio::spawn(async move {
-        let _lease = stdin_lease;
-        let _ = stdin.write_all(input.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    });
-
     let max_line = if image.is_some() {
         image_work::MAX_CLI_LINE
     } else {
         limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
     };
+    let process = if interactive {
+        match terminal::Session::spawn(command.as_std(), input, &dir, &handle.run_id, max_line, tool_ready) {
+            Ok(session) => Process::Terminal(Box::new(session)),
+            Err(_) => {
+                state.registry.remove_run(&handle);
+                dir.remove().await;
+                return Err(StartError::Cli);
+            }
+        }
+    } else {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                state.registry.remove_run(&handle);
+                dir.remove().await;
+                return Err(StartError::Cli);
+            }
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            state.registry.remove_run(&handle);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            dir.remove().await;
+            return Err(StartError::Internal);
+        };
+        // Written from its own task, so a long prompt cannot block reading the answer.
+        let stdin_lease = image.clone();
+        tokio::spawn(async move {
+            let _lease = stdin_lease;
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
+
+        Process::Pipe {
+            pid: child.id(),
+            child: Box::new(child),
+            lines: LineReader::new(BufReader::new(stdout), max_line),
+        }
+    };
+    state.stats.run_started(&req.model);
     let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
@@ -1123,11 +1158,9 @@ pub(crate) async fn start(
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
-        pid: child.id(),
-        child,
+        process,
         dir: Some(dir),
         _permit: Slot::new(state, permit),
-        lines: LineReader::new(BufReader::new(stdout), max_line),
         mcp_rx,
         follow_rx,
         shutdown: state.shutdown.clone(),
@@ -1277,16 +1310,27 @@ pub fn held_calls(max_calls: usize) -> usize {
     max_calls.saturating_mul(2).max(HELD_MIN)
 }
 
+enum Process {
+    Pipe { child: Box<Child>, pid: Option<u32>, lines: LineReader },
+    Terminal(Box<terminal::Session>),
+}
+
+impl Process {
+    async fn next_line(&mut self) -> Line {
+        match self {
+            Self::Pipe { lines, .. } => lines.next_line().await,
+            Self::Terminal(session) => session.next_line().await,
+        }
+    }
+}
+
 struct Actor {
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
-    child: Child,
+    process: Process,
     dir: Option<RunDir>,
     _permit: Slot,
-    lines: LineReader,
-    /// The child's process id (its process group on Unix), kept for `finish`.
-    pid: Option<u32>,
     mcp_rx: mpsc::Receiver<McpCall>,
     follow_rx: mpsc::Receiver<FollowUp>,
     shutdown: watch::Receiver<bool>,
@@ -1374,7 +1418,7 @@ impl Actor {
         loop {
             let parked_until = self.parked_until;
             tokio::select! {
-                line = self.lines.next_line() => match line {
+                line = self.process.next_line() => match line {
                     Line::Text(line) => {
                         if let Some(end) = self.on_line(&line).await {
                             return end;
@@ -1454,7 +1498,9 @@ impl Actor {
     }
 
     async fn on_line(&mut self, line: &str) -> Option<End> {
-        let events = if let Some(codex) = self.codex.as_mut() {
+        let events = if let Process::Terminal(session) = &mut self.process {
+            session.events(line)
+        } else if let Some(codex) = self.codex.as_mut() {
             codex.line(line)
         } else if let Some(agy) = self.agy.as_mut() {
             agy.line(line)
@@ -1584,7 +1630,8 @@ impl Actor {
             // Codex may have queued the rollout writes when it printed turn.completed. Let
             // it close stdout on shutdown without reaping the Unix process-group leader.
             let until = self.deadline.min(Instant::now() + Duration::from_secs(2));
-            let drain = async { tokio::io::copy(&mut self.lines.inner, &mut tokio::io::sink()).await };
+            let Process::Pipe { lines, .. } = &mut self.process else { return };
+            let drain = async { tokio::io::copy(&mut lines.inner, &mut tokio::io::sink()).await };
             tokio::select! {
                 _ = tokio::time::timeout_at(until, drain) => {},
                 _ = closed(&self.sink) => return,
@@ -1904,40 +1951,46 @@ impl Actor {
         self.account(&unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
-        // The whole process group on Unix: anything the CLI started goes with it. The group is
-        // signalled while its leader, the CLI, is not yet waited for: until then the kernel
-        // keeps the leader's id (running or as a zombie), so the group's id cannot have been
-        // given to anything else, and the signal cannot reach a stranger.
-        #[cfg(unix)]
-        {
-            if end == End::Finished {
-                // The answer is complete and the CLI is leaving by itself: give it a moment, by
-                // waiting for its output to end rather than for the process.
-                let lines = &mut self.lines;
-                let _ = timeout(Duration::from_secs(2), async { while let Line::Text(_) = lines.next_line().await {} })
-                    .await;
-            }
-            if let Some(pid) = self.pid {
-                if let Err(errno) = kill_group(pid) {
-                    static SAID: AtomicBool = AtomicBool::new(false);
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        log::line(format_args!(
-                            "WARNING: a run's process group could not be ended (errno {errno}); \
+        match &mut self.process {
+            Process::Terminal(session) => session.stop().await,
+            Process::Pipe { child, pid, lines } => {
+                // The whole process group on Unix: anything the CLI started goes with it. The group is
+                // signalled while its leader, the CLI, is not yet waited for: until then the kernel
+                // keeps the leader's id (running or as a zombie), so the group's id cannot have been
+                // given to anything else, and the signal cannot reach a stranger.
+                #[cfg(unix)]
+                {
+                    if end == End::Finished {
+                        // The answer is complete and the CLI is leaving by itself: give it a moment, by
+                        // waiting for its output to end rather than for the process.
+                        let _ = timeout(Duration::from_secs(2), async {
+                            while let Line::Text(_) = lines.next_line().await {}
+                        })
+                        .await;
+                    }
+                    if let Some(pid) = *pid {
+                        if let Err(errno) = kill_group(pid) {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Ordering::Relaxed) {
+                                log::line(format_args!(
+                                    "WARNING: a run's process group could not be ended (errno {errno}); \
                              only the CLI itself is killed, so anything it started may stay"
-                        ));
+                                ));
+                            }
+                        }
                     }
                 }
+                #[cfg(not(unix))]
+                {
+                    let _ = (pid, lines);
+                    if end == End::Finished {
+                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(10), child.wait()).await;
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = self.pid;
-            if end == End::Finished {
-                let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = timeout(Duration::from_secs(10), self.child.wait()).await;
         if let Some(dir) = self.dir.take() {
             dir.remove().await;
         }
@@ -2104,6 +2157,7 @@ mod tests {
             key: key.map(|k| Secret::new(k.into())),
             tools: vec![],
             mcp_tx,
+            terminal_tools: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
             abort: Notify::new(),
@@ -2296,6 +2350,7 @@ mod tests {
             key: None,
             tools: vec![],
             mcp_tx: mpsc::channel(1).0,
+            terminal_tools: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
             abort: Notify::new(),
@@ -2329,6 +2384,7 @@ mod tests {
                 key: None,
                 tools: vec![],
                 mcp_tx: mpsc::channel(1).0,
+                terminal_tools: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
                 abort: Notify::new(),

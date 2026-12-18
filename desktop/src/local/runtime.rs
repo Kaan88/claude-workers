@@ -240,8 +240,15 @@ fn parse_bridge_version(output: &str) -> Option<String> {
 }
 
 fn bridge_exe_version(exe: &Path) -> Option<String> {
+    parse_bridge_version(&bridge_info(exe, "--version")?)
+}
+
+fn bridge_info(exe: &Path, flag: &str) -> Option<String> {
     let mut cmd = Command::new(exe);
-    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -256,7 +263,7 @@ fn bridge_exe_version(exe: &Path) -> Option<String> {
                     return None;
                 }
                 let output = child.wait_with_output().ok()?;
-                return parse_bridge_version(&String::from_utf8_lossy(&output.stdout));
+                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(15));
@@ -268,6 +275,141 @@ fn bridge_exe_version(exe: &Path) -> Option<String> {
             }
         }
     }
+}
+
+pub fn configure_opencode_mcp(
+    draft: &mut super::LocalDraft,
+    enabled: bool,
+    alias: &str,
+) -> Result<(), String> {
+    let paths = draft.paths();
+    let base = paths
+        .opencode
+        .parent()
+        .ok_or("Missing OpenCode directory.")?
+        .join("worker-bridge");
+    let mut candidates = vec![paths.default_bridge_exe()];
+    // Only probe the known per-user installation, never an executable beside an
+    // arbitrary OPENCODE_GUI_CONFIG override.
+    let local = super::paths::home_path().join(".config/opencode/worker-bridge");
+    if base == local {
+        candidates.push(local.join(BRIDGE_BIN));
+    }
+    if let Some(exe) = bundled_bridge_exe() {
+        candidates.insert(0, exe);
+    }
+    let entry = &draft.opencode()["mcp"]["servers"]["cliworkers"];
+    if let Some(exe) = entry["command"][0].as_str().map(PathBuf::from) {
+        if !candidates.contains(&exe) {
+            return Err("The cliworkers server uses a custom executable. It was left unchanged.".into());
+        }
+        candidates.retain(|path| path != &exe);
+        candidates.insert(0, exe);
+    }
+    let exe = if enabled {
+        Some(
+            candidates
+                .iter()
+                .find(|p| {
+                    p.is_absolute()
+                        && p.is_file()
+                        && bridge_info(p, "--help").is_some_and(|s| s.contains("--opencode-mcp"))
+                })
+                .ok_or("Install a Workers bridge with --opencode-mcp support first.")?,
+        )
+    } else {
+        None
+    };
+    let mut config = draft.opencode().clone();
+    edit_mcp(
+        &mut config,
+        exe.map(PathBuf::as_path),
+        alias,
+        &base.join("state"),
+    )?;
+    *draft.opencode_mut() = config;
+    Ok(())
+}
+
+fn edit_mcp(
+    config: &mut Value,
+    exe: Option<&Path>,
+    alias: &str,
+    state: &Path,
+) -> Result<(), String> {
+    use serde_json::json;
+    if !config.is_object() || config["mcp"].get("cliworkers").is_some() {
+        return Err("Check the OpenCode configuration for an existing legacy cliworkers server.".into());
+    }
+    for section in [config.get("mcp"), config["mcp"].get("servers")]
+        .into_iter()
+        .flatten()
+    {
+        if !section.is_object() {
+            return Err("The OpenCode MCP configuration is not an object.".into());
+        }
+    }
+    let current = config["mcp"]["servers"].get("cliworkers");
+    let server = |command: Value| json!({"type":"local","protocol":"legacy","command":command,"environment":{"WORKERS_STATE_DIR":state}});
+    if let Some(old) = current {
+        if old != &server(old["command"].clone())
+            || old["command"][1] != "--opencode-mcp"
+            || !old["command"]
+                .as_array()
+                .is_some_and(|a| (2..=3).contains(&a.len()) && a.iter().all(Value::is_string))
+        {
+            return Err("A custom cliworkers entry already exists. It was left unchanged.".into());
+        }
+    }
+    if let Some(exe) = exe {
+        let mut args = vec![json!(exe), json!("--opencode-mcp")];
+        if !alias.is_empty() {
+            if !["cc-", "codex-", "agy-"]
+                .iter()
+                .any(|p| alias.starts_with(p) && alias.len() > p.len())
+                || alias.contains(char::is_whitespace)
+            {
+                return Err("Use a cc-, codex- or agy- worker alias without spaces.".into());
+            }
+            args.push(json!(alias));
+        }
+        config["mcp"]["servers"]["cliworkers"] = server(json!(args));
+    } else if current.is_some() {
+        config["mcp"]["servers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cliworkers");
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_mcp_round_trip_preserves_native_config() {
+    use serde_json::json;
+    let original = json!({"agents":{"local":{}},"providers":{"native":{}},"mcp":{"servers":{"other":{"type":"local"}}}});
+    let mut cfg = original.clone();
+    let exe = Some(Path::new(BRIDGE_BIN));
+    let state = Path::new("state");
+    assert!(edit_mcp(&mut cfg, exe, "native", state).is_err());
+    edit_mcp(&mut cfg, exe, "codex-fast", state).unwrap();
+    assert_eq!(
+        cfg["mcp"]["servers"]["cliworkers"]["command"],
+        json!([BRIDGE_BIN, "--opencode-mcp", "codex-fast"])
+    );
+    edit_mcp(&mut cfg, None, "", state).unwrap();
+    assert_eq!(cfg, original);
+    cfg["mcp"]["servers"]["cliworkers"] = json!({"type":"remote"});
+    let custom = cfg.clone();
+    assert!(edit_mcp(&mut cfg, None, "", state).is_err());
+    assert!(edit_mcp(&mut cfg, exe, "", state).is_err());
+    assert_eq!(cfg, custom);
+    let mut fresh = json!({});
+    edit_mcp(&mut fresh,exe,"",state).unwrap();
+    let schema = super::ConfigSchema::bundled().unwrap();
+    let issues = schema.validate_edit(&json!({}),&fresh);
+    assert!(issues.is_empty(),"{issues:?}");
+    let mut legacy = json!({"mcp":{"cliworkers":{"type":"local"}}});
+    assert!(edit_mcp(&mut legacy,exe,"",state).is_err());
 }
 
 fn bundled_bridge_exe() -> Option<PathBuf> {
