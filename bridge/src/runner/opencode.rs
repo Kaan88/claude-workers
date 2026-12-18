@@ -3703,7 +3703,6 @@ mod tests {
     async fn settle_steering_admissions_awaits_inflight_admission_and_rejects_queued() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
         let mut cfg = crate::config::Config::from_env();
         cfg.state_dir = state_dir;
         let state = Arc::new(Mutex::new(ServerState::new(cfg)));

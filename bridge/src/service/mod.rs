@@ -731,7 +731,7 @@ fn active_sessions_accepts_both_protocols_and_rejects_unknown_status() {
 // Older releases used mkdir with the user's umask. Do not adopt an existing
 // group-writable tree: another group member might have populated it. Keep the
 // replacement stable even if the old directory is subsequently removed.
-fn service_root(home: &Path) -> PathBuf {
+pub(crate) fn service_root(home: &Path) -> PathBuf {
     let root = home.join("job-service");
     #[cfg(unix)]
     {

@@ -1003,8 +1003,9 @@ impl Config {
         let legacy_workers_file = env_non_empty("WORKERS_CLAUDE_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude").join("claude-workers.json"));
-        let opencode_db = workers_home.join("job-service").join("jobs.db");
-        let model_limits_file = workers_home.join("job-service").join("model-limits.json");
+        let service_root = crate::service::service_root(&workers_home);
+        let opencode_db = service_root.join("jobs.db");
+        let model_limits_file = service_root.join("model-limits.json");
         let opencode_src = resolve_path(
             &env_non_empty("OPENCODE_CONFIG_DIR")
                 .map(PathBuf::from)
