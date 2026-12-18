@@ -968,6 +968,7 @@ pub struct Config {
 
     // Caches
     workers_cache_key: String,
+    pub opencode_mcp: Option<crate::opencode_mcp::Host>,
     workers_cache: WorkerSettings,
     block_mtime: i128,
     blocked: HashSet<String>,
@@ -1134,6 +1135,7 @@ impl Config {
             exclude_re,
             exclude_error,
             workers_cache_key: String::new(),
+            opencode_mcp: None,
             workers_cache: WorkerSettings::default(),
             block_mtime: -1,
             blocked: HashSet::new(),
@@ -1164,6 +1166,26 @@ impl Config {
         }
     }
 
+    pub fn enable_opencode_mcp(&mut self, default: Option<String>) {
+        self.allow_any = false;
+        self.allow_nested = false;
+        self.tasks_on = false;
+        self.opencode_mcp = Some(crate::opencode_mcp::Host { default });
+        // from_env may already have read the unrestricted set for the catalog.
+        self.catalog = None;
+        self.workers_cache_key.clear();
+        self.workers_cache = WorkerSettings::default();
+    }
+
+    pub fn host_configs(&self) -> Vec<PathBuf> {
+        if self.opencode_mcp.is_none() {
+            return Vec::new();
+        }
+        ["opencode.json", "opencode.jsonc"]
+            .map(|f| self.opencode_src.join(f))
+            .into()
+    }
+
     pub fn worker_set(&mut self) -> WorkerSettings {
         let mtime = mtime_ms(&self.workers_file);
         let legacy = if mtime > 0 {
@@ -1171,7 +1193,11 @@ impl Config {
         } else {
             mtime_ms(&self.legacy_workers_file)
         };
-        let key = format!("{mtime}:{legacy}");
+        let files = self.host_configs();
+        let mut key = format!("{mtime}:{legacy}");
+        for file in &files {
+            key.push_str(&format!(":{}", mtime_ms(file)));
+        }
         if key == self.workers_cache_key {
             return self.workers_cache.clone();
         }
@@ -1191,7 +1217,11 @@ impl Config {
                 Err(_) => None,
             }
         };
-        if let Some(raw) = loaded {
+        if let Some(host) = &self.opencode_mcp {
+            self.workers_cache = loaded
+                .map(|raw| host.filter(worker_settings(&raw), &files))
+                .unwrap_or_default();
+        } else if let Some(raw) = loaded {
             self.workers_cache = worker_settings(&raw);
         }
         self.workers_cache_key = key;

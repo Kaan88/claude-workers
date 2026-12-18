@@ -1831,6 +1831,9 @@ async fn demand_catalog(
 ) -> Option<watch::Receiver<Option<bool>>> {
     let need_refresh = {
         let mut st = state.lock().await;
+        if st.cfg.opencode_mcp.is_some() {
+            return None;
+        }
         let mode = st.cfg.worker_set().magic;
         if st.catalog_mode != Some(mode) {
             if st.catalog_mode.is_some() {
@@ -1931,6 +1934,9 @@ pub(crate) async fn run_problem_async(
             session.as_deref(),
             |_| prev_runner_map,
         );
+        if kind == WorkerRuns::OpenCode && st.cfg.opencode_mcp.is_some() {
+            return Err("OpenCode workers are unavailable in --opencode-mcp mode".into());
+        }
         (resolved_worker, prev_runner_map, kind)
     };
 
@@ -2062,7 +2068,7 @@ pub(crate) async fn run_problem_async(
 }
 
 async fn list_text_async(state: Arc<Mutex<ServerState>>) -> String {
-    let (exe, profile, personal, running_sessions, all_ended) = {
+    let (exe, profile, personal, external_only, running_sessions, all_ended) = {
         let mut st = state.lock().await;
         let now = now_ms();
         let shared: Vec<JobState> = st
@@ -2087,13 +2093,14 @@ async fn list_text_async(state: Arc<Mutex<ServerState>>) -> String {
             st.cfg.opencode_exe.clone(),
             st.profile.clone(),
             st.cfg.worker_set().magic,
+            st.cfg.opencode_mcp.is_some(),
             running,
             ended,
         )
     };
 
     let oc_path = Path::new(&exe);
-    let busy_lines = if !oc_path.exists() && oc_path.is_absolute() {
+    let busy_lines = if external_only || (!oc_path.exists() && oc_path.is_absolute()) {
         Vec::new()
     } else {
         let mode = if personal {
