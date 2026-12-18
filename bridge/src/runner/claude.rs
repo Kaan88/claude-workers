@@ -701,6 +701,17 @@ pub async fn run_claude(
             .filter(|d| Path::new(d).is_dir())
             .map(PathBuf::from)
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let resume = args.session.as_deref().filter(|s| !s.is_empty());
+        let previous = resume.and_then(|sid| st.previous_session(sid));
+        if ws.claude_mode != "cli"
+            && previous
+                .as_ref()
+                .is_some_and(|prior| prior.extra.contains_key("claudeCliOwner"))
+        {
+            finish_job(&mut st, &job_id, "failed",
+                "Claude CLI sessions cannot resume in print mode. Switch back to interactive CLI or start a new session.".into(), false);
+            return;
+        }
         if ws.claude_mode == "cli" {
             let Ok(actual) = fs::canonicalize(&cwd) else {
                 finish_job(
@@ -717,15 +728,10 @@ pub async fn run_claude(
                 .directory
                 .as_deref()
                 .is_some_and(|dir| !Path::new(dir).is_dir())
-                || args
-                    .session
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|sid| {
-                        !st.previous_session(sid).is_some_and(|prior| {
-                            !prior.is_pending() && prior.extra.get("claudeCliOwner") == Some(&owner)
-                        })
-                    })
+                || (resume.is_some()
+                    && !previous.is_some_and(|prior| {
+                        !prior.is_pending() && prior.extra.get("claudeCliOwner") == Some(&owner)
+                    }))
             {
                 finish_job(&mut st, &job_id, "failed",
                     "Claude CLI resume requires a known, finished session with the same worker, directory and edit permission. Start a new session.".into(), false);

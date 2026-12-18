@@ -304,16 +304,20 @@ pub fn configure_opencode_mcp(
     if base == local {
         candidates.push(local.join(BRIDGE_BIN));
     }
-    if let Some(exe) = bundled_bridge_exe() {
+    let bundled = bundled_bridge_exe();
+    if let Some(exe) = &bundled {
         candidates.insert(0, exe.with_file_name("opencode-v1").join(BRIDGE_BIN));
     }
     let entry = &draft.opencode()["mcp"]["servers"]["cliworkers"];
     if let Some(exe) = entry["command"][0].as_str().map(PathBuf::from) {
-        if !candidates.contains(&exe) {
+        if candidates.contains(&exe) {
+            candidates.retain(|path| path != &exe);
+            candidates.insert(0, exe);
+        } else if bundled.as_ref() != Some(&exe) {
             return Err("The cliworkers server uses a custom executable. It was left unchanged.".into());
         }
-        candidates.retain(|path| path != &exe);
-        candidates.insert(0, exe);
+        // Earlier drafts registered the main bundled executable. Allow
+        // removing or migrating the exact managed entry, never launching it.
     }
     let exe = if enabled {
         Some(

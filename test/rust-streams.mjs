@@ -271,6 +271,11 @@ async function run(scenario, worker) {
         const deniedJob=denied.match(/\bjob_\w+/)?.[0];
         assert.match(deniedJob ? await call("result",{job:deniedJob}) : denied,/Claude CLI resume requires/);
       }
+      const cfg = JSON.parse(readFileSync(env.WORKERS_FILE,"utf8"));
+      writeFileSync(env.WORKERS_FILE, JSON.stringify({...cfg,claudeMode:"json"}));
+      const switched = await call("run",{worker:"other",session:saved.session,prompt:"test",allow_edits:true});
+      const id = switched.match(/\bjob_\w+/)?.[0];
+      assert.match(id ? await call("result",{job:id}) : switched,/cannot resume in print mode/);
     }
     if (worker==="cx" || worker==="ag") {
       assert.equal(saved.effort,"high");

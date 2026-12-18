@@ -1194,7 +1194,7 @@ impl Config {
 
     pub fn worker_set(&mut self) -> WorkerSettings {
         let mtime = mtime_ms(&self.workers_file);
-        let legacy = if mtime > 0 {
+        let legacy = if mtime > 0 || self.opencode_mcp.is_some() {
             0
         } else {
             mtime_ms(&self.legacy_workers_file)
@@ -1211,6 +1211,10 @@ impl Config {
             fs::read_to_string(&self.workers_file)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        } else if self.opencode_mcp.is_some() {
+            // Direct MCP workers require an explicit worker catalog. Never
+            // synthesize workers from a legacy file inherited from the host.
+            None
         } else {
             match fs::read_to_string(&self.legacy_workers_file) {
                 Ok(s) => serde_json::from_str::<Value>(&s)
