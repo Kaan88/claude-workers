@@ -7,7 +7,8 @@
 //! with codex-cli 0.170.0 (see the README's safety model): a read-only sandbox that never asks,
 //! no web search, and every feature off that reaches the host or the network. The user's
 //! `config.toml` and rules are not read. Images and opt-in tool usage runs keep a rollout in their private
-//! temporary home for the lifetime of the run.
+//! temporary home for the lifetime of the run. Authenticated text sessions can
+//! retain that private home between user turns, until eviction or expiry.
 //!
 //! Nothing of a request reaches the command line: the conversation goes to standard input, the
 //! system prompt and the images into files of the run's private directory (only their paths
@@ -214,6 +215,23 @@ pub fn arguments(
         args.push(image.as_os_str().to_owned());
     }
     Some(args)
+}
+
+/// Keep all restrictions before the subcommand: `resume` itself does not take
+/// the working directory or the ignore-user-config switches.
+pub(crate) fn session_args(args: &mut Vec<OsString>, thread: Option<&str>) -> Option<()> {
+    if args.iter().any(|arg| arg == "--ephemeral") {
+        return None;
+    }
+    args.extend(["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
+    if let Some(id) = thread {
+        if !valid_thread_id(id) || id.starts_with('-') || args.get(1)? != "-" {
+            return None;
+        }
+        args.remove(1);
+        args.extend(["resume".into(), id.into(), "-".into()]);
+    }
+    Some(())
 }
 
 /// Codex's whole environment but for the run's secret: what the Claude CLI gets of the

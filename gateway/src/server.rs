@@ -983,7 +983,7 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = session.filter(|_| run::Backend::of(&state.config, &chat.model) == run::Backend::Claude);
+    let session = session.filter(|_| run::Backend::of(&state.config, &chat.model) != run::Backend::Agy);
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -1796,6 +1796,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         let _ = tools.await;
     })
     .await;
+    state.registry.expire_saved(true).await;
     save_usage(&state, &usage_path);
     crate::admin::remove(&state.config.state_dir);
     log::line(format_args!("stopped"));
@@ -1820,6 +1821,7 @@ async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut sto
             _ = tick.tick() => {}
             _ = stop.changed() => return,
         }
+        state.registry.expire_saved(false).await;
         match state.keys.reload(false) {
             Ok(true) => {
                 reported = false;

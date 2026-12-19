@@ -693,6 +693,27 @@ the default Claude credentials for that child only; other providers reject named
 Claude profiles. The response header identifies the selected account, including
 when the CLI reaches a 429. Selection and failover are client decisions.
 
+### Keeping a Codex thread between turns
+
+Send `model-gateway-session` on authenticated Codex text requests, including
+tool replies. Use a random ID per conversation and resend the complete history.
+**This opts into temporary storage of the transcript on the gateway machine.**
+The gateway retains a private Codex home and work directory between turns.
+It discards them on expiry (`--codex-session-idle-timeout`, default 1800 seconds,
+cleanup every two seconds), eviction or graceful shutdown. Crash leftovers
+are covered by the run-directory sweep. Stored threads count toward named-key
+limits, and at most `max-runs` idle threads are retained. They hold no process
+or execution slot. The provider controls cache hits.
+
+For a matching key, session, route, public/private access, model, tools,
+settings and history followed by one new user message, `codex exec resume`
+reads only that message from stdin. Each process gets the locked catalog and a
+new tool endpoint and secret when tools are enabled. Reported usage excludes
+prior turns, including with `model-gateway-usage: response`.
+Changed history, missing or compacted state, image inputs, assistant prefills
+and unavailable private storage use a fresh turn. Without the header, the
+gateway retains no Codex thread between requests.
+
 ### Keeping a Claude process between turns
 
 On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the same
@@ -1542,7 +1563,7 @@ how), and do not offer a Codex model to anyone you would not let try.
   and `codex: no model catalog (...)` is logged;
 - your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are ignored
   (`--ignore-user-config`, `--ignore-rules`). Text routes normally use `--ephemeral` and the usual
-  `CODEX_HOME` (default `~/.codex`). Images and opt-in per-response tool runs use a private `CODEX_HOME` in the run
+  `CODEX_HOME` (default `~/.codex`). Images, opt-in text sessions and per-response tool runs use a private `CODEX_HOME` in the run
   directory to capture the tool result, with links to the usual `auth.json` and `auth.lock`
   for file-based login and token refresh. The rollout and generated files go into that private
   home and are removed with the run directory. Images runs use `--ephemeral` when the private
@@ -1810,7 +1831,7 @@ Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
-`--followup-timeout`, `--session-idle-timeout`,
+`--followup-timeout`, `--session-idle-timeout`, `--codex-session-idle-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -2235,7 +2256,7 @@ Limits that can change while the gateway runs apply to new runs:
   `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
-- `followup-timeout`, `session-idle-timeout`, `run-timeout`, `heartbeat`;
+- `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `run-timeout`, `heartbeat`;
 - `client-note` (`on` or `off`);
 - `thinking` (`request` or `always`).
 

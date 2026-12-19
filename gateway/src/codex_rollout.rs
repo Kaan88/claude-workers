@@ -20,12 +20,16 @@ const MAX_CALLS: usize = 16;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Progress {
     offset: u64,
+    previous_turns: Usage,
     reported: Usage,
     // A late record after a missed boundary may cover multiple responses.
     missed: bool,
 }
 
 impl Progress {
+    pub fn resumed(offset: u64, previous_turns: Usage) -> Self {
+        Self { offset, previous_turns, reported: previous_turns, ..Self::default() }
+    }
     pub fn remaining(&self, total: Usage) -> Usage {
         let prev = self.reported;
         Usage {
@@ -81,8 +85,14 @@ impl Progress {
             } else {
                 continue;
             };
-            let next = crate::codex::counts(v);
-            if v["input_tokens"].as_u64().is_some_and(|n| n >= next.cache_read)
+            let mut next = crate::codex::counts(v);
+            let valid_input = v["input_tokens"].as_u64().is_some_and(|n| n >= next.cache_read);
+            // Early records restart at each user turn; token_count and stdout
+            // include all previous turns of a resumed thread.
+            if record {
+                next.add(&self.previous_turns)
+            }
+            if valid_input
                 && v["output_tokens"].is_u64()
                 && next.thinking <= next.output
                 && next.input >= total.input
@@ -136,6 +146,47 @@ pub fn read(home: &Path, thread: &str) -> Report {
         return Report::Unavailable;
     };
     scan(BufReader::new(file.take(MAX_SCAN)))
+}
+
+pub(crate) fn intact(home: &Path, thread: &str, offset: u64) -> bool {
+    let root = home.join("sessions");
+    fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
+        && find(&root, &DATE_PARTS, &format!("-{thread}.jsonl"))
+            .and_then(|p| fs::metadata(p).ok())
+            .is_some_and(|m| m.len() == offset)
+}
+
+pub(crate) fn checkpoint(home: &Path, thread: &str, offset: u64) -> Option<u64> {
+    let root = home.join("sessions");
+    if !fs::symlink_metadata(&root).ok()?.is_dir() {
+        return None;
+    }
+    let mut file = File::open(find(&root, &DATE_PARTS, &format!("-{thread}.jsonl"))?).ok()?;
+    let end = file.metadata().ok()?.len();
+    if end <= offset || end > MAX_SCAN {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file.take(end - offset));
+    let mut line = Vec::new();
+    let mut complete = false;
+    loop {
+        line.clear();
+        if reader.by_ref().take(8 * 1024 * 1024).read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            return None;
+        }
+        let row: Value = serde_json::from_slice(&line).ok()?;
+        if row["type"] == "event_msg" && row["payload"]["type"] == "task_complete" {
+            complete = true;
+        }
+        if row["type"] == "compacted" || row["payload"]["type"] == "context_compacted" {
+            return None;
+        }
+    }
+    complete.then_some(end)
 }
 
 fn find(dir: &Path, date: &[usize], suffix: &str) -> Option<PathBuf> {

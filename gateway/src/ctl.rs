@@ -376,7 +376,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          proxies       {}\n\
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
          \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
-         \x20             followup-timeout {}s session-idle-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
+         \x20             followup-timeout {}s session-idle-timeout {}s codex-session-idle-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
          client note   {}\n\
          claude-mode   {}\n\
          thinking      {}\n",
@@ -419,6 +419,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.ignore_max_tokens_from,
         l.followup_timeout.as_secs(),
         l.claude_idle_timeout.as_secs(),
+        l.codex_idle_timeout.as_secs(),
         l.run_timeout.as_secs(),
         l.heartbeat.as_secs(),
         l.auth_failures,

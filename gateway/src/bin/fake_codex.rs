@@ -76,7 +76,10 @@ fn main() -> ExitCode {
         .filter(|path| path.join("script.json").is_file())
         .unwrap_or_else(|| home.clone());
     // `exec -`: the prompt is standard input.
-    if args.first().map(String::as_str) != Some("exec") || args.get(1).map(String::as_str) != Some("-") {
+    let resume = arg_after(&args, "resume").cloned();
+    if args.first().map(String::as_str) != Some("exec")
+        || (args.get(1).map(String::as_str) != Some("-") && resume.is_none())
+    {
         return ExitCode::from(7);
     }
     let mut prompt = String::new();
@@ -109,7 +112,7 @@ fn main() -> ExitCode {
             json!({"path": w[1], "bytes": bytes.len(), "head": head})
         })
         .collect();
-    let thread = format!("0fa4e000-{:08x}", std::process::id());
+    let thread = resume.clone().unwrap_or_else(|| format!("0fa4e000-{:08x}", std::process::id()));
     let mut record = json!({
         "pid": std::process::id(),
         "cli": "codex",
@@ -284,8 +287,12 @@ fn main() -> ExitCode {
         }
     }
     // The whole turn's usage, the cached tokens counted inside the input as Codex does.
-    line(json!({"type": "turn.completed", "usage": {"input_tokens": 3420, "cached_input_tokens": 3400,
-        "cache_write_input_tokens": 0, "output_tokens": 9, "reasoning_output_tokens": 4}}));
+    let turns = if resume.is_some() { 2 } else { 1 };
+    if args.iter().any(|a| a == "model_auto_compact_token_limit=10000000") {
+        write_rollout(&home, &thread, &[json!({"type":"event_msg","payload":{"type":"task_complete"}})]);
+    }
+    line(json!({"type": "turn.completed", "usage": {"input_tokens": 3420*turns, "cached_input_tokens": 3400*turns,
+        "cache_write_input_tokens": 0, "output_tokens": 9*turns, "reasoning_output_tokens": 4*turns}}));
     if let Some(rows) = late_rollout {
         std::thread::sleep(Duration::from_millis(100));
         record["rollout"] = json!(write_rollout(&home, &thread, &rows));
