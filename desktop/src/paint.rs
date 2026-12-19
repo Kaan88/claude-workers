@@ -374,10 +374,30 @@ impl App {
         }
     }
 
+    fn key_field(&mut self, ui: &mut Ui, p: &mut Painter, id: FieldId, r: Rect, focused: bool) {
+        if id == FieldId::KeyModels {
+            let width = 100.0;
+            ui.button_in(
+                p,
+                Rect::new(r.right() - width, r.y, width, r.h),
+                "Choose...",
+                Kind::Secondary,
+                Some(Act::ChooseModels),
+            );
+            self.paint_field(ui, p, id, Rect::new(r.x, r.y, r.w - width - 8.0, r.h), focused);
+        } else {
+            self.paint_field(ui, p, id, r, focused);
+        }
+    }
+
     fn paint_dialog(&mut self, ui: &mut Ui, p: &mut Painter, w: f32, h: f32, focused: bool) {
         let pal = self.pal;
         let Some(dialog) = self.dialog.clone() else { return };
-        let width: f32 = if matches!(dialog, Dialog::SetupConfirm(_) | Dialog::Secret { .. }) { 720.0 } else { 520.0 };
+        let width: f32 = match dialog {
+            Dialog::NewKey { picker: Some(_), .. } => 800.0,
+            Dialog::SetupConfirm(_) | Dialog::Secret { .. } => 720.0,
+            _ => 520.0,
+        };
         let (command_body, unit_summary) = match &dialog {
             Dialog::SetupConfirm(request) => match &request.review {
                 Some(review) if !review.diff().is_empty() => {
@@ -417,6 +437,13 @@ impl App {
                 let yes = if request.id.interactive() { "Open in terminal" } else { "Run command" };
                 (format!("Run on {}?", request.remote.host), height, yes.into(), Kind::Destructive, true)
             }
+            Dialog::NewKey { picker: Some(picker), .. } => (
+                "Choose models for this key".into(),
+                356.0,
+                "Apply selection".into(),
+                Kind::Primary,
+                picker.value().is_some(),
+            ),
             Dialog::NewKey { edit, error, busy, .. } => {
                 let mut bh = 4.0 * 62.0 + 26.0 + 30.0 + 8.0;
                 if edit.is_some() {
@@ -512,15 +539,16 @@ impl App {
                     scroll::draw_scrollbar(p, &pal, track, thumb, false);
                 }
             }
+            Dialog::NewKey { picker: Some(picker), .. } => picker.paint(ui, p, x, y, inner),
             Dialog::NewKey { edit: Some(_), routes, expiry, error, .. } => {
                 y += ui::para(p, x, y, inner, EDIT_TEXT, 12.5, pal.muted) + 10.0;
                 for (id, label, help) in [
                     (FieldId::KeyMaxRuns, "Runs at once", "Empty: the gateway's default. 1 to 1024."),
-                    (FieldId::KeyModels, "Models", "Empty: every model. Or names with commas: haiku,sonnet"),
+                    (FieldId::KeyModels, "Models", "Choose or enter names separated by commas. Empty: all."),
                 ] {
                     p.text(Face::Semibold, 12.5, x, y + 8.0, label, pal.text, 180.0);
                     p.text(Face::Ui, 12.0, x + 150.0, y + 8.0, help, pal.muted, inner - 150.0);
-                    self.paint_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
+                    self.key_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
                     y += 62.0;
                 }
                 p.text(Face::Semibold, 12.5, x, y + 8.0, "Expiry", pal.text, 180.0);
@@ -548,12 +576,12 @@ impl App {
                     (FieldId::KeyLabel, "Label", "Who or what the key is for: letters, digits, spaces, . _ - @"),
                     (FieldId::KeyExpires, "Expires after (days)", "Empty: never. 1 to 3650."),
                     (FieldId::KeyMaxRuns, "Runs at once", "Empty: the gateway's default. 1 to 1024."),
-                    (FieldId::KeyModels, "Models", "Empty: every model. Or names with commas: haiku,sonnet"),
+                    (FieldId::KeyModels, "Models", "Choose or enter names separated by commas. Empty: all."),
                 ];
                 for (id, label, help) in rows {
                     p.text(Face::Semibold, 12.5, x, y + 8.0, label, pal.text, 180.0);
                     p.text(Face::Ui, 12.0, x + 150.0, y + 8.0, help, pal.muted, inner - 150.0);
-                    self.paint_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
+                    self.key_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
                     y += 62.0;
                 }
                 p.text(Face::Semibold, 12.5, x, y + 8.0, "Routes (none ticked: all)", pal.text, inner);

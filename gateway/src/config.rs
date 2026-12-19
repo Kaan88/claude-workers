@@ -256,6 +256,8 @@ OPTIONS
                                 under exactly this id, and given to agy as its model
     --image-model <id>          default model for image generations [default: the first
                                 --codex-model]; must be one of the --codex-model ids
+    --claude-catalog <on|off>   add Claude Code's resolved model IDs at startup (default off).
+                                Explicit routes win. Keys still match exact IDs.
     --model <name>              also offer this model name (repeatable); the built-in names are
                                 default, haiku, sonnet, opus and fable
     --effort <level>            effort for requests that name none: low, medium, high, xhigh or
@@ -474,6 +476,7 @@ pub struct Config {
     /// The key came from `MODEL_GATEWAY_KEY` (a unit file would not carry it).
     pub key_from_env: bool,
     pub claude: PathBuf,
+    pub claude_catalog: bool,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
     pub codex: Option<PathBuf>,
     /// The Antigravity CLI (`--agy`, default `agy` when `--agy-model` is given); without
@@ -775,6 +778,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut keys_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
+    let mut claude_catalog = false;
     let mut codex: Option<PathBuf> = None;
     let mut agy: Option<PathBuf> = None;
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
@@ -836,6 +840,13 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             }
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--claude" => claude = PathBuf::from(value("--claude")?),
+            "--claude-catalog" => {
+                claude_catalog = match value("--claude-catalog")?.to_str() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--claude-catalog is on or off".into()),
+                };
+            }
             "--model" => {
                 let name = text(value("--model")?, "--model")?;
                 if !valid_model_name(&name) {
@@ -954,6 +965,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         state_dir,
         key_from_env,
         claude,
+        claude_catalog,
         codex,
         agy,
         models,

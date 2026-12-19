@@ -1532,7 +1532,7 @@ pub fn mcp_places(limits: &crate::config::Limits) -> usize {
 }
 
 /// Runs the gateway until Ctrl+C or SIGTERM.
-pub async fn run(config: Config) -> Result<(), String> {
+pub async fn run(mut config: Config) -> Result<(), String> {
     let public = TcpListener::bind(SocketAddr::new(config.host, config.port))
         .await
         .map_err(|_| format!("cannot listen on {}:{}", config.host, config.port))?;
@@ -1542,16 +1542,19 @@ pub async fn run(config: Config) -> Result<(), String> {
     let public_addr = public.local_addr().map_err(|_| "cannot read the listening address".to_string())?;
     let mcp_addr = mcp.local_addr().map_err(|_| "cannot read the tool endpoint address".to_string())?;
 
-    let limits = &config.limits;
     // Another gateway of the same user may be running: its runs' directories are locked and are
     // left alone whatever their age. The age is for directories without a lock (an older version's).
-    let stale = cli::sweep_stale((limits.run_timeout * 2).max(Duration::from_secs(3600)));
+    let stale = cli::sweep_stale((config.limits.run_timeout * 2).max(Duration::from_secs(3600)));
     if stale > 0 {
         log::line(format_args!("removed {stale} run directories left by an earlier gateway"));
     }
     // As the limit is at the start; each run sets it again from the limit as it is then.
-    let mcp_timeout = cli::mcp_tool_timeout(limits.followup_timeout);
+    let mcp_timeout = cli::mcp_tool_timeout(config.limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
+    if config.claude_catalog {
+        crate::claude_catalog::load(&mut config, &child_env).await;
+    }
+    let limits = &config.limits;
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
     let agy_env = crate::agy::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);

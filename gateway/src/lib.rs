@@ -16,6 +16,7 @@ pub mod admin;
 pub mod agy;
 pub mod anthropic;
 pub mod auth;
+mod claude_catalog;
 pub mod cli;
 pub mod cloudflare;
 pub mod codex;

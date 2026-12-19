@@ -1105,7 +1105,13 @@ same way). A conversation of several turns begins with the gateway's own words a
   - **Claude Code** works pointed at the gateway (`ANTHROPIC_BASE_URL=http://<address>:<port>`,
     `ANTHROPIC_API_KEY=<the gateway's key>`), its own tools included: they reach Claude Code as
     tool calls and it runs them. It names full model ids (for example `claude-haiku-5-5`), so
-    offer them with `--model`. Every turn is then a CLI run on the gateway's machine. Checked
+    offer them with `--model` or `--claude-catalog on` (`claude-catalog = on` in gateway.conf).
+    Catalog discovery is off by default. At startup it asks Claude Code to initialize without a
+    user message, using the operator's CLI network and telemetry preferences for this probe.
+    Offline or telemetry-disabled mode can return fewer models. A failed probe leaves the
+    configured list intact. Explicit Codex and Antigravity routes take precedence. Keys match
+    exact names: select both `haiku` and `claude-haiku-5-5` to allow both spellings. Unrestricted
+    keys include newly discovered IDs. Every turn is then a CLI run on the gateway's machine. Checked
     with Claude Code 6.28899.6 and CLI 2.1.330: its connectivity check, a `Read` tool round
     continued in the same run, and the answer. Checked again with Claude Code 2.1.333 run
     headless (`claude -p --output-format stream-json`) against a gateway whose CLI is the same

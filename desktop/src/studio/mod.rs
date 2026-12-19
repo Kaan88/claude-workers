@@ -23,12 +23,13 @@ use crate::ui::Level;
 pub use configuration::SchemaScope;
 
 pub type Task = Box<dyn FnOnce() -> Reply + Send>;
+type AntigravityModels = Result<Option<Vec<(String, String)>>, String>;
 
 pub enum Reply {
     Open(Result<(LocalDraft, Arc<ConfigSchema>, Option<std::path::PathBuf>), String>),
     Catalog(Result<Vec<CatalogModel>, String>),
     CodexCatalog(local::CodexContextCatalog),
-    AntigravityModels(Result<Option<Vec<(String, String)>>, String>),
+    AntigravityModels(AntigravityModels),
     WorkerQuota(std::path::PathBuf, local::WorkerQuotas),
     Discovery(String, Value, Result<BackendListing, String>, Option<String>),
     ProviderProbe(String, Value, local::BackendProbe, std::time::SystemTime),
@@ -340,7 +341,7 @@ pub struct Studio {
     pub catalog: Vec<CatalogModel>,
     pub codex_catalog: local::CodexContextCatalog,
     codex_catalog_loaded: bool,
-    antigravity_models: Option<Result<Option<Vec<(String, String)>>, String>>,
+    antigravity_models: Option<AntigravityModels>,
     antigravity_loading: bool,
     worker_quotas: local::WorkerQuotas,
     worker_quota_file: Option<std::path::PathBuf>,
