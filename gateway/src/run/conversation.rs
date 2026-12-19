@@ -25,8 +25,17 @@ pub(super) struct Conversation {
 }
 
 fn options(req: &ChatRequest, limits: &Limits) -> Hash {
-    let settings =
-        (&req.model, &req.effort, &req.thinking, &req.max_tokens, &req.stop, req.notes(), req.parallel_calls, limits);
+    let settings = (
+        &req.model,
+        &req.effort,
+        &req.thinking,
+        &req.max_tokens,
+        &req.stop,
+        req.notes(),
+        req.parallel_calls,
+        &req.assistant_prefill,
+        limits,
+    );
     Sha256::digest(format!("{settings:?}")).into()
 }
 
@@ -47,8 +56,9 @@ impl RunHandle {
     pub(super) fn conversation(&self) -> MutexGuard<'_, Option<Conversation>> {
         self.conversation.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub(crate) fn session_matches(&self, id: Option<Hash>) -> bool {
+    pub(crate) fn session_matches(&self, id: Option<Hash>, meta: &RunMeta) -> bool {
         self.conversation().as_ref().map(|s| s.id) == id
+            && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
     }
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
@@ -75,7 +85,33 @@ pub(crate) enum Next {
     Reuse(Arc<RunHandle>, String),
 }
 
+pub(crate) struct Starting<'a>(&'a Registry, Hash);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.inner().session_starts.remove(&self.1);
+    }
+}
+
 impl Registry {
+    pub(crate) fn reserve_session(
+        &self,
+        id: Hash,
+        key: &Secret,
+        account: Option<&str>,
+        meta: &RunMeta,
+    ) -> Option<Starting<'_>> {
+        let mut hash = Sha256::new();
+        hash.update(id);
+        hash.update(Sha256::digest(key.expose().as_bytes()));
+        hash.update([u8::from(meta.public)]);
+        hash.update(meta.route);
+        hash.update([0]);
+        hash.update(account.unwrap_or_default());
+        let scope = hash.finalize().into();
+        self.inner().session_starts.insert(scope).then(|| Starting(self, scope))
+    }
+
     pub(crate) fn next_turn(
         &self,
         id: Hash,
@@ -104,10 +140,14 @@ impl Registry {
             }
             let mut parked = h.parked();
             if parked.take().is_none() {
+                if h.evicted.load(Ordering::SeqCst) {
+                    continue;
+                }
                 return Next::Busy;
             }
             if let Some((last @ Message::User(user), earlier)) = req.messages.split_last() {
-                if h.tools == req.tools
+                if req.assistant_prefill.is_none()
+                    && h.tools == req.tools
                     && options(req, limits) == c.options
                     && c.history.is_some()
                     && history(earlier) == c.history
@@ -127,5 +167,21 @@ impl Registry {
 }
 
 pub(crate) async fn send_turn(h: &RunHandle, input: String, sink: mpsc::Sender<Event>) -> bool {
-    h.follow_tx.send(FollowUp { input: Some(input), results: vec![], sink }).await.is_ok()
+    let (accepted, rx) = oneshot::channel();
+    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink }).await.is_ok()
+        && rx.await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_tools_require_the_original_route_and_public_scope() {
+        let h = super::super::tests::handle("haiku", Some("a"));
+        *h.conversation() =
+            Some(Conversation { id: [1; 32], options: [0; 32], history: None, idle: false, reusable: true });
+        assert!(h.session_matches(Some([1; 32]), &h.meta));
+        assert!(!h.session_matches(Some([1; 32]), &RunMeta { route: "messages", ..h.meta.clone() }));
+        assert!(!h.session_matches(Some([1; 32]), &RunMeta { public: true, ..h.meta.clone() }));
+    }
 }

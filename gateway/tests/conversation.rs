@@ -4,7 +4,11 @@ use support::*;
 
 #[test]
 fn matching_history_reuses_only_the_new_input_and_edits_replace_the_cli() {
-    let g = Gateway::start(json!({"persistent-test":true}), &["--max-runs", "1", "--followup-timeout", "2"], Some(KEY));
+    let g = Gateway::start(
+        json!({"persistent-test":true}),
+        &["--max-runs", "1", "--followup-timeout", "5", "--run-timeout", "2"],
+        Some(KEY),
+    );
     let send = |messages: Value| {
         let body = json!({"model":"haiku","max_tokens":1000,"messages":messages});
         let r = request_with(
@@ -18,6 +22,8 @@ fn matching_history_reuses_only_the_new_input_and_edits_replace_the_cli() {
         r.json()["content"][0]["text"].as_str().unwrap().to_owned()
     };
     let one = send(json!([user("first")]));
+    // Let the first turn's generation budget expire while the session is idle.
+    std::thread::sleep(std::time::Duration::from_millis(2150));
     let assistant = json!({"role":"assistant","content":one});
     let two = send(json!([user("first"), assistant, user("second")]));
     assert_eq!(two, one.replace(":1", ":2"));

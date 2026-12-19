@@ -310,7 +310,8 @@ OPTIONS
     --followup-timeout <secs>   how long a run waits for the client's tool results, and how long
                                 it waits for a streaming client that has stopped reading
                                 [default: 1800]
-    --run-timeout <secs>        longest a run may live in all [default: 10800]
+    --run-timeout <secs>        maximum run duration (per user turn for persistent Claude
+                                sessions, including tool waits) [default: 10800]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5].
                                 Only a key that is sent and wrong counts (not a missing one);
                                 a loopback peer that is not a --trusted-proxy is never locked out

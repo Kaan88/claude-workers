@@ -68,15 +68,17 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if std::fs::read_to_string(dir.join("script.json"))
+    let catalog = std::fs::read_to_string(dir.join("script.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .is_some_and(|script| script["catalog"] == true)
-    {
+        .map(|script| script["catalog"].clone())
+        .unwrap_or_default();
+    if catalog == true || catalog == "empty" {
         let mut model = String::new();
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let v: Value = serde_json::from_str(&line).unwrap();
             let reply = match v["request"]["subtype"].as_str() {
+                Some("initialize") if catalog == "empty" => json!({"models":[]}),
                 Some("initialize") => {
                     json!({"models":[{"value":"sonnet","resolvedModel":"claude-sonnet-test","maxOutputTokens":64000},{"value":"haiku","resolvedModel":"claude-haiku-test"}]})
                 }
