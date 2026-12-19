@@ -1906,7 +1906,10 @@ impl Actor {
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
         let usage = if self.codex.is_some() {
-            Usage { provisional: self.response_usage, ..self.tool_usage().await.unwrap_or_default() }
+            self.tool_usage().await.unwrap_or_else(|| {
+                self.codex_usage.mark_missed();
+                Usage { provisional: self.response_usage, ..Usage::default() }
+            })
         } else if self.agy.is_some() {
             Usage::default()
         } else {
