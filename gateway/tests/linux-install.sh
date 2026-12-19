@@ -45,7 +45,8 @@ chmod +x "$scratch/tools/"* "$HOME/.local/bin/claude"
 
 unit="$XDG_CONFIG_HOME/systemd/user/model-gateway.service"
 cd -- "$scratch"
-bash "$installer" --port 18100 > /dev/null
+bash "$installer" --session-idle-timeout 3200 --port 18100 > /dev/null
+grep -F -- "--session-idle-timeout 3200" "$unit"
 grep -F -- "--port 18100 --claude $HOME/.local/bin/claude" "$unit"
 cp -- "$unit" "$scratch/original"
 bash "$installer" > /dev/null

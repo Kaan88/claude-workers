@@ -1695,8 +1695,9 @@ impl Actor {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
-                    self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
-                    self.deadline = Instant::now() + self.limits.followup_timeout + Duration::from_secs(1);
+                    let idle_until = Instant::now() + self.limits.claude_idle_timeout;
+                    self.parked_until = Some(idle_until);
+                    self.deadline = idle_until + Duration::from_secs(1);
                     return None;
                 }
                 return Some(match self.done(finish).await {

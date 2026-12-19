@@ -47,7 +47,14 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     let view = g.limits().unwrap();
     let get = |name: &str| view.limits.iter().find(|l| l.name == name).unwrap().clone();
     assert_eq!(view.config_file.as_deref(), Some(std::path::absolute(&conf).unwrap().to_str().unwrap()));
-    assert_eq!(view.limits.len(), 20);
+    assert_eq!(view.limits.len(), 21);
+    assert_eq!(get("session-idle-timeout").value, "3540");
+    assert!(get("session-idle-timeout").live);
+    let ask = g.set_limit_planned("session-idle-timeout", "900", true, None).unwrap_err();
+    g.set_limit_planned("session-idle-timeout", "900", true, ask.plan.as_deref()).unwrap();
+    let status = g.status().gateway.unwrap();
+    assert_eq!(status.limits["session-idle-timeout"], 900);
+    assert_eq!(status.limits["followup-timeout"], 1800);
     let runs = get("max-runs");
     assert!(runs.live && !runs.on_command_line && runs.value == "4" && runs.unit == "runs", "{runs:?}");
     assert!(get("run-timeout").on_command_line);
@@ -78,6 +85,7 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     assert_eq!(g.status().gateway.unwrap().slots.max, 6);
     let text = std::fs::read_to_string(&conf).unwrap();
     assert!(text.starts_with("# the owner's own\nmax-runs = 6\nmodel = extra-1\n"), "{text}");
+    assert!(text.contains("session-idle-timeout = 900\n"));
     assert!(text.contains("heartbeat = 15\n") && text.contains("run-timeout = 600\n"), "{text}");
 
     // A limit the command line also names: said, since the command line wins at a restart.

@@ -55,7 +55,7 @@ const fn seconds(name: &'static str, help: &'static str) -> Spec {
 }
 
 /// Every limit, in the order of `--help`.
-pub const SPECS: [Spec; 20] = [
+pub const SPECS: [Spec; 21] = [
     Spec {
         name: "claude-mode",
         kind: Kind::Choice,
@@ -108,7 +108,8 @@ pub const SPECS: [Spec; 20] = [
         help: "request: the Claude CLI thinks when the request asks for it; always: before every answer",
     },
     seconds("followup-timeout", "how long a run waits for the client's tool results or a stalled stream"),
-    seconds("run-timeout", "longest a run may live in all"),
+    seconds("session-idle-timeout", "how long to keep an idle Claude session between user turns"),
+    seconds("run-timeout", "maximum time for a user turn including tool waits"),
     number("auth-failures", "tries", 1, 1_000_000, "wrong keys from one address before it is locked out"),
     seconds("lockout", "how long such an address is locked out"),
     seconds("heartbeat", "keep-alive interval on streams"),
@@ -137,6 +138,7 @@ pub fn value_of(l: &Limits, name: &str) -> Option<String> {
         "thinking" => l.thinking.as_str().to_string(),
         "claude-mode" => l.claude_mode.as_str().to_string(),
         "followup-timeout" => l.followup_timeout.as_secs().to_string(),
+        "session-idle-timeout" => l.claude_idle_timeout.as_secs().to_string(),
         "run-timeout" => l.run_timeout.as_secs().to_string(),
         "auth-failures" => l.auth_failures.to_string(),
         "lockout" => l.lockout.as_secs().to_string(),

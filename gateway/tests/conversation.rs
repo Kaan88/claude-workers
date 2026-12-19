@@ -6,7 +6,7 @@ use support::*;
 fn matching_history_reuses_only_the_new_input_and_edits_replace_the_cli() {
     let g = Gateway::start(
         json!({"persistent-test":true}),
-        &["--max-runs", "1", "--followup-timeout", "5", "--run-timeout", "2"],
+        &["--max-runs", "1", "--followup-timeout", "1", "--session-idle-timeout", "5", "--run-timeout", "2"],
         Some(KEY),
     );
     let send = |messages: Value| {
