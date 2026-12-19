@@ -367,7 +367,7 @@ pub struct ToolDef {
 }
 
 /// A tool call the client sends back inside an assistant message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CallIn {
     pub id: String,
     pub name: String,
@@ -375,7 +375,7 @@ pub struct CallIn {
 }
 
 /// One piece of a user message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Part {
     Text(String),
     Image(Image),
@@ -383,7 +383,7 @@ pub enum Part {
 
 /// What a user message holds: text, and images where the client put them. Adjacent text is kept
 /// as one piece, and empty text is left out.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct Content(pub Vec<Part>);
 
 impl Content {
@@ -446,7 +446,7 @@ impl Content {
     /// as plain text and as a stream-json message; a name it does not know goes to the model).
     /// A line break in front keeps it a message, on both paths: the model then reads the same
     /// words after an empty line. Text that begins with anything else is not touched.
-    fn not_a_command(mut self) -> Content {
+    pub(crate) fn not_a_command(mut self) -> Content {
         if let Some(Part::Text(first)) = self.0.iter_mut().find(|p| matches!(p, Part::Text(_))) {
             if first.starts_with('/') {
                 first.insert(0, '\n');
@@ -478,7 +478,7 @@ impl From<String> for Content {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Message {
     System(String),
     User(Content),

@@ -884,6 +884,14 @@ async fn answer(
     }
     let limits = state.limits();
     let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    let mut ids = req.headers().get_all("model-gateway-session").iter();
+    let session = match (ids.next(), ids.next()) {
+        (None, None) => None,
+        (Some(id), None) if key.is_some() && matches!(route, Route::Chat | Route::Messages) => {
+            Some(id.to_str().ok().and_then(run::session_id).ok_or(Refusal::Mismatch)?)
+        }
+        _ => return Err(Refusal::Mismatch),
+    };
     let mut requested = req.headers().get_all("model-gateway-account").iter();
     let account = match (requested.next(), requested.next()) {
         (None, None) => None,
@@ -975,17 +983,57 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    if chat.messages.iter().any(|msg| matches!(msg,openai::Message::Tool{call_id,..} if state.registry.waiting(call_id,key.as_ref()).is_some_and(|h|h.account.as_deref()!=account_name))) {
-        return Err(Refusal::Mismatch)
+    let session = session.filter(|_| run::Backend::of(&state.config, &chat.model) == run::Backend::Claude);
+    for msg in &chat.messages {
+        if let openai::Message::Tool { call_id, .. } = msg {
+            if state
+                .registry
+                .waiting(call_id, key.as_ref())
+                .is_some_and(|h| h.account.as_deref() != account_name || !h.session_matches(session, &meta))
+            {
+                return Err(Refusal::Mismatch);
+            }
+        }
     }
     let (results, room_coming) = results_of(state, &chat, key.as_ref());
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            let options = run::StartOptions { room_coming, image: None, response_usage, account: account.cloned() };
-            drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
-            started = true;
+            let _start = match (session, key.as_ref()) {
+                (Some(id), Some(key)) => {
+                    Some(state.registry.reserve_session(id, key, account_name, &meta).ok_or(Refusal::Mismatch)?)
+                }
+                _ => None,
+            };
+            let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
+                if state.is_draining() {
+                    return Err(Refusal::Draining);
+                }
+                state.registry.next_turn(id, key, account_name, &meta, &chat, &limits)
+            } else {
+                run::Next::New(false)
+            };
+            let fresh = match next {
+                run::Next::Busy => return Err(Refusal::Mismatch),
+                run::Next::Reuse(handle, input) => {
+                    // Replay only when the actor never accepted the new input.
+                    (!run::send_turn(&handle, input, sink.clone()).await).then_some(true)
+                }
+                run::Next::New(replaced) => Some(replaced),
+            };
+            if let Some(replaced) = fresh {
+                let options = run::StartOptions {
+                    room_coming: room_coming || replaced,
+                    image: None,
+                    response_usage,
+                    account: account.cloned(),
+                    session,
+                };
+                drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
+                started = true;
+            }
         }
         Continuation::Continue(handle, results) => {
+            handle.tool_history(&chat, &limits);
             if !run::resume(&handle, results, sink).await {
                 return Err(Refusal::RunEnded);
             }

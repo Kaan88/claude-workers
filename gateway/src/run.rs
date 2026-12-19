@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::agy;
+mod conversation;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -40,6 +41,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
+pub(crate) use conversation::{send_turn, session_id, Next};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -292,6 +294,7 @@ pub enum Asked {
 const GATHER: Duration = Duration::from_millis(150);
 
 struct FollowUp {
+    input: Option<(String, oneshot::Sender<()>)>,
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
     sink: mpsc::Sender<Event>,
@@ -313,6 +316,7 @@ pub struct CallMap {
 
 /// What request handlers and the MCP endpoint know of a live run.
 pub struct RunHandle {
+    conversation: Mutex<Option<conversation::Conversation>>,
     pub(crate) account: Option<String>,
     pub run_id: String,
     secret: Secret,
@@ -372,6 +376,14 @@ impl fmt::Debug for RunHandle {
 }
 
 impl RunHandle {
+    fn take_for_eviction(&self, eligible: impl FnOnce(&Parked) -> bool) -> Option<Parked> {
+        let mut parked = self.parked();
+        if !eligible(parked.as_ref()?) {
+            return None;
+        }
+        self.evicted.store(true, Ordering::SeqCst);
+        parked.take()
+    }
     /// Whether an `Authorization` header value carries this run's MCP secret (constant time).
     pub fn authorizes(&self, header: &[u8]) -> bool {
         Secret::new(format!("Bearer {}", self.secret.expose())).matches(header)
@@ -428,6 +440,7 @@ pub struct Registry {
 
 #[derive(Debug, Default)]
 struct Inner {
+    session_starts: std::collections::HashSet<[u8; 32]>,
     runs: HashMap<String, Arc<RunHandle>>,
     calls: HashMap<String, Arc<RunHandle>>,
     /// Runs of a named key that are being started: counted against the key's limit from the
@@ -586,9 +599,8 @@ impl Registry {
         };
         let mut n = 0;
         for handle in runs {
-            let taken = handle.parked().take();
+            let taken = handle.take_for_eviction(|_| true);
             if let Some(turn) = taken {
-                handle.evicted.store(true, Ordering::SeqCst);
                 self.remove_calls(&turn.calls);
                 handle.evict.notify_one();
                 n += 1;
@@ -630,37 +642,32 @@ impl Registry {
         self.changed.notify_waiters();
     }
 
-    /// Ends the run with this key that has waited longest for tool results, to make room.
-    /// False if there is none. (The client stops a chat by not sending the results, so a parked run
-    /// may wait for a follow-up that never comes.) Only ever a run of the same key: no request
-    /// can end another key's run.
+    /// Reclaim completed sessions first. Pending tools can only be evicted by their own key.
     fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
-        self.evict_longest(|h| h.key_matches(key)).is_some()
+        self.evict_longest(|h| h.key_matches(key), true).is_some()
     }
 
     /// The same for a named key, by its id: the run that was ended, if there was one.
     fn evict_longest_parked_of(&self, key_id: &str) -> Option<Arc<RunHandle>> {
-        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id))
+        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id), false)
     }
 
     /// The parked turn is taken under its lock, as a follow-up takes it: either the follow-up
     /// continues the run or the eviction ends it, never both, and two requests never evict the
     /// same run.
-    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool) -> Option<Arc<RunHandle>> {
+    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool, global: bool) -> Option<Arc<RunHandle>> {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
-        let mut parked: Vec<(Instant, Arc<RunHandle>)> = runs
+        let mut parked: Vec<_> = runs
             .into_iter()
-            .filter(|h| mine(h))
             .filter_map(|h| {
-                let since = h.parked().as_ref().map(|p| p.since)?;
-                Some((since, h))
+                let (pending, since) = h.parked().as_ref().map(|p| (!p.calls.is_empty(), p.since))?;
+                (mine(&h) || (global && !pending)).then_some((pending, since, h))
             })
             .collect();
-        parked.sort_by_key(|(since, _)| *since);
-        for (_, handle) in parked {
-            let taken = handle.parked().take();
+        parked.sort_by_key(|(pending, since, _)| (*pending, *since));
+        for (pending, since, handle) in parked {
+            let taken = handle.take_for_eviction(|p| p.since == since && pending != p.calls.is_empty());
             if let Some(turn) = taken {
-                handle.evicted.store(true, Ordering::SeqCst);
                 self.remove_calls(&turn.calls);
                 handle.evict.notify_one();
                 return Some(handle);
@@ -747,9 +754,8 @@ pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -
     let mut ended = false;
     for result in results {
         let Some(handle) = registry.waiting(&result.id, key) else { continue };
-        let taken = handle.parked().take();
+        let taken = handle.take_for_eviction(|_| true);
         if let Some(turn) = taken {
-            handle.evicted.store(true, Ordering::SeqCst);
             registry.remove_calls(&turn.calls);
             handle.evict.notify_one();
             ended = true;
@@ -770,7 +776,7 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
 pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
-    handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
+    handle.follow_tx.send(FollowUp { results, sink, input: None }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -836,6 +842,7 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct StartOptions {
+    pub session: Option<[u8; 32]>,
     pub account: Option<crate::config::ClaudeAccount>,
     pub response_usage: bool,
     pub room_coming: bool,
@@ -864,7 +871,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage, account }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account, session }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -1030,7 +1037,7 @@ pub(crate) async fn start(
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
-            let stream_json = prompt.images() > 0;
+            let stream_json = prompt.images() > 0 || session.is_some();
             let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
             interactive =
                 limits.claude_mode == crate::config::ClaudeMode::Cli && !stream_json && terminal::eligible(&input);
@@ -1103,6 +1110,7 @@ pub(crate) async fn start(
     };
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
+        conversation: Mutex::new(session.map(|id| conversation::Conversation::new(id, req, &limits))),
         account: account.map(|a| a.name),
         run_id,
         secret,
@@ -1127,6 +1135,7 @@ pub(crate) async fn start(
     } else {
         limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
     };
+    let mut writer = None;
     let process = if interactive {
         match terminal::Session::spawn(command.as_std(), input, &dir, &handle.run_id, max_line, tool_ready) {
             Ok(session) => Process::Terminal(Box::new(session)),
@@ -1154,9 +1163,22 @@ pub(crate) async fn start(
         };
         // Written from its own task, so a long prompt cannot block reading the answer.
         let stdin_lease = image.clone();
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        if session.is_some() {
+            writer = Some(tx)
+        } else {
+            drop(tx)
+        }
         tokio::spawn(async move {
             let _lease = stdin_lease;
-            let _ = stdin.write_all(input.as_bytes()).await;
+            if stdin.write_all(input.as_bytes()).await.is_err() {
+                return;
+            }
+            while let Some(line) = rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
             let _ = stdin.shutdown().await;
         });
 
@@ -1171,6 +1193,8 @@ pub(crate) async fn start(
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
+        writer,
+        answer: String::new(),
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
@@ -1343,6 +1367,8 @@ impl Process {
 }
 
 struct Actor {
+    writer: Option<mpsc::Sender<String>>,
+    answer: String,
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
@@ -1434,7 +1460,6 @@ impl Actor {
     }
 
     async fn drive(&mut self) -> End {
-        let deadline = self.deadline;
         loop {
             let parked_until = self.parked_until;
             tokio::select! {
@@ -1456,7 +1481,18 @@ impl Actor {
                     }
                 },
                 Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
-                Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                Some(mut follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                    if let Some((input,accepted)) = follow.input.take() {
+                        let Some(writer) = &self.writer else {return End::Internal};
+                        if writer.try_send(input).is_err() {return End::CliGone}
+                        let _ = accepted.send(());
+                        self.deadline = Instant::now() + self.limits.run_timeout;
+                        self.rounds = 0;
+                        self.refused = false;
+                        self.no_answer = None;
+                        self.expected.clear();
+                        self.waiting.clear();
+                    }
                     self.on_follow(follow);
                     if let Some(end) = self.after_follow().await {
                         return end;
@@ -1471,7 +1507,7 @@ impl Actor {
                 }
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
-                _ = sleep_until(deadline) => return End::RunTimeout,
+                _ = sleep_until(self.deadline) => return End::RunTimeout,
                 _ = self.handle.abort.notified() => return End::Refused,
                 _ = self.handle.evict.notified() => return End::Evicted,
                 _ = self.shutdown.changed() => return End::Shutdown,
@@ -1484,6 +1520,13 @@ impl Actor {
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
+        if let (Some(_), Event::Text(t)) = (&self.writer, &event) {
+            if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
+                self.answer.push_str(t)
+            } else if let Some(c) = self.handle.conversation().as_mut() {
+                c.reusable = false
+            }
+        }
         let Some(sink) = self.sink.clone() else { return true };
         let stall = self.limits.followup_timeout;
         let outcome = tokio::select! {
@@ -1633,6 +1676,29 @@ impl Actor {
                     }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
+                if self.writer.is_some()
+                    && !self.refused
+                    && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
+                {
+                    if !self.flush_text().await {
+                        return Some(End::ClientGone);
+                    }
+                    {
+                        let mut guard = self.handle.conversation();
+                        let Some(c) = guard.as_mut() else { return Some(End::Internal) };
+                        c.assistant(std::mem::take(&mut self.answer), &[]);
+                        c.idle = true;
+                        *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
+                    }
+                    let usage = self.take_usage();
+                    if !self.deliver(usage, Event::Done(usage, finish)).await {
+                        return Some(End::ClientGone);
+                    }
+                    self.sink = None;
+                    self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
+                    self.deadline = Instant::now() + self.limits.followup_timeout + Duration::from_secs(1);
+                    return None;
+                }
                 return Some(match self.done(finish).await {
                     End::Cut => End::Finished,
                     other => other,
@@ -1838,6 +1904,9 @@ impl Actor {
             out.push(OutCall { id: gateway_id, name, arguments: call.arguments.unwrap_or_default() });
         }
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
+        if let Some(c) = self.handle.conversation().as_mut() {
+            c.assistant(std::mem::take(&mut self.answer), &out)
+        }
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
         let usage = if self.codex.is_some() {
@@ -2190,10 +2259,11 @@ mod tests {
         assert_eq!(map_results(&parked(), &results(&[("call_a", "A"), ("call_x", "B")])), None);
     }
 
-    fn handle(model: &str, key: Option<&str>) -> Arc<RunHandle> {
+    pub(super) fn handle(model: &str, key: Option<&str>) -> Arc<RunHandle> {
         let (mcp_tx, _) = mpsc::channel(1);
         let (follow_tx, _) = mpsc::channel(1);
         Arc::new(RunHandle {
+            conversation: Mutex::new(None),
             account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
             secret: Secret::new("s".into()),
@@ -2218,6 +2288,47 @@ mod tests {
             },
             started: Instant::now(),
         })
+    }
+
+    #[test]
+    fn session_start_reservation_is_scoped_and_released_on_drop() {
+        let registry = Registry::default();
+        let key = Secret::new("a".into());
+        let other = Secret::new("b".into());
+        let meta = RunMeta::default();
+        let first = registry.reserve_session([1; 32], &key, None, &meta).unwrap();
+        assert!(registry.reserve_session([1; 32], &key, None, &meta).is_none());
+        assert!(registry.reserve_session([2; 32], &key, None, &meta).is_some());
+        assert!(registry.reserve_session([1; 32], &other, None, &meta).is_some());
+        assert!(registry.reserve_session([1; 32], &key, Some("work"), &meta).is_some());
+        drop(first);
+        assert!(registry.reserve_session([1; 32], &key, None, &meta).is_some());
+    }
+
+    #[test]
+    fn global_capacity_reclaims_completed_sessions_before_pending_tools() {
+        let registry = Registry::default();
+        let key = Secret::new("a".into());
+        let pending = handle("haiku", Some("a"));
+        let idle = handle("haiku", Some("b"));
+        idle.parked().as_mut().unwrap().calls.clear();
+        registry.insert_run(&pending, None);
+        registry.insert_run(&idle, None);
+        assert!(registry.evict_longest_parked(Some(&key)));
+        assert!(idle.evicted.load(Ordering::SeqCst));
+        assert!(pending.parked().is_some());
+        assert!(!registry.evict_longest_parked(Some(&Secret::new("b".into()))));
+        assert!(pending.parked().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_turn_queued_just_as_the_actor_exits_is_not_accepted() {
+        let mut h = handle("haiku", Some("a"));
+        let (tx, mut rx) = mpsc::channel(1);
+        Arc::get_mut(&mut h).unwrap().follow_tx = tx;
+        let (sink, _events) = mpsc::channel(1);
+        let (accepted, ()) = tokio::join!(send_turn(&h, "next".into(), sink), async move { drop(rx.recv().await) });
+        assert!(!accepted);
     }
 
     #[test]
@@ -2271,7 +2382,8 @@ mod tests {
         registry.insert_run(&older, None);
         std::thread::sleep(Duration::from_millis(5));
         let newer = handle("haiku", None);
-        *newer.parked() = Some(Parked { calls: vec![], since: Instant::now() });
+        // Both wait for tools. An empty call list now denotes a completed session.
+        *newer.parked() = Some(Parked { calls: parked(), since: Instant::now() });
         registry.insert_run(&newer, None);
         // The first eviction takes the longest parked run, the second the other one, the third
         // finds nothing: never the same run twice.
@@ -2388,6 +2500,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            conversation: Mutex::new(None),
             account: None,
             run_id: "r-theirs".into(),
             secret: Secret::new("s".into()),
@@ -2423,6 +2536,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                conversation: Mutex::new(None),
                 account: None,
                 run_id: id.into(),
                 secret: Secret::new("s".into()),

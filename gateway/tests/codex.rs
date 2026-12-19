@@ -94,6 +94,14 @@ fn no_codex_run_starts_without_its_locked_catalog() {
 }
 
 #[test]
+fn empty_catalog_finishes_without_waiting_for_the_probe_timeout() {
+    let start = std::time::Instant::now();
+    let gateway = Gateway::start(json!({"catalog":"empty"}), &["--claude-catalog", "on"], None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(gateway.request("GET", "/v1/models/haiku", None, None).status, 200);
+}
+
+#[test]
 fn models_report_only_resolved_limits_across_routes_and_pages() {
     let gateway = Gateway::start(
         json!({"catalog":true}),

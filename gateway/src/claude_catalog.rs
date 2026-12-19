@@ -60,9 +60,10 @@ async fn probe(config: &mut config::Config, env: &[(OsString, OsString)]) -> Opt
     input.write_all(init).await.ok()?;
     let frame = loop {
         let line = lines.next_line().await.ok()??;
-        if let Some(ids) = parse(line.as_bytes()) {
-            let added = merge(config, ids);
-            break (added, serde_json::from_str::<Value>(&line).ok()?);
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
+        if frame["type"] == "control_response" && frame["response"]["request_id"] == "catalog" {
+            let added = merge(config, parse(line.as_bytes())?);
+            break (added, frame);
         }
     };
     // Ask the CLI in sequence: a context response must belong to the selected model.

@@ -693,6 +693,22 @@ the default Claude credentials for that child only; other providers reject named
 Claude profiles. The response header identifies the selected account, including
 when the CLI reaches a 429. Selection and failover are client decisions.
 
+### Keeping a Claude process between turns
+
+On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the same
+`model-gateway-session` header each time (1–128 ASCII letters, digits, `.`, `_` or
+`-`; use a random ID per conversation). Keep sending the whole history. This selects
+Claude print mode with stream-json input and `--no-session-persistence` even if
+interactive mode is configured. No CLI session file is needed.
+
+When the normalized history matches the last completed exchange and one new user
+message follows, the gateway writes only that message to the same CLI. Changes
+to history, tools, model or generation settings start fresh. Tool replies still
+use the existing call IDs. Use the same key, route and account throughout. An idle
+process holds a run slot and can be evicted for capacity, cancelled, or expired
+by `followup-timeout`. Each new user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
+history. Simultaneous new turns of a busy session receive 409.
+
 For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
 the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
@@ -807,7 +823,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
   but when all `--max-runs` slots are taken, or a named key has as many runs as it may have, a
   new request with the same key ends that key's run that has waited longest, and takes its
-  place. No request ends a run of another key.
+  place. For global capacity, completed idle sessions of any key are reclaimed first.
+  A pending tool exchange can only be displaced by a request from its own key.
 - **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
   `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
   earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources

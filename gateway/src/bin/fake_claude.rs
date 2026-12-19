@@ -53,15 +53,32 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     let mut prompt = String::new();
-    if std::fs::read_to_string(dir.join("script.json"))
+    if std::fs::read_to_string(dir.join("script.json")).is_ok_and(|s| s.contains("\"persistent-test\"")) {
+        let pid = std::process::id();
+        let mut turns = vec![];
+        for line_in in std::io::stdin().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line_in) else { return ExitCode::FAILURE };
+            turns.push(v);
+            std::fs::write(
+                dir.join(format!("run-{pid}.json")),
+                json!({"pid":pid,"inputs":turns,"args":args}).to_string(),
+            )
+            .unwrap();
+            println!("{}", json!({"type":"result","is_error":false,"result":format!("{pid}:{}",turns.len())}));
+        }
+        return ExitCode::SUCCESS;
+    }
+    let catalog = std::fs::read_to_string(dir.join("script.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .is_some_and(|script| script["catalog"] == true)
-    {
+        .map(|script| script["catalog"].clone())
+        .unwrap_or_default();
+    if catalog == true || catalog == "empty" {
         let mut model = String::new();
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let v: Value = serde_json::from_str(&line).unwrap();
             let reply = match v["request"]["subtype"].as_str() {
+                Some("initialize") if catalog == "empty" => json!({"models":[]}),
                 Some("initialize") => {
                     json!({"models":[{"value":"sonnet","resolvedModel":"claude-sonnet-test","maxOutputTokens":64000},{"value":"haiku","resolvedModel":"claude-haiku-test"}]})
                 }
