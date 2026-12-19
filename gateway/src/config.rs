@@ -477,6 +477,7 @@ pub struct Config {
     pub key_from_env: bool,
     pub claude: PathBuf,
     pub claude_catalog: bool,
+    pub model_limits: std::collections::HashMap<String, crate::openai::ModelLimits>,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
     pub codex: Option<PathBuf>,
     /// The Antigravity CLI (`--agy`, default `agy` when `--agy-model` is given); without
@@ -966,6 +967,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         key_from_env,
         claude,
         claude_catalog,
+        model_limits: Default::default(),
         codex,
         agy,
         models,

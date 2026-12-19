@@ -3,9 +3,10 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::stream::Usage;
 use serde_json::Value;
 
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
@@ -13,6 +14,82 @@ const MAX_LINE: u64 = 256 * 1024;
 const DATE_PARTS: [usize; 3] = [4, 2, 2];
 const MAX_ENTRIES: usize = 32;
 const MAX_CALLS: usize = 16;
+
+/// Cumulative counters suppress duplicate token_count notifications. Only a complete
+/// line advances the cursor; a writer can still be finishing the last record.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Progress {
+    offset: u64,
+    reported: Usage,
+}
+
+impl Progress {
+    pub fn remaining(&self, total: Usage) -> Usage {
+        let prev = self.reported;
+        Usage {
+            input: total.input.saturating_sub(prev.input),
+            cache_read: total.cache_read.saturating_sub(prev.cache_read),
+            cache_creation: total.cache_creation.saturating_sub(prev.cache_creation),
+            output: total.output.saturating_sub(prev.output),
+            thinking: total.thinking.saturating_sub(prev.thinking),
+            ..total
+        }
+    }
+
+    pub fn advance(&mut self, home: &Path, thread: &str) -> Option<Usage> {
+        let root = home.join("sessions");
+        if !fs::symlink_metadata(&root).ok()?.is_dir() {
+            return None;
+        }
+        let path = find(&root, &DATE_PARTS, &format!("-{thread}.jsonl"))?;
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut reader = BufReader::new(file.take(MAX_SCAN.saturating_sub(self.offset)));
+        let mut line = Vec::new();
+        let mut total = self.reported;
+        loop {
+            line.clear();
+            let mut n = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut line).ok()?;
+            if n == 0 {
+                break;
+            }
+            if n as u64 > MAX_LINE && !line.ends_with(b"\n") {
+                let skipped = reader.skip_until(b'\n').ok()?;
+                n += skipped;
+                self.offset += n as u64;
+                continue;
+            }
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            self.offset += n as u64;
+            if n as u64 > MAX_LINE || !line.windows(11).any(|w| w == b"token_count") {
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<Value>(&line) else { continue };
+            let p = &row["payload"];
+            if row["type"] != "event_msg" || p["type"] != "token_count" {
+                continue;
+            }
+            let v = &p["info"]["total_token_usage"];
+            let next = crate::codex::counts(v);
+            if v["input_tokens"].as_u64().is_some_and(|n| n >= next.cache_read)
+                && v["output_tokens"].is_u64()
+                && next.thinking <= next.output
+                && next.input >= total.input
+                && next.cache_read >= total.cache_read
+                && next.output >= total.output
+                && next.thinking >= total.thinking
+                && next.cache_creation >= total.cache_creation
+            {
+                total = next;
+            }
+        }
+        let delta = self.remaining(total);
+        self.reported = total;
+        (delta != Usage::default()).then_some(delta)
+    }
+}
 
 #[derive(Debug, Default)]
 pub enum Report {

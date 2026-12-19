@@ -1108,6 +1108,12 @@ same way). A conversation of several turns begins with the gateway's own words a
     offer them with `--model` or `--claude-catalog on` (`claude-catalog = on` in gateway.conf).
     Catalog discovery is off by default. At startup it asks Claude Code to initialize without a
     user message, using the operator's CLI network and telemetry preferences for this probe.
+    At startup the gateway also asks Claude Code for each model's context usage when catalog
+    discovery is on. `/v1/models` and `/v1/models/{id}` include `context_window` and
+    `max_output_tokens` in tokens when reported, omitting unknown values. `maxTokens` in
+    Claude's context report is the context window. Codex supplies its configured default
+    `context_window` via `debug models`, which can differ from its optional maximum.
+    Antigravity does not currently supply these fields.
     Offline or telemetry-disabled mode can return fewer models. A failed probe leaves the
     configured list intact. Explicit Codex and Antigravity routes take precedence. Keys match
     exact names: select both `haiku` and `claude-haiku-5-5` to allow both spellings. Unrestricted
@@ -1200,7 +1206,7 @@ the client note. What differs:
   hears nothing of it. Codex's own limit for a tool call is set 15 s later than
   `--followup-timeout` (`tool_timeout_sec`), from the limit in force when the run starts; a
   call held 70 s was answered and used.
-- **Usage comes once, at the end of the turn.** A response that ends with tool calls has a
+- **Usage comes once by default, at the end of the turn.** A response that ends with tool calls has a
   usage of zeros, and the response that ends the turn carries the usage of the whole turn, every
   round included. A run that is ended while it waits for tool results is counted with no tokens
   at all. Codex counts cached tokens inside its input tokens: the gateway gives the uncached part
@@ -1208,6 +1214,14 @@ the client note. What differs:
   OpenAI routes `prompt_tokens` is their sum and `cached_tokens` the cached part.
   `reasoning_tokens` is Codex's `reasoning_output_tokens`. The service tier and the split of the
   cache writes are not known.
+- **Per-response usage:** send `model-gateway-usage: response` when starting a Codex
+  tool run. For streaming Chat Completions also request `stream_options.include_usage`.
+  The gateway reads the change in cumulative `token_count` counters from the private
+  rollout at each tool boundary. Duplicate events contribute nothing. The last response
+  carries the remainder of `turn.completed`; sum the responses for the whole turn.
+  If the private home is unavailable, or counts are late or absent, a tool response
+  can still report zero. Late counts appear in a later response. This mode temporarily
+  stores conversation content in the run directory and removes it during cleanup.
 - **Images in the request** are written as files into the run's private directory and given to
   Codex with `-i <file>` (the paths are the only thing of them on the command line). Codex takes
   them beside the text, not inside it, so the text marks each one's place with `[image 1]`,
@@ -1231,8 +1245,9 @@ the client note. What differs:
 - **Errors** of a Codex run are "the Codex CLI reported an error" (Codex said the turn failed),
   "the Codex CLI ended without an answer" and "the Codex CLI could not be started", with the
   statuses and retry headers of the Claude sentences. Codex's own error text is never passed on.
-  A conversation that is too long and a limit of the Codex login are not told apart from other
-  failures (Codex's words for them were not recorded): both are a 502 that says to retry.
+  Recognized terminal context and login-limit failures return 400 `context_length_exceeded`
+  and 429 `rate_limit_exceeded` respectively, with `x-should-retry: false` for whole
+  responses. An already open stream carries the error in-band. Transient notices are ignored.
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
@@ -1485,8 +1500,8 @@ how), and do not offer a Codex model to anyone you would not let try.
   cannot give its catalog the run is refused (500, or 502 when Codex cannot be started at all)
   and `codex: no model catalog (...)` is logged;
 - your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are ignored
-  (`--ignore-user-config`, `--ignore-rules`). Text routes use `--ephemeral` and the usual
-  `CODEX_HOME` (default `~/.codex`). The Images routes use a private `CODEX_HOME` in the run
+  (`--ignore-user-config`, `--ignore-rules`). Text routes normally use `--ephemeral` and the usual
+  `CODEX_HOME` (default `~/.codex`). Images and opt-in per-response tool runs use a private `CODEX_HOME` in the run
   directory to capture the tool result, with links to the usual `auth.json` and `auth.lock`
   for file-based login and token refresh. The rollout and generated files go into that private
   home and are removed with the run directory. Images runs use `--ephemeral` when the private

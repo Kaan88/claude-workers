@@ -1550,9 +1550,9 @@ pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) ->
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
 /// Anthropic Models API's `type`, `display_name`, `created_at` and effort capabilities (the CLI
 /// takes every level with every model).
-fn model_json(id: &str) -> Value {
+fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
     let level = json!({"supported": true});
-    json!({
+    let mut entry = json!({
         "id": id,
         "object": "model",
         "created": 0,
@@ -1562,12 +1562,39 @@ fn model_json(id: &str) -> Value {
         "created_at": "1970-01-01T00:00:00Z",
         "capabilities": {"effort": {"supported": true, "low": level, "medium": level, "high": level,
             "xhigh": level, "max": level}},
-    })
+    });
+    if let Some(limits) = limits {
+        if let Some(n) = limits.context {
+            entry["context_window"] = json!(n);
+        }
+        if let Some(n) = limits.output {
+            entry["max_output_tokens"] = json!(n);
+        }
+    }
+    entry
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelLimits {
+    pub context: Option<u64>,
+    pub output: Option<u64>,
+}
+
+impl ModelLimits {
+    pub fn reported(v: &Value, keys: &[&str]) -> Option<u64> {
+        keys.iter().find_map(|key| v[*key].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n)))
+    }
+}
+
+type Catalog = std::collections::HashMap<String, ModelLimits>;
 
 /// A page of models in a form both kinds of client read.
 pub fn models_body(models: &[String], has_more: bool) -> Bytes {
-    let data: Vec<Value> = models.iter().map(|m| model_json(m)).collect();
+    page_body(models, has_more, &Catalog::new())
+}
+
+fn page_body(models: &[String], has_more: bool, catalog: &Catalog) -> Bytes {
+    let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog.get(m))).collect();
     let page = json!({
         "object": "list",
         "data": data,
@@ -1582,6 +1609,15 @@ pub fn models_body(models: &[String], has_more: bool) -> Bytes {
 /// (the models after that one) or `before_id` (the page just before it). `default_limit`: the
 /// page size without `limit` (none: all). An id that is not offered gives an empty page.
 pub fn models_page(models: &[String], query: Option<&str>, default_limit: Option<usize>) -> Result<Bytes, Refusal> {
+    catalog_page(models, query, default_limit, &Catalog::new())
+}
+
+pub(crate) fn catalog_page(
+    models: &[String],
+    query: Option<&str>,
+    default_limit: Option<usize>,
+    catalog: &Catalog,
+) -> Result<Bytes, Refusal> {
     let mut limit = default_limit;
     let (mut after, mut before) = (None, None);
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
@@ -1617,7 +1653,7 @@ pub fn models_page(models: &[String], query: Option<&str>, default_limit: Option
             (0, end, end < len)
         }
     };
-    Ok(models_body(&models[start..end], has_more))
+    Ok(page_body(&models[start..end], has_more, catalog))
 }
 
 /// `%XX` and `+` of a query value; none if it is not valid UTF-8 or a `%` is not followed by two
@@ -1647,7 +1683,11 @@ pub fn percent_decode(value: &str) -> Option<String> {
 }
 
 pub fn model_body(id: &str) -> Bytes {
-    Bytes::from(model_json(id).to_string())
+    catalog_model(id, None)
+}
+
+pub(crate) fn catalog_model(id: &str, limits: Option<&ModelLimits>) -> Bytes {
+    Bytes::from(model_json(id, limits).to_string())
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! `--tools ""`), so the lock-down is a list of switches, each of which was seen to do its part
 //! with codex-cli 0.170.0 (see the README's safety model): a read-only sandbox that never asks,
 //! no web search, and every feature off that reaches the host or the network. The user's
-//! `config.toml` and rules are not read. Only Images runs keep a rollout, in their private
+//! `config.toml` and rules are not read. Images and opt-in tool usage runs keep a rollout in their private
 //! temporary home for the lifetime of the run.
 //!
 //! Nothing of a request reaches the command line: the conversation goes to standard input, the
@@ -89,6 +89,25 @@ pub fn locked_catalog(raw: &[u8]) -> Option<Vec<u8>> {
         model.insert("apply_patch_tool_type".into(), Value::Null);
     }
     serde_json::to_vec(&catalog).ok()
+}
+
+pub(crate) async fn load_limits(cfg: &mut crate::config::Config, env: &[(OsString, OsString)]) {
+    let Some(path) = &cfg.codex else { return };
+    let Ok(id) = crate::secret::random_hex(16) else { return };
+    let Ok(dir) = crate::cli::RunDir::create(&id) else { return };
+    let Ok(raw) = crate::run::codex_catalog(path, env, &dir.work).await else { return };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else { return };
+    for entry in v["models"].as_array().into_iter().flatten() {
+        let Some(model) = entry["slug"].as_str().filter(|m| cfg.is_codex(m)) else { continue };
+        use crate::openai::ModelLimits;
+        cfg.model_limits.insert(
+            model.to_owned(),
+            ModelLimits {
+                context: ModelLimits::reported(entry, &["context_window"]),
+                output: ModelLimits::reported(entry, &["max_output_tokens"]),
+            },
+        );
+    }
 }
 
 /// The gateway's MCP endpoint for one run, as Codex is told of it.
@@ -242,6 +261,40 @@ pub fn prompt(content: &Content) -> (String, Vec<Image>) {
     (text, images)
 }
 
+// codex-rs/protocol/src/error.rs (0.177.4). Only a terminal failure counts;
+// retryable rate-limit notices and model text never come through here.
+fn refusal(error: &Value) -> Option<Refused> {
+    match error["code"].as_str() {
+        Some("context_length_exceeded") => return Some(Refused::TooLong),
+        Some("usage_limit_reached" | "insufficient_quota") => return Some(Refused::RateLimit),
+        _ => {}
+    }
+    let message = error["message"].as_str()?.trim();
+    if message.starts_with("Codex ran out of room in the model's context window.") {
+        return Some(Refused::TooLong);
+    }
+    if message == "Quota exceeded. Check your plan and billing details."
+        || ["You’ve hit your usage limit", "You've hit your usage limit"]
+            .iter()
+            .any(|prefix| message.strip_prefix(prefix).is_some_and(|s| s.starts_with('.') || s.starts_with(" for ")))
+    {
+        return Some(Refused::RateLimit);
+    }
+    None
+}
+
+pub(crate) fn counts(value: &Value) -> Usage {
+    let n = |k: &str| value[k].as_u64().unwrap_or(0);
+    Usage {
+        input: n("input_tokens").saturating_sub(n("cached_input_tokens")),
+        cache_read: n("cached_input_tokens"),
+        cache_creation: n("cache_write_input_tokens"),
+        output: n("output_tokens"),
+        thinking: n("reasoning_output_tokens"),
+        ..Usage::default()
+    }
+}
+
 /// Reads Codex's output lines.
 #[derive(Debug, Default)]
 pub struct Translator {
@@ -292,16 +345,7 @@ impl Translator {
                 }
             }
             Some("turn.completed") => {
-                let n = |k: &str| v.get("usage").and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
-                // Codex counts the cached tokens inside the input; the gateway counts them apart.
-                let usage = Usage {
-                    input: n("input_tokens").saturating_sub(n("cached_input_tokens")),
-                    cache_read: n("cached_input_tokens"),
-                    cache_creation: n("cache_write_input_tokens"),
-                    output: n("output_tokens"),
-                    thinking: n("reasoning_output_tokens"),
-                    ..Usage::default()
-                };
+                let usage = counts(&v["usage"]);
                 vec![
                     CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
                     CliEvent::Result { is_error: false, text: None },
@@ -323,6 +367,8 @@ impl Translator {
                         self.image_tool.moderation = Some(stage);
                     }
                     events.push(CliEvent::Refused(Refused::ImageContentPolicy));
+                } else if let Some(reason) = refusal(error) {
+                    events.push(CliEvent::Refused(reason));
                 }
                 events.push(CliEvent::Result { is_error: true, text: None });
                 events

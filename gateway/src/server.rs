@@ -614,7 +614,12 @@ async fn authorized(
         (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
-            match openai::models_page(&state.config.models, req.uri().query(), default_limit) {
+            match openai::catalog_page(
+                &state.config.models,
+                req.uri().query(),
+                default_limit,
+                &state.config.model_limits,
+            ) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -624,7 +629,7 @@ async fn authorized(
             let raw = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
             let id = openai::percent_decode(raw).unwrap_or_default();
             match state.config.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::model_body(model)),
+                Some(model) => http::json(200, openai::catalog_model(model, state.config.model_limits.get(model))),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
@@ -864,6 +869,7 @@ async fn answer(
     }
     let limits = state.limits();
     let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    let response_usage = req.headers().get("model-gateway-usage").is_some_and(|v| v == "response");
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
     let mut image_reply = None;
@@ -938,7 +944,7 @@ async fn answer(
     let (results, room_coming) = results_of(state, &chat, key.as_ref());
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            let options = run::StartOptions { room_coming, image: None };
+            let options = run::StartOptions { room_coming, image: None, response_usage };
             drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
             started = true;
         }
@@ -1038,7 +1044,7 @@ async fn image_answer(
             return Ok(public_off_error(protocol));
         }
         let (sink, events) = mpsc::channel(1);
-        let options = run::StartOptions { room_coming: false, image: Some(lease.clone()) };
+        let options = run::StartOptions { room_coming: false, image: Some(lease.clone()), response_usage: false };
         let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, options).await?;
         meter.counts.runs += 1;
         match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
@@ -1554,8 +1560,9 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     if config.claude_catalog {
         crate::claude_catalog::load(&mut config, &child_env).await;
     }
-    let limits = &config.limits;
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
+    crate::codex::load_limits(&mut config, &codex_env).await;
+    let limits = &config.limits;
     let agy_env = crate::agy::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;

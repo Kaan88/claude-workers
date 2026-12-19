@@ -1,19 +1,18 @@
 //! Claude Code's initialize response supplies the same resolved IDs clients send.
 //! No user message or inference request is sent during discovery.
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
+use std::{ffi::OsString, process::Stdio, time::Duration};
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::{cli, config, log};
+use crate::{cli, config, log, openai::ModelLimits};
 
 pub(crate) async fn load(config: &mut config::Config, env: &[(OsString, OsString)]) {
-    let result = tokio::time::timeout(Duration::from_secs(12), probe(&config.claude, env)).await;
-    let Ok(Some(ids)) = result else {
-        log::line(format_args!("Claude catalog unavailable; using configured models only"));
+    let result = tokio::time::timeout(Duration::from_secs(12), probe(config, env)).await;
+    let Ok(Some(added)) = result else {
+        log::line(format_args!("Claude catalog probe incomplete; keeping only verified entries"));
         return;
     };
-    let added = merge(config, ids);
     log::line(format_args!("Claude catalog: added {added} model IDs"));
 }
 
@@ -30,9 +29,9 @@ fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
     added
 }
 
-async fn probe(cli_path: &Path, env: &[(OsString, OsString)]) -> Option<Vec<String>> {
+async fn probe(config: &mut config::Config, env: &[(OsString, OsString)]) -> Option<usize> {
     let dir = cli::RunDir::create(&crate::secret::random_hex(16).ok()?).ok()?;
-    let mut command = tokio::process::Command::new(cli_path);
+    let mut command = tokio::process::Command::new(&config.claude);
     command
         .args(cli::arguments("haiku", None, cli::SystemArg::None, None, true))
         .current_dir(&dir.work)
@@ -56,15 +55,86 @@ async fn probe(cli_path: &Path, env: &[(OsString, OsString)]) -> Option<Vec<Stri
     command.creation_flags(0x0800_0000);
     let mut child = command.spawn().ok()?;
     let init = b"{\"type\":\"control_request\",\"request_id\":\"catalog\",\"request\":{\"subtype\":\"initialize\"}}\n";
-    child.stdin.take()?.write_all(init).await.ok()?;
-    let mut out = Vec::new();
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    if child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut out).await.ok()? as u64 > LIMIT
-        || !child.wait().await.ok()?.success()
+    let mut input = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?.take(4 * 1024 * 1024)).lines();
+    input.write_all(init).await.ok()?;
+    let frame = loop {
+        let line = lines.next_line().await.ok()??;
+        if let Some(ids) = parse(line.as_bytes()) {
+            let added = merge(config, ids);
+            break (added, serde_json::from_str::<Value>(&line).ok()?);
+        }
+    };
+    // Ask the CLI in sequence: a context response must belong to the selected model.
+    // A CLI without these controls still supplies its catalog.
+    let (added, init) = frame;
+    let entries = init["response"]["response"]["models"].as_array()?;
+    'models: for (i, model) in config
+        .models
+        .iter()
+        .filter(|m| !config.is_agy(m) && !config.is_codex(m))
+        .take(256)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .enumerate()
     {
-        return None;
+        let base = model.strip_suffix("[1m]").unwrap_or(&model);
+        let entry = entries
+            .iter()
+            .find(|e| e["value"] == model || e["resolvedModel"] == model)
+            .or_else(|| entries.iter().find(|e| e["value"] == base));
+        let resolved = entry.and_then(|e| e["resolvedModel"].as_str()).unwrap_or(&model);
+        if let Some(e) = entry {
+            config.model_limits.insert(
+                model.clone(),
+                ModelLimits {
+                    context: if base == model {
+                        ModelLimits::reported(e, &["contextWindow", "maxInputTokens"])
+                    } else {
+                        None
+                    },
+                    output: ModelLimits::reported(e, &["maxOutputTokens"]),
+                },
+            );
+        }
+        for subtype in ["set_model", "get_context_usage"] {
+            let id = format!("{i}-{subtype}");
+            let mut request = serde_json::json!({"subtype":subtype});
+            if subtype == "set_model" {
+                request["model"] = Value::String(model.clone());
+            }
+            let msg = serde_json::json!({"type":"control_request","request_id":id,"request":request});
+            if input.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                break 'models;
+            }
+            loop {
+                let Ok(Some(line)) = lines.next_line().await else { break 'models };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let reply = &v["response"];
+                if v["type"] != "control_response" || reply["request_id"] != id {
+                    continue;
+                }
+                if reply["subtype"] != "success" {
+                    continue 'models;
+                }
+                if subtype == "get_context_usage" {
+                    let result = &reply["response"];
+                    let expected = resolved.strip_suffix("[1m]").unwrap_or(resolved);
+                    if result["model"] == expected || result["model"] == model {
+                        let limits = config.model_limits.entry(model.clone()).or_default();
+                        limits.context =
+                            ModelLimits::reported(result, &["maxTokens", "rawMaxTokens"]).or(limits.context);
+                        limits.output = ModelLimits::reported(result, &["maxOutputTokens"]).or(limits.output);
+                    }
+                }
+                break;
+            }
+        }
     }
-    parse(&out)
+    drop(input);
+    let _ = child.wait().await;
+    Some(added)
 }
 
 fn parse(out: &[u8]) -> Option<Vec<String>> {

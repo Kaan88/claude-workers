@@ -81,16 +81,94 @@ fn no_codex_run_starts_without_its_locked_catalog() {
         assert_eq!(gateway.chat(None, &body).status, 500, "{bad}");
     }
     assert!(gateway.records().is_empty(), "no `codex exec` was started");
-    assert_eq!(catalogs(), 4);
+    assert_eq!(catalogs(), 5); // one discovery at startup
 
     std::fs::remove_file(gateway.dir.join("catalog.json")).unwrap();
     for _ in 0..2 {
         let v = gateway.chat(None, &body).json();
         assert_eq!(v["choices"][0]["message"]["content"], "Hello from the fake Codex.");
     }
-    assert_eq!(catalogs(), 6, "once for each run");
+    assert_eq!(catalogs(), 7, "one discovery, then once for each run");
     assert_eq!(gateway.wait_records(2).len(), 2);
     gateway.assert_no_cli_left();
+}
+
+#[test]
+fn models_report_only_resolved_limits_across_routes_and_pages() {
+    let gateway = Gateway::start(
+        json!({"catalog":true}),
+        &[
+            "--claude-catalog",
+            "on",
+            "--model",
+            "sonnet[1m]",
+            "--codex",
+            env!("CARGO_BIN_EXE_fake-codex"),
+            "--codex-model",
+            "gpt-6.2-sol",
+            "--agy-model",
+            "claude-sonnet-test",
+        ],
+        None,
+    );
+    let get = |path| gateway.request("GET", path, None, None).json();
+    let one = get("/v1/models/sonnet");
+    assert_eq!(one["context_window"], 200000);
+    assert_eq!(one["max_output_tokens"], 64000);
+    assert_eq!(get("/v1/models?after_id=haiku&limit=1")["data"][0], one);
+    assert_eq!(get("/v1/models/sonnet%5B1m%5D")["context_window"], 1000000);
+    assert!(get("/v1/models/haiku").get("context_window").is_none());
+    assert!(get("/v1/models/claude-sonnet-test").get("max_output_tokens").is_none());
+    let codex = get("/v1/models/gpt-6.2-sol");
+    assert_eq!(codex["context_window"], 500000);
+    assert!(codex.get("max_output_tokens").is_none());
+}
+
+#[test]
+fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures() {
+    for (message,status,code) in [
+        ("Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",400,"context_length_exceeded"),
+        ("You’ve hit your usage limit for GPT. Switch to another model now, SECRET",429,"rate_limit_exceeded"),
+        ("rate limit exceeded: retry SECRET",502,"server_error")
+    ] {
+        let gateway=codex_gateway(json!([{"when":"test","steps":[{"error":message}]}]),&[]);
+        let response=gateway.chat(None,&json!({"model":CODEX_MODEL,"messages":[user("test")]}));
+        assert_eq!(response.status,status);
+        assert_eq!(response.json()["error"]["code"],code);
+        assert!(!response.body.contains("SECRET") && !response.body.contains("Claude login"));
+    }
+}
+
+#[test]
+fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
+    let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1490,"output_tokens":4,"reasoning_output_tokens":2}}}});
+    let gateway = codex_gateway(
+        json!([{"when":"lookup","steps":[{"rollout":[count,count]},
+        {"tools":[{"name":"search_mail","input":{}},{"name":"list_folders","input":{}}]},{"echo":true}]}]),
+        &[],
+    );
+    let first = vec![user("lookup")];
+    let body = json!({"model":CODEX_MODEL,"messages":first,"tools":tools(),"stream":true,"stream_options":{"include_usage":true}});
+    let resp = request_with(
+        gateway.addr,
+        "POST",
+        "/v1/chat/completions",
+        "model-gateway-usage: response\r\n",
+        Some(&body.to_string()),
+    );
+    assert!(
+        resp.body.contains("\"prompt_tokens\":1500") && resp.body.contains("\"completion_tokens\":4"),
+        "{}",
+        resp.body
+    );
+    let calls = read_sse(&resp.body).calls;
+    let second = gateway.chat(None, &for_codex(follow_up(&first, &calls, &[(0, "found")], false))).json();
+    assert_eq!(second["usage"]["total_tokens"], 0);
+    let last = gateway.chat(None, &for_codex(follow_up(&first, &calls_of_whole(&second), &[(0, "ok")], false))).json();
+    assert_eq!(last["usage"]["prompt_tokens"], 1920);
+    assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 1910);
+    assert_eq!(last["usage"]["completion_tokens"], 5);
+    assert_eq!(last["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
 }
 
 #[test]
