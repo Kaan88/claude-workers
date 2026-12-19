@@ -38,233 +38,6 @@ fn claude_mode(file: &Value) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod editor_tests {
-    use super::*;
-    use crate::app::FieldId;
-
-    const MODEL_ID: &str = "gemini-4-hydrogen-high";
-
-    fn check_saved_workers(catalog_first: bool, edit: impl FnOnce(&mut App, &mut Value)) {
-        let (_dir, mut app) = super::super::review_regressions::app();
-        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
-        let mut expected = json!({"workers": {
-            "agy-read": {"runs":"antigravity", "model":MODEL_ID, "readOnly":true},
-            "agy-edit": {"runs":"antigravity", "model":MODEL_ID}
-        }});
-        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
-        std::fs::write(&paths.workers, expected.to_string()).unwrap();
-        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
-        let catalog = Reply::AntigravityModels(Ok(Some(vec![(MODEL_ID.into(), "Gemini 4 Hydrogen (High)".into())])));
-        if catalog_first {
-            app.local_done(catalog);
-            app.studio_action(Action::Worker(Some("agy-read".into())));
-        } else {
-            app.studio_action(Action::Worker(Some("agy-read".into())));
-            assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
-            app.local_done(catalog);
-        }
-        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Choice(_, MODEL, _))));
-        edit(&mut app, &mut expected);
-        app.submit_studio().unwrap();
-        assert_eq!(app.workers_document(), &expected);
-
-        for name in ["agy-read", "agy-edit"] {
-            app.studio_action(Action::ToggleWorker(name.into()));
-            expected["workers"][name]["disabled"] = json!(true);
-        }
-        save_workers(&mut app, &expected);
-    }
-
-    fn save_workers(app: &mut App, expected: &Value) {
-        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
-        let _guard = local::SAVE_TEST.lock().unwrap();
-        app.studio_action(Action::ReviewSave);
-        for job in app.take_local_jobs() {
-            app.local_done(job());
-        }
-        assert!(app.studio.form.as_ref().unwrap().allowed);
-        app.submit_studio().unwrap();
-        let mut jobs = app.take_local_jobs();
-        assert_eq!(jobs.len(), 1);
-        let Reply::Saved(draft, report) = jobs.pop().unwrap()() else { panic!("expected a worker save") };
-        assert!(report.is_ok(), "{:?}", report.err());
-        app.save_done(draft, report);
-        let saved: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
-        assert_eq!(&saved, expected);
-    }
-
-    #[test]
-    fn claude_mode_round_trip_preserves_workers_and_instructions() {
-        let (_dir, mut app) = super::super::review_regressions::app();
-        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
-        let mut expected = json!({"workers": {
-            "review": {"runs":"claude", "model":"haiku", "disabled":true, "instructions":"Review only."},
-            "other": {"runs":"codex", "readOnly":true}
-        }});
-        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
-        std::fs::write(&paths.workers, expected.to_string()).unwrap();
-        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
-        app.studio_action(Action::ClaudeMode);
-        assert_eq!(app.input(CLAUDE_MODE), "json");
-        pick(&mut app, CLAUDE_MODE, "cli");
-        app.submit_studio().unwrap();
-        expected["claudeMode"] = json!("cli");
-        save_workers(&mut app, &expected);
-        app.install_draft(LocalDraft::open(paths).unwrap());
-        app.studio_action(Action::ClaudeMode);
-        assert_eq!(app.input(CLAUDE_MODE), "cli");
-        pick(&mut app, CLAUDE_MODE, "json");
-        app.submit_studio().unwrap();
-        expected["claudeMode"] = json!("json");
-        save_workers(&mut app, &expected);
-    }
-
-    #[test]
-    fn catalog_arrival_and_batch_save_keep_antigravity_models() {
-        for catalog_first in [false, true] {
-            check_saved_workers(catalog_first, |_, _| {});
-            check_saved_workers(catalog_first, |app, expected| {
-                app.set_field_text(FieldId::Studio(DESC), "Updated description");
-                app.local_field_edited(FieldId::Studio(DESC));
-                expected["workers"]["agy-read"]["description"] = json!("Updated description");
-            });
-        }
-    }
-
-    #[test]
-    fn reselecting_the_same_antigravity_runner_keeps_the_model() {
-        check_saved_workers(true, |app, _| {
-            pick(app, RUNS, "antigravity");
-        });
-    }
-
-    fn pick(app: &mut App, field: u16, value: &str) {
-        app.studio_action(Action::PickField(field));
-        let picker = app.studio.picker.as_ref().unwrap();
-        let index = picker.choices.iter().position(|choice| choice.value == value).unwrap();
-        app.studio_action(Action::Pick(index));
-    }
-
-    fn choices(app: &App, field: u16) -> Vec<(&str, &str)> {
-        app.studio.form.as_ref().unwrap().rows.iter().find_map(|row| match row {
-            Row::Choice(_, key, choices) if *key == field => {
-                Some(choices.iter().map(|choice| (choice.value.as_str(), choice.label.as_str())).collect())
-            }
-            _ => None,
-        }).unwrap()
-    }
-
-    #[test]
-    fn antigravity_model_picker_uses_families_and_their_catalog_efforts() {
-        let (_dir, mut app) = super::super::review_regressions::app();
-        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
-            "neon": {"runs":"antigravity", "model":"gemini-4-neon"},
-            "legacy": {"runs":"antigravity", "model":"claude-sonnet-5-5-medium"},
-        });
-        app.local_done(Reply::AntigravityModels(Ok(Some([
-            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
-            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
-            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
-            ("gemini-pro-orchestrator", "Orchestrator"),
-            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-        ].into_iter().map(|(id, label)| (id.into(), label.into())).collect()))));
-
-        app.studio_action(Action::Worker(Some("neon".into())));
-        assert_eq!(app.input(MODEL), "gemini-4-neon");
-        assert_eq!(choices(&app, MODEL), [
-            ("", "Antigravity default"), ("gemini-4-neon", "Gemini 4 Neon"),
-            ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("gemini-pro-orchestrator", "Orchestrator"),
-            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-        ]);
-        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
-        pick(&mut app, MODEL, "gemini-pro-orchestrator");
-        assert_eq!(choices(&app, EFFORT), [("", "Default")]);
-        pick(&mut app, MODEL, "claude-sonnet-5-5");
-        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("medium", "medium")]);
-        pick(&mut app, EFFORT, "medium");
-        app.submit_studio().unwrap();
-        assert_eq!(app.workers_document()["workers"]["neon"], json!({
-            "runs":"antigravity", "model":"claude-sonnet-5-5", "effort":"medium"
-        }));
-
-        app.studio_action(Action::Worker(Some("legacy".into())));
-        assert_eq!(app.input(MODEL), "claude-sonnet-5-5-medium");
-        assert!(choices(&app, MODEL).contains(&("claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium")));
-        app.studio_action(Action::Toggle(AGY_MANUAL_MODEL));
-        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
-        app.set_field_text(FieldId::Studio(MODEL), "gemini-4-neon");
-        app.local_field_edited(FieldId::Studio(MODEL));
-        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
-    }
-
-    #[test]
-    fn context_cap_validation_default_and_per_worker_overrides() {
-        assert!(local::check_workers(&json!({"maxContext": 400_000, "workers": {
-            "sol": {"runs": "codex", "model": "gpt-6.2-sol", "maxContext": 200_000},
-            "uncapped": {"runs": "codex", "maxContext": 0}
-        }})).is_ok());
-        assert!(local::check_workers(&json!({"maxContext": -1, "workers": {}})).is_err());
-        assert!(local::check_workers(&json!({"maxContext": "400k", "workers": {}})).is_err());
-        assert!(local::check_workers(&json!({"maxContext": 400.5, "workers": {}})).is_err());
-        assert!(local::check_workers(&json!({"workers": {"bad": {"runs": "codex", "maxContext": -5}}})).is_err());
-
-        let (_dir, mut app) = super::super::review_regressions::app();
-        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
-            "sol": {"runs": "codex", "model": "gpt-6.2-sol"},
-            "agy": {"runs": "antigravity", "model": "gemini-4-neon"},
-        });
-        app.local_done(Reply::CodexCatalog(local::CodexContextCatalog {
-            windows: std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 500_000)]),
-            default_model: None,
-            opencode_model_limits: std::collections::BTreeMap::new(),
-        }));
-
-        // Set global default cap to 400k via the default context cap modal.
-        app.studio_action(Action::DefaultMaxContext);
-        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "400k");
-        app.submit_studio().unwrap();
-        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
-
-        // Invalid input is rejected without modifying the draft.
-        app.studio_action(Action::DefaultMaxContext);
-        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "-50");
-        assert!(app.submit_studio().is_err());
-        app.close_studio_dialog();
-        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
-
-        // Edit worker to set a per-worker override (200k), then 0 (explicit no cap), then blank (inherit).
-        app.studio_action(Action::Worker(Some("sol".into())));
-        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
-            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 400k")
-        )));
-        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "200k");
-        app.local_field_edited(FieldId::Studio(MAX_CONTEXT));
-        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
-            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 200k")
-        )));
-        app.submit_studio().unwrap();
-        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(200_000));
-
-        app.studio_action(Action::Worker(Some("sol".into())));
-        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "0");
-        app.submit_studio().unwrap();
-        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(0));
-
-        app.studio_action(Action::Worker(Some("sol".into())));
-        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "");
-        app.submit_studio().unwrap();
-        assert!(app.workers_document()["workers"]["sol"].get("maxContext").is_none());
-
-        // Antigravity editor shows cap not supported by agy.
-        app.studio_action(Action::Worker(Some("agy".into())));
-        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
-            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v.contains("cap not supported by agy"))
-        )));
-    }
-}
-
 impl App {
     pub(super) fn refresh_worker_quotas(&mut self) {
         if self.studio.worker_quota_loading || self.studio.fixture_no_probes {
@@ -1114,5 +887,232 @@ fn runner(runs: Option<WorkerRuns>) -> &'static str {
         Some(WorkerRuns::Codex) => "Codex CLI",
         Some(WorkerRuns::Antigravity) => "Antigravity CLI",
         None => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use crate::app::FieldId;
+
+    const MODEL_ID: &str = "gemini-4-hydrogen-high";
+
+    fn check_saved_workers(catalog_first: bool, edit: impl FnOnce(&mut App, &mut Value)) {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let mut expected = json!({"workers": {
+            "agy-read": {"runs":"antigravity", "model":MODEL_ID, "readOnly":true},
+            "agy-edit": {"runs":"antigravity", "model":MODEL_ID}
+        }});
+        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
+        std::fs::write(&paths.workers, expected.to_string()).unwrap();
+        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
+        let catalog = Reply::AntigravityModels(Ok(Some(vec![(MODEL_ID.into(), "Gemini 4 Hydrogen (High)".into())])));
+        if catalog_first {
+            app.local_done(catalog);
+            app.studio_action(Action::Worker(Some("agy-read".into())));
+        } else {
+            app.studio_action(Action::Worker(Some("agy-read".into())));
+            assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
+            app.local_done(catalog);
+        }
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Choice(_, MODEL, _))));
+        edit(&mut app, &mut expected);
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document(), &expected);
+
+        for name in ["agy-read", "agy-edit"] {
+            app.studio_action(Action::ToggleWorker(name.into()));
+            expected["workers"][name]["disabled"] = json!(true);
+        }
+        save_workers(&mut app, &expected);
+    }
+
+    fn save_workers(app: &mut App, expected: &Value) {
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let _guard = local::SAVE_TEST.lock().unwrap();
+        app.studio_action(Action::ReviewSave);
+        for job in app.take_local_jobs() {
+            app.local_done(job());
+        }
+        assert!(app.studio.form.as_ref().unwrap().allowed);
+        app.submit_studio().unwrap();
+        let mut jobs = app.take_local_jobs();
+        assert_eq!(jobs.len(), 1);
+        let Reply::Saved(draft, report) = jobs.pop().unwrap()() else { panic!("expected a worker save") };
+        assert!(report.is_ok(), "{:?}", report.err());
+        app.save_done(draft, report);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&paths.workers).unwrap()).unwrap();
+        assert_eq!(&saved, expected);
+    }
+
+    #[test]
+    fn claude_mode_round_trip_preserves_workers_and_instructions() {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        let paths = app.studio.draft.as_ref().unwrap().paths().clone();
+        let mut expected = json!({"workers": {
+            "review": {"runs":"claude", "model":"haiku", "disabled":true, "instructions":"Review only."},
+            "other": {"runs":"codex", "readOnly":true}
+        }});
+        std::fs::create_dir_all(paths.workers.parent().unwrap()).unwrap();
+        std::fs::write(&paths.workers, expected.to_string()).unwrap();
+        app.install_draft(LocalDraft::open(paths.clone()).unwrap());
+        app.studio_action(Action::ClaudeMode);
+        assert_eq!(app.input(CLAUDE_MODE), "json");
+        pick(&mut app, CLAUDE_MODE, "cli");
+        app.submit_studio().unwrap();
+        expected["claudeMode"] = json!("cli");
+        save_workers(&mut app, &expected);
+        app.install_draft(LocalDraft::open(paths).unwrap());
+        app.studio_action(Action::ClaudeMode);
+        assert_eq!(app.input(CLAUDE_MODE), "cli");
+        pick(&mut app, CLAUDE_MODE, "json");
+        app.submit_studio().unwrap();
+        expected["claudeMode"] = json!("json");
+        save_workers(&mut app, &expected);
+    }
+
+    #[test]
+    fn catalog_arrival_and_batch_save_keep_antigravity_models() {
+        for catalog_first in [false, true] {
+            check_saved_workers(catalog_first, |_, _| {});
+            check_saved_workers(catalog_first, |app, expected| {
+                app.set_field_text(FieldId::Studio(DESC), "Updated description");
+                app.local_field_edited(FieldId::Studio(DESC));
+                expected["workers"]["agy-read"]["description"] = json!("Updated description");
+            });
+        }
+    }
+
+    #[test]
+    fn reselecting_the_same_antigravity_runner_keeps_the_model() {
+        check_saved_workers(true, |app, _| {
+            pick(app, RUNS, "antigravity");
+        });
+    }
+
+    fn pick(app: &mut App, field: u16, value: &str) {
+        app.studio_action(Action::PickField(field));
+        let picker = app.studio.picker.as_ref().unwrap();
+        let index = picker.choices.iter().position(|choice| choice.value == value).unwrap();
+        app.studio_action(Action::Pick(index));
+    }
+
+    fn choices(app: &App, field: u16) -> Vec<(&str, &str)> {
+        app.studio.form.as_ref().unwrap().rows.iter().find_map(|row| match row {
+            Row::Choice(_, key, choices) if *key == field => {
+                Some(choices.iter().map(|choice| (choice.value.as_str(), choice.label.as_str())).collect())
+            }
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn antigravity_model_picker_uses_families_and_their_catalog_efforts() {
+        let (_dir, mut app) = super::super::review_regressions::app();
+        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
+            "neon": {"runs":"antigravity", "model":"gemini-4-neon"},
+            "legacy": {"runs":"antigravity", "model":"claude-sonnet-5-5-medium"},
+        });
+        app.local_done(Reply::AntigravityModels(Ok(Some([
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+            ("gemini-pro-orchestrator", "Orchestrator"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ].into_iter().map(|(id, label)| (id.into(), label.into())).collect()))));
+
+        app.studio_action(Action::Worker(Some("neon".into())));
+        assert_eq!(app.input(MODEL), "gemini-4-neon");
+        assert_eq!(choices(&app, MODEL), [
+            ("", "Antigravity default"), ("gemini-4-neon", "Gemini 4 Neon"),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("gemini-pro-orchestrator", "Orchestrator"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ]);
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
+        pick(&mut app, MODEL, "gemini-pro-orchestrator");
+        assert_eq!(choices(&app, EFFORT), [("", "Default")]);
+        pick(&mut app, MODEL, "claude-sonnet-5-5");
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("medium", "medium")]);
+        pick(&mut app, EFFORT, "medium");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["neon"], json!({
+            "runs":"antigravity", "model":"claude-sonnet-5-5", "effort":"medium"
+        }));
+
+        app.studio_action(Action::Worker(Some("legacy".into())));
+        assert_eq!(app.input(MODEL), "claude-sonnet-5-5-medium");
+        assert!(choices(&app, MODEL).contains(&("claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium")));
+        app.studio_action(Action::Toggle(AGY_MANUAL_MODEL));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(row, Row::Input(_, MODEL))));
+        app.set_field_text(FieldId::Studio(MODEL), "gemini-4-neon");
+        app.local_field_edited(FieldId::Studio(MODEL));
+        assert_eq!(choices(&app, EFFORT), [("", "Default"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh")]);
+    }
+
+    #[test]
+    fn context_cap_validation_default_and_per_worker_overrides() {
+        assert!(local::check_workers(&json!({"maxContext": 400_000, "workers": {
+            "sol": {"runs": "codex", "model": "gpt-6.2-sol", "maxContext": 200_000},
+            "uncapped": {"runs": "codex", "maxContext": 0}
+        }})).is_ok());
+        assert!(local::check_workers(&json!({"maxContext": -1, "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"maxContext": "400k", "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"maxContext": 400.5, "workers": {}})).is_err());
+        assert!(local::check_workers(&json!({"workers": {"bad": {"runs": "codex", "maxContext": -5}}})).is_err());
+
+        let (_dir, mut app) = super::super::review_regressions::app();
+        app.draft_mut().unwrap().workers_mut()["workers"] = json!({
+            "sol": {"runs": "codex", "model": "gpt-6.2-sol"},
+            "agy": {"runs": "antigravity", "model": "gemini-4-neon"},
+        });
+        app.local_done(Reply::CodexCatalog(local::CodexContextCatalog {
+            windows: std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 500_000)]),
+            default_model: None,
+            opencode_model_limits: std::collections::BTreeMap::new(),
+        }));
+
+        // Set global default cap to 400k via the default context cap modal.
+        app.studio_action(Action::DefaultMaxContext);
+        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "400k");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
+
+        // Invalid input is rejected without modifying the draft.
+        app.studio_action(Action::DefaultMaxContext);
+        app.set_field_text(FieldId::Studio(DEFAULT_MAX_CONTEXT), "-50");
+        assert!(app.submit_studio().is_err());
+        app.close_studio_dialog();
+        assert_eq!(app.workers_document()["maxContext"], json!(400_000));
+
+        // Edit worker to set a per-worker override (200k), then 0 (explicit no cap), then blank (inherit).
+        app.studio_action(Action::Worker(Some("sol".into())));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 400k")
+        )));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "200k");
+        app.local_field_edited(FieldId::Studio(MAX_CONTEXT));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v == "500k → 200k")
+        )));
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(200_000));
+
+        app.studio_action(Action::Worker(Some("sol".into())));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "0");
+        app.submit_studio().unwrap();
+        assert_eq!(app.workers_document()["workers"]["sol"]["maxContext"], json!(0));
+
+        app.studio_action(Action::Worker(Some("sol".into())));
+        app.set_field_text(FieldId::Studio(MAX_CONTEXT), "");
+        app.submit_studio().unwrap();
+        assert!(app.workers_document()["workers"]["sol"].get("maxContext").is_none());
+
+        // Antigravity editor shows cap not supported by agy.
+        app.studio_action(Action::Worker(Some("agy".into())));
+        assert!(app.studio.form.as_ref().unwrap().rows.iter().any(|row| matches!(
+            row, Row::Facts(facts) if facts.iter().any(|(k, v)| *k == "Context window" && v.contains("cap not supported by agy"))
+        )));
     }
 }
