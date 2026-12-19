@@ -171,15 +171,21 @@ answers it reads the usage file:
 ```
 usage from the running gateway
 today (UTC)
-  total                          9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+  total                          9 req      8 runs     0 err         18 in       105 out       7924 cached  99.8% reuse       12s
 by key
-  laptop                         9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+  laptop                         9 req      8 runs     0 err         18 in       105 out       7924 cached  99.8% reuse       12s
 by model
-  haiku                          9 req      8 runs     0 err         18 in       105 out       7924 cached       12s
+  haiku                          9 req      8 runs     0 err         18 in       105 out       7924 cached  99.8% reuse       12s
 by route
-  chat                           5 req      4 runs     0 err         10 in        87 out       5977 cached        7s
+  chat                           5 req      4 runs     0 err         10 in        87 out       5977 cached  99.8% reuse        7s
   ...
 ```
+
+**Reuse** shows the percentage of reported input tokens read from cache. Each row,
+including the total, uses `100 × cache_read / (input + cache_read + cache_creation)`.
+The CLI, Desktop and WebUI show a dash when no input tokens were reported.
+`usage --json` returns `cache_reuse_percent` as a number rounded to one decimal place
+or `null`. This measures token reuse; subscription savings depend on the provider.
 
 More in [Usage](#usage) and [Admin channel and status](#admin-channel-and-status).
 
