@@ -43,6 +43,7 @@ enum Route {
     Health,
     Healthz,
     Models,
+    Accounts,
     Model,
     Chat,
     Responses,
@@ -70,6 +71,7 @@ impl Route {
             // `/v1` as well as `/`.
             "" => Route::Root,
             "/models" => Route::Models,
+            "/accounts" => Route::Accounts,
             "/chat/completions" => Route::Chat,
             "/responses" => Route::Responses,
             "/completions" => Route::Completions,
@@ -101,6 +103,7 @@ impl Route {
             Route::Health => "/health",
             Route::Healthz => "/healthz",
             Route::Models => "/v1/models",
+            Route::Accounts => "/v1/accounts",
             Route::Model => "/v1/models/(id)",
             Route::Chat => "/v1/chat/completions",
             Route::Responses => "/v1/responses",
@@ -611,6 +614,18 @@ async fn authorized(
             response.extensions_mut().insert(ErrorKind("not_supported"));
             response
         }
+        (Route::Accounts, &Method::GET | &Method::HEAD) => {
+            let mut names = vec!["default"];
+            names.extend(
+                state
+                    .config
+                    .claude_accounts
+                    .iter()
+                    .filter(|a| a.allows(identity.id.as_deref()))
+                    .map(|a| a.name.as_str()),
+            );
+            http::json(200, serde_json::json!({"accounts":names}).to_string())
+        }
         (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
@@ -869,6 +884,20 @@ async fn answer(
     }
     let limits = state.limits();
     let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    let mut requested = req.headers().get_all("model-gateway-account").iter();
+    let account = match (requested.next(), requested.next()) {
+        (None, None) => None,
+        (Some(v), None) if v == "default" => None,
+        (Some(v), None) => Some(
+            state
+                .config
+                .claude_accounts
+                .iter()
+                .find(|a| v == a.name.as_str() && a.allows(identity.id.as_deref()))
+                .ok_or(Refusal::KeyAccount)?,
+        ),
+        _ => return Err(Refusal::KeyAccount),
+    };
     let response_usage = req.headers().get("model-gateway-usage").is_some_and(|v| v == "response");
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
@@ -913,6 +942,9 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
+    if account.is_some() && run::Backend::of(&state.config, &chat.model) != run::Backend::Claude {
+        return Err(Refusal::KeyAccount);
+    }
     if run::Backend::of(&state.config, &chat.model) == run::Backend::Agy
         && (shape.images > 0
             || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
@@ -941,10 +973,15 @@ async fn answer(
     }
     let (sink, events) = mpsc::channel(64);
     let mut started = false;
+    // Do this before results_of: even abandoning a parked run requires its account.
+    let account_name = account.map(|a| a.name.as_str());
+    if chat.messages.iter().any(|msg| matches!(msg,openai::Message::Tool{call_id,..} if state.registry.waiting(call_id,key.as_ref()).is_some_and(|h|h.account.as_deref()!=account_name))) {
+        return Err(Refusal::Mismatch)
+    }
     let (results, room_coming) = results_of(state, &chat, key.as_ref());
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            let options = run::StartOptions { room_coming, image: None, response_usage };
+            let options = run::StartOptions { room_coming, image: None, response_usage, account: account.cloned() };
             drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
             started = true;
         }
@@ -994,6 +1031,11 @@ async fn answer(
     } else {
         whole(writer, events, json, (protocol, ended), meter).await
     };
+    if run::Backend::of(&state.config, &chat.model) == run::Backend::Claude {
+        if let Ok(v) = HeaderValue::from_str(account_name.unwrap_or("default")) {
+            response.headers_mut().insert("model-gateway-account", v);
+        }
+    }
     response.extensions_mut().insert(shape);
     Ok(response)
 }
@@ -1044,7 +1086,7 @@ async fn image_answer(
             return Ok(public_off_error(protocol));
         }
         let (sink, events) = mpsc::channel(1);
-        let options = run::StartOptions { room_coming: false, image: Some(lease.clone()), response_usage: false };
+        let options = run::StartOptions { image: Some(lease.clone()), ..Default::default() };
         let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, options).await?;
         meter.counts.runs += 1;
         match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {

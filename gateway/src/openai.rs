@@ -88,6 +88,7 @@ pub enum Refusal {
     Draining,
     /// The key may not use this model, or this route.
     KeyModel,
+    KeyAccount,
     KeyRoute,
     /// The key has as many runs as it may have.
     KeyBusy,
@@ -109,7 +110,9 @@ impl Refusal {
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy => 429,
-            Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => 403,
+            Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
+                403
+            }
             Refusal::Draining => 503,
             Refusal::Internal => 500,
             Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart => 502,
@@ -218,6 +221,7 @@ impl Refusal {
             Refusal::CustomTool => "custom (free-form) tools are not supported; use function tools",
             Refusal::Draining => "the gateway is draining and takes no new runs for now; try again later",
             Refusal::KeyModel => "this key may not use this model",
+            Refusal::KeyAccount => "this key may not use this account with this model",
             Refusal::KeyRoute => "this key may not use this route",
             Refusal::KeyBusy => "this key has as many runs as it may have; try again shortly",
             Refusal::WebOrigin => "this web origin may not use the gateway (see --cors-origin)",
@@ -235,7 +239,9 @@ impl Refusal {
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
             Refusal::Draining => "draining",
-            Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => "permission_denied",
+            Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
+                "permission_denied"
+            }
             Refusal::Mismatch | Refusal::RunEnded => "tool_results_mismatch",
             Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart | Refusal::Internal => "server_error",
             Refusal::NotFound => "unknown_url",

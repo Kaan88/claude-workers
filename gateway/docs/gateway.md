@@ -677,6 +677,22 @@ answer's text, `![image](data:image/png;base64,...)`, and on `/v1/responses` als
 
 ## How it works
 
+### Choosing a Claude account
+
+Sign in once in a separate, private Claude profile on the gateway host, for example
+`CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login`. Add
+`claude-account = work:0123abcd,89abcdef=/home/me/.claude-work` to `gateway.conf`
+and restart. Use the eight-character IDs of the named keys allowed to use this
+profile. Update the list when rotating keys. Use a separate directory for each
+account. Never place tokens in this option.
+
+`GET /v1/accounts` returns `{"accounts":["default","work"]}` for an allowed key.
+Use `model-gateway-account: work` on every request, including tool results.
+Missing or `default` uses the existing service login. A selected profile replaces
+the default Claude credentials for that child only; other providers reject named
+Claude profiles. The response header identifies the selected account, including
+when the CLI reaches a 429. Selection and failover are client decisions.
+
 For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
 the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
