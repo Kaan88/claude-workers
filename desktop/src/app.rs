@@ -1486,8 +1486,16 @@ mod tests {
     }
 
     fn app() -> (App, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("mg-desktop-app-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&dir).unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = loop {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("mg-desktop-app-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating desktop fixture: {e}"),
+            }
+        };
         let conf = dir.join("operator.conf");
         std::fs::write(
             &conf,
@@ -1501,6 +1509,16 @@ keys = {}
         )
         .unwrap();
         (App::new(conf, mdshared_ui::theme::LIGHT, Instant::now()), dir)
+    }
+
+    #[test]
+    fn desktop_fixtures_have_independent_operator_settings() {
+        let (_, first) = app();
+        let (_, second) = app();
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(first).unwrap();
+        assert!(second.join("operator.conf").is_file());
+        std::fs::remove_dir_all(second).unwrap();
     }
 
     #[test]
