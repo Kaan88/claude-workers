@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::agy;
+mod conversation;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -40,6 +41,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
+pub(crate) use conversation::{send_turn, session_id, Next};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -292,6 +294,7 @@ pub enum Asked {
 const GATHER: Duration = Duration::from_millis(150);
 
 struct FollowUp {
+    input: Option<String>,
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
     sink: mpsc::Sender<Event>,
@@ -313,6 +316,7 @@ pub struct CallMap {
 
 /// What request handlers and the MCP endpoint know of a live run.
 pub struct RunHandle {
+    conversation: Mutex<Option<conversation::Conversation>>,
     pub(crate) account: Option<String>,
     pub run_id: String,
     secret: Secret,
@@ -420,6 +424,7 @@ impl RunHandle {
 /// The live runs, by run id (for the MCP endpoint) and by the ids of their waiting tool calls.
 #[derive(Debug, Default)]
 pub struct Registry {
+    pub(crate) session_start: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
     /// Told whenever a run leaves the registry (a request that ended a run to make room waits
     /// for exactly that).
@@ -770,7 +775,7 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
 pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
-    handle.follow_tx.send(FollowUp { results, sink }).await.is_ok()
+    handle.follow_tx.send(FollowUp { results, sink, input: None }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -836,6 +841,7 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct StartOptions {
+    pub session: Option<[u8; 32]>,
     pub account: Option<crate::config::ClaudeAccount>,
     pub response_usage: bool,
     pub room_coming: bool,
@@ -864,7 +870,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage, account }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account, session }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -1030,7 +1036,7 @@ pub(crate) async fn start(
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
-            let stream_json = prompt.images() > 0;
+            let stream_json = prompt.images() > 0 || session.is_some();
             let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
             interactive =
                 limits.claude_mode == crate::config::ClaudeMode::Cli && !stream_json && terminal::eligible(&input);
@@ -1103,6 +1109,7 @@ pub(crate) async fn start(
     };
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
+        conversation: Mutex::new(session.map(|id| conversation::Conversation::new(id, req, &limits))),
         account: account.map(|a| a.name),
         run_id,
         secret,
@@ -1127,6 +1134,7 @@ pub(crate) async fn start(
     } else {
         limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
     };
+    let mut writer = None;
     let process = if interactive {
         match terminal::Session::spawn(command.as_std(), input, &dir, &handle.run_id, max_line, tool_ready) {
             Ok(session) => Process::Terminal(Box::new(session)),
@@ -1154,9 +1162,22 @@ pub(crate) async fn start(
         };
         // Written from its own task, so a long prompt cannot block reading the answer.
         let stdin_lease = image.clone();
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        if session.is_some() {
+            writer = Some(tx)
+        } else {
+            drop(tx)
+        }
         tokio::spawn(async move {
             let _lease = stdin_lease;
-            let _ = stdin.write_all(input.as_bytes()).await;
+            if stdin.write_all(input.as_bytes()).await.is_err() {
+                return;
+            }
+            while let Some(line) = rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
             let _ = stdin.shutdown().await;
         });
 
@@ -1171,6 +1192,8 @@ pub(crate) async fn start(
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
+        writer,
+        answer: String::new(),
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
@@ -1343,6 +1366,8 @@ impl Process {
 }
 
 struct Actor {
+    writer: Option<mpsc::Sender<String>>,
+    answer: String,
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
@@ -1434,7 +1459,6 @@ impl Actor {
     }
 
     async fn drive(&mut self) -> End {
-        let deadline = self.deadline;
         loop {
             let parked_until = self.parked_until;
             tokio::select! {
@@ -1456,7 +1480,16 @@ impl Actor {
                     }
                 },
                 Some(call) = self.mcp_rx.recv() => self.on_mcp(call),
-                Some(follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                Some(mut follow) = self.follow_rx.recv(), if parked_until.is_some() => {
+                    if let Some(input) = follow.input.take() {
+                        let Some(writer) = &self.writer else {return End::Internal};
+                        if writer.try_send(input).is_err() {return End::CliGone}
+                        self.rounds = 0;
+                        self.refused = false;
+                        self.no_answer = None;
+                        self.expected.clear();
+                        self.waiting.clear();
+                    }
                     self.on_follow(follow);
                     if let Some(end) = self.after_follow().await {
                         return end;
@@ -1471,7 +1504,7 @@ impl Actor {
                 }
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
-                _ = sleep_until(deadline) => return End::RunTimeout,
+                _ = sleep_until(self.deadline) => return End::RunTimeout,
                 _ = self.handle.abort.notified() => return End::Refused,
                 _ = self.handle.evict.notified() => return End::Evicted,
                 _ = self.shutdown.changed() => return End::Shutdown,
@@ -1484,6 +1517,13 @@ impl Actor {
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
+        if let (Some(_), Event::Text(t)) = (&self.writer, &event) {
+            if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
+                self.answer.push_str(t)
+            } else if let Some(c) = self.handle.conversation().as_mut() {
+                c.reusable = false
+            }
+        }
         let Some(sink) = self.sink.clone() else { return true };
         let stall = self.limits.followup_timeout;
         let outcome = tokio::select! {
@@ -1633,6 +1673,28 @@ impl Actor {
                     }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
+                if self.writer.is_some()
+                    && !self.refused
+                    && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
+                {
+                    if !self.flush_text().await {
+                        return Some(End::ClientGone);
+                    }
+                    {
+                        let mut guard = self.handle.conversation();
+                        let c = guard.as_mut().unwrap();
+                        c.assistant(std::mem::take(&mut self.answer), &[]);
+                        c.idle = true;
+                        *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
+                    }
+                    let usage = self.take_usage();
+                    if !self.deliver(usage, Event::Done(usage, finish)).await {
+                        return Some(End::ClientGone);
+                    }
+                    self.sink = None;
+                    self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
+                    return None;
+                }
                 return Some(match self.done(finish).await {
                     End::Cut => End::Finished,
                     other => other,
@@ -1838,6 +1900,9 @@ impl Actor {
             out.push(OutCall { id: gateway_id, name, arguments: call.arguments.unwrap_or_default() });
         }
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
+        if let Some(c) = self.handle.conversation().as_mut() {
+            c.assistant(std::mem::take(&mut self.answer), &out)
+        }
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
         let usage = if self.codex.is_some() {
@@ -2191,6 +2256,7 @@ mod tests {
         let (mcp_tx, _) = mpsc::channel(1);
         let (follow_tx, _) = mpsc::channel(1);
         Arc::new(RunHandle {
+            conversation: Mutex::new(None),
             account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
             secret: Secret::new("s".into()),
@@ -2385,6 +2451,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            conversation: Mutex::new(None),
             account: None,
             run_id: "r-theirs".into(),
             secret: Secret::new("s".into()),
@@ -2420,6 +2487,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                conversation: Mutex::new(None),
                 account: None,
                 run_id: id.into(),
                 secret: Secret::new("s".into()),

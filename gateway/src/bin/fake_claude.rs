@@ -53,6 +53,21 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     let mut prompt = String::new();
+    if std::fs::read_to_string(dir.join("script.json")).is_ok_and(|s| s.contains("\"persistent-test\"")) {
+        let pid = std::process::id();
+        let mut turns = vec![];
+        for line_in in std::io::stdin().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line_in) else { return ExitCode::FAILURE };
+            turns.push(v);
+            std::fs::write(
+                dir.join(format!("run-{pid}.json")),
+                json!({"pid":pid,"inputs":turns,"args":args}).to_string(),
+            )
+            .unwrap();
+            println!("{}", json!({"type":"result","is_error":false,"result":format!("{pid}:{}",turns.len())}));
+        }
+        return ExitCode::SUCCESS;
+    }
     if std::fs::read_to_string(dir.join("script.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())

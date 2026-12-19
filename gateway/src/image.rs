@@ -26,7 +26,7 @@ const FORMATS: [(&str, Sniff); 4] = [
 ];
 
 /// One checked image.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub struct Image {
     pub media_type: &'static str,
     /// Standard, padded base64, exactly as the client sent it.

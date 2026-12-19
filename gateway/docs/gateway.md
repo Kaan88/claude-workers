@@ -693,6 +693,22 @@ the default Claude credentials for that child only; other providers reject named
 Claude profiles. The response header identifies the selected account, including
 when the CLI reaches a 429. Selection and failover are client decisions.
 
+### Keeping a Claude process between turns
+
+On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the same
+`model-gateway-session` header each time (1–128 ASCII letters, digits, `.`, `_` or
+`-`; use a random ID per conversation). Keep sending the whole history. This selects
+Claude print mode with stream-json input and `--no-session-persistence` even if
+interactive mode is configured. No CLI session file is needed.
+
+When the normalized history matches the last completed exchange and one new user
+message follows, the gateway writes only that message to the same CLI. Changes
+to history, tools, model or generation settings start fresh. Tool replies still
+use the existing call IDs. Use the same key, route and account throughout. An idle
+process holds a run slot and can be evicted for capacity, cancelled, or expired
+by `followup-timeout`. After eviction the next request starts from the supplied
+history. Simultaneous new turns of a busy session receive 409.
+
 For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
 the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
