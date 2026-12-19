@@ -510,9 +510,6 @@ pub const LIVE_LIMITS: [&str; 16] = [
 /// Changes one limit (checked as on the command line). A lower `max-runs` takes its slots back
 /// as runs end (see `State::resize_slots`); a running run keeps the limits it started with.
 pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
-    if name == "claude-mode" && value == "cli" && state.config.credential.is_none() {
-        return Err("Set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY in the gateway environment and restart before enabling interactive Claude.".into());
-    }
     if !LIVE_LIMITS.contains(&name) {
         return Err(format!("{name} cannot be changed while running (live: {})", LIVE_LIMITS.join(", ")));
     }
@@ -955,6 +952,15 @@ mod tests {
         drop(runs);
         assert_eq!(state.slots.available_permits(), 4);
         assert_eq!(status(&state)["slots"], json!({"max": 4, "free": 4, "per_key_default": 2}));
+    }
+
+    #[tokio::test]
+    async fn live_claude_mode_accepts_cli_login() {
+        let mut config = crate::state::tests::config();
+        config.credential = None;
+        let state = crate::state::tests::state_with(config);
+        set_limit(&state, "claude-mode", "cli").unwrap();
+        assert_eq!(state.limits().claude_mode, crate::config::ClaudeMode::Cli);
     }
 
     /// Limits changed from several connections at once: no change is lost, and the slots and

@@ -1376,9 +1376,12 @@ results.
 
 Use **Desktop → Gateway → Mode & limits → Claude mode** or `--claude-mode json|cli`.
 The default `json` runs Claude in print mode. `cli` runs a new interactive
-terminal for each eligible text request. Set `CLAUDE_CODE_OAUTH_TOKEN` or
-`ANTHROPIC_API_KEY` in the gateway environment before enabling it. A normal
-Claude login alone is insufficient because each terminal uses a private profile.
+terminal for each eligible text request. Sign in with Claude Code as the gateway
+service user. The terminal keeps its temporary profile but points Claude's
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` at the original `CLAUDE_CONFIG_DIR` or
+`~/.claude` so Claude can read and refresh its login. This requires Claude Code
+support for that setting. `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`
+in the gateway environment takes precedence over the stored login.
 Desktop changes affect new runs; save to the gateway config to keep the choice
 after restarting. A command-line flag overrides the saved choice at startup.
 
