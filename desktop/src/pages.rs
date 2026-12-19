@@ -470,16 +470,18 @@ impl App {
             return y + 24.0;
         };
         let from = if u.live { "From the running gateway." } else { "From the usage file: no gateway answers." };
-        y += ui::para(p, x, y, w, from, 13.0, pal.muted) + 10.0;
+        let note = format!("{from} Reuse shows the share of input tokens read from cache.");
+        y += ui::para(p, x, y, w, &note, 13.0, pal.muted) + 10.0;
         let cols = [
             Col::new("", 1.7),
-            Col::num("Requests", 0.9),
+            Col::num("Reqs", 0.8),
             Col::num("Runs", 0.7),
             Col::num("Errors", 0.7),
             Col::num("Input", 1.0),
             Col::num("Output", 1.0),
-            Col::num("Cache read", 1.0),
-            Col::num("Cache made", 1.0),
+            Col::num("Cached", 1.0),
+            Col::num("Written", 1.0),
+            Col::num("Reuse", 0.9),
             Col::num("Time", 0.8),
         ];
         let row = |name: String, c: &model_gateway::panel::Counts, total: bool| -> Vec<Cell> {
@@ -493,6 +495,7 @@ impl App {
                 cell(count(c.output)),
                 cell(count(c.cache_read)),
                 cell(count(c.cache_creation)),
+                cell(model_gateway::usage::cache_reuse_text(c.input, c.cache_read, c.cache_creation)),
                 cell(duration(c.millis / 1000)),
             ]
         };

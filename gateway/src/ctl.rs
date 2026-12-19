@@ -910,13 +910,14 @@ pub fn usage_text(u: &Value) -> String {
     let line = |name: &str, c: &Value| {
         let n = |k: &str| c[k].as_u64().unwrap_or(0);
         format!(
-            "  {name:<24} {:>7} req {:>6} runs {:>5} err {:>10} in {:>9} out {:>10} cached {:>8}s\n",
+            "  {name:<24} {:>7} req {:>6} runs {:>5} err {:>10} in {:>9} out {:>10} cached {:>6} reuse {:>8}s\n",
             n("requests"),
             n("runs"),
             n("errors"),
             n("input"),
             n("output"),
             n("cache_read"),
+            crate::usage::cache_reuse_text(n("input"), n("cache_read"), n("cache_creation")),
             n("millis") / 1000
         )
     };

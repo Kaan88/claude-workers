@@ -476,15 +476,21 @@
     render() {
       const u = this.data;
       if (!u) return;
+      const reuse = (c) => {
+        const total = c.input + c.cache_read + c.cache_creation;
+        return total ? (Math.round(1000 * c.cache_read / total) / 10).toFixed(1) + "%" : "—";
+      };
       const row = (name, c, strong) =>
         h("tr", { class: strong ? "total" : null },
           h(strong ? "th" : "td", strong ? { scope: "row" } : {}, name),
           [c.requests, c.runs, c.errors, c.input, c.output, c.cache_read, c.cache_creation].map((n) => h("td", { class: "num" }, number(n))),
+          h("td", { class: "num" }, reuse(c)),
           h("td", { class: "num" }, duration(c.millis / 1000)));
-      const headers = [{ label: "" }, ...["Requests", "Runs", "Errors", "Input", "Output", "Cache read", "Cache made", "Time"].map((l) => ({ label: l, num: true }))];
+      const headers = [{ label: "" }, ...["Requests", "Runs", "Errors", "Input", "Output", "Cache read", "Cache made", "Reuse", "Time"].map((l) => ({ label: l, num: true }))];
       const rows = [row("total", u.total, true), ...u[this.group.value].map((r) => row(r.name, r))];
       fill(this.box,
         h("p", { class: "muted" }, u.live ? "From the running gateway." : "From the usage file: no gateway answers."),
+        h("p", { class: "muted" }, "Reuse shows the share of input tokens read from cache. A dash means no input tokens were reported."),
         table(headers, rows, "Nothing counted."));
     },
   };

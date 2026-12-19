@@ -15,6 +15,16 @@ use serde_json::{json, Value};
 
 use crate::stream::Usage;
 
+/// Percentage of reported input tokens served from cache, rounded to tenths.
+pub fn cache_reuse_percent(input: u64, read: u64, creation: u64) -> Option<f64> {
+    let total = input as u128 + read as u128 + creation as u128;
+    (total != 0).then(|| ((read as u128 * 1000 + total / 2) / total) as f64 / 10.0)
+}
+
+pub fn cache_reuse_text(input: u64, read: u64, creation: u64) -> String {
+    cache_reuse_percent(input, read, creation).map_or_else(|| "—".into(), |p| format!("{p:.1}%"))
+}
+
 /// One row's counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -51,6 +61,12 @@ impl Counts {
         json!({"requests": self.requests, "runs": self.runs, "errors": self.errors, "input": self.input,
             "output": self.output, "cache_read": self.cache_read, "cache_creation": self.cache_creation,
             "millis": self.millis})
+    }
+
+    fn summary_json(&self) -> Value {
+        let mut v = self.json();
+        v["cache_reuse_percent"] = json!(cache_reuse_percent(self.input, self.cache_read, self.cache_creation));
+        v
     }
 
     fn of(v: &Value) -> Counts {
@@ -190,7 +206,7 @@ impl History {
         let list = |m: &BTreeMap<String, Counts>| -> Vec<Value> {
             m.iter()
                 .map(|(k, c)| {
-                    let mut v = c.json();
+                    let mut v = c.summary_json();
                     v["name"] = json!(k);
                     v
                 })
@@ -198,7 +214,7 @@ impl History {
         };
         json!({
             "days": days,
-            "total": total.json(),
+            "total": total.summary_json(),
             "by_key": list(&by[0]),
             "by_model": list(&by[1]),
             "by_route": list(&by[2]),
@@ -288,6 +304,24 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn reuse_is_weighted_by_input_including_writes() {
+        assert_eq!(cache_reuse_text(2057, 58942, 0), "96.6%");
+        assert_eq!(cache_reuse_text(0, 0, 0), "—");
+        assert_eq!(cache_reuse_text(0, 0, 1), "0.0%");
+        assert_eq!(cache_reuse_text(u64::MAX, u64::MAX, u64::MAX), "33.3%");
+        let mut h = History::default();
+        let t = 1_795_000_000;
+        h.record(t, "a", "one", "chat", &Counts { cache_read: 3, ..Counts::default() });
+        h.record(t, "b", "two", "chat", &Counts { input: 5, cache_creation: 2, output: 99, ..Counts::default() });
+        let summary = h.summary(1, t);
+        assert_eq!(summary["total"]["cache_reuse_percent"], 30.0);
+        assert_eq!(summary["by_model"][0]["cache_reuse_percent"], 100.0);
+        assert_eq!(summary["by_route"][0]["cache_reuse_percent"], 30.0);
+        assert!(!h.to_json().to_string().contains("cache_reuse_percent"));
+        assert!(crate::ctl::usage_text(&summary).contains("30.0%"));
+    }
 
     #[test]
     fn records_by_day_hour_and_reads_back() {
