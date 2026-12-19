@@ -313,6 +313,7 @@ pub struct CallMap {
 
 /// What request handlers and the MCP endpoint know of a live run.
 pub struct RunHandle {
+    pub(crate) account: Option<String>,
     pub run_id: String,
     secret: Secret,
     pub model: String,
@@ -835,6 +836,7 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct StartOptions {
+    pub account: Option<crate::config::ClaudeAccount>,
     pub response_usage: bool,
     pub room_coming: bool,
     pub image: Option<Arc<image_work::Lease>>,
@@ -862,7 +864,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -1051,6 +1053,16 @@ pub(crate) async fn start(
                 })
                 .env_clear()
                 .envs(state.child_env.iter().cloned());
+            if let Some(account) = &account {
+                if !account.dir.is_dir() {
+                    return Err(StartError::Cli);
+                }
+                command
+                    .env_remove("ANTHROPIC_API_KEY")
+                    .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+                    .env("CLAUDE_CONFIG_DIR", &account.dir)
+                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &account.dir);
+            }
             // Every turn gets the gateway's budget, so thinking never cuts an answer short. A small
             // client limit is enforced on the answer's visible text instead (about four characters
             // a token); a large one is "as much as you need" and not enforced.
@@ -1091,6 +1103,7 @@ pub(crate) async fn start(
     };
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
+        account: account.map(|a| a.name),
         run_id,
         secret,
         model: req.model.clone(),
@@ -2181,6 +2194,7 @@ mod tests {
         let (mcp_tx, _) = mpsc::channel(1);
         let (follow_tx, _) = mpsc::channel(1);
         Arc::new(RunHandle {
+            account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
             secret: Secret::new("s".into()),
             model: model.into(),
@@ -2374,6 +2388,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            account: None,
             run_id: "r-theirs".into(),
             secret: Secret::new("s".into()),
             model: "haiku".into(),
@@ -2408,6 +2423,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                account: None,
                 run_id: id.into(),
                 secret: Secret::new("s".into()),
                 model: "haiku".into(),

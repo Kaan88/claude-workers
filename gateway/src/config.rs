@@ -257,6 +257,8 @@ OPTIONS
     --image-model <id>          default model for image generations [default: the first
                                 --codex-model]; must be one of the --codex-model ids
     --claude-catalog <on|off>   add Claude Code's resolved model IDs at startup (default off).
+    --claude-account <name:key-id,...=absolute-directory>
+                                extra Claude profile for listed named key IDs (repeatable)
                                 Explicit routes win. Keys still match exact IDs.
     --model <name>              also offer this model name (repeatable); the built-in names are
                                 default, haiku, sonnet, opus and fable
@@ -460,6 +462,36 @@ impl Default for Limits {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClaudeAccount {
+    pub name: String,
+    pub keys: Vec<String>,
+    pub dir: PathBuf,
+}
+
+impl ClaudeAccount {
+    fn parse(s: &str) -> Option<Self> {
+        let (acl, path) = s.split_once('=')?;
+        let (name, ids) = acl.split_once(':')?;
+        let dir = PathBuf::from(path);
+        if name == "default"
+            || !(1..=48).contains(&name.len())
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !dir.is_absolute()
+        {
+            return None;
+        }
+        let keys: Vec<_> = ids.split(',').map(str::to_owned).collect();
+        if keys.iter().any(|k| k.len() != 8 || !k.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return None;
+        }
+        Some(Self { name: name.to_owned(), keys, dir })
+    }
+    pub fn allows(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| self.keys.iter().any(|k| k == id))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub host: IpAddr,
     pub port: u16,
@@ -477,6 +509,7 @@ pub struct Config {
     pub key_from_env: bool,
     pub claude: PathBuf,
     pub claude_catalog: bool,
+    pub claude_accounts: Vec<ClaudeAccount>,
     pub model_limits: std::collections::HashMap<String, crate::openai::ModelLimits>,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
     pub codex: Option<PathBuf>,
@@ -780,6 +813,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
     let mut state_dir: Option<PathBuf> = None;
     let mut claude = PathBuf::from("claude");
     let mut claude_catalog = false;
+    let mut claude_accounts = Vec::<ClaudeAccount>::new();
     let mut codex: Option<PathBuf> = None;
     let mut agy: Option<PathBuf> = None;
     let mut models: Vec<String> = BUILTIN_MODELS.iter().map(|m| m.to_string()).collect();
@@ -841,6 +875,16 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
             }
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--claude" => claude = PathBuf::from(value("--claude")?),
+            "--claude-account" => {
+                let account = value("--claude-account")?
+                    .to_str()
+                    .and_then(ClaudeAccount::parse)
+                    .ok_or("--claude-account needs name:key-id,...=absolute-directory")?;
+                if claude_accounts.iter().any(|a| a.name == account.name || a.dir == account.dir) {
+                    return Err("duplicate Claude account or directory".into());
+                }
+                claude_accounts.push(account);
+            }
             "--claude-catalog" => {
                 claude_catalog = match value("--claude-catalog")?.to_str() {
                     Some("on") => true,
@@ -967,6 +1011,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         key_from_env,
         claude,
         claude_catalog,
+        claude_accounts,
         model_limits: Default::default(),
         codex,
         agy,
