@@ -595,7 +595,7 @@ fn limits_json(l: &Limits) -> Value {
         "thinking": l.thinking.as_str(),
         "claude-mode": l.claude_mode.as_str(),
         "followup-timeout": l.followup_timeout.as_secs(), "run-timeout": l.run_timeout.as_secs(),
-        "session-idle-timeout": l.session_idle_timeout.as_secs(),
+        "session-idle-timeout": l.claude_idle_timeout.as_secs(),
         "auth-failures": l.auth_failures, "lockout": l.lockout.as_secs(), "heartbeat": l.heartbeat.as_secs(),
     })
 }

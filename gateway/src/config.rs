@@ -390,7 +390,7 @@ pub struct Limits {
     pub thinking: ThinkingMode,
     pub claude_mode: ClaudeMode,
     pub followup_timeout: Duration,
-    pub session_idle_timeout: Duration,
+    pub claude_idle_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
     pub lockout: Duration,
@@ -457,7 +457,7 @@ impl Default for Limits {
             thinking: ThinkingMode::Request,
             claude_mode: ClaudeMode::Json,
             followup_timeout: Duration::from_secs(1800),
-            session_idle_timeout: Duration::from_secs(3540),
+            claude_idle_timeout: Duration::from_secs(3540),
             run_timeout: Duration::from_secs(10800),
             auth_failures: 5,
             lockout: Duration::from_secs(300),
@@ -1101,7 +1101,7 @@ pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), S
             }
         }
         "--followup-timeout" => limits.followup_timeout = secs(v, "--followup-timeout")?,
-        "--session-idle-timeout" => limits.session_idle_timeout = secs(v, "--session-idle-timeout")?,
+        "--session-idle-timeout" => limits.claude_idle_timeout = secs(v, "--session-idle-timeout")?,
         "--run-timeout" => limits.run_timeout = secs(v, "--run-timeout")?,
         "--auth-failures" => limits.auth_failures = bounded(v, "--auth-failures", 1_000_000)?,
         "--lockout" => limits.lockout = secs(v, "--lockout")?,
