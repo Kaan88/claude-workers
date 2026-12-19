@@ -5,21 +5,21 @@ use crate::openai::{CallIn, ChatRequest, Message};
 use sha2::{Digest, Sha256};
 
 type Hash = [u8; 32];
-fn append(previous: Hash, message: &Message) -> Hash {
+fn append(previous: Hash, message: &Message) -> Option<Hash> {
     let mut digest = Sha256::new();
     digest.update(previous);
-    digest.update(serde_json::to_vec(message).expect("messages contain only JSON data"));
-    digest.finalize().into()
+    digest.update(serde_json::to_vec(message).ok()?);
+    Some(digest.finalize().into())
 }
-fn history(messages: &[Message]) -> Hash {
-    messages.iter().fold([0; 32], append)
+fn history(messages: &[Message]) -> Option<Hash> {
+    messages.iter().try_fold([0; 32], append)
 }
 
 #[derive(Debug)]
 pub(super) struct Conversation {
     id: Hash,
     options: Hash,
-    history: Hash,
+    history: Option<Hash>,
     pub(super) idle: bool,
     pub(super) reusable: bool,
 }
@@ -39,7 +39,7 @@ impl Conversation {
             .iter()
             .map(|c| CallIn { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
             .collect();
-        self.history = append(self.history, &Message::Assistant { text, calls });
+        self.history = self.history.and_then(|h| append(h, &Message::Assistant { text, calls }));
     }
 }
 
@@ -59,7 +59,7 @@ impl RunHandle {
             // authorize reuse of the process for another user turn.
             c.reusable = false;
         } else {
-            c.history = req.messages[n..].iter().fold(c.history, append);
+            c.history = c.history.and_then(|h| req.messages[n..].iter().try_fold(h, append));
         }
     }
 }
@@ -106,10 +106,14 @@ impl Registry {
             if parked.take().is_none() {
                 return Next::Busy;
             }
-            if let Some((Message::User(user), earlier)) = req.messages.split_last() {
-                if h.tools == req.tools && options(req, limits) == c.options && history(earlier) == c.history {
+            if let Some((last @ Message::User(user), earlier)) = req.messages.split_last() {
+                if h.tools == req.tools
+                    && options(req, limits) == c.options
+                    && c.history.is_some()
+                    && history(earlier) == c.history
+                {
                     c.idle = false;
-                    c.history = append(c.history, req.messages.last().unwrap());
+                    c.history = c.history.and_then(|h| append(h, last));
                     let input = user.clone().not_a_command().stream_json_line();
                     return Next::Reuse(h.clone(), input);
                 }

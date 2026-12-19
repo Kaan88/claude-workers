@@ -4,18 +4,14 @@ use support::*;
 
 #[test]
 fn matching_history_reuses_only_the_new_input_and_edits_replace_the_cli() {
-    let g = Gateway::start(
-        json!({"persistent-test":true}),
-        &["--max-runs", "1", "--followup-timeout", "2"],
-        Some("test-key"),
-    );
+    let g = Gateway::start(json!({"persistent-test":true}), &["--max-runs", "1", "--followup-timeout", "2"], Some(KEY));
     let send = |messages: Value| {
         let body = json!({"model":"haiku","max_tokens":1000,"messages":messages});
         let r = request_with(
             g.addr,
             "POST",
             "/v1/messages",
-            "x-api-key: test-key\r\nmodel-gateway-session: test01\r\n",
+            &format!("x-api-key: {KEY}\r\nmodel-gateway-session: test01\r\n"),
             Some(&body.to_string()),
         );
         assert_eq!(r.status, 200, "{}", r.body);
@@ -37,9 +33,13 @@ fn matching_history_reuses_only_the_new_input_and_edits_replace_the_cli() {
 
 #[test]
 fn no_anonymous_reuse_or_ambiguous_session_id() {
-    for key in [None, Some("test-key")] {
+    for key in [None, Some(KEY)] {
         let g = Gateway::start(json!({}), &[], key);
-        let headers = if key.is_some() { "x-api-key: test-key\r\nmodel-gateway-session: duplicate\r\n" } else { "" };
+        let headers = if key.is_some() {
+            format!("x-api-key: {KEY}\r\nmodel-gateway-session: duplicate\r\n")
+        } else {
+            String::new()
+        };
         let r = request_with(
             g.addr,
             "POST",

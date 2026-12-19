@@ -1682,7 +1682,7 @@ impl Actor {
                     }
                     {
                         let mut guard = self.handle.conversation();
-                        let c = guard.as_mut().unwrap();
+                        let Some(c) = guard.as_mut() else { return Some(End::Internal) };
                         c.assistant(std::mem::take(&mut self.answer), &[]);
                         c.idle = true;
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
