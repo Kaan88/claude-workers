@@ -2385,6 +2385,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            account: None,
             run_id: "r-theirs".into(),
             secret: Secret::new("s".into()),
             model: "haiku".into(),
@@ -2419,6 +2420,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                account: None,
                 run_id: id.into(),
                 secret: Secret::new("s".into()),
                 model: "haiku".into(),
