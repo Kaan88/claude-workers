@@ -47,7 +47,8 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     let view = g.limits().unwrap();
     let get = |name: &str| view.limits.iter().find(|l| l.name == name).unwrap().clone();
     assert_eq!(view.config_file.as_deref(), Some(std::path::absolute(&conf).unwrap().to_str().unwrap()));
-    assert_eq!(view.limits.len(), 21);
+    assert_eq!(view.limits.len(), 22);
+    assert_eq!(get("codex-session-idle-timeout").value, "1800");
     assert_eq!(get("session-idle-timeout").value, "3540");
     assert!(get("session-idle-timeout").live);
     let ask = g.set_limit_planned("session-idle-timeout", "900", true, None).unwrap_err();

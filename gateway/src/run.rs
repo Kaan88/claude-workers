@@ -440,6 +440,7 @@ pub struct Registry {
 
 #[derive(Debug, Default)]
 struct Inner {
+    saved: std::collections::VecDeque<conversation::Saved>,
     session_starts: std::collections::HashSet<[u8; 32]>,
     runs: HashMap<String, Arc<RunHandle>>,
     calls: HashMap<String, Arc<RunHandle>>,
@@ -526,7 +527,15 @@ impl Registry {
         if running.saturating_add(starting) >= cap {
             return false;
         }
+        let keep = cap - running - starting - 1;
+        let mut removed = Vec::new();
+        while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
+            let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };
+            removed.push(inner.saved.remove(i));
+        }
         *inner.starting.entry(key_id.to_string()).or_default() += 1;
+        drop(inner);
+        drop(removed);
         true
     }
 
@@ -877,6 +886,15 @@ pub(crate) async fn start(
         return Err(StartError::Busy);
     }
     let limits = state.limits();
+    let backend = Backend::of(&state.config, &req.model);
+    let scope = session
+        .zip(key.as_ref())
+        .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
+    let mut saved = scope
+        .and_then(|s| state.registry.take_saved(s))
+        .filter(|s| backend == Backend::Codex && s.matches(req, &limits));
+    let mut codex_scope =
+        scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
     let mut made_room = room_coming;
     let place = match (&meta.key_id, key_cap) {
         (Some(id), Some(cap)) => {
@@ -931,11 +949,14 @@ pub(crate) async fn start(
         }
         system.push_str(&note);
     }
-    let backend = Backend::of(&state.config, &req.model);
     let effort = req.effort.as_deref().or(state.config.effort.as_deref());
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let private = dir.restrict().await;
+    if !private || prompt.images() > 0 {
+        saved = None;
+        codex_scope = None;
+    }
     let mut interactive = false;
     // Always in a private file: the system prompt is request content and must not show on the
     // CLI's command line, where other users of the machine could read it.
@@ -944,6 +965,7 @@ pub(crate) async fn start(
     } else {
         Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
+    let mut codex_work = None;
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
             // Codex takes images as files: each goes into the run's private directory, and only
@@ -984,15 +1006,37 @@ pub(crate) async fn start(
                 error
             })?;
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
-            let private_home =
-                (image.is_some() || (private && response_usage && endpoint.is_some())).then_some(()).and_then(|_| {
-                    let path = dir.cfg.join("codex");
-                    codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-                });
-            let session = codex::Session { work: &dir.work, private_home: private_home.as_deref() };
-            let args =
+            let private_home = if let Some(s) = &saved {
+                codex_work = Some(s.dir.work.clone());
+                Some(s.dir.cfg.join("codex"))
+            } else {
+                (image.is_some() || codex_scope.is_some() || (private && response_usage && endpoint.is_some()))
+                    .then_some(())
+                    .and_then(|_| {
+                        let path = dir.cfg.join("codex");
+                        codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+                    })
+            };
+            if private_home.is_none() {
+                codex_scope = None;
+            }
+            let session = codex::Session {
+                work: codex_work.as_ref().unwrap_or(&dir.work),
+                private_home: private_home.as_deref(),
+            };
+            let mut args =
                 codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
+            if codex_scope.is_some() {
+                codex::session_args(&mut args, saved.as_ref().map(|s| s.thread.as_str()))
+                    .ok_or(StartError::Internal)?;
+            }
+            let text = if saved.is_some() {
+                let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
+                user.clone().not_a_command().text()
+            } else {
+                text
+            };
             let mut command = tokio::process::Command::new(codex_path);
             command.args(args).env_clear().envs(state.codex_env.iter().cloned());
             if let Some(home) = &private_home {
@@ -1088,7 +1132,7 @@ pub(crate) async fn start(
         }
     };
     command
-        .current_dir(&dir.work)
+        .current_dir(codex_work.as_ref().unwrap_or(&dir.work))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1164,7 +1208,7 @@ pub(crate) async fn start(
         // Written from its own task, so a long prompt cannot block reading the answer.
         let stdin_lease = image.clone();
         let (tx, mut rx) = mpsc::channel::<String>(1);
-        if session.is_some() {
+        if session.is_some() && backend == Backend::Claude {
             writer = Some(tx)
         } else {
             drop(tx)
@@ -1200,7 +1244,7 @@ pub(crate) async fn start(
         handle: handle.clone(),
         process,
         dir: Some(dir),
-        _permit: Slot::new(state, permit),
+        permit: Some(Slot::new(state, permit)),
         mcp_rx,
         follow_rx,
         shutdown: state.shutdown.clone(),
@@ -1222,7 +1266,11 @@ pub(crate) async fn start(
         codex: (backend == Backend::Codex).then(codex::Translator::default),
         agy: (backend == Backend::Agy).then(agy::Translator::default),
         private_codex_home,
-        codex_usage: Default::default(),
+        codex_usage: saved.as_ref().map(|s| codex_rollout::Progress::resumed(s.offset, s.total)).unwrap_or_default(),
+        codex_scope,
+        saved,
+        codex_total: None,
+        pending_done: None,
         response_usage,
         image_work: image,
         gathered: Vec::new(),
@@ -1374,7 +1422,11 @@ struct Actor {
     handle: Arc<RunHandle>,
     process: Process,
     dir: Option<RunDir>,
-    _permit: Slot,
+    permit: Option<Slot>,
+    saved: Option<conversation::Saved>,
+    codex_scope: Option<[u8; 32]>,
+    codex_total: Option<Usage>,
+    pending_done: Option<Usage>,
     mcp_rx: mpsc::Receiver<McpCall>,
     follow_rx: mpsc::Receiver<FollowUp>,
     shutdown: watch::Receiver<bool>,
@@ -1520,7 +1572,7 @@ impl Actor {
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
-        if let (Some(_), Event::Text(t)) = (&self.writer, &event) {
+        if let (true, Event::Text(t)) = (self.writer.is_some() || self.codex_scope.is_some(), &event) {
             if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
                 self.answer.push_str(t)
             } else if let Some(c) = self.handle.conversation().as_mut() {
@@ -1633,6 +1685,9 @@ impl Actor {
                 // The turn's own figures replace what was known from its start.
                 let usage = usage.after(self.turn_start.take().as_ref());
                 self.turn_chars = 0;
+                if self.codex_scope.is_some() {
+                    self.codex_total = Some(usage);
+                }
                 self.usage.add(&self.codex_usage.remaining(usage));
                 self.refused = stop_reason == "refusal";
                 let calls = self.turn.take();
@@ -1676,6 +1731,15 @@ impl Actor {
                     }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
+                if self.codex_scope.is_some() && !self.refused && self.images.is_empty() {
+                    if !self.flush_text().await {
+                        return Some(End::ClientGone);
+                    }
+                    // Publish the answer only once the old CLI has closed its rollout
+                    // and an immediate next turn can safely claim the thread.
+                    self.pending_done = Some(self.take_usage());
+                    return Some(End::Finished);
+                }
                 if self.writer.is_some()
                     && !self.refused
                     && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
@@ -1931,6 +1995,9 @@ impl Actor {
     }
 
     async fn tool_usage(&mut self) -> Option<Usage> {
+        if !self.response_usage {
+            return None;
+        }
         let home = self.private_codex_home.clone()?;
         let thread = self.codex.as_ref()?.thread()?.to_owned();
         let mut progress = self.codex_usage;
@@ -2032,6 +2099,36 @@ impl Actor {
         }
     }
 
+    async fn save_thread(&mut self) -> Option<conversation::Saved> {
+        let scope = self.codex_scope?;
+        let thread = self.codex.as_ref()?.thread()?.to_owned();
+        let total = self.codex_total?;
+        let mut conversation = self.handle.conversation().clone()?;
+        if !conversation.reusable || self.saved.as_ref().is_some_and(|s| s.thread != thread) {
+            return None;
+        }
+        conversation.assistant(std::mem::take(&mut self.answer), &[]);
+        let home = self.private_codex_home.clone()?;
+        let start = self.saved.as_ref().map_or(0, |s| s.offset);
+        let id = thread.clone();
+        let offset = tokio::task::spawn_blocking(move || codex_rollout::checkpoint(&home, &id, start)).await.ok()??;
+        let dir = match self.saved.take() {
+            Some(s) => s.dir,
+            None => self.dir.take()?,
+        };
+        Some(conversation::Saved {
+            dir,
+            thread,
+            scope,
+            total,
+            offset,
+            conversation,
+            key_id: self.handle.meta.key_id.clone(),
+            tools: self.handle.tools.clone(),
+            expires: Instant::now() + self.limits.codex_session_idle_timeout,
+        })
+    }
+
     async fn finish(mut self, end: End) {
         // A send that gave up says why better than "the client went away".
         let end = match (end, self.emit_end) {
@@ -2043,7 +2140,9 @@ impl Actor {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
             end => end,
         };
-        self.state.registry.remove_run(&self.handle);
+        if self.pending_done.is_none() {
+            self.state.registry.remove_run(&self.handle);
+        }
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),
             End::Shutdown => Some(SHUTTING_DOWN),
@@ -2058,12 +2157,15 @@ impl Actor {
                 let _ = sink.try_send(Event::Error(message));
             }
         }
-        self.sink = None;
+        if self.pending_done.is_none() {
+            self.sink = None;
+        }
         // What the run used and no response carried (the client had gone, the run was ended).
         let unheard = self.take_usage();
         self.account(&unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
+        let mut clean_exit = false;
         match &mut self.process {
             Process::Terminal(session) => session.stop().await,
             Process::Pipe { child, pid, lines } => {
@@ -2101,8 +2203,32 @@ impl Actor {
                     }
                 }
                 let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(10), child.wait()).await;
+                clean_exit =
+                    matches!(timeout(Duration::from_secs(10), child.wait()).await,Ok(Ok(status)) if status.success());
             }
+        }
+        if let Some(usage) = self.pending_done.take() {
+            let saved = if clean_exit { self.save_thread().await } else { None };
+            let removed = {
+                let mut inner = self.state.registry.inner();
+                inner.runs.remove(&self.handle.run_id);
+                inner.calls.retain(|_, h| !Arc::ptr_eq(h, &self.handle));
+                let mut removed = Vec::new();
+                if let Some(saved) =
+                    saved.filter(|_| !*self.shutdown.borrow() && !self.handle.cancelled.load(Ordering::SeqCst))
+                {
+                    inner.saved.push_back(saved);
+                    while inner.saved.len() > self.limits.max_runs {
+                        removed.push(inner.saved.pop_front());
+                    }
+                }
+                removed
+            };
+            self.state.registry.changed.notify_waiters();
+            drop(removed);
+            drop(self.permit.take());
+            self.deliver(usage, Event::Done(usage, Finish::Stop)).await;
+            self.sink = None;
         }
         if let Some(dir) = self.dir.take() {
             dir.remove().await;
@@ -2114,7 +2240,8 @@ impl Actor {
         self.state.stats.run_ended(end.describe());
         let meta = &self.handle.meta;
         log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
-        // The slot is given back when `self` (with its permit) drops here.
+        // One-off runs return the slot here. Saved threads released it before
+        // publishing Done so a client can start the next turn immediately.
     }
 }
 

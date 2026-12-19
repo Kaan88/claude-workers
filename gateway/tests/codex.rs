@@ -229,6 +229,146 @@ fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
 }
 
 #[test]
+fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
+    let mut args = codex_args().to_vec();
+    args.extend(["--max-runs", "1", "--codex-session-idle-timeout", "8"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let send = |messages: Value, session: &str| {
+        let body = json!({"model":CODEX_MODEL,"messages":messages});
+        let resp = request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\n{session}"),
+            Some(&body.to_string()),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        resp.json()
+    };
+    let header = "model-gateway-session: codex-1\r\n";
+    let one = send(json!([user("Say hello")]), header);
+    let record = g.records().pop().unwrap();
+    let home = Path::new(record["codex_home"].as_str().unwrap());
+    assert_ne!(home, g.dir);
+    let assistant = json!({"role":"assistant","content":one["choices"][0]["message"]["content"]});
+    let history = json!([user("Say hello"), assistant, user("Say two things")]);
+    // With the only slot available, an unrelated one-off run remains ephemeral.
+    send(history.clone(), "");
+    // A one-off response can arrive before its process has returned the slot.
+    g.assert_no_cli_left();
+    let two = send(history, header);
+    assert_eq!(two["usage"], one["usage"]);
+    let records = g.records();
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().any(|r| args_of(r).contains(&"--ephemeral".into())));
+    let resumed = records.iter().find(|r| args_of(r).contains(&"resume".into())).expect("resumed process");
+    assert_eq!(resumed["codex_home"], record["codex_home"]);
+    assert_eq!(resumed["thread"], record["thread"]);
+    assert_eq!(resumed["prompt"], "Say two things");
+    assert_eq!(resumed["cwd_is_work"], true);
+    assert_eq!(resumed["catalog"], record["catalog"]);
+    let args = args_of(resumed);
+    for flag in ["--ignore-user-config", "--ignore-rules", "sandbox_mode=\"read-only\"", "approval_policy=\"never\""] {
+        assert!(args.iter().any(|a| a == flag));
+    }
+    send(json!([user("edited"), assistant, user("Say hello")]), header);
+    assert!(!home.exists());
+    let records = g.records();
+    assert_eq!(records.iter().filter(|r| args_of(r).contains(&"resume".into())).count(), 1);
+    let last = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("edited")).unwrap();
+    let home = Path::new(last["codex_home"].as_str().unwrap());
+    assert!(home.exists());
+    wait_for("idle thread removed", || !home.exists());
+}
+
+#[test]
+fn named_keys_never_share_a_thread_and_a_new_session_evicts_only_its_own_keys_history() {
+    use model_gateway::keys::{KeyFile, KeyOptions};
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let options = || KeyOptions { max_runs: Some(1), ..Default::default() };
+    let (a, _) = keys.generate("one", options()).unwrap();
+    let (b, _) = keys.generate("two", options()).unwrap();
+    keys.save(&path).unwrap();
+    let mut args = codex_args().to_vec();
+    args.extend(["--keys", path.to_str().unwrap(), "--max-runs", "3"]);
+    let mut scenarios = plain();
+    scenarios
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"when":"compact","steps":[{"rollout":[{"type":"compacted"}]},{"text":"ok"}]}));
+    let g = Gateway::start(script(scenarios), &args, None);
+    let send = |key: &str, id: &str, messages: Value| {
+        let body = json!({"model":CODEX_MODEL,"messages":messages});
+        let resp = request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {key}\r\nmodel-gateway-session: {id}\r\n"),
+            Some(&body.to_string()),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        resp.json()
+    };
+    let one = send(a.expose(), "same", json!([user("Say hello")]));
+    let first = g.records().pop().unwrap();
+    let home = Path::new(first["codex_home"].as_str().unwrap());
+    let history = json!([user("Say hello"), one["choices"][0]["message"], user("Say two things")]);
+    send(b.expose(), "same", history);
+    let other = g.records().into_iter().find(|r| r["pid"] != first["pid"]).unwrap();
+    let second = Path::new(other["codex_home"].as_str().unwrap());
+    assert_ne!(home, second);
+    assert!(home.exists() && second.exists());
+    assert!(!args_of(&other).contains(&"resume".into()));
+    send(a.expose(), "new", json!([user("compact")]));
+    assert!(!home.exists() && second.exists());
+    send(b.expose(), "new", json!([user("compact")]));
+    assert!(!second.exists());
+    g.assert_no_cli_left();
+    for record in g.records() {
+        assert!(!Path::new(record["codex_home"].as_str().unwrap()).exists());
+    }
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resumed_turn_uses_only_new_rollout_records_and_reconciles_tool_usage() {
+    let steps = json!([{"when":"Say hello","steps":[{"text":"Hello"}]},
+        {"when":"lookup","steps":[{"rollout":[{"type":"token_usage_record","payload":{"thread_id":"$thread","turn_token_usage":{"input_tokens":1500,"cached_input_tokens":1490,"output_tokens":4}}}]},
+            {"tools":[{"name":"search_mail","input":{}}]},{"echo":true}]}]);
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-session-idle-timeout", "2"]);
+    let g = Gateway::start(script(steps), &args, Some(KEY));
+    let send = |body: Value| {
+        request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!(
+                "Authorization: Bearer {KEY}\r\nmodel-gateway-session: tool-turns\r\nmodel-gateway-usage: response\r\n"
+            ),
+            Some(&body.to_string()),
+        )
+        .json()
+    };
+    let one = send(json!({"model":CODEX_MODEL,"tools":tools(),"messages":[user("Say hello")]}));
+    assert_eq!(one["choices"][0]["message"]["content"], "Hello");
+    let messages = vec![user("Say hello"), json!({"role":"assistant","content":"Hello"}), user("lookup")];
+    let first = send(json!({"model":CODEX_MODEL,"tools":tools(),"messages":messages}));
+    assert_eq!(first["usage"]["prompt_tokens"], 1500, "{first}");
+    let last = send(for_codex(follow_up(&messages, &calls_of_whole(&first), &[(0, "found")], false)));
+    assert_eq!(last["usage"]["prompt_tokens"], 1920, "{last}");
+    assert_eq!(last["usage"]["completion_tokens"], 5);
+    let records = g.records();
+    let r = records.iter().find(|r| args_of(r).contains(&"resume".into())).unwrap();
+    assert_ne!(records[0]["mcp_url"], records[1]["mcp_url"]);
+    assert_ne!(records[0]["mcp_secret"], records[1]["mcp_secret"]);
+    wait_for("cleanup", || !Path::new(r["codex_home"].as_str().unwrap()).exists());
+}
+
+#[test]
 fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
     let gateway = codex_gateway(plain(), &["--effort", "low"]);
     let ids: Vec<String> = gateway.request("GET", "/v1/models", None, None).json()["data"]

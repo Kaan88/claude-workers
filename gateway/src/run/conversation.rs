@@ -15,7 +15,7 @@ fn history(messages: &[Message]) -> Option<Hash> {
     messages.iter().try_fold([0; 32], append)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Hash,
     options: Hash,
@@ -94,13 +94,7 @@ impl Drop for Starting<'_> {
 }
 
 impl Registry {
-    pub(crate) fn reserve_session(
-        &self,
-        id: Hash,
-        key: &Secret,
-        account: Option<&str>,
-        meta: &RunMeta,
-    ) -> Option<Starting<'_>> {
+    pub(super) fn scope(id: Hash, key: &Secret, account: Option<&str>, meta: &RunMeta) -> Hash {
         let mut hash = Sha256::new();
         hash.update(id);
         hash.update(Sha256::digest(key.expose().as_bytes()));
@@ -108,7 +102,16 @@ impl Registry {
         hash.update(meta.route);
         hash.update([0]);
         hash.update(account.unwrap_or_default());
-        let scope = hash.finalize().into();
+        hash.finalize().into()
+    }
+    pub(crate) fn reserve_session(
+        &self,
+        id: Hash,
+        key: &Secret,
+        account: Option<&str>,
+        meta: &RunMeta,
+    ) -> Option<Starting<'_>> {
+        let scope = Self::scope(id, key, account, meta);
         self.inner().session_starts.insert(scope).then(|| Starting(self, scope))
     }
 
@@ -163,6 +166,62 @@ impl Registry {
             return Next::New(true);
         }
         Next::New(false)
+    }
+}
+
+/// Only a completed, private Codex thread can cross a process boundary.
+/// No CLI, tool endpoint or bearer credential is kept in the registry.
+pub(super) struct Saved {
+    pub(super) dir: RunDir,
+    pub(super) thread: String,
+    pub(super) offset: u64,
+    pub(super) total: Usage,
+    pub(super) scope: Hash,
+    pub(super) key_id: Option<String>,
+    pub(super) expires: Instant,
+    pub(super) conversation: Conversation,
+    pub(super) tools: Vec<openai::ToolDef>,
+}
+
+impl fmt::Debug for Saved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Saved Codex thread")
+    }
+}
+
+impl Saved {
+    pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
+        let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
+        self.expires > Instant::now()
+            && self.tools == req.tools
+            && self.conversation.options == options(req, limits)
+            && self.conversation.history.is_some()
+            && self.conversation.history == history(earlier)
+            && req.images() == 0
+            && !user.text().trim().is_empty()
+            && req.assistant_prefill.is_none()
+            && codex_rollout::intact(&self.dir.cfg.join("codex"), &self.thread, self.offset)
+    }
+}
+
+impl Registry {
+    pub(super) fn take_saved(&self, scope: Hash) -> Option<Saved> {
+        let mut inner = self.inner();
+        let index = inner.saved.iter().position(|s| s.scope == scope)?;
+        inner.saved.remove(index)
+    }
+
+    pub(crate) async fn expire_saved(&self, all: bool) {
+        loop {
+            let removed = {
+                let mut inner = self.inner();
+                let Some(i) = inner.saved.iter().position(|s| all || s.expires <= Instant::now()) else { return };
+                inner.saved.remove(i)
+            };
+            if let Some(saved) = removed {
+                saved.dir.remove().await;
+            }
+        }
     }
 }
 
