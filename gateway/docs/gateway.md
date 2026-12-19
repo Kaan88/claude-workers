@@ -1217,14 +1217,15 @@ the client note. What differs:
   cache writes are not known.
 - **Per-response usage:** send `model-gateway-usage: response` when starting a Codex
   tool run. For streaming Chat Completions also request `stream_options.include_usage`.
-  The gateway reads the change in cumulative `token_count` counters from the private
-  rollout at each tool boundary. Duplicate events contribute nothing. The last response
+  The gateway reads cumulative `token_usage_record.turn_token_usage` from the private
+  rollout at each tool boundary. Codex 0.177.4 writes this record before tools return.
+  Older `token_count` events are a fallback. Duplicate totals contribute nothing. The last response
   carries the remainder of `turn.completed`; sum the responses for the whole turn.
   If the private home is unavailable, or counts are late or absent, a tool response
-  can still report zero. Chat Completions marks those tool responses `usage.provisional: true`
-  even when some counts are available. In a Codex 0.177.4 test with a local model stub,
-  the first count appeared only after the first tool returned. Allow headroom for the
-  outstanding model call. Late counts appear in a later response. This mode temporarily
+  can still report zero. From the first missing or fallback-only reading onward,
+  Chat Completions marks tool responses `usage.provisional: true` because a later
+  increment may cover several responses. Allow headroom for outstanding calls.
+  Late counts appear in a later response. This mode temporarily
   stores conversation content in the run directory and removes it during cleanup.
 - **Images in the request** are written as files into the run's private directory and given to
   Codex with `-i <file>` (the paths are the only thing of them on the command line). Codex takes

@@ -15,12 +15,14 @@ const DATE_PARTS: [usize; 3] = [4, 2, 2];
 const MAX_ENTRIES: usize = 32;
 const MAX_CALLS: usize = 16;
 
-/// Cumulative counters suppress duplicate token_count notifications. Only a complete
+/// Cumulative counters suppress duplicates across both rollout formats. Only a complete
 /// line advances the cursor; a writer can still be finishing the last record.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Progress {
     offset: u64,
     reported: Usage,
+    // A late record after a missed boundary may cover multiple responses.
+    missed: bool,
 }
 
 impl Progress {
@@ -47,6 +49,7 @@ impl Progress {
         let mut reader = BufReader::new(file.take(MAX_SCAN.saturating_sub(self.offset)));
         let mut line = Vec::new();
         let mut total = self.reported;
+        let mut early = false;
         loop {
             line.clear();
             let mut n = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut line).ok()?;
@@ -63,15 +66,21 @@ impl Progress {
                 break;
             }
             self.offset += n as u64;
-            if n as u64 > MAX_LINE || !line.windows(11).any(|w| w == b"token_count") {
+            if n as u64 > MAX_LINE || !line.windows(6).any(|w| w == b"token_") {
                 continue;
             }
             let Ok(row) = serde_json::from_slice::<Value>(&line) else { continue };
             let p = &row["payload"];
-            if row["type"] != "event_msg" || p["type"] != "token_count" {
+            // Codex records provider usage at response completion, before waiting
+            // for tools. The legacy notification may arrive only after they return.
+            let record = row["type"] == "token_usage_record";
+            let v = if record && p["thread_id"] == thread {
+                &p["turn_token_usage"]
+            } else if row["type"] == "event_msg" && p["type"] == "token_count" {
+                &p["info"]["total_token_usage"]
+            } else {
                 continue;
-            }
-            let v = &p["info"]["total_token_usage"];
+            };
             let next = crate::codex::counts(v);
             if v["input_tokens"].as_u64().is_some_and(|n| n >= next.cache_read)
                 && v["output_tokens"].is_u64()
@@ -82,12 +91,22 @@ impl Progress {
                 && next.thinking >= total.thinking
                 && next.cache_creation >= total.cache_creation
             {
+                early = record || (early && next == total);
                 total = next;
             }
         }
-        let delta = self.remaining(total);
+        let mut delta = self.remaining(total);
         self.reported = total;
-        (delta != Usage::default()).then_some(delta)
+        if delta == Usage::default() {
+            return None;
+        }
+        self.missed |= !early;
+        delta.provisional = self.missed;
+        Some(delta)
+    }
+
+    pub fn mark_missed(&mut self) {
+        self.missed = true;
     }
 }
 

@@ -144,6 +144,49 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
 }
 
 #[test]
+fn early_turn_records_reach_each_tool_before_results_and_late_events_do_not_double_count() {
+    let totals =
+        |input, cached, output| json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":output});
+    let record = |thread, usage: Value| {
+        json!({"type":"token_usage_record","payload":{
+        "thread_id":thread,"turn_token_usage":usage,"usage":totals(1500,1490,4)}})
+    };
+    let one = totals(1500, 1490, 4);
+    let two = totals(3000, 2980, 8);
+    let gateway = codex_gateway(
+        json!([{"when":"lookup","steps":[
+            {"rollout":[record("$thread",one.clone()),record("other",totals(3300,3200,9))]},
+            {"tools":[{"name":"search_mail","input":{}}]},
+            {"rollout":[{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":one}}},
+                record("$thread",two.clone()),record("$thread",two)]},
+            {"tools":[{"name":"list_folders","input":{}}]},{"echo":true}
+        ]}]),
+        &[],
+    );
+    let first = vec![user("lookup")];
+    let body = json!({"model":CODEX_MODEL,"messages":first,"tools":tools()});
+    let mut response = request_with(
+        gateway.addr,
+        "POST",
+        "/v1/chat/completions",
+        "model-gateway-usage: response\r\n",
+        Some(&body.to_string()),
+    )
+    .json();
+    for answer in ["found", "ok"] {
+        let usage = &response["usage"];
+        assert_eq!(usage["prompt_tokens"], 1500, "{response}");
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1490);
+        assert_eq!(usage["completion_tokens"], 4);
+        assert!(usage.get("provisional").is_none());
+        let follow = follow_up(&first, &calls_of_whole(&response), &[(0, answer)], false);
+        response = gateway.chat(None, &for_codex(follow)).json();
+    }
+    assert_eq!(response["usage"]["prompt_tokens"], 420);
+    assert_eq!(response["usage"]["completion_tokens"], 1);
+}
+
+#[test]
 fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
     let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1490,"output_tokens":4,"reasoning_output_tokens":2}}}});
     let gateway = codex_gateway(
