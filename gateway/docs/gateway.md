@@ -706,7 +706,10 @@ message follows, the gateway writes only that message to the same CLI. Changes
 to history, tools, model or generation settings start fresh. Tool replies still
 use the existing call IDs. Use the same key, route and account throughout. An idle
 process holds a run slot and can be evicted for capacity, cancelled, or expired
-by `followup-timeout`. Each new user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
+by `--session-idle-timeout` (3540 seconds for Claude, just under one hour). This
+controls local retention; the provider decides whether a prompt is still cached.
+Tool results, stalled streams and MCP still use `--followup-timeout`. Each new
+user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
 history. Simultaneous new turns of a busy session receive 409.
 
 For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
@@ -1807,7 +1810,7 @@ Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
-`--followup-timeout`,
+`--followup-timeout`, `--session-idle-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -2232,7 +2235,7 @@ Limits that can change while the gateway runs apply to new runs:
   `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
-- `followup-timeout`, `run-timeout`, `heartbeat`;
+- `followup-timeout`, `session-idle-timeout`, `run-timeout`, `heartbeat`;
 - `client-note` (`on` or `off`);
 - `thinking` (`request` or `always`).
 
