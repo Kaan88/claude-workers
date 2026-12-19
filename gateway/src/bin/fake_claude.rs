@@ -53,6 +53,31 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     let mut prompt = String::new();
+    if std::fs::read_to_string(dir.join("script.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|script| script["catalog"] == true)
+    {
+        let mut model = String::new();
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let reply = match v["request"]["subtype"].as_str() {
+                Some("initialize") => {
+                    json!({"models":[{"value":"sonnet","resolvedModel":"claude-sonnet-test","maxOutputTokens":64000},{"value":"haiku","resolvedModel":"claude-haiku-test"}]})
+                }
+                Some("set_model") => {
+                    model = v["request"]["model"].as_str().unwrap().to_owned();
+                    json!({})
+                }
+                _ => json!({"model":"claude-sonnet-test","maxTokens":if model.ends_with("[1m]"){1000000}else{200000}}),
+            };
+            println!(
+                "{}",
+                json!({"type":"control_response","response":{"request_id":v["request_id"],"subtype":"success","response":reply}})
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
     if std::io::stdin().read_to_string(&mut prompt).is_err() {
         return ExitCode::from(4);
     }

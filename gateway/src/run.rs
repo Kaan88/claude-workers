@@ -161,6 +161,7 @@ pub const CANCELLED: &str = "the run was cancelled by the operator";
 pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
 /// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
 pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
+const CODEX_LIMIT: &str = "the gateway's Codex login has reached its usage limit";
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the gateway, not a limit the answer ran into.
@@ -231,7 +232,7 @@ pub fn failure(message: &str) -> Failure {
         PROMPT_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
-        UPSTREAM_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
+        UPSTREAM_LIMIT | CODEX_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
         _ => of(502, "api_error", "server_error", "server_error", None),
     }
@@ -790,7 +791,7 @@ fn write_private_at(path: &std::path::Path, contents: &[u8]) -> std::io::Result<
 /// models` prints, asked with the run's own environment in its empty directory, then locked.
 /// Asked anew for each run, so a catalog Codex updated is never missed. Err: why there is none,
 /// with [`StartError::Cli`] when Codex could not be started at all (as its run would not be).
-async fn codex_catalog(
+pub(crate) async fn codex_catalog(
     codex_path: &std::path::Path,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     work: &std::path::Path,
@@ -834,6 +835,7 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct StartOptions {
+    pub response_usage: bool,
     pub room_coming: bool,
     pub image: Option<Arc<image_work::Lease>>,
 }
@@ -860,7 +862,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image }: StartOptions,
+    StartOptions { room_coming, image, response_usage }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -973,10 +975,11 @@ pub(crate) async fn start(
                 error
             })?;
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
-            let private_home = image.as_ref().and_then(|_| {
-                let path = dir.cfg.join("codex");
-                codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-            });
+            let private_home =
+                (image.is_some() || (private && response_usage && endpoint.is_some())).then_some(()).and_then(|_| {
+                    let path = dir.cfg.join("codex");
+                    codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+                });
             let session = codex::Session { work: &dir.work, private_home: private_home.as_deref() };
             let args =
                 codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
@@ -1182,6 +1185,8 @@ pub(crate) async fn start(
         codex: (backend == Backend::Codex).then(codex::Translator::default),
         agy: (backend == Backend::Agy).then(agy::Translator::default),
         private_codex_home,
+        codex_usage: Default::default(),
+        response_usage,
         image_work: image,
         gathered: Vec::new(),
         gather_until: None,
@@ -1380,6 +1385,8 @@ struct Actor {
     /// A run of the Antigravity CLI (`agy`): the reader of its output.
     agy: Option<agy::Translator>,
     private_codex_home: Option<std::path::PathBuf>,
+    codex_usage: codex_rollout::Progress,
+    response_usage: bool,
     /// Covers generated data and any blocking work even if the response goes away.
     image_work: Option<Arc<image_work::Lease>>,
     /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
@@ -1570,7 +1577,7 @@ impl Actor {
                 // The turn's own figures replace what was known from its start.
                 let usage = usage.after(self.turn_start.take().as_ref());
                 self.turn_chars = 0;
-                self.usage.add(&usage);
+                self.usage.add(&self.codex_usage.remaining(usage));
                 self.refused = stop_reason == "refusal";
                 let calls = self.turn.take();
                 if stop_reason == "tool_use" {
@@ -1590,6 +1597,7 @@ impl Actor {
                     let too_long = text.as_deref().is_some_and(stream::too_long);
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
+                        Some(stream::Refused::RateLimit) if self.codex.is_some() => CODEX_LIMIT,
                         Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
                         Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => IMAGE_CONTENT_POLICY,
                         None if too_long => PROMPT_TOO_LONG,
@@ -1819,9 +1827,16 @@ impl Actor {
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
-        // Codex and agy name a turn's usage once, at its end: a response that ends with tool calls
-        // has none, and the turn's last response carries all of it.
-        let usage = if self.codex.is_some() || self.agy.is_some() { Usage::default() } else { self.take_usage() };
+        let usage = if self.codex.is_some() {
+            self.tool_usage().await.unwrap_or_else(|| {
+                self.codex_usage.mark_missed();
+                Usage { provisional: self.response_usage, ..Usage::default() }
+            })
+        } else if self.agy.is_some() {
+            Usage::default()
+        } else {
+            self.take_usage()
+        };
         self.turn_chars = 0;
         let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
         self.sink = None;
@@ -1830,6 +1845,21 @@ impl Actor {
         }
         self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
         None
+    }
+
+    async fn tool_usage(&mut self) -> Option<Usage> {
+        let home = self.private_codex_home.clone()?;
+        let thread = self.codex.as_ref()?.thread()?.to_owned();
+        let mut progress = self.codex_usage;
+        // The rollout writer may trail the MCP request. Never hold a tool waiting
+        // indefinitely for telemetry (a parallel call may have no new counts).
+        let read = tokio::task::spawn_blocking(move || {
+            let usage = progress.advance(&home, &thread);
+            (progress, usage)
+        });
+        let (progress, usage) = timeout(Duration::from_millis(200), read).await.ok()?.ok()?;
+        self.codex_usage = progress;
+        usage
     }
 
     fn on_mcp(&mut self, call: McpCall) {

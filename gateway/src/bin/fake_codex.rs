@@ -298,8 +298,12 @@ fn write_rollout(home: &Path, thread: &str, records: &[Value]) -> PathBuf {
     let directory = home.join("sessions/2026/12/05");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join(format!("rollout-2026-12-05T13-37-00-{thread}.jsonl"));
-    let mut file = std::fs::File::create(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
     for record in records {
+        let mut record = record.clone();
+        if record["type"] == "token_usage_record" && record["payload"]["thread_id"] == "$thread" {
+            record["payload"]["thread_id"] = json!(thread);
+        }
         writeln!(file, "{record}").unwrap();
     }
     path
@@ -315,7 +319,7 @@ fn catalog(home: &Path) -> ExitCode {
     }
     let text = std::fs::read_to_string(home.join("catalog.json")).unwrap_or_else(|_| {
         json!({"models": [
-            {"slug": "gpt-6.2-sol", "context_window": 500000, "multi_agent_version": "v2",
+            {"slug": "gpt-6.2-sol", "context_window": 500000, "effective_context_window_percent":95, "multi_agent_version": "v2",
                 "apply_patch_tool_type": "freeform"},
             {"slug": "gpt-6-luna", "context_window": 272000, "multi_agent_version": "v2",
                 "apply_patch_tool_type": "freeform"},
