@@ -205,6 +205,19 @@ impl Saved {
 }
 
 impl Registry {
+    pub(super) fn trim_saved(&self, key_id: &str, cap: usize) {
+        let mut inner = self.inner();
+        let active = inner.runs.values().filter(|r| r.meta.key_id.as_deref() == Some(key_id)).count();
+        let keep = cap.saturating_sub(active);
+        let mut removed = Vec::new();
+        while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
+            let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };
+            removed.push(inner.saved.remove(i));
+        }
+        drop(inner);
+        drop(removed);
+    }
+
     pub(super) fn take_saved(&self, scope: Hash) -> Option<Saved> {
         let mut inner = self.inner();
         let index = inner.saved.iter().position(|s| s.scope == scope)?;

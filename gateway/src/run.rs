@@ -527,15 +527,7 @@ impl Registry {
         if running.saturating_add(starting) >= cap {
             return false;
         }
-        let keep = cap - running - starting - 1;
-        let mut removed = Vec::new();
-        while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
-            let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };
-            removed.push(inner.saved.remove(i));
-        }
         *inner.starting.entry(key_id.to_string()).or_default() += 1;
-        drop(inner);
-        drop(removed);
         true
     }
 
@@ -890,9 +882,6 @@ pub(crate) async fn start(
     let scope = session
         .zip(key.as_ref())
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
-    let mut saved = scope
-        .and_then(|s| state.registry.take_saved(s))
-        .filter(|s| backend == Backend::Codex && s.matches(req, &limits));
     let mut codex_scope =
         scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
     let mut made_room = room_coming;
@@ -934,6 +923,11 @@ pub(crate) async fn start(
         }
         Err(_) => return Err(StartError::Busy),
     };
+    // A rejected request must leave idle threads available for retry. Only
+    // claim or evict after both the key and the global slot are secured.
+    let mut saved = scope
+        .and_then(|s| state.registry.take_saved(s))
+        .filter(|s| backend == Backend::Codex && s.matches(req, &limits));
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
@@ -1173,6 +1167,9 @@ pub(crate) async fn start(
         started: Instant::now(),
     });
     state.registry.insert_run(&handle, place);
+    if let (Some(id), Some(cap)) = (&handle.meta.key_id, key_cap) {
+        state.registry.trim_saved(id, cap.max(1));
+    }
 
     let max_line = if image.is_some() {
         image_work::MAX_CLI_LINE
@@ -1759,7 +1756,7 @@ impl Actor {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
-                    let idle_until = Instant::now() + self.limits.session_idle_timeout;
+                    let idle_until = Instant::now() + self.limits.claude_idle_timeout;
                     self.parked_until = Some(idle_until);
                     self.deadline = idle_until + Duration::from_secs(1);
                     return None;
@@ -2125,7 +2122,7 @@ impl Actor {
             conversation,
             key_id: self.handle.meta.key_id.clone(),
             tools: self.handle.tools.clone(),
-            expires: Instant::now() + self.limits.codex_session_idle_timeout,
+            expires: Instant::now() + self.limits.codex_idle_timeout,
         })
     }
 

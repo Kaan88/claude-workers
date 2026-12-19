@@ -232,7 +232,9 @@ fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
 fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     let mut args = codex_args().to_vec();
     args.extend(["--max-runs", "1", "--codex-session-idle-timeout", "8"]);
-    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let mut scenarios = plain();
+    scenarios.as_array_mut().unwrap().push(json!({"when":"hold slot","steps":[{"sleep_ms":1500},{"text":"done"}]}));
+    let g = Gateway::start(script(scenarios), &args, Some(KEY));
     let send = |messages: Value, session: &str| {
         let body = json!({"model":CODEX_MODEL,"messages":messages});
         let resp = request_with(
@@ -252,8 +254,22 @@ fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     assert_ne!(home, g.dir);
     let assistant = json!({"role":"assistant","content":one["choices"][0]["message"]["content"]});
     let history = json!([user("Say hello"), assistant, user("Say two things")]);
-    // With the only slot available, an unrelated one-off run remains ephemeral.
-    send(history.clone(), "");
+    // A 429 while an unrelated one-off holds the only slot must preserve
+    // the thread for the client's retry.
+    std::thread::scope(|scope| {
+        scope.spawn(|| send(json!([user("hold slot")]), ""));
+        assert_eq!(g.wait_records(2).len(), 2);
+        let body = json!({"model":CODEX_MODEL,"messages":history});
+        let busy = request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\n{header}"),
+            Some(&body.to_string()),
+        );
+        assert_eq!(busy.status, 429, "{}", busy.body);
+        assert!(home.exists());
+    });
     // A one-off response can arrive before its process has returned the slot.
     g.assert_no_cli_left();
     let two = send(history, header);
