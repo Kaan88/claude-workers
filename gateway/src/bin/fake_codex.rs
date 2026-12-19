@@ -315,7 +315,7 @@ fn catalog(home: &Path) -> ExitCode {
     }
     let text = std::fs::read_to_string(home.join("catalog.json")).unwrap_or_else(|_| {
         json!({"models": [
-            {"slug": "gpt-6.2-sol", "context_window": 500000, "multi_agent_version": "v2",
+            {"slug": "gpt-6.2-sol", "context_window": 500000, "effective_context_window_percent":95, "multi_agent_version": "v2",
                 "apply_patch_tool_type": "freeform"},
             {"slug": "gpt-6-luna", "context_window": 272000, "multi_agent_version": "v2",
                 "apply_patch_tool_type": "freeform"},

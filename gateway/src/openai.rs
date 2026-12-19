@@ -1479,14 +1479,18 @@ impl Chunks {
 /// thinking, which the answer does not show, is the completion's `reasoning_tokens`.
 pub fn usage_json(u: &Usage) -> Value {
     let prompt = u.prompt();
-    json!({
+    let mut value = json!({
         "prompt_tokens": prompt,
         "completion_tokens": u.output,
         "total_tokens": prompt.saturating_add(u.output),
         "prompt_tokens_details": {"cached_tokens": u.cache_read, "audio_tokens": 0},
         "completion_tokens_details": {"reasoning_tokens": u.thinking, "audio_tokens": 0,
             "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
-    })
+    });
+    if u.provisional {
+        value["provisional"] = Value::Bool(true);
+    }
+    value
 }
 
 /// `system_fingerprint`, OpenAI's mark of the backend configuration an answer came from. Here

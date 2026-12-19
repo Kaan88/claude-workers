@@ -120,7 +120,7 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(get("/v1/models/haiku").get("context_window").is_none());
     assert!(get("/v1/models/claude-sonnet-test").get("max_output_tokens").is_none());
     let codex = get("/v1/models/gpt-6.2-sol");
-    assert_eq!(codex["context_window"], 500000);
+    assert_eq!(codex["context_window"], 475000);
     assert!(codex.get("max_output_tokens").is_none());
 }
 
@@ -134,6 +134,10 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
         let gateway=codex_gateway(json!([{"when":"test","steps":[{"error":message}]}]),&[]);
         let response=gateway.chat(None,&json!({"model":CODEX_MODEL,"messages":[user("test")]}));
         assert_eq!(response.status,status);
+        if status!=502 {
+            let headers=response.head.to_ascii_lowercase();
+            assert!(headers.contains("x-should-retry: false") && !headers.contains("retry-after:"));
+        }
         assert_eq!(response.json()["error"]["code"],code);
         assert!(!response.body.contains("SECRET") && !response.body.contains("Claude login"));
     }
@@ -164,8 +168,10 @@ fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
     let calls = read_sse(&resp.body).calls;
     let second = gateway.chat(None, &for_codex(follow_up(&first, &calls, &[(0, "found")], false))).json();
     assert_eq!(second["usage"]["total_tokens"], 0);
+    assert_eq!(second["usage"]["provisional"], true);
     let last = gateway.chat(None, &for_codex(follow_up(&first, &calls_of_whole(&second), &[(0, "ok")], false))).json();
     assert_eq!(last["usage"]["prompt_tokens"], 1920);
+    assert!(last["usage"].get("provisional").is_none());
     assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 1910);
     assert_eq!(last["usage"]["completion_tokens"], 5);
     assert_eq!(last["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);

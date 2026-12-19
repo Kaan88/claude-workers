@@ -14,6 +14,8 @@ pub const TOOL_PREFIX: &str = "mcp__app__";
 /// Tokens of one or more model turns, as the Messages API counts them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Codex tool boundary: the CLI may still be running the current model call.
+    pub provisional: bool,
     pub input: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
@@ -110,6 +112,7 @@ impl Usage {
         };
         let details = v.and_then(|u| u.get("output_tokens_details"));
         Usage {
+            provisional: false,
             input: n("input_tokens"),
             cache_creation: n("cache_creation_input_tokens"),
             cache_read: n("cache_read_input_tokens"),

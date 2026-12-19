@@ -1186,6 +1186,7 @@ pub(crate) async fn start(
         agy: (backend == Backend::Agy).then(agy::Translator::default),
         private_codex_home,
         codex_usage: Default::default(),
+        response_usage,
         image_work: image,
         gathered: Vec::new(),
         gather_until: None,
@@ -1385,6 +1386,7 @@ struct Actor {
     agy: Option<agy::Translator>,
     private_codex_home: Option<std::path::PathBuf>,
     codex_usage: codex_rollout::Progress,
+    response_usage: bool,
     /// Covers generated data and any blocking work even if the response goes away.
     image_work: Option<Arc<image_work::Lease>>,
     /// Codex: the model's calls that came as `tools/call` requests and are not yet handed to
@@ -1826,7 +1828,7 @@ impl Actor {
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         self.state.registry.add_calls(&map, &self.handle);
         let usage = if self.codex.is_some() {
-            self.tool_usage().await.unwrap_or_default()
+            Usage { provisional: self.response_usage, ..self.tool_usage().await.unwrap_or_default() }
         } else if self.agy.is_some() {
             Usage::default()
         } else {
@@ -1849,11 +1851,7 @@ impl Actor {
         // The rollout writer may trail the MCP request. Never hold a tool waiting
         // indefinitely for telemetry (a parallel call may have no new counts).
         let read = tokio::task::spawn_blocking(move || {
-            let mut usage = progress.advance(&home, &thread);
-            if usage.is_none() {
-                std::thread::sleep(Duration::from_millis(40));
-                usage = progress.advance(&home, &thread);
-            }
+            let usage = progress.advance(&home, &thread);
             (progress, usage)
         });
         let (progress, usage) = timeout(Duration::from_millis(200), read).await.ok()?.ok()?;

@@ -1112,7 +1112,8 @@ same way). A conversation of several turns begins with the gateway's own words a
     discovery is on. `/v1/models` and `/v1/models/{id}` include `context_window` and
     `max_output_tokens` in tokens when reported, omitting unknown values. `maxTokens` in
     Claude's context report is the context window. Codex supplies its configured default
-    `context_window` via `debug models`, which can differ from its optional maximum.
+    `context_window` via `debug models`, scaled by `effective_context_window_percent`
+    when present (500,000 at 95% gives 475,000). The optional maximum is not used.
     Antigravity does not currently supply these fields.
     Offline or telemetry-disabled mode can return fewer models. A failed probe leaves the
     configured list intact. Explicit Codex and Antigravity routes take precedence. Keys match
@@ -1220,7 +1221,10 @@ the client note. What differs:
   rollout at each tool boundary. Duplicate events contribute nothing. The last response
   carries the remainder of `turn.completed`; sum the responses for the whole turn.
   If the private home is unavailable, or counts are late or absent, a tool response
-  can still report zero. Late counts appear in a later response. This mode temporarily
+  can still report zero. Chat Completions marks those tool responses `usage.provisional: true`
+  even when some counts are available. In a Codex 0.177.4 test with a local model stub,
+  the first count appeared only after the first tool returned. Allow headroom for the
+  outstanding model call. Late counts appear in a later response. This mode temporarily
   stores conversation content in the run directory and removes it during cleanup.
 - **Images in the request** are written as files into the run's private directory and given to
   Codex with `-i <file>` (the paths are the only thing of them on the command line). Codex takes
