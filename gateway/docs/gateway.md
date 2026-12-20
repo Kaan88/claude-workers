@@ -1228,7 +1228,7 @@ same way). A conversation of several turns begins with the gateway's own words a
 
 ### Discovering and approving new models
 
-In Desktop, open **Gateway → Overview → Model discovery** and choose **Enable hourly
+In Desktop, open **Gateway → Server status → Model discovery** and choose **Enable hourly
 model checks**. This is optional. The Gateway checks Claude Code's initialization
 response, `codex debug models` and `agy models` on its own machine, using its own
 CLI environments. Codex and Antigravity must already be configured. These checks send
