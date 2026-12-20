@@ -204,7 +204,8 @@ impl App {
                 ui.button(p, x + bw + 8.0, y, "Pause hourly checks", Kind::Subtle, action("pause"));
                 y += button::HEIGHT + 8.0;
                 if let Some(t) = d.checked {
-                    let note = format!("Last check: {}. Only approved additions become available.", date(t as i64, 0));
+                    let note = format!("Last check: {} {:02}:{:02} UTC. New models need approval.",
+                        date(t as i64, 0), t / 3600 % 24, t / 60 % 60);
                     y += ui::para(p, x, y, w, &note, 13.0, pal.muted) + 8.0;
                 }
                 if !d.failed.is_empty() {

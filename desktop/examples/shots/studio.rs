@@ -396,8 +396,14 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     modal(&mut app, dir, "bridge-setup", Action::BridgeSetup);
 
     app.show(Page::Overview);
-    app.scroll[Page::Overview.index()] = 540.0;
-    pair(&mut app, dir, "model-discovery");
+    for (name, w, h) in [("model-discovery", 1240.0, 820.0), ("model-discovery-min", 880.0, 560.0)] {
+        super::shot_sized(&mut app, dir, name, w, h);
+        app.scroll[Page::Overview.index()] = 770.0;
+        super::shot_sized(&mut app, dir, name, w, h);
+        for provider in ["Claude", "Codex", "Antigravity"] {
+            assert!(app.hits.iter().any(|(_, a)| matches!(a, Act::Discovery("approve", p, _) if p == provider)));
+        }
+    }
     app.scroll[Page::Overview.index()] = 0.0;
     let target = RouteTarget::Worker("gateway-reviewer".into());
     modal(&mut app, dir, "test-route", Action::TestRoute(Some(target.clone())));
