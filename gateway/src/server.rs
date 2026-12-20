@@ -1021,6 +1021,7 @@ async fn answer(
             };
             if let Some(replaced) = fresh {
                 let options = run::StartOptions {
+                    claude_mode: identity.claude_mode,
                     room_coming: room_coming || replaced,
                     image: None,
                     response_usage,

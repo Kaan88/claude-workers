@@ -193,6 +193,7 @@ pub enum Act {
     EditKey(String),
     /// The edit dialog's expiry: keep, never, in days.
     Expiry(usize),
+    KeyMode(usize),
     GoLimits,
     /// Apply the value on the Limits page to this limit.
     LimitApply(String),
@@ -226,6 +227,8 @@ pub enum Dialog {
     SetupConfirm(Box<Request>),
     /// A new key's label and limits; with `edit`, the limits of the key with that id and label.
     NewKey {
+        mode: usize,
+        original_mode: model_gateway::keys::KeyMode,
         picker: Option<crate::key_models::Picker>,
         edit: Option<(String, String)>,
         routes: [bool; 4],
@@ -732,6 +735,8 @@ impl App {
                     self.set_field_text(id, "");
                 }
                 self.dialog = Some(Dialog::NewKey {
+                    mode: 0,
+                    original_mode: Default::default(),
                     picker: None,
                     edit: None,
                     routes: [false; 4],
@@ -750,6 +755,12 @@ impl App {
                 self.set_field_text(FieldId::KeyExpires, "");
                 let routes = ROUTES.map(|r| k.routes.as_ref().is_some_and(|rs| rs.iter().any(|x| x == r)));
                 self.dialog = Some(Dialog::NewKey {
+                    original_mode: k.claude_mode,
+                    mode: match k.claude_mode {
+                        model_gateway::keys::KeyMode::Inherit => 0,
+                        model_gateway::keys::KeyMode::Cli => 1,
+                        model_gateway::keys::KeyMode::Json => 2,
+                    },
                     picker: None,
                     edit: Some((k.id.clone(), k.label.clone())),
                     routes,
@@ -769,6 +780,11 @@ impl App {
             Act::ModelChoice(choice) => {
                 if let Some(Dialog::NewKey { picker: Some(picker), .. }) = &mut self.dialog {
                     picker.choose(choice);
+                }
+            }
+            Act::KeyMode(i) => {
+                if let Some(Dialog::NewKey { mode, busy: false, .. }) = &mut self.dialog {
+                    *mode = i;
                 }
             }
             Act::Expiry(i) => {
@@ -1066,6 +1082,16 @@ impl App {
         }
     }
 
+    /// Leave an unchanged mode out of edits, including edits sent to older gateways.
+    fn selected_key_mode(&self) -> Option<model_gateway::keys::KeyMode> {
+        use model_gateway::keys::KeyMode;
+        let Dialog::NewKey { mode, original_mode, .. } = self.dialog.as_ref()? else {
+            return None;
+        };
+        let selected = [KeyMode::Inherit, KeyMode::Cli, KeyMode::Json].get(*mode)?;
+        (selected != original_mode).then_some(*selected)
+    }
+
     /// The new key the dialog's fields describe, or what is wrong with them.
     fn new_key(&self, routes: [bool; 4]) -> Result<NewKey, String> {
         let label = self.field_text(FieldId::KeyLabel);
@@ -1085,6 +1111,7 @@ impl App {
         let models = self.field_text(FieldId::KeyModels);
         let chosen: Vec<String> = ROUTES.iter().zip(routes).filter(|(_, on)| *on).map(|(r, _)| r.to_string()).collect();
         Ok(NewKey {
+            claude_mode: self.selected_key_mode().unwrap_or_default(),
             label,
             expires_days: number(FieldId::KeyExpires, "Expires after", 3650)?,
             max_runs: number(FieldId::KeyMaxRuns, "Runs at once", 1024)?,
@@ -1117,6 +1144,7 @@ impl App {
             None
         };
         Ok(KeyEdit {
+            claude_mode: self.selected_key_mode(),
             name: id,
             max_runs: number(FieldId::KeyMaxRuns, "Runs at once", 1024)?,
             models: (!models.is_empty())
@@ -1534,11 +1562,31 @@ keys = {}
     }
 
     #[test]
+    fn key_mode_selection_is_independent_of_gateway_settings() {
+        use model_gateway::keys::KeyMode;
+        let (mut app, dir) = app();
+        app.activate(Act::NewKey);
+        app.set_field_text(FieldId::KeyLabel, "ci");
+        assert_eq!(app.new_key([false; 4]).unwrap().claude_mode, KeyMode::Inherit);
+        app.activate(Act::KeyMode(2));
+        assert_eq!(app.new_key([false; 4]).unwrap().claude_mode, KeyMode::Json);
+        if let Some(Dialog::NewKey { original_mode, .. }) = &mut app.dialog {
+            *original_mode = KeyMode::Json;
+        }
+        assert_eq!(app.selected_key_mode(), None);
+        app.activate(Act::KeyMode(0));
+        assert_eq!(app.key_edit("ci".into(), [false; 4], 0).unwrap().claude_mode, Some(KeyMode::Inherit));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cancelling_or_applying_the_picker_keeps_the_key_edit_open() {
         use crate::key_models::Choice;
         let (mut app, dir) = app();
         let _ = app.take_jobs();
         app.dialog = Some(Dialog::NewKey {
+            mode: 0,
+            original_mode: Default::default(),
             picker: None,
             edit: Some(("abcd1234".into(), "phone".into())),
             routes: [false, true, false, false],

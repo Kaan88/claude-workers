@@ -635,6 +635,8 @@ fn main() {
     app.set_field_text(FieldId::KeyModels, "haiku,sonnet");
     app.activate(Act::Route(0));
     app.activate(Act::Route(3));
+    app.activate(Act::KeyMode(2));
+    shot_sized(&mut app, &shots, "03-key-mode-minimum", 880.0, 560.0);
     shot(&mut app, &shots, "03-keys-new-key-dialog");
     app.activate(Act::DialogYes);
     settle(&mut app);
@@ -643,6 +645,12 @@ fn main() {
         Some(model_gateway_desktop::app::Dialog::Secret { made, .. }) => made.key.clone(),
         _ => panic!("the secret is shown"),
     };
+    app.activate(Act::DialogNo);
+    settle(&mut app);
+    let phone_key = app.keys.data.as_ref().unwrap().keys.iter().find(|k| k.label == "phone").unwrap();
+    assert_eq!(phone_key.claude_mode, model_gateway::keys::KeyMode::Json);
+    app.activate(Act::EditKey(phone_key.id.clone()));
+    shot_sized(&mut app, &shots, "03-key-edit-minimum", 880.0, 560.0);
     app.activate(Act::DialogNo);
     for (label, runs) in [("laptop", "2"), ("old-tablet", "")] {
         app.activate(Act::NewKey);

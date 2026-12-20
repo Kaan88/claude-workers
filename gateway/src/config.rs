@@ -69,8 +69,10 @@ USAGE
                                            runs that came in through it. Kept across restarts.
     model-gateway keys new <label> [--expires <days>] [--max-runs <n>] [--models a,b]
                                            [--routes chat,responses,completions,messages]
+                                           [--claude-mode inherit|cli|json]
     model-gateway keys set <label|id> [--max-runs <n|default>] [--models <a,b|all>]
                                            [--routes <r,s|all>] [--expires <days|never>]
+                                           [--claude-mode inherit|cli|json]
                                            changes a key's own limits; what is not given stays.
                                            From its next request on (runs keep theirs)
     model-gateway keys list | revoke <label|id> | rotate <label|id> [--expires <days>] | prune

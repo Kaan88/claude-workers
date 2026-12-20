@@ -91,6 +91,7 @@
     <div class="form-grid">
       <div><label for="edit-runs">Runs at once</label><input id="edit-runs" type="number" min="1" max="1024" placeholder="the gateway's default"></div>
       <div><label for="edit-models">Models</label><input id="edit-models" type="text" placeholder="all, or e.g. haiku,sonnet"></div>
+      <div><label for="edit-mode">Claude mode</label><select id="edit-mode"><option value="inherit">Gateway default</option><option value="cli">Interactive CLI</option><option value="json">Print JSON</option></select></div>
       <div><label for="edit-expiry">Expiry</label>
         <select id="edit-expiry"><option value="keep">keep as it is</option><option value="never">never expires</option><option value="days">expires in ... days</option></select></div>
       <div><label for="edit-days">Days from now</label><input id="edit-days" type="number" min="1" max="3650" disabled></div>

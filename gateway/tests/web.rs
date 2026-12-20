@@ -631,15 +631,18 @@ fn the_panel_changes_and_saves_the_limits_and_edits_a_keys_limits() {
     assert!(panel.log().contains("web: max-runs was set to 5 and saved"));
 
     // A key's limits.
-    let made = panel.post("/api/keys", Some(&id), &json!({"label": "phone"}));
+    let made = panel.post("/api/keys", Some(&id), &json!({"label": "phone","claude_mode":"cli"}));
     assert_eq!(made.status, 200);
     let key = made.json()["key"].as_str().unwrap().to_string();
-    let body = json!({"name": "phone", "max_runs": 2, "models": ["haiku"], "routes": null, "never_expires": true});
+    let invalid = panel.post("/api/keys/update", Some(&id), &json!({"name":"phone","claude_mode":"other"}));
+    assert_eq!(invalid.status, 400);
+    let body = json!({"name": "phone", "max_runs": 2, "models": ["haiku"], "routes": null, "never_expires": true,"claude_mode":"json"});
     let edited = panel.confirmed("/api/keys/update", &id, &body);
     assert_eq!(edited.status, 200, "{}", edited.body);
     let list = panel.get("/api/keys", Some(&id)).json();
     let k = list["keys"].as_array().unwrap().iter().find(|k| k["label"] == "phone").unwrap().clone();
-    assert_eq!(k["limits"], "max 2 runs; models haiku");
+    assert_eq!(k["limits"], "max 2 runs; models haiku; Claude json");
+    assert_eq!(k["claude_mode"], "json");
     assert_eq!(gateway.chat(Some(&key), &json!({"model": "haiku", "messages": [user("Say hello")]})).status, 200);
     let unknown = panel.post("/api/keys/update", Some(&id), &json!({"name": "phone", "hash": "x"}));
     assert_eq!(unknown.status, 400);

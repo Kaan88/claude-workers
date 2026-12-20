@@ -411,7 +411,11 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
     let ip = peer.ip();
     if path == "/api/keys" {
         let Ok(new) = serde_json::from_value::<NewKey>(body) else {
-            return refuse(400, "invalid", "a new key takes label, expires_days, max_runs, models and routes");
+            return refuse(
+                400,
+                "invalid",
+                "a new key takes label, expires_days, max_runs, models, routes and claude_mode",
+            );
         };
         let label = new.label.clone();
         let resp = core(web, move |g| g.create_key(&new)).await;
@@ -428,7 +432,7 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
             return refuse(
                 400,
                 "invalid",
-                "a key's limits take name, max_runs, models, routes, expires_days and never_expires",
+                "a key's limits take name, max_runs, models, routes, claude_mode, expires_days and never_expires",
             );
         };
         let name = crate::cloudflare::clean(&edit.name, 64);

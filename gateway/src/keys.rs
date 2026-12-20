@@ -30,9 +30,39 @@ const MAX_KEYS: usize = 1000;
 /// The routes a key may be limited to.
 pub const ROUTES: [&str; 4] = ["chat", "responses", "completions", "messages"];
 
+/// The operator's choice for fresh Claude runs using this key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyMode {
+    #[default]
+    Inherit,
+    Json,
+    Cli,
+}
+
+impl KeyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Json => "json",
+            Self::Cli => "cli",
+        }
+    }
+
+    pub fn resolve(self, default: crate::config::ClaudeMode) -> crate::config::ClaudeMode {
+        use crate::config::ClaudeMode;
+        match self {
+            Self::Inherit => default,
+            Self::Cli => ClaudeMode::Cli,
+            Self::Json => ClaudeMode::Json,
+        }
+    }
+}
+
 /// One key of the file. Only its hash is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRecord {
+    pub claude_mode: KeyMode,
     pub id: String,
     pub label: String,
     salt: String,
@@ -52,6 +82,7 @@ pub struct KeyRecord {
 /// What a new key may do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyOptions {
+    pub claude_mode: KeyMode,
     pub expires: Option<u64>,
     pub max_runs: Option<usize>,
     pub models: Option<Vec<String>>,
@@ -59,11 +90,13 @@ pub struct KeyOptions {
 }
 
 /// A key's own limits as they are to be after a change: each one is set as given (`None`:
-/// none of its own: the gateway's default runs, every model, every route). The expiry is the one
-/// part that may be left as it is.
+/// none of its own: the gateway's default runs, every model, every route). The expiry and
+/// Claude mode may be left as they are.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeyLimits {
+    /// Omitted by older clients: preserve the current override.
+    pub claude_mode: Option<KeyMode>,
     pub max_runs: Option<usize>,
     pub models: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
@@ -112,13 +145,15 @@ impl KeyLimits {
                 _ => return Err("expires is keep, never or a number of days from 1 to 3650".into()),
             },
         };
-        Ok(KeyLimits { max_runs, models: list("models")?, routes: list("routes")?, expires })
+        let claude_mode = serde_json::from_value(v["claude_mode"].clone()).map_err(|_| "invalid Claude mode")?;
+        Ok(KeyLimits { claude_mode, max_runs, models: list("models")?, routes: list("routes")?, expires })
     }
 }
 
 /// Who a request is: the key it was let in with, and what that key may do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
+    pub claude_mode: KeyMode,
     /// The key's label, or `key-file` for an unnamed key, or `none` when no key is asked for.
     pub label: String,
     pub id: Option<String>,
@@ -238,6 +273,7 @@ impl KeyFile {
         let secret = rand(32)?;
         let salt = rand(16)?;
         let record = KeyRecord {
+            claude_mode: options.claude_mode,
             hash: hash(&salt, &secret),
             id: id.clone(),
             label: label.to_string(),
@@ -287,7 +323,13 @@ impl KeyFile {
         if self.keys.len() >= MAX_KEYS {
             return Err(FULL.into());
         }
-        let options = KeyOptions { expires, max_runs: old.max_runs, models: old.models, routes: old.routes };
+        let options = KeyOptions {
+            claude_mode: old.claude_mode,
+            expires,
+            max_runs: old.max_runs,
+            models: old.models,
+            routes: old.routes,
+        };
         check_options(&options)?;
         self.revoke(&old.id)?;
         self.add(&old.label, options)
@@ -307,6 +349,7 @@ impl KeyFile {
             Expiry::At(e) => Some(e),
         };
         let options = KeyOptions {
+            claude_mode: limits.claude_mode.unwrap_or(record.claude_mode),
             expires,
             max_runs: limits.max_runs,
             models: limits.models.clone(),
@@ -314,6 +357,7 @@ impl KeyFile {
         };
         check_options(&options)?;
         record.expires = options.expires;
+        record.claude_mode = options.claude_mode;
         record.max_runs = options.max_runs;
         record.models = options.models;
         record.routes = options.routes;
@@ -336,6 +380,7 @@ impl KeyFile {
         let live = record.revoked.is_none() && record.expires.is_none_or(|e| at < e);
         if good && live {
             Check::Valid(Identity {
+                claude_mode: record.claude_mode,
                 label: record.label.clone(),
                 id: Some(record.id.clone()),
                 max_runs: record.max_runs,
@@ -485,6 +530,9 @@ fn record_json(k: &KeyRecord) -> Value {
     m.insert("max_runs".into(), json!(k.max_runs));
     m.insert("models".into(), json!(k.models));
     m.insert("routes".into(), json!(k.routes));
+    if k.claude_mode != KeyMode::Inherit {
+        m.insert("claude_mode".into(), json!(k.claude_mode));
+    }
     Value::Object(m)
 }
 
@@ -506,6 +554,10 @@ fn record_of(v: &Value) -> Result<KeyRecord, String> {
         }
     };
     let record = KeyRecord {
+        claude_mode: match v.get("claude_mode") {
+            None => KeyMode::Inherit,
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| "invalid Claude mode")?,
+        },
         id: text("id")?,
         label: text("label")?,
         salt: text("salt")?,
@@ -524,6 +576,7 @@ fn record_of(v: &Value) -> Result<KeyRecord, String> {
         return Err("the label is not valid".into());
     }
     check_options(&KeyOptions {
+        claude_mode: record.claude_mode,
         expires: record.expires,
         max_runs: record.max_runs,
         models: record.models.clone(),
@@ -837,9 +890,22 @@ pub mod tests {
     }
 
     #[test]
+    fn key_mode_inherits_or_overrides_either_gateway_default() {
+        use crate::config::ClaudeMode;
+        for default in [ClaudeMode::Cli, ClaudeMode::Json] {
+            assert_eq!(KeyMode::default().resolve(default), default);
+            assert_eq!(KeyMode::Cli.resolve(default), ClaudeMode::Cli);
+            assert_eq!(KeyMode::Json.resolve(default), ClaudeMode::Json);
+        }
+        assert!(KeyLimits::from_json(&json!({"claude_mode":"automatic"})).is_err());
+        assert!(KeyLimits::from_json(&json!({"claude_mode":true})).is_err());
+    }
+
+    #[test]
     fn revoke_rotate_and_expiry() {
         let mut file = KeyFile::default();
         let options = KeyOptions {
+            claude_mode: KeyMode::Json,
             expires: Some(now() + 3600),
             max_runs: Some(1),
             models: Some(vec!["haiku".into()]),
@@ -850,6 +916,7 @@ pub mod tests {
         let (new, record) = file.rotate("laptop", None).unwrap();
         assert_eq!(record.max_runs, Some(1));
         assert_eq!(record.routes, options.routes);
+        assert_eq!(record.claude_mode, KeyMode::Json);
         assert_eq!(file.check(old.expose().as_bytes(), now()), Check::Refused("laptop".into()));
         match file.check(new.expose().as_bytes(), now()) {
             Check::Valid(i) => {
@@ -980,6 +1047,7 @@ pub mod tests {
         let (secret, made) = f.generate("phone", KeyOptions { max_runs: Some(1), ..KeyOptions::default() }).unwrap();
         let later = now() + 86_400;
         let limits = KeyLimits {
+            claude_mode: Some(KeyMode::Cli),
             max_runs: Some(3),
             models: Some(vec!["haiku".into()]),
             routes: Some(vec!["chat".into()]),
@@ -992,8 +1060,10 @@ pub mod tests {
         assert_eq!((changed.id.as_str(), changed.label.as_str()), (made.id.as_str(), "phone"));
         let Check::Valid(who) = f.check(secret.expose().as_bytes(), now()) else { panic!("the key still works") };
         assert_eq!(who.max_runs, Some(3));
+        assert_eq!(who.claude_mode, KeyMode::Cli);
         // Taken away again, the expiry kept; then never.
         let back = f.set_limits(&made.id, &KeyLimits::default()).unwrap();
+        assert_eq!(back.claude_mode, KeyMode::Cli);
         assert_eq!(
             (back.max_runs, back.models.clone(), back.routes.clone(), back.expires),
             (None, None, None, Some(later))

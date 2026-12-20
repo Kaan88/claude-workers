@@ -277,6 +277,7 @@ impl Running {
 /// A named key as the panel shows it: never the key, its hash or its salt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Key {
+    pub claude_mode: crate::keys::KeyMode,
     /// Eight hex digits.
     pub id: String,
     pub label: String,
@@ -301,12 +302,21 @@ impl Key {
         let list = |name: &str| k[name].as_array().map(|_| strings(&k[name]));
         let (expires, revoked) = (k["expires"].as_u64(), k["revoked"].as_u64());
         let (max_runs, models, routes) = (k["max_runs"].as_u64(), list("models"), list("routes"));
+        let claude_mode: crate::keys::KeyMode = serde_json::from_value(k["claude_mode"].clone()).unwrap_or_default();
+        let mut limits = crate::ctl::key_limits(max_runs, models.as_deref(), routes.as_deref());
+        if claude_mode != crate::keys::KeyMode::Inherit {
+            if !limits.is_empty() {
+                limits.push_str("; ");
+            }
+            limits += &format!("Claude {}", claude_mode.as_str());
+        }
         Key {
+            claude_mode,
             id: s(&k["id"]),
             label: s(&k["label"]),
             created: n(&k["created"]),
             state: crate::ctl::key_state(expires, revoked),
-            limits: crate::ctl::key_limits(max_runs, models.as_deref(), routes.as_deref()),
+            limits,
             live: revoked.is_none(),
             expires,
             revoked,
@@ -331,6 +341,7 @@ pub struct KeyList {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NewKey {
+    pub claude_mode: crate::keys::KeyMode,
     pub label: String,
     /// Days from now, 1 to 3650.
     pub expires_days: Option<u64>,
@@ -606,6 +617,7 @@ pub struct LimitChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeyEdit {
+    pub claude_mode: Option<crate::keys::KeyMode>,
     /// The key, by id or label.
     pub name: String,
     pub max_runs: Option<u64>,

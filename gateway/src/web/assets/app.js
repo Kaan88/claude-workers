@@ -332,6 +332,8 @@
       this.expires = h("input", { type: "number", id: "key-expires", min: 1, max: 3650, placeholder: "never" });
       this.maxRuns = h("input", { type: "number", id: "key-runs", min: 1, max: 1024, placeholder: "the default" });
       this.models = h("input", { type: "text", id: "key-models", placeholder: "all, or e.g. haiku,sonnet" });
+      this.mode = h("select", { id: "key-mode" }, h("option", { value: "inherit" }, "Gateway default"),
+        h("option", { value: "cli" }, "Interactive CLI"), h("option", { value: "json" }, "Print JSON"));
       this.routes = ["chat", "responses", "completions", "messages"].map((r) => ({ name: r, box: h("input", { type: "checkbox", id: "route-" + r }) }));
       const form = h("form", { class: "card", onsubmit: (e) => { e.preventDefault(); this.create(e.submitter); } },
         h("h3", {}, "New key"),
@@ -339,7 +341,8 @@
           h("div", {}, h("label", { for: "key-label" }, "Label"), this.label),
           h("div", {}, h("label", { for: "key-expires" }, "Expires after (days)"), this.expires),
           h("div", {}, h("label", { for: "key-runs" }, "Runs at once"), this.maxRuns),
-          h("div", {}, h("label", { for: "key-models" }, "Models"), this.models)),
+          h("div", {}, h("label", { for: "key-models" }, "Models"), this.models),
+          h("div", {}, h("label", { for: "key-mode" }, "Claude mode"), this.mode)),
         h("fieldset", { class: "plain" }, h("legend", {}, "Routes (none ticked: all)"),
           this.routes.map((r) => h("label", { class: "check", for: "route-" + r.name }, r.box, r.name))),
         h("div", { class: "form-actions" }, h("button", { type: "submit", class: "primary" }, "Make the key")));
@@ -390,9 +393,11 @@
       if (this.maxRuns.value) body.max_runs = Number(this.maxRuns.value);
       if (this.models.value.trim()) body.models = list(this.models.value);
       if (routes.length) body.routes = routes;
+      body.claude_mode = this.mode.value;
       const made = await doing(button, () => api("POST", "/api/keys", body));
       if (!made) return;
       this.label.value = this.expires.value = this.maxRuns.value = this.models.value = "";
+      this.mode.value = "inherit";
       this.routes.forEach((r) => (r.box.checked = false));
       showSecret(made);
       this.load();
@@ -415,6 +420,7 @@
       $("key-edit-title").textContent = "Edit the key " + k.label;
       $("edit-runs").value = k.max_runs || "";
       $("edit-models").value = k.models ? k.models.join(",") : "";
+      $("edit-mode").value = k.claude_mode || "inherit";
       $("edit-expiry").value = "keep";
       $("edit-days").value = "";
       $("edit-days").disabled = true;
@@ -429,6 +435,7 @@
         const body = { name: k.id, max_runs: $("edit-runs").value ? Number($("edit-runs").value) : null };
         body.models = $("edit-models").value.trim() ? list($("edit-models").value) : null;
         body.routes = routes.length ? routes : null;
+        if ($("edit-mode").value !== (k.claude_mode || "inherit")) body.claude_mode = $("edit-mode").value;
         if ($("edit-expiry").value === "never") body.never_expires = true;
         if ($("edit-expiry").value === "days") body.expires_days = Number($("edit-days").value);
         try {

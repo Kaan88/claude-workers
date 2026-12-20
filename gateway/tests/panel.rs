@@ -166,7 +166,11 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     assert_eq!(g.status().gateway.unwrap().limits["max-tools"], 64);
 
     // A key's own limits, changed in place: the same key works, held to them.
-    let made = g.create_key(&NewKey { label: "editme".into(), ..Default::default() }).unwrap();
+    use model_gateway::keys::KeyMode;
+    let made =
+        g.create_key(&NewKey { label: "editme".into(), claude_mode: KeyMode::Cli, ..Default::default() }).unwrap();
+    let mode = || g.keys().unwrap().keys.into_iter().find(|k| k.label == "editme").unwrap().claude_mode;
+    assert_eq!(mode(), KeyMode::Cli);
     let edit = model_gateway::panel::KeyEdit {
         name: "editme".into(),
         max_runs: Some(3),
@@ -177,7 +181,14 @@ fn exercise(g: &Gateway, gateway: &support::Gateway, keys: &Path) {
     assert_eq!(ask.kind, ErrorKind::Confirm);
     assert!(g.update_key_planned(&edit, ask.plan.as_deref()).unwrap().note.starts_with("changed the limits of editme"));
     let k = g.keys().unwrap().keys.into_iter().find(|k| k.label == "editme").unwrap();
-    assert_eq!(k.limits, "max 3 runs; routes messages");
+    assert_eq!(k.limits, "max 3 runs; routes messages; Claude cli");
+    for new in [KeyMode::Json, KeyMode::Inherit] {
+        let change = model_gateway::panel::KeyEdit { claude_mode: Some(new), ..edit.clone() };
+        let ask = g.update_key_planned(&change, None).unwrap_err();
+        assert!(ask.message.contains("Claude mode from"));
+        g.update_key_planned(&change, ask.plan.as_deref()).unwrap();
+        assert_eq!(mode(), new);
+    }
     assert_ne!(gateway.chat(Some(&made.key), &hello()).status, 200, "chat is not one of its routes now");
 }
 

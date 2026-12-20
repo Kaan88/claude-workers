@@ -417,7 +417,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             ));
             ok(json!({"public": public_json(state), "cancelled": cancelled}))
         }
-        Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune" | "key_set")) => {
+        Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune" | "key_set" | "key_set_mode")) => {
             keys_command(state, cmd, request).await
         }
         Some("reload") => match state.keys.reload(true) {
@@ -462,7 +462,7 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
                 let said = format!("a key was revoked ({})", record.label);
                 Ok((json!({"label": record.label, "id": record.id}), Some(said)))
             }
-            "key_set" => {
+            "key_set" | "key_set_mode" => {
                 let limits = crate::keys::KeyLimits::from_json(&request)?;
                 let record = update(&path, |f| f.set_limits(&name, &limits))?;
                 let said = format!("a key's limits were changed ({})", record.label);
