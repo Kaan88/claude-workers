@@ -297,7 +297,7 @@ fn setup_run_fixture(command: &str) -> i32 {
         }
         println!("/home/operator/.local/bin/claude");
     } else if command.contains("cargo build --release --locked") {
-        assert!(command.contains(".local/share/model-gateway/src"));
+        assert!(command.contains(".local/share/model-gateway/claude-workers"));
         assert!(command.contains("pull --ff-only origin"));
         assert!(command.contains("model-gateway.bak"));
         println!("Already up to date.");
