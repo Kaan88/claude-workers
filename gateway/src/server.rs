@@ -629,12 +629,8 @@ async fn authorized(
         (Route::Models, &Method::GET | &Method::HEAD) => {
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
-            match openai::catalog_page(
-                &state.config.models,
-                req.uri().query(),
-                default_limit,
-                &state.config.model_limits,
-            ) {
+            let routing = state.routing();
+            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, &routing.model_limits) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -643,8 +639,9 @@ async fn authorized(
             // The id as sent: `sonnet%5B1m%5D` is `sonnet[1m]`.
             let raw = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
             let id = openai::percent_decode(raw).unwrap_or_default();
-            match state.config.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::catalog_model(model, state.config.model_limits.get(model))),
+            let routing = state.routing();
+            match routing.models.iter().find(|m| **m == id) {
+                Some(model) => http::json(200, openai::catalog_model(model, routing.model_limits.get(model))),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
@@ -784,7 +781,7 @@ async fn count_tokens(
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
-    match anthropic::parse_request(&body.bytes, &limits, &state.config.models) {
+    match anthropic::parse_request(&body.bytes, &limits, &state.routing().models) {
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
@@ -921,14 +918,15 @@ async fn answer(
             let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
             // Keep the body and its read permits in the worker if the client disconnects.
             let body = body;
-            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.config)
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.routing())
         })
         .await??;
         image_reply = Some((reply, request));
         chat
     } else {
         let bytes = &body.bytes;
-        let models = &state.config.models;
+        let routing = state.routing();
+        let models = &routing.models;
         let parsed = match route {
             Route::Messages => anthropic::parse_request(bytes, &limits, models),
             Route::Complete => anthropic::parse_completion(bytes, &limits, models),
@@ -950,10 +948,11 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
-    if account.is_some() && run::Backend::of(&state.config, &chat.model) != run::Backend::Claude {
+    let backend = run::Backend::of(&state.routing(), &chat.model);
+    if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
     }
-    if run::Backend::of(&state.config, &chat.model) == run::Backend::Agy
+    if backend == run::Backend::Agy
         && (shape.images > 0
             || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
     {
@@ -983,7 +982,7 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = session.filter(|_| run::Backend::of(&state.config, &chat.model) != run::Backend::Agy);
+    let session = session.filter(|_| backend != run::Backend::Agy);
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -1047,7 +1046,7 @@ async fn answer(
     }
     let created = crate::keys::now();
     // What a run that went away without a last word is called: by the CLI that ran it.
-    let ended = run::Backend::of(&state.config, &chat.model).ended();
+    let ended = run::Backend::of(&state.routing(), &chat.model).ended();
     let json = chat.format.is_some();
     // The answer's id, as the route's own service writes one.
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
@@ -1079,7 +1078,7 @@ async fn answer(
     } else {
         whole(writer, events, json, (protocol, ended), meter).await
     };
-    if run::Backend::of(&state.config, &chat.model) == run::Backend::Claude {
+    if run::Backend::of(&state.routing(), &chat.model) == run::Backend::Claude {
         if let Ok(v) = HeaderValue::from_str(account_name.unwrap_or("default")) {
             response.headers_mut().insert("model-gateway-account", v);
         }
@@ -1108,7 +1107,7 @@ async fn start_run(
     run::start(state, chat, key, sink, meta, key_cap, options).await.map_err(|error| match error {
         StartError::Busy => Refusal::Busy,
         StartError::KeyBusy => Refusal::KeyBusy,
-        StartError::Cli => match run::Backend::of(&state.config, &chat.model) {
+        StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
             run::Backend::Claude => Refusal::CliStart,
             run::Backend::Codex => Refusal::CodexStart,
             run::Backend::Agy => Refusal::AgyStart,
@@ -1647,12 +1646,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     // As the limit is at the start; each run sets it again from the limit as it is then.
     let mcp_timeout = cli::mcp_tool_timeout(config.limits.followup_timeout);
     let child_env = cli::child_env(&|name| std::env::var_os(name), config.credential.as_ref(), mcp_timeout);
-    if config.claude_catalog {
-        crate::claude_catalog::load(&mut config, &child_env).await;
-    }
     let codex_env = crate::codex::child_env(&|name| std::env::var_os(name));
-    crate::codex::load_limits(&mut config, &codex_env).await;
-    let limits = &config.limits;
     let agy_env = crate::agy::child_env(&|name| std::env::var_os(name));
     let (stop_tx, stop_rx) = watch::channel(false);
     let keys = KeyStore::new(config.keys.clone(), config.keys_path.clone())?;
@@ -1701,6 +1695,13 @@ pub async fn run(mut config: Config) -> Result<(), String> {
             }
         }
     }
+    let explicit = config.models.clone();
+    let policy = crate::discovery::restore(&mut config)?;
+    if config.claude_catalog || policy.is_some() {
+        crate::claude_catalog::load(&mut config, &child_env, policy.is_none()).await;
+    }
+    crate::codex::load_limits(&mut config, &codex_env).await;
+    let limits = &config.limits;
     let usage_path = config.state_dir.join("usage.json");
     let (history, note) = History::load(&usage_path);
     if let Some(note) = note {
@@ -1728,6 +1729,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         public: switch,
     };
     let state = Arc::new(State::new(config, parts));
+    crate::discovery::start(&state, policy, explicit);
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
         (0, false) => "no key (loopback only)".to_string(),

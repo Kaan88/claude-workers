@@ -340,6 +340,27 @@ impl Gateway {
         }
     }
 
+    /// Enable hourly checks, pause them, request a scan or approve one exact route.
+    pub fn discovery_planned(&self, action: &str, provider: &str, model: &str, plan: Option<&str>) -> Result<()> {
+        if action != "refresh" {
+            decide(Go::plan(plan), || {
+                let v = self.call(json!({"cmd":"status"}))?;
+                let d = &v["discovery"];
+                let question = match action {
+                    "enable" if d["enabled"] == false => "Check configured CLIs for models now and every hour? Current routes stay active. New models, including Claude catalog additions at startup, will need approval.".into(),
+                    "pause" if d["enabled"] == true => "Pause hourly model checks? Existing approvals and routes stay active. New models will still require approval.".into(),
+                    "approve" if d["enabled"] == true && d["scanning"] == false &&
+                        d["candidates"][provider].as_array().is_some_and(|ids|ids.iter().any(|id|id==model)) =>
+                        format!("Serve {model} through {provider} now and after restarts? All unrestricted clients gain access immediately. Restricted keys keep their model lists."),
+                    _ => return Err(Error::invalid("Discovery changed. Refresh the Gateway overview.")),
+                };
+                Ok(Asked::new(question, format!("{}:{}:{}", v["pid"], v["listen"], v["state_dir"])))
+            })?;
+        }
+        self.call(json!({"cmd":"discovery","action":action,"provider":provider,"model":model}))?;
+        Ok(())
+    }
+
     /// The runs in progress.
     pub fn runs(&self) -> Result<Vec<Run>> {
         let v = self.call(json!({"cmd": "status"}))?;

@@ -193,6 +193,49 @@ impl App {
         y += ui::heading(p, &pal, x, y, "Models");
         y += ui::para(p, x, y, w, &g.models.join(", "), 13.0, pal.text) + GAP;
 
+        if let Some(d) = &g.discovery {
+            y += ui::heading(p, &pal, x, y, "Model discovery");
+            let busy = self.busy_any(|j| matches!(j, Job::Discovery { .. }));
+            let action = |name| (!busy).then(|| Act::Discovery(name, String::new(), String::new()));
+            if d.enabled {
+                let label = if d.scanning { "Checking..." } else { "Check now" };
+                let refresh = if d.scanning { None } else { action("refresh") };
+                let bw = ui.button(p, x, y, label, Kind::Secondary, refresh).w;
+                ui.button(p, x + bw + 8.0, y, "Pause hourly checks", Kind::Subtle, action("pause"));
+                y += button::HEIGHT + 8.0;
+                if let Some(t) = d.checked {
+                    let note = format!("Last check: {}. Only approved additions become available.", date(t as i64, 0));
+                    y += ui::para(p, x, y, w, &note, 13.0, pal.muted) + 8.0;
+                }
+                if !d.failed.is_empty() {
+                    let note = format!("Could not read: {}. Existing routes are unchanged.", d.failed.join(", "));
+                    y += ui::para(p, x, y, w, &note, 13.0, pal.text) + 8.0;
+                }
+                let mut suggestions = Vec::new();
+                for (provider, ids) in &d.candidates {
+                    for id in ids {
+                        let approve =
+                            (!busy && !d.scanning).then(|| Act::Discovery("approve", provider.clone(), id.clone()));
+                        suggestions.push(vec![
+                            Cell::Text(provider.clone()),
+                            Cell::Mono(id.clone()),
+                            Cell::Buttons(vec![("Approve".into(), Kind::Secondary, approve)]),
+                        ]);
+                    }
+                }
+                let cols = [Col::fixed("Provider", 120.0), Col::new("Available model", 1.0), Col::fixed("", 110.0)];
+                let empty = if d.scanning || d.checked.is_none() {
+                    "Checking providers..."
+                } else {
+                    "No suggestions available."
+                };
+                y += ui::table(ui, p, x, y, w, &cols, suggestions, empty) + GAP;
+            } else {
+                ui.button(p, x, y, "Enable hourly model checks", Kind::Secondary, action("enable"));
+                y += button::HEIGHT + GAP;
+            }
+        }
+
         y += ui::heading(p, &pal, x, y, "The gateway");
         let c = &g.config;
         let codex = match &c.codex {

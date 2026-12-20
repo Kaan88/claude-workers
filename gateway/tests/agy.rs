@@ -15,6 +15,61 @@ fn script(scenarios: Value) -> Value {
     json!({ "scenarios": scenarios })
 }
 
+#[test]
+fn discovery_requires_approval_and_routes_without_restart() {
+    let mut args = agy_args().to_vec();
+    args.extend(codex_args());
+    let gateway = Gateway::start(json!({"catalog":true,"scenarios":plain()}), &args, None);
+    let client = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
+    let status = || client.call(json!({"cmd":"status"})).unwrap();
+    let approve = |provider: &str, model: &str| {
+        client.call(json!({"cmd":"discovery","action":"approve","provider":provider,"model":model}))
+    };
+    let before = status();
+    assert_eq!(before["discovery"]["enabled"], false);
+    assert!(approve("Antigravity", "gemini-helium").is_err());
+    let panel = model_gateway::panel::Gateway::local(gateway.dir.join("state"), None);
+    let plan = panel.discovery_planned("enable", "", "", None).unwrap_err().plan.unwrap();
+    assert_eq!(status()["discovery"]["enabled"], false);
+    panel.discovery_planned("enable", "", "", Some(&plan)).unwrap();
+    let started = std::time::Instant::now();
+    let checked = loop {
+        let s = status();
+        if !s["discovery"]["checked"].is_null() {
+            break s;
+        }
+        assert!(started.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(checked["models"], before["models"]);
+    assert_eq!(checked["discovery"]["failed"], json!([]));
+    assert_eq!(
+        checked["discovery"]["candidates"]["Antigravity"],
+        json!(["gemini-helium", "gemini-helium-high", "gemini-helium-low"])
+    );
+    assert!(approve("Claude", "gemini-helium").is_err());
+    assert!(approve("Codex", "unlisted").is_err());
+    for (provider, id) in [("Antigravity", "gemini-helium"), ("Claude", "claude-sonnet-test"), ("Codex", "gpt-6.2-sol")]
+    {
+        let path = format!("/v1/models/{id}");
+        assert_eq!(gateway.request("GET", &path, None, None).status, 404);
+        let plan = panel.discovery_planned("approve", provider, id, None).unwrap_err().plan.unwrap();
+        assert_eq!(gateway.request("GET", &path, None, None).status, 404);
+        panel.discovery_planned("approve", provider, id, Some(&plan)).unwrap();
+        assert!(approve(provider, id).is_err());
+        assert_eq!(gateway.request("GET", &path, None, None).json()["id"], id);
+    }
+    let after = status();
+    assert_eq!(after["pid"], before["pid"]);
+    assert_eq!(after["config"]["agy_models"], json!([AGY_MODEL, "gemini-helium"]));
+    assert_eq!(after["config"]["codex_models"], json!([CODEX_MODEL, "gpt-6.2-sol"]));
+    client.call(json!({"cmd":"discovery","action":"pause"})).unwrap();
+    assert!(approve("Antigravity", "gemini-helium-low").is_err());
+    assert_eq!(status()["models"], after["models"]);
+    let reply = gateway.chat(None, &json!({"model":"gemini-helium","messages":[user("Say hello")]})).json();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Hello from fake agy.");
+}
+
 fn agy_gateway(scenarios: Value, extra: &[&str]) -> Gateway {
     let mut args = agy_args().to_vec();
     args.extend_from_slice(extra);

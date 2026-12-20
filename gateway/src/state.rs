@@ -17,6 +17,7 @@ use crate::usage::{History, Stats};
 
 pub struct State {
     pub config: Config,
+    pub(crate) discovery: crate::discovery::Catalog,
     /// The address the client-facing listener actually has.
     pub public_addr: SocketAddr,
     /// The port the MCP endpoint actually listens on (loopback only).
@@ -102,8 +103,13 @@ impl State {
             limits: RwLock::new(Arc::new(limits)),
             limits_change: Mutex::new(()),
             draining: AtomicBool::new(false),
+            discovery: crate::discovery::Catalog::new(&config),
             config,
         }
+    }
+
+    pub(crate) fn routing(&self) -> Arc<Config> {
+        self.discovery.routing()
     }
 
     /// The limits in force now.
