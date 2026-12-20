@@ -195,6 +195,8 @@ More in [Usage](#usage) and [Admin channel and status](#admin-channel-and-status
 model-gateway keys new phone --max-runs 2 --routes chat,responses
 model-gateway keys new laptop --models haiku,sonnet --expires 90
 model-gateway keys new claude-code
+model-gateway keys new ci --claude-mode json
+model-gateway keys set ci --claude-mode inherit
 model-gateway keys list
 model-gateway keys list --json
 model-gateway keys rotate laptop                # a new key, the old one revoked, the limits kept
@@ -698,6 +700,27 @@ Missing or `default` uses the existing service login. A selected profile replace
 the default Claude credentials for that child only; other providers reject named
 Claude profiles. The response header identifies the selected account, including
 when the CLI reaches a 429. Selection and failover are client decisions.
+
+### Cache reuse for independent Claude requests
+
+Keep reusable, trusted instructions in a stable system prompt. Put changing tasks,
+mail, documents and other untrusted input in user messages. Avoid timestamps and
+random IDs in the shared instructions. Don't pad prompts or share a conversation
+between independent jobs. For Chat Completions, compare
+`usage.prompt_tokens_details.cached_tokens` with `usage.prompt_tokens` after
+the first request. For streams, request `stream_options.include_usage`.
+
+In Desktop or the WebUI, choose **Claude mode** when creating or editing a named
+key. `inherit` (Gateway default) follows the current global mode. `cli` selects
+Interactive CLI for eligible text. `json` selects Print JSON, which can improve
+reuse for identical large user messages: Claude Code 2.1.331 wrapped large
+interactive pastes in a different ID on each run. Changing even the end of a
+user message can still miss. Neither mode guarantees hits or quota savings.
+
+This setting affects new Claude runs only. Images, terminal-sensitive input and
+Claude sessions still use JSON. Codex and Antigravity are unchanged. Rotation
+keeps the selection. Upgrade the Gateway before setting overrides; older
+versions can ignore or drop them when rewriting the keys file.
 
 ### Keeping a Codex thread between turns
 

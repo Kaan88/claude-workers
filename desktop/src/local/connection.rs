@@ -509,6 +509,7 @@ pub fn provision_connection(
         let made = gateway
             .create_key(&NewKey {
                 label: SHARED_KEY.into(),
+                claude_mode: Default::default(),
                 expires_days: Some(request.days),
                 max_runs: Some(request.runs),
                 models: Some(scope.clone()),

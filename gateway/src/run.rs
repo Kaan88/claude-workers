@@ -843,6 +843,7 @@ const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct StartOptions {
+    pub claude_mode: crate::keys::KeyMode,
     pub session: Option<[u8; 32]>,
     pub account: Option<crate::config::ClaudeAccount>,
     pub response_usage: bool,
@@ -872,7 +873,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage, account, session }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account, session, claude_mode }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -1077,8 +1078,9 @@ pub(crate) async fn start(
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
             let stream_json = prompt.images() > 0 || session.is_some();
             let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
-            interactive =
-                limits.claude_mode == crate::config::ClaudeMode::Cli && !stream_json && terminal::eligible(&input);
+            interactive = claude_mode.resolve(limits.claude_mode) == crate::config::ClaudeMode::Cli
+                && !stream_json
+                && terminal::eligible(&input);
             if interactive && !private {
                 return Err(StartError::Internal);
             }

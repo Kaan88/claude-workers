@@ -23,6 +23,7 @@ use crate::usage::History;
 /// The options every operator command takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opts {
+    pub key_mode: Option<keys::KeyMode>,
     pub state_dir: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub json: bool,
@@ -120,6 +121,12 @@ pub fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
                     return Err("--max-runs is 1 to 1024".into());
                 }
                 o.max_runs = Some(runs as usize);
+            }
+            "--claude-mode" => {
+                o.key_mode = Some(
+                    serde_json::from_value(json!(value("--claude-mode")?))
+                        .map_err(|_| "--claude-mode is inherit, cli or json")?,
+                );
             }
             "--models" => match value("--models")?.as_str() {
                 "all" => o.unset.push("models".into()),
@@ -968,6 +975,7 @@ pub fn key_line(k: &KeyRecord) -> String {
         k.max_runs.map(|n| n as u64),
         k.models.clone(),
         k.routes.clone(),
+        k.claude_mode.as_str(),
     )
 }
 
@@ -1001,8 +1009,15 @@ fn key_line_from(
     max_runs: Option<u64>,
     models: Option<Vec<String>>,
     routes: Option<Vec<String>>,
+    mode: &str,
 ) -> String {
-    let limits = key_limits(max_runs, models.as_deref(), routes.as_deref());
+    let mut limits = key_limits(max_runs, models.as_deref(), routes.as_deref());
+    if mode != "inherit" {
+        if !limits.is_empty() {
+            limits.push_str("; ");
+        }
+        limits += &format!("Claude {mode}");
+    }
     format!(
         "{id}  {label:<24} made {}  {}{}",
         date(created),
@@ -1040,6 +1055,7 @@ pub fn key_options(o: &Opts) -> Result<KeyOptions, String> {
         }
     }
     Ok(KeyOptions {
+        claude_mode: o.key_mode.unwrap_or_default(),
         expires: o.expires_days.map(|d| keys::now() + d * 86_400),
         max_runs: o.max_runs,
         models: o.models.clone(),
@@ -1058,6 +1074,7 @@ fn no_key_options(o: &Opts, allow_expires: bool) -> Result<(), String> {
         ("--max-runs", o.max_runs.is_some()),
         ("--models", o.models.is_some()),
         ("--routes", o.routes.is_some()),
+        ("--claude-mode", o.key_mode.is_some()),
     ];
     match given.iter().find(|(_, set)| *set) {
         Some((flag, _)) => Err(format!("{flag} is for `keys new`")),
@@ -1068,7 +1085,7 @@ fn no_key_options(o: &Opts, allow_expires: bool) -> Result<(), String> {
 /// A key as the list shows it: the hash and the salt stay in the file.
 pub fn key_json(k: &KeyRecord) -> Value {
     json!({"id": k.id, "label": k.label, "created": k.created, "expires": k.expires,
-        "revoked": k.revoked, "max_runs": k.max_runs, "models": k.models, "routes": k.routes})
+        "revoked": k.revoked, "max_runs": k.max_runs, "models": k.models, "routes": k.routes, "claude_mode": k.claude_mode})
 }
 
 /// A key's line from what `key_json` gives (the list of a gateway on another machine).
@@ -1085,6 +1102,7 @@ pub fn key_line_of(k: &Value) -> String {
         k["max_runs"].as_u64(),
         list("models"),
         list("routes"),
+        k["claude_mode"].as_str().unwrap_or("inherit"),
     )
 }
 
@@ -1105,9 +1123,9 @@ fn key_set_limits(
 ) -> Result<keys::KeyLimits, String> {
     let unset = |name: &str| o.unset.iter().any(|u| u == name);
     let given = o.max_runs.is_some() || o.models.is_some() || o.routes.is_some() || o.expires_days.is_some();
-    if !given && o.unset.is_empty() {
+    if !given && o.key_mode.is_none() && o.unset.is_empty() {
         return Err("keys set takes --max-runs <n|default>, --models <a,b|all>, --routes <r,s|all> or \
-                    --expires <days|never>"
+                    --expires <days|never> or --claude-mode <inherit|cli|json>"
             .into());
     }
     if let Some(routes) = &o.routes {
@@ -1123,6 +1141,7 @@ fn key_set_limits(
         }
     };
     Ok(keys::KeyLimits {
+        claude_mode: o.key_mode,
         max_runs: if unset("max-runs") { None } else { o.max_runs.or(now.0) },
         models: pick("models", o.models.clone(), now.1),
         routes: pick("routes", o.routes.clone(), now.2),
@@ -1190,6 +1209,7 @@ fn keys_remote(o: &Opts, remote: crate::remote::Remote) -> Result<String, String
             add("--max-runs", o.max_runs.map(|n| n.to_string()));
             add("--models", o.models.as_ref().map(|m| m.join(",")));
             add("--routes", o.routes.as_ref().map(|r| r.join(",")));
+            add("--claude-mode", o.key_mode.map(|m| m.as_str().into()));
             if label.split_whitespace().count() != 1 {
                 return Err("give one label (no spaces), then any options".into());
             }
@@ -1236,8 +1256,11 @@ fn keys_remote(o: &Opts, remote: crate::remote::Remote) -> Result<String, String
                 keys::Expiry::At(_) => json!(o.expires_days),
                 keys::Expiry::Keep => json!("keep"),
             };
-            let v = link.call(json!({"cmd": "key_set", "name": k["id"], "max_runs": limits.max_runs,
-                "models": limits.models, "routes": limits.routes, "expires": expires}))?;
+            let cmd = if limits.claude_mode.is_some() { "key_set_mode" } else { "key_set" };
+            let v = link.call(
+                json!({"cmd": cmd, "claude_mode":limits.claude_mode,"name": k["id"], "max_runs": limits.max_runs,
+                "models": limits.models, "routes": limits.routes, "expires": expires}),
+            )?;
             Ok(format!("{}\nits next request is held to these limits; runs it started keep theirs\n", key_line_of(&v)))
         }
         ["prune"] => {
@@ -1382,6 +1405,10 @@ mod tests {
         assert!(list.contains("phone") && list.contains("max 1 runs") && !list.contains(&key));
         let json = super::keys(&base(&["list", "--json"])).unwrap();
         assert!(!json.contains("hash") && !json.contains("salt"));
+        assert!(parse_opts(vec!["--claude-mode".into(), "auto".into()]).is_err());
+        assert!(super::keys(&base(&["set", "phone", "--claude-mode", "json"])).unwrap().contains("Claude json"));
+        assert!(super::keys(&base(&["list"])).unwrap().contains("max 1 runs; Claude json"));
+        assert!(!super::keys(&base(&["set", "phone", "--claude-mode", "inherit"])).unwrap().contains("Claude json"));
         let rotated = super::keys(&base(&["rotate", "phone"])).unwrap();
         let new_key = rotated.lines().next().unwrap().to_string();
         assert_ne!(new_key, key);

@@ -514,6 +514,9 @@ impl Gateway {
                 return Err(Error::invalid("a key of a gateway on another machine takes a label without spaces"));
             }
             let mut line = label.to_string();
+            if new.claude_mode != keys::KeyMode::Inherit {
+                line += &format!(" --claude-mode {}", new.claude_mode.as_str());
+            }
             if let Some(d) = new.expires_days {
                 line += &format!(" --expires {d}");
             }
@@ -544,6 +547,7 @@ impl Gateway {
         }
         let path = self.keys_path()?;
         let options = KeyOptions {
+            claude_mode: new.claude_mode,
             expires: new.expires_days.map(|d| keys::now() + d * 86_400),
             max_runs: new.max_runs.map(|n| n as usize),
             models,
@@ -1031,6 +1035,9 @@ impl Gateway {
             let before = words(k.max_runs, k.models.as_deref(), k.routes.as_deref());
             let after = words(edit.max_runs, limits.models.as_deref(), limits.routes.as_deref());
             let mut changes = Vec::new();
+            if let Some(mode) = limits.claude_mode.filter(|m| *m != k.claude_mode) {
+                changes.push(format!("Claude mode from {} to {}", k.claude_mode.as_str(), mode.as_str()));
+            }
             if before != after {
                 changes.push(format!("its own limits from \"{before}\" to \"{after}\""));
             }
@@ -1063,7 +1070,10 @@ impl Gateway {
                 (false, Some(d)) => json!(d),
                 (false, None) => json!("keep"),
             };
-            let v = self.call(json!({"cmd": "key_set", "name": id, "max_runs": limits.max_runs,
+            // An older gateway must reject an override instead of silently ignoring it.
+            let cmd = if limits.claude_mode.is_some() { "key_set_mode" } else { "key_set" };
+            let v = self
+                .call(json!({"cmd": cmd,"claude_mode":limits.claude_mode, "name": id, "max_runs": limits.max_runs,
                 "models": limits.models, "routes": limits.routes, "expires": expires}))?;
             return Ok(KeyChange {
                 note: format!(
@@ -1348,7 +1358,13 @@ fn key_limits_of(edit: &KeyEdit) -> Result<keys::KeyLimits> {
         (false, Some(d)) => keys::Expiry::At(keys::now() + d * 86_400),
         (false, None) => keys::Expiry::Keep,
     };
-    Ok(keys::KeyLimits { max_runs: edit.max_runs.map(|n| n as usize), models, routes, expires })
+    Ok(keys::KeyLimits {
+        claude_mode: edit.claude_mode,
+        max_runs: edit.max_runs.map(|n| n as usize),
+        models,
+        routes,
+        expires,
+    })
 }
 
 #[cfg(test)]

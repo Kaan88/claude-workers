@@ -450,6 +450,7 @@ impl App {
                     // The line under the title, two fields and the expiry instead of four fields.
                     bh = p.paragraph_height(Face::Ui, 12.5, inner, EDIT_TEXT) + 10.0 + 3.0 * 62.0 + 26.0 + 30.0 + 8.0;
                 }
+                bh += 36.0;
                 if let Some(e) = error {
                     bh += 10.0 + p.paragraph_height(Face::Ui, 13.0, inner, e);
                 }
@@ -540,7 +541,7 @@ impl App {
                 }
             }
             Dialog::NewKey { picker: Some(picker), .. } => picker.paint(ui, p, x, y, inner),
-            Dialog::NewKey { edit: Some(_), routes, expiry, error, .. } => {
+            Dialog::NewKey { edit: Some(_), routes, expiry, error, mode, .. } => {
                 y += ui::para(p, x, y, inner, EDIT_TEXT, 12.5, pal.muted) + 10.0;
                 for (id, label, help) in [
                     (FieldId::KeyMaxRuns, "Runs at once", "Empty: the gateway's default. 1 to 1024."),
@@ -559,6 +560,16 @@ impl App {
                     p.text(Face::Ui, 12.0, fx + 128.0, y + 36.0, "days from now", pal.muted, 120.0);
                 }
                 y += 62.0;
+                p.text(Face::Semibold, 12.5, x, y + 14.0, "Claude mode", pal.text, 125.0);
+                ui.selector(
+                    p,
+                    x + 128.0,
+                    y,
+                    &["Gateway default", "Interactive CLI", "Print JSON"],
+                    *mode,
+                    Act::KeyMode,
+                );
+                y += 36.0;
                 p.text(Face::Semibold, 12.5, x, y + 8.0, "Routes (none ticked: all)", pal.text, inner);
                 y += 26.0;
                 let mut rx = x - 6.0;
@@ -571,7 +582,7 @@ impl App {
                     ui::para(p, x, y, inner, e, 13.0, ink(&pal, Level::Bad));
                 }
             }
-            Dialog::NewKey { routes, error, .. } => {
+            Dialog::NewKey { routes, error, mode, .. } => {
                 let rows = [
                     (FieldId::KeyLabel, "Label", "Who or what the key is for: letters, digits, spaces, . _ - @"),
                     (FieldId::KeyExpires, "Expires after (days)", "Empty: never. 1 to 3650."),
@@ -584,6 +595,16 @@ impl App {
                     self.key_field(ui, p, id, Rect::new(x, y + 20.0, inner, 32.0), focused);
                     y += 62.0;
                 }
+                p.text(Face::Semibold, 12.5, x, y + 14.0, "Claude mode", pal.text, 125.0);
+                ui.selector(
+                    p,
+                    x + 128.0,
+                    y,
+                    &["Gateway default", "Interactive CLI", "Print JSON"],
+                    *mode,
+                    Act::KeyMode,
+                );
+                y += 36.0;
                 p.text(Face::Semibold, 12.5, x, y + 8.0, "Routes (none ticked: all)", pal.text, inner);
                 y += 26.0;
                 let mut rx = x - 6.0;
