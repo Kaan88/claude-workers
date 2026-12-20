@@ -1226,6 +1226,31 @@ same way). A conversation of several turns begins with the gateway's own words a
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.
 
+### Discovering and approving new models
+
+In Desktop, open **Gateway → Server status → Model discovery** and choose **Enable hourly
+model checks**. This is optional. The Gateway checks Claude Code's initialization
+response, `codex debug models` and `agy models` on its own machine, using its own
+CLI environments. Codex and Antigravity must already be configured. These checks send
+no chat prompt. They run on enable, at startup and hourly. **Check now** requests
+another scan. A catalog entry does not guarantee that a subscription can run the model.
+
+**Approve** adds one exact model ID and provider to the running Gateway and saves
+it for restarts. For Antigravity you can choose a family such as `gemini-helium`
+or a specific ID such as `gemini-helium-high`. Unrestricted clients can use the new
+route immediately. Edit restricted API keys separately if needed. Refresh clients
+that cache `/v1/models`. An existing ID always keeps its route during a scan.
+Missing models and failed probes never delete routes.
+
+Until discovery is first enabled, `--claude-catalog on` continues to add Claude IDs
+at startup. Enabling discovery preserves those already served and requires approval
+for future additions. **Pause hourly checks** keeps this policy and all approvals.
+The Gateway stores the policy in `approved-models.json` in its private state directory.
+Explicit startup routes take precedence. To withdraw a saved addition, stop the
+Gateway, back up that file, remove the ID from `approved`, then restart. Explicit
+routes must be changed in the original configuration. Removing the entire policy
+file restores the previous startup behavior, including `--claude-catalog on`.
+
 ### Models served by the Codex CLI
 
 `--codex <path>` names the Codex executable and `--codex-model <id>` (repeatable) the models it
@@ -1323,7 +1348,7 @@ the client note. What differs:
 
 ### Models served by the Antigravity CLI
 
-`--agy-model <family>` (repeatable, e.g. `gemini-4-neon`, `claude-sonnet-5-5`) adds models served
+`--agy-model <family>` (repeatable, e.g. `gemini-4-neon`, `gemini-helium`, `claude-sonnet-5-5`) adds models served
 by Google's Antigravity CLI (`agy`), with `--agy <path>` naming the executable (default `agy` when
 any `--agy-model` is given; give an absolute path for `systemd-unit`). Each model is listed in
 `/v1/models` under that id, after Claude and Codex models, and a request for it runs

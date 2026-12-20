@@ -24,6 +24,7 @@ mod codex_rollout;
 pub mod completions;
 pub mod config;
 pub mod ctl;
+mod discovery;
 pub mod http;
 pub mod image;
 mod image_output;

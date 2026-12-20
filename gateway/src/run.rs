@@ -878,7 +878,7 @@ pub(crate) async fn start(
         return Err(StartError::Busy);
     }
     let limits = state.limits();
-    let backend = Backend::of(&state.config, &req.model);
+    let backend = Backend::of(&state.routing(), &req.model);
     let scope = session
         .zip(key.as_ref())
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));

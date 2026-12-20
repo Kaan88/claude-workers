@@ -396,6 +396,15 @@ pub(super) fn render(dir: &Path, work: &Path, ux_steps: bool) {
     modal(&mut app, dir, "bridge-setup", Action::BridgeSetup);
 
     app.show(Page::Overview);
+    for (name, w, h) in [("model-discovery", 1240.0, 820.0), ("model-discovery-min", 880.0, 560.0)] {
+        super::shot_sized(&mut app, dir, name, w, h);
+        app.scroll[Page::Overview.index()] = 770.0;
+        super::shot_sized(&mut app, dir, name, w, h);
+        for provider in ["Claude", "Codex", "Antigravity"] {
+            assert!(app.hits.iter().any(|(_, a)| matches!(a, Act::Discovery("approve", p, _) if p == provider)));
+        }
+    }
+    app.scroll[Page::Overview.index()] = 0.0;
     let target = RouteTarget::Worker("gateway-reviewer".into());
     modal(&mut app, dir, "test-route", Action::TestRoute(Some(target.clone())));
     app.running_route_fixture(target.clone());
@@ -588,6 +597,17 @@ fn status() -> Status {
             run_ends: BTreeMap::new(),
             locked_addresses: 0,
             models: MODELS.into_iter().map(str::to_owned).collect(),
+            discovery: Some(model_gateway::panel::Discovery {
+                enabled: true,
+                scanning: false,
+                checked: Some(1797768000),
+                failed: Vec::new(),
+                candidates: BTreeMap::from([
+                    ("Antigravity".into(), vec!["gemini-helium".into()]),
+                    ("Claude".into(), vec!["claude-haiku-5-5".into()]),
+                    ("Codex".into(), vec!["gpt-6.3-astra".into()]),
+                ]),
+            }),
             keys: KeyCounts { required: true, named_live: 2, ..Default::default() },
             public: Public { configured: true, ..Default::default() },
             runs: vec![],

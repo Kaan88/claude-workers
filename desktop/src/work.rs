@@ -20,6 +20,12 @@ use crate::setup::{Check, Probe};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     Status,
+    Discovery {
+        action: &'static str,
+        provider: String,
+        model: String,
+        plan: Option<String>,
+    },
     Setup(Probe),
     Keys,
     Usage(u64),
@@ -131,6 +137,7 @@ impl Job {
     fn plan_mut(&mut self) -> Option<&mut Option<String>> {
         match self {
             Job::CancelRun { plan, .. }
+            | Job::Discovery { plan, .. }
             | Job::EndWaiting { plan, .. }
             | Job::Drain { plan, .. }
             | Job::RevokeKey { plan, .. }
@@ -180,6 +187,8 @@ impl Job {
             Job::SetAccess { .. } => ("Change Cloudflare Access?", "Save"),
             Job::SetLimit { .. } => ("Change the limit?", "Change it"),
             Job::SaveLimits { .. } => ("Save the limits?", "Save"),
+            Job::Discovery { action: "approve", .. } => ("Approve this model?", "Approve"),
+            Job::Discovery { .. } => ("Change model discovery?", "Apply"),
             Job::UpdateKey { .. } => ("Change the key's limits?", "Change them"),
             _ => ("Are you sure?", "Yes, do it"),
         }
@@ -190,6 +199,10 @@ impl Job {
 pub fn run(gw: &Gateway, job: &Job) -> Result<Reply, Error> {
     Ok(match job {
         Job::Status => Reply::Status(Box::new(gw.status())),
+        Job::Discovery { action, provider, model, plan } => {
+            gw.discovery_planned(action, provider, model, plan.as_deref())?;
+            Reply::Done
+        }
         Job::Setup(probe) => return probe.run(gw),
         Job::Keys => Reply::Keys(gw.keys()?),
         Job::Usage(days) => Reply::Usage(Box::new(gw.usage(*days)?)),

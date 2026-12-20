@@ -319,6 +319,17 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
     };
     match request.get("cmd").and_then(Value::as_str) {
         Some("status") => ok(status(state)),
+        Some("discovery") => {
+            let gateway = state.clone();
+            let action = arg("action").unwrap_or_default().to_owned();
+            let provider = arg("provider").unwrap_or_default().to_owned();
+            let model = arg("model").unwrap_or_default().to_owned();
+            match tokio::task::spawn_blocking(move || gateway.discovery.change(&action, &provider, &model)).await {
+                Ok(Ok(())) => ok(json!({})),
+                Ok(Err(message)) => err(message),
+                Err(_) => err("could not update model discovery"),
+            }
+        }
         Some("usage") => {
             let days = request.get("days").and_then(Value::as_u64).unwrap_or(14).clamp(1, 400) as usize;
             let now = crate::keys::now();
@@ -643,7 +654,7 @@ pub fn status(state: &State) -> Value {
     let file = state.keys.file();
     let now = crate::keys::now();
     let named = file.keys.iter().filter(|k| k.revoked.is_none() && k.expires.is_none_or(|e| now < e)).count();
-    let config = &state.config;
+    let config = state.routing();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
@@ -652,6 +663,7 @@ pub fn status(state: &State) -> Value {
             "/v1/messages/count_tokens", "/v1/complete", "/v1/images/generations", "/v1/images/edits",
             "/v1/images/variations", "/v1/models", "/health", "/healthz"],
         "models": config.models,
+        "discovery": state.discovery.view(),
         "keys": {
             "required": state.keys.required(),
             "unnamed": state.keys.plain_count(),

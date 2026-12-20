@@ -161,6 +161,7 @@ pub enum Act {
     RevokeKey(String),
     PruneKeys,
     UsageDays(usize),
+    Discovery(&'static str, String, String),
     UsageGroup(usize),
     Public(bool),
     CancelPublic,
@@ -785,6 +786,9 @@ impl App {
             Act::RotateKey(name) => self.send(Job::RotateKey { name, days: None, plan: None }),
             Act::RevokeKey(name) => self.send(Job::RevokeKey { name, plan: None }),
             Act::PruneKeys => self.send(Job::PruneKeys { plan: None }),
+            Act::Discovery(action, provider, model) => {
+                self.send(Job::Discovery { action, provider, model, plan: None })
+            }
             Act::UsageDays(i) => {
                 self.usage_days = i.min(DAYS.len() - 1);
                 self.usage.loading = true;
@@ -1344,6 +1348,14 @@ impl App {
                 self.send(Job::Limits);
             }
             (Job::SaveLimits { .. }, Reply::LimitChange(c)) => self.toast(sentence(&c.note), Level::Good),
+            (Job::Discovery { action, model, .. }, Reply::Done) => {
+                let text = match action {
+                    "approve" => format!("{model} is available now."),
+                    "pause" => "Model checks paused.".into(),
+                    _ => "Model check requested.".into(),
+                };
+                self.toast(text, Level::Good);
+            }
             (Job::RevokeKey { .. } | Job::PruneKeys { .. } | Job::UpdateKey { .. }, Reply::KeyChange(c)) => {
                 self.toast(sentence(&c.note), Level::Good);
                 self.keys.loading = true;

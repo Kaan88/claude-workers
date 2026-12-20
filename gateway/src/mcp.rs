@@ -94,7 +94,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            if matches!(Backend::of(&state.config, &run.model), Backend::Codex | Backend::Agy) {
+            if matches!(Backend::of(&state.routing(), &run.model), Backend::Codex | Backend::Agy) {
                 // An id of the gateway's own when Codex gave none: it only tells the calls of a
                 // run apart, and never leaves the gateway.
                 let given = crate::codex::call_id(&params).map(Ok);

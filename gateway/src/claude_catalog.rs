@@ -7,8 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::{cli, config, log, openai::ModelLimits};
 
-pub(crate) async fn load(config: &mut config::Config, env: &[(OsString, OsString)]) {
-    let result = tokio::time::timeout(Duration::from_secs(12), probe(config, env)).await;
+pub(crate) async fn load(config: &mut config::Config, env: &[(OsString, OsString)], expand: bool) {
+    let result = tokio::time::timeout(Duration::from_secs(12), probe(config, env, expand)).await;
     let Ok(Some(added)) = result else {
         log::line(format_args!("Claude catalog probe incomplete; keeping only verified entries"));
         return;
@@ -29,7 +29,7 @@ fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
     added
 }
 
-async fn probe(config: &mut config::Config, env: &[(OsString, OsString)]) -> Option<usize> {
+pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsString)], expand: bool) -> Option<usize> {
     let dir = cli::RunDir::create(&crate::secret::random_hex(16).ok()?).ok()?;
     let mut command = tokio::process::Command::new(&config.claude);
     command
@@ -62,7 +62,8 @@ async fn probe(config: &mut config::Config, env: &[(OsString, OsString)]) -> Opt
         let line = lines.next_line().await.ok()??;
         let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
         if frame["type"] == "control_response" && frame["response"]["request_id"] == "catalog" {
-            let added = merge(config, parse(line.as_bytes())?);
+            let ids = parse(line.as_bytes())?;
+            let added = if expand { merge(config, ids) } else { 0 };
             break (added, frame);
         }
     };

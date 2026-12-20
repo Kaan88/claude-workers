@@ -100,20 +100,19 @@ pub(crate) async fn load_limits(cfg: &mut crate::config::Config, env: &[(OsStrin
     let Ok(v) = serde_json::from_slice::<Value>(&raw) else { return };
     for entry in v["models"].as_array().into_iter().flatten() {
         let Some(model) = entry["slug"].as_str().filter(|m| cfg.is_codex(m)) else { continue };
-        use crate::openai::ModelLimits;
-        let context = ModelLimits::reported(entry, &["context_window"]).and_then(|n| {
-            match entry.get("effective_context_window_percent") {
-                None | Some(Value::Null) => Some(n),
-                Some(percent) => {
-                    percent.as_u64().filter(|p| (1..=100).contains(p)).map(|p| n * p / 100).filter(|n| *n > 0)
-                }
-            }
-        });
-        cfg.model_limits.insert(
-            model.to_owned(),
-            ModelLimits { context, output: ModelLimits::reported(entry, &["max_output_tokens"]) },
-        );
+        cfg.model_limits.insert(model.to_owned(), catalog_limits(entry));
     }
+}
+
+pub(crate) fn catalog_limits(entry: &Value) -> crate::openai::ModelLimits {
+    use crate::openai::ModelLimits;
+    let context = ModelLimits::reported(entry, &["context_window"]).and_then(|n| {
+        match entry.get("effective_context_window_percent") {
+            None | Some(Value::Null) => Some(n),
+            Some(percent) => percent.as_u64().filter(|p| (1..=100).contains(p)).map(|p| n * p / 100).filter(|n| *n > 0),
+        }
+    });
+    ModelLimits { context, output: ModelLimits::reported(entry, &["max_output_tokens"]) }
 }
 
 /// The gateway's MCP endpoint for one run, as Codex is told of it.

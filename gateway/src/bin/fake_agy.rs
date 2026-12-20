@@ -22,6 +22,10 @@ const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["models"] {
+        println!("gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\n--invalid\tSkip");
+        return ExitCode::SUCCESS;
+    }
     let Some(fixtures) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) else {
         return ExitCode::from(3);
     };

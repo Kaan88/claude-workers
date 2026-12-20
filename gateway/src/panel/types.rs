@@ -67,6 +67,7 @@ pub struct Running {
     pub run_ends: BTreeMap<String, u64>,
     pub locked_addresses: u64,
     pub models: Vec<String>,
+    pub discovery: Option<Discovery>,
     pub keys: KeyCounts,
     pub public: Public,
     pub runs: Vec<Run>,
@@ -75,6 +76,15 @@ pub struct Running {
     /// The limits that may change while it runs.
     pub live_limits: Vec<String>,
     pub config: GatewayConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Discovery {
+    pub enabled: bool,
+    pub scanning: bool,
+    pub checked: Option<u64>,
+    pub failed: Vec<String>,
+    pub candidates: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -233,6 +243,7 @@ impl Running {
             run_ends: counts(&v["stats"]["run_ends"]),
             locked_addresses: n(&v["locked_addresses"]),
             models: strings(&v["models"]),
+            discovery: serde_json::from_value(v["discovery"].clone()).ok(),
             keys: KeyCounts {
                 required: v["keys"]["required"] == true,
                 unnamed: n(&v["keys"]["unnamed"]),
