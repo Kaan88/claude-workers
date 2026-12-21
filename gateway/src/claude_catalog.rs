@@ -96,6 +96,7 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
             config.model_limits.insert(
                 model.clone(),
                 ModelLimits {
+                    effort: Default::default(),
                     context: if base == upstream {
                         ModelLimits::reported(e, &["contextWindow", "maxInputTokens"])
                     } else {
@@ -150,7 +151,7 @@ fn aliases(entries: &[Value]) -> std::collections::BTreeMap<String, String> {
         .filter_map(|entry| {
             let alias = entry["value"].as_str()?;
             let id = entry["resolvedModel"].as_str()?;
-            (matches!(alias, "opus" | "sonnet" | "haiku" | "fable")
+            (matches!(alias, "default" | "opus" | "sonnet" | "haiku" | "fable")
                 && id.starts_with("claude-")
                 && config::valid_model_name(id))
             .then(|| (alias.into(), id.into()))

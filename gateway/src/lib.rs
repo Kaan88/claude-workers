@@ -25,6 +25,7 @@ pub mod completions;
 pub mod config;
 pub mod ctl;
 mod discovery;
+mod effort;
 pub mod http;
 pub mod image;
 mod image_output;

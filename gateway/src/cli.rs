@@ -145,35 +145,13 @@ pub fn child_env(
 /// and without it the CLI thinks as it does by itself. Read from CLI 2.1.333 and measured there.
 pub const THINKING_ENV: &str = "MAX_THINKING_TOKENS";
 
-/// What [`THINKING_ENV`] is set to for a run, if it is set at all. With `--thinking always`
-/// never. With `--thinking request`, the first of these that applies:
-///
-/// 1. the request's `thinking` is `disabled`: `0`;
-/// 2. it is `enabled`: its `budget_tokens`, or nothing when it names none the CLI can be
-///    given; `adaptive`, or anything else that is not null: nothing;
-/// 3. the request names an effort: nothing for one above `low`, `0` for `low` (which is also
-///    what OpenAI's `minimal` and `none` were read as);
-/// 4. the gateway has an `--effort` of its own, whatever its level: nothing;
-/// 5. otherwise `0`.
-///
-/// "Nothing" leaves the CLI as it is by itself, thinking included, so every case the gateway
-/// cannot tell falls on the side of how it was before.
-pub fn thinking_tokens(
-    mode: ThinkingMode,
-    asked: Option<Thinking>,
-    request_effort: Option<&str>,
-    own_effort: Option<&str>,
-) -> Option<u32> {
-    if mode == ThinkingMode::Always {
-        return None;
-    }
-    match (asked, request_effort) {
-        (Some(Thinking::Off), _) => Some(0),
-        (Some(Thinking::On(budget)), _) => budget,
-        (None, Some("low")) => Some(0),
-        (None, Some(_)) => None,
-        (None, None) if own_effort.is_some() => None,
-        (None, None) => Some(0),
+/// Only explicit off disables thinking. Otherwise leave the model in control,
+/// optionally honoring a Messages budget in request mode.
+pub fn thinking_tokens(mode: ThinkingMode, asked: Option<Thinking>) -> Option<u32> {
+    match asked {
+        Some(Thinking::Off) => Some(0),
+        Some(Thinking::On(budget)) if mode == ThinkingMode::Request => budget,
+        _ => None,
     }
 }
 
@@ -412,26 +390,13 @@ mod tests {
         use ThinkingMode::{Always, Request};
         let on = |budget| Some(Thinking::On(budget));
         let off = Some(Thinking::Off);
-        // Nothing asked: off, unless the gateway has an effort of its own.
-        assert_eq!(thinking_tokens(Request, None, None, None), Some(0));
-        assert_eq!(thinking_tokens(Request, None, None, Some("low")), None);
-        assert_eq!(thinking_tokens(Request, None, None, Some("high")), None);
-        // The request's effort: above low asks, low does not, and it counts before the gateway's.
-        for level in ["medium", "high", "xhigh", "max"] {
-            assert_eq!(thinking_tokens(Request, None, Some(level), None), None, "{level}");
+        for mode in [Request, Always] {
+            assert_eq!(thinking_tokens(mode, None), None);
+            assert_eq!(thinking_tokens(mode, off), Some(0));
+            assert_eq!(thinking_tokens(mode, on(None)), None);
         }
-        assert_eq!(thinking_tokens(Request, None, Some("low"), None), Some(0));
-        assert_eq!(thinking_tokens(Request, None, Some("low"), Some("max")), Some(0));
-        // The request's `thinking` counts before any effort.
-        assert_eq!(thinking_tokens(Request, off, Some("max"), Some("max")), Some(0));
-        assert_eq!(thinking_tokens(Request, on(None), Some("low"), None), None);
-        assert_eq!(thinking_tokens(Request, on(Some(2048)), None, None), Some(2048));
-        // `always`: never set.
-        for asked in [None, off, on(None), on(Some(2048))] {
-            for effort in [None, Some("low"), Some("high")] {
-                assert_eq!(thinking_tokens(Always, asked, effort, None), None);
-            }
-        }
+        assert_eq!(thinking_tokens(Request, on(Some(2048))), Some(2048));
+        assert_eq!(thinking_tokens(Always, on(Some(2048))), None);
     }
 
     /// The sweep of one gateway and the run directories of another: a live run's directory

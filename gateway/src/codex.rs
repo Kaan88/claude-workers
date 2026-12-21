@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::{valid_model_name, EFFORTS};
+use crate::config::valid_model_name;
+use crate::effort::LEVELS as EFFORTS;
 use crate::image::Image;
 use crate::openai::{Content, Part};
 use crate::stream::{CliEvent, Refused, Usage, MAX_ARGUMENTS};
@@ -112,7 +113,11 @@ pub(crate) fn catalog_limits(entry: &Value) -> crate::openai::ModelLimits {
             Some(percent) => percent.as_u64().filter(|p| (1..=100).contains(p)).map(|p| n * p / 100).filter(|n| *n > 0),
         }
     });
-    ModelLimits { context, output: ModelLimits::reported(entry, &["max_output_tokens"]) }
+    ModelLimits {
+        context,
+        output: ModelLimits::reported(entry, &["max_output_tokens"]),
+        effort: crate::effort::Profile::codex(entry),
+    }
 }
 
 /// The gateway's MCP endpoint for one run, as Codex is told of it.

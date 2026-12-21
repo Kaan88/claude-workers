@@ -430,7 +430,7 @@ fn resumed_turn_uses_only_new_rollout_records_and_reconciles_tool_usage() {
 
 #[test]
 fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
-    let gateway = codex_gateway(plain(), &["--effort", "low"]);
+    let gateway = codex_gateway(plain(), &[]);
     let ids: Vec<String> = gateway.request("GET", "/v1/models", None, None).json()["data"]
         .as_array()
         .unwrap()
@@ -488,7 +488,7 @@ fn a_codex_model_answers_on_every_route_from_a_locked_down_cli() {
         }
         assert!(!args.iter().any(|a| a == "--enable" || a.contains("danger")));
         assert_eq!(after("-m"), [CODEX_MODEL]);
-        assert!(set.contains(&"model_reasoning_effort=\"low\""));
+        assert!(!set.iter().any(|s| s.starts_with("model_reasoning_effort=")), "unknown slug passes through");
         assert!(!set.iter().any(|v| v.starts_with("mcp_servers")), "no MCP server without tools");
         // Codex's catalog as the run got it: no model in it has sub-agents or `apply_patch`.
         let models = r["catalog"]["models"].as_array().expect("a catalog file");
@@ -581,9 +581,8 @@ fn whole_messages_stream_one_at_a_time_and_another_model_still_runs_claude() {
     let claude: Vec<&Value> = records.iter().filter(|r| r["cli"] != "codex").collect();
     assert_eq!(claude.len(), 1);
     assert!(claude[0]["args"].as_array().unwrap().iter().any(|a| a == "--tools"));
-    // `--thinking request` is for the Claude CLI alone: its run, which asked for no thinking,
-    // has the variable, and no Codex run has it, though none of them asked either.
-    assert_eq!(claude[0]["max_thinking_tokens"], "0");
+    // Neither CLI receives a thinking override by default.
+    assert_eq!(claude[0]["max_thinking_tokens"], Value::Null);
     for codex in records.iter().filter(|r| r["cli"] == "codex") {
         assert!(!env_of(codex).contains(&"MAX_THINKING_TOKENS".to_string()), "{codex}");
     }

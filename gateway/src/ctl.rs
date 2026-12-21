@@ -378,7 +378,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
          codex         {}\n\
          agy           {}\n\
          models        {}\n\
-         effort        {}\n\
+         legacy effort {}\n\
          cors          {}\n\
          proxies       {}\n\
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
@@ -439,9 +439,9 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.claude_mode.as_str(),
         match l.thinking {
             crate::config::ThinkingMode::Request => {
-                "request (a Claude run thinks when its request asks for thinking or for an effort above low)"
+                "request (honor Claude thinking budgets and explicit off)"
             }
-            crate::config::ThinkingMode::Always => "always (the Claude CLI thinks before every answer)",
+            crate::config::ThinkingMode::Always => "always (delegate budgets to Claude; honor explicit off)",
         },
     )
 }
