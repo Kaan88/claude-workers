@@ -630,7 +630,7 @@ async fn authorized(
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             let routing = state.routing();
-            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, &routing.model_limits) {
+            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, Some(&routing)) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -641,7 +641,7 @@ async fn authorized(
             let id = openai::percent_decode(raw).unwrap_or_default();
             let routing = state.routing();
             match routing.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::catalog_model(model, routing.model_limits.get(model))),
+                Some(model) => http::json(200, openai::catalog_model(model, Some(&routing))),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
@@ -952,7 +952,7 @@ async fn answer(
     if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
     }
-    if backend == run::Backend::Agy
+    if !backend.supports_image_input()
         && (shape.images > 0
             || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
     {

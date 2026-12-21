@@ -180,6 +180,10 @@ pub enum Backend {
 }
 
 impl Backend {
+    pub(crate) fn supports_image_input(self) -> bool {
+        self != Backend::Agy
+    }
+
     /// The CLI that serves `model`: Codex for `--codex-model`, Antigravity for `--agy-model`,
     /// Claude for the rest.
     pub fn of(config: &Config, model: &str) -> Backend {
