@@ -1560,7 +1560,7 @@ pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) ->
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
 /// Anthropic Models API's `type`, `display_name`, `created_at` and effort capabilities (the CLI
 /// takes every level with every model).
-fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
+fn model_json(id: &str, routing: Option<&crate::config::Config>) -> Value {
     let level = json!({"supported": true});
     let mut entry = json!({
         "id": id,
@@ -1573,7 +1573,17 @@ fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
         "capabilities": {"effort": {"supported": true, "low": level, "medium": level, "high": level,
             "xhigh": level, "max": level}},
     });
-    if let Some(limits) = limits {
+    if let Some(config) = routing {
+        use crate::run::Backend;
+        let backend = Backend::of(config, id);
+        entry["gateway_provider"] = json!(match backend {
+            Backend::Claude => "Claude",
+            Backend::Codex => "Codex",
+            Backend::Agy => "Antigravity",
+        });
+        entry["capabilities"]["image_input"] = json!({"supported": backend.supports_image_input()});
+    }
+    if let Some(limits) = routing.and_then(|c| c.model_limits.get(id)) {
         if let Some(n) = limits.context {
             entry["context_window"] = json!(n);
         }
@@ -1596,15 +1606,13 @@ impl ModelLimits {
     }
 }
 
-type Catalog = std::collections::HashMap<String, ModelLimits>;
-
 /// A page of models in a form both kinds of client read.
 pub fn models_body(models: &[String], has_more: bool) -> Bytes {
-    page_body(models, has_more, &Catalog::new())
+    page_body(models, has_more, None)
 }
 
-fn page_body(models: &[String], has_more: bool, catalog: &Catalog) -> Bytes {
-    let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog.get(m))).collect();
+fn page_body(models: &[String], has_more: bool, catalog: Option<&crate::config::Config>) -> Bytes {
+    let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog)).collect();
     let page = json!({
         "object": "list",
         "data": data,
@@ -1619,14 +1627,14 @@ fn page_body(models: &[String], has_more: bool, catalog: &Catalog) -> Bytes {
 /// (the models after that one) or `before_id` (the page just before it). `default_limit`: the
 /// page size without `limit` (none: all). An id that is not offered gives an empty page.
 pub fn models_page(models: &[String], query: Option<&str>, default_limit: Option<usize>) -> Result<Bytes, Refusal> {
-    catalog_page(models, query, default_limit, &Catalog::new())
+    catalog_page(models, query, default_limit, None)
 }
 
 pub(crate) fn catalog_page(
     models: &[String],
     query: Option<&str>,
     default_limit: Option<usize>,
-    catalog: &Catalog,
+    catalog: Option<&crate::config::Config>,
 ) -> Result<Bytes, Refusal> {
     let mut limit = default_limit;
     let (mut after, mut before) = (None, None);
@@ -1696,8 +1704,8 @@ pub fn model_body(id: &str) -> Bytes {
     catalog_model(id, None)
 }
 
-pub(crate) fn catalog_model(id: &str, limits: Option<&ModelLimits>) -> Bytes {
-    Bytes::from(model_json(id, limits).to_string())
+pub(crate) fn catalog_model(id: &str, routing: Option<&crate::config::Config>) -> Bytes {
+    Bytes::from(model_json(id, routing).to_string())
 }
 
 #[cfg(test)]

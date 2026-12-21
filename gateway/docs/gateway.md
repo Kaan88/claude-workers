@@ -1270,6 +1270,12 @@ approve `claude:claude-opus-5-5` to use that exact version through Claude.
 Send the complete qualified ID in requests and key allowlists. The Gateway
 removes the prefix only when invoking the provider. Existing permissions for
 the original ID do not grant access to the new route.
+
+Both model list and detail responses include `gateway_provider` (Claude,
+Codex or Antigravity) and `capabilities.image_input.supported`. Use these
+fields to label routes and check image input before sending. Antigravity's
+stream input is text-only, including for Claude IDs served by Antigravity.
+
 Back up `approved-models.json` before approving qualified routes. A Gateway
 at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
 file if rolling back to that version.
