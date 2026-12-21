@@ -21,8 +21,11 @@ fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
     let at = config.models.len() - config.codex_models.len() - config.agy_models.len();
     let mut added = 0;
     for id in ids {
-        if !config.models.contains(&id) {
-            config.models.insert(at + added, id);
+        if let Some(name) = crate::discovery::public_id(config, "Claude", &id) {
+            if name != id {
+                config.upstream_models.insert(name.clone(), id);
+            }
+            config.models.insert(at + added, name);
             added += 1;
         }
     }
@@ -71,6 +74,7 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
     // A CLI without these controls still supplies its catalog.
     let (added, init) = frame;
     let entries = init["response"]["response"]["models"].as_array()?;
+    config.claude_aliases = aliases(entries);
     'models: for (i, model) in config
         .models
         .iter()
@@ -81,17 +85,18 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
         .into_iter()
         .enumerate()
     {
-        let base = model.strip_suffix("[1m]").unwrap_or(&model);
+        let upstream = config.upstream_models.get(&model).unwrap_or(&model);
+        let base = upstream.strip_suffix("[1m]").unwrap_or(upstream);
         let entry = entries
             .iter()
-            .find(|e| e["value"] == model || e["resolvedModel"] == model)
+            .find(|e| e["value"] == *upstream || e["resolvedModel"] == *upstream)
             .or_else(|| entries.iter().find(|e| e["value"] == base));
-        let resolved = entry.and_then(|e| e["resolvedModel"].as_str()).unwrap_or(&model);
+        let resolved = entry.and_then(|e| e["resolvedModel"].as_str()).unwrap_or(upstream);
         if let Some(e) = entry {
             config.model_limits.insert(
                 model.clone(),
                 ModelLimits {
-                    context: if base == model {
+                    context: if base == upstream {
                         ModelLimits::reported(e, &["contextWindow", "maxInputTokens"])
                     } else {
                         None
@@ -104,7 +109,7 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
             let id = format!("{i}-{subtype}");
             let mut request = serde_json::json!({"subtype":subtype});
             if subtype == "set_model" {
-                request["model"] = Value::String(model.clone());
+                request["model"] = Value::String(upstream.clone());
             }
             let msg = serde_json::json!({"type":"control_request","request_id":id,"request":request});
             if input.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
@@ -137,6 +142,20 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
     drop(input);
     let _ = child.wait().await;
     Some(added)
+}
+
+fn aliases(entries: &[Value]) -> std::collections::BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let alias = entry["value"].as_str()?;
+            let id = entry["resolvedModel"].as_str()?;
+            (matches!(alias, "opus" | "sonnet" | "haiku" | "fable")
+                && id.starts_with("claude-")
+                && config::valid_model_name(id))
+            .then(|| (alias.into(), id.into()))
+        })
+        .collect()
 }
 
 fn parse(out: &[u8]) -> Option<Vec<String>> {
@@ -175,7 +194,10 @@ mod tests {
             panic!()
         };
         assert!(cfg.claude_catalog);
-        assert_eq!(merge(&mut cfg, ids), 1);
+        assert_eq!(merge(&mut cfg, ids), 2);
+        assert_eq!(aliases(frame["response"]["response"]["models"].as_array().unwrap())["opus"], "claude-opus-5-5");
+        assert_eq!(cfg.upstream_models["claude:claude-opus-5-5"], "claude-opus-5-5");
+        assert!(!cfg.is_agy("claude:claude-opus-5-5"));
         assert!(cfg.is_agy("claude-opus-5-5"));
         assert!(cfg.models.ends_with(&["claude-haiku-5-5".into(), "claude-opus-5-5".into()]));
         assert!(parse(frame.to_string().replace("catalog", "unrelated").as_bytes()).is_none());

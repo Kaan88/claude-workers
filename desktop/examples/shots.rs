@@ -633,6 +633,16 @@ fn main() {
     app.set_field_text(FieldId::KeyLabel, "phone");
     app.set_field_text(FieldId::KeyExpires, "90");
     app.set_field_text(FieldId::KeyModels, "haiku,sonnet");
+    let saved = app.status.as_mut().unwrap().gateway.as_mut().unwrap();
+    let original = saved.clone();
+    saved.models = ["default", "haiku", "sonnet", "opus", "claude-opus-5", "claude:claude-opus-5-5",
+        "claude:claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-5"].map(String::from).to_vec();
+    saved.config.agy_models = saved.models[7..].to_vec();
+    saved.config.claude_aliases = [("opus".into(), saved.models[7].clone()), ("sonnet".into(), saved.models[8].clone())].into();
+    app.activate(Act::ChooseModels);
+    shot_sized(&mut app, &shots, "03-key-provider-models", 880.0, 560.0);
+    app.activate(Act::DialogNo);
+    app.status.as_mut().unwrap().gateway = Some(original);
     app.activate(Act::Route(0));
     app.activate(Act::Route(3));
     app.activate(Act::KeyMode(2));

@@ -1263,7 +1263,21 @@ it for restarts. For Antigravity you can choose a family such as `gemini-helium`
 or a specific ID such as `gemini-helium-high`. Unrestricted clients can use the new
 route immediately. Edit restricted API keys separately if needed. Refresh clients
 that cache `/v1/models`. An existing ID always keeps its route during a scan.
-Missing models and failed probes never delete routes.
+Missing models and failed probes never delete routes. If an ID already belongs
+to another provider, Claude and Antigravity can offer a separate `claude:` or
+`agy:` route. For example, if `claude-opus-5-5` already uses Antigravity,
+approve `claude:claude-opus-5-5` to use that exact version through Claude.
+Send the complete qualified ID in requests and key allowlists. The Gateway
+removes the prefix only when invoking the provider. Existing permissions for
+the original ID do not grant access to the new route.
+Back up `approved-models.json` before approving qualified routes. A Gateway
+at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
+file if rolling back to that version.
+
+In Desktop's API key picker, `opus` and similar aliases show their last
+reported resolution. Selecting an alias follows future changes; selecting
+a versioned ID pins that name. `default` stays available to existing clients
+and appears under Other saved on keys that already allow it explicitly.
 
 Until discovery is first enabled, `--claude-catalog on` continues to add Claude IDs
 at startup. Enabling discovery preserves those already served and requires approval

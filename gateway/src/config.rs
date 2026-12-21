@@ -520,6 +520,10 @@ pub struct Config {
     pub key_from_env: bool,
     pub claude: PathBuf,
     pub claude_catalog: bool,
+    /// Display metadata only. A floating alias is still passed to Claude unchanged.
+    pub claude_aliases: std::collections::BTreeMap<String, String>,
+    /// Only generated collision routes translate at the CLI boundary.
+    pub upstream_models: std::collections::BTreeMap<String, String>,
     pub claude_accounts: Vec<ClaudeAccount>,
     pub model_limits: std::collections::HashMap<String, crate::openai::ModelLimits>,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
@@ -1022,6 +1026,8 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         key_from_env,
         claude,
         claude_catalog,
+        claude_aliases: Default::default(),
+        upstream_models: Default::default(),
         claude_accounts,
         model_limits: Default::default(),
         codex,

@@ -879,7 +879,9 @@ pub(crate) async fn start(
         return Err(StartError::Busy);
     }
     let limits = state.limits();
-    let backend = Backend::of(&state.routing(), &req.model);
+    let routing = state.routing();
+    let backend = Backend::of(&routing, &req.model);
+    let upstream = routing.upstream_models.get(&req.model).unwrap_or(&req.model);
     let scope = session
         .zip(key.as_ref())
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
@@ -1068,7 +1070,7 @@ pub(crate) async fn start(
                 .map_err(|_| StartError::Internal)?;
             let mut command = tokio::process::Command::new(agy_path);
             command
-                .args(agy::arguments(&req.model, effort, &settings_path))
+                .args(agy::arguments(upstream, effort, &settings_path))
                 .env_clear()
                 .envs(state.agy_env.iter().cloned());
             let input = agy::user_message_line(&prompt.text());
@@ -1094,9 +1096,9 @@ pub(crate) async fn start(
             let mut command = tokio::process::Command::new(&state.config.claude);
             command
                 .args(if interactive {
-                    cli::common_arguments(&req.model, effort, system_arg, mcp_config.as_deref())
+                    cli::common_arguments(upstream, effort, system_arg, mcp_config.as_deref())
                 } else {
-                    cli::arguments(&req.model, effort, system_arg, mcp_config.as_deref(), stream_json)
+                    cli::arguments(upstream, effort, system_arg, mcp_config.as_deref(), stream_json)
                 })
                 .env_clear()
                 .envs(state.child_env.iter().cloned());

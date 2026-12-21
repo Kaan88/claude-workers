@@ -690,6 +690,7 @@ pub fn status(state: &State) -> Value {
             "codex_models": config.codex_models,
             "agy": config.agy.as_ref().map(|c| c.to_string_lossy()),
             "agy_models": config.agy_models,
+            "claude_aliases": config.claude_aliases,
             "credential": match &config.credential {
                 Some(crate::config::Credential::ApiKey(_)) => "ANTHROPIC_API_KEY given to the gateway",
                 Some(crate::config::Credential::OauthToken(_)) => "CLAUDE_CODE_OAUTH_TOKEN given to the gateway",
