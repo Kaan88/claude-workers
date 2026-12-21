@@ -24,6 +24,8 @@ type Entries = BTreeMap<String, ModelLimits>;
 pub(crate) struct Policy {
     enabled: bool,
     approved: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    upstream: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -33,6 +35,7 @@ struct Control {
     scanning: bool,
     checked: Option<u64>,
     candidates: BTreeMap<String, Entries>,
+    targets: BTreeMap<(String, String), String>,
     failed: Vec<String>,
 }
 
@@ -49,6 +52,20 @@ fn available(c: &Config, provider: &str) -> bool {
         "Antigravity" => c.agy.is_some(),
         _ => false,
     }
+}
+
+// Keep the incumbent's public ID and permissions. Qualify only the competing route.
+pub(crate) fn public_id(c: &Config, provider: &str, id: &str) -> Option<String> {
+    if !c.models.iter().any(|m| m == id) {
+        return Some(id.into());
+    }
+    let prefix = match provider {
+        "Claude" if c.is_agy(id) || c.is_codex(id) => "claude",
+        "Antigravity" if !c.is_agy(id) => "agy",
+        _ => return None,
+    };
+    let name = format!("{prefix}:{id}");
+    (valid_model_name(&name) && !c.models.contains(&name)).then_some(name)
 }
 
 fn insert(c: &mut Config, provider: &str, id: &str, limits: ModelLimits) {
@@ -83,6 +100,17 @@ pub(crate) fn restore(c: &mut Config) -> Result<Option<Policy>, String> {
             return Err(format!("invalid route in {FILE}"));
         }
         if available(c, provider) && !c.models.contains(id) {
+            if let Some(raw) = policy.upstream.get(id) {
+                let prefix = match provider.as_str() {
+                    "Claude" => "claude:",
+                    "Antigravity" => "agy:",
+                    _ => return Err(format!("invalid provider in {FILE}")),
+                };
+                if !valid_model_name(raw) || id.strip_prefix(prefix) != Some(raw.as_str()) {
+                    return Err(format!("invalid upstream model in {FILE}"));
+                }
+                c.upstream_models.insert(id.clone(), raw.clone());
+            }
             insert(c, provider, id, ModelLimits::default());
         }
     }
@@ -109,8 +137,11 @@ impl Catalog {
     pub fn change(&self, action: &str, provider: &str, model: &str) -> Result<(), &'static str> {
         let mut ctl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.routing();
-        let mut policy =
-            ctl.policy.clone().unwrap_or_else(|| Policy { enabled: false, approved: ctl.baseline.clone() });
+        let mut policy = ctl.policy.clone().unwrap_or_else(|| Policy {
+            enabled: false,
+            approved: ctl.baseline.clone(),
+            upstream: current.upstream_models.clone(),
+        });
         let mut next = None;
         match action {
             "enable" if !policy.enabled => policy.enabled = true,
@@ -136,6 +167,10 @@ impl Catalog {
                 }
                 policy.approved.insert(model.into(), provider.into());
                 let mut config = (*current).clone();
+                if let Some(raw) = ctl.targets.get(&(provider.into(), model.into())) {
+                    policy.upstream.insert(model.into(), raw.clone());
+                    config.upstream_models.insert(model.into(), raw.clone());
+                }
                 insert(&mut config, provider, model, *limits);
                 next = Some(config);
             }
@@ -192,22 +227,28 @@ async fn scan(state: &State) {
         }
         ctl.scanning = true;
     }
-    let (claude, codex, agy) = tokio::join!(claude(state), codex(state), timeout(Duration::from_secs(20), agy(state)));
+    let ((claude, aliases), codex, agy) =
+        tokio::join!(claude(state), codex(state), timeout(Duration::from_secs(20), agy(state)));
     let mut ctl = cat.control.lock().unwrap_or_else(|e| e.into_inner());
     ctl.scanning = false;
     if !ctl.policy.as_ref().is_some_and(|p| p.enabled) {
         return;
     }
     let current = cat.routing();
+    if claude.as_ref().is_some_and(|ids| !ids.is_empty()) {
+        let mut refreshed = (*current).clone();
+        refreshed.claude_aliases = aliases;
+        *cat.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(refreshed);
+    }
+    ctl.targets.clear();
     ctl.failed.clear();
     ctl.candidates.clear();
     for (provider, result) in [("Claude", claude), ("Codex", codex), ("Antigravity", agy.ok().flatten())] {
         if !available(&current, provider) {
             continue;
         }
-        if let Some(mut ids) = result.filter(|ids| !ids.is_empty() && ids.len() <= MAX) {
-            ids.retain(|id, _| !current.models.contains(id));
-            ctl.candidates.insert(provider.into(), ids);
+        if let Some(ids) = result.filter(|ids| !ids.is_empty() && ids.len() <= MAX) {
+            suggest(&mut ctl, &current, provider, ids);
         } else {
             ctl.failed.push(provider.into());
         }
@@ -215,21 +256,41 @@ async fn scan(state: &State) {
     ctl.checked = Some(crate::keys::now());
 }
 
-async fn claude(state: &State) -> Option<Entries> {
+fn suggest(ctl: &mut Control, current: &Config, provider: &str, ids: Entries) {
+    let mut suggestions = Entries::new();
+    for (id, limits) in &ids {
+        let Some(name) = public_id(current, provider, id) else { continue };
+        if &name != id {
+            if ids.contains_key(&name) {
+                continue;
+            }
+            ctl.targets.insert((provider.into(), name.clone()), id.clone());
+        }
+        suggestions.insert(name, *limits);
+    }
+    ctl.candidates.insert(provider.into(), suggestions);
+}
+
+async fn claude(state: &State) -> (Option<Entries>, BTreeMap<String, String>) {
     let mut c = state.config.clone();
     c.models.clear();
     c.codex_models.clear();
     c.agy_models.clear();
     c.model_limits.clear();
+    c.upstream_models.clear();
+    c.claude_aliases.clear();
     crate::claude_catalog::load(&mut c, &state.child_env, true).await;
-    Some(
-        c.models
-            .into_iter()
-            .map(|id| {
-                let limits = c.model_limits.remove(&id).unwrap_or_default();
-                (id, limits)
-            })
-            .collect(),
+    (
+        Some(
+            c.models
+                .into_iter()
+                .map(|id| {
+                    let limits = c.model_limits.remove(&id).unwrap_or_default();
+                    (id, limits)
+                })
+                .collect(),
+        ),
+        c.claude_aliases,
     )
 }
 
@@ -294,6 +355,39 @@ fn agy_ids(text: &str) -> Entries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_routes_require_approval_and_keep_their_targets_across_restart() {
+        let mut cfg = crate::state::tests::config();
+        cfg.state_dir = std::env::temp_dir().join(crate::secret::random_hex(16).unwrap());
+        cfg.agy = Some("fixture".into());
+        let opus = "claude-opus-5-5";
+        let sonnet = "claude-sonnet-5-5";
+        insert(&mut cfg, "Claude", sonnet, Default::default());
+        insert(&mut cfg, "Antigravity", opus, Default::default());
+        let cat = Catalog::new(&cfg);
+        cat.change("enable", "", "").unwrap();
+        for (provider, raw, public) in
+            [("Claude", opus, "claude:claude-opus-5-5"), ("Antigravity", sonnet, "agy:claude-sonnet-5-5")]
+        {
+            suggest(
+                &mut cat.control.lock().unwrap(),
+                &cat.routing(),
+                provider,
+                [(raw.into(), Default::default())].into(),
+            );
+            assert!(!cat.routing().models.contains(&public.into()));
+            assert!(cat.change("approve", provider, raw).is_err());
+            cat.change("approve", provider, public).unwrap();
+            assert_eq!(cat.routing().upstream_models[public], raw);
+            assert_eq!(cat.routing().is_agy(public), provider == "Antigravity");
+            assert!(public_id(&cat.routing(), provider, raw).is_none());
+        }
+        restore(&mut cfg).unwrap();
+        assert_eq!(cfg.upstream_models, cat.routing().upstream_models);
+        assert!(cfg.is_agy(opus) && !cfg.is_agy(sonnet));
+        std::fs::remove_dir_all(cfg.state_dir).unwrap();
+    }
 
     #[test]
     fn saved_routes_survive_restart_and_explicit_routes_win() {

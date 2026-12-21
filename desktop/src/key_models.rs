@@ -7,7 +7,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use model_gateway::panel::{GatewayConfig, Running};
 
 const ROWS: usize = 8;
-const GROUPS: [&str; 4] = ["Claude", "Codex", "Antigravity", "Not advertised"];
+const GROUPS: [&str; 4] = ["Claude", "Codex", "Antigravity", "Other saved"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -20,6 +20,7 @@ pub enum Choice {
 
 #[derive(Clone, Debug)]
 pub struct Picker {
+    aliases: std::collections::BTreeMap<String, String>,
     groups: [Vec<String>; 4],
     group: usize,
     page: usize,
@@ -38,6 +39,9 @@ impl Picker {
     fn from_models(models: &[String], config: &GatewayConfig, current: &str) -> Self {
         let mut groups: [Vec<String>; 4] = Default::default();
         for id in models {
+            if id == "default" {
+                continue;
+            }
             let group = if config.codex_models.contains(id) {
                 1
             } else if config.agy_models.contains(id) {
@@ -47,11 +51,13 @@ impl Picker {
             };
             groups[group].push(id.clone());
         }
+        // Keep pinned collision routes visible alongside the floating aliases.
+        groups[0].sort_by_key(|id| !(config.claude_aliases.contains_key(id) || id.starts_with("claude:")));
         let mut selected = Vec::new();
         for id in current.split(',').map(str::trim).filter(|id| !id.is_empty()) {
             let id = id.to_owned();
             if !selected.contains(&id) {
-                if !models.contains(&id) {
+                if id == "default" || !models.contains(&id) {
                     groups[3].push(id.clone());
                 }
                 selected.push(id);
@@ -62,7 +68,23 @@ impl Picker {
             .position(|ids| ids.iter().any(|id| selected.contains(id)))
             .or_else(|| groups.iter().position(|ids| !ids.is_empty()))
             .unwrap_or(0);
-        Self { groups, group, page: 0, unrestricted: current.trim().is_empty(), selected }
+        Self {
+            aliases: config.claude_aliases.clone(),
+            groups,
+            group,
+            page: 0,
+            unrestricted: current.trim().is_empty(),
+            selected,
+        }
+    }
+
+    fn label(&self, id: &str) -> String {
+        if self.group == 0 {
+            if let Some(resolved) = self.aliases.get(id) {
+                return format!("{id} → {resolved}");
+            }
+        }
+        id.to_owned()
     }
 
     pub(crate) fn choose(&mut self, choice: Choice) {
@@ -164,7 +186,7 @@ impl Picker {
             return;
         }
         let label = if self.group == 3 {
-            "All saved names not in the catalog".to_string()
+            "All other saved names".to_string()
         } else {
             format!("All {} models ({})", GROUPS[self.group], ids.len())
         };
@@ -175,8 +197,9 @@ impl Picker {
             let act = pick(Choice::Model(id.clone()));
             let mark = ui.checkbox(p, list, row.y, "", checked(id), Some(act.clone()));
             let tx = mark.right() + 2.0;
-            let size = 13.0_f32.min(13.0 * (row.right() - tx) / p.measure(Face::Mono, 13.0, id));
-            p.text(Face::Mono, size, tx, row.cy(), id, pal.text, row.right() - tx);
+            let label = self.label(id);
+            let size = 13.0_f32.min(13.0 * (row.right() - tx) / p.measure(Face::Mono, 13.0, &label));
+            p.text(Face::Mono, size, tx, row.cy(), &label, pal.text, row.right() - tx);
             ui.hit(row, act);
         }
         let pages = ids.len().div_ceil(ROWS);
@@ -206,6 +229,28 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_models_are_independent_and_legacy_default_is_only_kept_on_existing_keys() {
+        let ids = ["default", "opus", "claude:claude-opus-5-5", "claude-opus-5-5"].map(String::from);
+        let config = GatewayConfig {
+            agy_models: vec![ids[3].clone()],
+            claude_aliases: [("opus".into(), ids[3].clone())].into(),
+            ..Default::default()
+        };
+        let mut p = Picker::from_models(&ids, &config, "");
+        assert_eq!(p.label("opus"), "opus → claude-opus-5-5");
+        assert_eq!(p.groups[0], ids[1..3]);
+        assert_eq!(p.groups[2], ids[3..]);
+        p.choose(Choice::Model(ids[2].clone()));
+        assert_eq!(p.value().as_deref(), Some("claude:claude-opus-5-5"));
+        p.choose(Choice::Group(2));
+        p.choose(Choice::ToggleGroup);
+        assert_eq!(p.value().as_deref(), Some("claude:claude-opus-5-5,claude-opus-5-5"));
+        let old = Picker::from_models(&ids, &config, "default");
+        assert_eq!(old.value().as_deref(), Some("default"));
+        assert_eq!(old.groups[3], ["default"]);
+    }
 
     #[test]
     fn groups_follow_the_gateway_and_preserve_other_and_retired_names() {

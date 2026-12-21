@@ -127,9 +127,42 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert_eq!(get("/v1/models/sonnet%5B1m%5D")["context_window"], 1000000);
     assert!(get("/v1/models/haiku").get("context_window").is_none());
     assert!(get("/v1/models/claude-sonnet-test").get("max_output_tokens").is_none());
+    assert_eq!(get("/v1/models/claude:claude-sonnet-test")["max_output_tokens"], 64000);
     let codex = get("/v1/models/gpt-6.2-sol");
     assert_eq!(codex["context_window"], 475000);
     assert!(codex.get("max_output_tokens").is_none());
+}
+
+#[test]
+fn overlapping_claude_and_antigravity_keys_authorize_only_their_own_route() {
+    use model_gateway::keys::{KeyFile, KeyOptions};
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let options = |id: &str| KeyOptions { models: Some(vec![id.into()]), ..Default::default() };
+    let public = "claude:claude-sonnet-test";
+    let original = "claude-sonnet-test";
+    let (claude, _) = keys.generate("direct", options(public)).unwrap();
+    let (agy, _) = keys.generate("agy", options(original)).unwrap();
+    keys.save(&path).unwrap();
+    let gateway = Gateway::start(
+        json!({"catalog":true}),
+        &["--claude-catalog", "on", "--agy-model", original, "--keys", path.to_str().unwrap()],
+        None,
+    );
+    std::fs::write(gateway.dir.join("script.json"), "{}").unwrap();
+    let send = |key: &str, id: &str| gateway.chat(Some(key), &json!({"model":id,"messages":[user("test")]}));
+    assert_eq!(send(agy.expose(), public).status, 403);
+    assert_eq!(send(claude.expose(), original).status, 403);
+    let response = send(claude.expose(), public);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json()["model"], public);
+    assert!(gateway
+        .records()
+        .iter()
+        .any(|r| args_of(r).windows(2).any(|args| args == ["--model", "claude-sonnet-test"])));
+    drop(gateway);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

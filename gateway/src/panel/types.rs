@@ -123,6 +123,7 @@ pub struct GatewayConfig {
     pub codex_models: Vec<String>,
     pub agy: Option<String>,
     pub agy_models: Vec<String>,
+    pub claude_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// One run in progress: never its content.
@@ -269,6 +270,7 @@ impl Running {
                 codex_models: strings(&c["codex_models"]),
                 agy: c["agy"].as_str().map(str::to_string),
                 agy_models: strings(&c["agy_models"]),
+                claude_aliases: serde_json::from_value(c["claude_aliases"].clone()).unwrap_or_default(),
             },
         }
     }
