@@ -276,7 +276,7 @@ fn not_allowed(protocol: Protocol, route: Route) -> Response<Body> {
 }
 
 /// The headers a browser may read from an answer, besides the plain ones.
-const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry";
+const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry, x-effort-used";
 
 /// The `Access-Control-Allow-Origin` value for a request's origin: the origin itself when it is
 /// listed, `*` when `*` is listed; none otherwise (an unlisted origin is never reflected).
@@ -630,7 +630,7 @@ async fn authorized(
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             let routing = state.routing();
-            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, &routing.model_limits) {
+            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, Some(&routing)) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -641,7 +641,7 @@ async fn authorized(
             let id = openai::percent_decode(raw).unwrap_or_default();
             let routing = state.routing();
             match routing.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::catalog_model(model, routing.model_limits.get(model))),
+                Some(model) => http::json(200, openai::catalog_model(model, Some(&routing))),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
@@ -907,7 +907,7 @@ async fn answer(
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
     let mut image_reply = None;
-    let chat = if let Route::Images(operation) = route {
+    let mut chat = if let Route::Images(operation) = route {
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
         let parsing = request.clone();
@@ -948,7 +948,8 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
-    let backend = run::Backend::of(&state.routing(), &chat.model);
+    let routing = state.routing();
+    let backend = run::Backend::of(&routing, &chat.model);
     if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
     }
@@ -978,6 +979,12 @@ async fn answer(
         response.extensions_mut().insert(shape);
         return Ok(response);
     }
+    if matches!(route, Route::Chat | Route::Messages | Route::Responses) {
+        crate::effort::resolve(&routing, &mut chat).map_err(|e| e.on_route(route_name))?;
+    } else if chat.effort.is_none() {
+        chat.effort.clone_from(&routing.effort);
+    }
+    let mut used = crate::effort::used(&chat).to_owned();
     let (sink, events) = mpsc::channel(64);
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
@@ -1033,6 +1040,8 @@ async fn answer(
             }
         }
         Continuation::Continue(handle, results) => {
+            // A parked process keeps the effort it was launched with.
+            used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
             if !run::resume(&handle, results, sink).await {
                 return Err(Refusal::RunEnded);
@@ -1079,7 +1088,8 @@ async fn answer(
     } else {
         whole(writer, events, json, (protocol, ended), meter).await
     };
-    if run::Backend::of(&state.routing(), &chat.model) == run::Backend::Claude {
+    response.headers_mut().insert("x-effort-used", HeaderValue::from_str(&used).map_err(|_| Refusal::Internal)?);
+    if backend == run::Backend::Claude {
         if let Ok(v) = HeaderValue::from_str(account_name.unwrap_or("default")) {
             response.headers_mut().insert("model-gateway-account", v);
         }

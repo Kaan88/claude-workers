@@ -316,6 +316,7 @@ pub struct CallMap {
 
 /// What request handlers and the MCP endpoint know of a live run.
 pub struct RunHandle {
+    pub(crate) effort_used: String,
     conversation: Mutex<Option<conversation::Conversation>>,
     pub(crate) account: Option<String>,
     pub run_id: String,
@@ -946,7 +947,7 @@ pub(crate) async fn start(
         }
         system.push_str(&note);
     }
-    let effort = req.effort.as_deref().or(state.config.effort.as_deref());
+    let effort = req.effort.as_deref();
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let private = dir.restrict().await;
@@ -1117,9 +1118,7 @@ pub(crate) async fn start(
             // a token); a large one is "as much as you need" and not enforced.
             command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
             // Thinking follows the request (`--thinking request`); see `cli::thinking_tokens`.
-            let own_effort = state.config.effort.as_deref();
-            if let Some(tokens) = cli::thinking_tokens(limits.thinking, req.thinking, req.effort.as_deref(), own_effort)
-            {
+            if let Some(tokens) = cli::thinking_tokens(limits.thinking, req.thinking) {
                 command.env(cli::THINKING_ENV, tokens.to_string());
             }
             // From the limit as it is now, not as it was when the gateway started: a run parks for
@@ -1152,6 +1151,7 @@ pub(crate) async fn start(
     };
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
+        effort_used: crate::effort::used(req).to_owned(),
         conversation: Mutex::new(session.map(|id| conversation::Conversation::new(id, req, &limits))),
         account: account.map(|a| a.name),
         run_id,
@@ -2392,6 +2392,7 @@ mod tests {
         let (mcp_tx, _) = mpsc::channel(1);
         let (follow_tx, _) = mpsc::channel(1);
         Arc::new(RunHandle {
+            effort_used: "default".into(),
             conversation: Mutex::new(None),
             account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
@@ -2629,6 +2630,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            effort_used: "default".into(),
             conversation: Mutex::new(None),
             account: None,
             run_id: "r-theirs".into(),
@@ -2665,6 +2667,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                effort_used: "default".into(),
                 conversation: Mutex::new(None),
                 account: None,
                 run_id: id.into(),

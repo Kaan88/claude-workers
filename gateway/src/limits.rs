@@ -105,7 +105,7 @@ pub const SPECS: [Spec; 22] = [
         min: 0,
         max: 0,
         options: &["request", "always"],
-        help: "request: the Claude CLI thinks when the request asks for it; always: before every answer",
+        help: "request: honor Claude thinking budgets; always: delegate budgets to Claude. Both honor explicit off.",
     },
     seconds("followup-timeout", "how long a run waits for the client's tool results or a stalled stream"),
     seconds("session-idle-timeout", "how long to keep an idle Claude session between user turns"),

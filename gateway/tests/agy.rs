@@ -112,7 +112,7 @@ fn weather_tool() -> Value {
 
 #[test]
 fn agy_answers_on_every_route_from_a_locked_down_cli() {
-    let gateway = agy_gateway(plain(), &["--effort", "low"]);
+    let gateway = agy_gateway(plain(), &[]);
     let ids: Vec<String> = gateway.request("GET", "/v1/models", None, None).json()["data"]
         .as_array()
         .unwrap()
@@ -165,7 +165,7 @@ fn agy_answers_on_every_route_from_a_locked_down_cli() {
         assert!(args.iter().any(|a| a == "--disable-slash-commands"));
         assert_eq!(after("--agent"), ["gateway"]);
         assert_eq!(after("--model"), [AGY_MODEL]);
-        assert_eq!(after("--effort"), ["low"]);
+        assert!(after("--effort").is_empty(), "bare family keeps AGY's own default");
         assert!(!args.iter().any(|a| a.contains("danger") || a == "--mode" || a == "--add-dir"));
         assert!(!args.iter().any(|a| a.contains("Say hello") || a.contains("Be brief")));
 

@@ -264,8 +264,8 @@ OPTIONS
                                 Explicit routes win. Keys still match exact IDs.
     --model <name>              also offer this model name (repeatable); the built-in names are
                                 default, haiku, sonnet, opus and fable
-    --effort <level>            effort for requests that name none: low, medium, high, xhigh or
-                                max [default: none, the CLI's own]
+    --effort <level>            legacy completions only: low, medium, high, xhigh or max.
+                                Messages, Chat and Responses use each model's default.
     --max-runs <n>              CLI runs at the same time, waiting ones included [default: 8;
                                 each is a CLI process of some 200 to 250 MB]. When all are
                                 taken, a new request ends the run with the same key that has
@@ -300,15 +300,9 @@ OPTIONS
                                 that the tools run on the client's machine, whose system is
                                 unknown. off adds nothing. A request without tools never gets
                                 it [default: on]
-    --thinking <request|always> whether the Claude CLI's model thinks before it answers. With
-                                request it does when the request asks: an Anthropic `thinking`
-                                of type enabled or adaptive, or an effort above low
-                                (output_config.effort, reasoning_effort, reasoning.effort), or
-                                the gateway's own --effort when the request names none. Any
-                                other run gets MAX_THINKING_TOKENS=0, which switches thinking
-                                off on the models where the CLI can. always sets nothing: the
-                                CLI thinks before every answer. Codex runs are not touched
-                                [default: request]
+    --thinking <request|always> Claude uses model thinking by default. request honors explicit
+                                token budgets; always ignores budgets. Both honor explicit
+                                off where supported [default: request]
     --followup-timeout <secs>   how long a run waits for the client's tool results, and how long
                                 it waits for a streaming client that has stopped reading
                                 [default: 1800]
@@ -389,7 +383,7 @@ pub struct Limits {
     /// Whether a request that offers tools gets [`crate::openai::CLIENT_NOTE`] in its system
     /// prompt. Not a bound, but set and changed like one.
     pub client_note: bool,
-    /// Whether a Claude run thinks only when its request asks (see [`crate::cli::thinking_tokens`]).
+    /// Whether to pass explicit thinking budgets to Claude.
     /// Not a bound either.
     pub thinking: ThinkingMode,
     pub claude_mode: ClaudeMode,
@@ -421,10 +415,10 @@ impl ClaudeMode {
 /// `--thinking`: when the Claude CLI's model thinks before it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkingMode {
-    /// Only when the request asks for it.
+    /// Honor explicit budgets.
     #[default]
     Request,
-    /// Before every answer, as the CLI does by itself: the gateway sets nothing.
+    /// Delegate the budget to Claude.
     Always,
 }
 
@@ -544,7 +538,7 @@ pub struct Config {
     /// Proxies whose client header the lockout believes.
     pub trusted_proxies: Vec<IpAddr>,
     pub client_ip_header: ClientIpHeader,
-    /// The effort for requests that name none.
+    /// Fallback effort for legacy completions.
     pub effort: Option<String>,
     pub limits: Limits,
     pub credential: Option<Credential>,

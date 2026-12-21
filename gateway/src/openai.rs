@@ -7,7 +7,7 @@
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
-use crate::config::{Limits, EFFORTS};
+use crate::config::Limits;
 use crate::image::Image;
 use crate::stream::Usage;
 
@@ -187,7 +187,7 @@ impl Refusal {
             Refusal::Internal => "the gateway failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
-            Refusal::BadEffort => "this effort level is not offered (low, medium, high, xhigh or max)",
+            Refusal::BadEffort => "this effort level is not offered; check efforts in /v1/models",
             Refusal::OneAnswer => "the gateway gives one answer per request (n must be 1)",
             Refusal::RemoteImage => {
                 "the gateway does not fetch image URLs; send the image inline as a data:image/...;base64, URL"
@@ -539,7 +539,7 @@ pub struct ChatRequest {
     /// A partial assistant answer supplied to legacy Anthropic Text Completions.
     pub assistant_prefill: Option<String>,
     pub tools: Vec<ToolDef>,
-    /// One of [`EFFORTS`], when the request names one.
+    /// Validated request word, resolved against the selected backend before admission.
     pub effort: Option<String>,
     /// What the request says about thinking (the Messages API's `thinking`), when it says it.
     pub thinking: Option<Thinking>,
@@ -777,12 +777,11 @@ fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
     out
 }
 
-/// An effort word of a request: one of [`EFFORTS`], or OpenAI's `minimal` and `none` (the
-/// lowest level the CLI has). Anything else is refused; only these words reach the CLI.
+/// Keep off distinct from low until the backend is known.
 pub fn effort_of(word: &str) -> Result<String, Refusal> {
     match word {
-        "minimal" | "none" => Ok("low".into()),
-        w if EFFORTS.contains(&w) => Ok(w.to_string()),
+        "off" => Ok("none".into()),
+        w if crate::effort::LEVELS.contains(&w) => Ok(w.to_string()),
         _ => Err(Refusal::BadEffort),
     }
 }
@@ -1558,9 +1557,9 @@ pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) ->
 }
 
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
-/// Anthropic Models API's `type`, `display_name`, `created_at` and effort capabilities (the CLI
-/// takes every level with every model).
-fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
+/// Anthropic Models API's `type`, `display_name`, `created_at` and legacy effort capabilities.
+/// New clients should use the route-specific `efforts` array.
+fn model_json(id: &str, routing: Option<&crate::config::Config>) -> Value {
     let level = json!({"supported": true});
     let mut entry = json!({
         "id": id,
@@ -1573,7 +1572,11 @@ fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
         "capabilities": {"effort": {"supported": true, "low": level, "medium": level, "high": level,
             "xhigh": level, "max": level}},
     });
-    if let Some(limits) = limits {
+    let profile = routing.map(|c| crate::effort::profile(c, id)).unwrap_or_default();
+    entry["default_effort"] = json!(profile.default);
+    entry["efforts"] = json!(profile.levels());
+    entry["thinking"] = json!(profile.thinking);
+    if let Some(limits) = routing.and_then(|c| c.model_limits.get(id)) {
         if let Some(n) = limits.context {
             entry["context_window"] = json!(n);
         }
@@ -1586,6 +1589,7 @@ fn model_json(id: &str, limits: Option<&ModelLimits>) -> Value {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelLimits {
+    pub(crate) effort: crate::effort::Profile,
     pub context: Option<u64>,
     pub output: Option<u64>,
 }
@@ -1596,15 +1600,13 @@ impl ModelLimits {
     }
 }
 
-type Catalog = std::collections::HashMap<String, ModelLimits>;
-
 /// A page of models in a form both kinds of client read.
 pub fn models_body(models: &[String], has_more: bool) -> Bytes {
-    page_body(models, has_more, &Catalog::new())
+    page_body(models, has_more, None)
 }
 
-fn page_body(models: &[String], has_more: bool, catalog: &Catalog) -> Bytes {
-    let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog.get(m))).collect();
+fn page_body(models: &[String], has_more: bool, catalog: Option<&crate::config::Config>) -> Bytes {
+    let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog)).collect();
     let page = json!({
         "object": "list",
         "data": data,
@@ -1619,14 +1621,14 @@ fn page_body(models: &[String], has_more: bool, catalog: &Catalog) -> Bytes {
 /// (the models after that one) or `before_id` (the page just before it). `default_limit`: the
 /// page size without `limit` (none: all). An id that is not offered gives an empty page.
 pub fn models_page(models: &[String], query: Option<&str>, default_limit: Option<usize>) -> Result<Bytes, Refusal> {
-    catalog_page(models, query, default_limit, &Catalog::new())
+    catalog_page(models, query, default_limit, None)
 }
 
 pub(crate) fn catalog_page(
     models: &[String],
     query: Option<&str>,
     default_limit: Option<usize>,
-    catalog: &Catalog,
+    catalog: Option<&crate::config::Config>,
 ) -> Result<Bytes, Refusal> {
     let mut limit = default_limit;
     let (mut after, mut before) = (None, None);
@@ -1696,8 +1698,8 @@ pub fn model_body(id: &str) -> Bytes {
     catalog_model(id, None)
 }
 
-pub(crate) fn catalog_model(id: &str, limits: Option<&ModelLimits>) -> Bytes {
-    Bytes::from(model_json(id, limits).to_string())
+pub(crate) fn catalog_model(id: &str, routing: Option<&crate::config::Config>) -> Bytes {
+    Bytes::from(model_json(id, routing).to_string())
 }
 
 #[cfg(test)]
@@ -1838,7 +1840,7 @@ mod tests {
             parse(json!({"messages": user, "tools": tool, "tool_choice": other})).unwrap_err(),
             Refusal::BadToolChoice
         );
-        assert_eq!(parse(json!({"messages": user, "reasoning_effort": "ultra"})).unwrap_err(), Refusal::BadEffort);
+        assert_eq!(parse(json!({"messages": user, "reasoning_effort": "bogus"})).unwrap_err(), Refusal::BadEffort);
     }
 
     #[test]
@@ -1849,7 +1851,7 @@ mod tests {
             "stream_options": {"include_usage": true}, "tools": tool, "tool_choice": "none",
             "temperature": 0.2, "max_tokens": 10, "n": 1}))
         .unwrap();
-        assert_eq!(req.effort.as_deref(), Some("low"));
+        assert_eq!(req.effort.as_deref(), Some("minimal"));
         assert!(req.include_usage);
         assert!(req.tools.is_empty());
         let req = parse(json!({"messages": user, "reasoning_effort": "xhigh", "tools": tool, "tool_choice": "auto"}))
