@@ -1821,7 +1821,7 @@ model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`,
 per model turn, 1 MiB of arguments per tool call (a call of the model's with more, or whose
 arguments are not one JSON object, ends the answer with an error: it is never passed on with
 empty arguments), 1000 tool rounds per run, 30 minutes for the client's tool results (and for a streaming
-client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
+client that has stopped reading: such a client cannot keep a run and its slot), 6 hours per
 run, 64 connections at once on the client-facing listener, at most 32 of them from one address
 (an IPv6 /64 counts as one address; this machine and a `--trusted-proxy` may have all 64, and
 a connection that sends no request is closed after 10 s) (on the tool endpoint as many as every

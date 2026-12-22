@@ -1108,8 +1108,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             _ => return Err(Refusal::NotChat),
         });
     }
-    attach_result_images(&mut messages);
+    // Checked as sent: a client that sends only the current tool round has no other user message
+    // than such an image.
     check_conversation(&messages, limits)?;
+    attach_result_images(&mut messages);
     let choice = match body.get("tool_choice") {
         None | Some(Value::Null) => Some(Choice::Auto),
         Some(Value::String(word)) => match word.as_str() {
@@ -1147,6 +1149,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 /// takes no image there, so they follow the results as user messages with nothing else.
 const IMAGE_FOLLOWS: &str = "This tool result included an image that is uploaded in the next message.";
 
+/// The most text and base64 of one result that images are put into. The Claude CLI fails an MCP
+/// response over 16 MiB; the rest is for the JSON around them.
+const MAX_IMAGE_RESULT: usize = 15 * 1024 * 1024;
+
 /// `text` without its announcements of an image, and how many there were. The pieces of a result
 /// are joined with one space, so one that touches anything else is a quote of the sentence.
 fn without_announcements(text: &str) -> (String, usize) {
@@ -1177,7 +1183,8 @@ fn without_announcements(text: &str) -> (String, usize) {
 /// so the history compares equal in every later one.
 ///
 /// Images belong to the results in order. A group of results is left as it was sent when there
-/// are fewer images than announced. Images beyond the announced ones are the user's.
+/// are fewer images than announced, or one result would pass [`MAX_IMAGE_RESULT`]. Images beyond
+/// the announced ones are the user's.
 fn attach_result_images(messages: &mut Vec<Message>) {
     let mut at = 0;
     while at < messages.len() {
@@ -1197,7 +1204,17 @@ fn attach_result_images(messages: &mut Vec<Message>) {
             .collect();
         let wanted = announced.iter().map(|(_, count)| count).sum::<usize>();
         let found = len(&messages[end..], |m| matches!(m, Message::User(c) if matches!(c.0[..], [Part::Image(_)])));
-        if wanted > 0 && found >= wanted {
+        let mut next = end;
+        let fits = found >= wanted
+            && announced.iter().all(|(text, count)| {
+                let images = messages[next..next + count].iter().flat_map(|m| match m {
+                    Message::User(content) => content.image_list(),
+                    _ => Vec::new(),
+                });
+                next += count;
+                *count == 0 || text.len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
+            });
+        if wanted > 0 && fits {
             let mut moved: Vec<Image> = Vec::with_capacity(wanted);
             for m in messages.drain(end..end + wanted) {
                 if let Message::User(content) = m {
@@ -2048,6 +2065,14 @@ mod tests {
             sent.extend(vec![picture.clone(); n]);
             assert_eq!(attached(sent), [tool("a", rest, n), tool("b", &format!("\"{note}\""), 0)], "{text}");
         }
+
+        // Too much for one answer to the CLI is left as sent; the same images in two results fit.
+        let mut content = Content::default();
+        content.push_image(Image { data: "A".repeat(8 * 1024 * 1024), ..image.clone() });
+        let large = Message::User(content);
+        let sent = vec![tool("a", &format!("{note} {note}"), 0), large.clone(), large.clone()];
+        assert_eq!(attached(sent.clone()), sent);
+        assert_eq!(attached(vec![tool("a", note, 0), tool("b", note, 0), large.clone(), large]).len(), 2);
 
         // Left as sent: no announcement, too few images, a quoted sentence, a message with words.
         let mut captioned = Content::from("mine");

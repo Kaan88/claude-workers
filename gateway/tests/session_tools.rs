@@ -448,6 +448,21 @@ fn an_announced_tool_image_stays_in_the_waiting_run() {
     finish(&g);
 }
 
+/// A client without a session may send only the current tool round; the image is then its only
+/// user message.
+#[test]
+fn an_announced_tool_image_alone_with_its_round_reaches_the_waiting_run() {
+    let g = Chat.gateway(&[]);
+    let mut body = Chat.body("original text");
+    let answer = Chat.answer(&Chat.post(&g, &body, ""));
+    let result = Chat.result(&answer, &format!("screen {IMAGE_FOLLOWS}"));
+    body["messages"] = json!([answer, result, picture()]);
+    let reply = Chat.post(&g, &body, "");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(g.records().len(), 1, "{}", g.log());
+    assert_eq!(g.records()[0]["calls"][0]["content_types"], json!(["text", "image"]));
+}
+
 #[test]
 fn the_users_own_image_after_results_is_a_new_turn() {
     for text in ["found".to_string(), format!("found {IMAGE_FOLLOWS}")] {
