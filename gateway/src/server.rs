@@ -630,7 +630,13 @@ async fn authorized(
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             let routing = state.routing();
-            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, Some(&routing)) {
+            // Resolve cursors and page boundaries only within this key's catalog.
+            let visible: Option<Vec<_>> = identity
+                .models
+                .as_ref()
+                .map(|_| routing.models.iter().filter(|id| identity.allows_model(id)).cloned().collect());
+            let models = visible.as_deref().unwrap_or(&routing.models);
+            match openai::catalog_page(models, req.uri().query(), default_limit, Some(&routing)) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -641,8 +647,10 @@ async fn authorized(
             let id = openai::percent_decode(raw).unwrap_or_default();
             let routing = state.routing();
             match routing.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::catalog_model(model, Some(&routing))),
-                None => refuse(protocol, Refusal::NotFound),
+                Some(model) if identity.allows_model(model) => {
+                    http::json(200, openai::catalog_model(model, Some(&routing)))
+                }
+                _ => refuse(protocol, Refusal::NotFound),
             }
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
@@ -782,6 +790,7 @@ async fn count_tokens(
         Err(refusal) => return refuse(protocol, refusal),
     };
     match anthropic::parse_request(&body.bytes, &limits, &state.routing().models) {
+        Ok(chat) if !identity.allows_model(&chat.model) => refuse(protocol, Refusal::KeyModel),
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
