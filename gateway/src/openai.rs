@@ -359,7 +359,7 @@ impl Refusal {
 }
 
 /// A tool the client offers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
@@ -1494,6 +1494,9 @@ pub fn usage_json(u: &Usage) -> Value {
     });
     if u.provisional {
         value["provisional"] = Value::Bool(true);
+    }
+    if u.rounds > 1 {
+        value["rounds"] = json!(u.rounds);
     }
     value
 }

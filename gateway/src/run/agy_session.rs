@@ -1,0 +1,302 @@
+//! A saved AGY session owns no process, credentials, or prompt text. AGY stores its
+//! databases alongside the operator's chats. Never enumerate them or accept an ID from
+//! a client. A fresh CLI must attest to step zero in our random workspace, and the DB
+//! must contain that workspace and conversation ID. Recheck it before reuse or cleanup.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+type Hash = [u8; 32];
+
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_hexdigit() && !b.is_ascii_uppercase(),
+        })
+}
+
+fn database(id: &str) -> Option<PathBuf> {
+    if !uuid(id) {
+        return None;
+    }
+    let mut dir = PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?);
+    if !dir.is_absolute() {
+        return None;
+    }
+    for child in [".gemini", "antigravity-cli", "conversations"] {
+        dir.push(child);
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+    }
+    for suffix in ["-wal", "-journal", "-shm"] {
+        if dir.join(format!("{id}.db{suffix}")).try_exists().ok()? {
+            return None;
+        }
+    }
+    Some(dir.join(format!("{id}.db")))
+}
+
+fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
+    let path = database(id)?;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return None;
+    }
+    // Only examine the one file named by AGY. Scan in bounded chunks, carrying enough
+    // bytes to recognize a workspace name across a chunk boundary.
+    let file = fs::File::open(&path).ok()?;
+    let mut reader = (&file).take(meta.len());
+    let mut digest = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let mut carry = 0;
+    let mut found_workspace = false;
+    let mut found_id = false;
+    loop {
+        let n = reader.read(&mut buf[carry..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[carry..carry + n]);
+        let end = carry + n;
+        found_workspace |= memchr::memmem::find(&buf[..end], workspace.as_bytes()).is_some();
+        found_id |= memchr::memmem::find(&buf[..end], id.as_bytes()).is_some();
+        carry = end.min(workspace.len().max(id.len()).saturating_sub(1));
+        buf.copy_within(end - carry..end, 0);
+    }
+    let after = file.metadata().ok()?;
+    (found_workspace
+        && found_id
+        && reader.limit() == 0
+        && meta.len() == after.len()
+        && meta.modified().ok()? == after.modified().ok()?)
+    .then(|| digest.finalize().into())
+}
+
+fn exact_preview(text: &str, id: &str) -> bool {
+    let mut rows = text.lines().filter_map(|l| l.split_whitespace().next()).filter(|word| uuid(word));
+    text.starts_with("Matched 1 conversation(s) to delete ") && rows.next() == Some(id) && rows.next().is_none()
+}
+
+#[derive(Debug)]
+struct Owned {
+    id: String,
+    workspace: String,
+    fingerprint: Hash,
+}
+
+impl Owned {
+    async fn checkpoint(init: &agy::Init, run_id: &str, resumed: Option<&str>) -> Option<Self> {
+        let workspace = format!("model-gateway-{run_id}");
+        if !Path::new(&init.cwd).ends_with(Path::new(&workspace).join("work")) || !uuid(&init.id) {
+            return None;
+        }
+        match (resumed, init.first_step?) {
+            (None, 0) => {}
+            (Some(id), n) if n > 0 && id == init.id => {}
+            _ => return None,
+        }
+        let id = init.id.clone();
+        tokio::task::spawn_blocking(move || Some(Self { fingerprint: fingerprint(&id, &workspace)?, id, workspace }))
+            .await
+            .ok()?
+    }
+
+    async fn intact(&self) -> bool {
+        let (id, workspace) = (self.id.clone(), self.workspace.clone());
+        tokio::task::spawn_blocking(move || fingerprint(&id, &workspace)).await.ok().flatten() == Some(self.fingerprint)
+    }
+
+    async fn clean(self, state: &State) {
+        let Some(exe) = &state.config.agy else { return };
+        if !self.intact().await {
+            return;
+        }
+        let command = |flag: &str| {
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.env_clear()
+                .envs(state.agy_env.iter().cloned())
+                .current_dir(&state.config.state_dir)
+                .args(["conversations", "clean", flag, &self.id])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            cmd
+        };
+        // Refuse unfamiliar output or an ambiguous selection. Never invoke a blanket
+        // clean, even on a dedicated gateway account. Do not log conversation titles.
+        let Ok(Ok(preview)) = timeout(Duration::from_secs(10), command("--dry-run").output()).await else { return };
+        let text = String::from_utf8_lossy(&preview.stdout);
+        if !preview.status.success() || !exact_preview(&text, &self.id) || !self.intact().await {
+            return;
+        }
+        let result = timeout(Duration::from_secs(10), command("--yes").stdout(Stdio::null()).status()).await;
+        if !matches!(result, Ok(Ok(s)) if s.success()) {
+            log::line(format_args!("Antigravity could not remove an expired gateway conversation"));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Saved {
+    scope: Hash,
+    conversation: conversation::Conversation,
+    total: Usage,
+    expires: Instant,
+    owned: Owned,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Store {
+    saved: VecDeque<Saved>,
+    retired: VecDeque<Owned>,
+}
+
+impl Registry {
+    pub(super) async fn claim_agy(&self, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<(String, Usage)> {
+        let saved = {
+            let mut inner = self.inner();
+            let sessions = &mut inner.agy.saved;
+            let index = sessions.iter().position(|s| s.scope == scope)?;
+            sessions.remove(index)?
+        };
+        if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
+            self.inner().agy.retired.push_back(saved.owned);
+            return None;
+        }
+        // Taking the record under the registry lock gives this process exclusive use.
+        // Missing or externally changed files must never be passed to --conversation.
+        saved.owned.intact().await.then_some((saved.owned.id, saved.total))
+    }
+
+    async fn expire_agy(&self, state: &State, all: bool) {
+        loop {
+            let expired = {
+                let mut inner = self.inner();
+                let store = &mut inner.agy;
+                if let Some(item) = store.retired.pop_front() {
+                    item
+                } else if let Some(saved) = store
+                    .saved
+                    .iter()
+                    .position(|s| all || s.expires <= Instant::now())
+                    .and_then(|i| store.saved.remove(i))
+                {
+                    saved.owned
+                } else {
+                    return;
+                }
+            };
+            expired.clean(state).await;
+        }
+    }
+}
+
+/// Separate from key reloads: a slow CLI cleanup must not delay revocation.
+pub(crate) async fn maintenance(state: Arc<State>, mut done: oneshot::Receiver<()>) {
+    if state.config.agy.is_none() {
+        return;
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => state.registry.expire_agy(&state, false).await,
+            _ = &mut done => break,
+        }
+    }
+    state.registry.expire_agy(&state, true).await;
+}
+
+pub(super) struct Retry {
+    pub args: Vec<std::ffi::OsString>,
+    pub input: String,
+}
+
+impl Actor {
+    /// The file can disappear between checking it and AGY opening it. Only a
+    /// pre-init, zero-turn "not found" permits sending the full request once.
+    pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
+        let retry = self.agy_retry.take().ok_or(End::CliGone)?;
+        let Process::Pipe { child, pid, .. } = &mut self.process else { return Err(End::Internal) };
+        // Once waited, the old process group ID must not be signalled again.
+        timeout(Duration::from_secs(2), child.wait()).await.map_err(|_| End::CliGone)?.map_err(|_| End::CliGone)?;
+        *pid = None;
+        let dir = self.dir.as_ref().ok_or(End::Internal)?;
+        let mut cmd = tokio::process::Command::new(self.state.config.agy.as_ref().ok_or(End::Internal)?);
+        cmd.args(retry.args).env_clear().envs(self.state.agy_env.iter().cloned());
+        configure_process(&mut cmd, &dir.work);
+        let mut child = cmd.spawn().map_err(|_| End::CliGone)?;
+        let mut stdin = child.stdin.take().ok_or(End::Internal)?;
+        let stdout = child.stdout.take().ok_or(End::Internal)?;
+        self.process = Process::Pipe {
+            pid: child.id(),
+            child: Box::new(child),
+            lines: LineReader::new(BufReader::new(stdout), max_text_line(&self.limits)),
+        };
+        self.agy_id = None;
+        self.agy = Some(agy::Translator::default());
+        tokio::spawn(async move {
+            let _ = stdin.write_all(retry.input.as_bytes()).await;
+        });
+        Ok(())
+    }
+
+    pub(super) async fn finish_agy(&mut self, completed: bool) {
+        let Some(agy) = &self.agy else { return };
+        let Some(init) = &agy.init else { return };
+        let Some(owned) = Owned::checkpoint(init, &self.handle.run_id, self.agy_id.as_deref()).await else { return };
+        let conversation = self.handle.conversation().clone();
+        let mut inner = self.state.registry.inner();
+        let store = &mut inner.agy;
+        if let (true, Some(scope), Some(total), Some(mut conversation)) = (
+            completed && !self.handle.cancelled.load(Ordering::SeqCst),
+            self.agy_scope,
+            agy.total,
+            conversation.filter(|c| c.reusable),
+        ) {
+            conversation.assistant(std::mem::take(&mut self.answer), &[]);
+            let expires = Instant::now() + self.limits.agy_idle_timeout;
+            store.saved.push_back(Saved { scope, total, conversation, owned, expires });
+            while store.saved.len() > self.limits.max_runs {
+                if let Some(old) = store.saved.pop_front() {
+                    store.retired.push_back(old.owned);
+                }
+            }
+        } else {
+            store.retired.push_back(owned);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_needs_a_full_id_and_an_unambiguous_preview() {
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let other = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let preview = format!("Matched 1 conversation(s) to delete (1 KB on disk):\n ID SIZE\n {id} 1 KB");
+        assert!(exact_preview(&preview, id));
+        assert!(!exact_preview(&preview, other));
+        assert!(!exact_preview(&preview.replace("Matched 1", "Matched 2"), id));
+        assert!(!exact_preview(&format!("{preview}\n {other} 1 KB"), id));
+        assert!(!exact_preview(&preview.replace(id, &id[..8]), id));
+        assert!(!exact_preview(&format!("unrecognized output\n{preview}"), id));
+        for invalid in ["", "--yes", "../../somewhere", &id[..8], &id.to_uppercase(), &id.replace("-4", "-1")] {
+            assert!(!uuid(invalid));
+        }
+    }
+}

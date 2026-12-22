@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::agy;
+pub(crate) mod agy_session;
 mod conversation;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
@@ -41,7 +42,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
-pub(crate) use conversation::{send_turn, session_id, Next};
+pub(crate) use conversation::{agy_session_id, send_turn, session_id, Next};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -445,6 +446,7 @@ pub struct Registry {
 
 #[derive(Debug, Default)]
 struct Inner {
+    agy: agy_session::Store,
     saved: std::collections::VecDeque<conversation::Saved>,
     session_starts: std::collections::HashSet<[u8; 32]>,
     runs: HashMap<String, Arc<RunHandle>>,
@@ -968,6 +970,10 @@ pub(crate) async fn start(
         Some(dir.write_private("system-prompt.txt", system.as_bytes()).map_err(|_| StartError::Internal)?)
     };
     let mut codex_work = None;
+    let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
+    let mut agy_id = None;
+    let mut agy_retry = None;
+    let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
             // Codex takes images as files: each goes into the run's private directory, and only
@@ -1073,12 +1079,22 @@ pub(crate) async fn start(
             let settings_path = dir
                 .write_private("agy-settings.json", agy::settings_json(has_tools).as_bytes())
                 .map_err(|_| StartError::Internal)?;
+            let args = agy::arguments(upstream, effort, &settings_path);
             let mut command = tokio::process::Command::new(agy_path);
-            command
-                .args(agy::arguments(upstream, effort, &settings_path))
-                .env_clear()
-                .envs(state.agy_env.iter().cloned());
-            let input = agy::user_message_line(&prompt.text());
+            command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
+            let mut input = agy::user_message_line(&prompt.text());
+            if let Some(scope) = agy_scope {
+                if let Some((id, total)) = state.registry.claim_agy(scope, req, &limits).await {
+                    let Some(openai::Message::User(user)) = req.messages.last() else {
+                        return Err(StartError::Internal);
+                    };
+                    command.arg("--conversation").arg(&id);
+                    agy_reader = Some(agy::Translator::resumed(total));
+                    agy_retry = Some(agy_session::Retry { args, input });
+                    agy_id = Some(id);
+                    input = agy::user_message_line(&user.clone().not_a_command().text());
+                }
+            }
             (command, input, dir, None)
         }
         _ => {
@@ -1132,19 +1148,9 @@ pub(crate) async fn start(
             (command, input, dir, None)
         }
     };
-    command
-        .current_dir(codex_work.as_ref().unwrap_or(&dir.work))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    // Its own process group, so that the whole tree can be ended (see `finish`).
-    #[cfg(unix)]
-    command.process_group(0);
+    configure_process(&mut command, codex_work.as_ref().unwrap_or(&dir.work));
     // The request's own token limit, when it is small enough to be meant (see above).
     let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let (mcp_tx, mcp_rx) = mpsc::channel(16);
     let (terminal_tools, tool_ready) = if interactive && !req.tools.is_empty() {
@@ -1156,7 +1162,7 @@ pub(crate) async fn start(
     let (follow_tx, follow_rx) = mpsc::channel(1);
     let handle = Arc::new(RunHandle {
         effort_used: crate::effort::used(req).to_owned(),
-        conversation: Mutex::new(session.map(|id| conversation::Conversation::new(id, req, &limits))),
+        conversation: Mutex::new(conversation::Conversation::new(session, req, &limits, backend)),
         account: account.map(|a| a.name),
         run_id,
         secret,
@@ -1179,11 +1185,7 @@ pub(crate) async fn start(
         state.registry.trim_saved(id, cap.max(1));
     }
 
-    let max_line = if image.is_some() {
-        image_work::MAX_CLI_LINE
-    } else {
-        limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
-    };
+    let max_line = if image.is_some() { image_work::MAX_CLI_LINE } else { max_text_line(&limits) };
     let mut writer = None;
     let process = if interactive {
         match terminal::Session::spawn(command.as_std(), input, &dir, &handle.run_id, max_line, tool_ready) {
@@ -1269,7 +1271,10 @@ pub(crate) async fn start(
         refused: false,
         no_answer: None,
         codex: (backend == Backend::Codex).then(codex::Translator::default),
-        agy: (backend == Backend::Agy).then(agy::Translator::default),
+        agy: agy_reader,
+        agy_id,
+        agy_scope,
+        agy_retry,
         private_codex_home,
         codex_usage: saved.as_ref().map(|s| codex_rollout::Progress::resumed(s.offset, s.total)).unwrap_or_default(),
         codex_scope,
@@ -1291,6 +1296,19 @@ pub(crate) async fn start(
         turn_chars: 0,
     };
     Ok(tokio::spawn(actor.run()))
+}
+
+fn max_text_line(limits: &Limits) -> usize {
+    limits.max_body.saturating_mul(2).max(16 << 20) + (1 << 20)
+}
+
+fn configure_process(command: &mut tokio::process::Command, work: &std::path::Path) {
+    command.current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    // Its own process group, so that the whole tree can be ended (see `finish`).
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1480,6 +1498,9 @@ struct Actor {
     codex: Option<codex::Translator>,
     /// A run of the Antigravity CLI (`agy`): the reader of its output.
     agy: Option<agy::Translator>,
+    agy_id: Option<String>,
+    agy_scope: Option<[u8; 32]>,
+    agy_retry: Option<agy_session::Retry>,
     private_codex_home: Option<std::path::PathBuf>,
     codex_usage: codex_rollout::Progress,
     response_usage: bool,
@@ -1577,7 +1598,9 @@ impl Actor {
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
-        if let (true, Event::Text(t)) = (self.writer.is_some() || self.codex_scope.is_some(), &event) {
+        if let (true, Event::Text(t)) =
+            (self.writer.is_some() || self.codex_scope.is_some() || self.agy.is_some(), &event)
+        {
             if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
                 self.answer.push_str(t)
             } else if let Some(c) = self.handle.conversation().as_mut() {
@@ -1623,7 +1646,14 @@ impl Actor {
         } else if let Some(codex) = self.codex.as_mut() {
             codex.line(line)
         } else if let Some(agy) = self.agy.as_mut() {
-            agy.line(line)
+            if self.agy_id.as_ref().is_some_and(|id| agy.missing_thread(line, id)) {
+                return self.retry_missing_agy().await.err();
+            }
+            let events = agy.line(line);
+            if !events.is_empty() {
+                self.agy_retry = None;
+            }
+            events
         } else {
             vec![stream::parse_line(line)]
         };
@@ -1736,12 +1766,12 @@ impl Actor {
                     }
                 }
                 let finish = if self.refused { Finish::Refusal } else { Finish::Stop };
-                if self.codex_scope.is_some() && !self.refused && self.images.is_empty() {
+                if (self.codex_scope.is_some() || self.agy_scope.is_some()) && !self.refused && self.images.is_empty() {
                     if !self.flush_text().await {
                         return Some(End::ClientGone);
                     }
-                    // Publish the answer only once the old CLI has closed its rollout
-                    // and an immediate next turn can safely claim the thread.
+                    // Publish the answer only once the old CLI has closed its files
+                    // and an immediate next turn can safely claim the conversation.
                     self.pending_done = Some(self.take_usage());
                     return Some(End::Finished);
                 }
@@ -1812,6 +1842,13 @@ impl Actor {
     /// come at the turn's end, which never comes).
     fn take_usage(&mut self) -> Usage {
         let mut usage = std::mem::take(&mut self.usage);
+        if let Some(agy) = self.agy.as_mut() {
+            let pending = agy.unreported();
+            if pending != Usage::default() {
+                usage.add(&pending);
+                self.turn_start = None;
+            }
+        }
         if let Some(mut cut) = self.turn_start.take() {
             let estimate = self.turn_chars.div_ceil(CHARS_PER_TOKEN) as u64;
             cut.output = cut.output.max(estimate);
@@ -1984,8 +2021,8 @@ impl Actor {
                 self.codex_usage.mark_missed();
                 Usage { provisional: self.response_usage, ..Usage::default() }
             })
-        } else if self.agy.is_some() {
-            Usage::default()
+        } else if let Some(agy) = self.agy.as_mut() {
+            agy.tool_usage()
         } else {
             self.take_usage()
         };
@@ -2211,6 +2248,9 @@ impl Actor {
                 clean_exit =
                     matches!(timeout(Duration::from_secs(10), child.wait()).await,Ok(Ok(status)) if status.success());
             }
+        }
+        if self.agy.is_some() {
+            self.finish_agy(clean_exit && self.pending_done.is_some()).await;
         }
         if let Some(usage) = self.pending_done.take() {
             let saved = if clean_exit { self.save_thread().await } else { None };

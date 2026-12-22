@@ -839,8 +839,14 @@ async fn run_request(
 /// it either: a CLI process keeps the tools it began with, and each request says anew which
 /// tools the model may call (Claude Code adds the tools its tool search found; a client may take
 /// them all away for a last answer). The waiting run is ended and the request starts a fresh
-/// run with its own tools.
-fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -> (Vec<openai::ToolOut>, bool) {
+/// run with its own tools. AGY also needs the original conversation: a client may have
+/// replaced the history with a summary while the process was waiting.
+fn results_of(
+    state: &State,
+    chat: &openai::ChatRequest,
+    key: Option<&Secret>,
+    agy_limits: Option<&crate::config::Limits>,
+) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
     let plain = chat.trailing_results();
     let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
         results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
@@ -848,22 +854,33 @@ fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -
     // A gateway that is draining or shutting down starts no fresh run: the request would be
     // refused, so a waiting run is not ended for it (its results alone can still continue it).
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
-    let other_tools = |runs: &[Arc<run::RunHandle>]| runs.iter().any(|run| run.tools != chat.tools);
+    let changed = |runs: &[Arc<run::RunHandle>]| {
+        let Some(limits) = agy_limits else {
+            return Ok(fresh_allowed && runs.iter().any(|run| run.tools != chat.tools));
+        };
+        // All call IDs must belong to one run (checked by continuation); digest the
+        // request once even if the client returned many parallel tool results.
+        let changed = runs.first().is_some_and(|h| h.agy_changed(chat, limits));
+        if changed && !fresh_allowed {
+            return Err(Refusal::Draining);
+        }
+        Ok(changed)
+    };
     if !plain.is_empty() {
-        let ended = fresh_allowed && other_tools(&waiting(&plain)) && run::abandon(&state.registry, &plain, key);
-        return (plain, ended);
+        let ended = changed(&waiting(&plain))? && run::abandon(&state.registry, &plain, key);
+        return Ok((plain, ended));
     }
-    match chat.after_results() {
+    Ok(match chat.after_results() {
         Some(openai::AfterResults::Reminders(with)) => match waiting(&with) {
             runs if runs.is_empty() => (plain, false),
-            runs if fresh_allowed && other_tools(&runs) => (plain, run::abandon(&state.registry, &with, key)),
+            runs if changed(&runs)? => (plain, run::abandon(&state.registry, &with, key)),
             _ => (with, false),
         },
         Some(openai::AfterResults::UserTurn(results)) if fresh_allowed && !waiting(&results).is_empty() => {
             (plain, run::abandon(&state.registry, &results, key))
         }
         _ => (plain, false),
-    }
+    })
 }
 
 async fn answer(
@@ -989,7 +1006,7 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = session.filter(|_| backend != run::Backend::Agy);
+    let session = if backend == run::Backend::Agy { session.map(run::agy_session_id) } else { session };
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -1001,7 +1018,8 @@ async fn answer(
             }
         }
     }
-    let (results, room_coming) = results_of(state, &chat, key.as_ref());
+    let agy_limits = (backend == run::Backend::Agy).then_some(limits.as_ref());
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), agy_limits)?;
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
             let _start = match (session, key.as_ref()) {
@@ -1772,6 +1790,8 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     ));
     tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
+    let (stop_agy, agy_done) = tokio::sync::oneshot::channel();
+    let mut agy_cleanup = tokio::spawn(run::agy_session::maintenance(state.clone(), agy_done));
 
     let s = state.clone();
     let api = tokio::spawn(http::serve(
@@ -1810,6 +1830,11 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     })
     .await;
     state.registry.expire_saved(true).await;
+    let _ = stop_agy.send(());
+    if tokio::time::timeout(Duration::from_secs(10), &mut agy_cleanup).await.is_err() {
+        agy_cleanup.abort();
+        log::line(format_args!("Antigravity cleanup timed out at shutdown; some gateway conversations may remain"));
+    }
     save_usage(&state, &usage_path);
     crate::admin::remove(&state.config.state_dir);
     log::line(format_args!("stopped"));

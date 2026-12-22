@@ -743,6 +743,48 @@ Changed history, missing or compacted state, image inputs, assistant prefills
 and unavailable private storage use a fresh turn. Without the header, the
 gateway retains no Codex thread between requests.
 
+### Keeping an Antigravity conversation between turns
+
+On authenticated `/v1/chat/completions` and `/v1/messages` requests, send
+`model-gateway-session: <id>` on every turn, including tool results. Choose a
+random ID per chat (1–128 ASCII letters, digits, `.`, `_` or `-`) and resend the
+complete history. Read [Google's terms analysis](../../docs/research/antigravity-gateway-terms.md)
+before enabling Antigravity.
+
+After a successful turn, the gateway can start a new `agy --conversation <id>`
+process with just the next user message. The CLI supplies the conversation ID.
+The client header selects a session scoped to the key, route and public or
+private access. The model, effort, system prompt, tools, generation settings
+and complete earlier exchange must match. Edits, retries, missing or expired
+state, or a request without the header start from the supplied messages. If
+AGY reports the conversation missing before accepting any input, the gateway
+retries once with the full history. Each process gets a new workspace, the
+same tool restrictions and fresh MCP credentials when tools are offered.
+
+During a tool exchange the process stays open, even without a session header.
+If the client replaces earlier messages with a summary, the gateway ends the
+waiting process and sends the supplied history and tool results to a fresh one.
+Splitting adjacent text blocks, reordering tool definitions or reformatting
+JSON arguments keeps the waiting process.
+
+AGY writes local conversation databases. The gateway keeps up to `max-runs`
+idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
+They use no idle CLI process or run slot. The provider controls cache hits.
+The gateway checks for expired sessions every two seconds and also retires
+one-off runs, superseded sessions and sessions evicted for capacity or on
+graceful shutdown. It asks `agy conversations clean` to remove only a verified
+database from one of its own runs, after checking the full ID in a dry run.
+If the file changes externally, ownership is uncertain or the gateway crashes,
+the file can remain. The gateway never scans the operator's chat history to
+recover sessions after a restart.
+
+With `agy 1.6.1`, completed agent steps carry usage before a tool call.
+Each response reports its share. The last response subtracts previously
+reported tool steps and user turns from the cumulative CLI total. If the CLI
+omits intermediate counts, Chat Completions marks the tool response
+`usage.provisional: true` and the final `usage.rounds` says how many rounds
+its counts cover.
+
 ### Keeping a Claude process between turns
 
 On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the same
@@ -1407,9 +1449,8 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
   error text is never passed on.
-- **Conversation files.** `agy 1.5.30` has no `--no-session-persistence` / `--ephemeral` flag, so
-  headless runs still record a conversation under `~/.gemini/antigravity-cli/`; prune periodically
-  with `agy conversations clean` if desired.
+- **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.
+  See [retention, cleanup and usage with AGY 1.6.1](#keeping-an-antigravity-conversation-between-turns).
 - **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no
   `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`.
 
@@ -1859,7 +1900,7 @@ Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
-`--followup-timeout`, `--session-idle-timeout`, `--codex-session-idle-timeout`,
+`--followup-timeout`, `--session-idle-timeout`, `--codex-session-idle-timeout`, `--agy-session-idle-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -2284,7 +2325,7 @@ Limits that can change while the gateway runs apply to new runs:
   `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
-- `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `run-timeout`, `heartbeat`;
+- `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `agy-session-idle-timeout`, `run-timeout`, `heartbeat`;
 - `client-note` (`on` or `off`);
 - `thinking` (`request` or `always`).
 

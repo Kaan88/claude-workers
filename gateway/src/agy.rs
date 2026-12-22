@@ -11,7 +11,7 @@
 //!   with `--agent gateway`. This strips every built-in file, shell, web, browser, subagent,
 //!   workflow, schedule, and swarm tool (leaving only `manage_task`, which inspects background
 //!   tasks of the current conversation) and puts the request's system prompt in the agent body.
-//! - A private session settings file (`--settings <path>`, never saved to disk) pinning
+//! - A private, temporary session settings file (`--settings <path>`) pinning
 //!   `agentMode: ""`, `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`,
 //!   `disableSlashCommands: true`, and `permissions.deny` rules for every action namespace
 //!   (`read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`,
@@ -199,13 +199,73 @@ pub fn child_env(source: &dyn Fn(&str) -> Option<OsString>) -> Vec<(OsString, Os
         .collect()
 }
 
+fn counts(value: &Value) -> Option<Usage> {
+    Some(Usage {
+        input: value["input_tokens"].as_u64()?,
+        cache_read: value["cache_read_tokens"].as_u64().unwrap_or_default(),
+        output: value["output_tokens"].as_u64()?,
+        thinking: value["thinking_tokens"].as_u64().unwrap_or_default(),
+        ..Usage::default()
+    })
+}
+
+/// `init` comes from the CLI, never from a caller's session header or an MCP argument.
+#[derive(Debug)]
+pub(crate) struct Init {
+    pub id: String,
+    pub cwd: String,
+    pub first_step: Option<u64>,
+}
+
 /// Reads `agy --output-format stream-json` output lines.
 #[derive(Debug, Default)]
 pub struct Translator {
     started: bool,
+    saw_step: bool,
+    pub(crate) init: Option<Init>,
+    pub(crate) total: Option<Usage>,
+    last_step: Option<u64>,
+    steps: Usage,
+    reported: Usage,
+    missing: u32,
 }
 
 impl Translator {
+    pub(crate) fn resumed(previous: Usage) -> Self {
+        Self { reported: previous, ..Self::default() }
+    }
+
+    /// 1.6.1 writes a DONE agent_response (sometimes with no text) before tools/call.
+    pub(crate) fn tool_usage(&mut self) -> Usage {
+        let mut usage = std::mem::take(&mut self.steps);
+        if usage == Usage::default() {
+            self.missing += 1;
+            usage.provisional = true;
+        } else {
+            self.reported.add(&usage);
+        }
+        usage
+    }
+
+    pub(crate) fn unreported(&mut self) -> Usage {
+        std::mem::take(&mut self.steps)
+    }
+
+    /// A missing thread is the only failure we can retry without replaying accepted input.
+    pub(crate) fn missing_thread(&self, line: &str, id: &str) -> bool {
+        if self.started || self.saw_step || !line.contains("not found") {
+            return false;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else { return false };
+        let result = &event["result"];
+        event["event"] == "result"
+            && result["status"] == "ERROR"
+            && result["conversation_id"] == id
+            && result["num_turns"] == 0
+            && result["error"] == format!("conversation \"{id}\" not found")
+            && counts(&result["usage"]) == Some(Usage::default())
+    }
+
     /// Turns one output line of `agy --output-format stream-json` into [`CliEvent`]s.
     ///
     /// Non-JSON lines (such as PowerShell startup warnings on Windows) are ignored.
@@ -218,13 +278,34 @@ impl Translator {
                 if self.started {
                     return Vec::new();
                 }
+                if let (Some(id), Some(cwd)) = (v["conversation_id"].as_str(), v["init"]["cwd"].as_str()) {
+                    if v["init"]["agent"] == AGENT_NAME {
+                        self.init = Some(Init { id: id.to_owned(), cwd: cwd.to_owned(), first_step: None });
+                    }
+                }
                 self.started = true;
                 vec![CliEvent::MessageStart { usage: Usage::default() }]
             }
             Some("step_update") => {
+                self.saw_step = true;
                 let step = &v["step_update"];
+                if let Some(init) = self.init.as_mut() {
+                    if step["conversation_id"] != init.id {
+                        self.init = None;
+                    } else if step["step_type"] == "user_input" && init.first_step.is_none() {
+                        init.first_step = step["step_index"].as_u64();
+                    }
+                }
                 if step.get("step_type").and_then(Value::as_str) != Some("agent_response") {
                     return Vec::new();
+                }
+                if step["state"] == "DONE" {
+                    if let (Some(index), Some(usage)) = (step["step_index"].as_u64(), counts(&step["usage"])) {
+                        if self.last_step.is_none_or(|last| index > last) {
+                            self.steps.add(&usage);
+                            self.last_step = Some(index);
+                        }
+                    }
                 }
                 let Some(delta) = step.get("text_delta").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
                     return Vec::new();
@@ -239,19 +320,33 @@ impl Translator {
             }
             Some("result") => {
                 let res = &v["result"];
+                if self.init.as_ref().is_some_and(|i| res["conversation_id"] != i.id) {
+                    self.init = None;
+                }
                 let status = res.get("status").and_then(Value::as_str).unwrap_or("");
                 if status != "SUCCESS" {
                     let error = res.get("error").and_then(Value::as_str).map(str::to_owned);
                     return vec![CliEvent::Result { is_error: true, text: error }];
                 }
-                let n = |k: &str| res.get("usage").and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
-                let usage = Usage {
-                    input: n("input_tokens"),
-                    cache_read: n("cache_read_tokens"),
-                    output: n("output_tokens"),
-                    thinking: n("thinking_tokens"),
-                    ..Usage::default()
+                // result.usage includes earlier user turns and every tool step. Only
+                // the remainder belongs to this response. Never add a DONE step twice.
+                let steps = self.unreported();
+                let mut usage = match counts(&res["usage"]) {
+                    Some(total) => {
+                        self.total = Some(total);
+                        Usage {
+                            input: total.input.saturating_sub(self.reported.input),
+                            cache_read: total.cache_read.saturating_sub(self.reported.cache_read),
+                            output: total.output.saturating_sub(self.reported.output),
+                            thinking: total.thinking.saturating_sub(self.reported.thinking),
+                            ..Usage::default()
+                        }
+                    }
+                    None => steps,
                 };
+                if self.missing != 0 {
+                    usage.rounds = self.missing + 1;
+                }
                 let response = res.get("response").and_then(Value::as_str).map(str::to_owned);
                 let mut events = Vec::new();
                 if !self.started {
@@ -421,6 +516,25 @@ mod tests {
                 CliEvent::Result { is_error: false, text: Some("Hello!".into()) },
             ]
         );
+    }
+
+    #[test]
+    fn accepts_only_a_zero_usage_missing_conversation_before_any_progress() {
+        let mut t = Translator::default();
+        let mut event = json!({"event":"result","result":{
+            "status":"ERROR","conversation_id":"a","num_turns":0,
+            "error":"conversation \"a\" not found","usage":{"input_tokens":0,"output_tokens":0}
+        }});
+        let missing = event.to_string();
+        assert!(t.missing_thread(&missing, "a"));
+        assert!(!t.missing_thread(&missing, "b"));
+        event["result"]["usage"]["input_tokens"] = json!(13);
+        assert!(!t.missing_thread(&event.to_string(), "a"));
+        t.line(r#"{"event":"step_update","step_update":{"step_type":"user_input"}}"#);
+        assert!(!t.missing_thread(&missing, "a"));
+        let mut initialized = Translator::default();
+        initialized.line(r#"{"event":"init"}"#);
+        assert!(!initialized.missing_thread(&missing, "a"));
     }
 
     #[test]

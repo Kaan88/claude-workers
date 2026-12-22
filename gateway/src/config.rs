@@ -310,6 +310,8 @@ OPTIONS
                                 keep an idle Claude conversation between user turns [default: 3540]
     --codex-session-idle-timeout <secs>
                                 keep a private Codex thread between user turns [default: 1800]
+    --agy-session-idle-timeout <secs>
+                                keep a saved Antigravity conversation between user turns [default: 1800]
     --run-timeout <secs>        maximum run duration (per user turn for persistent Claude
                                 sessions, including tool waits) [default: 10800]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5].
@@ -390,6 +392,7 @@ pub struct Limits {
     pub followup_timeout: Duration,
     pub claude_idle_timeout: Duration,
     pub codex_idle_timeout: Duration,
+    pub agy_idle_timeout: Duration,
     pub run_timeout: Duration,
     pub auth_failures: u32,
     pub lockout: Duration,
@@ -458,6 +461,7 @@ impl Default for Limits {
             followup_timeout: Duration::from_secs(1800),
             claude_idle_timeout: Duration::from_secs(3540),
             codex_idle_timeout: Duration::from_secs(1800),
+            agy_idle_timeout: Duration::from_secs(1800),
             run_timeout: Duration::from_secs(10800),
             auth_failures: 5,
             lockout: Duration::from_secs(300),
@@ -1039,7 +1043,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
 }
 
 /// The flags that set a limit.
-pub const LIMIT_FLAGS: [&str; 22] = [
+pub const LIMIT_FLAGS: [&str; 23] = [
     "--max-runs",
     "--max-body",
     "--max-messages",
@@ -1058,6 +1062,7 @@ pub const LIMIT_FLAGS: [&str; 22] = [
     "--followup-timeout",
     "--session-idle-timeout",
     "--codex-session-idle-timeout",
+    "--agy-session-idle-timeout",
     "--run-timeout",
     "--auth-failures",
     "--lockout",
@@ -1110,6 +1115,7 @@ pub fn apply_limit(limits: &mut Limits, flag: &str, v: OsString) -> Result<(), S
         "--followup-timeout" => limits.followup_timeout = secs(v, "--followup-timeout")?,
         "--session-idle-timeout" => limits.claude_idle_timeout = secs(v, "--session-idle-timeout")?,
         "--codex-session-idle-timeout" => limits.codex_idle_timeout = secs(v, "--codex-session-idle-timeout")?,
+        "--agy-session-idle-timeout" => limits.agy_idle_timeout = secs(v, "--agy-session-idle-timeout")?,
         "--run-timeout" => limits.run_timeout = secs(v, "--run-timeout")?,
         "--auth-failures" => limits.auth_failures = bounded(v, "--auth-failures", 1_000_000)?,
         "--lockout" => limits.lockout = secs(v, "--lockout")?,

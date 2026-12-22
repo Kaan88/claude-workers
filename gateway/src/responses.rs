@@ -375,13 +375,17 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 /// thinking, which the answer does not show, is the output's `reasoning_tokens`.
 fn usage_json(u: &Usage) -> Value {
     let input = u.prompt();
-    json!({
+    let mut usage = json!({
         "input_tokens": input,
         "input_tokens_details": {"cached_tokens": u.cache_read},
         "output_tokens": u.output,
         "output_tokens_details": {"reasoning_tokens": u.thinking},
         "total_tokens": input.saturating_add(u.output),
-    })
+    });
+    if u.rounds > 1 {
+        usage["rounds"] = json!(u.rounds);
+    }
+    usage
 }
 
 fn text_item(id: &str, text: &str, status: &str) -> Value {
