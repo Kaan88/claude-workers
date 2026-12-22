@@ -156,12 +156,15 @@ struct Saved {
     total: Usage,
     expires: Instant,
     owned: Owned,
+    /// Its place among the saves (see `Store::save`).
+    number: u64,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Store {
     saved: VecDeque<Saved>,
     retired: VecDeque<Owned>,
+    saves: u64,
 }
 
 /// A kept conversation taken out of the store for one request. Unless its new process starts
@@ -198,8 +201,8 @@ impl Drop for Reserved {
             store.retired.push_back(saved.owned);
             return;
         }
-        // In the order of age, as it was: the oldest goes first when there are too many.
-        let at = store.saved.iter().position(|s| s.expires > saved.expires).unwrap_or(store.saved.len());
+        // Back in its place: the oldest goes first when there are too many.
+        let at = store.saved.iter().position(|s| s.number > saved.number).unwrap_or(store.saved.len());
         store.saved.insert(at, saved);
         store.trim(most);
     }
@@ -209,6 +212,12 @@ impl Store {
     fn take(&mut self, scope: Hash) -> Option<Saved> {
         let index = self.saved.iter().position(|s| s.scope == scope)?;
         self.saved.remove(index)
+    }
+
+    fn save(&mut self, mut saved: Saved) {
+        self.saves += 1;
+        saved.number = self.saves;
+        self.saved.push_back(saved);
     }
 
     fn trim(&mut self, most: usize) {
@@ -359,7 +368,7 @@ impl Actor {
             if let Some(old) = store.take(scope) {
                 store.retired.push_back(old.owned);
             }
-            store.saved.push_back(Saved { scope, total, conversation, owned, expires });
+            store.save(Saved { scope, total, conversation, owned, expires, number: 0 });
             store.trim(self.limits.max_runs);
         } else {
             store.retired.push_back(owned);
@@ -370,6 +379,29 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The idle time was lowered between the two: the newer one expires first.
+    #[test]
+    fn a_conversation_given_back_keeps_its_place_whatever_its_expiry() {
+        let state = Arc::new(crate::state::tests::state());
+        let req = ChatRequest::new("gemini", vec![]);
+        for (n, idle) in [(1, 1800), (2, 60)] {
+            let conversation = conversation::Conversation::new(None, &req, &state.limits(), Backend::Agy).unwrap();
+            let owned = Owned { id: String::new(), workspace: String::new(), fingerprint: [n; 32] };
+            let expires = Instant::now() + Duration::from_secs(idle);
+            let saved = Saved { scope: [n; 32], conversation, total: Usage::default(), expires, owned, number: 0 };
+            state.registry.inner().agy.save(saved);
+        }
+        let give_back = |n: u8| {
+            let saved = state.registry.inner().agy.take([n; 32]).unwrap();
+            drop(Reserved::new(&state, saved));
+            state.registry.inner().agy.saved.iter().map(|s| s.scope[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(give_back(2), [1, 2]);
+        assert_eq!(give_back(1), [1, 2]);
+        state.set_limits(Limits { max_runs: 1, ..(*state.limits()).clone() });
+        assert_eq!(give_back(1), [2], "the older one goes when there are too many");
+    }
 
     #[test]
     fn cleanup_needs_a_full_id_and_an_unambiguous_preview() {

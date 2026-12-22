@@ -406,9 +406,9 @@ impl Registry {
         key: &Secret,
         account: Option<&str>,
         meta: &RunMeta,
-        req: &ChatRequest,
-        limits: &Limits,
-    ) -> Next {
+        (req, limits): (&ChatRequest, &Limits),
+        can_start: Result<(), StartError>,
+    ) -> Result<Next, StartError> {
         let runs: Vec<_> = self.inner().runs.values().cloned().collect();
         for h in runs {
             if !h.key_matches(Some(key))
@@ -426,39 +426,47 @@ impl Registry {
             if !c.idle {
                 // Claim under the same lock as continuation. Once a follow-up has
                 // claimed the results there is no longer a parked turn to evict.
-                if let Some(turn) = h.take_for_eviction(|p| !p.calls.is_empty()) {
+                if let Some(turn) = h.take_for_eviction(|p| can_start.is_ok() && !p.calls.is_empty()) {
                     drop(guard);
                     self.remove_calls(&turn.calls);
                     h.evict.notify_one();
                     Restart::MissingResults.log();
-                    return Next::New(true);
+                    return Ok(Next::New(true));
                 }
                 if h.evicted.load(Ordering::SeqCst) {
                     continue;
                 }
-                return Next::Busy;
+                if h.parked().is_some() {
+                    can_start?;
+                }
+                return Ok(Next::Busy);
             }
             let mut parked = h.parked();
-            if parked.take().is_none() {
+            if parked.is_none() {
                 if h.evicted.load(Ordering::SeqCst) {
                     continue;
                 }
-                return Next::Busy;
+                return Ok(Next::Busy);
             }
-            drop(parked);
-            if let Some(why) = c.next_change(req, limits, &h.tools) {
-                why.log();
-            } else if let Some(last @ Message::User(user)) = req.messages.last() {
+            let change = c.next_change(req, limits, &h.tools);
+            if let (None, Some(last @ Message::User(user))) = (&change, req.messages.last()) {
+                *parked = None;
                 c.idle = false;
                 c.append(std::slice::from_ref(last));
                 let input = user.clone().not_a_command().stream_json_line();
-                return Next::Reuse(h.clone(), input);
+                return Ok(Next::Reuse(h.clone(), input));
+            }
+            can_start?;
+            *parked = None;
+            drop(parked);
+            if let Some(why) = change {
+                why.log();
             }
             h.evicted.store(true, Ordering::SeqCst);
             h.evict.notify_one();
-            return Next::New(true);
+            return Ok(Next::New(true));
         }
-        Next::New(false)
+        Ok(Next::New(false))
     }
 }
 
@@ -600,13 +608,15 @@ mod tests {
             let results =
                 [ToolOut { id: calls[0].gateway_id.clone(), text: "done".into(), is_error: false, images: vec![] }];
             let follow = || continuation(&registry, &results, "haiku", Some(&key));
-            let next = || registry.next_turn(id, &key, None, &h.meta, &req, &limits);
+            let next = |can_start| registry.next_turn(id, &key, None, &h.meta, (&req, &limits), can_start);
+            assert!(matches!(next(Err(StartError::Busy)), Err(StartError::Busy)));
+            assert!(h.parked().is_some() && !h.evicted.load(Ordering::SeqCst));
             if results_first {
                 assert!(matches!(follow(), Continuation::Continue(_, _)));
-                assert!(matches!(next(), Next::Busy));
+                assert!(matches!(next(Ok(())), Ok(Next::Busy)));
                 assert!(!h.evicted.load(Ordering::SeqCst));
             } else {
-                assert!(matches!(next(), Next::New(true)));
+                assert!(matches!(next(Ok(())), Ok(Next::New(true))));
                 assert!(h.evicted.load(Ordering::SeqCst));
                 // An actor publishing its calls late cannot put them back.
                 registry.add_calls(&calls, &h);

@@ -614,6 +614,17 @@ impl Registry {
         true
     }
 
+    /// The runs of a named key that no request can end to make room: not waiting, and not
+    /// ended already.
+    fn at_work(&self, key_id: &str) -> usize {
+        let (runs, starting): (Vec<_>, usize) = {
+            let inner = self.inner();
+            let runs = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).cloned().collect();
+            (runs, inner.starting.get(key_id).copied().unwrap_or(0))
+        };
+        runs.iter().filter(|h| h.parked().is_none() && !h.evicted.load(Ordering::SeqCst)).count() + starting
+    }
+
     /// Waits until some run leaves the registry, or a short while, at most until `deadline`.
     async fn left(&self, deadline: Instant) {
         let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
@@ -927,11 +938,51 @@ pub(crate) async fn codex_catalog(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     AgyInputTooLong,
+    Draining,
     Busy,
     /// The key has as many runs as it may have, and none of them waits for tool results.
     KeyBusy,
     Cli,
     Internal,
+}
+
+/// Whether a fresh run can start once a waiting run is ended for it, as far as that can be known.
+/// Every request asks this before it ends one: a run must not be lost to a request that is then
+/// refused. `key` is the named key's id with the most runs it may have; `too_long` says that
+/// the prompt is over its CLI's limit.
+pub(crate) fn can_start(
+    state: &State,
+    key: Option<(&str, usize)>,
+    account: Option<&crate::config::ClaudeAccount>,
+    too_long: bool,
+) -> Result<(), StartError> {
+    if state.is_draining() || *state.shutdown.borrow() {
+        return Err(StartError::Draining);
+    }
+    if too_long {
+        return Err(StartError::AgyInputTooLong);
+    }
+    room_for(state, key, account)
+}
+
+/// The part of [`can_start`] that `start` asks again.
+fn room_for(
+    state: &State,
+    key: Option<(&str, usize)>,
+    account: Option<&crate::config::ClaudeAccount>,
+) -> Result<(), StartError> {
+    if account.is_some_and(|a| !a.dir.is_dir()) {
+        return Err(StartError::Cli);
+    }
+    // Its limit may have been lowered below the runs that are at work.
+    if key.is_some_and(|(id, cap)| state.registry.at_work(id) >= cap.max(1)) {
+        return Err(StartError::KeyBusy);
+    }
+    // While slots are owed, that of a run that ends goes to no one.
+    if state.slots.available_permits() == 0 && state.slots_owed() {
+        return Err(StartError::Busy);
+    }
+    Ok(())
 }
 
 /// How long a request waits for the run it ended to make room.
@@ -984,10 +1035,9 @@ pub(crate) async fn start(
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
     let mut codex_scope =
         scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
-    // Looked at before a run is ended for this one, and again at the launch.
-    if account.as_ref().is_some_and(|a| !a.dir.is_dir()) {
-        return Err(StartError::Cli);
-    }
+    // Asked before (see `can_start`), but things can have changed. A run of the key may still be
+    // on its way out here, so the key's limit is looked at below.
+    room_for(state, None, account.as_ref())?;
     let mut made_room = room_coming;
     let place = match (&meta.key_id, key_cap) {
         (Some(id), Some(cap)) => {
@@ -1000,10 +1050,7 @@ pub(crate) async fn start(
                     state.registry.left(leaving_until).await;
                     continue;
                 }
-                // The slot of a run that ends now would go to no one (see the slots below).
-                if state.slots_owed() {
-                    return Err(StartError::Busy);
-                }
+                room_for(state, Some((id, cap)), account.as_ref())?;
                 // At its limit: only a run of this same key that waits for tool results may go.
                 let Some(ended) = state.registry.evict_longest_parked_of(id) else {
                     return Err(StartError::KeyBusy);
@@ -1018,14 +1065,15 @@ pub(crate) async fn start(
         _ => None,
     };
     let permit = match state.slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
+        // A `Slot` at once: if the client leaves before the run is up, it pays what is owed.
+        Ok(permit) => Slot::new(state, permit),
         // A run was ended just now for this request (above), or one is ended here: it gives its
         // slot back once its process is gone. Not while `max-runs` was lowered and slots are
         // still to be taken back: the slot of a run that ends then goes to no one, so the
         // waiting run is left alone and the request is told to try again.
         Err(_) if made_room || (!state.slots_owed() && state.registry.evict_longest_parked(key.as_ref())) => {
             match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
+                Ok(Ok(permit)) => Slot::new(state, permit),
                 _ => return Err(StartError::Busy),
             }
         }
@@ -1374,7 +1422,7 @@ pub(crate) async fn start(
         handle: handle.clone(),
         process,
         dir: Some(dir),
-        permit: Some(Slot::new(state, permit)),
+        permit: Some(permit),
         mcp_rx,
         follow_rx,
         shutdown: state.shutdown.clone(),
@@ -2649,6 +2697,41 @@ mod tests {
         let (accepted, ()) =
             tokio::join!(send_turn(&h, "next".into(), &req, payer, sink), async move { drop(rx.recv().await) });
         assert!(!accepted);
+    }
+
+    #[test]
+    fn a_fresh_run_can_start_only_with_a_folder_a_place_and_a_slot() {
+        let state = Arc::new(crate::state::tests::state());
+        let max = state.limits().max_runs;
+        let check = |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, false);
+        assert_eq!(check(None, None), Ok(()));
+        assert_eq!(can_start(&state, None, None, true), Err(StartError::AgyInputTooLong));
+
+        let mut account = crate::config::ClaudeAccount { name: "work".into(), keys: vec![], dir: std::env::temp_dir() };
+        assert_eq!(check(None, Some(&account)), Ok(()));
+        account.dir.push("model-gateway-no-such-folder");
+        assert_eq!(check(None, Some(&account)), Err(StartError::Cli));
+
+        // One run at work and one that waits: only the first counts against the key's limit.
+        let (busy, waiting) = (handle("haiku", None), handle("haiku", None));
+        *busy.parked() = None;
+        state.registry.insert_run(&busy, None);
+        state.registry.insert_run(&waiting, None);
+        assert_eq!(check(Some(("k1", 2)), None), Ok(()));
+        assert_eq!(check(Some(("k1", 1)), None), Err(StartError::KeyBusy));
+        assert_eq!(check(Some(("other", 1)), None), Ok(()));
+        busy.evicted.store(true, Ordering::SeqCst);
+        assert_eq!(check(Some(("k1", 1)), None), Ok(()), "it is on its way out");
+
+        let mut slots: Vec<_> = std::iter::from_fn(|| state.slots.clone().try_acquire_owned().ok()).collect();
+        assert_eq!(check(None, None), Ok(()), "a run that ends gives its slot");
+        state.resize_slots(max, max - 1);
+        assert_eq!(check(None, None), Err(StartError::Busy));
+        drop(slots.pop());
+        assert_eq!(check(None, None), Ok(()), "there is a free one");
+
+        state.draining.store(true, Ordering::SeqCst);
+        assert_eq!(check(None, None), Err(StartError::Draining));
     }
 
     /// A run started on Chat whose follow-up came on Messages: the last event of that answer,
