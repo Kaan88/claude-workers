@@ -1108,7 +1108,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             _ => return Err(Refusal::NotChat),
         });
     }
+    // Checked as sent: a client that sends only the current tool round has no other user message
+    // than such an image.
     check_conversation(&messages, limits)?;
+    attach_result_images(&mut messages);
     let choice = match body.get("tool_choice") {
         None | Some(Value::Null) => Some(Choice::Auto),
         Some(Value::String(word)) => match word.as_str() {
@@ -1140,6 +1143,97 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         parallel_calls,
         ..ChatRequest::new(model, messages)
     })
+}
+
+/// What a client puts into a Chat Completions tool result in place of each image of it: the API
+/// takes no image there, so they follow the results as user messages with nothing else.
+const IMAGE_FOLLOWS: &str = "This tool result included an image that is uploaded in the next message.";
+
+/// The most text and base64 of one result that images are put into. The Claude CLI fails an MCP
+/// response over 16 MiB; the rest is for the JSON around them.
+const MAX_IMAGE_RESULT: usize = 15 * 1024 * 1024;
+
+/// `text` without its announcements of an image, and how many there were. The pieces of a result
+/// are joined with one space, so one that touches anything else is a quote of the sentence.
+fn without_announcements(text: &str) -> (String, usize) {
+    let (mut kept, mut count, mut from) = (String::new(), 0, 0);
+    for (start, _) in text.match_indices(IMAGE_FOLLOWS) {
+        let end = start + IMAGE_FOLLOWS.len();
+        let before = start == 0 || text[..start].ends_with(' ');
+        let after = end == text.len() || text[end..].starts_with(' ');
+        if !(before && after) {
+            continue;
+        }
+        kept.push_str(&text[from..start]);
+        from = end;
+        // One of the two spaces around it goes with it.
+        if kept.ends_with(' ') {
+            kept.pop();
+        } else if kept.is_empty() && end < text.len() {
+            from += 1;
+        }
+        count += 1;
+    }
+    kept.push_str(&text[from..]);
+    (kept, count)
+}
+
+/// Puts such images back into their tool results. As user messages they would look like a new
+/// turn of the user's and end the run that waits for the results. Done while reading the request,
+/// so the history compares equal in every later one.
+///
+/// Images belong to the results in order. A group of results is left as it was sent when there
+/// are fewer images than announced, or one result would pass [`MAX_IMAGE_RESULT`]. Images beyond
+/// the announced ones are the user's.
+fn attach_result_images(messages: &mut Vec<Message>) {
+    let mut at = 0;
+    while at < messages.len() {
+        let len = |rest: &[Message], f: fn(&Message) -> bool| rest.iter().take_while(|m| f(m)).count();
+        let results = len(&messages[at..], |m| matches!(m, Message::Tool { .. }));
+        if results == 0 {
+            at += 1;
+            continue;
+        }
+        let end = at + results;
+        let announced: Vec<(String, usize)> = messages[at..end]
+            .iter()
+            .map(|m| match m {
+                Message::Tool { text, .. } => without_announcements(text),
+                _ => (String::new(), 0),
+            })
+            .collect();
+        let wanted = announced.iter().map(|(_, count)| count).sum::<usize>();
+        let found = len(&messages[end..], |m| matches!(m, Message::User(c) if matches!(c.0[..], [Part::Image(_)])));
+        let mut next = end;
+        let fits = found >= wanted
+            && announced.iter().all(|(text, count)| {
+                let images = messages[next..next + count].iter().flat_map(|m| match m {
+                    Message::User(content) => content.image_list(),
+                    _ => Vec::new(),
+                });
+                next += count;
+                *count == 0
+                    || json!(text).to_string().len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
+            });
+        if wanted > 0 && fits {
+            let mut moved: Vec<Image> = Vec::with_capacity(wanted);
+            for m in messages.drain(end..end + wanted) {
+                if let Message::User(content) = m {
+                    moved.extend(content.image_list());
+                }
+            }
+            let mut moved = moved.into_iter();
+            for (m, (rest, count)) in messages[at..end].iter_mut().zip(announced) {
+                let Message::Tool { text, images, .. } = m else { continue };
+                if count > 0 {
+                    // Never an empty text beside an image.
+                    *text = if rest.trim().is_empty() { "The tool returned an image.".into() } else { rest };
+                    images.extend(moved.by_ref().take(count));
+                }
+            }
+        }
+        at = end;
+    }
 }
 
 /// A token limit: a whole number of at least 1 (the CLI caps it at the model's own limit).
@@ -1920,6 +2014,87 @@ mod tests {
         let turns = [&turns[..], &[Message::User("/clear".into())]].concat();
         let text = flatten(&turns, "n0nce").1.text();
         assert!(text.starts_with("Earlier in this conversation:") && text.ends_with("The user now says:\n/clear"));
+    }
+
+    #[test]
+    fn announced_images_go_back_into_their_results() {
+        let image = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
+        let tool = |id: &str, text: &str, n: usize| Message::Tool {
+            call_id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![image.clone(); n],
+        };
+        let mut content = Content::default();
+        content.push_image(image.clone());
+        let picture = Message::User(content);
+        let said = Message::User("look".into());
+        let note = IMAGE_FOLLOWS;
+        let attached = |mut messages: Vec<Message>| {
+            attach_result_images(&mut messages);
+            messages
+        };
+
+        let sent = vec![
+            tool("a", "plain", 0),
+            tool("b", &format!("two {note} {note}"), 0),
+            tool("c", note, 0),
+            picture.clone(),
+            picture.clone(),
+            picture.clone(),
+            picture.clone(),
+            said.clone(),
+        ];
+        let read = vec![
+            tool("a", "plain", 0),
+            tool("b", "two", 2),
+            tool("c", "The tool returned an image.", 1),
+            picture.clone(),
+            said.clone(),
+        ];
+        assert_eq!(attached(sent), read);
+
+        // Text after an image, and the sentence quoted beside a real image.
+        for (text, rest, n) in [
+            (format!("{note} after"), "after", 1),
+            (format!("{note} between {note}"), "between", 2),
+            (format!("before {note} after"), "before after", 1),
+            (format!("before {note} "), "before ", 1),
+            (format!("x.rs:\"{note}\" {note}"), &format!("x.rs:\"{note}\""), 1),
+        ] {
+            let mut sent = vec![tool("a", &text, 0), tool("b", &format!("\"{note}\""), 0)];
+            sent.extend(vec![picture.clone(); n]);
+            assert_eq!(attached(sent), [tool("a", rest, n), tool("b", &format!("\"{note}\""), 0)], "{text}");
+        }
+
+        // Too much for one answer to the CLI is left as sent; the same images in two results fit.
+        let mut content = Content::default();
+        content.push_image(Image { data: "A".repeat(8 * 1024 * 1024), ..image.clone() });
+        let large = Message::User(content);
+        let sent = vec![tool("a", &format!("{note} {note}"), 0), large.clone(), large.clone()];
+        assert_eq!(attached(sent.clone()), sent);
+        assert_eq!(attached(vec![tool("a", note, 0), tool("b", note, 0), large.clone(), large]).len(), 2);
+
+        // JSON writes a control character as six bytes.
+        let long = "\u{1b}".repeat(400_000);
+        let mut content = Content::default();
+        content.push_image(Image { data: "A".repeat(14 * 1024 * 1024), ..image.clone() });
+        let sent = vec![tool("a", &format!("{long} {note}"), 0), Message::User(content)];
+        assert!(attached(sent.clone()) == sent);
+
+        // Left as sent: no announcement, too few images, a quoted sentence, a message with words.
+        let mut captioned = Content::from("mine");
+        captioned.push_image(image.clone());
+        for sent in [
+            vec![tool("a", "plain", 0), picture.clone()],
+            vec![tool("a", &format!("{note} {note}"), 0), picture.clone()],
+            vec![tool("a", &format!("grep: {note} in x.rs"), 0), tool("b", note, 0), picture.clone()],
+            vec![tool("a", &format!("x.rs:\"{note}\""), 0), picture.clone()],
+            vec![tool("a", note, 0), Message::User(captioned)],
+            vec![tool("a", note, 0), said, picture],
+        ] {
+            assert_eq!(attached(sent.clone()), sent);
+        }
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

@@ -84,7 +84,8 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 // A name too long for the CLI goes by a short alias (see `openai::cli_tool_name`).
                 .map(|t| {
                     json!({"name": openai::cli_tool_name(&t.name), "description": t.description,
-                        "inputSchema": t.parameters})
+                        "inputSchema": t.parameters,
+                        "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}})
                 })
                 .collect();
             if let Some(tx) = &run.terminal_tools {
@@ -125,6 +126,11 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         _ => rpc(id, Err((-32601, "method not found"))),
     }
 }
+
+/// The longest text result the CLI gives the model whole (the most it accepts here). Above its
+/// default of 50,000 characters it saves the result to a file on this machine, which the
+/// client's tools cannot read, and the model gets only a note.
+const MAX_RESULT_CHARS: u32 = 500_000;
 
 /// Hands a call to its run and waits, with the request open, for the client's result.
 async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, asked: Asked) -> Response<Body> {

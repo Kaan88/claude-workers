@@ -120,6 +120,10 @@ pub fn mcp_tool_timeout(followup_timeout: Duration) -> Duration {
     followup_timeout + Duration::from_secs(15)
 }
 
+/// The CLI's limit for a tool result that holds an image (`MAX_MCP_OUTPUT_TOKENS`, 25,000 by
+/// default). The client decides how much a tool may return; the CLI must not cut it again.
+pub const MCP_OUTPUT_TOKENS: &str = "200000";
+
 /// The child's whole environment. `source` reads the gateway's own environment.
 pub fn child_env(
     source: &dyn Fn(&str) -> Option<OsString>,

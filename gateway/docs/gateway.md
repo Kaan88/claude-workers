@@ -840,8 +840,22 @@ process holds a run slot and can be evicted for capacity, cancelled, or expired
 by `--session-idle-timeout` (3540 seconds for Claude, just under one hour). This
 controls local retention; the provider decides whether a prompt is still cached.
 Tool results, stalled streams and MCP still use `--followup-timeout`. Each new
-user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
+user turn gets its own `run-timeout` (21600 seconds by default). After eviction the next request starts from the supplied
 history.
+
+The text of a tool result reaches Claude whole up to 500,000 characters, the most its CLI accepts.
+A result that also holds an image may have up to 200,000 tokens. Above that the CLI saves the result
+on the gateway's machine and the model gets a note. Of a result marked as an error (`is_error`)
+longer than about 10,000 characters the CLI keeps the two ends. A result over 16 MiB, its images in
+base64 included, fails in the CLI. The client may take `--followup-timeout` for a result, or what is
+left of `--run-timeout` when that is less.
+
+Chat Completions has no place for an image in a tool result. A client can put "This tool result
+included an image that is uploaded in the next message." into the result's text for each image, set
+off by a space from the text around it, and send the images right after the results, each as a user
+message holding nothing else.
+The gateway puts them back into the results and the waiting run goes on. Any other image after the
+results is the user's and starts a new turn.
 
 For Claude and Codex sessions the gateway checks the earlier messages **before**
 sending pending results to the CLI. An edited history, including a summary,
@@ -1449,7 +1463,8 @@ the client note. What differs:
   and 429 `rate_limit_exceeded` respectively, with `x-should-retry: false` for whole
   responses. An already open stream carries the error in-band. Transient notices are ignored.
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
-  Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
+  Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
 - **The admin channel's self-tests and its look at the CLI's version** run the Claude CLI only.
 
@@ -1806,7 +1821,7 @@ model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`,
 per model turn, 1 MiB of arguments per tool call (a call of the model's with more, or whose
 arguments are not one JSON object, ends the answer with an error: it is never passed on with
 empty arguments), 1000 tool rounds per run, 30 minutes for the client's tool results (and for a streaming
-client that has stopped reading: such a client cannot keep a run and its slot), 3 hours per
+client that has stopped reading: such a client cannot keep a run and its slot), 6 hours per
 run, 64 connections at once on the client-facing listener, at most 32 of them from one address
 (an IPv6 /64 counts as one address; this machine and a `--trusted-proxy` may have all 64, and
 a connection that sends no request is closed after 10 s) (on the tool endpoint as many as every
