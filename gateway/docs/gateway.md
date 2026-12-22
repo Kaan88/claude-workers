@@ -727,6 +727,17 @@ Claude sessions still use JSON. Codex and Antigravity are unchanged. Rotation
 keeps the selection. Upgrade the Gateway before setting overrides; older
 versions can ignore or drop them when rewriting the keys file.
 
+### Session IDs and parallel requests
+
+Use a random `model-gateway-session` ID per conversation. Send requests for that
+conversation one at a time, including tool replies. **Parallel requests need
+their own session IDs or no session header.** This includes background tasks
+and subagents. A new message without the pending tool results ends the waiting
+run in that session and starts from the supplied history. The gateway cannot
+undo tools the client has already run. Include their results in the history
+when they matter. A session still starting or generating returns a retryable
+429 `session_busy` instead.
+
 ### Keeping a Codex thread between turns
 
 Send `model-gateway-session` on authenticated Codex text requests, including
@@ -747,6 +758,13 @@ prior turns, including with `model-gateway-usage: response`.
 Changed history, missing or compacted state, image inputs, assistant prefills
 and unavailable private storage use a fresh turn. Without the header, the
 gateway retains no Codex thread between requests.
+
+During a tool exchange, matching results continue the same process. With a
+session ID, replacing earlier messages with a summary or changing the model
+starts a new process with the supplied history and results, including any
+reminder after them. The gateway compares assistant text and tool arguments
+as described under Claude below. After the exchange, Codex closes the process;
+the next matching user turn resumes the thread in a new process.
 
 ### Keeping an Antigravity conversation between turns
 
@@ -781,7 +799,9 @@ During a tool exchange the process stays open, even without a session header.
 If the client replaces earlier messages with a summary, the gateway ends the
 waiting process and sends the supplied history and tool results to a fresh one.
 Splitting adjacent text blocks, reordering tool definitions or reformatting
-JSON arguments keeps the waiting process.
+JSON arguments keeps the waiting process. A system message after the results
+requires a fresh AGY process. As with Claude and Codex, a new message on the
+same session can replace a run waiting for results.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -807,7 +827,10 @@ On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the sa
 `model-gateway-session` header each time (1–128 ASCII letters, digits, `.`, `_` or
 `-`; use a random ID per conversation). Keep sending the whole history. This selects
 Claude print mode with stream-json input and `--no-session-persistence` even if
-interactive mode is configured. No CLI session file is needed.
+interactive mode is configured. No CLI session file is needed. The gateway
+sets `DISABLE_AUTO_COMPACT=1` for these Claude sessions. If the conversation
+fills the context window, the client gets `prompt is too long` and can send
+a summary. Without the header the gateway leaves CLI compaction unchanged.
 
 When the normalized history matches the last completed exchange and one new user
 message follows, the gateway writes only that message to the same CLI. Changes
@@ -818,10 +841,26 @@ by `--session-idle-timeout` (3540 seconds for Claude, just under one hour). This
 controls local retention; the provider decides whether a prompt is still cached.
 Tool results, stalled streams and MCP still use `--followup-timeout`. Each new
 user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
-history. Simultaneous new turns of a busy session receive 409.
+history.
 
-For Claude models, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
-the conversation holds an image, as one user message of the CLI's `--input-format stream-json`
+For Claude and Codex sessions the gateway checks the earlier messages **before**
+sending pending results to the CLI. An edited history, including a summary,
+or a different model starts a fresh run with the supplied messages and results.
+With no session header, an edit to the earlier messages alone leaves the
+waiting process in use. During a tool exchange a change to generation settings
+alone takes effect on a fresh run after the exchange.
+
+The comparison ignores trailing whitespace in assistant text and JSON
+formatting and object key order in tool arguments. Other text and the order of
+calls must match. If a client limits parallel calls, it may omit a call from
+both the last assistant message and the results. The gateway remembers the
+history the client actually sent, including reminders and system messages
+after results. A restart log line names the reason (tools, model, settings or
+history). For a history change it gives the first differing message's
+zero-based index and role, without message content.
+
+For Claude print mode, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
+the request has a session ID or an image, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
 the CLI takes a prompt that begins with `/` and the name of one of its own commands as that
 command (`/cost` alone was answered by the CLI itself, with the account's usage, and never
@@ -842,12 +881,12 @@ same way). A conversation of several turns begins with the gateway's own words a
   ids, hands each result to its call (an Anthropic `is_error` result goes to the model as an
   error), and streams the rest of the same run in the new response. Further tool rounds, and
   several calls in one turn, work the same way.
-- A follow-up must name only calls of the waiting turn, each once, with the same model and key.
+- A follow-up must name only calls of the waiting turn, each once, with the same key.
   A call it leaves out is answered to the model with "the client sent no result for this call"
   (the kweb mail app, for one, takes at most 8 calls of one turn and answers only those). A
-  follow-up naming a call
-  of no waiting turn, or with another model, is refused (409) and the waiting run is
-  ended. Results whose ids name no waiting run of the request's key (the gateway restarted, the
+  follow-up mixing live and unknown calls, repeating an ID, or changing the Claude or
+  Codex model without a session is refused (409) and the waiting run is ended.
+  Results whose ids name no waiting run of the request's key (the gateway restarted, the
   run timed out or was ended to make room, or the ids are those of another key's run) start a
   fresh run with the whole conversation, earlier tool calls and results included, put into the
   prompt as fenced data. A run is continued, refused or ended only by its own key: with another
@@ -858,14 +897,14 @@ same way). A conversation of several turns begins with the gateway's own words a
   each request says anew which tools the model may call. The waiting run is ended and the
   request starts a fresh run from the whole conversation with its own tools. Claude Code does
   this when its tool search has found a tool (below); a client that takes the tools away for a
-  last answer in words gets a run without tools. While the gateway is draining the waiting run
-  is continued with the tools it has.
+  last answer in words gets a run without tools. During draining, requests that
+  need to replace a session or AGY run get 503 and leave it waiting. Claude and
+  Codex without a session can continue with their existing tools while draining.
 - **What a client sends after the results** is one of two things:
   - **Notes of the client itself**: text that is nothing but `<system-reminder>` blocks, as
-    Claude Code puts beside its `tool_result` blocks (and system messages there). They do not
-    keep the follow-up from continuing its waiting run: they go to the model after the last
-    result's text, under the line `[Sent with the tool results]`. A turn that is going on has no
-    other way in.
+    Claude Code puts beside its `tool_result` blocks. They go to the model after the last
+    result's text, under the line `[Sent with the tool results]`. Trailing system messages
+    also keep Claude and Codex running; the process keeps its original system prompt.
   - **The user's own words** (a user message after OpenAI `tool` messages, a Responses `message`
     item after `function_call_output` items, a text block beside the `tool_result` blocks that is
     not a reminder, or an image): a new turn of the user's. The waiting run is ended and the
@@ -1102,12 +1141,25 @@ same way). A conversation of several turns begins with the gateway's own words a
   failed, the gateway failed or is shutting down) or `false` (everything else; a run the operator
   cancelled is one of these: its client gets `the run was cancelled by the operator`, as a 502 or
   as the stream's error, and an SDK does not start it again), which the OpenAI
-  and Anthropic SDKs follow over their own guess from the status; a 429 also says
+  and Anthropic SDKs follow over their own guess from the status; a retryable 429 also says
   `retry-after: 1`. The Messages routes have
   Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's
   error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
   `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
   model the gateway does not offer is a 404, as with both services.
+- **Session and tool refusals** include `error.code` on Chat Completions and
+  Messages. Only the first case below sets `x-should-retry: true` and
+  `retry-after: 1`. The others set `x-should-retry: false` and omit `retry-after`.
+  - 429 `session_busy`: the session is starting or still answering. Wait and retry.
+  - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
+  - 409 `tool_results_scope_mismatch`: a live result belongs to another account
+    or session of the same key. Session runs also require the original route
+    and public/private scope. Without a session on either request, the route
+    and public/private scope may change. Call IDs from another key are treated
+    exactly like unknown IDs.
+  - 400 `invalid_session`: the header is repeated, malformed, sent without
+    authentication or used on a generation route other than Chat Completions
+    or Messages.
 - **A run that fails** is told in the gateway's own words: a 502 (503 while shutting down), or the
   stream's error. Two failures the services answer with a status of their own keep it, because
   harnesses act on them. The gateway knows them by fixed words of the CLI (the `error` of the

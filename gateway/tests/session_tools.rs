@@ -1,0 +1,711 @@
+//! Exercise the session protocol over HTTP, with the real process registry and MCP transport.
+mod support;
+
+use model_gateway::keys::{KeyFile, KeyOptions};
+use serde_json::{json, Value};
+use std::time::Duration;
+use support::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Api {
+    Chat,
+    Messages,
+    Codex,
+    Agy,
+}
+use Api::*;
+
+const REMINDER: &str = "<system-reminder>remember this</system-reminder>";
+const SESSION: &str = "model-gateway-session: one\r\n";
+
+fn script() -> Value {
+    let call = json!({"tools":[{"name":"lookup","input":{"city":"Paris","day":1}}]});
+    let pair = json!({"together":true,"tools":[
+        {"name":"lookup","input":{"city":"Paris","day":1}},
+        {"name":"lookup","input":{"city":"Oslo","day":2}}
+    ]});
+    json!({"scenarios":[
+        {"when":"full context","steps":[{"no_answer":"invalid_request","says":"Prompt is too long"}]},
+        {"when":"result only","steps":[{"error":"Prompt is too long"}]},
+        {"when":"race message","steps":[{"wait_for_release":true},{"text":"race done"}]},
+        {"when":"race tool","steps":[call,{"wait_for_release":true},{"text":"race done"}]},
+        {"when":"parallel calls","steps":[{"text":"Looking up "},pair,call,call,{"text":"finished \n"}]},
+        {"when":"new question","steps":[{"text":"new answer"}]},
+        {"when":"second summary","steps":[{"text":"second answer"}]},
+        {"when":"first summary","steps":[call,{"text":"first answer"}]},
+        {"when":"original text","steps":[{"text":"working \n"},call,{"text":"still working \n"},call,
+            {"text":"last lookup \n"},call,{"text":"finished \n"}]}
+    ]})
+}
+
+impl Api {
+    fn gateway(self, extra: &[&str]) -> Gateway {
+        let mut args = match self {
+            Codex => codex_args().to_vec(),
+            Agy => agy_args().to_vec(),
+            _ => vec![],
+        };
+        args.extend_from_slice(extra);
+        Gateway::start(script(), &args, (!args.contains(&"--keys")).then_some(KEY))
+    }
+
+    fn body(self, text: &str) -> Value {
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"},"day":{"type":"integer"}}});
+        let model = match self {
+            Codex => CODEX_MODEL,
+            Agy => AGY_MODEL,
+            _ => "haiku",
+        };
+        let tool = if self == Messages {
+            json!({"name":"lookup","input_schema":schema})
+        } else {
+            json!({"type":"function","function":{"name":"lookup","parameters":schema}})
+        };
+        json!({"model":model,"tools":[tool],"messages":[user(text)],"max_tokens":1000})
+    }
+
+    fn post(self, g: &Gateway, body: &Value, headers: &str) -> Resp {
+        self.with_key(g, body, headers, KEY)
+    }
+
+    fn with_key(self, g: &Gateway, body: &Value, headers: &str, key: &str) -> Resp {
+        let path = if self == Messages { "/v1/messages" } else { "/v1/chat/completions" };
+        request_with(
+            g.addr,
+            "POST",
+            path,
+            &format!("Authorization: Bearer {key}\r\n{headers}"),
+            Some(&body.to_string()),
+        )
+    }
+
+    fn send(self, g: &Gateway, body: &Value) -> Value {
+        let response = self.post(g, body, SESSION);
+        assert_eq!(response.status, 200, "{self:?}: {}", response.body);
+        self.answer(&response)
+    }
+
+    fn answer(self, response: &Resp) -> Value {
+        let reply = response.json();
+        if self == Messages {
+            json!({"role":"assistant","content":reply["content"]})
+        } else {
+            reply["choices"][0]["message"].clone()
+        }
+    }
+
+    fn result(self, assistant: &Value, text: &str) -> Value {
+        if self == Messages {
+            let id = &assistant["content"].as_array().unwrap().last().unwrap()["id"];
+            assert!(id.as_str().is_some(), "{assistant}");
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text}]})
+        } else {
+            let id = &assistant["tool_calls"][0]["id"];
+            assert!(id.as_str().is_some(), "{assistant}");
+            json!({"role":"tool","tool_call_id":id,"content":text})
+        }
+    }
+
+    fn round(self, body: &mut Value, answer: Value) {
+        let result = self.result(&answer, "found");
+        body["messages"].as_array_mut().unwrap().extend([answer, result]);
+    }
+
+    fn text_mut(self, assistant: &mut Value) -> &mut Value {
+        if self == Messages {
+            &mut assistant["content"][0]["text"]
+        } else {
+            &mut assistant["content"]
+        }
+    }
+
+    fn omit_one(self, assistant: &mut Value) {
+        let field = if self == Messages { "content" } else { "tool_calls" };
+        let calls = assistant[field].as_array_mut().unwrap();
+        assert_eq!(calls.len(), if self == Messages { 3 } else { 2 });
+        calls.remove(calls.len() - 2);
+    }
+}
+
+fn pid(record: &Value) -> u32 {
+    record["pid"].as_u64().unwrap().try_into().unwrap()
+}
+
+fn admin(g: &Gateway, command: Value) -> Value {
+    model_gateway::admin::Client::new(&g.dir.join("state")).unwrap().call(command).unwrap()
+}
+
+fn finish(g: &Gateway) {
+    admin(g, json!({"cmd":"evict"}));
+    g.assert_no_cli_left();
+}
+
+fn compact_twice(api: Api, reminder: bool) {
+    let g = api.gateway(&["--max-runs", "1"]);
+    let mut answer = api.send(&g, &api.body("original text"));
+    let mut previous = g.records().pop().unwrap();
+    for (n, (old, summary)) in
+        [("original text", "first summary"), ("first summary", "second summary")].iter().enumerate()
+    {
+        let mut body = api.body(summary);
+        let result = format!("result number {n}");
+        let messages = body["messages"].as_array_mut().unwrap();
+        messages.extend([answer.clone(), api.result(&answer, &result)]);
+        if reminder {
+            messages.push(user(REMINDER));
+        }
+        answer = api.send(&g, &body);
+        let records = g.records();
+        assert_eq!(records.len(), n + 2, "{api:?} summary ignored: {answer}");
+        let fresh = records.iter().find(|r| r["prompt"].as_str().unwrap().contains(summary)).unwrap();
+        let prompt = fresh["prompt"].as_str().unwrap();
+        assert!(prompt.contains(&result) && !prompt.contains(old), "{prompt}");
+        assert_eq!(prompt.contains("remember this"), reminder);
+        assert!(wait_gone(pid(&previous), Duration::from_secs(10)));
+        previous = fresh.clone();
+    }
+    assert!(answer.to_string().contains("second answer"));
+    assert!(!g.log().contains("original text"));
+    assert_eq!(g.log().matches("run restart: history changed at index 0 (user)").count(), 2);
+    finish(&g);
+}
+
+fn dropped(api: Api) {
+    let g = api.gateway(&["--max-runs", "1"]);
+    let answer = api.send(&g, &api.body("original text"));
+    api.result(&answer, "unused");
+    let old = pid(&g.records()[0]);
+    let new = api.send(&g, &api.body("new question"));
+    assert!(new.to_string().contains("new answer"));
+    assert_eq!(g.records().len(), 2);
+    assert!(wait_gone(old, Duration::from_secs(10)));
+    finish(&g);
+}
+
+#[test]
+fn compact_chat() {
+    compact_twice(Chat, false);
+}
+#[test]
+fn compact_messages() {
+    compact_twice(Messages, false);
+}
+#[test]
+fn compact_codex() {
+    compact_twice(Codex, false);
+}
+#[test]
+fn compact_chat_with_reminder() {
+    compact_twice(Chat, true);
+}
+#[test]
+fn compact_messages_with_reminder() {
+    compact_twice(Messages, true);
+}
+#[test]
+fn compact_codex_with_reminder() {
+    compact_twice(Codex, true);
+}
+#[test]
+fn dropped_chat() {
+    dropped(Chat);
+}
+#[test]
+fn dropped_messages() {
+    dropped(Messages);
+}
+#[test]
+fn dropped_codex() {
+    dropped(Codex);
+}
+#[test]
+fn dropped_agy() {
+    dropped(Agy);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Plain,
+    Reminder,
+    System,
+    Trim,
+    Arguments,
+    Omitted,
+    Options,
+}
+
+fn three_rounds(api: Api, form: Form) {
+    let g = api.gateway(&[]);
+    let mut body = api.body(if form == Form::Omitted { "parallel calls" } else { "original text" });
+    let mut answer = api.send(&g, &body);
+    let first = g.records().pop().unwrap();
+    for n in 0..3 {
+        if form == Form::Trim {
+            let text = api.text_mut(&mut answer);
+            let before = text.as_str().unwrap();
+            assert_ne!(before.trim_end(), before);
+            *text = json!(before.trim_end());
+        }
+        if form == Form::Arguments && api != Messages {
+            answer["tool_calls"][0]["function"]["arguments"] = json!(r#"{ "day": 1, "city": "Paris" }"#);
+        }
+        if form == Form::Omitted && n == 0 {
+            api.omit_one(&mut answer);
+        }
+        api.round(&mut body, answer);
+        match form {
+            Form::System => body["messages"].as_array_mut().unwrap().push(json!({"role":"system","content":"note"})),
+            Form::Reminder => body["messages"].as_array_mut().unwrap().push(user(REMINDER)),
+            Form::Options => body["max_tokens"] = json!(1001 + n),
+            _ => {}
+        }
+        let response = if form == Form::Arguments && api == Messages {
+            // Preserve the actual key order on the wire (Value sorts keys by default).
+            let raw = body.to_string().replace(r#""city":"Paris","day":1"#, r#""day":1,"city":"Paris""#);
+            assert_ne!(raw, body.to_string());
+            request_with(g.addr, "POST", "/v1/messages", &format!("x-api-key: {KEY}\r\n{SESSION}"), Some(&raw))
+        } else {
+            api.post(&g, &body, SESSION)
+        };
+        assert_eq!(response.status, 200, "{api:?} {form:?}: {}", response.body);
+        answer = api.answer(&response);
+        let records = g.records();
+        assert_eq!(records.len(), 1, "{api:?} {form:?} round {n}: {}", g.log());
+        assert_eq!(pid(&records[0]), pid(&first));
+    }
+    assert!(answer.to_string().contains("finished"), "{api:?} {form:?}: {answer}");
+    if form == Form::Options {
+        g.assert_no_cli_left();
+    }
+    if form == Form::Omitted {
+        let calls = g.records()[0]["calls"].clone();
+        assert!(calls.as_array().unwrap().iter().any(|c| c["is_error"] == true), "{calls}");
+    }
+    if form == Form::Trim {
+        let text = api.text_mut(&mut answer);
+        assert_eq!(text, "finished \n");
+        *text = json!("finished");
+    }
+    body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+    body["max_tokens"] = json!(1000);
+    let reply = api.send(&g, &body);
+    let records = g.records();
+    if form == Form::Options {
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r["prompt"].as_str().unwrap().contains("original text")));
+        assert!(records.iter().all(|r| r["args"].as_array().unwrap().iter().all(|a| a != "resume")));
+    } else if api == Codex {
+        // Codex exits at a completed turn. The next CLI must resume that very
+        // thread with only the new message, never replay its history.
+        assert_eq!(records.len(), 2);
+        let next = records
+            .iter()
+            .find(|r| r["args"].as_array().unwrap().iter().any(|a| a == "resume"))
+            .expect("resumed invocation");
+        assert_eq!(next["thread"], first["thread"], "{form:?}: {}", g.log());
+        assert_eq!(next["prompt"], "new question");
+    } else {
+        assert_eq!(records.len(), 1, "{api:?} {form:?}: {}", g.log());
+        assert_eq!(pid(&records[0]), pid(&first));
+        assert!(reply.to_string().contains("next turn"));
+    }
+    finish(&g);
+}
+
+#[test]
+fn chat_keeps_three_rounds() {
+    all_forms(Chat);
+}
+#[test]
+fn messages_keeps_three_rounds() {
+    all_forms(Messages);
+}
+#[test]
+fn codex_keeps_three_rounds_and_resumes_the_thread() {
+    all_forms(Codex);
+}
+
+fn all_forms(api: Api) {
+    for form in [Form::Plain, Form::Reminder, Form::System, Form::Trim, Form::Arguments, Form::Omitted, Form::Options] {
+        three_rounds(api, form);
+    }
+}
+
+#[test]
+fn omitted_calls_do_not_hide_other_changes() {
+    for api in [Chat, Messages, Codex] {
+        for change in ["text", "result", "argument"] {
+            let g = api.gateway(&[]);
+            let mut body = api.body("parallel calls");
+            let mut answer = api.send(&g, &body);
+            let original = answer.clone();
+            api.omit_one(&mut answer);
+            if change == "text" {
+                *api.text_mut(&mut answer) = json!("edited");
+            } else if change == "argument" {
+                if api == Messages {
+                    answer["content"][1]["input"]["city"] = json!("edited");
+                } else {
+                    answer["tool_calls"][0]["function"]["arguments"] = json!(r#"{"city":"edited","day":9}"#);
+                }
+            }
+            api.round(&mut body, answer);
+            if change == "result" {
+                let mut omitted = original;
+                if api == Messages {
+                    omitted["content"].as_array_mut().unwrap().pop();
+                }
+                body["messages"].as_array_mut().unwrap().push(api.result(&omitted, "also found"));
+            }
+            api.send(&g, &body);
+            assert_eq!(g.records().len(), 2, "{api:?} {change}");
+            assert!(g.log().contains("history changed at index 1 (assistant)"));
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn user_words_after_results_and_changed_models_or_tools_start_fresh() {
+    for api in [Chat, Messages, Codex] {
+        for change in ["user", "model", "tools"] {
+            let extra: &[&str] = if api == Codex { &["--codex-model", "gpt-alternative"] } else { &[] };
+            let g = api.gateway(extra);
+            let mut body = api.body("original text");
+            let answer = api.send(&g, &body);
+            api.round(&mut body, answer);
+            match change {
+                "user" => body["messages"].as_array_mut().unwrap().push(user("new question")),
+                "model" => body["model"] = json!(if api == Codex { "gpt-alternative" } else { "sonnet" }),
+                _ if api == Messages => body["tools"][0]["description"] = json!("new definition"),
+                _ => body["tools"][0]["function"]["description"] = json!("new definition"),
+            }
+            api.send(&g, &body);
+            let records = g.records();
+            assert_eq!(records.len(), 2, "{api:?} {change}");
+            let fresh = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("found")).unwrap();
+            if change == "user" {
+                assert!(fresh["prompt"].as_str().unwrap().contains("new question"));
+            } else {
+                assert!(g.log().contains(&format!("run restart: {change} changed")));
+            }
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn no_session_keeps_a_waiting_run_even_with_edited_history() {
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let answer = api.answer(&api.post(&g, &api.body("original text"), ""));
+        let mut body = api.body("second summary");
+        api.round(&mut body, answer);
+        let reply = api.post(&g, &body, "");
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("still working"), "{}", reply.body);
+        assert_eq!(g.records().len(), 1);
+        finish(&g);
+    }
+}
+
+#[test]
+fn without_a_session_the_same_key_can_return_chat_results_on_messages() {
+    let g = Chat.gateway(&[]);
+    let answer = Chat.answer(&Chat.post(&g, &Chat.body("original text"), ""));
+    let mut body = Messages.body("original text");
+    let id = &answer["tool_calls"][0]["id"];
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"found"}]}));
+    let reply = Messages.post(&g, &body, "");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(reply.body.contains("still working"));
+    assert_eq!(g.records().len(), 1);
+    finish(&g);
+}
+
+#[test]
+fn draining_rejects_compaction_but_accepts_the_original_results() {
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let mut body = api.body("original text");
+        let answer = api.send(&g, &body);
+        api.round(&mut body, answer);
+        admin(&g, json!({"cmd":"drain","on":true}));
+        let mut changed = body.clone();
+        changed["messages"][0] = user("second summary");
+        for _ in 0..2 {
+            assert_eq!(api.post(&g, &changed, SESSION).status, 503);
+            changed["messages"].as_array_mut().unwrap().push(user(REMINDER));
+        }
+        assert!(api.send(&g, &body).to_string().contains("still working"));
+        assert_eq!(g.records().len(), 1);
+        finish(&g);
+    }
+}
+
+#[test]
+fn only_claude_sessions_disable_compaction_and_surface_full_context() {
+    for api in [Chat, Messages] {
+        for session in ["", SESSION] {
+            let g = api.gateway(&[]);
+            for prompt in ["full context", "result only"] {
+                let r = api.post(&g, &api.body(prompt), session);
+                assert_eq!(r.status, 400, "{}", r.body);
+                let head = r.head.to_ascii_lowercase();
+                assert!(head.contains("x-should-retry: false") && !head.contains("retry-after:"), "{head}");
+                let err = &r.json()["error"];
+                assert!(err["message"].as_str().unwrap().starts_with("prompt is too long"));
+                if api == Chat {
+                    assert_eq!(err["code"], "context_length_exceeded");
+                    assert_eq!(err["param"], "messages");
+                }
+                finish(&g);
+            }
+            let records = g.records();
+            assert_eq!(records.len(), 2);
+            for record in records {
+                assert_eq!(record["disable_auto_compact"], if session == SESSION { json!("1") } else { Value::Null });
+            }
+        }
+    }
+}
+
+fn refusal(r: &Resp, status: u16, code: &str) {
+    assert_eq!(r.status, status, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], code, "{}", r.body);
+    let head = r.head.to_ascii_lowercase();
+    assert!(head.contains(&format!("x-should-retry: {}", status == 429)), "{head}");
+    if status == 429 {
+        assert!(head.lines().any(|line| line == "retry-after: 1"), "{head}");
+        let text = r.json()["error"]["message"].as_str().unwrap().to_ascii_lowercase();
+        for word in ["usage limit", "usage_limit", "quota", "credit", "billing"] {
+            assert!(!text.contains(word), "{text}");
+        }
+    } else {
+        assert!(!head.contains("retry-after:"));
+    }
+}
+
+#[test]
+fn refuses_invalid_headers_wrong_scope_and_bad_results_separately() {
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let mut body = api.body("original text");
+        for headers in ["model-gateway-session: bad id\r\n", &SESSION.repeat(2)] {
+            refusal(&api.post(&g, &body, headers), 400, "invalid_session");
+        }
+        let r = request_with(
+            g.addr,
+            "POST",
+            "/v1/responses",
+            &format!("Authorization: Bearer {KEY}\r\n{SESSION}"),
+            Some("{}"),
+        );
+        refusal(&r, 400, "invalid_session");
+        assert!(g.records().is_empty());
+        let first = api.send(&g, &body);
+        api.round(&mut body, first);
+        for headers in ["model-gateway-session: other\r\n", ""] {
+            let r = api.post(&g, &body, headers);
+            refusal(&r, 409, "tool_results_scope_mismatch");
+            assert!(r.body.contains("different account, route or session"));
+        }
+        let messages = body["messages"].as_array_mut().unwrap();
+        messages.push(messages.last().unwrap().clone());
+        let r = api.post(&g, &body, SESSION);
+        refusal(&r, 409, "tool_results_mismatch");
+        assert!(r.body.contains("the tool results do not match"));
+        finish(&g);
+    }
+}
+
+#[test]
+fn user_text_cannot_turn_duplicate_or_mixed_results_into_a_fresh_request() {
+    for api in [Chat, Messages, Codex, Agy] {
+        for unknown in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.body("original text");
+            let answer = api.send(&g, &body);
+            api.round(&mut body, answer);
+            let messages = body["messages"].as_array_mut().unwrap();
+            let mut extra = messages.last().unwrap().clone();
+            if unknown {
+                if api == Messages {
+                    extra["content"][0]["tool_use_id"] = json!("unknown");
+                } else {
+                    extra["tool_call_id"] = json!("unknown");
+                }
+            }
+            messages.extend([extra, user("new question")]);
+            refusal(&api.post(&g, &body, SESSION), 409, "tool_results_mismatch");
+            assert_eq!(g.records().len(), 1);
+            finish(&g);
+        }
+    }
+}
+
+// Keep the winning command blocked in the fake until the loser has answered.
+// A second active command would time out this test instead of passing by chance.
+fn race(api: Api, tools: bool) {
+    let g = api.gateway(&[]);
+    let other = api.body("race message");
+    let mut first = other.clone();
+    if tools {
+        first = api.body("race tool");
+        let answer = api.send(&g, &first);
+        api.round(&mut first, answer);
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for body in [&first, &other] {
+            let send = &tx;
+            let gate = &barrier;
+            let gateway = &g;
+            scope.spawn(move || {
+                gate.wait();
+                send.send(api.post(gateway, body, SESSION)).unwrap();
+            });
+        }
+        let loser = rx.recv_timeout(Duration::from_secs(12));
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
+        refusal(&loser.unwrap(), 429, "session_busy");
+        let winner = rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        assert_eq!(winner.status, 200, "{}", winner.body);
+        assert!(winner.body.contains("race done"));
+    });
+    let records = g.records();
+    let original = records.iter().find(|r| r["prompt"] == "race tool");
+    if tools {
+        let old = original.unwrap();
+        if records.len() == 2 {
+            assert!(wait_gone(pid(old), Duration::from_secs(10)));
+            // The CLI may have received a disconnect from the MCP endpoint
+            // while exiting. It must never have received the losing result.
+            assert_ne!(old["calls"][0]["text"], "found");
+        } else {
+            assert_eq!(records.len(), 1);
+            assert_eq!(old["calls"][0]["text"], "found");
+        }
+    } else {
+        assert_eq!(records.len(), 1);
+    }
+    let status = admin(&g, json!({"cmd":"status"}));
+    let expected = usize::from(api != Codex);
+    assert_eq!(status["runs"].as_array().unwrap().len(), expected);
+    assert_eq!(status["parked"], expected);
+    finish(&g);
+}
+
+#[test]
+fn simultaneous_starts_and_tool_followups_have_one_winner() {
+    for api in [Chat, Messages, Codex] {
+        race(api, false);
+        race(api, true);
+    }
+}
+
+#[test]
+fn already_generating_session_is_retryable() {
+    let g = Chat.gateway(&[]);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| Chat.send(&g, &Chat.body("race message")));
+        assert_eq!(g.wait_records(1).len(), 1);
+        let r = Chat.post(&g, &Chat.body("new question"), SESSION);
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
+        refusal(&r, 429, "session_busy");
+        running.join().unwrap();
+    });
+    finish(&g);
+}
+
+#[test]
+fn replacement_recovers_the_named_keys_only_place() {
+    for api in [Chat, Messages, Codex] {
+        let dir = unique_dir();
+        let path = dir.join("keys.json");
+        let mut keys = KeyFile::default();
+        let (key, _) = keys.generate("capped", KeyOptions { max_runs: Some(1), ..Default::default() }).unwrap();
+        keys.save(&path).unwrap();
+        let g = api.gateway(&["--keys", path.to_str().unwrap(), "--max-runs", "3"]);
+        let send = |body: &Value| {
+            let r = api.with_key(&g, body, SESSION, key.expose());
+            assert_eq!(r.status, 200, "{}", r.body);
+            api.answer(&r)
+        };
+        let first = send(&api.body("original text"));
+        let mut changed = api.body("first summary");
+        api.round(&mut changed, first);
+        let second = send(&changed);
+        api.result(&second, "dropped");
+        assert!(send(&api.body("new question")).to_string().contains("new answer"));
+        assert_eq!(g.records().len(), 3);
+        finish(&g);
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Characterize the outstanding account/backend case. The same key cannot use
+// a live result in a different scope, even with a new user turn after it.
+#[test]
+fn pending_id_in_history_still_binds_the_original_account_and_backend() {
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (key, record) = keys.generate("owner", Default::default()).unwrap();
+    let (other, _) = keys.generate("another", Default::default()).unwrap();
+    keys.save(&path).unwrap();
+    let account = format!("work:{}={}", record.id, dir.display());
+    std::fs::write(dir.join("script.json"), script().to_string()).unwrap();
+    let g = Agy.gateway(&["--keys", path.to_str().unwrap(), "--claude-account", &account]);
+    let own = |body: &Value, headers: &str| Chat.with_key(&g, body, &format!("{SESSION}{headers}"), key.expose());
+    let mut body = Chat.body("original text");
+    let answer = Chat.answer(&own(&body, ""));
+    let mut other_route = Messages.body("original text");
+    let id = &answer["tool_calls"][0]["id"];
+    other_route["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"found"}]}));
+    refusal(&Messages.with_key(&g, &other_route, SESSION, key.expose()), 409, "tool_results_scope_mismatch");
+    Chat.round(&mut body, answer);
+    body["messages"].as_array_mut().unwrap().push(user("new question"));
+    for (model, headers) in [("haiku", "model-gateway-account: work\r\n"), (AGY_MODEL, "")] {
+        body["model"] = json!(model);
+        refusal(&own(&body, headers), 409, "tool_results_scope_mismatch");
+        let mut earlier = body.clone();
+        earlier["messages"].as_array_mut().unwrap().insert(3, json!({"role":"assistant","content":"interrupted"}));
+        refusal(&own(&earlier, headers), 409, "tool_results_scope_mismatch");
+        let mut no_ids = body.clone();
+        // Keep even the original assistant call ID, only remove the tool
+        // result. Scope is checked on results, not on assistant references.
+        no_ids["messages"].as_array_mut().unwrap().remove(2);
+        assert_eq!(own(&no_ids, headers).status, 200);
+    }
+    body["model"] = json!("haiku");
+    // Another key sees the same thing for the real ID and for an unknown ID.
+    for id in [body["messages"][2]["tool_call_id"].clone(), json!("unknown")] {
+        let mut copy = body.clone();
+        copy["messages"][1]["tool_calls"][0]["id"] = id.clone();
+        copy["messages"][2]["tool_call_id"] = id;
+        let r = Chat.with_key(&g, &copy, SESSION, other.expose());
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body.contains("new answer"));
+    }
+    body["messages"].as_array_mut().unwrap().pop();
+    assert!(own(&body, "").body.contains("still working"));
+    // As soon as the original owner has claimed the round, the very same
+    // result is historical data in both cases.
+    body["messages"].as_array_mut().unwrap().push(user("new question"));
+    for (model, headers) in [("haiku", "model-gateway-account: work\r\n"), (AGY_MODEL, "")] {
+        body["model"] = json!(model);
+        assert_eq!(own(&body, headers).status, 200);
+    }
+    finish(&g);
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}

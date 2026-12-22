@@ -442,7 +442,7 @@ pub fn pid_alive(pid: u32) -> bool {
         // Every process these tests ask about is a fake CLI. Windows gives the number of a
         // process that has ended to the next one at once, so on a busy machine a number alone
         // may name some other program by the time it is looked at.
-        ["fake-claude.exe", "fake-codex.exe"].iter().any(|image| {
+        ["fake-claude.exe", "fake-codex.exe", "fake-agy.exe"].iter().any(|image| {
             let out = Command::new("tasklist")
                 .args(["/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"])
                 .output();

@@ -226,7 +226,7 @@ fn error_response(
 ) -> Response<Body> {
     let body = match protocol {
         Protocol::OpenAi(_) => openai::error_body(message, kind, code, param),
-        Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str()),
+        Protocol::Anthropic(id) => anthropic::error_body(message, kind, id.as_str(), code),
     };
     json_error(status, body, retryable)
 }
@@ -848,48 +848,60 @@ async fn run_request(
 /// it either: a CLI process keeps the tools it began with, and each request says anew which
 /// tools the model may call (Claude Code adds the tools its tool search found; a client may take
 /// them all away for a last answer). The waiting run is ended and the request starts a fresh
-/// run with its own tools. AGY also needs the original conversation: a client may have
-/// replaced the history with a summary while the process was waiting.
+/// run with its own tools. Sessions and all AGY runs also need the original conversation:
+/// a client may have replaced the history with a summary while the process was waiting.
 fn results_of(
     state: &State,
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
-    agy_limits: Option<&crate::config::Limits>,
+    history_limits: Option<&crate::config::Limits>,
 ) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
-    let plain = chat.trailing_results();
-    let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
-        results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
-    };
-    // A gateway that is draining or shutting down starts no fresh run: the request would be
-    // refused, so a waiting run is not ended for it (its results alone can still continue it).
-    let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
-    let changed = |runs: &[Arc<run::RunHandle>]| {
-        let Some(limits) = agy_limits else {
-            return Ok(fresh_allowed && runs.iter().any(|run| run.tools != chat.tools));
+    let mut results = chat.trailing_results();
+    let mut new_turn = false;
+    if results.is_empty() {
+        results = match chat.after_results() {
+            Some(openai::AfterResults::Reminders(with)) => with,
+            Some(openai::AfterResults::UserTurn(with)) => {
+                new_turn = true;
+                with
+            }
+            None => return Ok((results, false)),
         };
-        // All call IDs must belong to one run (checked by continuation); digest the
-        // request once even if the client returned many parallel tool results.
-        let changed = runs.first().is_some_and(|h| h.agy_changed(chat, limits));
-        if changed && !fresh_allowed {
-            return Err(Refusal::Draining);
-        }
-        Ok(changed)
-    };
-    if !plain.is_empty() {
-        let ended = changed(&waiting(&plain))? && run::abandon(&state.registry, &plain, key);
-        return Ok((plain, ended));
     }
-    Ok(match chat.after_results() {
-        Some(openai::AfterResults::Reminders(with)) => match waiting(&with) {
-            runs if runs.is_empty() => (plain, false),
-            runs if changed(&runs)? => (plain, run::abandon(&state.registry, &with, key)),
-            _ => (with, false),
-        },
-        Some(openai::AfterResults::UserTurn(results)) if fresh_allowed && !waiting(&results).is_empty() => {
-            (plain, run::abandon(&state.registry, &results, key))
+    let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
+    let Some(handle) = waiting.first() else {
+        // No live calls: start with the request as supplied, notes and user messages included.
+        return Ok((vec![], false));
+    };
+    let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
+    if history_limits.is_some() {
+        // Let continuation reject malformed results before either a history
+        // edit or a new user message can turn them into a replay.
+        let mut seen = std::collections::HashSet::new();
+        if waiting.len() != results.len()
+            || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
+            || results.iter().any(|t| !seen.insert(&t.id))
+        {
+            return Ok((results, false));
         }
-        _ => (plain, false),
-    })
+    }
+    let restart = if new_turn {
+        Some(run::Restart::NewTurn)
+    } else if let Some(limits) = history_limits {
+        handle.tool_change(chat, limits, &results)
+    } else {
+        // A stateless Claude or Codex client may send just the current tool round.
+        (fresh_allowed && waiting.iter().any(|h| h.tools != chat.tools)).then_some(run::Restart::Tools)
+    };
+    let Some(why) = restart else { return Ok((results, false)) };
+    if !fresh_allowed {
+        return Err(Refusal::Draining);
+    }
+    let ended = run::abandon(&state.registry, &results, key);
+    if ended {
+        why.log();
+    }
+    Ok((vec![], ended))
 }
 
 async fn answer(
@@ -911,9 +923,9 @@ async fn answer(
     let session = match (ids.next(), ids.next()) {
         (None, None) => None,
         (Some(id), None) if key.is_some() && matches!(route, Route::Chat | Route::Messages) => {
-            Some(id.to_str().ok().and_then(run::session_id).ok_or(Refusal::Mismatch)?)
+            Some(id.to_str().ok().and_then(run::session_id).ok_or(Refusal::InvalidSession)?)
         }
-        _ => return Err(Refusal::Mismatch),
+        _ => return Err(Refusal::InvalidSession),
     };
     let mut requested = req.headers().get_all("model-gateway-account").iter();
     let account = match (requested.next(), requested.next()) {
@@ -1023,22 +1035,24 @@ async fn answer(
                 .waiting(call_id, key.as_ref())
                 .is_some_and(|h| h.account.as_deref() != account_name || !h.session_matches(session, &meta))
             {
-                return Err(Refusal::Mismatch);
+                return Err(Refusal::ToolScope);
             }
         }
     }
-    let agy_limits = (backend == run::Backend::Agy).then_some(limits.as_ref());
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), agy_limits)?;
+    // Reserve before possibly abandoning a waiting turn. A competing request
+    // must not start another run in the gap between eviction and replacement.
+    let reservation = match (session, key.as_ref()) {
+        (Some(id), Some(key)) => {
+            Some(state.registry.reserve_session(id, key, account_name, &meta).ok_or(Refusal::SessionBusy)?)
+        }
+        _ => None,
+    };
+    let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits)?;
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            let _start = match (session, key.as_ref()) {
-                (Some(id), Some(key)) => {
-                    Some(state.registry.reserve_session(id, key, account_name, &meta).ok_or(Refusal::Mismatch)?)
-                }
-                _ => None,
-            };
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
-                if state.is_draining() {
+                if state.is_draining() || *state.shutdown.borrow() {
                     return Err(Refusal::Draining);
                 }
                 state.registry.next_turn(id, key, account_name, &meta, &chat, &limits)
@@ -1046,7 +1060,7 @@ async fn answer(
                 run::Next::New(false)
             };
             let fresh = match next {
-                run::Next::Busy => return Err(Refusal::Mismatch),
+                run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
                     // Replay only when the actor never accepted the new input.
                     (!run::send_turn(&handle, input, sink.clone()).await).then_some(true)
@@ -1076,6 +1090,7 @@ async fn answer(
         }
         Continuation::Refuse => return Err(Refusal::Mismatch),
     }
+    drop(reservation);
     // From here the answer has its run; the count goes with the answer.
     let Some(mut meter) = meter.take() else { return Err(Refusal::Internal) };
     if started {

@@ -37,7 +37,7 @@
 //!
 //! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
 //! MCP secret, results) to
-//! `$CLAUDE_CONFIG_DIR/run-<pid>.json` for the tests to check.
+//! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -95,10 +95,16 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if std::io::stdin().read_to_string(&mut prompt).is_err() {
+    // A session leaves stdin open between turns. Its first message is one JSON line.
+    let stream_json = arg_after(&args, "--input-format").is_some_and(|f| f == "stream-json");
+    let read = if stream_json {
+        std::io::stdin().read_line(&mut prompt)
+    } else {
+        std::io::stdin().read_to_string(&mut prompt)
+    };
+    if read.is_err() {
         return ExitCode::from(4);
     }
-    let stream_json = arg_after(&args, "--input-format").is_some_and(|f| f == "stream-json");
     let mut stdin_json = Vec::new();
     if stream_json {
         let raw = std::mem::take(&mut prompt);
@@ -132,6 +138,7 @@ fn main() -> ExitCode {
         "args": args,
         "env": env,
         "mcp_tool_timeout": std::env::var("MCP_TOOL_TIMEOUT").ok(),
+        "disable_auto_compact": std::env::var("DISABLE_AUTO_COMPACT").ok(),
         "prompt": prompt,
         "stdin_json": stdin_json,
         "system": arg_after(&args, "--system-prompt-file").and_then(|p| std::fs::read_to_string(p).ok()),
@@ -236,6 +243,15 @@ fn main() -> ExitCode {
                 // An error result echoes as `name!=text;`.
                 last_results.push((if is_error { format!("{name}!") } else { name }, text));
             }
+        } else if step["wait_for_release"] == true {
+            // Tests hold a generation open until the competing request has returned.
+            let since = std::time::Instant::now();
+            while !dir.join("release").exists() {
+                if since.elapsed() >= Duration::from_secs(20) {
+                    return ExitCode::FAILURE;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         } else if let Some(ms) = step["sleep_ms"].as_u64().or(step["hang_ms"].as_u64()) {
             std::thread::sleep(Duration::from_millis(ms));
         } else if let Some(message) = step["error"].as_str() {
@@ -303,6 +319,14 @@ fn main() -> ExitCode {
                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
                 "type": "message"}]}})));
     line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
+    if stream_json {
+        for next in std::io::stdin().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&next) else { return ExitCode::from(6) };
+            record["stdin_json"].as_array_mut().unwrap().push(v);
+            save(&dir, &record);
+            line(json!({"type":"result","is_error":false,"result":"next turn"}));
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -326,8 +350,10 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
 }
 
 fn save(dir: &Path, record: &Value) {
-    let path = dir.join(format!("run-{}.json", std::process::id()));
-    let tmp = dir.join(format!("run-{}.tmp", std::process::id()));
+    // A replacement can get the PID of the previous invocation on Windows.
+    static ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| getrandom::u64().expect("run record id"));
+    let path = dir.join(format!("run-claude-{}.json", *ID));
+    let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, record.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
