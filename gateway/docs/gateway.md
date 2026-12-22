@@ -2109,8 +2109,7 @@ What is counted:
   the usage (they are in the log);
 - the tokens of every model turn, also when the answer never arrived: when the client went away
   or stopped reading, or the run was ended, what the run had used is counted from the run
-  itself. (A few tokens can still be missed: an answer handed over in the very moment its
-  client leaves.) A turn the gateway cut short is counted by its input and an estimate of its
+  itself. A turn the gateway cut short is counted by its input and an estimate of its
   output (see Output tokens);
 - the self-tests asked over the admin channel, under the key `admin` and the route `selftest`.
 

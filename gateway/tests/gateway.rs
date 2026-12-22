@@ -3435,3 +3435,34 @@ fn the_self_test_does_not_end_a_clients_waiting_run() {
     let test = admin.call(json!({"cmd": "selftest", "kind": "text"})).unwrap();
     assert_eq!(test["why"], "the answer was not the word asked for", "{test}");
 }
+
+/// A client that is slower than the run and leaves: the run has handed its last event over and
+/// is gone, and the response has not read that event yet. Its tokens are counted, once.
+#[test]
+fn tokens_of_an_answer_its_client_left_unread_are_counted_once() {
+    // Fewer pieces than the channels between the run and the client hold.
+    let steps = json!([{"big_text": 90 * 64 * 1024}]);
+    let gateway = Gateway::start(script(json!([{"when": "flood", "steps": steps}])), &[], None);
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
+    let tokens = || {
+        let total = admin.call(json!({"cmd": "usage", "days": 1})).unwrap()["usage"]["total"].clone();
+        ["input", "output", "cache_read", "cache_creation"].map(|k| total[k].as_u64().unwrap())
+    };
+    let mut body = json!({"model": "haiku", "messages": [user("flood")]});
+    assert_eq!(gateway.chat(None, &body).status, 200);
+    gateway.assert_no_cli_left();
+    let one = tokens();
+    assert!(one[0] > 0 && one[1] > 0, "{one:?}");
+    body["stream"] = json!(true);
+    let unread = send(gateway.addr, "POST", "/v1/chat/completions", None, Some(&body.to_string()), false);
+    gateway.wait_records(2);
+    gateway.assert_no_cli_left();
+    drop(unread);
+    let twice = one.map(|n| 2 * n);
+    let start = Instant::now();
+    while tokens() != twice && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(tokens(), twice);
+}

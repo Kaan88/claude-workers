@@ -53,14 +53,50 @@ pub enum Event {
     Text(String),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
-    ToolCalls(Vec<OutCall>, Usage),
+    ToolCalls(Vec<OutCall>, Tokens),
     /// Images the model generated (a Codex run), at the end of the answer's text and before
     /// `Done`. They are not text: no stop sequence and no token limit looks at them.
     Images(Vec<Image>),
     ImageReport(ImageReport),
-    Done(Usage, Finish),
+    Done(Tokens, Finish),
     /// A fixed sentence of the gateway's; never the CLI's own text.
     Error(&'static str),
+}
+
+/// The tokens of a response on their way to it. Who takes them counts them; when the event is
+/// dropped unread (the client left), they go into the usage history here.
+#[derive(Debug)]
+pub struct Tokens {
+    usage: Usage,
+    run: Option<(Arc<State>, Arc<RunHandle>)>,
+}
+
+impl Tokens {
+    pub fn take(mut self) -> Usage {
+        self.run = None;
+        self.usage
+    }
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        if let Some((state, handle)) = self.run.take() {
+            account(&state, &handle, &self.usage);
+        }
+    }
+}
+
+/// Counts tokens into the usage history that no response counts (its client had gone, or none
+/// was attached), so that what a key used is counted whether or not its answer arrived.
+fn account(state: &State, handle: &RunHandle, usage: &Usage) {
+    if *usage == Usage::default() {
+        return;
+    }
+    let mut counts = crate::usage::Counts::default();
+    counts.tokens(usage);
+    let meta = &handle.meta;
+    let mut history = state.history.lock().unwrap_or_else(|e| e.into_inner());
+    history.record(crate::keys::now(), &meta.label, &handle.model, meta.route, &counts);
 }
 
 #[derive(Debug, Default)]
@@ -1832,7 +1868,7 @@ impl Actor {
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
                     }
                     let usage = self.take_usage();
-                    if !self.deliver(usage, Event::Done(usage, finish)).await {
+                    if !self.deliver(Event::Done(self.tokens(usage), finish)).await {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
@@ -1900,28 +1936,14 @@ impl Actor {
         usage
     }
 
-    /// Counts tokens into the usage history that no response carried (its client had gone, or
-    /// none was attached), so that what a key used is counted whether or not its answer arrived.
-    fn account(&self, usage: &Usage) {
-        if *usage == Usage::default() {
-            return;
-        }
-        let mut counts = crate::usage::Counts::default();
-        counts.tokens(usage);
-        let meta = &self.handle.meta;
-        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.record(crate::keys::now(), &meta.label, &self.handle.model, meta.route, &counts);
+    fn tokens(&self, usage: Usage) -> Tokens {
+        Tokens { usage, run: Some((self.state.clone(), self.handle.clone())) }
     }
 
-    /// Sends the end of a response with its usage. When nobody takes it, the usage goes to the
-    /// history here, since the response's own count will not see it.
-    async fn deliver(&mut self, usage: Usage, event: Event) -> bool {
+    /// Sends the end of a response with its usage (see [`Tokens`]); false when nobody takes it.
+    async fn deliver(&mut self, event: Event) -> bool {
         let attached = self.sink.is_some();
-        let delivered = self.emit(event).await && attached;
-        if !delivered {
-            self.account(&usage);
-        }
-        delivered
+        self.emit(event).await && attached
     }
 
     /// Text of the answer, through the stop sequences.
@@ -1935,13 +1957,13 @@ impl Actor {
         if full {
             // The visible text reached the request's token limit.
             let usage = self.take_usage();
-            self.deliver(usage, Event::Done(usage, Finish::Length)).await;
+            self.deliver(Event::Done(self.tokens(usage), Finish::Length)).await;
             return Some(End::Cut);
         }
         match hit {
             Some(stop) => {
                 let usage = self.take_usage();
-                self.deliver(usage, Event::Done(usage, Finish::StopSequence(stop))).await;
+                self.deliver(Event::Done(self.tokens(usage), Finish::StopSequence(stop))).await;
                 Some(End::Cut)
             }
             None => None,
@@ -1968,7 +1990,7 @@ impl Actor {
             }
         }
         let usage = self.take_usage();
-        self.deliver(usage, Event::Done(usage, finish)).await;
+        self.deliver(Event::Done(self.tokens(usage), finish)).await;
         End::Cut
     }
 
@@ -2070,10 +2092,10 @@ impl Actor {
         };
         self.turn_chars = 0;
         if !registered {
-            self.account(&usage);
+            account(&self.state, &self.handle, &usage);
             return Some(End::Evicted);
         }
-        let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
+        let delivered = self.deliver(Event::ToolCalls(out, self.tokens(usage))).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
@@ -2250,7 +2272,7 @@ impl Actor {
         }
         // What the run used and no response carried (the client had gone, the run was ended).
         let unheard = self.take_usage();
-        self.account(&unheard);
+        account(&self.state, &self.handle, &unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
         let mut clean_exit = false;
@@ -2318,7 +2340,7 @@ impl Actor {
             self.state.registry.changed.notify_waiters();
             drop(removed);
             drop(self.permit.take());
-            self.deliver(usage, Event::Done(usage, Finish::Stop)).await;
+            self.deliver(Event::Done(self.tokens(usage), Finish::Stop)).await;
             self.sink = None;
         }
         if let Some(dir) = self.dir.take() {
@@ -2533,7 +2555,7 @@ mod tests {
             registry.insert_run(&h, None);
             assert!(registry.add_calls(&parked(), &h));
             let (tx, mut rx) = mpsc::channel(1);
-            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Usage::default()));
+            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Tokens { usage: Usage::default(), run: None }));
             tokio::pin!(delivery);
             if blocked {
                 tx.try_send(Event::Text("full".into())).unwrap();

@@ -1503,8 +1503,8 @@ async fn collect_whole(
             }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
-            Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
-            Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
+            Some(Event::ToolCalls(calls, usage)) => break (calls, usage.take(), None),
+            Some(Event::Done(usage, finish)) => break (Vec::new(), usage.take(), Some(finish)),
             Some(Event::Error(message)) => return Err((message, text, image_report)),
             None => return Err((ended, text, image_report)),
         }
@@ -1626,10 +1626,12 @@ fn stream(
                         Some(Event::Error(message)) => {
                             meter.failed();
                             writer.error(message)
+                            let usage = usage.take();
                         }
                         _ => {
                             meter.failed();
                             writer.error(ended)
+                            let usage = usage.take();
                         }
                     });
                     true
