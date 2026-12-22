@@ -3266,6 +3266,7 @@ fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
     for r in gateway.records() {
         assert_eq!(r["mcp_idle_timeout"], r["mcp_tool_timeout"], "the CLI drops a silent call after 5 minutes");
         assert_eq!(r["mcp_output_tokens"], "200000");
+        assert_eq!(r["mcp_auto_background"], "0", "an interactive CLI goes on without the result after 2 minutes");
     }
     assert!(gateway.records().iter().all(|r| r["env"]
         .as_array()

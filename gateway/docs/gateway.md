@@ -843,13 +843,16 @@ Tool results, stalled streams and MCP still use `--followup-timeout`. Each new
 user turn gets its own `run-timeout` (21600 seconds by default). After eviction the next request starts from the supplied
 history.
 
-Tool results reach Claude whole up to 500,000 characters, the most its CLI accepts. Above that the
-CLI saves the result on the gateway's machine and the model gets a note. `--followup-timeout` alone
-limits how long the client may take for a result.
+The text of a tool result reaches Claude whole up to 500,000 characters, the most its CLI accepts.
+Above that the CLI saves the result on the gateway's machine and the model gets a note. Of a result
+marked as an error (`is_error`) longer than about 10,000 characters the CLI keeps the two ends. A
+result over 16 MiB, its images in base64 included, fails in the CLI. `--followup-timeout` alone limits
+how long the client may take for a result.
 
-Chat Completions has no place for an image in a tool result. A client can end the result's text
-with "This tool result included an image that is uploaded in the next message.", once for each
-image, and send the images right after the results, each as a user message holding nothing else.
+Chat Completions has no place for an image in a tool result. A client can put "This tool result
+included an image that is uploaded in the next message." into the result's text for each image, set
+off by a space from the text around it, and send the images right after the results, each as a user
+message holding nothing else.
 The gateway puts them back into the results and the waiting run goes on. Any other image after the
 results is the user's and starts a new turn.
 

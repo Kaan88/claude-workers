@@ -1143,17 +1143,41 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     })
 }
 
-/// What a client puts at the end of a Chat Completions tool result, once for each image of it:
-/// the API takes no image there, so they follow the results as user messages with nothing else.
+/// What a client puts into a Chat Completions tool result in place of each image of it: the API
+/// takes no image there, so they follow the results as user messages with nothing else.
 const IMAGE_FOLLOWS: &str = "This tool result included an image that is uploaded in the next message.";
+
+/// `text` without its announcements of an image, and how many there were. The pieces of a result
+/// are joined with one space, so one that touches anything else is a quote of the sentence.
+fn without_announcements(text: &str) -> (String, usize) {
+    let (mut kept, mut count, mut from) = (String::new(), 0, 0);
+    for (start, _) in text.match_indices(IMAGE_FOLLOWS) {
+        let end = start + IMAGE_FOLLOWS.len();
+        let before = start == 0 || text[..start].ends_with(' ');
+        let after = end == text.len() || text[end..].starts_with(' ');
+        if !(before && after) {
+            continue;
+        }
+        kept.push_str(&text[from..start]);
+        from = end;
+        // One of the two spaces around it goes with it.
+        if kept.ends_with(' ') {
+            kept.pop();
+        } else if kept.is_empty() && end < text.len() {
+            from += 1;
+        }
+        count += 1;
+    }
+    kept.push_str(&text[from..]);
+    (kept, count)
+}
 
 /// Puts such images back into their tool results. As user messages they would look like a new
 /// turn of the user's and end the run that waits for the results. Done while reading the request,
 /// so the history compares equal in every later one.
 ///
 /// Images belong to the results in order. A group of results is left as it was sent when there
-/// are fewer images than announced, or an announcement is not at the end of its result (a tool
-/// may quote the sentence). Images beyond the announced ones are the user's.
+/// are fewer images than announced. Images beyond the announced ones are the user's.
 fn attach_result_images(messages: &mut Vec<Message>) {
     let mut at = 0;
     while at < messages.len() {
@@ -1164,22 +1188,16 @@ fn attach_result_images(messages: &mut Vec<Message>) {
             continue;
         }
         let end = at + results;
-        let announced: Option<Vec<(String, usize)>> = messages[at..end]
+        let announced: Vec<(String, usize)> = messages[at..end]
             .iter()
-            .map(|m| {
-                let Message::Tool { text, .. } = m else { return None };
-                let (mut rest, mut count) = (text.as_str(), 0);
-                while let Some(before) = rest.strip_suffix(IMAGE_FOLLOWS) {
-                    // Pieces of a result are joined with one space.
-                    rest = before.strip_suffix(' ').unwrap_or(before);
-                    count += 1;
-                }
-                (!rest.contains(IMAGE_FOLLOWS)).then(|| (rest.to_string(), count))
+            .map(|m| match m {
+                Message::Tool { text, .. } => without_announcements(text),
+                _ => (String::new(), 0),
             })
             .collect();
-        let wanted = announced.iter().flatten().map(|(_, count)| count).sum::<usize>();
+        let wanted = announced.iter().map(|(_, count)| count).sum::<usize>();
         let found = len(&messages[end..], |m| matches!(m, Message::User(c) if matches!(c.0[..], [Part::Image(_)])));
-        if let (Some(announced), true) = (announced, wanted > 0 && found >= wanted) {
+        if wanted > 0 && found >= wanted {
             let mut moved: Vec<Image> = Vec::with_capacity(wanted);
             for m in messages.drain(end..end + wanted) {
                 if let Message::User(content) = m {
@@ -2018,6 +2036,19 @@ mod tests {
         ];
         assert_eq!(attached(sent), read);
 
+        // Text after an image, and the sentence quoted beside a real image.
+        for (text, rest, n) in [
+            (format!("{note} after"), "after", 1),
+            (format!("{note} between {note}"), "between", 2),
+            (format!("before {note} after"), "before after", 1),
+            (format!("before {note} "), "before ", 1),
+            (format!("x.rs:\"{note}\" {note}"), &format!("x.rs:\"{note}\""), 1),
+        ] {
+            let mut sent = vec![tool("a", &text, 0), tool("b", &format!("\"{note}\""), 0)];
+            sent.extend(vec![picture.clone(); n]);
+            assert_eq!(attached(sent), [tool("a", rest, n), tool("b", &format!("\"{note}\""), 0)], "{text}");
+        }
+
         // Left as sent: no announcement, too few images, a quoted sentence, a message with words.
         let mut captioned = Content::from("mine");
         captioned.push_image(image.clone());
@@ -2025,6 +2056,7 @@ mod tests {
             vec![tool("a", "plain", 0), picture.clone()],
             vec![tool("a", &format!("{note} {note}"), 0), picture.clone()],
             vec![tool("a", &format!("grep: {note} in x.rs"), 0), tool("b", note, 0), picture.clone()],
+            vec![tool("a", &format!("x.rs:\"{note}\""), 0), picture.clone()],
             vec![tool("a", note, 0), Message::User(captioned)],
             vec![tool("a", note, 0), said, picture],
         ] {

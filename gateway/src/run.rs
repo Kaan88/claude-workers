@@ -1180,6 +1180,9 @@ pub(crate) async fn start(
             // The CLI also drops a call to an HTTP server after five silent minutes, and the model
             // then never sees the client's result.
             command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", &tool_timeout);
+            // An interactive CLI moves a call to the background after two minutes: the model then
+            // goes on without the result.
+            command.env("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0");
             // For results with an image, which `mcp::MAX_RESULT_CHARS` does not cover.
             command.env("MAX_MCP_OUTPUT_TOKENS", cli::MCP_OUTPUT_TOKENS);
             (command, input, dir, None)
