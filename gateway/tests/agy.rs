@@ -373,6 +373,9 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     let r2 = gateway.chat(None, &second).json();
     assert_eq!(r2["choices"][0]["finish_reason"], "stop");
     assert_eq!(r2["choices"][0]["message"]["content"], "get_weather=Sunny 22C;");
+    assert_eq!(r1["usage"]["provisional"], true);
+    assert_eq!(r2["usage"]["rounds"], 2);
+    assert_eq!(r2["usage"]["prompt_tokens"], 720);
 
     let records = gateway.wait_records(1);
     assert_eq!(records.len(), 1, "one parked agy process handled both turns");
@@ -385,4 +388,336 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     assert_eq!(r["calls"][0]["name"], "get_weather");
     assert_eq!(r["calls"][0]["text"], "Sunny 22C");
     gateway.assert_no_cli_left();
+}
+
+fn session(g: &Gateway, key: &str, id: &str, body: &Value) -> Value {
+    let resp = request_with(
+        g.addr,
+        "POST",
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {key}\r\nmodel-gateway-session: {id}\r\n"),
+        Some(&body.to_string()),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    resp.json()
+}
+
+fn is_resume(record: &Value) -> bool {
+    args_of(record).iter().any(|a| a == "--conversation")
+}
+
+fn first_body() -> Value {
+    json!({"model":AGY_MODEL, "reasoning_effort":"low",
+        "messages":[{"role":"system","content":"Be brief."}, user("Say hello")]})
+}
+
+fn next_body(first: &Value, reply: &Value) -> Value {
+    let mut body = first.clone();
+    body["messages"].as_array_mut().unwrap().extend([reply["choices"][0]["message"].clone(), user("Next question")]);
+    body
+}
+
+#[test]
+fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
+    let g = Gateway::start(script(plain()), &agy_args(), Some(KEY));
+    let mut first = first_body();
+    first["tools"] = json!([weather_tool()]);
+    let reply = session(&g, KEY, "test", &first);
+    let initial = g.records().pop().unwrap();
+    let second = next_body(&first, &reply);
+    let answer = session(&g, KEY, "test", &second);
+    assert_eq!(answer["usage"], reply["usage"], "the prior user turn was already counted");
+    let records = g.records();
+    let resumed = records.iter().find(|r| is_resume(r)).unwrap();
+    assert_eq!(resumed["conversation"], initial["conversation"]);
+    assert_eq!(resumed["prompt"], "Next question");
+    assert_eq!(resumed["agent_md"], initial["agent_md"]);
+    assert_eq!(resumed["settings"], initial["settings"]);
+    assert_eq!(resumed["tools"], json!(["get_weather"]));
+    assert_ne!(resumed["mcp_secret"], initial["mcp_secret"]);
+    assert_ne!(resumed["mcp_url"], initial["mcp_url"]);
+    assert_ne!(resumed["cwd"], initial["cwd"]);
+    assert!(args_of(resumed).contains(&"--disable-slash-commands".into()));
+    assert!(args_of(resumed).windows(2).any(|w| w == ["--agent", "gateway"]));
+    session(&g, KEY, "test", &second);
+    let records = g.records();
+    assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 1);
+    let retry = records.iter().find(|r| r["conversation"] != initial["conversation"]).unwrap();
+    let text = retry["prompt"].as_str().unwrap();
+    assert!(text.contains("Say hello"));
+    assert_eq!(text.matches("Next question").count(), 1);
+    let mut edited = second;
+    edited["messages"][3] = user("Edited question");
+    session(&g, KEY, "test", &edited);
+    let records = g.records();
+    assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 1);
+    let edited = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("Edited question")).unwrap();
+    assert!(!edited["prompt"].as_str().unwrap().contains("Next question"));
+    g.assert_no_cli_left();
+}
+
+#[test]
+fn messages_sessions_are_separate_from_chat_and_require_an_explicit_header() {
+    let g = Gateway::start(script(plain()), &agy_args(), Some(KEY));
+    let first = first_body();
+    let chat = session(&g, KEY, "same", &first);
+    let mut body = json!({"model": AGY_MODEL, "system":"Be brief.", "output_config":{"effort":"low"},
+        "messages":[user("Say hello"),chat["choices"][0]["message"],user("Result only")]});
+    let send = |body: &Value| {
+        let response = request_with(
+            g.addr,
+            "POST",
+            "/v1/messages",
+            &format!("x-api-key: {KEY}\r\nmodel-gateway-session: same\r\n"),
+            Some(&body.to_string()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()
+    };
+    let one = send(&body);
+    assert!(!g.records().iter().any(is_resume), "the chat thread belongs to another route");
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":one["content"]}), user("Say hello again")]);
+    let two = send(&body);
+    assert_eq!(two["usage"], one["usage"]);
+    let records = g.records();
+    let resumed = records.iter().find(|r| is_resume(r)).unwrap();
+    assert_eq!(resumed["prompt"], "Say hello again");
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":two["content"]}), user("No header")]);
+    assert_eq!(messages(g.addr, Some(KEY), &body).status, 200);
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+    g.assert_no_cli_left();
+}
+
+#[test]
+fn edited_history_settings_and_other_session_or_key_start_from_their_own_messages() {
+    use model_gateway::keys::{KeyFile, KeyOptions};
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (a, _) = keys.generate("a", KeyOptions::default()).unwrap();
+    let (b, _) = keys.generate("b", KeyOptions::default()).unwrap();
+    keys.save(&path).unwrap();
+    let mut args = agy_args().to_vec();
+    args.extend(["--agy-model", "gemini-helium", "--keys", path.to_str().unwrap()]);
+    let g = Gateway::start(script(plain()), &args, None);
+    let send = |key, id, body: &Value| session(&g, key, id, body);
+    for case in ["user", "answer", "system", "model", "effort", "tools", "session", "key"] {
+        let first = first_body();
+        let mut second = next_body(&first, &send(a.expose(), case, &first));
+        let mut key = a.expose();
+        let mut id = case;
+        match case {
+            "user" => second["messages"][1] = user("Edited"),
+            "answer" => second["messages"][2]["content"] = json!("Changed answer"),
+            "system" => second["messages"][0]["content"] = json!("Changed system"),
+            "model" => second["model"] = json!("gemini-helium"),
+            "effort" => second["reasoning_effort"] = json!("high"),
+            "tools" => second["tools"] = json!([weather_tool()]),
+            "key" => key = b.expose(),
+            "session" => id = "other-session",
+            _ => unreachable!(),
+        }
+        send(key, id, &second);
+        assert!(!g.records().iter().any(is_resume), "{case}");
+        if case == "key" {
+            // The other key could not consume a's state either.
+            send(a.expose(), id, &second);
+            assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+        }
+    }
+    g.assert_no_cli_left();
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_or_externally_changed_conversation_is_neither_resumed_nor_cleaned() {
+    for missing in [true, false] {
+        let g = Gateway::start(script(plain()), &agy_args(), Some(KEY));
+        let first = first_body();
+        let second = next_body(&first, &session(&g, KEY, "test", &first));
+        let record = g.records().pop().unwrap();
+        let db = Path::new(record["db"].as_str().unwrap());
+        if missing {
+            std::fs::remove_file(db).unwrap()
+        } else {
+            std::fs::write(db, "operator edit").unwrap()
+        }
+        session(&g, KEY, "test", &second);
+        assert!(!g.records().iter().any(is_resume));
+        assert!(g.records().iter().any(|r| r["prompt"].as_str().unwrap().contains("Earlier in this conversation")));
+        if !missing {
+            assert_eq!(std::fs::read_to_string(db).unwrap(), "operator edit");
+        }
+    }
+}
+
+#[test]
+fn not_found_before_init_retries_from_full_history_once() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","missing":true,"steps":[{"text":"Fresh answer"}]},
+            {"when":"Say hello","steps":[{"text":"First answer"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let first = first_body();
+    let second = next_body(&first, &session(&g, KEY, "test", &first));
+    let reply = session(&g, KEY, "test", &second);
+    assert_eq!(reply["choices"][0]["message"]["content"], "Fresh answer");
+    let records = g.records();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 1);
+    assert!(records.iter().any(|r| !is_resume(r) && r["prompt"].as_str().unwrap().contains("First answer")));
+}
+
+#[test]
+fn expiry_removes_only_verified_gateway_databases() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--agy-session-idle-timeout", "1"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let first = first_body();
+    session(&g, KEY, "changed", &first);
+    let changed = g.records().pop().unwrap();
+    let changed = Path::new(changed["db"].as_str().unwrap());
+    // Even a valid database carrying our markers is left alone after another writer changes it.
+    let mut external: Value = serde_json::from_slice(&std::fs::read(changed).unwrap()).unwrap();
+    external["steps"] = json!(999);
+    std::fs::write(changed, external.to_string()).unwrap();
+    let second = next_body(&first, &session(&g, KEY, "expiry", &first));
+    let record = g.records().into_iter().find(|r| Path::new(r["db"].as_str().unwrap()) != changed).unwrap();
+    let db = Path::new(record["db"].as_str().unwrap());
+    assert!(db.is_file());
+    let personal = db.with_file_name("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.db");
+    std::fs::copy(db, &personal).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while db.exists() {
+        assert!(std::time::Instant::now() < until, "owned database never expired");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(personal.exists());
+    assert_eq!(std::fs::read_to_string(changed).unwrap(), external.to_string());
+    session(&g, KEY, "expiry", &second);
+    assert!(!g.records().iter().any(is_resume));
+}
+
+fn with_lookup() -> Value {
+    json!([
+        {"when":"Compacted summary","steps":[{"text":"Fresh summary"}]},
+        {"when":"sunny","steps":[{"text":"Fresh tool result"}]},
+        {"when":"Next question","steps":[{"text":"Next answer"}]},
+        {"when":"forecast","steps":[
+            {"text":"Checking."},
+            {"usage":{"input_tokens":100,"cache_read_tokens":40,"output_tokens":30,"thinking_tokens":20},
+             "duplicate":true, "tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]},
+            {"usage":{"input_tokens":320,"cache_read_tokens":260,"output_tokens":80,"thinking_tokens":50},"echo":true}
+        ]}
+    ])
+}
+
+fn lookup_body() -> Value {
+    json!({"model":AGY_MODEL, "tools":[weather_tool()], "messages":[user("Long history: forecast")]})
+}
+
+fn lookup_result(body: &Value, reply: &Value) -> Value {
+    let mut body = body.clone();
+    let mut assistant = reply["choices"][0]["message"].clone();
+    let call = &mut assistant["tool_calls"][0];
+    call["function"]["arguments"] = json!("{ \"day\": 1,  \"city\": \"Paris\" }");
+    let result = json!({"role":"tool","tool_call_id":call["id"],"content":"sunny"});
+    body["messages"].as_array_mut().unwrap().extend([assistant, result]);
+    body
+}
+
+#[test]
+fn compacted_tool_loop_ends_the_waiting_process_and_forwards_only_the_summary() {
+    for header in [false, true] {
+        let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
+        let send =
+            |body: &Value| if header { session(&g, KEY, "summary", body) } else { g.chat(Some(KEY), body).json() };
+        let first = lookup_body();
+        let mut follow = lookup_result(&first, &send(&first));
+        follow["messages"][0] = user("Compacted summary");
+        assert_eq!(send(&follow)["choices"][0]["message"]["content"], "Fresh summary");
+        let records = g.records();
+        assert_eq!(records.len(), 2);
+        let fresh = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("Compacted summary")).unwrap();
+        assert!(!is_resume(fresh));
+        let text = fresh["prompt"].as_str().unwrap();
+        assert!(text.contains("sunny") && !text.contains("Long history"));
+        g.assert_no_cli_left();
+    }
+}
+
+#[test]
+fn changed_tool_arguments_schema_model_effort_or_system_restart_a_parked_run() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--agy-model", "gemini-helium", "--max-runs", "1"]);
+    let g = Gateway::start(script(with_lookup()), &args, Some(KEY));
+    for case in ["arguments", "schema", "model", "effort", "system"] {
+        let body = lookup_body();
+        let mut follow = lookup_result(&body, &session(&g, KEY, case, &body));
+        match case {
+            "arguments" => {
+                follow["messages"][1]["tool_calls"][0]["function"]["arguments"] = json!(r#"{"city":"Rome","day":1}"#)
+            }
+            "schema" => follow["tools"][0]["function"]["parameters"]["required"] = json!(["city", "day"]),
+            "model" => follow["model"] = json!("gemini-helium"),
+            "effort" => follow["reasoning_effort"] = json!("high"),
+            "system" => {
+                follow["messages"].as_array_mut().unwrap().push(json!({"role":"system","content":"New rules."}))
+            }
+            _ => unreachable!(),
+        }
+        let answer = session(&g, KEY, case, &follow);
+        assert_eq!(answer["choices"][0]["message"]["content"], "Fresh tool result", "{case}");
+    }
+    assert_eq!(g.records().len(), 10);
+    assert!(!g.records().iter().any(is_resume));
+    g.assert_no_cli_left();
+}
+
+#[test]
+fn reformatted_tool_loop_stays_live_and_usage_is_split_even_across_user_turns() {
+    let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
+    let send = |body: &Value| session(&g, KEY, "weather", body);
+    let mut first = lookup_body();
+    let mut other = weather_tool();
+    other["function"]["name"] = json!("other_lookup");
+    first["tools"].as_array_mut().unwrap().push(other);
+    let call = send(&first);
+    assert_eq!(call["usage"]["prompt_tokens"], 140);
+    assert_eq!(call["usage"]["completion_tokens"], 30);
+    assert_eq!(call["usage"]["prompt_tokens_details"]["cached_tokens"], 40);
+    let mut follow = lookup_result(&first, &call);
+    follow["tools"].as_array_mut().unwrap().reverse();
+    follow["messages"][0]["content"] =
+        json!([{"type":"text","text":"Long history: "},{"type":"text","text":"forecast"}]);
+    let answer = send(&follow);
+    assert_eq!(answer["choices"][0]["message"]["content"], "get_weather=sunny;");
+    assert_eq!(g.records().len(), 1);
+    assert_eq!(answer["usage"]["prompt_tokens"], 580);
+    assert_eq!(answer["usage"]["completion_tokens"], 80);
+    assert_eq!(answer["usage"]["completion_tokens_details"]["reasoning_tokens"], 50);
+    let next = next_body(&follow, &answer);
+    let reply = send(&next);
+    assert_eq!(reply["usage"]["prompt_tokens"], 720);
+    assert_eq!(reply["usage"]["completion_tokens"], 110);
+    assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], 300);
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+    g.assert_no_cli_left();
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    let reported = admin.call(json!({"cmd":"usage","days":1})).unwrap();
+    let total = &reported["usage"]["total"];
+    assert_eq!(total["requests"], 3);
+    assert_eq!(total["input"], 840);
+    assert_eq!(total["cache_read"], 600);
+    assert_eq!(total["output"], 220);
 }

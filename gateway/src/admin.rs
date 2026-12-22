@@ -499,7 +499,7 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
 }
 
 /// The limits that can be changed while the gateway runs.
-pub const LIVE_LIMITS: [&str; 18] = [
+pub const LIVE_LIMITS: [&str; 19] = [
     "max-runs",
     "max-messages",
     "max-tools",
@@ -513,6 +513,7 @@ pub const LIVE_LIMITS: [&str; 18] = [
     "followup-timeout",
     "session-idle-timeout",
     "codex-session-idle-timeout",
+    "agy-session-idle-timeout",
     "run-timeout",
     "heartbeat",
     "client-note",
@@ -609,6 +610,7 @@ fn limits_json(l: &Limits) -> Value {
         "followup-timeout": l.followup_timeout.as_secs(), "run-timeout": l.run_timeout.as_secs(),
         "session-idle-timeout": l.claude_idle_timeout.as_secs(),
         "codex-session-idle-timeout": l.codex_idle_timeout.as_secs(),
+        "agy-session-idle-timeout": l.agy_idle_timeout.as_secs(),
         "auth-failures": l.auth_failures, "lockout": l.lockout.as_secs(), "heartbeat": l.heartbeat.as_secs(),
     })
 }
