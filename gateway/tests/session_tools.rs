@@ -366,6 +366,28 @@ fn omitted_calls_do_not_hide_other_changes() {
 }
 
 #[test]
+fn summary_request_then_replay_of_the_completed_round_logs_the_history_change() {
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let mut body = api.body("original text");
+        let answer = api.send(&g, &body);
+        api.round(&mut body, answer);
+
+        // Switch asks a new question to obtain a summary, then sends the
+        // summary and the last tool round, whose IDs are no longer live.
+        let mut summarize = body.clone();
+        summarize["messages"].as_array_mut().unwrap().push(user("new question"));
+        assert!(api.send(&g, &summarize).to_string().contains("new answer"));
+        body["messages"][0] = user("second summary");
+        assert!(api.send(&g, &body).to_string().contains("second answer"));
+        finish(&g);
+        let log = g.log();
+        assert_eq!(log.matches("run restart: new user turn after tool results").count(), 1, "{api:?}: {log}");
+        assert_eq!(log.matches("run restart: history changed at index 0 (user)").count(), 1, "{api:?}: {log}");
+    }
+}
+
+#[test]
 fn user_words_after_results_and_changed_models_or_tools_start_fresh() {
     for api in [Chat, Messages, Codex] {
         for change in ["user", "model", "tools"] {

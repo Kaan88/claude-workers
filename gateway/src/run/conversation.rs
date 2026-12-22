@@ -218,13 +218,13 @@ impl Conversation {
         }
     }
 
-    fn next_change(
-        &self,
-        req: &ChatRequest,
-        limits: &Limits,
-        tools: &[ToolDef],
-        earlier: &[Message],
-    ) -> Option<Restart> {
+    fn next_change(&self, req: &ChatRequest, limits: &Limits, tools: &[ToolDef]) -> Option<Restart> {
+        // After a summary request, Switch can replay the completed tool round.
+        // There is no new user message to strip from that history.
+        let earlier = match req.messages.split_last() {
+            Some((Message::User(_), earlier)) => earlier,
+            _ => &req.messages,
+        };
         if self.model != req.model {
             Some(Restart::Model)
         } else if tools != req.tools {
@@ -402,17 +402,13 @@ impl Registry {
                 return Next::Busy;
             }
             drop(parked);
-            if let Some((last @ Message::User(user), earlier)) = req.messages.split_last() {
-                if let Some(why) = c.next_change(req, limits, &h.tools, earlier) {
-                    why.log();
-                } else {
-                    c.idle = false;
-                    c.append(std::slice::from_ref(last));
-                    let input = user.clone().not_a_command().stream_json_line();
-                    return Next::Reuse(h.clone(), input);
-                }
-            } else {
-                Restart::NewTurn.log();
+            if let Some(why) = c.next_change(req, limits, &h.tools) {
+                why.log();
+            } else if let Some(last @ Message::User(user)) = req.messages.last() {
+                c.idle = false;
+                c.append(std::slice::from_ref(last));
+                let input = user.clone().not_a_command().stream_json_line();
+                return Next::Reuse(h.clone(), input);
             }
             h.evicted.store(true, Ordering::SeqCst);
             h.evict.notify_one();
@@ -444,14 +440,14 @@ impl fmt::Debug for Saved {
 
 impl Saved {
     pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
-        let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
         if self.expires <= Instant::now() {
             return false;
         }
-        if let Some(why) = self.conversation.next_change(req, limits, &self.tools, earlier) {
+        if let Some(why) = self.conversation.next_change(req, limits, &self.tools) {
             why.log();
             return false;
         }
+        let Some(Message::User(user)) = req.messages.last() else { return false };
         req.images() == 0
             && !user.text().trim().is_empty()
             && codex_rollout::intact(&self.dir.cfg.join("codex"), &self.thread, self.offset)
