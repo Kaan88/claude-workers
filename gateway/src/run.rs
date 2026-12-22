@@ -1175,7 +1175,13 @@ pub(crate) async fn start(
             // From the limit as it is now, not as it was when the gateway started: a run parks for
             // the `--followup-timeout` in force, and its CLI must not give up on the call before
             // that.
-            command.env("MCP_TOOL_TIMEOUT", cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string());
+            let tool_timeout = cli::mcp_tool_timeout(limits.followup_timeout).as_millis().to_string();
+            command.env("MCP_TOOL_TIMEOUT", &tool_timeout);
+            // The CLI also drops a call to an HTTP server after five silent minutes, and the model
+            // then never sees the client's result.
+            command.env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", &tool_timeout);
+            // For results with an image, which `mcp::MAX_RESULT_CHARS` does not cover.
+            command.env("MAX_MCP_OUTPUT_TOKENS", cli::MCP_OUTPUT_TOKENS);
             (command, input, dir, None)
         }
     };

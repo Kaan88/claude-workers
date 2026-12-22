@@ -416,6 +416,57 @@ fn user_words_after_results_and_changed_models_or_tools_start_fresh() {
     }
 }
 
+const IMAGE_FOLLOWS: &str = "This tool result included an image that is uploaded in the next message.";
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+fn picture() -> Value {
+    json!({"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}]})
+}
+
+/// Chat Completions takes no image in a tool result, so a client announces it there and sends it
+/// as a user message after the results. That is no new turn, in this round or a later one.
+#[test]
+fn an_announced_tool_image_stays_in_the_waiting_run() {
+    let g = Chat.gateway(&[]);
+    let mut body = Chat.body("original text");
+    let mut answer = Chat.send(&g, &body);
+    for n in 0..3 {
+        let result = Chat.result(&answer, &format!("screen {n} {IMAGE_FOLLOWS}"));
+        body["messages"].as_array_mut().unwrap().extend([answer, result, picture()]);
+        answer = Chat.send(&g, &body);
+        assert_eq!(g.records().len(), 1, "round {n}: {}", g.log());
+    }
+    assert!(answer.to_string().contains("finished"), "{answer}");
+    for (n, call) in g.records()[0]["calls"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(call["text"], format!("screen {n}"));
+        assert_eq!(call["content_types"], json!(["text", "image"]));
+    }
+    // The next user turn goes on in the same process too.
+    body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+    assert!(Chat.send(&g, &body).to_string().contains("next turn"));
+    assert_eq!(g.records().len(), 1, "{}", g.log());
+    finish(&g);
+}
+
+#[test]
+fn the_users_own_image_after_results_is_a_new_turn() {
+    for text in ["found".to_string(), format!("found {IMAGE_FOLLOWS}")] {
+        let g = Chat.gateway(&[]);
+        let mut body = Chat.body("original text");
+        let answer = Chat.send(&g, &body);
+        let result = Chat.result(&answer, &text);
+        let messages = body["messages"].as_array_mut().unwrap();
+        messages.extend([answer, result, picture()]);
+        if text.contains(IMAGE_FOLLOWS) {
+            messages.push(picture());
+        }
+        Chat.send(&g, &body);
+        assert_eq!(g.records().len(), 2, "{text}");
+        assert_eq!(g.log().matches("run restart: new user turn after tool results").count(), 1);
+        finish(&g);
+    }
+}
+
 #[test]
 fn no_session_keeps_a_waiting_run_even_with_edited_history() {
     for api in [Chat, Messages, Codex] {

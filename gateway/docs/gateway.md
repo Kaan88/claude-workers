@@ -840,8 +840,18 @@ process holds a run slot and can be evicted for capacity, cancelled, or expired
 by `--session-idle-timeout` (3540 seconds for Claude, just under one hour). This
 controls local retention; the provider decides whether a prompt is still cached.
 Tool results, stalled streams and MCP still use `--followup-timeout`. Each new
-user turn gets its own `run-timeout`. After eviction the next request starts from the supplied
+user turn gets its own `run-timeout` (21600 seconds by default). After eviction the next request starts from the supplied
 history.
+
+Tool results reach Claude whole up to 500,000 characters, the most its CLI accepts. Above that the
+CLI saves the result on the gateway's machine and the model gets a note. `--followup-timeout` alone
+limits how long the client may take for a result.
+
+Chat Completions has no place for an image in a tool result. A client can end the result's text
+with "This tool result included an image that is uploaded in the next message.", once for each
+image, and send the images right after the results, each as a user message holding nothing else.
+The gateway puts them back into the results and the waiting run goes on. Any other image after the
+results is the user's and starts a new turn.
 
 For Claude and Codex sessions the gateway checks the earlier messages **before**
 sending pending results to the CLI. An edited history, including a summary,
@@ -1449,7 +1459,8 @@ the client note. What differs:
   and 429 `rate_limit_exceeded` respectively, with `x-should-retry: false` for whole
   responses. An already open stream carries the error in-band. Transient notices are ignored.
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
-  Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
+  Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
   credential.
 - **The admin channel's self-tests and its look at the CLI's version** run the Claude CLI only.
 

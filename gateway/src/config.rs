@@ -313,7 +313,7 @@ OPTIONS
     --agy-session-idle-timeout <secs>
                                 keep a saved Antigravity conversation between user turns [default: 1800]
     --run-timeout <secs>        maximum run duration (per user turn for persistent Claude
-                                sessions, including tool waits) [default: 10800]
+                                sessions, including tool waits) [default: 21600]
     --auth-failures <n>         wrong keys from one address before it is locked out [default: 5].
                                 Only a key that is sent and wrong counts (not a missing one);
                                 a loopback peer that is not a --trusted-proxy is never locked out
@@ -462,7 +462,7 @@ impl Default for Limits {
             claude_idle_timeout: Duration::from_secs(3540),
             codex_idle_timeout: Duration::from_secs(1800),
             agy_idle_timeout: Duration::from_secs(1800),
-            run_timeout: Duration::from_secs(10800),
+            run_timeout: Duration::from_secs(21600),
             auth_failures: 5,
             lockout: Duration::from_secs(300),
             heartbeat: Duration::from_secs(15),

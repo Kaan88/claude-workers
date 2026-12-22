@@ -525,6 +525,8 @@ fn the_mcp_port_answers_nothing_without_the_run_secret() {
     let resp = request(mcp, "POST", &path, Some(secret), Some(list));
     assert_eq!(resp.status, 200);
     assert_eq!(resp.json()["result"]["tools"][1]["name"], "list_folders");
+    // Without this the CLI replaces a result over 50,000 characters with a note.
+    assert_eq!(resp.json()["result"]["tools"][1]["_meta"]["anthropic/maxResultSizeChars"], 500_000);
     // Another run's secret does not open this run: the secret is per run.
     let second = vec![user("Find my invoices again")];
     let s = read_sse(
@@ -3261,6 +3263,10 @@ fn a_followup_timeout_changed_while_running_reaches_the_next_cli() {
     gateway.assert_no_cli_left();
     // (One record when the second CLI got the first one's process id.)
     assert_eq!(timeouts(&gateway).last().map(String::as_str), Some("7215000"));
+    for r in gateway.records() {
+        assert_eq!(r["mcp_idle_timeout"], r["mcp_tool_timeout"], "the CLI drops a silent call after 5 minutes");
+        assert_eq!(r["mcp_output_tokens"], "200000");
+    }
     assert!(gateway.records().iter().all(|r| r["env"]
         .as_array()
         .unwrap()
