@@ -298,7 +298,7 @@ impl Actor {
             agy.total,
             conversation.filter(|c| c.reusable),
         ) {
-            conversation.assistant(std::mem::take(&mut self.answer), &[]);
+            conversation.assistant(self.sent.take(false), &[]);
             let expires = Instant::now() + self.limits.agy_idle_timeout;
             // `claim_agy` finds one conversation of a scope: only the newest may be there.
             if let Some(old) = store.saved.iter().position(|s| s.scope == scope).and_then(|i| store.saved.remove(i)) {

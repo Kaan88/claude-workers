@@ -17,6 +17,7 @@ use Api::*;
 
 const REMINDER: &str = "<system-reminder>remember this</system-reminder>";
 const SESSION: &str = "model-gateway-session: one\r\n";
+const FENCED: &str = "```json\n{\"a\": 1}\n```";
 
 fn script() -> Value {
     let call = json!({"tools":[{"name":"lookup","input":{"city":"Paris","day":1}}]});
@@ -31,6 +32,9 @@ fn script() -> Value {
         {"when":"race tool","steps":[call,{"wait_for_release":true},{"text":"race done"}]},
         {"when":"parallel calls","steps":[{"text":"Looking up "},pair,call,call,{"text":"finished \n"}]},
         {"when":"new question","steps":[{"text":"new answer"}]},
+        {"when":"json in a fence","steps":[{"text":FENCED}]},
+        {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
+        {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
         {"when":"second summary","steps":[{"text":"second answer"}]},
         {"when":"first summary","steps":[call,{"text":"first answer"}]},
         {"when":"original text","steps":[{"text":"working \n"},call,{"text":"still working \n"},call,
@@ -796,4 +800,165 @@ fn pending_id_in_history_still_binds_the_original_account_and_backend() {
     finish(&g);
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+impl Api {
+    fn json_body(self, text: &str) -> Value {
+        let mut body = self.body(text);
+        let format =
+            json!({"type":"json_schema","schema":{"type":"object"},"json_schema":{"schema":{"type":"object"}}});
+        if self == Messages {
+            body["output_config"] = json!({"format":format});
+        } else {
+            body["response_format"] = format;
+        }
+        body
+    }
+
+    /// The assistant message a client keeps, from a whole or a streamed answer.
+    fn kept(self, g: &Gateway, body: &mut Value, stream: bool) -> Value {
+        body["stream"] = json!(stream);
+        let response = self.post(g, body, SESSION);
+        assert_eq!(response.status, 200, "{self:?}: {}", response.body);
+        if !stream {
+            return self.answer(&response);
+        }
+        if self == Messages {
+            let s = read_anthropic_sse(&response.body).0;
+            let mut content = vec![json!({"type":"text","text":s.text})];
+            content.extend(s.calls.iter().map(|(id, name, input)| {
+                json!({"type":"tool_use","id":id,"name":name,"input":serde_json::from_str::<Value>(input).unwrap()})
+            }));
+            return json!({"role":"assistant","content":content});
+        }
+        let s = read_sse(&response.body);
+        let mut answer = json!({"role":"assistant","content":s.text});
+        if !s.calls.is_empty() {
+            answer["tool_calls"] = s
+                .calls
+                .iter()
+                .map(|(id, name, args)| json!({"id":id,"type":"function","function":{"name":name,"arguments":args}}))
+                .collect();
+        }
+        answer
+    }
+
+    /// Whether the last turn went on in the kept conversation: the same process for Claude, the
+    /// same thread in a second process for the others.
+    fn went_on(self, g: &Gateway) -> bool {
+        let records = g.records();
+        if matches!(self, Chat | Messages) {
+            return records.len() == 1;
+        }
+        let resumed = |r: &Value| r["args"].as_array().unwrap().iter().any(|a| a == "resume" || a == "--conversation");
+        records.len() == 2 && records.iter().any(resumed)
+    }
+}
+
+#[test]
+fn a_json_answer_sent_back_as_the_client_got_it_keeps_the_conversation() {
+    let mut lost = vec![];
+    for api in [Chat, Messages, Codex, Agy] {
+        for (text, stream) in [
+            ("json in a fence", false),
+            ("json in a fence", true),
+            ("json after a space", false),
+            ("json after a space", true),
+        ] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body(text);
+            let mut answer = api.kept(&g, &mut body, stream);
+            if text == "json in a fence" {
+                assert_eq!(*api.text_mut(&mut answer), "{\"a\": 1}");
+            }
+            body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+            api.kept(&g, &mut body, stream);
+            if !api.went_on(&g) {
+                lost.push(format!("{api:?} {text} stream={stream}"));
+            }
+            finish(&g);
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Each answer of a tool exchange has its own form: a whole one keeps the fence before a call.
+#[test]
+fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
+    for api in [Chat, Messages, Codex, Agy] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body("json and a tool");
+            let mut first = api.kept(&g, &mut body, stream);
+            assert_eq!(*api.text_mut(&mut first), if stream { "{\"a\": 1}" } else { FENCED });
+            api.round(&mut body, first);
+            let mut last = api.kept(&g, &mut body, !stream);
+            assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
+            assert_eq!(*api.text_mut(&mut last), "{\"a\": 1}");
+            body["messages"].as_array_mut().unwrap().extend([last, user("new question")]);
+            api.kept(&g, &mut body, stream);
+            assert!(api.went_on(&g), "{api:?} stream={stream}: {}", g.log());
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn without_a_session_new_tools_or_user_words_do_not_hide_results_that_do_not_match() {
+    for api in [Chat, Messages, Codex] {
+        for fault in ["duplicate", "unknown", "another run"] {
+            for change in ["user", "tools"] {
+                let g = api.gateway(&[]);
+                let mut body = api.body("original text");
+                let answer = api.answer(&api.post(&g, &body, ""));
+                api.round(&mut body, answer);
+                let messages = body["messages"].as_array_mut().unwrap();
+                let mut extra = messages.last().unwrap().clone();
+                if fault == "unknown" {
+                    if api == Messages {
+                        extra["content"][0]["tool_use_id"] = json!("unknown");
+                    } else {
+                        extra["tool_call_id"] = json!("unknown");
+                    }
+                } else if fault == "another run" {
+                    extra = api.result(&api.answer(&api.post(&g, &api.body("original text"), "")), "found");
+                }
+                messages.push(extra);
+                let runs = g.records().len();
+                if change == "user" {
+                    messages.push(user("new question"));
+                } else if api == Messages {
+                    body["tools"][0]["description"] = json!("new definition");
+                } else {
+                    body["tools"][0]["function"]["description"] = json!("new definition");
+                }
+                let r = api.post(&g, &body, "");
+                assert_eq!(r.status, 409, "{api:?} {fault} {change}: {}", r.body);
+                refusal(&r, 409, "tool_results_mismatch");
+                assert_eq!(g.records().len(), runs);
+                g.assert_no_cli_left();
+            }
+        }
+    }
+}
+
+#[test]
+fn only_limits_of_the_conversation_end_a_kept_session() {
+    for api in [Chat, Codex] {
+        for (name, value, keeps) in [
+            ("heartbeat", "20", true),
+            ("max-messages", "2000", true),
+            ("run-timeout", "7200", true),
+            ("output-tokens", "64000", false),
+        ] {
+            let g = api.gateway(&[]);
+            let mut body = api.body("json after a space");
+            let answer = api.send(&g, &body);
+            admin(&g, json!({"cmd":"set","name":name,"value":value}));
+            body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+            api.send(&g, &body);
+            assert_eq!(api.went_on(&g), keeps, "{api:?} {name}: {}", g.log());
+            finish(&g);
+        }
+    }
 }

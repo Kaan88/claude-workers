@@ -73,6 +73,49 @@ impl Pending {
     }
 }
 
+/// The text of the attached response in the form its client gets (`server::whole` and
+/// `server::stream` take a fence off JSON): what the client sends back is compared with it.
+#[derive(Debug)]
+pub(super) struct Sent {
+    whole_json: bool,
+    fence: Option<openai::FenceFilter>,
+    text: String,
+}
+
+impl Sent {
+    pub(super) fn new(req: &ChatRequest) -> Self {
+        let json = req.format.is_some();
+        Self {
+            whole_json: json && !req.stream,
+            fence: (json && req.stream).then(Default::default),
+            text: String::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub(super) fn push(&mut self, text: &str) {
+        match &mut self.fence {
+            Some(fence) => self.text.push_str(&fence.push(text)),
+            None => self.text.push_str(text),
+        }
+    }
+
+    /// `calls`: the response ends with tool calls; a whole one then keeps its text as it is.
+    pub(super) fn take(&mut self, calls: bool) -> String {
+        let mut text = std::mem::take(&mut self.text);
+        if let Some(fence) = &mut self.fence {
+            text.push_str(&fence.flush());
+        }
+        if self.whole_json && !calls {
+            text = openai::json_answer(&text);
+        }
+        text
+    }
+}
+
 pub(crate) enum Restart {
     Model,
     Tools,
@@ -150,6 +193,7 @@ pub(super) struct Conversation {
 }
 
 fn options(req: &ChatRequest, limits: &Limits) -> Hash {
+    // Only the limits that shape the prompt or the generation: the others end no kept session.
     let settings = (
         &req.model,
         &req.effort,
@@ -159,7 +203,7 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
         req.notes(),
         req.parallel_calls,
         &req.assistant_prefill,
-        limits,
+        (limits.output_tokens, limits.ignore_max_tokens_from, limits.client_note, limits.thinking),
     );
     Sha256::digest(format!("{settings:?}")).into()
 }
@@ -488,9 +532,10 @@ impl Registry {
     }
 }
 
-pub(crate) async fn send_turn(h: &RunHandle, input: String, sink: mpsc::Sender<Event>) -> bool {
+pub(crate) async fn send_turn(h: &RunHandle, input: String, req: &ChatRequest, sink: mpsc::Sender<Event>) -> bool {
     let (accepted, rx) = oneshot::channel();
-    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink }).await.is_ok()
+    let sent = Sent::new(req);
+    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink, sent }).await.is_ok()
         && rx.await.is_ok()
 }
 

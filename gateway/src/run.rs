@@ -339,6 +339,7 @@ struct FollowUp {
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
     sink: mpsc::Sender<Event>,
+    sent: conversation::Sent,
 }
 
 /// A turn waiting for the client's results.
@@ -843,8 +844,13 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 }
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
-pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
-    handle.follow_tx.send(FollowUp { results, sink, input: None }).await.is_ok()
+pub async fn resume(
+    handle: &RunHandle,
+    results: Vec<(String, ToolReply)>,
+    req: &ChatRequest,
+    sink: mpsc::Sender<Event>,
+) -> bool {
+    handle.follow_tx.send(FollowUp { results, sink, sent: conversation::Sent::new(req), input: None }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -1321,7 +1327,7 @@ pub(crate) async fn start(
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
         writer,
-        answer: String::new(),
+        sent: conversation::Sent::new(req),
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
@@ -1515,7 +1521,7 @@ impl Process {
 
 struct Actor {
     writer: Option<mpsc::Sender<String>>,
-    answer: String,
+    sent: conversation::Sent,
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
@@ -1678,8 +1684,8 @@ impl Actor {
             // Even a Codex session that cannot save a thread (e.g. an image)
             // needs the outgoing text while waiting for tools.
             if let Some(c) = self.handle.conversation().as_mut() {
-                if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
-                    self.answer.push_str(t)
+                if self.sent.len().saturating_add(t.len()) <= self.limits.max_body {
+                    self.sent.push(t)
                 } else {
                     c.reusable = false
                 }
@@ -1863,7 +1869,7 @@ impl Actor {
                     {
                         let mut guard = self.handle.conversation();
                         let Some(c) = guard.as_mut() else { return Some(End::Internal) };
-                        c.assistant(std::mem::take(&mut self.answer), &[]);
+                        c.assistant(self.sent.take(false), &[]);
                         c.idle = true;
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
                     }
@@ -2076,7 +2082,7 @@ impl Actor {
         }
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         if let Some(c) = self.handle.conversation().as_mut() {
-            c.assistant(std::mem::take(&mut self.answer), &out)
+            c.assistant(self.sent.take(true), &out)
         }
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         let registered = self.state.registry.add_calls(&map, &self.handle);
@@ -2193,6 +2199,7 @@ impl Actor {
     fn on_follow(&mut self, follow: FollowUp) {
         self.parked_until = None;
         self.sink = Some(follow.sink);
+        self.sent = follow.sent;
         self.streamed = false;
         self.usage = Usage::default();
         self.announced = false;
@@ -2217,7 +2224,7 @@ impl Actor {
         if !conversation.reusable || self.saved.as_ref().is_some_and(|s| s.thread != thread) {
             return None;
         }
-        conversation.assistant(std::mem::take(&mut self.answer), &[]);
+        conversation.assistant(self.sent.take(false), &[]);
         let home = self.private_codex_home.clone()?;
         let start = self.saved.as_ref().map_or(0, |s| s.offset);
         let id = thread.clone();
@@ -2598,7 +2605,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         Arc::get_mut(&mut h).unwrap().follow_tx = tx;
         let (sink, _events) = mpsc::channel(1);
-        let (accepted, ()) = tokio::join!(send_turn(&h, "next".into(), sink), async move { drop(rx.recv().await) });
+        let req = ChatRequest::new("haiku", vec![]);
+        let (accepted, ()) =
+            tokio::join!(send_turn(&h, "next".into(), &req, sink), async move { drop(rx.recv().await) });
         assert!(!accepted);
     }
 

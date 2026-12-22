@@ -674,7 +674,7 @@ mod tests {
                         panic!("no continuation")
                     };
                     let (tx, rx) = mpsc::channel(16);
-                    assert!(run::resume(&handle, replies, tx).await);
+                    assert!(run::resume(&handle, replies, &req, tx).await);
                     events = rx;
                 }
                 Event::Text(t) => text.push_str(&t),

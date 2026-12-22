@@ -875,16 +875,14 @@ fn results_of(
         return Ok((vec![], false));
     };
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
-    if history_limits.is_some() {
-        // Let continuation reject malformed results before either a history
-        // edit or a new user message can turn them into a replay.
-        let mut seen = std::collections::HashSet::new();
-        if waiting.len() != results.len()
-            || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
-            || results.iter().any(|t| !seen.insert(&t.id))
-        {
-            return Ok((results, false));
-        }
+    // Let continuation reject malformed results before a history edit, other
+    // tools or a new user message can turn them into a replay.
+    let mut seen = std::collections::HashSet::new();
+    if waiting.len() != results.len()
+        || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
+        || results.iter().any(|t| !seen.insert(&t.id))
+    {
+        return Ok((results, false));
     }
     let restart = if new_turn {
         Some(run::Restart::NewTurn)
@@ -892,13 +890,13 @@ fn results_of(
         handle.tool_change(chat, limits, &results)
     } else {
         // A stateless Claude or Codex client may send just the current tool round.
-        (fresh_allowed && waiting.iter().any(|h| h.tools != chat.tools)).then_some(run::Restart::Tools)
+        (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
     let Some(why) = restart else { return Ok((results, false)) };
     if !fresh_allowed {
-    fits()?;
         return Err(Refusal::Draining);
     }
+    fits()?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended {
         why.log();
@@ -1057,12 +1055,12 @@ async fn answer(
         (!too_long).then_some(()).ok_or(Refusal::AgyInputTooLong)
     };
     let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, fits)?;
+    match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
+        Continuation::Fresh => {
             // Checked already when a run was ended for this request.
             if !room_coming {
                 fits()?;
             }
-    match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
-        Continuation::Fresh => {
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                 if state.is_draining() || *state.shutdown.borrow() {
                     return Err(Refusal::Draining);
@@ -1075,7 +1073,7 @@ async fn answer(
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
                     // Replay only when the actor never accepted the new input.
-                    (!run::send_turn(&handle, input, sink.clone()).await).then_some(true)
+                    (!run::send_turn(&handle, input, &chat, sink.clone()).await).then_some(true)
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
@@ -1096,7 +1094,7 @@ async fn answer(
             // A parked process keeps the effort it was launched with.
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
-            if !run::resume(&handle, results, sink).await {
+            if !run::resume(&handle, results, &chat, sink).await {
                 return Err(Refusal::RunEnded);
             }
         }
@@ -1628,22 +1626,22 @@ fn stream(
                     }
                     out.extend(match end {
                         Some(Event::ToolCalls(calls, usage)) => {
+                            let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&calls, &usage, &Finish::Stop)
                         }
                         Some(Event::Done(usage, finish)) => {
+                            let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&[], &usage, &finish)
                         }
                         Some(Event::Error(message)) => {
                             meter.failed();
                             writer.error(message)
-                            let usage = usage.take();
                         }
                         _ => {
                             meter.failed();
                             writer.error(ended)
-                            let usage = usage.take();
                         }
                     });
                     true
