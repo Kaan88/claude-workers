@@ -211,6 +211,11 @@ model-gateway keys set phone --max-runs default --routes all --expires never   #
 keeps using it. The new limits hold from the key's next request (runs it started keep theirs).
 The panels have the same as an Edit button on the Keys page.
 
+`GET /v1/models` lists only models the key allows. Paging applies to that list, which
+can be empty. Looking up a model outside the key's list returns the same 404 as an
+unknown ID. Requests to run a configured model or count its tokens return 403 if
+the key excludes it.
+
 `keys new` and `keys rotate` print the key once, first on its own line:
 
 ```

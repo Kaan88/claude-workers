@@ -43,6 +43,104 @@ fn raw_admin(state: &Path, line: &str) -> Value {
     serde_json::from_str(&answer).unwrap()
 }
 
+fn with_model_keys(test: impl FnOnce(&Gateway, &str, &str, &Path, &Path)) {
+    let files = unique_dir();
+    let keys = files.join("keys.json");
+    let state = files.join("state");
+    let new = |args: &[&str]| {
+        let (ok, out, err) = ctl(args, &keys, &state);
+        assert!(ok, "{err}");
+        out.lines().next().unwrap().to_owned()
+    };
+    let limited = new(&["keys", "new", "limited", "--models", "opus,haiku,extra"]);
+    let full = new(&["keys", "new", "full"]);
+    let gateway = Gateway::start(
+        json!({"scenarios": []}),
+        &[
+            "--keys",
+            keys.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--model",
+            "extra",
+            "--model",
+            "tail",
+        ],
+        None,
+    );
+    test(&gateway, &limited, &full, &keys, &state);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(files);
+}
+
+fn model_headers(key: &str) -> [String; 2] {
+    [format!("Authorization: Bearer {key}\r\n"), format!("x-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n")]
+}
+
+#[test]
+fn model_limits_apply_before_paging_and_change_on_the_next_request() {
+    with_model_keys(|gateway, limited, full, keys, state| {
+        let page = |headers: &str, query: &str, ids: &[&str], more: bool| {
+            let resp = request_with(gateway.addr, "GET", &format!("/v1/models{query}"), headers, None);
+            assert_eq!(resp.status, 200);
+            let body = resp.json();
+            let actual: Vec<_> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+            assert_eq!(actual, ids);
+            assert_eq!(body["has_more"], more);
+            assert_eq!(body.get("first_id"), Some(&json!(ids.first())));
+            assert_eq!(body.get("last_id"), Some(&json!(ids.last())));
+        };
+        for h in model_headers(full) {
+            page(&h, "", &["default", "haiku", "sonnet", "opus", "fable", "extra", "tail"], false);
+        }
+        for h in model_headers(limited) {
+            page(&h, "", &["haiku", "opus", "extra"], false);
+            page(&h, "?limit=2", &["haiku", "opus"], true);
+            page(&h, "?after_id=opus&limit=1", &["extra"], false);
+            page(&h, "?before_id=extra&limit=1", &["opus"], true);
+            page(&h, "?after_id=sonnet", &[], false);
+        }
+        for (models, expected) in [("sonnet", &["sonnet"][..]), ("unregistered", &[][..])] {
+            let (ok, _, err) = ctl(&["keys", "set", "limited", "--models", models], keys, state);
+            assert!(ok, "{err}");
+            for h in model_headers(limited) {
+                page(&h, "", expected, false);
+            }
+        }
+    });
+}
+
+#[test]
+fn model_limits_hide_single_models_like_unknown_ids() {
+    with_model_keys(|gateway, limited, full, _, _| {
+        for (h, unrestricted) in model_headers(limited).iter().zip(model_headers(full)) {
+            let get =
+                |headers: &str, id: &str| request_with(gateway.addr, "GET", &format!("/v1/models/{id}"), headers, None);
+            assert_eq!(get(h, "haiku").json()["id"], "haiku");
+            assert_eq!(get(&unrestricted, "sonnet").status, 200);
+            let missing = get(h, "unknown");
+            let hidden = get(h, "s%6Fnnet");
+            assert_eq!((hidden.status, missing.status), (404, 404));
+            assert_eq!(hidden.json()["error"], missing.json()["error"]);
+        }
+    });
+}
+
+#[test]
+fn model_limits_apply_to_token_counts_and_generation_after_a_live_edit() {
+    with_model_keys(|gateway, limited, full, keys, state| {
+        let count =
+            |key: &str| gateway.request("POST", "/v1/messages/count_tokens", Some(key), Some(&hello().to_string()));
+        assert_eq!(count(limited).status, 200);
+        let (ok, _, err) = ctl(&["keys", "set", "limited", "--models", "opus"], keys, state);
+        assert!(ok, "{err}");
+        assert_eq!(count(limited).status, 403);
+        assert_eq!(count(full).status, 200);
+        assert_eq!(gateway.chat(Some(limited), &hello()).status, 403);
+        assert!(gateway.records().is_empty());
+    });
+}
+
 #[test]
 fn named_keys_admin_channel_and_operator_commands() {
     let files = unique_dir();
