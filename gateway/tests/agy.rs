@@ -418,6 +418,116 @@ fn next_body(first: &Value, reply: &Value) -> Value {
 }
 
 #[test]
+fn assistant_trailing_whitespace_survives_round_trips_and_word_edits_restart() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Say hello","steps":[{"text":"First answer \n"}]},
+            {"when":"Next question","steps":[{"text":"Continued"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    for (id, text, resume) in
+        [("exact", "First answer \n", true), ("trim", "First answer", true), ("edit", "Changed answer", false)]
+    {
+        let first = first_body();
+        let mut next = next_body(&first, &session(&g, KEY, id, &first));
+        assert_eq!(next["messages"][2]["content"], "First answer \n");
+        next["messages"][2]["content"] = json!(text);
+        let answer = session(&g, KEY, id, &next);
+        assert_eq!(answer["choices"][0]["message"]["content"] == "Continued", resume, "{id}");
+    }
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 2);
+}
+
+#[test]
+fn assistant_text_before_a_tool_call_can_be_trimmed_but_not_rewritten() {
+    let mut scenarios = with_lookup();
+    scenarios[3]["steps"][0]["text"] = json!("Checking.\n");
+    let g = Gateway::start(script(scenarios), &agy_args(), Some(KEY));
+    for (id, text, answer) in [
+        ("exact", "Checking.\n", "get_weather=sunny;"),
+        ("trim", "Checking.", "get_weather=sunny;"),
+        ("edit", "Rewritten.", "Fresh tool result"),
+    ] {
+        let body = lookup_body();
+        let mut follow = lookup_result(&body, &session(&g, KEY, id, &body));
+        assert_eq!(follow["messages"][1]["content"], "Checking.\n");
+        follow["messages"][1]["content"] = json!(text);
+        let result = session(&g, KEY, id, &follow);
+        assert_eq!(result["choices"][0]["message"]["content"], answer, "{id}");
+    }
+    assert_eq!(g.records().len(), 4);
+}
+
+const AGY_BYTES: usize = 191_985;
+
+#[test]
+fn agy_checks_utf8_bytes_after_flattening_before_starting_the_cli() {
+    let g = agy_gateway(plain(), &[]);
+    let models = g.request("GET", "/v1/models", None, None).json();
+    let entries = models["data"].as_array().unwrap();
+    let one = g.request("GET", &format!("/v1/models/{AGY_MODEL}"), None, None).json();
+    assert_eq!(one["max_input_bytes"], AGY_BYTES);
+    assert!(entries.contains(&one));
+    assert!(entries
+        .iter()
+        .filter(|m| m["gateway_provider"] != "Antigravity")
+        .all(|m| m.get("max_input_bytes").is_none()));
+    let exact = format!("{}?", "é".repeat(AGY_BYTES / 2));
+    let mut body = json!({"model":AGY_MODEL,"messages":[user(&exact)]});
+    assert_eq!(g.chat(None, &body).status, 200);
+    assert_eq!(g.records()[0]["prompt"], exact);
+    body["messages"] = json!([user(&format!("{exact}!"))]);
+    let over = g.chat(None, &body);
+    assert_eq!(over.status, 400);
+    assert_eq!(over.json()["error"]["code"], "context_length_exceeded");
+    assert!(over.body.contains("191985") && over.body.contains("compact"));
+    body["messages"] =
+        json!([user(&"x".repeat(AGY_BYTES - 50)), {"role":"assistant","content":"ok"},user("Final question?")]);
+    body["stream"] = json!(true);
+    assert_eq!(g.chat(None, &body).status, 400);
+    let refused = messages(g.addr, None, &body);
+    assert_eq!(refused.status, 400);
+    assert!(refused.body.contains("prompt is too long"));
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
+fn large_history_can_resume_but_never_replays_a_truncated_fallback() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[{"text":"Continued"}]},
+            {"when":"Gone","missing":true,"steps":[{"text":"Unexpected replay"}]},
+            {"when":"Say hello","steps":[{"text":"First answer"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let first = json!({"model":AGY_MODEL,"messages":[user(&format!("Say hello{}", "x".repeat(AGY_BYTES-10)))]});
+    for (id, question) in [("valid", "Next question"), ("missing", "Gone"), ("over", &"x".repeat(AGY_BYTES + 1))] {
+        let mut next = next_body(&first, &session(&g, KEY, id, &first));
+        next["messages"][2] = user(question);
+        let resp = request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: {id}\r\n"),
+            Some(&next.to_string()),
+        );
+        if id == "valid" {
+            assert_eq!(resp.json()["choices"][0]["message"]["content"], "Continued");
+        } else {
+            assert_eq!(resp.status, 400, "{id}");
+            assert_eq!(resp.json()["error"]["code"], "context_length_exceeded");
+        }
+    }
+    let records = g.records();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 2);
+}
+
+#[test]
 fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
     let g = Gateway::start(script(plain()), &agy_args(), Some(KEY));
     let mut first = first_body();

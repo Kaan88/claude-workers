@@ -34,6 +34,7 @@ pub enum Refusal {
     DuplicateTool,
     SchemaTooLarge(Over),
     SystemTooLong(Over),
+    AgyInputTooLong,
     NoUserMessage,
     BadEnding,
     TooLarge,
@@ -171,6 +172,7 @@ impl Refusal {
             Refusal::DuplicateTool => "two tools have the same name",
             Refusal::SchemaTooLarge(_) => "a tool's description and parameters are too large",
             Refusal::SystemTooLong(_) => "the system prompt is too long",
+            Refusal::AgyInputTooLong => crate::agy::INPUT_TOO_LONG,
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
             Refusal::TooLarge => "the request is too large",
@@ -233,6 +235,7 @@ impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
             Refusal::BadJson => "invalid_json",
+            Refusal::AgyInputTooLong => "context_length_exceeded",
             Refusal::UnknownModel | Refusal::ImageModel => "model_not_found",
             Refusal::ImagesNeedCodex => "images_require_codex",
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
@@ -276,6 +279,7 @@ impl Refusal {
                 Some("tools")
             }
             Refusal::TooManyMessages(_)
+            | Refusal::AgyInputTooLong
             | Refusal::SystemTooLong(_)
             | Refusal::NoUserMessage
             | Refusal::BadEnding
@@ -1578,6 +1582,9 @@ fn model_json(id: &str, routing: Option<&crate::config::Config>) -> Value {
     if let Some(config) = routing {
         use crate::run::Backend;
         let backend = Backend::of(config, id);
+        if backend == Backend::Agy {
+            entry["max_input_bytes"] = json!(crate::agy::MAX_INPUT_BYTES);
+        }
         entry["gateway_provider"] = json!(match backend {
             Backend::Claude => "Claude",
             Backend::Codex => "Codex",
