@@ -1212,7 +1212,8 @@ fn attach_result_images(messages: &mut Vec<Message>) {
                     _ => Vec::new(),
                 });
                 next += count;
-                *count == 0 || text.len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
+                *count == 0
+                    || json!(text).to_string().len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
             });
         if wanted > 0 && fits {
             let mut moved: Vec<Image> = Vec::with_capacity(wanted);
@@ -2073,6 +2074,13 @@ mod tests {
         let sent = vec![tool("a", &format!("{note} {note}"), 0), large.clone(), large.clone()];
         assert_eq!(attached(sent.clone()), sent);
         assert_eq!(attached(vec![tool("a", note, 0), tool("b", note, 0), large.clone(), large]).len(), 2);
+
+        // JSON writes a control character as six bytes.
+        let long = "\u{1b}".repeat(400_000);
+        let mut content = Content::default();
+        content.push_image(Image { data: "A".repeat(14 * 1024 * 1024), ..image.clone() });
+        let sent = vec![tool("a", &format!("{long} {note}"), 0), Message::User(content)];
+        assert!(attached(sent.clone()) == sent);
 
         // Left as sent: no announcement, too few images, a quoted sentence, a message with words.
         let mut captioned = Content::from("mine");
