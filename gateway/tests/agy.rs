@@ -934,3 +934,75 @@ fn a_request_over_the_input_limit_does_not_end_a_waiting_run() {
     }
     assert!(ended.is_empty(), "{ended:?}");
 }
+
+/// A history over the input limit that goes on only in the conversation kept for its session.
+fn over_long_history(g: &Gateway) -> Value {
+    let first =
+        json!({"model":AGY_MODEL,"messages":[user(&format!("Compacted summary{}", "x".repeat(AGY_BYTES - 30)))]});
+    next_body(&first, &session(g, KEY, "one", &first))
+}
+
+fn send_as_one(g: &Gateway, body: &Value) -> Resp {
+    let headers = format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: one\r\n");
+    request_with(g.addr, "POST", "/v1/chat/completions", &headers, Some(&body.to_string()))
+}
+
+#[test]
+fn an_over_long_history_ends_a_waiting_run_only_for_a_usable_conversation() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let mut ended = vec![];
+    for case in ["gone", "changed", "usable"] {
+        let g = Gateway::start(script(with_lookup()), &args, Some(KEY));
+        let next = over_long_history(&g);
+        let record = g.records().pop().unwrap();
+        let db = Path::new(record["db"].as_str().unwrap());
+        let waiting = lookup_body();
+        let follow = lookup_result(&waiting, &session(&g, KEY, "two", &waiting));
+        match case {
+            "gone" => std::fs::remove_file(db).unwrap(),
+            "changed" => std::fs::write(db, "operator edit").unwrap(),
+            _ => {}
+        }
+        let reply = send_as_one(&g, &next);
+        if case == "usable" {
+            assert_eq!(reply.json()["choices"][0]["message"]["content"], "Next answer", "{}", reply.body);
+            assert!(g.records().iter().any(is_resume));
+            continue;
+        }
+        assert_eq!(reply.status, 400, "{case}: {}", reply.body);
+        assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+        let answer = session(&g, KEY, "two", &follow);
+        if answer["choices"][0]["message"]["content"] != "get_weather=sunny;" || g.records().len() != 2 {
+            ended.push(case);
+        }
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+/// A request that finds no free slot leaves the conversation it would have gone on in.
+#[test]
+fn a_busy_gateway_gives_the_kept_conversation_back() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let mut scenarios = with_lookup();
+    scenarios
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"when":"Work a while","steps":[{"wait_for_release":true},{"text":"Done."}]}));
+    let g = Gateway::start(script(scenarios), &args, Some(KEY));
+    let next = over_long_history(&g);
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| g.chat(Some(KEY), &json!({"model":"haiku","messages":[user("Work a while")]})));
+        g.wait_records(2);
+        let refused = send_as_one(&g, &next);
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
+        assert_eq!(refused.status, 429, "{}", refused.body);
+        assert_eq!(busy.join().unwrap().status, 200);
+    });
+    g.assert_no_cli_left();
+    let reply = send_as_one(&g, &next);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json()["choices"][0]["message"]["content"], "Next answer");
+    assert!(g.records().iter().any(is_resume));
+}

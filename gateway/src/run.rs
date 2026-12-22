@@ -68,35 +68,54 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Tokens {
     usage: Usage,
-    run: Option<(Arc<State>, Arc<RunHandle>)>,
+    payer: Option<Payer>,
 }
 
 impl Tokens {
     pub fn take(mut self) -> Usage {
-        self.run = None;
+        self.payer = None;
         self.usage
     }
 }
 
 impl Drop for Tokens {
     fn drop(&mut self) {
-        if let Some((state, handle)) = self.run.take() {
-            account(&state, &handle, &self.usage);
+        if let Some(payer) = self.payer.take() {
+            payer.count(&self.usage);
         }
     }
 }
 
-/// Counts tokens into the usage history that no response counts (its client had gone, or none
-/// was attached), so that what a key used is counted whether or not its answer arrived.
-fn account(state: &State, handle: &RunHandle, usage: &Usage) {
-    if *usage == Usage::default() {
-        return;
+/// Where the tokens of the attached response are counted: under the request it answers, which
+/// may have come on another route than the one that started the run.
+#[derive(Debug, Clone)]
+pub struct Payer {
+    state: Arc<State>,
+    label: String,
+    model: String,
+    route: &'static str,
+}
+
+impl Payer {
+    pub(crate) fn new(state: &Arc<State>, meta: &RunMeta, model: &str) -> Self {
+        Self { state: state.clone(), label: meta.label.clone(), model: model.into(), route: meta.route }
     }
-    let mut counts = crate::usage::Counts::default();
-    counts.tokens(usage);
-    let meta = &handle.meta;
-    let mut history = state.history.lock().unwrap_or_else(|e| e.into_inner());
-    history.record(crate::keys::now(), &meta.label, &handle.model, meta.route, &counts);
+
+    fn tokens(&self, usage: Usage) -> Tokens {
+        Tokens { usage, payer: Some(self.clone()) }
+    }
+
+    /// Counts tokens into the usage history that no response counts (its client had gone, or
+    /// none was attached), so that what a key used is counted whether or not its answer arrived.
+    fn count(&self, usage: &Usage) {
+        if *usage == Usage::default() {
+            return;
+        }
+        let mut counts = crate::usage::Counts::default();
+        counts.tokens(usage);
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &self.label, &self.model, self.route, &counts);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -340,6 +359,7 @@ struct FollowUp {
     results: Vec<(String, ToolReply)>,
     sink: mpsc::Sender<Event>,
     sent: conversation::Sent,
+    payer: Payer,
 }
 
 /// A turn waiting for the client's results.
@@ -848,9 +868,11 @@ pub async fn resume(
     handle: &RunHandle,
     results: Vec<(String, ToolReply)>,
     req: &ChatRequest,
+    payer: Payer,
     sink: mpsc::Sender<Event>,
 ) -> bool {
-    handle.follow_tx.send(FollowUp { results, sink, sent: conversation::Sent::new(req), input: None }).await.is_ok()
+    let sent = conversation::Sent::new(req);
+    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -923,6 +945,7 @@ pub(crate) struct StartOptions {
     pub response_usage: bool,
     pub room_coming: bool,
     pub image: Option<Arc<image_work::Lease>>,
+    pub agy_kept: Option<agy_session::Reserved>,
 }
 
 /// Starts a run for `req`, attached to `sink`.
@@ -947,7 +970,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage, account, session, claude_mode }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account, session, claude_mode, mut agy_kept }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -961,6 +984,10 @@ pub(crate) async fn start(
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
     let mut codex_scope =
         scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
+    // Looked at before a run is ended for this one, and again at the launch.
+    if account.as_ref().is_some_and(|a| !a.dir.is_dir()) {
+        return Err(StartError::Cli);
+    }
     let mut made_room = room_coming;
     let place = match (&meta.key_id, key_cap) {
         (Some(id), Some(cap)) => {
@@ -972,6 +999,10 @@ pub(crate) async fn start(
                 if Instant::now() < leaving_until {
                     state.registry.left(leaving_until).await;
                     continue;
+                }
+                // The slot of a run that ends now would go to no one (see the slots below).
+                if state.slots_owed() {
+                    return Err(StartError::Busy);
                 }
                 // At its limit: only a run of this same key that waits for tool results may go.
                 let Some(ended) = state.registry.evict_longest_parked_of(id) else {
@@ -1155,7 +1186,13 @@ pub(crate) async fn start(
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
                 let next =
                     agy::user_message_line(&user.clone().not_a_command().text()).ok_or(StartError::AgyInputTooLong)?;
-                if let Some((id, total)) = state.registry.claim_agy(scope, req, &limits).await {
+                // One reserved earlier is looked at again: making room can take a while.
+                agy_kept = agy_kept.or_else(|| agy_session::claim(state, scope, req, &limits));
+                let usable = match &agy_kept {
+                    Some(kept) => kept.usable().await,
+                    None => None,
+                };
+                if let Some((id, total)) = usable {
                     command.arg("--conversation").arg(&id);
                     agy_reader = Some(agy::Translator::resumed(total));
                     agy_retry = Some(agy_session::Retry { args, input });
@@ -1321,6 +1358,9 @@ pub(crate) async fn start(
             lines: LineReader::new(BufReader::new(stdout), max_line),
         }
     };
+    if let Some(kept) = agy_kept {
+        kept.spent();
+    }
     state.stats.run_started(&req.model);
     let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
     let cli_names: HashMap<String, String> =
@@ -1328,6 +1368,7 @@ pub(crate) async fn start(
     let actor = Actor {
         writer,
         sent: conversation::Sent::new(req),
+        payer: Payer::new(state, &handle.meta, &req.model),
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
@@ -1522,6 +1563,7 @@ impl Process {
 struct Actor {
     writer: Option<mpsc::Sender<String>>,
     sent: conversation::Sent,
+    payer: Payer,
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
@@ -1874,7 +1916,7 @@ impl Actor {
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
                     }
                     let usage = self.take_usage();
-                    if !self.deliver(Event::Done(self.tokens(usage), finish)).await {
+                    if !self.deliver(Event::Done(self.payer.tokens(usage), finish)).await {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
@@ -1942,10 +1984,6 @@ impl Actor {
         usage
     }
 
-    fn tokens(&self, usage: Usage) -> Tokens {
-        Tokens { usage, run: Some((self.state.clone(), self.handle.clone())) }
-    }
-
     /// Sends the end of a response with its usage (see [`Tokens`]); false when nobody takes it.
     async fn deliver(&mut self, event: Event) -> bool {
         let attached = self.sink.is_some();
@@ -1963,13 +2001,13 @@ impl Actor {
         if full {
             // The visible text reached the request's token limit.
             let usage = self.take_usage();
-            self.deliver(Event::Done(self.tokens(usage), Finish::Length)).await;
+            self.deliver(Event::Done(self.payer.tokens(usage), Finish::Length)).await;
             return Some(End::Cut);
         }
         match hit {
             Some(stop) => {
                 let usage = self.take_usage();
-                self.deliver(Event::Done(self.tokens(usage), Finish::StopSequence(stop))).await;
+                self.deliver(Event::Done(self.payer.tokens(usage), Finish::StopSequence(stop))).await;
                 Some(End::Cut)
             }
             None => None,
@@ -1996,7 +2034,7 @@ impl Actor {
             }
         }
         let usage = self.take_usage();
-        self.deliver(Event::Done(self.tokens(usage), finish)).await;
+        self.deliver(Event::Done(self.payer.tokens(usage), finish)).await;
         End::Cut
     }
 
@@ -2098,10 +2136,10 @@ impl Actor {
         };
         self.turn_chars = 0;
         if !registered {
-            account(&self.state, &self.handle, &usage);
+            self.payer.count(&usage);
             return Some(End::Evicted);
         }
-        let delivered = self.deliver(Event::ToolCalls(out, self.tokens(usage))).await;
+        let delivered = self.deliver(Event::ToolCalls(out, self.payer.tokens(usage))).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
@@ -2200,6 +2238,7 @@ impl Actor {
         self.parked_until = None;
         self.sink = Some(follow.sink);
         self.sent = follow.sent;
+        self.payer = follow.payer;
         self.streamed = false;
         self.usage = Usage::default();
         self.announced = false;
@@ -2279,7 +2318,7 @@ impl Actor {
         }
         // What the run used and no response carried (the client had gone, the run was ended).
         let unheard = self.take_usage();
-        account(&self.state, &self.handle, &unheard);
+        self.payer.count(&unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
         let mut clean_exit = false;
@@ -2347,7 +2386,7 @@ impl Actor {
             self.state.registry.changed.notify_waiters();
             drop(removed);
             drop(self.permit.take());
-            self.deliver(Event::Done(self.tokens(usage), Finish::Stop)).await;
+            self.deliver(Event::Done(self.payer.tokens(usage), Finish::Stop)).await;
             self.sink = None;
         }
         if let Some(dir) = self.dir.take() {
@@ -2562,7 +2601,7 @@ mod tests {
             registry.insert_run(&h, None);
             assert!(registry.add_calls(&parked(), &h));
             let (tx, mut rx) = mpsc::channel(1);
-            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Tokens { usage: Usage::default(), run: None }));
+            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Tokens { usage: Usage::default(), payer: None }));
             tokio::pin!(delivery);
             if blocked {
                 tx.try_send(Event::Text("full".into())).unwrap();
@@ -2606,9 +2645,51 @@ mod tests {
         Arc::get_mut(&mut h).unwrap().follow_tx = tx;
         let (sink, _events) = mpsc::channel(1);
         let req = ChatRequest::new("haiku", vec![]);
+        let payer = Payer::new(&Arc::new(crate::state::tests::state()), &h.meta, "haiku");
         let (accepted, ()) =
-            tokio::join!(send_turn(&h, "next".into(), &req, sink), async move { drop(rx.recv().await) });
+            tokio::join!(send_turn(&h, "next".into(), &req, payer, sink), async move { drop(rx.recv().await) });
         assert!(!accepted);
+    }
+
+    /// A run started on Chat whose follow-up came on Messages: the last event of that answer,
+    /// left in the channel or read, is counted once and under Messages.
+    #[tokio::test]
+    async fn the_last_event_is_counted_once_on_the_route_it_answers_read_or_not() {
+        let usage = Usage { input: 5, output: 7, ..Usage::default() };
+        for read in [false, true] {
+            for calls in [false, true] {
+                let state = Arc::new(crate::state::tests::state());
+                let mut h = handle("haiku", Some("a"));
+                let (tx, mut follow_ups) = mpsc::channel(1);
+                Arc::get_mut(&mut h).unwrap().follow_tx = tx;
+                let meta = RunMeta { route: "messages", ..h.meta.clone() };
+                let (sink, mut events) = mpsc::channel(1);
+                let req = ChatRequest::new("haiku", vec![]);
+                assert!(resume(&h, vec![], &req, Payer::new(&state, &meta, "haiku"), sink).await);
+                let follow = follow_ups.recv().await.unwrap();
+                let tokens = follow.payer.tokens(usage);
+                let last = if calls { Event::ToolCalls(vec![], tokens) } else { Event::Done(tokens, Finish::Stop) };
+                assert_eq!(h.send_event(&follow.sink, last).await, None);
+                let rows = || state.history.lock().unwrap().summary(1, crate::keys::now())["by_route"].clone();
+                assert_eq!(rows(), serde_json::json!([]), "nothing is counted while the event waits");
+                if read {
+                    let (Some(Event::Done(tokens, _)) | Some(Event::ToolCalls(_, tokens))) = events.recv().await else {
+                        panic!("the last event")
+                    };
+                    // The response counts what it takes, as `server::Meter` does.
+                    let taken = tokens.take();
+                    assert_eq!(rows(), serde_json::json!([]));
+                    follow.payer.count(&taken);
+                }
+                drop(events);
+                let rows = rows();
+                assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+                assert_eq!(
+                    (&rows[0]["name"], &rows[0]["input"], &rows[0]["output"]),
+                    (&"messages".into(), &5.into(), &7.into())
+                );
+            }
+        }
     }
 
     #[test]

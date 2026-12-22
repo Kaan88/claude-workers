@@ -65,3 +65,36 @@ fn profile_selection_is_scoped_to_named_key_and_bound_to_parked_run() {
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_account_whose_folder_is_gone_does_not_end_a_waiting_run() {
+    let (dir, work) = (unique_dir(), unique_dir());
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let options = model_gateway::keys::KeyOptions { max_runs: Some(1), ..Default::default() };
+    let (key, record) = keys.generate("phone", options).unwrap();
+    keys.save(&path).unwrap();
+    let spec = format!("work:{}={}", record.id, work.display());
+    let g = Gateway::start(
+        json!({"scenarios":[{"when":"lookup","steps":[{"tools":[{"name":"search_mail","input":{}}]},{"text":"ok"}]}]}),
+        &["--keys", path.to_str().unwrap(), "--claude-account", &spec],
+        None,
+    );
+    let key = key.expose();
+    let first = vec![user("lookup")];
+    let waiting = g.chat(Some(key), &json!({"model":"haiku","messages":first,"tools":tools()}));
+    let calls = calls_of_whole(&waiting.json());
+    assert_eq!(calls.len(), 1);
+    std::fs::remove_dir_all(&work).unwrap();
+    let headers = format!("Authorization: Bearer {key}\r\nmodel-gateway-account: work\r\n");
+    let body = json!({"model":"haiku","messages":[user("other")]}).to_string();
+    let refused = request_with(g.addr, "POST", "/v1/chat/completions", &headers, Some(&body));
+    assert_eq!(refused.status, 502, "{}", refused.body);
+    let mut follow = follow_up(&first, &calls, &[(0, "found")], false);
+    follow["model"] = json!("haiku");
+    let answer = g.chat(Some(key), &follow);
+    assert_eq!(answer.json()["choices"][0]["message"]["content"], "ok", "{}", answer.body);
+    assert_eq!(g.records().len(), 1);
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}

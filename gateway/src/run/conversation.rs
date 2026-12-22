@@ -532,10 +532,16 @@ impl Registry {
     }
 }
 
-pub(crate) async fn send_turn(h: &RunHandle, input: String, req: &ChatRequest, sink: mpsc::Sender<Event>) -> bool {
+pub(crate) async fn send_turn(
+    h: &RunHandle,
+    input: String,
+    req: &ChatRequest,
+    payer: Payer,
+    sink: mpsc::Sender<Event>,
+) -> bool {
     let (accepted, rx) = oneshot::channel();
     let sent = Sent::new(req);
-    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink, sent }).await.is_ok()
+    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer }).await.is_ok()
         && rx.await.is_ok()
 }
 

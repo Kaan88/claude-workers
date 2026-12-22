@@ -34,6 +34,7 @@ fn script() -> Value {
         {"when":"new question","steps":[{"text":"new answer"}]},
         {"when":"json in a fence","steps":[{"text":FENCED}]},
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
+        {"when":"tool then flood","steps":[call,{"big_text":90 * 64 * 1024}]},
         {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
         {"when":"second summary","steps":[{"text":"second answer"}]},
         {"when":"first summary","steps":[call,{"text":"first answer"}]},
@@ -950,6 +951,9 @@ fn only_limits_of_the_conversation_end_a_kept_session() {
             ("max-messages", "2000", true),
             ("run-timeout", "7200", true),
             ("output-tokens", "64000", false),
+            ("ignore-max-tokens-from", "16000", false),
+            ("client-note", "off", false),
+            ("thinking", "always", false),
         ] {
             let g = api.gateway(&[]);
             let mut body = api.body("json after a space");
@@ -961,4 +965,47 @@ fn only_limits_of_the_conversation_end_a_kept_session() {
             finish(&g);
         }
     }
+}
+
+/// A run started on Chat and continued on Messages: what the Messages answer used is counted
+/// there, also when its client leaves before it has read the end.
+#[test]
+fn unread_tokens_count_on_the_route_that_was_answering() {
+    let g = Chat.gateway(&[]);
+    let tokens = || {
+        let usage = admin(&g, json!({"cmd":"usage","days":1}))["usage"]["by_route"].clone();
+        ["chat", "messages"].map(|route| {
+            let row = usage.as_array().unwrap().iter().find(|r| r["name"] == route).cloned().unwrap_or_default();
+            ["input", "output", "cache_read", "cache_creation"].map(|k| row[k].as_u64().unwrap_or_default())
+        })
+    };
+    let follow = || {
+        let mut first = Chat.body("tool then flood");
+        first["max_tokens"] = json!(64000);
+        let answer = Chat.answer(&Chat.post(&g, &first, ""));
+        let mut body = Messages.body("tool then flood");
+        body["max_tokens"] = json!(64000);
+        let id = &answer["tool_calls"][0]["id"];
+        assert!(id.is_string(), "{answer}");
+        let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"found"}]});
+        body["messages"].as_array_mut().unwrap().push(result);
+        body
+    };
+    assert_eq!(Messages.post(&g, &follow(), "").status, 200);
+    g.assert_no_cli_left();
+    let one = tokens();
+    assert!(one[0][1] > 0 && one[1][1] > 0, "{one:?}");
+    let mut body = follow();
+    body["stream"] = json!(true);
+    let unread = send(g.addr, "POST", "/v1/messages", Some(KEY), Some(&body.to_string()), false);
+    g.assert_no_cli_left();
+    drop(unread);
+    let twice = one.map(|row| row.map(|n| 2 * n));
+    let start = std::time::Instant::now();
+    while tokens() != twice && start.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(tokens(), twice);
+    assert_eq!(g.records().len(), 2);
 }

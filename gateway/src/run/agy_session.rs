@@ -164,50 +164,105 @@ pub(super) struct Store {
     retired: VecDeque<Owned>,
 }
 
+/// A kept conversation taken out of the store for one request. Unless its new process starts
+/// (`spent`), it goes back when this is dropped.
+pub(crate) struct Reserved {
+    state: Arc<State>,
+    saved: Option<Saved>,
+}
+
+impl Reserved {
+    fn new(state: &Arc<State>, saved: Saved) -> Self {
+        Self { state: state.clone(), saved: Some(saved) }
+    }
+
+    /// The conversation to go on in, if its database is as the gateway left it. A missing or
+    /// externally changed file must never be passed to --conversation.
+    pub(super) async fn usable(&self) -> Option<(String, Usage)> {
+        let saved = self.saved.as_ref()?;
+        saved.owned.intact().await.then(|| (saved.owned.id.clone(), saved.total))
+    }
+
+    pub(super) fn spent(mut self) {
+        self.saved = None;
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let Some(saved) = self.saved.take() else { return };
+        let most = self.state.limits().max_runs;
+        let mut inner = self.state.registry.inner();
+        let store = &mut inner.agy;
+        if store.saved.iter().any(|s| s.scope == saved.scope) {
+            store.retired.push_back(saved.owned);
+            return;
+        }
+        // In the order of age, as it was: the oldest goes first when there are too many.
+        let at = store.saved.iter().position(|s| s.expires > saved.expires).unwrap_or(store.saved.len());
+        store.saved.insert(at, saved);
+        store.trim(most);
+    }
+}
+
+impl Store {
+    fn take(&mut self, scope: Hash) -> Option<Saved> {
+        let index = self.saved.iter().position(|s| s.scope == scope)?;
+        self.saved.remove(index)
+    }
+
+    fn trim(&mut self, most: usize) {
+        while self.saved.len() > most {
+            self.retired.extend(self.saved.pop_front().map(|old| old.owned));
+        }
+    }
+}
+
+/// Before any run is ended for a fresh AGY request: refuses one that is too long, and takes
+/// the kept conversation for one that fits only by going on in it.
+pub(crate) async fn reserve(
+    state: &Arc<State>,
+    req: &ChatRequest,
+    limits: &Limits,
+    session: Option<Hash>,
+    key: Option<&Secret>,
+    meta: &RunMeta,
+) -> Result<Option<Reserved>, StartError> {
+    let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
+    // Any nonce of the length `start` uses.
+    if !over(req.prompt(&"0".repeat(16)).1.text()) {
+        return Ok(None);
+    }
+    let too_long = StartError::AgyInputTooLong;
+    let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
+    if over(user.clone().not_a_command().text()) {
+        return Err(too_long);
+    }
+    let (id, key) = session.zip(key).ok_or(too_long)?;
+    let scope = Registry::scope(id, key, None, meta);
+    let saved = state.registry.inner().agy.take(scope).ok_or(too_long)?;
+    let reserved = Reserved::new(state, saved);
+    let goes_on =
+        reserved.saved.as_ref().is_some_and(|s| s.expires > Instant::now() && s.conversation.agy_matches(req, limits));
+    if !goes_on || reserved.usable().await.is_none() {
+        return Err(too_long);
+    }
+    Ok(Some(reserved))
+}
+
+/// The kept conversation this request goes on in. One it does not match is given up.
+pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<Reserved> {
+    let mut inner = state.registry.inner();
+    let saved = inner.agy.take(scope)?;
+    if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
+        inner.agy.retired.push_back(saved.owned);
+        return None;
+    }
+    drop(inner);
+    Some(Reserved::new(state, saved))
+}
+
 impl Registry {
-    /// Whether a fresh AGY run is certain to be refused as too long: asked before a waiting run
-    /// is ended for it.
-    pub(crate) fn agy_too_long(
-        &self,
-        req: &ChatRequest,
-        limits: &Limits,
-        session: Option<Hash>,
-        key: Option<&Secret>,
-        meta: &RunMeta,
-    ) -> bool {
-        let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
-        // Any nonce of the length `start` uses.
-        if !over(req.prompt(&"0".repeat(16)).1.text()) {
-            return false;
-        }
-        let Some(openai::Message::User(user)) = req.messages.last() else { return true };
-        if over(user.clone().not_a_command().text()) {
-            return true;
-        }
-        // A kept conversation takes the new message alone.
-        let Some(scope) = session.zip(key).map(|(id, key)| Self::scope(id, key, None, meta)) else { return true };
-        let now = Instant::now();
-        let kept =
-            self.inner().agy.saved.iter().find(|s| s.scope == scope && s.expires > now).map(|s| s.conversation.clone());
-        !kept.is_some_and(|c| c.agy_matches(req, limits))
-    }
-
-    pub(super) async fn claim_agy(&self, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<(String, Usage)> {
-        let saved = {
-            let mut inner = self.inner();
-            let sessions = &mut inner.agy.saved;
-            let index = sessions.iter().position(|s| s.scope == scope)?;
-            sessions.remove(index)?
-        };
-        if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
-            self.inner().agy.retired.push_back(saved.owned);
-            return None;
-        }
-        // Taking the record under the registry lock gives this process exclusive use.
-        // Missing or externally changed files must never be passed to --conversation.
-        saved.owned.intact().await.then_some((saved.owned.id, saved.total))
-    }
-
     async fn expire_agy(&self, state: &State, all: bool) {
         loop {
             let expired = {
@@ -300,16 +355,12 @@ impl Actor {
         ) {
             conversation.assistant(self.sent.take(false), &[]);
             let expires = Instant::now() + self.limits.agy_idle_timeout;
-            // `claim_agy` finds one conversation of a scope: only the newest may be there.
-            if let Some(old) = store.saved.iter().position(|s| s.scope == scope).and_then(|i| store.saved.remove(i)) {
+            // `Store::take` finds one conversation of a scope: only the newest may be there.
+            if let Some(old) = store.take(scope) {
                 store.retired.push_back(old.owned);
             }
             store.saved.push_back(Saved { scope, total, conversation, owned, expires });
-            while store.saved.len() > self.limits.max_runs {
-                if let Some(old) = store.saved.pop_front() {
-                    store.retired.push_back(old.owned);
-                }
-            }
+            store.trim(self.limits.max_runs);
         } else {
             store.retired.push_back(owned);
         }

@@ -2074,7 +2074,8 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   - At its limit, a new request ends that key's own run that has waited longest for tool
     results and takes its place (a client stops a chat by never sending the results, so its next
     question must not be refused for that). If the client comes back for the ended run after
-    all, its conversation goes on in a fresh run.
+    all, its conversation goes on in a fresh run. While runs from before a lowered `max-runs`
+    still hold more slots than there are now, the request gets 429 instead and the run stays.
   - A key whose runs are all at work gets 429 (`retry-after: 1`). No request ends a run of
     another key. The count and the start are one step, so requests at the same moment cannot
     go over the limit together.
@@ -2410,6 +2411,10 @@ Limits that can change while the gateway runs apply to new runs:
 - `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `agy-session-idle-timeout`, `run-timeout`, `heartbeat`;
 - `client-note` (`on` or `off`);
 - `thinking` (`request` or `always`).
+
+A kept Claude session is one run, however many turns it takes, and keeps the limits it started
+with. A change to `output-tokens`, `ignore-max-tokens-from`, `client-note` or `thinking` starts
+a new run at the session's next user message.
 
 The rest (sizes, addresses, keys, lockout) need a restart.
 

@@ -855,7 +855,7 @@ fn results_of(
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
-    fits: impl Fn() -> Result<(), Refusal>,
+    too_long: bool,
 ) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
@@ -896,7 +896,9 @@ fn results_of(
     if !fresh_allowed {
         return Err(Refusal::Draining);
     }
-    fits()?;
+    if too_long {
+        return Err(Refusal::AgyInputTooLong);
+    }
     let ended = run::abandon(&state.registry, &results, key);
     if ended {
         why.log();
@@ -1049,18 +1051,16 @@ async fn answer(
     };
     let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
     // Asked before a waiting run is ended for a request that cannot start.
-    let fits = || {
-        let too_long =
-            backend == run::Backend::Agy && state.registry.agy_too_long(&chat, &limits, session, key.as_ref(), &meta);
-        (!too_long).then_some(()).ok_or(Refusal::AgyInputTooLong)
+    let kept = if backend == run::Backend::Agy {
+        run::agy_session::reserve(state, &chat, &limits, session, key.as_ref(), &meta).await
+    } else {
+        Ok(None)
     };
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, fits)?;
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, kept.is_err())?;
+    let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
-            // Checked already when a run was ended for this request.
-            if !room_coming {
-                fits()?;
-            }
+            let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                 if state.is_draining() || *state.shutdown.borrow() {
                     return Err(Refusal::Draining);
@@ -1073,7 +1073,7 @@ async fn answer(
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
                     // Replay only when the actor never accepted the new input.
-                    (!run::send_turn(&handle, input, &chat, sink.clone()).await).then_some(true)
+                    (!run::send_turn(&handle, input, &chat, payer(), sink.clone()).await).then_some(true)
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
@@ -1085,6 +1085,7 @@ async fn answer(
                     response_usage,
                     account: account.cloned(),
                     session,
+                    agy_kept,
                 };
                 drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
                 started = true;
@@ -1094,7 +1095,7 @@ async fn answer(
             // A parked process keeps the effort it was launched with.
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
-            if !run::resume(&handle, results, &chat, sink).await {
+            if !run::resume(&handle, results, &chat, payer(), sink).await {
                 return Err(Refusal::RunEnded);
             }
         }
