@@ -844,10 +844,11 @@ user turn gets its own `run-timeout` (21600 seconds by default). After eviction 
 history.
 
 The text of a tool result reaches Claude whole up to 500,000 characters, the most its CLI accepts.
-Above that the CLI saves the result on the gateway's machine and the model gets a note. Of a result
-marked as an error (`is_error`) longer than about 10,000 characters the CLI keeps the two ends. A
-result over 16 MiB, its images in base64 included, fails in the CLI. `--followup-timeout` alone limits
-how long the client may take for a result.
+A result that also holds an image may have up to 200,000 tokens. Above that the CLI saves the result
+on the gateway's machine and the model gets a note. Of a result marked as an error (`is_error`)
+longer than about 10,000 characters the CLI keeps the two ends. A result over 16 MiB, its images in
+base64 included, fails in the CLI. The client may take `--followup-timeout` for a result, or what is
+left of `--run-timeout` when that is less.
 
 Chat Completions has no place for an image in a tool result. A client can put "This tool result
 included an image that is uploaded in the next message." into the result's text for each image, set
