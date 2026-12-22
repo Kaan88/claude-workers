@@ -1,42 +1,69 @@
 # Claude Workers
 
-Have Claude Code hand off code reviews, edits, or research to **workers** running on other models or subscriptions. A worker can use an OpenCode agent, GPT models through Codex with your ChatGPT account, or a Claude Code account. Claude starts the job and can pick up the result while you keep working.
+**Ask Claude Code to hand a task to another model and bring the answer back to the same chat.** You can keep working while a second model reviews your changes, investigates a failing test, or writes a patch.
 
-- **Workers bridge** is the MCP server named `workers` inside Claude Code. It starts jobs and returns their results.
-- **Claude Workers app** is the Windows interface for adding workers, managing sign-ins, and setting up the bridge.
+[Download for Windows](https://github.com/Kaan88/claude-workers/releases/latest) · [macOS and Linux](#macos-and-linux) · [Configuration guide](docs/configuration.md)
 
-The **Node.js bridge has been retired**. Use the native Rust bridge included in the Windows installer or built by `setup.sh` on macOS and Linux. Node.js is still used for development tests.
+For example, give a Codex worker the name `reviewer`. Then ask Claude Code:
 
-## What you need
+> Have `reviewer` check my uncommitted changes for bugs. Ask for file names, line numbers, and a test that would catch each bug. Don't edit anything.
 
-- **Claude Code** hosts the `workers` MCP bridge (no Node.js required).
-- **OpenCode** runs workers that use OpenCode agents.
-- **Codex CLI** runs GPT workers using your Codex sign-in.
-- **Antigravity CLI (`agy`)** runs Gemini workers using your Antigravity plan.
-- **Claude Code accounts** supply the logins or subscriptions for Claude workers. Use your existing login or configure another account.
-- **Gateway (optional, Linux server).** [Install model-gateway](gateway/README.md#install-on-linux) to serve Claude Code and Codex models to OpenCode and other clients.
+Claude sends the task to Codex in your project and brings back the findings. You can ask a follow-up in the same worker session or have Claude make the fixes.
 
-## Install
+![Workers on Windows showing six sample workers, their models, and controls to edit or test each one](docs/screenshots/workers.png)
 
-**Windows (x64).** Download `claude-workers-setup-<version>.exe` from [Releases](https://github.com/Kaan88/claude-workers/releases), or [build the installer](docs/windows-app.md#build-the-installer). On **What to install**, select the optional tools you want. Setup checks versions and reports any fixes. Open **Bridge setup** in the app to install or retry a tool and register the bridge.
+## What runs where?
 
-**macOS and Linux.** Run this in a terminal to build (with Rust/Cargo) and install the Rust bridge. The bridge works on its own, with a guided terminal setup for adding workers.
+A **worker** is a saved name for a model or agent, its instructions, and the permissions you give it. You can set up several workers, such as a read-only reviewer and an editor, and choose between them by name.
+
+- **The Windows app** is where you add workers, manage sign-ins, and check job progress. You still give tasks to Claude Code.
+- **The bridge** is the local program that starts jobs and returns results. Claude Code lists it as an MCP server named `workers`. It works without the Windows app, including on macOS and Linux.
+- **The optional [Model Gateway](gateway/README.md)** is for a different use case: letting other apps call your models through OpenAI-compatible or Anthropic APIs. You don't need a server or a gateway to use workers.
+
+## Set up your first worker
+
+Start with Claude Code and **one** of the following. Each worker uses the account or provider you configure for it, so its usage counts against that plan or API budget.
+
+| To delegate to… | Set up… |
+| --- | --- |
+| GPT models | Codex CLI and `codex login` |
+| Claude models | Your existing Claude Code sign-in or another Claude account |
+| Gemini models | Antigravity CLI (`agy`) and your Antigravity sign-in |
+| An OpenCode agent | OpenCode with the agent and its model provider configured |
+
+### Windows
+
+1. Download `claude-workers-setup-<version>.exe` from the [latest release](https://github.com/Kaan88/claude-workers/releases/latest) and run it on Windows x64. For the example above, select **Codex CLI** if you don't have it yet.
+2. Open **Bridge setup** in Claude Workers. Check that the bridge is registered with Claude Code, then [sign in to your chosen tool](docs/bridge.md#signing-in-for-workers).
+3. Open **Workers → New worker**. Name it `reviewer`, choose Codex and an available model, and set **Worker job access** to **Accept only read-only jobs**. Click **Apply to draft**, then **Review & save**.
+4. Start a new Claude Code session in your project and try the review prompt above. Open **Activity** in Claude Workers to follow the job.
+
+The same access setting works with other tools. Here, `gateway-reviewer` uses an OpenCode agent and declines edit requests before the job starts.
+
+![Edit worker dialog with the review-sol OpenCode agent selected and job access limited to read-only jobs](docs/screenshots/edit-worker.png)
+
+### macOS and Linux
+
+With Rust and Cargo installed, run the [setup script](setup.sh) to build and register the bridge. It offers to add a worker if you don't have one yet.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Kaan88/claude-workers/main/setup.sh | bash
 ```
 
-## Try a worker
+If you skipped the picker, here's how to add the same Codex reviewer after signing in:
 
-1. Sign in to the backend you want to use. For example, install Codex and run `codex login`, or configure an agent and provider in OpenCode.
-2. In the Windows app, open **Workers → New worker**, give it a name such as `reviewer`, select its backend, and save. With the terminal on any OS, run `workers-bridge cli add` (`workers-bridge.exe cli add` on Windows) from the bridge folder. See the [configuration guide](docs/configuration.md).
-3. Start a new Claude Code session. Ask Claude, “Use the `reviewer` worker to review this change. Bring me the findings before editing.”
+```sh
+~/.claude/mcp-servers/workers/workers-bridge cli add reviewer --runs codex --read-only
+~/.claude/mcp-servers/workers/workers-bridge cli list
+```
 
-## Documentation
+Start a new Claude Code session in your project and ask for the review.
 
-- [Terminal and JSON configuration](docs/configuration.md) for the worker picker, copy-paste examples, and real test jobs.
-- [Bridge reference](docs/bridge.md) for worker configuration, tools, sign-ins, terminal setup, and [migration from earlier versions](docs/bridge.md#renamed-in-400).
-- [Windows app guide](docs/windows-app.md) for setup, updates, and the optional gateway pages.
-- [Working-mode prompt](WORKING-MODE.md) for choosing when Claude should delegate.
-- [Windows release process](docs/release.md) for building and publishing the installer and Hub assets.
-- [Security policy](SECURITY.md) for vulnerability reporting.
+## Learn more
+
+- [Windows app guide](docs/windows-app.md) — setup, updates, troubleshooting, and [building the installer](docs/windows-app.md#build-the-installer).
+- [Terminal and JSON configuration](docs/configuration.md) — add workers, choose a default, and run a test job.
+- [Bridge reference](docs/bridge.md) — tools, backend-specific permissions, and [migration from older versions](docs/bridge.md#renamed-in-400). Read-only protections vary by backend and network settings.
+- [Working-mode prompt](WORKING-MODE.md) — tell Claude when to delegate and when to ask first.
+- [Install the optional Gateway on Linux](gateway/README.md#install-on-linux) · [Antigravity terms and limitations](docs/research/antigravity-gateway-terms.md)
+- [Security policy](SECURITY.md) · [Release process](docs/release.md)
