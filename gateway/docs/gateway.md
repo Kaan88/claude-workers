@@ -755,11 +755,22 @@ After a successful turn, the gateway can start a new `agy --conversation <id>`
 process with just the next user message. The CLI supplies the conversation ID.
 The client header selects a session scoped to the key, route and public or
 private access. The model, effort, system prompt, tools, generation settings
-and complete earlier exchange must match. Edits, retries, missing or expired
+and complete earlier exchange must match. The gateway ignores trailing whitespace
+in assistant text when comparing AGY history, including text before tool calls.
+User, system and tool-result text must match exactly. Edits, retries, missing or expired
 state, or a request without the header start from the supplied messages. If
 AGY reports the conversation missing before accepting any input, the gateway
 retries once with the full history. Each process gets a new workspace, the
 same tool restrictions and fresh MCP credentials when tools are offered.
+
+`/v1/models` and `/v1/models/{id}` report `max_input_bytes: 191985` for
+Antigravity. This is the measured AGY 1.6.1 limit for one UTF-8 user message,
+before JSON escaping. A fresh start or replay includes the flattened history,
+role labels and fences; a matching resume sends only the new message. The
+system prompt is separate. The byte limit is independent of token context.
+Each stream-JSON user message starts another model turn, so the gateway refuses
+oversized input with “prompt is too long” (OpenAI `context_length_exceeded`).
+Compact the conversation before retrying.
 
 During a tool exchange the process stays open, even without a session header.
 If the client replaces earlier messages with a summary, the gateway ends the

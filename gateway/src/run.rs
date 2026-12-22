@@ -236,7 +236,7 @@ pub struct Failure {
 pub fn failure(message: &str) -> Failure {
     let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
     match message {
-        PROMPT_TOO_LONG => {
+        PROMPT_TOO_LONG | agy::INPUT_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
         UPSTREAM_LIMIT | CODEX_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
@@ -838,6 +838,7 @@ pub(crate) async fn codex_catalog(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
+    AgyInputTooLong,
     Busy,
     /// The key has as many runs as it may have, and none of them waits for tool results.
     KeyBusy,
@@ -1082,20 +1083,21 @@ pub(crate) async fn start(
             let args = agy::arguments(upstream, effort, &settings_path);
             let mut command = tokio::process::Command::new(agy_path);
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
+            // A short continuation can fit even when replaying the history cannot.
+            // Check the new message before taking ownership of a saved conversation.
             let mut input = agy::user_message_line(&prompt.text());
-            if let Some(scope) = agy_scope {
+            if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
+                let next =
+                    agy::user_message_line(&user.clone().not_a_command().text()).ok_or(StartError::AgyInputTooLong)?;
                 if let Some((id, total)) = state.registry.claim_agy(scope, req, &limits).await {
-                    let Some(openai::Message::User(user)) = req.messages.last() else {
-                        return Err(StartError::Internal);
-                    };
                     command.arg("--conversation").arg(&id);
                     agy_reader = Some(agy::Translator::resumed(total));
                     agy_retry = Some(agy_session::Retry { args, input });
                     agy_id = Some(id);
-                    input = agy::user_message_line(&user.clone().not_a_command().text());
+                    input = Some(next);
                 }
             }
-            (command, input, dir, None)
+            (command, input.ok_or(StartError::AgyInputTooLong)?, dir, None)
         }
         _ => {
             // Images need the CLI's stream-json input; a text-only conversation goes as plain text.

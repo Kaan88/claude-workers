@@ -221,7 +221,8 @@ pub(crate) async fn maintenance(state: Arc<State>, mut done: oneshot::Receiver<(
 
 pub(super) struct Retry {
     pub args: Vec<std::ffi::OsString>,
-    pub input: String,
+    /// None when replaying the full history would truncate the question.
+    pub input: Option<String>,
 }
 
 impl Actor {
@@ -229,6 +230,10 @@ impl Actor {
     /// pre-init, zero-turn "not found" permits sending the full request once.
     pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
         let retry = self.agy_retry.take().ok_or(End::CliGone)?;
+        let Some(input) = retry.input else {
+            self.emit(Event::Error(agy::INPUT_TOO_LONG)).await;
+            return Err(End::CliFailed);
+        };
         let Process::Pipe { child, pid, .. } = &mut self.process else { return Err(End::Internal) };
         // Once waited, the old process group ID must not be signalled again.
         timeout(Duration::from_secs(2), child.wait()).await.map_err(|_| End::CliGone)?.map_err(|_| End::CliGone)?;
@@ -248,7 +253,7 @@ impl Actor {
         self.agy_id = None;
         self.agy = Some(agy::Translator::default());
         tokio::spawn(async move {
-            let _ = stdin.write_all(retry.input.as_bytes()).await;
+            let _ = stdin.write_all(input.as_bytes()).await;
         });
         Ok(())
     }

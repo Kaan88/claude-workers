@@ -1135,6 +1135,7 @@ async fn start_run(
         .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)));
     run::start(state, chat, key, sink, meta, key_cap, options).await.map_err(|error| match error {
         StartError::Busy => Refusal::Busy,
+        StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
             run::Backend::Claude => Refusal::CliStart,

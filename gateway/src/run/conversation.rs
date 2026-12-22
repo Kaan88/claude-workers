@@ -16,10 +16,12 @@ fn history(messages: &[Message]) -> Option<Hash> {
 }
 
 // Chat Completions carries arguments as a JSON string. Clients often reserialize that
-// string, while Messages sends an object. Preserve the order of calls and all actual text.
+// string, while Messages sends an object. Some clients also trim the final newline
+// from AGY's assistant text. Normalize only the digest, never the actual response.
 fn agy_append(previous: Hash, message: &Message) -> Option<Hash> {
     if let Message::Assistant { text, calls } = message {
-        if !calls.is_empty() {
+        let trimmed = text.trim_end();
+        if !calls.is_empty() || trimmed.len() != text.len() {
             let mut calls = calls.clone();
             for call in &mut calls {
                 if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
@@ -27,7 +29,7 @@ fn agy_append(previous: Hash, message: &Message) -> Option<Hash> {
                     call.arguments = value.to_string();
                 }
             }
-            return append(previous, &Message::Assistant { text: text.clone(), calls });
+            return append(previous, &Message::Assistant { text: trimmed.to_owned(), calls });
         }
     }
     append(previous, message)
@@ -337,6 +339,26 @@ pub(crate) async fn send_turn(h: &RunHandle, input: String, sink: mpsc::Sender<E
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_agy_ignores_trailing_assistant_whitespace() {
+        let reply = |text: &str| Message::Assistant { text: text.into(), calls: vec![] };
+        let exact = [reply("one two")];
+        let padded = [reply("one two \t\r\n")];
+        assert_eq!(agy_history(&exact), agy_history(&padded));
+        // Claude and Codex both use the original exact digest.
+        assert_ne!(history(&exact), history(&padded));
+        for text in [" one two", "one  two", "one three"] {
+            assert_ne!(agy_history(&exact), agy_history(&[reply(text)]));
+        }
+        for make in [
+            (|s: &str| Message::User(s.into())) as fn(&str) -> Message,
+            |s| Message::System(s.into()),
+            |s| Message::Tool { call_id: "call".into(), text: s.into(), is_error: false, images: vec![] },
+        ] {
+            assert_ne!(agy_history(&[make("a")]), agy_history(&[make("a\n")]));
+        }
+    }
+
     #[test]
     fn session_tools_require_the_original_route_and_public_scope() {
         let h = super::super::tests::handle("haiku", Some("a"));

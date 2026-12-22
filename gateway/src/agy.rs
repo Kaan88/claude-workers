@@ -184,9 +184,15 @@ pub fn mcp_config_json(
     .to_string()
 }
 
-/// One `--input-format stream-json` user message line for `agy`'s standard input.
-pub fn user_message_line(text: &str) -> String {
-    format!("{}\n", json!({"event": "user", "message": {"content": text}}))
+/// Last intact UTF-8 byte count measured with AGY 1.6.1, fresh and resumed.
+/// Each additional stream-json line would run another model turn.
+pub const MAX_INPUT_BYTES: usize = 191_985;
+pub const INPUT_TOO_LONG: &str =
+    "prompt is too long: Antigravity accepts at most 191985 UTF-8 bytes per user message; compact the conversation and try again";
+
+/// Check the decoded text, including history fences, before JSON escaping.
+pub fn user_message_line(text: &str) -> Option<String> {
+    (text.len() <= MAX_INPUT_BYTES).then(|| format!("{}\n", json!({"event": "user", "message": {"content": text}})))
 }
 
 /// `agy`'s scrubbed environment: the search path, home/profile and temp directories, and locale

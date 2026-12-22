@@ -66,18 +66,19 @@ Built on branch `gateway-agy`: `--agy` (default `agy`) and repeatable `--agy-mod
 workspace custom agent (`.agents/agents/gateway.md` with `excludeDefaultComponents: true`,
 `tools: []`, `commandExecutionPolicy: off`) plus strict `--settings` deny rules, MCP tool routing
 via `.agents/mcp_config.json`, effort/suffix conflict handling, and `fake-agy` integration tests.
-Using `excludeDefaultComponents: true` also drops per-run prompt overhead from ~13–17k tokens to
-~420–680 tokens (verified with `agy 1.5.30`).
+Verified with AGY 1.6.1 on Linux: matching sessions can resume with `--conversation`,
+and the gateway accounts for usage at each tool round.
+
+- **Done: shortened chat while waiting for tools.** A compacted history ends the waiting run
+  and starts from the supplied summary. Unchanged history keeps the process, including when a
+  client trims assistant text at the end. See `gateway/tests/agy.rs`.
+- **Cleanup:** the gateway automatically retires its own verified conversation databases.
+  Unverified or externally changed files are left alone. See `gateway/src/run/agy_session.rs`.
 
 What is left:
 - **Terms:** Google prohibits this use ([antigravity-gateway-terms.md](research/antigravity-gateway-terms.md)).
   The owner accepted the risk for a secondary Google account on 2026-12-14. Keep gateway keys to the owner:
   sharing one plan across users is a separate violation.
-- **Deployed 2026-12-14** on the LAN server with `--agy-model gemini-4-neon-medium` (gateway `b6e83af`, agy 1.5.30).
-  Plain and streamed chat requests answered. Sign in with the SSH variables hidden (see the gateway docs,
-  "Signing in on a server over SSH").
-- **Left:** prune saved conversations now and then with `agy conversations clean` (agy 1.5.30 has no
-  no-session flag); Google's own tools-through-MCP path is checked only on Windows.
 
 ## Moved from Claude Switch's to-do (2026-12-14)
 
