@@ -53,7 +53,10 @@ fn no_anonymous_reuse_or_ambiguous_session_id() {
             &format!("{headers}model-gateway-session: test\r\n"),
             Some(&json!({"model":"haiku","messages":[user("hi")]}).to_string()),
         );
-        assert_eq!(r.status, 409);
+        assert_eq!(r.status, 400);
+        assert_eq!(r.json()["error"]["code"], "invalid_session");
+        assert!(r.head.to_ascii_lowercase().contains("x-should-retry: false"));
+        assert!(!r.head.to_ascii_lowercase().contains("retry-after:"));
         assert!(g.records().is_empty());
     }
 }

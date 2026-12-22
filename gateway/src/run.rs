@@ -42,7 +42,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
-pub(crate) use conversation::{agy_session_id, send_turn, session_id, Next};
+pub(crate) use conversation::{agy_session_id, send_turn, session_id, Next, Restart};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -407,6 +407,25 @@ impl RunHandle {
         self.parked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Wait for response space without holding a lock. Once space is available,
+    /// publish tool IDs under the same lock that retires the parked turn.
+    async fn send_event(&self, sink: &mpsc::Sender<Event>, event: Event) -> Option<End> {
+        let permit = tokio::select! {
+            biased;
+            ready = sink.reserve() => match ready {
+                Ok(permit) => permit,
+                Err(_) => return Some(End::ClientGone),
+            },
+            _ = self.evict.notified() => return Some(End::Evicted),
+        };
+        let turn = matches!(event, Event::ToolCalls(..)).then(|| self.parked());
+        if turn.is_some() && self.evicted.load(Ordering::SeqCst) {
+            return Some(End::Evicted);
+        }
+        permit.send(event);
+        None
+    }
+
     /// Hands a `tools/call` to the run; false if the run has ended.
     pub async fn call(&self, call: McpCall) -> bool {
         self.mcp_tx.send(call).await.is_ok()
@@ -627,11 +646,16 @@ impl Registry {
         }
     }
 
-    fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) {
+    fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) -> bool {
         let mut inner = self.inner();
+        // A new turn can retire the parked run just before registration.
+        if handle.evicted.load(Ordering::SeqCst) {
+            return false;
+        }
         for c in ids {
             inner.calls.insert(c.gateway_id.clone(), handle.clone());
         }
+        true
     }
 
     fn remove_calls(&self, ids: &[CallMap]) {
@@ -1139,6 +1163,11 @@ pub(crate) async fn start(
             // client limit is enforced on the answer's visible text instead (about four characters
             // a token); a large one is "as much as you need" and not enforced.
             command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limits.output_tokens.to_string());
+            if session.is_some() {
+                // The client owns this history. Surface a full context to it so
+                // its summary, not a private CLI summary, starts the next run.
+                command.env("DISABLE_AUTO_COMPACT", "1");
+            }
             // Thinking follows the request (`--thinking request`); see `cli::thinking_tokens`.
             if let Some(tokens) = cli::thinking_tokens(limits.thinking, req.thinking) {
                 command.env(cli::THINKING_ENV, tokens.to_string());
@@ -1600,19 +1629,21 @@ impl Actor {
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
     async fn emit(&mut self, event: Event) -> bool {
-        if let (true, Event::Text(t)) =
-            (self.writer.is_some() || self.codex_scope.is_some() || self.agy.is_some(), &event)
-        {
-            if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
-                self.answer.push_str(t)
-            } else if let Some(c) = self.handle.conversation().as_mut() {
-                c.reusable = false
+        if let Event::Text(t) = &event {
+            // Even a Codex session that cannot save a thread (e.g. an image)
+            // needs the outgoing text while waiting for tools.
+            if let Some(c) = self.handle.conversation().as_mut() {
+                if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
+                    self.answer.push_str(t)
+                } else {
+                    c.reusable = false
+                }
             }
         }
         let Some(sink) = self.sink.clone() else { return true };
         let stall = self.limits.followup_timeout;
         let outcome = tokio::select! {
-            sent = sink.send(event) => if sent.is_ok() { None } else { Some(End::ClientGone) },
+            sent = self.handle.send_event(&sink, event) => sent,
             _ = tokio::time::sleep(stall) => Some(End::Stalled),
             _ = sleep_until(self.deadline) => Some(End::RunTimeout),
             _ = self.shutdown.changed() => Some(End::Shutdown),
@@ -2017,7 +2048,7 @@ impl Actor {
             c.assistant(std::mem::take(&mut self.answer), &out)
         }
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
-        self.state.registry.add_calls(&map, &self.handle);
+        let registered = self.state.registry.add_calls(&map, &self.handle);
         let usage = if self.codex.is_some() {
             self.tool_usage().await.unwrap_or_else(|| {
                 self.codex_usage.mark_missed();
@@ -2029,6 +2060,10 @@ impl Actor {
             self.take_usage()
         };
         self.turn_chars = 0;
+        if !registered {
+            self.account(&usage);
+            return Some(End::Evicted);
+        }
         let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
         self.sink = None;
         if !delivered {
@@ -2479,6 +2514,35 @@ mod tests {
         assert!(registry.reserve_session([1; 32], &key, Some("work"), &meta).is_some());
         drop(first);
         assert!(registry.reserve_session([1; 32], &key, None, &meta).is_some());
+    }
+
+    #[tokio::test]
+    async fn eviction_stops_pending_tool_delivery_even_with_a_blocked_response() {
+        for blocked in [true, false] {
+            let registry = Registry::default();
+            let h = handle("haiku", Some("a"));
+            registry.insert_run(&h, None);
+            assert!(registry.add_calls(&parked(), &h));
+            let (tx, mut rx) = mpsc::channel(1);
+            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Usage::default()));
+            tokio::pin!(delivery);
+            if blocked {
+                tx.try_send(Event::Text("full".into())).unwrap();
+                // Poll once to register both waits before evicting the run.
+                tokio::select! {
+                    biased;
+                    _ = &mut delivery => panic!("response had no capacity"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            assert_eq!(registry.evict_parked(None), 1);
+            assert!(!registry.add_calls(&parked(), &h));
+            assert_eq!(timeout(Duration::from_secs(1), delivery).await.unwrap(), Some(End::Evicted));
+            if blocked {
+                assert!(matches!(rx.try_recv(), Ok(Event::Text(_))));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

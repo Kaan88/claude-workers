@@ -38,7 +38,7 @@
 //!
 //! Each run writes what it saw (arguments, environment names, prompt, system prompt file, the
 //! model catalog file, the image files it was given, the MCP secret, the results) to
-//! `$XDG_DATA_HOME/run-<pid>.json` for the tests to check.
+//! `$XDG_DATA_HOME/run-codex-*.json` for the tests to check.
 //!
 //! `debug models` prints a model catalog as codex-cli 0.173.0 does: `$CODEX_HOME/catalog.json`
 //! as it is when there is one, else a catalog whose models have a `multi_agent_version` and an
@@ -273,6 +273,14 @@ fn main() -> ExitCode {
             line(json!({"type": "item.completed", "item": step["item"]}));
         } else if let Some(words) = step["dropped"].as_str() {
             line(json!({"type": "error", "message": words}));
+        } else if step["wait_for_release"] == true {
+            let since = std::time::Instant::now();
+            while !fixtures.join("release").exists() {
+                if since.elapsed() >= Duration::from_secs(20) {
+                    return ExitCode::FAILURE;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         } else if let Some(ms) = step["sleep_ms"].as_u64().or(step["hang_ms"].as_u64()) {
             std::thread::sleep(Duration::from_millis(ms));
         } else if let Some(words) = step["error"].as_str() {
@@ -374,8 +382,10 @@ fn config(args: &[String], key: &str) -> Option<String> {
 }
 
 fn save(dir: &Path, record: &Value) {
-    let path = dir.join(format!("run-{}.json", std::process::id()));
-    let tmp = dir.join(format!("run-{}.tmp", std::process::id()));
+    // A resumed CLI may get the PID of the previous invocation on Windows.
+    static ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| getrandom::u64().expect("run record id"));
+    let path = dir.join(format!("run-codex-{}.json", *ID));
+    let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, record.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }

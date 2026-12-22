@@ -5,41 +5,105 @@ use crate::openai::{CallIn, ChatRequest, Message};
 use sha2::{Digest, Sha256};
 
 type Hash = [u8; 32];
-fn append(previous: Hash, message: &Message) -> Option<Hash> {
-    let mut digest = Sha256::new();
-    digest.update(previous);
-    digest.update(serde_json::to_vec(message).ok()?);
-    Some(digest.finalize().into())
-}
-fn history(messages: &[Message]) -> Option<Hash> {
-    messages.iter().try_fold([0; 32], append)
+
+#[derive(Debug, Clone, PartialEq)]
+struct Stamp {
+    role: &'static str,
+    hash: Hash,
 }
 
-// Chat Completions carries arguments as a JSON string. Clients often reserialize that
-// string, while Messages sends an object. Some clients also trim the final newline
-// from AGY's assistant text. Normalize only the digest, never the actual response.
-fn agy_append(previous: Hash, message: &Message) -> Option<Hash> {
-    if let Message::Assistant { text, calls } = message {
-        let trimmed = text.trim_end();
-        if !calls.is_empty() || trimmed.len() != text.len() {
-            let mut calls = calls.clone();
-            for call in &mut calls {
-                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
-                    value.sort_all_objects();
-                    call.arguments = value.to_string();
-                }
-            }
-            return append(previous, &Message::Assistant { text: trimmed.to_owned(), calls });
-        }
+fn role(message: &Message) -> &'static str {
+    match message {
+        Message::Assistant { .. } => "assistant",
+        Message::User(_) => "user",
+        Message::Tool { .. } => "tool",
+        Message::System(_) => "system",
     }
-    append(previous, message)
 }
 
-fn agy_history(messages: &[Message]) -> Option<Hash> {
-    messages.iter().try_fold([0; 32], agy_append)
+// Clients reserialize arguments (a string in Chat, an object in Messages) and
+// may trim an assistant's final newline. Normalize only what we hash.
+fn call_hash(call: &CallIn) -> Option<Hash> {
+    let mut normalized = call.clone();
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        value.sort_all_objects();
+        normalized.arguments = value.to_string();
+    }
+    Some(Sha256::digest(serde_json::to_vec(&normalized).ok()?).into())
+}
+
+fn stamp(message: &Message) -> Option<Stamp> {
+    let hash = if let Message::Assistant { text, calls } = message {
+        // Fixed-size fields: a text digest followed by the ordered call digests.
+        let mut digest = Sha256::new().chain_update(Sha256::digest(text.trim_end()));
+        for call in calls {
+            digest.update(call_hash(call)?);
+        }
+        digest.finalize().into()
+    } else {
+        Sha256::digest(serde_json::to_vec(message).ok()?).into()
+    };
+    Some(Stamp { role: role(message), hash })
+}
+
+fn history(messages: &[Message]) -> Option<Vec<Stamp>> {
+    messages.iter().map(stamp).collect()
+}
+
+// Only the current multi-call turn may be shortened by a client's call cap.
+// An omitted call must also be absent from the results. Compare the remaining
+// ids, names, arguments and order, and still require the same assistant text.
+#[derive(Debug, Clone)]
+struct Pending {
+    text: Hash,
+    calls: Vec<(String, Hash)>,
+}
+
+impl Pending {
+    fn matches(&self, message: &Message, results: &[ToolOut]) -> bool {
+        let Message::Assistant { text, calls } = message else { return false };
+        if calls.len() >= self.calls.len() || Hash::from(Sha256::digest(text.trim_end())) != self.text {
+            return false;
+        }
+        self.calls
+            .iter()
+            .filter(|(id, _)| calls.iter().any(|c| c.id == *id) || results.iter().any(|r| r.id == *id))
+            .map(|(_, hash)| Some(*hash))
+            .eq(calls.iter().map(call_hash))
+    }
+}
+
+pub(crate) enum Restart {
+    Model,
+    Tools,
+    Options,
+    History(usize, &'static str),
+    NewTurn,
+    MissingResults,
+}
+
+impl Restart {
+    pub(crate) fn log(self) {
+        let why = match self {
+            Self::Model => "model changed",
+            Self::Tools => "tools changed",
+            Self::Options => "settings changed",
+            Self::NewTurn => "new user turn after tool results",
+            Self::MissingResults => "new request without pending results",
+            Self::History(index, role) => {
+                log::line(format_args!("run restart: history changed at index {index} ({role})"));
+                return;
+            }
+        };
+        log::line(format_args!("run restart: {why}"));
+    }
 }
 
 // Only the tool definitions are a set. Call and message order remain significant.
+fn same_tools(left: &[ToolDef], right: &[ToolDef]) -> bool {
+    left.len() == right.len() && left.iter().all(|tool| right.contains(tool))
+}
+
 fn agy_options(req: &ChatRequest, limits: &Limits) -> Option<Hash> {
     let mut tools: Vec<_> = req.tools.iter().collect();
     tools.sort_by_key(|t| &t.name);
@@ -57,14 +121,15 @@ fn agy_options(req: &ChatRequest, limits: &Limits) -> Option<Hash> {
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
 }
 
-/// The leading history was already sent. A following client reminder is carried
-/// with the last tool result; a new system message needs a fresh agent definition.
-fn agy_tool_boundary(messages: &[Message]) -> Option<usize> {
+/// Match trailing_results and AfterResults::Reminders. The entire block, including
+/// client notes, is part of the history on the next round.
+fn tool_boundary(messages: &[Message]) -> Option<usize> {
     let last = messages.iter().rposition(|m| matches!(m, Message::Tool { .. }))?;
-    if messages[last + 1..].iter().any(|m| matches!(m, Message::System(_))) {
-        return None;
-    }
-    Some(messages[..last].iter().rposition(|m| !matches!(m, Message::Tool { .. })).map_or(0, |i| i + 1))
+    let start = messages[..last]
+        .iter()
+        .rposition(|m| !matches!(m, Message::Tool { .. } | Message::System(_)))
+        .map_or(0, |i| i + 1);
+    messages[start..].iter().position(|m| matches!(m, Message::Tool { .. })).map(|i| start + i)
 }
 
 /// Keep a client's AGY session distinct from its Claude process and Codex thread.
@@ -77,7 +142,9 @@ pub(super) struct Conversation {
     id: Option<Hash>,
     agy: bool,
     options: Hash,
-    history: Option<Hash>,
+    model: String,
+    history: Option<Vec<Stamp>>,
+    pending: Option<Pending>,
     pub(super) idle: bool,
     pub(super) reusable: bool,
 }
@@ -100,14 +167,73 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
 impl Conversation {
     pub(super) fn new(id: Option<Hash>, req: &ChatRequest, limits: &Limits, backend: Backend) -> Option<Self> {
         let agy = backend == Backend::Agy;
-        let (options, history) = if agy {
+        let options = if agy {
             // Even a one-off run needs a digest while waiting for tool results.
-            (agy_options(req, limits)?, agy_history(&req.messages))
+            agy_options(req, limits)?
         } else {
             id?;
-            (options(req, limits), history(&req.messages))
+            options(req, limits)
         };
-        Some(Self { id, agy, options, history, idle: false, reusable: true })
+        Some(Self {
+            id,
+            agy,
+            options,
+            model: req.model.clone(),
+            history: history(&req.messages),
+            pending: None,
+            idle: false,
+            reusable: true,
+        })
+    }
+
+    fn difference(&self, earlier: &[Message], results: &[ToolOut]) -> Option<Restart> {
+        let Some(saved) = &self.history else { return Some(Restart::Options) };
+        for (index, (old, new)) in saved.iter().zip(earlier).enumerate() {
+            if stamp(new).as_ref() != Some(old) {
+                if !results.is_empty()
+                    && index + 1 == saved.len()
+                    && saved.len() == earlier.len()
+                    && self.pending.as_ref().is_some_and(|p| p.matches(new, results))
+                {
+                    return None;
+                }
+                return Some(Restart::History(index, role(new)));
+            }
+        }
+        if let Some(extra) = earlier.get(saved.len()) {
+            return Some(Restart::History(saved.len(), role(extra)));
+        }
+        saved.get(earlier.len()).map(|missing| Restart::History(earlier.len(), missing.role))
+    }
+
+    fn append(&mut self, messages: &[Message]) {
+        if let Some(saved) = &mut self.history {
+            for message in messages {
+                let Some(digest) = stamp(message) else {
+                    self.history = None;
+                    return;
+                };
+                saved.push(digest);
+            }
+        }
+    }
+
+    fn next_change(&self, req: &ChatRequest, limits: &Limits, tools: &[ToolDef]) -> Option<Restart> {
+        // After a summary request, Switch can replay the completed tool round.
+        // There is no new user message to strip from that history.
+        let earlier = match req.messages.split_last() {
+            Some((Message::User(_), earlier)) => earlier,
+            _ => &req.messages,
+        };
+        if self.model != req.model {
+            Some(Restart::Model)
+        } else if tools != req.tools {
+            Some(Restart::Tools)
+        } else if let Some(reason) = self.difference(earlier, &[]) {
+            Some(reason)
+        } else {
+            (req.assistant_prefill.is_some() || self.options != options(req, limits)).then_some(Restart::Options)
+        }
     }
 
     pub(super) fn agy_matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
@@ -115,17 +241,22 @@ impl Conversation {
         !user.text().trim().is_empty()
             && req.assistant_prefill.is_none()
             && self.reusable
-            && self.history.is_some()
             && Some(self.options) == agy_options(req, limits)
-            && self.history == agy_history(earlier)
+            && self.difference(earlier, &[]).is_none()
     }
     pub(super) fn assistant(&mut self, text: String, calls: &[OutCall]) {
-        let calls = calls
+        let calls: Vec<_> = calls
             .iter()
             .map(|c| CallIn { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
             .collect();
-        let append_message = if self.agy { agy_append } else { append };
-        self.history = self.history.and_then(|h| append_message(h, &Message::Assistant { text, calls }));
+        if !self.agy && calls.len() > 1 {
+            self.pending = calls
+                .iter()
+                .map(|c| Some((c.id.clone(), call_hash(c)?)))
+                .collect::<Option<Vec<_>>>()
+                .map(|calls| Pending { text: Sha256::digest(text.trim_end()).into(), calls });
+        }
+        self.append(&[Message::Assistant { text, calls }]);
     }
 }
 
@@ -137,32 +268,50 @@ impl RunHandle {
         self.conversation().as_ref().and_then(|s| s.id) == id
             && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
     }
-    pub(crate) fn agy_changed(&self, req: &ChatRequest, limits: &Limits) -> bool {
-        let Some(c) = self.conversation().as_ref().filter(|c| c.agy).cloned() else { return true };
-        let Some(end) = agy_tool_boundary(&req.messages) else { return true };
-        !c.reusable
-            || c.history.is_none()
-            || Some(c.options) != agy_options(req, limits)
-            || c.history != agy_history(&req.messages[..end])
+    pub(crate) fn tool_change(&self, req: &ChatRequest, limits: &Limits, results: &[ToolOut]) -> Option<Restart> {
+        if self.model != req.model {
+            return Some(Restart::Model);
+        }
+        let c = self.conversation().clone()?;
+        if self.tools != req.tools && (!c.agy || !same_tools(&self.tools, &req.tools)) {
+            return Some(Restart::Tools);
+        }
+        let Some(end) = tool_boundary(&req.messages) else {
+            return Some(Restart::Options);
+        };
+        if let Some(reason) = c.difference(&req.messages[..end], results) {
+            return Some(reason);
+        }
+        if c.agy {
+            // Only AGY needs a new agent definition for a trailing system message.
+            if let Some(i) = req.messages[end..].iter().position(|m| matches!(m, Message::System(_))) {
+                return Some(Restart::History(end + i, "system"));
+            }
+            if !c.reusable || Some(c.options) != agy_options(req, limits) {
+                return Some(Restart::Options);
+            }
+        }
+        None
     }
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
-        if c.agy {
-            // The prefix was checked before claiming the parked turn. Include the
-            // original results and any reminders in the next comparison.
-            c.history = agy_tool_boundary(&req.messages)
-                .and_then(|n| req.messages[n..].iter().try_fold(c.history?, agy_append));
-            return;
-        }
-        let n = req.messages.iter().rposition(|m| !matches!(m, Message::Tool { .. })).map_or(0, |i| i + 1);
-        if n == req.messages.len() || history(&req.messages[..n]) != c.history || options(req, limits) != c.options {
-            // Continue the current tool exchange, but an edited history must not
-            // authorize reuse of the process for another user turn.
+        if !c.agy && options(req, limits) != c.options {
+            // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
-        } else {
-            c.history = c.history.and_then(|h| req.messages[n..].iter().try_fold(h, append));
         }
+        let Some(mut first) = tool_boundary(&req.messages) else {
+            c.history = None;
+            return;
+        };
+        if c.pending.take().is_some() && first > 0 {
+            // The client may have retained only part of the multi-call message.
+            first -= 1;
+            if let Some(history) = &mut c.history {
+                history.truncate(first);
+            }
+        }
+        c.append(&req.messages[first..]);
     }
 }
 
@@ -231,6 +380,18 @@ impl Registry {
                 continue;
             }
             if !c.idle {
+                // Claim under the same lock as continuation. Once a follow-up has
+                // claimed the results there is no longer a parked turn to evict.
+                if let Some(turn) = h.take_for_eviction(|p| !p.calls.is_empty()) {
+                    drop(guard);
+                    self.remove_calls(&turn.calls);
+                    h.evict.notify_one();
+                    Restart::MissingResults.log();
+                    return Next::New(true);
+                }
+                if h.evicted.load(Ordering::SeqCst) {
+                    continue;
+                }
                 return Next::Busy;
             }
             let mut parked = h.parked();
@@ -240,18 +401,14 @@ impl Registry {
                 }
                 return Next::Busy;
             }
-            if let Some((last @ Message::User(user), earlier)) = req.messages.split_last() {
-                if req.assistant_prefill.is_none()
-                    && h.tools == req.tools
-                    && options(req, limits) == c.options
-                    && c.history.is_some()
-                    && history(earlier) == c.history
-                {
-                    c.idle = false;
-                    c.history = c.history.and_then(|h| append(h, last));
-                    let input = user.clone().not_a_command().stream_json_line();
-                    return Next::Reuse(h.clone(), input);
-                }
+            drop(parked);
+            if let Some(why) = c.next_change(req, limits, &h.tools) {
+                why.log();
+            } else if let Some(last @ Message::User(user)) = req.messages.last() {
+                c.idle = false;
+                c.append(std::slice::from_ref(last));
+                let input = user.clone().not_a_command().stream_json_line();
+                return Next::Reuse(h.clone(), input);
             }
             h.evicted.store(true, Ordering::SeqCst);
             h.evict.notify_one();
@@ -283,15 +440,16 @@ impl fmt::Debug for Saved {
 
 impl Saved {
     pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
-        let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
-        self.expires > Instant::now()
-            && self.tools == req.tools
-            && self.conversation.options == options(req, limits)
-            && self.conversation.history.is_some()
-            && self.conversation.history == history(earlier)
-            && req.images() == 0
+        if self.expires <= Instant::now() {
+            return false;
+        }
+        if let Some(why) = self.conversation.next_change(req, limits, &self.tools) {
+            why.log();
+            return false;
+        }
+        let Some(Message::User(user)) = req.messages.last() else { return false };
+        req.images() == 0
             && !user.text().trim().is_empty()
-            && req.assistant_prefill.is_none()
             && codex_rollout::intact(&self.dir.cfg.join("codex"), &self.thread, self.offset)
     }
 }
@@ -340,22 +498,20 @@ pub(crate) async fn send_turn(h: &RunHandle, input: String, sink: mpsc::Sender<E
 mod tests {
     use super::*;
     #[test]
-    fn only_agy_ignores_trailing_assistant_whitespace() {
+    fn only_assistant_text_ignores_trailing_whitespace() {
         let reply = |text: &str| Message::Assistant { text: text.into(), calls: vec![] };
         let exact = [reply("one two")];
         let padded = [reply("one two \t\r\n")];
-        assert_eq!(agy_history(&exact), agy_history(&padded));
-        // Claude and Codex both use the original exact digest.
-        assert_ne!(history(&exact), history(&padded));
+        assert_eq!(history(&exact), history(&padded));
         for text in [" one two", "one  two", "one three"] {
-            assert_ne!(agy_history(&exact), agy_history(&[reply(text)]));
+            assert_ne!(history(&exact), history(&[reply(text)]));
         }
         for make in [
             (|s: &str| Message::User(s.into())) as fn(&str) -> Message,
             |s| Message::System(s.into()),
             |s| Message::Tool { call_id: "call".into(), text: s.into(), is_error: false, images: vec![] },
         ] {
-            assert_ne!(agy_history(&[make("a")]), agy_history(&[make("a\n")]));
+            assert_ne!(history(&[make("a")]), history(&[make("a\n")]));
         }
     }
 
@@ -366,6 +522,8 @@ mod tests {
             id: Some([1; 32]),
             agy: false,
             options: [0; 32],
+            model: "haiku".into(),
+            pending: None,
             history: None,
             idle: false,
             reusable: true,
@@ -373,5 +531,37 @@ mod tests {
         assert!(h.session_matches(Some([1; 32]), &h.meta));
         assert!(!h.session_matches(Some([1; 32]), &RunMeta { route: "messages", ..h.meta.clone() }));
         assert!(!h.session_matches(Some([1; 32]), &RunMeta { public: true, ..h.meta.clone() }));
+    }
+
+    #[test]
+    fn either_results_or_a_new_turn_can_take_the_parked_calls() {
+        let limits = Limits::default();
+        let req = ChatRequest::new("haiku", vec![Message::User("next".into())]);
+        let key = Secret::new("a".into());
+        let id = [1; 32];
+        for results_first in [false, true] {
+            let registry = Registry::default();
+            let h = super::super::tests::handle("haiku", Some("a"));
+            *h.conversation() = Conversation::new(Some(id), &req, &limits, Backend::Claude);
+            registry.insert_run(&h, None);
+            let calls = h.parked().as_ref().unwrap().calls.clone();
+            registry.add_calls(&calls, &h);
+            let results =
+                [ToolOut { id: calls[0].gateway_id.clone(), text: "done".into(), is_error: false, images: vec![] }];
+            let follow = || continuation(&registry, &results, "haiku", Some(&key));
+            let next = || registry.next_turn(id, &key, None, &h.meta, &req, &limits);
+            if results_first {
+                assert!(matches!(follow(), Continuation::Continue(_, _)));
+                assert!(matches!(next(), Next::Busy));
+                assert!(!h.evicted.load(Ordering::SeqCst));
+            } else {
+                assert!(matches!(next(), Next::New(true)));
+                assert!(h.evicted.load(Ordering::SeqCst));
+                // An actor publishing its calls late cannot put them back.
+                registry.add_calls(&calls, &h);
+                assert!(matches!(follow(), Continuation::Fresh));
+            }
+            assert!(calls.iter().all(|c| registry.waiting(&c.gateway_id, Some(&key)).is_none()));
+        }
     }
 }

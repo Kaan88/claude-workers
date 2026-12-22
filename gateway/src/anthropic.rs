@@ -441,8 +441,13 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
 
 /// An error answer of the Messages API's form, with the request's id as in the `request-id`
 /// header.
-pub fn error_body(message: &str, kind: &str, request_id: &str) -> Bytes {
-    let body = json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": request_id});
+pub fn error_body(message: &str, kind: &str, request_id: &str, code: &str) -> Bytes {
+    let mut body = json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": request_id});
+    // A busy session needs a retry, even though its API type is also used for
+    // exhausted accounts. Allow clients to distinguish all session refusals.
+    if matches!(code, "session_busy" | "tool_results_mismatch" | "tool_results_scope_mismatch" | "invalid_session") {
+        body["error"]["code"] = json!(code);
+    }
     Bytes::from(body.to_string())
 }
 
@@ -924,7 +929,8 @@ mod tests {
 
         let whole = message("msg_1", "haiku", "I can't help with that.", &[], &Usage::default(), &Finish::Refusal);
         assert_eq!(whole["stop_reason"], "refusal");
-        let body: Value = serde_json::from_slice(&error_body("not found", "not_found_error", "req_1")).unwrap();
+        let body: Value =
+            serde_json::from_slice(&error_body("not found", "not_found_error", "req_1", "not_found")).unwrap();
         assert_eq!(
             body,
             json!({"type": "error", "error": {"type": "not_found_error", "message": "not found"},

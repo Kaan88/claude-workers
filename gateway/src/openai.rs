@@ -41,6 +41,9 @@ pub enum Refusal {
     Unreadable,
     Unauthorized,
     Busy,
+    SessionBusy,
+    InvalidSession,
+    ToolScope,
     Mismatch,
     RunEnded,
     CliStart,
@@ -107,10 +110,10 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch => 409,
+            Refusal::Mismatch | Refusal::ToolScope => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
-            Refusal::Busy | Refusal::KeyBusy => 429,
+            Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy => 429,
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 403
             }
@@ -180,6 +183,9 @@ impl Refusal {
             Refusal::Unreadable => "the request could not be read",
             Refusal::Unauthorized => "unauthorized",
             Refusal::Busy => "the gateway is busy; try again shortly",
+            Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
+            Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
+            Refusal::ToolScope => "the tool results belong to a different account, route or session",
             Refusal::Mismatch => "the tool results do not match the run that is waiting for them",
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
@@ -241,6 +247,9 @@ impl Refusal {
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
+            Refusal::SessionBusy => "session_busy",
+            Refusal::InvalidSession => "invalid_session",
+            Refusal::ToolScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 "permission_denied"
@@ -329,6 +338,7 @@ impl Refusal {
         matches!(
             self,
             Refusal::Busy
+                | Refusal::SessionBusy
                 | Refusal::KeyBusy
                 | Refusal::Draining
                 | Refusal::CliStart
