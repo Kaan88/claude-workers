@@ -378,12 +378,12 @@ pub fn check_text(c: &crate::config::Config) -> String {
          codex         {}\n\
          agy           {}\n\
          models        {}\n\
-         effort        {}\n\
+         legacy effort {}\n\
          cors          {}\n\
          proxies       {}\n\
          limits        max-runs {} max-body {} max-messages {} max-tools {} max-calls {} max-rounds {}\n\
          \x20             max-system {} max-schema {} max-images {} output-tokens {} ignore-max-tokens-from {}\n\
-         \x20             followup-timeout {}s session-idle-timeout {}s codex-session-idle-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
+         \x20             followup-timeout {}s session-idle-timeout {}s codex-session-idle-timeout {}s agy-session-idle-timeout {}s run-timeout {}s heartbeat {}s auth-failures {} lockout {}s\n\
          client note   {}\n\
          claude-mode   {}\n\
          thinking      {}\n",
@@ -427,6 +427,7 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.followup_timeout.as_secs(),
         l.claude_idle_timeout.as_secs(),
         l.codex_idle_timeout.as_secs(),
+        l.agy_idle_timeout.as_secs(),
         l.run_timeout.as_secs(),
         l.heartbeat.as_secs(),
         l.auth_failures,
@@ -439,9 +440,9 @@ pub fn check_text(c: &crate::config::Config) -> String {
         l.claude_mode.as_str(),
         match l.thinking {
             crate::config::ThinkingMode::Request => {
-                "request (a Claude run thinks when its request asks for thinking or for an effort above low)"
+                "request (honor Claude thinking budgets and explicit off)"
             }
-            crate::config::ThinkingMode::Always => "always (the Claude CLI thinks before every answer)",
+            crate::config::ThinkingMode::Always => "always (delegate budgets to Claude; honor explicit off)",
         },
     )
 }

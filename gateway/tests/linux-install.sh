@@ -45,7 +45,8 @@ chmod +x "$scratch/tools/"* "$HOME/.local/bin/claude"
 
 unit="$XDG_CONFIG_HOME/systemd/user/model-gateway.service"
 cd -- "$scratch"
-bash "$installer" --session-idle-timeout 3200 --codex-session-idle-timeout 1200 --port 18100 > /dev/null
+bash "$installer" --session-idle-timeout 3200 --codex-session-idle-timeout 1200 --agy-session-idle-timeout 900 --port 18100 > /dev/null
+grep -F -- "--agy-session-idle-timeout 900" "$unit"
 grep -F -- "--codex-session-idle-timeout 1200" "$unit"
 grep -F -- "--session-idle-timeout 3200" "$unit"
 grep -F -- "--port 18100 --claude $HOME/.local/bin/claude" "$unit"

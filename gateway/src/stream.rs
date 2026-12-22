@@ -14,8 +14,10 @@ pub const TOOL_PREFIX: &str = "mcp__app__";
 /// Tokens of one or more model turns, as the Messages API counts them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Codex tool boundary: the CLI may still be running the current model call.
+    /// At a tool boundary the CLI may not have provided this step's counts yet.
     pub provisional: bool,
+    /// AGY result covering more than one round because intermediate counts were unavailable.
+    pub rounds: u32,
     pub input: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
@@ -64,6 +66,7 @@ impl Tier {
 
 impl Usage {
     pub fn add(&mut self, other: &Usage) {
+        self.rounds = self.rounds.saturating_add(other.rounds);
         self.input = self.input.saturating_add(other.input);
         self.cache_creation = self.cache_creation.saturating_add(other.cache_creation);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
@@ -113,6 +116,7 @@ impl Usage {
         let details = v.and_then(|u| u.get("output_tokens_details"));
         Usage {
             provisional: false,
+            rounds: 0,
             input: n("input_tokens"),
             cache_creation: n("cache_creation_input_tokens"),
             cache_read: n("cache_read_input_tokens"),

@@ -73,6 +73,10 @@ fn command(dir: &PathBuf, args: &[&str], key: Option<&str>) -> Command {
     if !args.contains(&"--state-dir") {
         cmd.arg("--state-dir").arg(dir.join("state"));
     }
+    if args.contains(&env!("CARGO_BIN_EXE_fake-agy")) {
+        // AGY keeps its own database below the platform home, including on Windows.
+        cmd.env("HOME", dir).env("USERPROFILE", dir);
+    }
     if let Some(key) = key {
         cmd.env("MODEL_GATEWAY_KEY", key);
     }

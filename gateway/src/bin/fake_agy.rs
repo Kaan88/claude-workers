@@ -20,6 +20,28 @@ use serde_json::{json, Value};
 
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
+fn conversation_id() -> String {
+    let hex = model_gateway::secret::random_hex(16).unwrap();
+    format!("{}-{}-4{}-8{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..])
+}
+
+fn clean(dir: &Path, args: &[String]) -> ExitCode {
+    let [_, _, flag, id] = args else { return ExitCode::from(2) };
+    if id.len() != 36 || !id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
+        return ExitCode::from(2);
+    }
+    let db = dir.join(format!("{id}.db"));
+    if !db.is_file() || !std::fs::read_to_string(&db).is_ok_and(|s| s.contains("\"fake_agy\":true")) {
+        return ExitCode::from(1);
+    }
+    match flag.as_str() {
+        "--dry-run" => println!("Matched 1 conversation(s) to delete (1 KB on disk):\n ID SIZE\n  {id} 1 KB"),
+        "--yes" => std::fs::remove_file(db).unwrap(),
+        _ => return ExitCode::from(2),
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["models"] {
@@ -29,6 +51,15 @@ fn main() -> ExitCode {
     let Some(fixtures) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) else {
         return ExitCode::from(3);
     };
+    let db_dir = fixtures.join(".gemini/antigravity-cli/conversations");
+    if args.first().is_some_and(|a| a == "conversations") {
+        return clean(&db_dir, &args);
+    }
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let resume = arg_after(&args, "--conversation");
+    let conv_id = resume.cloned().unwrap_or_else(conversation_id);
+    let db = db_dir.join(format!("{conv_id}.db"));
+    let prior: Option<Value> = std::fs::read(&db).ok().and_then(|s| serde_json::from_slice(&s).ok());
     let mut raw_stdin = String::new();
     if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
         return ExitCode::from(4);
@@ -86,6 +117,8 @@ fn main() -> ExitCode {
     let mut record = json!({
         "pid": std::process::id(),
         "cli": "agy",
+        "conversation": conv_id,
+        "db": db,
         "args": args,
         "env": env,
         "prompt": prompt,
@@ -98,6 +131,25 @@ fn main() -> ExitCode {
         "calls": [],
     });
 
+    if resume.is_some() && (prior.is_none() || scenario["missing"] == true) {
+        save(&fixtures, &record);
+        println!(
+            "{}",
+            json!({"event":"result","result":{
+                "status":"ERROR", "num_turns":0, "conversation_id":conv_id,
+                "error":format!("conversation \"{conv_id}\" not found"),
+                "usage":{"input_tokens":0,"output_tokens":0}
+            }})
+        );
+        return ExitCode::from(1);
+    }
+    let mut steps_so_far = prior.as_ref().and_then(|p| p["steps"].as_u64()).unwrap_or_default();
+    let mut usage = prior.as_ref().map(|p| p["usage"].clone()).unwrap_or_else(|| json!({}));
+    let checkpoint = |steps, usage: &Value| {
+        let value = json!({"fake_agy":true, "id":conv_id, "steps":steps, "usage":usage, "cwd":cwd});
+        std::fs::write(&db, value.to_string()).unwrap();
+    };
+    checkpoint(steps_so_far, &usage);
     let mcp = mcp_config.as_ref().and_then(|cfg| {
         let app = &cfg["mcpServers"]["app"];
         Some((app["serverUrl"].as_str()?.to_string(), app["headers"]["Authorization"].as_str()?.to_string()))
@@ -116,7 +168,6 @@ fn main() -> ExitCode {
     save(&fixtures, &record);
 
     let mut out = std::io::stdout().lock();
-    let conv_id = format!("agy-fake-{:08x}", std::process::id());
     if scenario["ps_warning"].as_bool() == Some(true) {
         let _ = writeln!(
             out,
@@ -152,6 +203,7 @@ fn main() -> ExitCode {
         "event": "init",
         "conversation_id": conv_id,
         "init": {
+            "cwd": cwd,
             "model": arg_after(&args, "--model").cloned().unwrap_or_default(),
             "agent": arg_after(&args, "--agent").cloned().unwrap_or_default(),
             "permission_mode": record["settings"]["toolPermission"].as_str().unwrap_or("request-review"),
@@ -159,15 +211,27 @@ fn main() -> ExitCode {
     }));
     line(json!({
         "event": "step_update",
-        "step_update": {"conversation_id": conv_id, "step_index": 0, "state": "DONE", "step_type": "user_input"}
+        "step_update": {"conversation_id": conv_id, "step_index": steps_so_far, "state": "DONE", "step_type": "user_input"}
     }));
 
     let mut answer = String::new();
     let mut last_results: Vec<(String, String)> = Vec::new();
     let mut next_id = 4u64;
-    let mut step_index = 1u64;
+    steps_so_far += 1;
+    let mut step_index = steps_so_far;
     let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
     for step in steps {
+        if step["usage"].is_object() {
+            let event = json!({"event": "step_update", "step_update": {
+                "conversation_id": conv_id, "step_index": step_index, "state":"DONE",
+                "step_type":"agent_response", "usage":step["usage"]
+            }});
+            line(event.clone());
+            if step["duplicate"] == true {
+                line(event);
+            }
+            step_index += 1;
+        }
         if let Some(text) = step["text"].as_str() {
             if step["no_deltas"].as_bool() == Some(true) {
                 answer.push_str(text);
@@ -283,20 +347,21 @@ fn main() -> ExitCode {
         }
     }
 
+    for (key, amount) in
+        [("input_tokens", 420), ("output_tokens", 110), ("thinking_tokens", 70), ("cache_read_tokens", 300)]
+    {
+        let increment = scenario["usage"][key].as_u64().unwrap_or(amount);
+        usage[key] = json!(usage[key].as_u64().unwrap_or_default() + increment);
+    }
+    checkpoint(step_index, &usage);
     line(json!({
         "event": "result",
         "result": {
             "conversation_id": conv_id,
             "status": "SUCCESS",
             "response": answer,
-            "num_turns": 1,
-            "usage": {
-                "input_tokens": 420,
-                "output_tokens": 110,
-                "thinking_tokens": 70,
-                "cache_read_tokens": 300,
-                "total_tokens": 530
-            }
+            "num_turns": if resume.is_some() {2} else {1},
+            "usage": usage
         }
     }));
     ExitCode::SUCCESS

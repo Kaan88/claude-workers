@@ -34,7 +34,7 @@ while (($#)); do
 --key-file|--claude|--model|--codex|--codex-model|--image-model|--effort|--config|--limits-in|\
 --max-runs|--max-body|--max-messages|--max-tools|--max-schema|--max-system|--max-calls|\
 --max-rounds|--max-images|--max-image-bytes|--output-tokens|--ignore-max-tokens-from|--client-note|\
---thinking|--followup-timeout|--session-idle-timeout|--codex-session-idle-timeout|--run-timeout|--auth-failures|--lockout|--heartbeat)
+--thinking|--followup-timeout|--session-idle-timeout|--codex-session-idle-timeout|--agy-session-idle-timeout|--run-timeout|--auth-failures|--lockout|--heartbeat)
             if (($# < 2)) || [[ -z $2 || $2 == --* ]]; then
                 printf 'Missing value for %s.\n' "$1" >&2
                 exit 2

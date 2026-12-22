@@ -386,6 +386,9 @@ fn usage_json(u: &Usage) -> Value {
         "cache_read_input_tokens": u.cache_read,
         "output_tokens": u.output,
     });
+    if u.rounds > 1 {
+        usage["rounds"] = json!(u.rounds);
+    }
     if u.thinking > 0 {
         usage["output_tokens_details"] = json!({"thinking_tokens": u.thinking});
     }

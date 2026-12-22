@@ -734,6 +734,7 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
     assert_eq!(usage_chunk["usage"]["prompt_tokens"], 110);
     assert_eq!(usage_chunk["usage"]["completion_tokens"], 7);
     let whole = gateway.chat(None, &follow_up(&first, &s.calls, &[(0, "a"), (1, "b")], false));
+    assert_eq!(header(&whole, "x-effort-used"), Some("xhigh"));
     assert_eq!(whole.json()["usage"]["prompt_tokens"], 23);
     assert_eq!(whole.json()["usage"]["completion_tokens"], 9);
     // What the CLI passes on of the service's own usage reaches the client in each protocol's
@@ -750,7 +751,7 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
     let response = responses(&gateway, None, &json!({"model": "haiku", "input": "Say hello"}));
     assert_eq!(response.json()["usage"]["output_tokens_details"], json!({"reasoning_tokens": 4}));
 
-    // A request that names no effort gets the gateway's --effort.
+    // The model default supersedes the legacy global fallback.
     let plain = gateway.chat(None, &json!({"model": "haiku", "messages": [user("no tools here")]}));
     assert_eq!(plain.status, 200);
     let records = gateway.wait_records(2);
@@ -761,7 +762,7 @@ fn usage_is_reported_and_effort_reaches_the_cli() {
             args.windows(2).find(|w| w[0] == "--effort").map(|w| w[1].to_string()).unwrap_or_default()
         })
         .collect();
-    assert!(efforts.contains(&"xhigh".to_string()) && efforts.contains(&"low".to_string()), "{efforts:?}");
+    assert!(efforts.contains(&"xhigh".to_string()) && efforts.contains(&"medium".to_string()), "{efforts:?}");
     let bad = gateway.chat(None, &json!({"messages": [user("x")], "reasoning_effort": "--model"}));
     assert_eq!(bad.status, 400);
     gateway.assert_no_cli_left();
@@ -2252,7 +2253,7 @@ fn routes_methods_and_ids_as_clients_expect() {
     let cors = request_with(gateway.addr, "GET", "/v1/models", &headers, None);
     assert_eq!(
         header(&cors, "access-control-expose-headers"),
-        Some("request-id, x-request-id, retry-after, x-should-retry")
+        Some("request-id, x-request-id, retry-after, x-should-retry, x-effort-used")
     );
     // Requests of the wrong shape name their route; the legacy function fields are refused.
     let shape = gateway.request("POST", "/v1/messages", Some(KEY), Some(r#"{"model": "haiku", "messages": 3}"#));
@@ -2894,9 +2895,124 @@ fn thinking_of_a_run(gateway: &Gateway, route: &str, extra: Value) -> Value {
     }
 }
 
-/// `--thinking request` (the default): the Claude CLI gets `MAX_THINKING_TOKENS=0` unless the
-/// request asks for thinking, on every route; `--thinking always` never sets it; the switch
-/// can be changed while the gateway runs.
+#[test]
+fn effort_is_resolved_before_the_cli_and_echoed_on_each_route() {
+    let gateway = Gateway::start(
+        plain_script(),
+        &["--model", "claude-opus-4-5", "--model", "future-model", "--model", "claude-opus-5-5", "--effort", "low"],
+        None,
+    );
+    let list = gateway.request("GET", "/v1/models", None, None).json();
+    for (id, default, levels, thinking) in [
+        ("claude-opus-4-5", json!("high"), json!(["low", "medium", "high"]), true),
+        ("claude-opus-5-5", json!("medium"), json!(["low", "medium", "high", "xhigh", "max"]), true),
+        ("future-model", Value::Null, json!([]), false),
+    ] {
+        let item = gateway.request("GET", &format!("/v1/models/{id}"), None, None).json();
+        assert!(list["data"].as_array().unwrap().contains(&item));
+        assert_eq!(item.get("default_effort"), Some(&default));
+        assert_eq!(item["efforts"], levels);
+        assert_eq!(item["thinking"], thinking);
+        assert_eq!(item["gateway_provider"], "Claude");
+        assert_eq!(item["capabilities"]["image_input"]["supported"], true);
+    }
+    let mut n = 0;
+    for route in ["messages", "chat", "responses"] {
+        for stream in [false, true] {
+            for (id, asked, used) in [
+                ("claude-opus-4-5", None, "high"),
+                ("claude-opus-5-5", None, "medium"),
+                ("claude-opus-4-5", Some("low"), "low"),
+                ("claude-opus-4-5", Some("max"), "high"),
+                ("claude-opus-4-5", Some("none"), "none"),
+                ("future-model", None, "default"),
+            ] {
+                let marker = format!("Say hello #{n}.");
+                let (path, mut body) = thinking_request(route, &marker, &json!({"model":id,"stream":stream}));
+                if let Some(word) = asked {
+                    match route {
+                        "messages" if word == "none" => body["thinking"] = json!({"type":"disabled"}),
+                        "messages" => body["output_config"] = json!({"effort":word}),
+                        "chat" => body["reasoning_effort"] = json!(word),
+                        _ => body["reasoning"] = json!({"effort":word}),
+                    }
+                }
+                let r = gateway.request("POST", path, None, Some(&body.to_string()));
+                assert_eq!(r.status, 200, "{}", r.body);
+                assert_eq!(header(&r, "x-effort-used"), Some(used), "{body}");
+                n += 1;
+                let runs = gateway.wait_records(n);
+                let run = runs.iter().find(|r| r["prompt"].as_str().is_some_and(|s| s.contains(&marker))).unwrap();
+                let arg =
+                    run["args"].as_array().unwrap().windows(2).find(|w| w[0] == "--effort").and_then(|w| w[1].as_str());
+                assert_eq!(arg, (!matches!(used, "none" | "default")).then_some(used), "{body}");
+                assert_eq!(run["max_thinking_tokens"].as_str(), (used == "none").then_some("0"), "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn effort_uses_the_routed_provider_and_only_logs_validated_mapping_fields() {
+    let mut args = codex_args().to_vec();
+    args.extend(agy_args());
+    args.extend([
+        "--model",
+        "claude-opus-5-6",
+        "--codex-model",
+        "gpt-6.2-sol",
+        "--agy-model",
+        "claude-opus-5-5",
+        "--agy-model",
+        "gemini-4-neon-high",
+    ]);
+    let gateway = Gateway::start(plain_script(), &args, None);
+    let get = |id: &str| gateway.request("GET", &format!("/v1/models/{id}"), None, None).json();
+    assert_eq!(get("gpt-6.2-sol")["default_effort"], "low");
+    assert_eq!(get("claude-opus-5-6")["default_effort"], "medium");
+    assert_eq!(get("gpt-6.2-sol")["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(get("gemini-4-neon-high")["default_effort"], "high");
+    assert_eq!(get("claude-opus-5-5")["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(get("claude-opus-5-5")["gateway_provider"], "Antigravity");
+    assert_eq!(get("claude-opus-5-5")["capabilities"]["image_input"]["supported"], false);
+    for id in ["gpt-6.2-sol", "claude-opus-5-6"] {
+        let r = gateway.chat(None, &json!({"model":id,"reasoning_effort":"none","messages":[user("Say hello")]}));
+        assert_eq!(r.status, 400);
+        assert_eq!(header(&r, "x-effort-used"), None);
+    }
+    for (n, (id, asked, used)) in [
+        ("gpt-6.2-sol", None, "low"),
+        ("gpt-6.2-sol", Some("max"), "high"),
+        ("claude-opus-5-5", Some("xhigh"), "high"),
+        ("gemini-4-neon", Some("max"), "xhigh"),
+        ("gemini-4-neon", None, "default"),
+        ("gemini-4-neon", Some("none"), "none"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = format!("Say hello #{n}.");
+        let r = gateway.chat(None, &json!({"model":id,"reasoning_effort":asked,"messages":[user(&marker)]}));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(header(&r, "x-effort-used"), Some(used));
+        let rows = gateway.wait_records(n + 1);
+        let run = rows.iter().find(|r| r["prompt"].as_str().is_some_and(|s| s.contains(&marker))).unwrap();
+        let args = run["args"].as_array().unwrap();
+        if id.starts_with("gpt") {
+            assert!(args.contains(&json!(format!("model_reasoning_effort=\"{used}\""))));
+        } else {
+            assert_eq!(
+                args.windows(2).find(|w| w[0] == "--effort").and_then(|w| w[1].as_str()),
+                (used != "default").then_some(used)
+            );
+        }
+    }
+    let log = gateway.log();
+    assert!(log.contains("debug effort model=claude-opus-5-5 asked=xhigh used=high"), "{log}");
+    assert!(!log.contains("Say hello"));
+}
+
+/// Missing and low effort leave Claude thinking available; only explicit off disables it.
 #[test]
 fn thinking_follows_the_request_on_every_route() {
     let scenarios = script(json!([{"when": "Think", "steps": [{"text": "ok"}]}]));
@@ -2905,16 +3021,17 @@ fn thinking_follows_the_request_on_every_route() {
     let gateway = Gateway::start(scenarios.clone(), &["--state-dir", state.to_str().unwrap()], None);
     let run = |route: &str, extra: Value| thinking_of_a_run(&gateway, route, extra);
 
-    // A request that says nothing about thinking or effort: off, on each route.
+    // A request that says nothing about thinking or effort leaves the CLI enabled.
     for route in ["chat", "messages", "responses", "completions"] {
-        assert_eq!(run(route, json!({})), off, "{route}");
+        assert_eq!(run(route, json!({})), unset, "{route}");
     }
-    // An effort above the lowest asks for thinking; the lowest (and OpenAI's words below it) does not.
-    for (level, expected) in [("none", &off), ("minimal", &off), ("low", &off), ("medium", &unset), ("max", &unset)] {
+    for (level, expected) in
+        [("none", &off), ("off", &off), ("minimal", &unset), ("low", &unset), ("medium", &unset), ("max", &unset)]
+    {
         assert_eq!(&run("chat", json!({"reasoning_effort": level})), expected, "chat {level}");
         assert_eq!(&run("responses", json!({"reasoning": {"effort": level}})), expected, "responses {level}");
     }
-    for (level, expected) in [("low", &off), ("medium", &unset), ("high", &unset), ("xhigh", &unset)] {
+    for (level, expected) in [("low", &unset), ("medium", &unset), ("high", &unset), ("xhigh", &unset)] {
         assert_eq!(&run("messages", json!({"output_config": {"effort": level}})), expected, "messages {level}");
     }
     // The Messages API's `thinking`: enabled (its budget is passed on) and adaptive ask, disabled
@@ -2929,14 +3046,14 @@ fn thinking_follows_the_request_on_every_route() {
     assert_eq!(thinking(json!({"type": "disabled"})), off);
     assert_eq!(thinking(json!({"type": "something-new"})), unset);
     assert_eq!(thinking(json!("yes")), unset);
-    assert_eq!(thinking(Value::Null), off);
+    assert_eq!(thinking(Value::Null), unset);
     let both = |kind: &str, level: &str| {
         run("messages", json!({"thinking": {"type": kind}, "output_config": {"effort": level}}))
     };
     assert_eq!(both("disabled", "max"), off);
     assert_eq!(both("adaptive", "low"), unset);
     // The OpenAI routes have no such field: one sent there says nothing.
-    assert_eq!(run("chat", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}})), off);
+    assert_eq!(run("chat", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}})), unset);
 
     // Changed while the gateway runs: the next run follows it.
     let admin = model_gateway::admin::Client::new(&state).unwrap();
@@ -2948,29 +3065,30 @@ fn thinking_follows_the_request_on_every_route() {
     assert_eq!(run("chat", json!({})), unset);
     assert!(admin.call(json!({"cmd": "set", "name": "thinking", "value": "never"})).is_err());
     admin.call(json!({"cmd": "set", "name": "thinking", "value": "request"})).unwrap();
-    assert_eq!(run("chat", json!({})), off);
+    assert_eq!(run("chat", json!({})), unset);
     gateway.assert_no_cli_left();
     gateway.stop();
 
-    // The gateway's own --effort, whatever its level, asks for thinking where the request names no
-    // effort; a request's own low effort and a disabled `thinking` still switch it off.
+    // Legacy --effort cannot disable model thinking.
     let with_effort = Gateway::start(scenarios.clone(), &["--effort", "low"], None);
     for route in ["chat", "messages", "responses", "completions"] {
         assert_eq!(thinking_of_a_run(&with_effort, route, json!({})), unset, "{route}");
     }
-    assert_eq!(thinking_of_a_run(&with_effort, "chat", json!({"reasoning_effort": "low"})), off);
+    assert_eq!(thinking_of_a_run(&with_effort, "chat", json!({"reasoning_effort": "low"})), unset);
     assert_eq!(thinking_of_a_run(&with_effort, "messages", json!({"thinking": {"type": "disabled"}})), off);
     with_effort.stop();
 
-    // --thinking always: the variable is never set, whatever the request says.
+    // --thinking always ignores budgets but still honors explicit off.
     let always = Gateway::start(scenarios, &["--thinking", "always"], None);
     for route in ["chat", "messages", "responses", "completions"] {
         assert_eq!(thinking_of_a_run(&always, route, json!({})), unset, "{route}");
     }
     assert_eq!(thinking_of_a_run(&always, "chat", json!({"reasoning_effort": "low"})), unset);
-    for value in [json!({"type": "disabled"}), json!({"type": "enabled", "budget_tokens": 2048})] {
-        assert_eq!(thinking_of_a_run(&always, "messages", json!({"thinking": value})), unset);
-    }
+    assert_eq!(thinking_of_a_run(&always, "messages", json!({"thinking":{"type":"disabled"}})), off);
+    assert_eq!(
+        thinking_of_a_run(&always, "messages", json!({"thinking":{"type":"enabled","budget_tokens":2048}})),
+        unset
+    );
     always.stop();
     let (code, said) = start_fails(&["--thinking", "never"], None);
     assert!(code != Some(0) && said.contains("--thinking is request or always"), "{said}");

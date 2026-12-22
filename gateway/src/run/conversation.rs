@@ -1,5 +1,5 @@
-//! An opt-in stream-json process. Store digests of the normalized conversation,
-//! never a second copy of the full conversation in an idle run.
+//! Store digests of the normalized conversation, never a second copy of the
+//! full conversation in an idle run.
 use super::*;
 use crate::openai::{CallIn, ChatRequest, Message};
 use sha2::{Digest, Sha256};
@@ -15,9 +15,65 @@ fn history(messages: &[Message]) -> Option<Hash> {
     messages.iter().try_fold([0; 32], append)
 }
 
+// Chat Completions carries arguments as a JSON string. Clients often reserialize that
+// string, while Messages sends an object. Preserve the order of calls and all actual text.
+fn agy_append(previous: Hash, message: &Message) -> Option<Hash> {
+    if let Message::Assistant { text, calls } = message {
+        if !calls.is_empty() {
+            let mut calls = calls.clone();
+            for call in &mut calls {
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+                    value.sort_all_objects();
+                    call.arguments = value.to_string();
+                }
+            }
+            return append(previous, &Message::Assistant { text: text.clone(), calls });
+        }
+    }
+    append(previous, message)
+}
+
+fn agy_history(messages: &[Message]) -> Option<Hash> {
+    messages.iter().try_fold([0; 32], agy_append)
+}
+
+// Only the tool definitions are a set. Call and message order remain significant.
+fn agy_options(req: &ChatRequest, limits: &Limits) -> Option<Hash> {
+    let mut tools: Vec<_> = req.tools.iter().collect();
+    tools.sort_by_key(|t| &t.name);
+    let settings = (
+        &req.model,
+        &req.effort,
+        req.notes(),
+        limits.client_note,
+        req.parallel_calls,
+        &req.assistant_prefill,
+        &req.stop,
+        req.max_tokens,
+        tools,
+    );
+    Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
+}
+
+/// The leading history was already sent. A following client reminder is carried
+/// with the last tool result; a new system message needs a fresh agent definition.
+fn agy_tool_boundary(messages: &[Message]) -> Option<usize> {
+    let last = messages.iter().rposition(|m| matches!(m, Message::Tool { .. }))?;
+    if messages[last + 1..].iter().any(|m| matches!(m, Message::System(_))) {
+        return None;
+    }
+    Some(messages[..last].iter().rposition(|m| !matches!(m, Message::Tool { .. })).map_or(0, |i| i + 1))
+}
+
+/// Keep a client's AGY session distinct from its Claude process and Codex thread.
+pub(crate) fn agy_session_id(id: Hash) -> Hash {
+    Sha256::new().chain_update(b"agy\0").chain_update(id).finalize().into()
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
-    id: Hash,
+    id: Option<Hash>,
+    agy: bool,
     options: Hash,
     history: Option<Hash>,
     pub(super) idle: bool,
@@ -40,15 +96,34 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
 }
 
 impl Conversation {
-    pub(super) fn new(id: Hash, req: &ChatRequest, limits: &Limits) -> Self {
-        Self { id, options: options(req, limits), history: history(&req.messages), idle: false, reusable: true }
+    pub(super) fn new(id: Option<Hash>, req: &ChatRequest, limits: &Limits, backend: Backend) -> Option<Self> {
+        let agy = backend == Backend::Agy;
+        let (options, history) = if agy {
+            // Even a one-off run needs a digest while waiting for tool results.
+            (agy_options(req, limits)?, agy_history(&req.messages))
+        } else {
+            id?;
+            (options(req, limits), history(&req.messages))
+        };
+        Some(Self { id, agy, options, history, idle: false, reusable: true })
+    }
+
+    pub(super) fn agy_matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
+        let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
+        !user.text().trim().is_empty()
+            && req.assistant_prefill.is_none()
+            && self.reusable
+            && self.history.is_some()
+            && Some(self.options) == agy_options(req, limits)
+            && self.history == agy_history(earlier)
     }
     pub(super) fn assistant(&mut self, text: String, calls: &[OutCall]) {
         let calls = calls
             .iter()
             .map(|c| CallIn { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
             .collect();
-        self.history = self.history.and_then(|h| append(h, &Message::Assistant { text, calls }));
+        let append_message = if self.agy { agy_append } else { append };
+        self.history = self.history.and_then(|h| append_message(h, &Message::Assistant { text, calls }));
     }
 }
 
@@ -57,12 +132,27 @@ impl RunHandle {
         self.conversation.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn session_matches(&self, id: Option<Hash>, meta: &RunMeta) -> bool {
-        self.conversation().as_ref().map(|s| s.id) == id
+        self.conversation().as_ref().and_then(|s| s.id) == id
             && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
+    }
+    pub(crate) fn agy_changed(&self, req: &ChatRequest, limits: &Limits) -> bool {
+        let Some(c) = self.conversation().as_ref().filter(|c| c.agy).cloned() else { return true };
+        let Some(end) = agy_tool_boundary(&req.messages) else { return true };
+        !c.reusable
+            || c.history.is_none()
+            || Some(c.options) != agy_options(req, limits)
+            || c.history != agy_history(&req.messages[..end])
     }
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
+        if c.agy {
+            // The prefix was checked before claiming the parked turn. Include the
+            // original results and any reminders in the next comparison.
+            c.history = agy_tool_boundary(&req.messages)
+                .and_then(|n| req.messages[n..].iter().try_fold(c.history?, agy_append));
+            return;
+        }
         let n = req.messages.iter().rposition(|m| !matches!(m, Message::Tool { .. })).map_or(0, |i| i + 1);
         if n == req.messages.len() || history(&req.messages[..n]) != c.history || options(req, limits) != c.options {
             // Continue the current tool exchange, but an edited history must not
@@ -134,7 +224,7 @@ impl Registry {
                 continue;
             }
             let mut guard = h.conversation();
-            let Some(c) = guard.as_mut().filter(|c| c.id == id) else { continue };
+            let Some(c) = guard.as_mut().filter(|c| c.id == Some(id)) else { continue };
             if h.evicted.load(Ordering::SeqCst) {
                 continue;
             }
@@ -250,8 +340,14 @@ mod tests {
     #[test]
     fn session_tools_require_the_original_route_and_public_scope() {
         let h = super::super::tests::handle("haiku", Some("a"));
-        *h.conversation() =
-            Some(Conversation { id: [1; 32], options: [0; 32], history: None, idle: false, reusable: true });
+        *h.conversation() = Some(Conversation {
+            id: Some([1; 32]),
+            agy: false,
+            options: [0; 32],
+            history: None,
+            idle: false,
+            reusable: true,
+        });
         assert!(h.session_matches(Some([1; 32]), &h.meta));
         assert!(!h.session_matches(Some([1; 32]), &RunMeta { route: "messages", ..h.meta.clone() }));
         assert!(!h.session_matches(Some([1; 32]), &RunMeta { public: true, ..h.meta.clone() }));

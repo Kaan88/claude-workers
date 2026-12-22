@@ -743,6 +743,48 @@ Changed history, missing or compacted state, image inputs, assistant prefills
 and unavailable private storage use a fresh turn. Without the header, the
 gateway retains no Codex thread between requests.
 
+### Keeping an Antigravity conversation between turns
+
+On authenticated `/v1/chat/completions` and `/v1/messages` requests, send
+`model-gateway-session: <id>` on every turn, including tool results. Choose a
+random ID per chat (1–128 ASCII letters, digits, `.`, `_` or `-`) and resend the
+complete history. Read [Google's terms analysis](../../docs/research/antigravity-gateway-terms.md)
+before enabling Antigravity.
+
+After a successful turn, the gateway can start a new `agy --conversation <id>`
+process with just the next user message. The CLI supplies the conversation ID.
+The client header selects a session scoped to the key, route and public or
+private access. The model, effort, system prompt, tools, generation settings
+and complete earlier exchange must match. Edits, retries, missing or expired
+state, or a request without the header start from the supplied messages. If
+AGY reports the conversation missing before accepting any input, the gateway
+retries once with the full history. Each process gets a new workspace, the
+same tool restrictions and fresh MCP credentials when tools are offered.
+
+During a tool exchange the process stays open, even without a session header.
+If the client replaces earlier messages with a summary, the gateway ends the
+waiting process and sends the supplied history and tool results to a fresh one.
+Splitting adjacent text blocks, reordering tool definitions or reformatting
+JSON arguments keeps the waiting process.
+
+AGY writes local conversation databases. The gateway keeps up to `max-runs`
+idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
+They use no idle CLI process or run slot. The provider controls cache hits.
+The gateway checks for expired sessions every two seconds and also retires
+one-off runs, superseded sessions and sessions evicted for capacity or on
+graceful shutdown. It asks `agy conversations clean` to remove only a verified
+database from one of its own runs, after checking the full ID in a dry run.
+If the file changes externally, ownership is uncertain or the gateway crashes,
+the file can remain. The gateway never scans the operator's chat history to
+recover sessions after a restart.
+
+With `agy 1.6.1`, completed agent steps carry usage before a tool call.
+Each response reports its share. The last response subtracts previously
+reported tool steps and user turns from the cumulative CLI total. If the CLI
+omits intermediate counts, Chat Completions marks the tool response
+`usage.provisional: true` and the final `usage.rounds` says how many rounds
+its counts cover.
+
 ### Keeping a Claude process between turns
 
 On authenticated `/v1/messages` and `/v1/chat/completions` requests, send the same
@@ -818,41 +860,13 @@ same way). A conversation of several turns begins with the gateway's own words a
     gets its 503 and the waiting run is left as it is, for its results to continue.
   - When no run waits for the results (it timed out, the gateway restarted), nothing is moved
     either way: the request starts a fresh run as it was sent.
-- **Effort**: `reasoning_effort` (OpenAI) or `output_config.effort` (Anthropic) becomes the CLI's
-  `--effort` (`low`, `medium`, `high`, `xhigh`, `max`; OpenAI's `minimal` and `none` become
-  `low`); `--effort` on the gateway sets it for requests that name none. Other words are refused,
-  so only these reach the CLI's command line. The kweb mail app sends effort with its
-  Anthropic service only. An effort above `low` also asks for thinking (next).
-- **Thinking follows the request** (`--thinking request`, the default; `--thinking always`
-  keeps how it was before). Left alone, the Claude CLI has its model think before every answer,
-  asked or not, which costs output tokens and time before the first word. The CLI reads one
-  variable for it, `MAX_THINKING_TOKENS`: `0` switches thinking off, a number is the thinking
-  budget, and without it the CLI thinks as it does by itself. With `--thinking request` the
-  gateway decides for each run of the Claude CLI, by the first of these that applies:
-  1. The request has the Messages API's `thinking` with `"type": "disabled"`: the run gets
-     `MAX_THINKING_TOKENS=0`. This holds whatever effort the request or the gateway names.
-  2. It has `thinking` with `"type": "enabled"`: the run gets `MAX_THINKING_TOKENS=<budget_tokens>`
-     when `budget_tokens` is a whole number from 1 to 999999999, and otherwise the variable is
-     not set. With `"type": "adaptive"` the variable is not set. A `thinking` of any other form
-     that is not `null` (another type, no type, not an object) is taken as asking: the variable
-     is not set. A `thinking` is never a reason to refuse a request.
-  3. The request names an effort (`output_config.effort` on the Messages route,
-     `reasoning_effort` on the chat route, `reasoning.effort` on the Responses route): for
-     `medium`, `high`, `xhigh` and `max` the variable is not set; for `low`, and for OpenAI's
-     `minimal` and `none`, which are read as `low`, the run gets `MAX_THINKING_TOKENS=0`.
-  4. The request names no effort and the gateway was started with `--effort`, whatever its level
-     (`low` too): the variable is not set.
-  5. Anything else, so a request that says nothing about thinking or effort to a gateway without
-     `--effort`: the run gets `MAX_THINKING_TOKENS=0`.
-
-  "Not set" is exactly how it was before, the CLI's own thinking included, so whatever the
-  gateway cannot tell falls on that side. `thinking` is read on the Messages route only; on the
-  OpenAI routes, which have no such field, it says nothing (rules 3 to 5 decide), and the
-  legacy completions route has no effort either (rules 4 and 5). The decision is made when a
-  run starts and holds for the whole run, its tool rounds included. With `--thinking always`
-  the variable is never set. `thinking` is a live limit: `request` or `always`, for the runs
-  that start after the change. **Codex runs are not touched**: Codex has its own effort
-  setting (see "Models served by the Codex CLI"), and no Codex run gets the variable.
+- **[Effort](../README.md#effort)**: omit the field for the model's default. Read
+  `default_effort`, `efforts` and `thinking` in the model catalog and `x-effort-used` on
+  answers. Mapping logs include only the registered model ID and the requested and used levels.
+- **Claude thinking**: only an explicit off instruction sets `MAX_THINKING_TOKENS=0`.
+  In `--thinking request` mode, `thinking.type: enabled` with a `budget_tokens` integer from
+  1 to 999999999 sets that budget. `--thinking always` ignores budgets. Otherwise Claude
+  chooses how much to think. Neither Codex nor AGY receives this variable.
 
   What the variable does is the CLI's, and it differs by model. Read from CLI 2.1.333 and
   measured with it, one question (three small puzzles) per run:
@@ -868,9 +882,6 @@ same way). A conversation of several turns begins with the gateway's own words a
     changes nothing, and neither does anything else the gateway could give the CLI; a low
     effort is what is left to the client. A model with adaptive thinking also takes no budget:
     a number only says that thinking is on.
-  - Read from the CLI and not run: on a model that ties its highest efforts to thinking (Opus 5
-    in that list), a run with thinking off and an effort above `high` ends with the CLI's
-    error, which is what a request with `thinking` disabled and such an effort gets.
 - **Stop**: a client stops a streaming answer by closing the connection; the run ends at once and
   its process is killed (a whole, non-streamed request is treated the same). A client stops
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
@@ -1118,9 +1129,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   - Accepted and not used: `temperature`, `top_p`, `top_k`, `metadata`, `service_tier`,
     `context_management`, `container`, earlier `thinking` and `redacted_thinking` blocks, a
     tool's `cache_control`, `defer_loading`, `strict`, `eager_input_streaming` and
-    `input_examples`. `output_config.effort` is used, and so is `thinking`: it decides whether
-    the model thinks, and an `enabled` one's `budget_tokens` is passed on (see "Thinking follows
-    the request" above for the exact rule).
+    `input_examples`. See [Effort](../README.md#effort) for `output_config.effort` and `thinking`.
   - **Structured outputs**: `output_config.format` (or `output_format`, its name as a beta)
     with `{"type": "json_schema", "schema": {...}}` works as OpenAI's `response_format` does
     (above): the model is asked for one JSON object that matches the schema, a code fence
@@ -1132,20 +1141,7 @@ same way). A conversation of several turns begins with the gateway's own words a
     useful only to the service that made it, while the next request goes through the gateway
     again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
     stream has no `thinking_delta` or `signature_delta` events.
-  - **Whether the model thinks follows the request** (see "Thinking follows the request"
-    above), as far as the CLI lets it. With the service a request without `thinking` (or
-    without a reasoning effort) gets an answer without thinking; the CLI by itself thinks all
-    the same, out of sight, which costs output tokens (counted, see Usage) and time before the
-    first word. Measured with CLI 2.1.333 and `claude-haiku-4-5` before the gateway set
-    anything, a one-sentence answer to a one-line question, streamed: 254 thinking tokens and
-    2.9 s to the first text on the Messages route, 1778 and 9.6 s on the chat route (the same
-    question twice; the amount varies), and 3146 tokens and 27 s for a five-word session title
-    that OpenCode asked for with `reasoning_effort: "low"`. The CLI itself, given
-    `MAX_THINKING_TOKENS=0` in its environment, answered the same kind of question without a
-    thinking block in 8 output tokens instead of 267 and 1.0 s to the first token instead of
-    2.2 s. The gateway now sets it for every run whose request does not ask for thinking; with
-    `--thinking always` it does not. On a model the CLI will not switch thinking off for (see
-    above) the numbers stay as they were.
+  - **Thinking** can consume output tokens and delay the first text even at low effort.
   - **Streaming is coarser than the service's.** The CLI passes text on in pieces of some 30
     characters (four pieces for a sentence of 132 characters, where the service sends a token
     or two at a time), and a tool call's arguments arrive whole, when the model's turn has
@@ -1225,7 +1221,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   --standalone --format json`, a provider of `@ai-sdk/openai-compatible`) and
   `claude-haiku-4-5`: three tool calls in one turn, a second tool round and the summary, in one
   run. OpenCode asks for a session title beside the first turn, in a run of its own, which was
-  still thinking when `opencode run` ended (see "Whether the model thinks").
+  still thinking when `opencode run` ended.
 - **Usage** is the service's own count, as the CLI passes it on, in each protocol's fields:
   - Messages: `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`,
     `output_tokens`, and, in a whole answer and in `message_start`, `cache_creation`
@@ -1270,6 +1266,12 @@ approve `claude:claude-opus-5-5` to use that exact version through Claude.
 Send the complete qualified ID in requests and key allowlists. The Gateway
 removes the prefix only when invoking the provider. Existing permissions for
 the original ID do not grant access to the new route.
+
+Both model list and detail responses include `gateway_provider` (Claude,
+Codex or Antigravity) and `capabilities.image_input.supported`. Use these
+fields to label routes and check image input before sending. Antigravity's
+stream input is text-only, including for Claude IDs served by Antigravity.
+
 Back up `approved-models.json` before approving qualified routes. A Gateway
 at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
 file if rolling back to that version.
@@ -1304,11 +1306,11 @@ temporary directory, the conversation on standard input (a conversation of sever
 fenced as for Claude), the tool endpoint on loopback with the run's secret, the parking of a
 turn's tool calls and its continuation in the same process, `--followup-timeout`,
 `--run-timeout`, `--max-calls`, `--max-rounds`, stop sequences and the limit on the answer's
-visible text, the effort (`low` to `max`, given as `-c model_reasoning_effort="<level>"`), and
+visible text, the effort (from the Codex catalog, given as `-c model_reasoning_effort="<level>"`), and
 the client note. What differs:
 
-- **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`, and a
-  request's `thinking` says nothing to it: how much a Codex model reasons is its effort alone.
+- **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`.
+  Explicit off requests `none` effort where the Codex catalog supports it.
 
 - **The system prompt** goes into a private file of the run's directory and is named to Codex
   with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
@@ -1447,9 +1449,8 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
   error text is never passed on.
-- **Conversation files.** `agy 1.5.30` has no `--no-session-persistence` / `--ephemeral` flag, so
-  headless runs still record a conversation under `~/.gemini/antigravity-cli/`; prune periodically
-  with `agy conversations clean` if desired.
+- **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.
+  See [retention, cleanup and usage with AGY 1.6.1](#keeping-an-antigravity-conversation-between-turns).
 - **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no
   `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`.
 
@@ -1899,7 +1900,7 @@ Options (see `model-gateway --help`): `--host`, `--port`, `--mcp-port`, `--allow
 `--max-runs`, `--max-body`, `--max-messages`, `--max-tools`, `--max-schema`, `--max-system`,
 `--max-calls`, `--max-rounds`, `--max-images`, `--max-image-bytes`, `--output-tokens`,
 `--ignore-max-tokens-from`, `--client-note <on|off>`, `--thinking <request|always>`,
-`--followup-timeout`, `--session-idle-timeout`, `--codex-session-idle-timeout`,
+`--followup-timeout`, `--session-idle-timeout`, `--codex-session-idle-timeout`, `--agy-session-idle-timeout`,
 `--run-timeout`, `--auth-failures`,
 `--lockout`, `--heartbeat`, `--version`.
 
@@ -2324,7 +2325,7 @@ Limits that can change while the gateway runs apply to new runs:
   `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
-- `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `run-timeout`, `heartbeat`;
+- `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `agy-session-idle-timeout`, `run-timeout`, `heartbeat`;
 - `client-note` (`on` or `off`);
 - `thinking` (`request` or `always`).
 

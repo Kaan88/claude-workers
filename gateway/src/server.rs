@@ -276,7 +276,7 @@ fn not_allowed(protocol: Protocol, route: Route) -> Response<Body> {
 }
 
 /// The headers a browser may read from an answer, besides the plain ones.
-const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry";
+const EXPOSED: &str = "request-id, x-request-id, retry-after, x-should-retry, x-effort-used";
 
 /// The `Access-Control-Allow-Origin` value for a request's origin: the origin itself when it is
 /// listed, `*` when `*` is listed; none otherwise (an unlisted origin is never reflected).
@@ -630,7 +630,7 @@ async fn authorized(
             // Anthropic's Models API gives 20 a page unless asked; OpenAI's has no pages.
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             let routing = state.routing();
-            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, &routing.model_limits) {
+            match openai::catalog_page(&routing.models, req.uri().query(), default_limit, Some(&routing)) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -641,7 +641,7 @@ async fn authorized(
             let id = openai::percent_decode(raw).unwrap_or_default();
             let routing = state.routing();
             match routing.models.iter().find(|m| **m == id) {
-                Some(model) => http::json(200, openai::catalog_model(model, routing.model_limits.get(model))),
+                Some(model) => http::json(200, openai::catalog_model(model, Some(&routing))),
                 None => refuse(protocol, Refusal::NotFound),
             }
         }
@@ -839,8 +839,14 @@ async fn run_request(
 /// it either: a CLI process keeps the tools it began with, and each request says anew which
 /// tools the model may call (Claude Code adds the tools its tool search found; a client may take
 /// them all away for a last answer). The waiting run is ended and the request starts a fresh
-/// run with its own tools.
-fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -> (Vec<openai::ToolOut>, bool) {
+/// run with its own tools. AGY also needs the original conversation: a client may have
+/// replaced the history with a summary while the process was waiting.
+fn results_of(
+    state: &State,
+    chat: &openai::ChatRequest,
+    key: Option<&Secret>,
+    agy_limits: Option<&crate::config::Limits>,
+) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
     let plain = chat.trailing_results();
     let waiting = |results: &[openai::ToolOut]| -> Vec<Arc<run::RunHandle>> {
         results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect()
@@ -848,22 +854,33 @@ fn results_of(state: &State, chat: &openai::ChatRequest, key: Option<&Secret>) -
     // A gateway that is draining or shutting down starts no fresh run: the request would be
     // refused, so a waiting run is not ended for it (its results alone can still continue it).
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
-    let other_tools = |runs: &[Arc<run::RunHandle>]| runs.iter().any(|run| run.tools != chat.tools);
+    let changed = |runs: &[Arc<run::RunHandle>]| {
+        let Some(limits) = agy_limits else {
+            return Ok(fresh_allowed && runs.iter().any(|run| run.tools != chat.tools));
+        };
+        // All call IDs must belong to one run (checked by continuation); digest the
+        // request once even if the client returned many parallel tool results.
+        let changed = runs.first().is_some_and(|h| h.agy_changed(chat, limits));
+        if changed && !fresh_allowed {
+            return Err(Refusal::Draining);
+        }
+        Ok(changed)
+    };
     if !plain.is_empty() {
-        let ended = fresh_allowed && other_tools(&waiting(&plain)) && run::abandon(&state.registry, &plain, key);
-        return (plain, ended);
+        let ended = changed(&waiting(&plain))? && run::abandon(&state.registry, &plain, key);
+        return Ok((plain, ended));
     }
-    match chat.after_results() {
+    Ok(match chat.after_results() {
         Some(openai::AfterResults::Reminders(with)) => match waiting(&with) {
             runs if runs.is_empty() => (plain, false),
-            runs if fresh_allowed && other_tools(&runs) => (plain, run::abandon(&state.registry, &with, key)),
+            runs if changed(&runs)? => (plain, run::abandon(&state.registry, &with, key)),
             _ => (with, false),
         },
         Some(openai::AfterResults::UserTurn(results)) if fresh_allowed && !waiting(&results).is_empty() => {
             (plain, run::abandon(&state.registry, &results, key))
         }
         _ => (plain, false),
-    }
+    })
 }
 
 async fn answer(
@@ -907,7 +924,7 @@ async fn answer(
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
     let mut image_reply = None;
-    let chat = if let Route::Images(operation) = route {
+    let mut chat = if let Route::Images(operation) = route {
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
         let parsing = request.clone();
@@ -948,11 +965,12 @@ async fn answer(
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
-    let backend = run::Backend::of(&state.routing(), &chat.model);
+    let routing = state.routing();
+    let backend = run::Backend::of(&routing, &chat.model);
     if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
     }
-    if backend == run::Backend::Agy
+    if !backend.supports_image_input()
         && (shape.images > 0
             || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
     {
@@ -978,11 +996,17 @@ async fn answer(
         response.extensions_mut().insert(shape);
         return Ok(response);
     }
+    if matches!(route, Route::Chat | Route::Messages | Route::Responses) {
+        crate::effort::resolve(&routing, &mut chat).map_err(|e| e.on_route(route_name))?;
+    } else if chat.effort.is_none() {
+        chat.effort.clone_from(&routing.effort);
+    }
+    let mut used = crate::effort::used(&chat).to_owned();
     let (sink, events) = mpsc::channel(64);
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = session.filter(|_| backend != run::Backend::Agy);
+    let session = if backend == run::Backend::Agy { session.map(run::agy_session_id) } else { session };
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -994,7 +1018,8 @@ async fn answer(
             }
         }
     }
-    let (results, room_coming) = results_of(state, &chat, key.as_ref());
+    let agy_limits = (backend == run::Backend::Agy).then_some(limits.as_ref());
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), agy_limits)?;
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
             let _start = match (session, key.as_ref()) {
@@ -1033,6 +1058,8 @@ async fn answer(
             }
         }
         Continuation::Continue(handle, results) => {
+            // A parked process keeps the effort it was launched with.
+            used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
             if !run::resume(&handle, results, sink).await {
                 return Err(Refusal::RunEnded);
@@ -1079,7 +1106,8 @@ async fn answer(
     } else {
         whole(writer, events, json, (protocol, ended), meter).await
     };
-    if run::Backend::of(&state.routing(), &chat.model) == run::Backend::Claude {
+    response.headers_mut().insert("x-effort-used", HeaderValue::from_str(&used).map_err(|_| Refusal::Internal)?);
+    if backend == run::Backend::Claude {
         if let Ok(v) = HeaderValue::from_str(account_name.unwrap_or("default")) {
             response.headers_mut().insert("model-gateway-account", v);
         }
@@ -1762,6 +1790,8 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     ));
     tokio::spawn(housekeeping(state.clone(), usage_path.clone(), stop_rx.clone()));
+    let (stop_agy, agy_done) = tokio::sync::oneshot::channel();
+    let mut agy_cleanup = tokio::spawn(run::agy_session::maintenance(state.clone(), agy_done));
 
     let s = state.clone();
     let api = tokio::spawn(http::serve(
@@ -1800,6 +1830,11 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     })
     .await;
     state.registry.expire_saved(true).await;
+    let _ = stop_agy.send(());
+    if tokio::time::timeout(Duration::from_secs(10), &mut agy_cleanup).await.is_err() {
+        agy_cleanup.abort();
+        log::line(format_args!("Antigravity cleanup timed out at shutdown; some gateway conversations may remain"));
+    }
     save_usage(&state, &usage_path);
     crate::admin::remove(&state.config.state_dir);
     log::line(format_args!("stopped"));
