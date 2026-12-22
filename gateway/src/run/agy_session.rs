@@ -165,6 +165,33 @@ pub(super) struct Store {
 }
 
 impl Registry {
+    /// Whether a fresh AGY run is certain to be refused as too long: asked before a waiting run
+    /// is ended for it.
+    pub(crate) fn agy_too_long(
+        &self,
+        req: &ChatRequest,
+        limits: &Limits,
+        session: Option<Hash>,
+        key: Option<&Secret>,
+        meta: &RunMeta,
+    ) -> bool {
+        let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
+        // Any nonce of the length `start` uses.
+        if !over(req.prompt(&"0".repeat(16)).1.text()) {
+            return false;
+        }
+        let Some(openai::Message::User(user)) = req.messages.last() else { return true };
+        if over(user.clone().not_a_command().text()) {
+            return true;
+        }
+        // A kept conversation takes the new message alone.
+        let Some(scope) = session.zip(key).map(|(id, key)| Self::scope(id, key, None, meta)) else { return true };
+        let now = Instant::now();
+        let kept =
+            self.inner().agy.saved.iter().find(|s| s.scope == scope && s.expires > now).map(|s| s.conversation.clone());
+        !kept.is_some_and(|c| c.agy_matches(req, limits))
+    }
+
     pub(super) async fn claim_agy(&self, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<(String, Usage)> {
         let saved = {
             let mut inner = self.inner();
@@ -273,6 +300,10 @@ impl Actor {
         ) {
             conversation.assistant(std::mem::take(&mut self.answer), &[]);
             let expires = Instant::now() + self.limits.agy_idle_timeout;
+            // `claim_agy` finds one conversation of a scope: only the newest may be there.
+            if let Some(old) = store.saved.iter().position(|s| s.scope == scope).and_then(|i| store.saved.remove(i)) {
+                store.retired.push_back(old.owned);
+            }
             store.saved.push_back(Saved { scope, total, conversation, owned, expires });
             while store.saved.len() > self.limits.max_runs {
                 if let Some(old) = store.saved.pop_front() {

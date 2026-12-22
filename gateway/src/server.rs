@@ -855,6 +855,7 @@ fn results_of(
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
+    fits: impl Fn() -> Result<(), Refusal>,
 ) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
@@ -895,6 +896,7 @@ fn results_of(
     };
     let Some(why) = restart else { return Ok((results, false)) };
     if !fresh_allowed {
+    fits()?;
         return Err(Refusal::Draining);
     }
     let ended = run::abandon(&state.registry, &results, key);
@@ -1048,7 +1050,17 @@ async fn answer(
         _ => None,
     };
     let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits)?;
+    // Asked before a waiting run is ended for a request that cannot start.
+    let fits = || {
+        let too_long =
+            backend == run::Backend::Agy && state.registry.agy_too_long(&chat, &limits, session, key.as_ref(), &meta);
+        (!too_long).then_some(()).ok_or(Refusal::AgyInputTooLong)
+    };
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, fits)?;
+            // Checked already when a run was ended for this request.
+            if !room_coming {
+                fits()?;
+            }
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
