@@ -321,7 +321,7 @@ fn a_run_cannot_leave_between_its_end_and_its_successor() {
                 gone(&state, &run, own);
             });
             while !there.load(Ordering::SeqCst) {
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
             let inherited = end_for_a_request(&state, &run);
             assert!(inherited.place.is_some() && inherited.slot.is_some(), "round {round}");
@@ -351,7 +351,7 @@ fn a_session_is_not_busy_with_a_run_that_has_left() {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !there.load(Ordering::SeqCst) {
-                    std::hint::spin_loop();
+                    std::thread::yield_now();
                 }
                 drop(end_for_a_request(&state, &run));
                 gone(&state, &run, own);

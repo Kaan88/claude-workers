@@ -271,25 +271,41 @@ fn no_other_request_takes_the_place_a_successor_was_given() {
     let restarts = || g.log().matches("run restart: model changed").count();
     let start = Instant::now();
     let mut ended_for_it = 0;
-    // The successor is not the first of them each time; on a slow machine it takes longer until it
-    // was once. The run at work gives up after 60 s.
+    // The others come at the same moment as the successor, or later by a head start that differs
+    // from round to round, to meet each moment of the change. The head start grows until the
+    // successor was the first of them once, however busy the machine is. The run at work gives up
+    // after 60 s.
     let long_enough = |ended| start.elapsed() >= Duration::from_secs(if ended == 0 { 45 } else { 12 });
-    while ended_for_it < 25 && !long_enough(ended_for_it) {
+    for round in 0.. {
+        if ended_for_it == 25 || long_enough(ended_for_it) {
+            break;
+        }
+        let head_start = Duration::from_micros([0, 50, 100, 200, 400, 800, 1600, 3200][round % 8]);
+        let head_start = if ended_for_it == 0 { head_start * (1 + round as u32 / 8) } else { head_start };
         let opened = post(&g, &key, SESSION, &ask("lookup"));
         assert_eq!(opened.status, 200, "{}", opened.body);
         let calls = calls_of_whole(&opened.json());
         let mut successor = follow_up(&[user("lookup")], &calls, &[(0, "found")], false);
         successor["model"] = json!("sonnet");
         let before = restarts();
-        // Written while the gateway is stopped, so that it finds them all at the same moment.
+        // Without a head start they are written while the gateway is stopped, so that it finds them
+        // all at the same moment.
         let connect = || std::net::TcpStream::connect(g.addr).unwrap();
         let mut streams: Vec<_> = (0..12).map(|_| connect()).collect();
-        signal("-STOP");
+        if head_start.is_zero() {
+            signal("-STOP");
+        }
         streams[0].write_all(request(SESSION, &successor).as_bytes()).unwrap();
+        let written = Instant::now();
+        while written.elapsed() < head_start {
+            std::hint::spin_loop();
+        }
         for other in &mut streams[1..] {
             other.write_all(request("", &ask("work a while")).as_bytes()).unwrap();
         }
-        signal("-CONT");
+        if head_start.is_zero() {
+            signal("-CONT");
+        }
         // One that has a place keeps it.
         let answer = read(streams.remove(0));
         // Another request may have come first and ended the run for itself, as it may.
