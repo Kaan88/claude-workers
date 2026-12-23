@@ -1052,7 +1052,7 @@ async fn answer(
     };
     let too_long = kept.is_err();
     let named = identity.id.as_deref().zip(key_cap(state, identity));
-    let can_start = || run::can_start(state, named, account, too_long);
+    let can_start = || run::can_start(state, named, account, (public, too_long));
     let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, can_start)?;
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
@@ -1073,8 +1073,7 @@ async fn answer(
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
                     // Replay only when the actor never accepted the new input. It is ending then.
-                    let accepted = run::send_turn(&handle, input, &chat, payer(), sink.clone()).await;
-                    (!accepted).then(|| Some(state.registry.bequeath(&handle, true)))
+                    run::send_turn(&state.registry, &handle, input, &chat, payer(), sink.clone()).await.err().map(Some)
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
@@ -1087,6 +1086,7 @@ async fn answer(
                     account: account.cloned(),
                     session,
                     agy_kept,
+                    operator: false,
                 };
                 drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
                 started = true;
@@ -1171,14 +1171,15 @@ async fn start_run(
 
 /// A named key's own limit, or half the gateway's when it has none (at least one).
 fn key_cap(state: &State, identity: &Identity) -> Option<usize> {
-    identity.id.as_ref()?;
-    Some(identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)))
+    let asked = identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs));
+    Some(state.key_runs(identity.id.as_ref()?, asked))
 }
 
 fn start_refusal(state: &State, chat: &openai::ChatRequest, error: StartError) -> Refusal {
     match error {
         StartError::Busy => Refusal::Busy,
         StartError::Draining => Refusal::Draining,
+        StartError::PublicOff => Refusal::PublicOff,
         StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {

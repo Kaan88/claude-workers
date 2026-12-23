@@ -376,6 +376,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
         Some("drain") => {
             let on = request.get("on").and_then(Value::as_bool).unwrap_or(true);
             state.draining.store(on, Ordering::SeqCst);
+            state.registry.recheck();
             log::line(format_args!("admin: draining {}", if on { "on" } else { "off" }));
             ok(json!({"draining": on}))
         }
@@ -410,6 +411,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             }
             // Only when it is switched off, and only the runs that came in public.
             let cancelled = if !on && cancel { state.registry.cancel_public() } else { 0 };
+            state.registry.recheck();
             log::line(format_args!(
                 "admin: public access switched {}{}",
                 if on { "ON" } else { "OFF" },
@@ -760,13 +762,14 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
         public: false,
         shape: req.shape(),
     };
+    let options = run::StartOptions { operator: true, ..Default::default() };
     // Under a key of its own that nobody has: a run that needs a slot may end a waiting run of
     // its own key to get one, and without a key the self-test would count as every client of a
     // gateway that asks for none and end one of their waiting runs. With no slot free it fails.
     let Ok(own_key) = Secret::random(32) else {
         return json!({"pass": false, "why": "the run could not start (Internal)"});
     };
-    if let Err(e) = run::start(state, &req, Some(own_key), sink, meta, None, run::StartOptions::default()).await {
+    if let Err(e) = run::start(state, &req, Some(own_key), sink, meta, None, options).await {
         return json!({"pass": false, "why": format!("the run could not start ({e:?})")});
     }
     // The self-test is a real run and is counted as one, under the label `admin`.
@@ -782,7 +785,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                     // The run waits for the result; end it.
                     if let Some(call) = calls.first() {
                         if let Some(handle) = state.registry.by_call(&call.id) {
-                            handle.abort();
+                            state.registry.abort(&handle);
                         }
                     }
                     return if named {

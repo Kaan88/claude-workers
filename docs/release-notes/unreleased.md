@@ -4,5 +4,8 @@ Gateway sessions now use the history you send after a compaction, even during a 
 - Send parallel requests with separate session IDs or no session header. A new message without pending results replaces a waiting Claude, Codex or Antigravity run. A session still answering returns a retryable 429 `session_busy`.
 - A Gateway session can change between Antigravity and Claude or Codex while a tool call waits. It no longer gets 409 `tool_results_scope_mismatch` until the waiting run times out.
 - A request sent right after an answer waits for the finished run's slot instead of getting 429. A run that is ended for a request passes its slot and its place in the key's limit directly to that request.
+- A key's limit counts a finished run until its process is gone, so repeated requests can no longer start more processes than the key allows. The next request waits for it.
+- A request that waits for room no longer starts after draining begins or public access is switched off, and it follows a key limit changed meanwhile.
+- Without a session, changing the model to Antigravity during a tool call returns 409, as the opposite change already did.
 - Claude leaves compaction to the client in session mode. Invalid session headers return 400. A 409 distinguishes incorrect results from results for another account, route or session.
 - Update separately hosted Gateway servers to use these changes.

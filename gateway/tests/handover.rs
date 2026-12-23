@@ -14,8 +14,9 @@ const SESSION: &str = "model-gateway-session: one\r\n";
 
 fn scenarios() -> Value {
     json!({"scenarios": [
-        // The process it leaves behind keeps the CLI's output open: the gateway has sent the
-        // whole answer and still waits for that output's end before it ends the run.
+        // The gateway has sent the whole answer and gives the CLI 2 seconds to end by itself.
+        {"when": "slow exit", "steps": [{"text": "answered"}, {"slow_exit": true}]},
+        // The same by a process it leaves behind, which keeps its output open.
         {"when": "leave a child", "steps": [{"spawn_child": true}, {"text": "answered"}]},
         {"when": "work a while", "steps": [{"wait_for_release": true}, {"text": "done"}]},
         // The fresh run of a successor, made from the history.
@@ -41,11 +42,42 @@ fn free(g: &Gateway) -> u64 {
     admin(g, json!({"cmd": "status"}))["slots"]["free"].as_u64().unwrap()
 }
 
+/// Every slot comes back. A run gives its own back last, after its process is gone and its end is
+/// in the log.
+fn all_free(g: &Gateway, slots: u64) {
+    let start = Instant::now();
+    while free(g) != slots {
+        assert!(start.elapsed() < Duration::from_secs(20), "{} of {slots} slots came back: {}", free(g), g.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The child that the CLI which answered `leave a child` left behind.
 #[cfg(unix)]
 fn child_of(g: &Gateway) -> u32 {
     let child = g.records().iter().find_map(|r| r["child_pid"].as_u64()).expect("the child's pid");
     u32::try_from(child).unwrap()
+}
+
+/// How many other CLIs there were when each one started.
+fn beside(g: &Gateway) -> Vec<u64> {
+    g.records().iter().map(|r| r["beside"].as_u64().unwrap()).collect()
+}
+
+/// A request that finds no room and waits. There is nothing to see of that from outside: one
+/// that comes late is refused at the door for the same reason as one that waited.
+fn waits(g: &Gateway, key: &str, body: &Value) -> std::net::TcpStream {
+    let waiting = send(g.addr, "POST", "/v1/chat/completions", Some(key), Some(&body.to_string()), true);
+    std::thread::sleep(Duration::from_millis(400));
+    waiting
+}
+
+fn read(mut stream: std::net::TcpStream) -> Resp {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.read_to_end(&mut raw).unwrap();
+    parse_response(&raw)
 }
 
 /// A directory of the test's, there as long as the gateway that reads it.
@@ -67,21 +99,21 @@ fn with_key(dir: &Path, cap: usize, args: &[&str]) -> (Gateway, String) {
     (g, key.expose().into())
 }
 
+/// At the gateway's limit and at the key's, which has a slot to spare: the process of the run that
+/// answered is gone when the next one starts, however often the client asks again.
 #[test]
 fn a_request_right_after_an_answer_waits_for_the_slot_of_the_run_that_gave_it() {
-    let dir = Dir(unique_dir());
-    let (g, key) = with_key(&dir.0, 1, &["--max-runs", "1"]);
-    for round in 0..2 {
-        let first = post(&g, &key, "", &ask("leave a child"));
-        assert_eq!(first.status, 200, "{round}: {}", first.body);
-        let next = post(&g, &key, "", &ask("hello"));
-        assert_eq!(next.status, 200, "{round}: {}", next.body);
+    for slots in ["1", "2"] {
+        let dir = Dir(unique_dir());
+        let (g, key) = with_key(&dir.0, 1, &["--max-runs", slots]);
+        for round in 0..3 {
+            let answer = post(&g, &key, "", &ask("slow exit"));
+            assert_eq!(answer.status, 200, "{slots} slots, {round}: {}", answer.body);
+        }
+        assert_eq!(beside(&g), [0, 0, 0], "{slots} slots: a run started beside one that was ending");
+        g.assert_no_cli_left();
+        all_free(&g, slots.parse().unwrap());
     }
-    // One slot, one process at a time: all that was left of the first run was gone first.
-    #[cfg(unix)]
-    assert!(!pid_alive(child_of(&g)), "the next run started beside the one that was ending");
-    g.assert_no_cli_left();
-    assert_eq!(free(&g), 1);
 }
 
 #[test]
@@ -89,12 +121,106 @@ fn a_waiting_run_is_not_ended_while_another_is_giving_its_slot_back() {
     let g = Gateway::start(scenarios(), &["--max-runs", "2"], Some(KEY));
     let first = vec![user("lookup")];
     let calls = calls_of_whole(&post(&g, KEY, "", &ask("lookup")).json());
-    assert_eq!(post(&g, KEY, "", &ask("leave a child")).status, 200);
+    assert_eq!(post(&g, KEY, "", &ask("slow exit")).status, 200);
     assert_eq!(post(&g, KEY, "", &ask("hello")).status, 200);
     let answer = post(&g, KEY, "", &follow_up(&first, &calls, &[(0, "found")], false));
     assert_eq!(answer.json()["choices"][0]["message"]["content"], "ok", "{}", answer.body);
     assert_eq!(g.records().len(), 3, "the waiting run was ended: {}", g.log());
+    assert!(beside(&g).iter().all(|n| *n <= 1), "more processes than slots");
     g.assert_no_cli_left();
+}
+
+/// The key's limit is lowered while its request waits for a slot: the new one holds.
+#[test]
+fn a_limit_lowered_while_a_request_waits_holds_for_it() {
+    let dir = Dir(unique_dir());
+    let path = dir.0.join("keys.json");
+    let mut keys = KeyFile::default();
+    let mut key = |label: &str| {
+        let (key, record) = keys.generate(label, KeyOptions { max_runs: Some(2), ..Default::default() }).unwrap();
+        keys.save(&path).unwrap();
+        (key.expose().to_string(), record.id)
+    };
+    let ((phone, id), (tablet, _)) = (key("phone"), key("tablet"));
+    let g = Gateway::start(scenarios(), &["--keys", path.to_str().unwrap(), "--max-runs", "2"], None);
+    let busy = send(g.addr, "POST", "/v1/chat/completions", Some(&phone), Some(&ask("work a while").to_string()), true);
+    g.wait_records(1);
+    assert_eq!(post(&g, &tablet, "", &ask("slow exit")).status, 200);
+    let waiting = waits(&g, &phone, &ask("hello"));
+    let limits =
+        json!({"cmd": "key_set", "name": id, "max_runs": 1, "models": null, "routes": null, "expires": "keep"});
+    assert_eq!(admin(&g, limits)["max_runs"], 1);
+    let refused = read(waiting);
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    assert!(refused.body.contains("this key has as many runs as it may have"), "{}", refused.body);
+    std::fs::write(g.dir.join("release"), "ok").unwrap();
+    assert_eq!(read(busy).status, 200);
+    g.assert_no_cli_left();
+    assert_eq!(g.records().len(), 2);
+    all_free(&g, 2);
+}
+
+/// The gateway starts to drain, or public access is switched off, while a request waits for a
+/// slot or for what comes between the slot and its process (here Codex's own list of models).
+#[test]
+fn a_request_that_waited_does_not_start_after_draining_or_public_off() {
+    let refuse = |g: &Gateway, how: &str| {
+        let command = match how {
+            "draining" => json!({"cmd": "drain", "on": true}),
+            _ => json!({"cmd": "set_public", "on": false, "cancel_public": true}),
+        };
+        admin(g, command);
+    };
+    for how in ["draining", "public_access_off"] {
+        for before_the_slot in [true, false] {
+            let args = [&codex_args()[..], &["--max-runs", "1", "--trusted-proxy", "127.0.0.1"]].concat();
+            let g = Gateway::start(scenarios(), &args, Some(KEY));
+            let refused = if before_the_slot {
+                assert_eq!(post(&g, KEY, "", &ask("slow exit")).status, 200);
+                let waiting = waits(&g, KEY, &ask("hello"));
+                refuse(&g, how);
+                read(waiting)
+            } else {
+                std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
+                let mut body = ask("hello");
+                body["model"] = json!(CODEX_MODEL);
+                let asked = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count();
+                let before = asked();
+                let body = body.to_string();
+                let waiting = send(g.addr, "POST", "/v1/chat/completions", Some(KEY), Some(&body), true);
+                let start = Instant::now();
+                while asked() == before {
+                    assert!(start.elapsed() < Duration::from_secs(20), "{}", g.log());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                refuse(&g, how);
+                std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
+                read(waiting)
+            };
+            assert_eq!(refused.status, 503, "{how}, {before_the_slot}: {}", refused.body);
+            assert_eq!(refused.json()["error"]["code"], how);
+            assert_eq!(refused.head.contains("x-should-retry: true"), how == "draining", "{}", refused.head);
+            g.assert_no_cli_left();
+            assert_eq!(g.records().len(), usize::from(before_the_slot), "{how}: a run started");
+            all_free(&g, 1);
+        }
+    }
+}
+
+/// Its client leaves while the request still waits for the key's place or for a slot.
+#[test]
+fn a_request_that_leaves_while_it_waits_leaves_nothing_behind() {
+    for slots in ["1", "2"] {
+        let dir = Dir(unique_dir());
+        let (g, key) = with_key(&dir.0, 1, &["--max-runs", slots]);
+        assert_eq!(post(&g, &key, "", &ask("slow exit")).status, 200);
+        drop(waits(&g, &key, &ask("gone by now")));
+        let next = post(&g, &key, "", &ask("hello"));
+        assert_eq!(next.status, 200, "{}", next.body);
+        g.assert_no_cli_left();
+        assert_eq!(g.records().len(), 2, "the request that left was answered");
+        all_free(&g, slots.parse().unwrap());
+    }
 }
 
 /// The gateway is told to stop while a run is ending and a request waits for its slot.
@@ -120,7 +246,7 @@ fn a_shutdown_ends_a_run_that_is_ending_and_starts_none() {
 #[cfg(unix)]
 #[test]
 fn no_other_request_takes_the_place_a_successor_was_given() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let dir = Dir(unique_dir());
     let (g, key) = with_key(&dir.0, 2, &["--max-runs", "12"]);
     let busy = send(g.addr, "POST", "/v1/chat/completions", Some(&key), Some(&ask("work a while").to_string()), false);
@@ -143,16 +269,12 @@ fn no_other_request_takes_the_place_a_successor_was_given() {
         )
     };
     let restarts = || g.log().matches("run restart: model changed").count();
-    let read = |mut stream: std::net::TcpStream| {
-        let mut raw = Vec::new();
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        stream.read_to_end(&mut raw).unwrap();
-        parse_response(&raw)
-    };
     let start = Instant::now();
     let mut ended_for_it = 0;
-    // The run at work gives up after 20 s.
-    while ended_for_it < 25 && start.elapsed() < Duration::from_secs(12) {
+    // The successor is not the first of them each time; on a slow machine it takes longer until it
+    // was once. The run at work gives up after 60 s.
+    let long_enough = |ended| start.elapsed() >= Duration::from_secs(if ended == 0 { 45 } else { 12 });
+    while ended_for_it < 25 && !long_enough(ended_for_it) {
         let opened = post(&g, &key, SESSION, &ask("lookup"));
         assert_eq!(opened.status, 200, "{}", opened.body);
         let calls = calls_of_whole(&opened.json());
@@ -178,7 +300,7 @@ fn no_other_request_takes_the_place_a_successor_was_given() {
         }
         // Every other request is answered before the next round, those that run by their end.
         std::thread::scope(|scope| {
-            let others: Vec<_> = streams.into_iter().map(|s| scope.spawn(|| read(s))).collect();
+            let others: Vec<_> = streams.into_iter().map(|s| scope.spawn(move || read(s))).collect();
             let since = Instant::now();
             while runs() != at_work || others.iter().any(|other| !other.is_finished()) {
                 assert!(since.elapsed() < Duration::from_secs(10), "{}", g.log());
@@ -194,7 +316,7 @@ fn no_other_request_takes_the_place_a_successor_was_given() {
     drop(busy);
     assert!(ended_for_it > 0, "no run was ended for its successor");
     g.assert_no_cli_left();
-    assert_eq!(free(&g), 12);
+    all_free(&g, 12);
 }
 
 /// The successor's CLI cannot be started, or its client leaves while it is being started: what
@@ -238,5 +360,5 @@ fn a_successor_that_never_runs_gives_everything_back() {
         assert_eq!(next.status, 200, "{case}: {}", next.body);
     }
     g.assert_no_cli_left();
-    assert_eq!(free(&g), 1);
+    all_free(&g, 1);
 }

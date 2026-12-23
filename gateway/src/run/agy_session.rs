@@ -272,6 +272,14 @@ pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: 
 }
 
 impl Registry {
+    /// Gives up the kept conversation of a session that goes on with another CLI.
+    pub(super) fn retire_agy(&self, scope: Hash) {
+        let store = &mut self.inner().agy;
+        if let Some(saved) = store.take(scope) {
+            store.retired.push_back(saved.owned);
+        }
+    }
+
     async fn expire_agy(&self, state: &State, all: bool) {
         loop {
             let expired = {

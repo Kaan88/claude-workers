@@ -810,6 +810,9 @@ JSON arguments keeps the waiting process. A system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
 same session can replace a run waiting for results, also one of another CLI.
 
+When a session goes on with Claude or Codex, its kept AGY conversation is
+given up and cleaned like an expired one.
+
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
 They use no idle CLI process or run slot. The provider controls cache hits.
@@ -906,7 +909,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   A call it leaves out is answered to the model with "the client sent no result for this call"
   (the kweb mail app, for one, takes at most 8 calls of one turn and answers only those). A
   follow-up mixing live and unknown calls, repeating an ID, or changing the Claude or
-  Codex model without a session is refused (409) and the waiting run is ended.
+  Codex model without a session, also to or from Antigravity, is refused (409)
+  and the waiting run is ended.
   Results whose ids name no waiting run of the request's key (the gateway restarted, the
   run timed out or was ended to make room, or the ids are those of another key's run) start a
   fresh run with the whole conversation, earlier tool calls and results included, put into the
@@ -965,15 +969,29 @@ same way). A conversation of several turns begins with the gateway's own words a
   new request with the same key ends that key's run that has waited longest, and takes its
   place. For global capacity, completed idle sessions of any key are reclaimed first.
   A pending tool exchange can only be displaced by a request from its own key.
-- **A run that is ending**: the answer goes out before the CLI's process is gone, and the run
-  holds its slot until then (normally some milliseconds; a CLI that leaves something running has
-  2 seconds before all of it is killed). A request that finds no slot or no place for its key in
-  that time waits for the ending run, 15 seconds at most, before a waiting run is ended for it or
-  it gets 429. So a client can ask again as soon as it has its answer, and there are never more
-  CLI processes than slots.
+- **A run that is leaving**: a run leaves from the moment its answer is out or somebody ends it: a
+  new request, results that do not fit (409), or the operator with `cancel`, `evict` or the public
+  switch. It keeps its slot and its place among its key's runs until its process is gone (normally
+  some milliseconds; a CLI that leaves something running has 2 seconds before all of it is
+  killed). A request that finds no slot or no place in that time waits for it, before a waiting
+  run is ended for it or it gets 429. So a client can ask again as soon as it has its answer, and
+  there are never more CLI processes than slots.
+  - A request waits 15 seconds at most, for the place and the slot together. In the last 5 of
+    them it ends no waiting run any more, as it might be too late to use that run's room.
+  - The key's limit, draining and the public switch are looked at again after the wait. A request
+    that waited does not start a run after `drain` or `public off`.
+  - Requests that wait for a place of the same key get it in no fixed order. For a slot they wait
+    in the order in which they came to it.
 - **A run ended for a request** hands its slot and its place among its key's runs straight to
   that request; no other request can take them in between. If the request is then refused, fails
   to start or is cancelled, both are free again.
+  - The request starts with whichever slot is there first, that of the ended run or another free
+    one. The one it does not use goes back to all. With another one the ended run's process may
+    still be ending beside the new one: for that moment a key can have one process more than its
+    limit. The gateway never has more than `--max-runs`.
+  - After `max-runs` was lowered, the slot of an ended run first pays for that. Its successor then
+    waits for another slot or gets 429.
+- An answer whose end still waits for a slow client is not over: its run is not ended to make room.
 - **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
   `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
   earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources
@@ -2092,10 +2110,12 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
     results and takes its place (a client stops a chat by never sending the results, so its next
     question must not be refused for that). If the client comes back for the ended run after
     all, its conversation goes on in a fresh run. The place goes from the ended run to the new one
-    directly: a third request at that moment gets 429. While runs from before a lowered `max-runs`
+    directly: a third request at that moment gets 429. The new run may start while the ended one's
+    process is still ending (see "A run ended for a request"). While runs from before a lowered `max-runs`
     still hold more slots than there are now, the request gets 429 instead and the run stays.
-  - A key whose runs are all at work gets 429 (`retry-after: 1`); a run whose answer is out is
-    not at work any more, and its place is waited for. No request ends a run of
+  - A key whose runs are all at work gets 429 (`retry-after: 1`). A run whose answer is out is
+    not at work any more, but it counts until its process is gone: the next request waits for
+    that. No request ends a run of
     another key. The count and the start are one step, so requests at the same moment cannot
     go over the limit together.
   - The keys of `--key-file` have no limit of their own, only the gateway's.
@@ -2173,7 +2193,8 @@ on/off" in the web panel's Access section, `model-gateway public on|off` on the 
   requests started earlier; they finish, or wait for tool results that can no longer come
   through the tunnel until `--followup-timeout` ends them. `public off --cancel` (in the web panel:
   the box beside the switch) ends exactly those runs and no other; they are logged as
-  `cancelled by the operator`. The status marks each run as public or not.
+  `cancelled by the operator`. A public request that still waits for room is refused with the
+  same 503 as a new one, after `--cancel` even when public access is on again by then. The status marks each run as public or not.
 - **It is kept.** The state is in `<state dir>/public.json` (written atomically, mode 600) and
   read at start. No file means on, so nothing changes for a gateway that never used the switch.
   A file that cannot be read or understood means **off**, with one line in the log; `public on`
@@ -2477,7 +2498,8 @@ like this:
 4. `model-gateway limits` shows the values and the config file, and no limit `on the command
    line`. From now on a saved change lasts.
 
-Draining refuses new runs with 503 while follow-ups of running ones go on.
+Draining refuses new runs with 503, also for requests that were waiting for room, while
+follow-ups of running ones go on.
 
 ### A gateway on another machine (`--remote`)
 

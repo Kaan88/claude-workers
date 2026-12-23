@@ -800,9 +800,48 @@ fn a_change_to_or_from_antigravity_replaces_the_waiting_run() {
                     "results and new words" => "new user turn after tool results",
                     _ => "new request without pending results",
                 };
-                assert!(g.log().contains(&format!("run restart: {why}")), "{case}: {}", g.log());
+                assert!(g.wait_log(&format!("run restart: {why}")), "{case}: {}", g.log());
                 finish(&g);
             }
+        }
+    }
+}
+
+/// Without a session a waiting run is known by its calls alone: a model of another CLI does not fit
+/// them, whichever way the change goes.
+#[test]
+fn a_change_to_or_from_antigravity_without_a_session_is_refused_both_ways() {
+    for (from, to) in [("haiku", AGY_MODEL), (AGY_MODEL, "haiku")] {
+        let g = Agy.gateway(&[]);
+        let mut body = Chat.body("original text");
+        body["model"] = json!(from);
+        let answer = Chat.answer(&Chat.post(&g, &body, ""));
+        Chat.round(&mut body, answer);
+        body["model"] = json!(to);
+        refusal(&Chat.post(&g, &body, ""), 409, "tool_results_mismatch");
+        assert_eq!(g.records().len(), 1, "{from} to {to}");
+        finish(&g);
+    }
+}
+
+/// Antigravity's own copy of a conversation is given up when its session goes on in another CLI:
+/// it takes the place of one that can still be used.
+#[test]
+fn a_kept_antigravity_conversation_goes_with_the_change_to_another_cli() {
+    for to in ["haiku", CODEX_MODEL] {
+        let g = Agy.gateway(&codex_args());
+        let mut body = Chat.body("new question");
+        body["model"] = json!(AGY_MODEL);
+        let answer = Chat.answer(&Chat.post(&g, &body, SESSION));
+        let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+        assert!(kept.exists());
+        body["messages"].as_array_mut().unwrap().extend([answer, user("second summary")]);
+        body["model"] = json!(to);
+        assert_eq!(Chat.post(&g, &body, SESSION).status, 200);
+        let start = std::time::Instant::now();
+        while kept.exists() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{to}: the conversation was left behind");
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
 }

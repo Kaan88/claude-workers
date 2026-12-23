@@ -90,6 +90,8 @@ pub enum Refusal {
     CustomTool,
     /// The gateway takes no new runs for now (drain).
     Draining,
+    /// Public access was switched off while the request waited (see `public`).
+    PublicOff,
     /// The key may not use this model, or this route.
     KeyModel,
     KeyAccount,
@@ -117,7 +119,7 @@ impl Refusal {
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 403
             }
-            Refusal::Draining => 503,
+            Refusal::Draining | Refusal::PublicOff => 503,
             Refusal::Internal => 500,
             Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart => 502,
             _ => 400,
@@ -228,6 +230,7 @@ impl Refusal {
             Refusal::NotCompletions => "the request is not a completions request",
             Refusal::CustomTool => "custom (free-form) tools are not supported; use function tools",
             Refusal::Draining => "the gateway is draining and takes no new runs for now; try again later",
+            Refusal::PublicOff => crate::public::OFF_MESSAGE,
             Refusal::KeyModel => "this key may not use this model",
             Refusal::KeyAccount => "this key may not use this account with this model",
             Refusal::KeyRoute => "this key may not use this route",
@@ -251,6 +254,7 @@ impl Refusal {
             Refusal::InvalidSession => "invalid_session",
             Refusal::ToolScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
+            Refusal::PublicOff => "public_access_off",
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 "permission_denied"
             }

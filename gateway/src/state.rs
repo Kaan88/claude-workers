@@ -131,6 +131,16 @@ impl State {
         self.limits_change.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The most runs a named key may have now, by the keys file and the limits as they are, or
+    /// `asked` when the file no longer has the key.
+    pub fn key_runs(&self, id: &str, asked: usize) -> usize {
+        match self.keys.file().keys.iter().find(|k| k.id == id && k.revoked.is_none()) {
+            Some(key) => key.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(self.limits().max_runs)),
+            None => asked,
+        }
+        .max(1)
+    }
+
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
     }
@@ -165,9 +175,33 @@ pub struct Slot {
     state: Arc<State>,
 }
 
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
 impl Slot {
     pub fn new(state: &Arc<State>, permit: OwnedSemaphorePermit) -> Slot {
         Slot { permit: Some(permit), state: state.clone() }
+    }
+
+    /// Hands the slot to a request, or back to all when the request has gone. A slot that is owed
+    /// is taken back here and goes to no one, as when a run ends without a successor.
+    pub fn hand_to(mut self, request: tokio::sync::oneshot::Sender<Slot>) {
+        let state = self.state.clone();
+        // Until the slot has changed hands, as when it is dropped.
+        let mut debt = state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        if *debt > 0 {
+            if let Some(permit) = self.permit.take() {
+                *debt -= 1;
+                permit.forget();
+            }
+            return;
+        }
+        let refused = request.send(self).err();
+        drop(debt);
+        drop(refused);
     }
 }
 

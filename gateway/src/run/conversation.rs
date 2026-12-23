@@ -308,10 +308,11 @@ impl RunHandle {
             && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
     }
     pub(crate) fn tool_change(&self, req: &ChatRequest, limits: &Limits, results: &[ToolOut]) -> Option<Restart> {
+        // None for a run of Claude or Codex without a session: `continuation` judges it.
+        let c = self.conversation().clone()?;
         if self.model != req.model {
             return Some(Restart::Model);
         }
-        let c = self.conversation().clone()?;
         if self.tools != req.tools && (!c.agy || !same_tools(&self.tools, &req.tools)) {
             return Some(Restart::Tools);
         }
@@ -407,8 +408,8 @@ impl Registry {
     ) -> Result<Next, StartError> {
         let runs: Vec<_> = {
             let inner = self.inner();
-            // The answer of a run that is ending is out: the session is not busy with it.
-            inner.runs.values().filter(|h| !inner.ending.contains(&h.run_id)).cloned().collect()
+            // A run that is leaving has answered or was ended: the session is not busy with it.
+            inner.runs.values().filter(|h| !inner.leaving.contains_key(&h.run_id)).cloned().collect()
         };
         for h in runs {
             if !h.key_matches(Some(key))
@@ -420,21 +421,18 @@ impl Registry {
             }
             let mut guard = h.conversation();
             let Some(c) = guard.as_mut().filter(|c| c.id == Some(id)) else { continue };
-            if h.evicted.load(Ordering::SeqCst) {
+            if self.is_over(&h) {
                 continue;
             }
             if !c.idle {
                 // Claim under the same lock as continuation. Once a follow-up has
                 // claimed the results there is no longer a parked turn to evict.
-                if let Some(turn) = h.take_for_eviction(|p| can_start.is_ok() && !p.calls.is_empty()) {
-                    drop(guard);
-                    self.remove_calls(&turn.calls);
-                    let inherited = self.bequeath(&h, true);
-                    h.evict.notify_one();
+                if let Some(inherited) = self.end_waiting(&h, Some(true), |p| can_start.is_ok() && !p.calls.is_empty())
+                {
                     Restart::MissingResults.log();
                     return Ok(Next::New(Some(inherited)));
                 }
-                if h.evicted.load(Ordering::SeqCst) {
+                if self.is_over(&h) {
                     continue;
                 }
                 if h.parked().is_some() {
@@ -443,10 +441,11 @@ impl Registry {
                 return Ok(Next::Busy);
             }
             let mut parked = h.parked();
+            // Under the lock that ends a waiting run.
+            if self.is_over(&h) {
+                continue;
+            }
             if parked.is_none() {
-                if h.evicted.load(Ordering::SeqCst) {
-                    continue;
-                }
                 return Ok(Next::Busy);
             }
             let change = c.next_change(req, limits, &h.tools);
@@ -458,14 +457,12 @@ impl Registry {
                 return Ok(Next::Reuse(h.clone(), input));
             }
             can_start?;
-            *parked = None;
             drop(parked);
+            // Another request may have ended it for its slot since.
+            let Some(inherited) = self.end_waiting(&h, Some(true), |_| true) else { continue };
             if let Some(why) = change {
                 why.log();
             }
-            h.evicted.store(true, Ordering::SeqCst);
-            let inherited = self.bequeath(&h, true);
-            h.evict.notify_one();
             return Ok(Next::New(Some(inherited)));
         }
         Ok(Next::New(None))
@@ -509,10 +506,11 @@ impl Saved {
 }
 
 impl Registry {
+    /// The key's runs and saved threads together stay within its limit. A run that is leaving
+    /// takes no thread's place: its own is free in a moment, or a run counted here has it.
     pub(super) fn trim_saved(&self, key_id: &str, cap: usize) {
         let mut inner = self.inner();
-        let active = inner.runs.values().filter(|r| r.meta.key_id.as_deref() == Some(key_id)).count();
-        let keep = cap.saturating_sub(active);
+        let keep = cap.saturating_sub(inner.staying(key_id));
         let mut removed = Vec::new();
         while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
             let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };
@@ -542,17 +540,24 @@ impl Registry {
     }
 }
 
+/// Hands the next turn to an idle run. When the run is leaving and did not take it, the request
+/// gets what the run has instead, to start one of its own.
 pub(crate) async fn send_turn(
+    registry: &Registry,
     h: &RunHandle,
     input: String,
     req: &ChatRequest,
     payer: Payer,
     sink: mpsc::Sender<Event>,
-) -> bool {
+) -> Result<(), Inherited> {
     let (accepted, rx) = oneshot::channel();
     let sent = Sent::new(req);
-    h.follow_tx.send(FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer }).await.is_ok()
-        && rx.await.is_ok()
+    let turn = FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer };
+    match h.follow_tx.send(turn).await {
+        Ok(()) => rx.await.unwrap_or_else(|_| Err(registry.bequeath(h))),
+        // It was leaving before the turn came.
+        Err(_) => Err(registry.bequeath(h)),
+    }
 }
 
 #[cfg(test)]
