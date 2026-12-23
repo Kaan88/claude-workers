@@ -850,13 +850,17 @@ async fn run_request(
 /// them all away for a last answer). The waiting run is ended and the request starts a fresh
 /// run with its own tools. Sessions and all AGY runs also need the original conversation:
 /// a client may have replaced the history with a summary while the process was waiting.
+///
+/// `other_cli`: whether the request goes from the waiting run to or from Antigravity without a
+/// session. `continuation` refuses that, whatever else the follow-up changes.
 fn results_of(
     state: &State,
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
+    other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
-) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
+) -> Result<(Vec<openai::ToolOut>, Option<run::Inherited>), Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
     if results.is_empty() {
@@ -866,13 +870,13 @@ fn results_of(
                 new_turn = true;
                 with
             }
-            None => return Ok((results, false)),
+            None => return Ok((results, None)),
         };
     }
     let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
     let Some(handle) = waiting.first() else {
         // No live calls: start with the request as supplied, notes and user messages included.
-        return Ok((vec![], false));
+        return Ok((vec![], None));
     };
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
     // Let continuation reject malformed results before a history edit, other
@@ -881,8 +885,9 @@ fn results_of(
     if waiting.len() != results.len()
         || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
         || results.iter().any(|t| !seen.insert(&t.id))
+        || other_cli(handle)
     {
-        return Ok((results, false));
+        return Ok((results, None));
     }
     let restart = if new_turn {
         Some(run::Restart::NewTurn)
@@ -892,10 +897,10 @@ fn results_of(
         // A stateless Claude or Codex client may send just the current tool round.
         (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
-    let Some(why) = restart else { return Ok((results, false)) };
+    let Some(why) = restart else { return Ok((results, None)) };
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
-    if ended {
+    if ended.is_some() {
         why.log();
     }
     Ok((vec![], ended))
@@ -1018,7 +1023,6 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = if backend == run::Backend::Agy { session.map(run::agy_session_id) } else { session };
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -1062,8 +1066,9 @@ async fn answer(
     };
     let too_long = kept.is_err();
     let named = identity.id.as_deref().zip(key_cap(state, identity));
-    let can_start = || run::can_start(state, named, account, too_long);
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, can_start)?;
+    let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
+    let can_start = || run::can_start(state, named, account, (public, too_long));
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
@@ -1077,25 +1082,25 @@ async fn answer(
                     .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
                     .map_err(|e| start_refusal(state, &chat, e))?
             } else {
-                run::Next::New(false)
+                run::Next::New(None)
             };
             let fresh = match next {
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
-                    // Replay only when the actor never accepted the new input.
-                    (!run::send_turn(&handle, input, &chat, payer(), sink.clone()).await).then_some(true)
+                    // Replay only when the actor never accepted the new input. It is ending then.
+                    run::send_turn(&state.registry, &handle, input, &chat, payer(), sink.clone()).await.err().map(Some)
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
             if let Some(replaced) = fresh {
                 let options = run::StartOptions {
                     claude_mode: identity.claude_mode,
-                    room_coming: room_coming || replaced,
-                    image: None,
+                    room_coming: replaced.or(room_coming),
                     response_usage,
                     account: account.cloned(),
                     session,
                     agy_kept,
+                    ..Default::default()
                 };
                 drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
                 started = true;
@@ -1180,14 +1185,15 @@ async fn start_run(
 
 /// A named key's own limit, or half the gateway's when it has none (at least one).
 fn key_cap(state: &State, identity: &Identity) -> Option<usize> {
-    identity.id.as_ref()?;
-    Some(identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)))
+    let asked = identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs));
+    Some(state.key_runs(identity.id.as_ref()?, asked))
 }
 
 fn start_refusal(state: &State, chat: &openai::ChatRequest, error: StartError) -> Refusal {
     match error {
         StartError::Busy => Refusal::Busy,
         StartError::Draining => Refusal::Draining,
+        StartError::PublicOff => Refusal::PublicOff,
         StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
@@ -1916,7 +1922,7 @@ async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut sto
             _ = stop.changed() => return,
         }
         state.registry.expire_saved(false).await;
-        match state.keys.reload(false) {
+        match state.reload_keys(false) {
             Ok(true) => {
                 reported = false;
                 log::line(format_args!("the keys file was read again"));

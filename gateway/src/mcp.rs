@@ -152,7 +152,7 @@ async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, ask
     match answer.await {
         Ok(mut reply) => {
             if let Some(long) = &run.long_results {
-                reply.text = long.first(reply.text, reply.is_error);
+                reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
             let mut content = vec![json!({"type": "text", "text": reply.text})];
             content.extend(reply.images.iter().map(Image::mcp_block));

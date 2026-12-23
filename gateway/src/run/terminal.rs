@@ -667,6 +667,7 @@ mod tests {
                         text: "fixture-verified".into(),
                         is_error: false,
                         images: vec![],
+                        notes: None,
                     };
                     let Continuation::Continue(handle, replies) =
                         run::continuation(&state.registry, &[out], "haiku", None)

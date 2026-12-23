@@ -738,6 +738,13 @@ undo tools the client has already run. Include their results in the history
 when they matter. A session still starting or generating returns a retryable
 429 `session_busy` instead.
 
+A session can change its model between Claude, Codex and Antigravity, also
+while a tool call waits. The gateway ends the session's waiting or idle run of
+the other CLI and starts the new one from the supplied history and results, as
+for a change between two Claude models. The result of a call that waits under a
+named Claude account (`model-gateway-account`) gets 409 from Codex and
+Antigravity models, which take no account.
+
 ### Keeping a Codex thread between turns
 
 Send `model-gateway-session` on authenticated Codex text requests, including
@@ -757,7 +764,8 @@ new tool endpoint and secret when tools are enabled. Reported usage excludes
 prior turns, including with `model-gateway-usage: response`.
 Changed history, missing or compacted state, image inputs, assistant prefills
 and unavailable private storage use a fresh turn. Without the header, the
-gateway retains no Codex thread between requests.
+gateway retains no Codex thread between requests. A thread that the next request
+does not use is given up once that request's own process has started.
 
 During a tool exchange, matching results continue the same process. With a
 session ID, replacing earlier messages with a summary or changing the model
@@ -784,7 +792,8 @@ in assistant text when comparing AGY history, including text before tool calls.
 User, system and tool-result text must match exactly. Edits, retries, missing or expired
 state, or a request without the header start from the supplied messages. If
 AGY reports the conversation missing before accepting any input, the gateway
-retries once with the full history. Each process gets a new workspace, the
+retries once with the full history. A conversation that the session's next request
+does not use is given up once that request's process has started. Each process gets a new workspace, the
 same tool restrictions and fresh MCP credentials when tools are offered.
 
 `/v1/models` and `/v1/models/{id}` report `max_input_bytes: 191985` for
@@ -804,7 +813,10 @@ JSON arguments keeps the waiting process. So does a `tool_choice` that goes back
 forced call, with the same tools; a client may also leave out a call of several, as below. A choice
 that asks for more, another `response_format` or a system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
-same session can replace a run waiting for results.
+same session can replace a run waiting for results, also one of another CLI.
+
+When a session goes on with Claude or Codex, its kept AGY conversation is
+given up and cleaned like an expired one.
 
 AGY gives the model a tool result whole only up to 10 KiB (10,240 bytes of UTF-8, measured with
 1.6.3; an error up to about 48 KiB). It cuts a longer one and names a file on the gateway's
@@ -936,7 +948,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   A call it leaves out is answered to the model with "the client sent no result for this call"
   (the kweb mail app, for one, takes at most 8 calls of one turn and answers only those). A
   follow-up mixing live and unknown calls, repeating an ID, or changing the Claude or
-  Codex model without a session is refused (409) and the waiting run is ended.
+  Codex model without a session, also to or from Antigravity, is refused (409)
+  and the waiting run is ended. A change to or from Antigravity is refused too when the
+  follow-up also offers other tools or adds the user's own words.
   Results whose ids name no waiting run of the request's key (the gateway restarted, the
   run timed out or was ended to make room, or the ids are those of another key's run) start a
   fresh run with the whole conversation, earlier tool calls and results included, put into the
@@ -995,6 +1009,30 @@ same way). A conversation of several turns begins with the gateway's own words a
   new request with the same key ends that key's run that has waited longest, and takes its
   place. For global capacity, completed idle sessions of any key are reclaimed first.
   A pending tool exchange can only be displaced by a request from its own key.
+- **A run that is leaving**: a run leaves from the moment its answer is out or somebody ends it: a
+  new request, results that do not fit (409), or the operator with `cancel`, `evict` or the public
+  switch. It keeps its slot and its place among its key's runs until its process is gone (normally
+  some milliseconds; a CLI that leaves something running has 2 seconds before all of it is
+  killed). A request that finds no slot or no place in that time waits for it, before a waiting
+  run is ended for it or it gets 429. So a client can ask again as soon as it has its answer, and
+  there are never more CLI processes than slots.
+  - A request waits 15 seconds at most, for the place and the slot together. In the last 5 of
+    them it ends no waiting run any more, as it might be too late to use that run's room.
+  - The key's limit, draining and the public switch are looked at again after the wait and right
+    before the CLI starts. A request that waited does not start a run after `drain` or `public off`.
+    When the key's limit is raised, it goes on at once.
+  - Requests that wait for a place of the same key get it in no fixed order. For a slot they wait
+    in the order in which they came to it.
+- **A run ended for a request** hands its slot and its place among its key's runs straight to
+  that request; no other request can take them in between. If the request is then refused, fails
+  to start or is cancelled, both are free again.
+  - The request starts with whichever slot is there first, that of the ended run or another free
+    one. The one it does not use goes back to all. With another one the ended run's process may
+    still be ending beside the new one: for that moment a key can have one process more than its
+    limit. The gateway never has more than `--max-runs`.
+  - After `max-runs` was lowered, the slot of an ended run first pays for that. Its successor then
+    waits for another slot or gets 429.
+- An answer whose end still waits for a slow client is not over: its run is not ended to make room.
 - **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
   `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
   earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources
@@ -1053,7 +1091,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   the model may still answer in text. An Antigravity run also has the gateway's own reader for long
   results, with a named function too; the system prompt says that it is not the call asked for.
   For a named function an Antigravity run knows the client's other tools as well, and the gateway
-  refuses their calls. When the next round of the same exchange says `auto`, the run goes on and may
+  refuses their calls; each refusal counts as a round of `--max-rounds`. When the next round of the same exchange says `auto`, the run goes on and may
   call them; `required` and a named function may be repeated in each round.
 - **The note about the client's machine** (`--client-note`, on by default). The CLI ends every
   system prompt, a client's own included, with an "Environment" section that names the working
@@ -1212,7 +1250,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
   - 409 `tool_results_scope_mismatch`: a live result belongs to another account
     or session of the same key. Session runs also require the original route
-    and public/private scope. Without a session on either request, the route
+    and public/private scope. A change of model, also to another CLI, is no
+    such case. Without a session on either request, the route
     and public/private scope may change. Call IDs from another key are treated
     exactly like unknown IDs.
   - 400 `invalid_session`: the header is repeated, malformed, sent without
@@ -2120,9 +2159,13 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   - At its limit, a new request ends that key's own run that has waited longest for tool
     results and takes its place (a client stops a chat by never sending the results, so its next
     question must not be refused for that). If the client comes back for the ended run after
-    all, its conversation goes on in a fresh run. While runs from before a lowered `max-runs`
+    all, its conversation goes on in a fresh run. The place goes from the ended run to the new one
+    directly: a third request at that moment gets 429. The new run may start while the ended one's
+    process is still ending (see "A run ended for a request"). While runs from before a lowered `max-runs`
     still hold more slots than there are now, the request gets 429 instead and the run stays.
-  - A key whose runs are all at work gets 429 (`retry-after: 1`). No request ends a run of
+  - A key whose runs are all at work gets 429 (`retry-after: 1`). A run whose answer is out is
+    not at work any more, but it counts until its process is gone: the next request waits for
+    that. No request ends a run of
     another key. The count and the start are one step, so requests at the same moment cannot
     go over the limit together.
   - The keys of `--key-file` have no limit of their own, only the gateway's.
@@ -2200,7 +2243,8 @@ on/off" in the web panel's Access section, `model-gateway public on|off` on the 
   requests started earlier; they finish, or wait for tool results that can no longer come
   through the tunnel until `--followup-timeout` ends them. `public off --cancel` (in the web panel:
   the box beside the switch) ends exactly those runs and no other; they are logged as
-  `cancelled by the operator`. The status marks each run as public or not.
+  `cancelled by the operator`. A public request that still waits for room is refused with the
+  same 503 as a new one, after `--cancel` even when public access is on again by then. The status marks each run as public or not.
 - **It is kept.** The state is in `<state dir>/public.json` (written atomically, mode 600) and
   read at start. No file means on, so nothing changes for a gateway that never used the switch.
   A file that cannot be read or understood means **off**, with one line in the log; `public on`
@@ -2504,7 +2548,8 @@ like this:
 4. `model-gateway limits` shows the values and the config file, and no limit `on the command
    line`. From now on a saved change lasts.
 
-Draining refuses new runs with 503 while follow-ups of running ones go on.
+Draining refuses new runs with 503, also for requests that were waiting for room, while
+follow-ups of running ones go on.
 
 ### A gateway on another machine (`--remote`)
 

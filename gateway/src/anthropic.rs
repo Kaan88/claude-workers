@@ -651,8 +651,8 @@ mod tests {
         assert_eq!(
             req.trailing_results(),
             vec![
-                ToolOut { id: "call_1".into(), text: "one hit".into(), is_error: false, images: vec![] },
-                ToolOut { id: "call_2".into(), text: "no".into(), is_error: true, images: vec![] },
+                ToolOut { id: "call_1".into(), text: "one hit".into(), is_error: false, images: vec![], notes: None },
+                ToolOut { id: "call_2".into(), text: "no".into(), is_error: true, images: vec![], notes: None },
             ]
         );
         match &req.messages[2] {

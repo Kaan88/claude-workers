@@ -259,19 +259,27 @@ pub(crate) async fn reserve(
     Ok(Some(reserved))
 }
 
-/// The kept conversation this request goes on in. One it does not match is given up.
+/// The kept conversation this request goes on in. One it does not match stays where it is: it is
+/// given up once the request's process has started (see [`Registry::retire_agy`]).
 pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<Reserved> {
     let mut inner = state.registry.inner();
-    let saved = inner.agy.take(scope)?;
-    if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
-        inner.agy.retired.push_back(saved.owned);
-        return None;
-    }
+    let store = &mut inner.agy;
+    let fits = |s: &Saved| s.scope == scope && s.expires > Instant::now() && s.conversation.agy_matches(req, limits);
+    let index = store.saved.iter().position(fits)?;
+    let saved = store.saved.remove(index)?;
     drop(inner);
     Some(Reserved::new(state, saved))
 }
 
 impl Registry {
+    /// Gives up the kept conversation of a session that goes on without it.
+    pub(super) fn retire_agy(&self, scope: Hash) {
+        let store = &mut self.inner().agy;
+        if let Some(saved) = store.take(scope) {
+            store.retired.push_back(saved.owned);
+        }
+    }
+
     async fn expire_agy(&self, state: &State, all: bool) {
         loop {
             let expired = {

@@ -312,11 +312,12 @@ impl LongResults {
     }
 
     /// A result as AGY can take it: unchanged if it is short, else its first part.
-    pub fn first(&self, text: String, is_error: bool) -> String {
+    /// `notes`: where the client's notes begin in it.
+    pub fn first(&self, text: String, is_error: bool, notes: Option<usize>) -> String {
         if !is_long(&text, is_error) {
             return text;
         }
-        let long = Long::new(text);
+        let long = Long::new(text, notes);
         let (count, bytes) = (long.starts.len(), long.text.len());
         if bytes > self.most {
             // Not to be expected: a result came in a request of at most `most` bytes.
@@ -366,7 +367,7 @@ impl LongResults {
             }
             for result in results {
                 if is_long(&result.text, result.is_error) && result.text.len() <= self.most {
-                    drop(self.keep(Long::new(result.text)));
+                    drop(self.keep(Long::new(result.text, result.notes)));
                 }
             }
         }
@@ -410,8 +411,7 @@ fn part_number(value: &Value) -> Option<usize> {
 }
 
 impl Long {
-    fn new(text: String) -> Self {
-        let notes = text.rfind(openai::SENT_WITH_RESULTS);
+    fn new(text: String, notes: Option<usize>) -> Self {
         // The first part leaves room for the notes that go with it.
         let mut room = MAX_RESULT_BYTES - PART_NOTE;
         room -= notes.map(|at| text.len() - at).filter(|bytes| *bytes <= MAX_NOTES).unwrap_or_default();
@@ -772,16 +772,16 @@ mod tests {
     fn a_long_result_is_cut_between_characters_and_joins_again() {
         let long = LongResults::new(&[tool("read_result_part")], 100_000);
         let exact = "x".repeat(MAX_RESULT_BYTES);
-        assert_eq!(long.first(exact.clone(), false), exact);
+        assert_eq!(long.first(exact.clone(), false, None), exact);
         let error = "x".repeat(MAX_ERROR_BYTES);
-        assert_eq!(long.first(error.clone(), true), error);
-        assert!(long.first(error + "x", true).len() <= MAX_RESULT_BYTES);
+        assert_eq!(long.first(error.clone(), true, None), error);
+        assert!(long.first(error + "x", true, None).len() <= MAX_RESULT_BYTES);
 
         let text = format!("a{}", "ü漢😀".repeat(3_500));
-        let first = long.first(text.clone(), false);
-        assert_eq!(long.kept.lock().unwrap().reads, SPARE_READS + 2 * Long::new(text.clone()).starts.len() + 10);
+        let first = long.first(text.clone(), false, None);
+        assert_eq!(long.kept.lock().unwrap().reads, SPARE_READS + 2 * Long::new(text.clone(), None).starts.len() + 10);
         let id = first.split('"').nth(1).unwrap().to_owned();
-        let count = Long::new(text.clone()).starts.len();
+        let count = Long::new(text.clone(), None).starts.len();
         assert!(first.contains(&format!("Part 1 of {count} ")) && first.contains("all the others"));
         let mut joined = first.split_once('\n').unwrap().1.to_owned();
         for part in 2..=count {
@@ -807,13 +807,41 @@ mod tests {
             let long = LongResults::new(&[], 100_000);
             let notes = format!("{}{}", openai::SENT_WITH_RESULTS, "n".repeat(size));
             let text = format!("{}{notes}", "x".repeat(30_000));
-            let first = long.first(text.clone(), false);
+            let first = long.first(text.clone(), false, Some(30_000));
             assert!(first.len() <= MAX_RESULT_BYTES, "{}", first.len());
             assert_eq!(first.ends_with(&notes), whole);
             assert_eq!(first.contains("begins in part 4: read that in any case."), !whole);
-            let long = Long::new(text.clone());
+            let long = Long::new(text.clone(), Some(30_000));
             let joined: String = (1..=long.starts.len()).map(|n| long.part(n).unwrap()).collect();
             assert!(joined == text);
+        }
+    }
+
+    /// A file that has the gateway's own words in it, as the source of this gateway does.
+    #[test]
+    fn only_what_the_client_sent_after_a_result_is_taken_for_its_notes() {
+        let marker = openai::SENT_WITH_RESULTS;
+        let file = format!("{}{marker}{}", "x".repeat(20_000), "y".repeat(9_000));
+        let notes = "<system-reminder>be brief</system-reminder>";
+        let result =
+            |text: &str| Message::Tool { call_id: "c".into(), text: text.into(), is_error: false, images: vec![] };
+        let one = result(&file);
+        let with = vec![one.clone(), Message::User(notes.into())];
+        let Some(AfterResults::Reminders(sent)) = openai::after_results_of(&with) else { panic!() };
+        let alone = openai::trailing_results_of(std::slice::from_ref(&one));
+        for (out, history, ends) in [(&alone[0], vec![one], None), (&sent[0], with, Some(format!("{marker}{notes}")))] {
+            let long = LongResults::new(&[], 100_000);
+            let first = long.first(out.text.clone(), out.is_error, out.notes);
+            assert_eq!(first.contains("What the client sent"), ends.is_some());
+            assert!(!first.contains("begins in part"));
+            if let Some(ends) = ends {
+                assert!(first.ends_with(&ends));
+            }
+            // The same parts for a process that goes on in it.
+            let again = LongResults::new(&[], 100_000);
+            again.restore(&[history, vec![Message::Assistant { text: String::new(), calls: vec![] }]].concat());
+            let starts = |long: &LongResults| long.kept.lock().unwrap().results[0].starts.clone();
+            assert_eq!(starts(&long), starts(&again));
         }
     }
 
@@ -875,10 +903,10 @@ mod tests {
             ("b", 40_000, vec![60_000, 40_000]),
             ("c", 20_000, vec![40_000, 20_000]),
         ] {
-            long.first(byte.repeat(size), false);
+            long.first(byte.repeat(size), false, None);
             assert_eq!(held(), left, "{byte}");
         }
-        let over = long.first("d".repeat(100_001), false);
+        let over = long.first("d".repeat(100_001), false, None);
         assert!(over.contains("more than the gateway can keep") && over.len() <= MAX_RESULT_BYTES);
         long.restore(&[Message::Tool {
             call_id: "c".into(),

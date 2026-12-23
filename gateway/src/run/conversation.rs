@@ -168,11 +168,6 @@ fn tool_boundary(messages: &[Message]) -> Option<usize> {
     messages[start..].iter().position(|m| matches!(m, Message::Tool { .. })).map(|i| start + i)
 }
 
-/// Keep a client's AGY session distinct from its Claude process and Codex thread.
-pub(crate) fn agy_session_id(id: Hash) -> Hash {
-    Sha256::new().chain_update(b"agy\0").chain_update(id).finalize().into()
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Option<Hash>,
@@ -308,10 +303,11 @@ impl RunHandle {
             && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
     }
     pub(crate) fn tool_change(&self, req: &ChatRequest, limits: &Limits, results: &[ToolOut]) -> Option<Restart> {
+        // None for a run of Claude or Codex without a session: `continuation` judges it.
+        let c = self.conversation().clone()?;
         if self.model != req.model {
             return Some(Restart::Model);
         }
-        let c = self.conversation().clone()?;
         let same = self.tools == req.tools
             || c.agy && !req.tools.is_empty() && same_tools(&self.tools, &req.all_tools().collect::<Vec<_>>());
         if !same {
@@ -337,6 +333,11 @@ impl RunHandle {
         }
         None
     }
+    /// A run of the Antigravity CLI.
+    pub(crate) fn is_agy(&self) -> bool {
+        self.conversation().as_ref().is_some_and(|c| c.agy)
+    }
+
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
@@ -365,7 +366,8 @@ pub(crate) fn session_id(value: &str) -> Option<Hash> {
 }
 
 pub(crate) enum Next {
-    New(bool),
+    /// With what the run that was ended for it held, if there was one.
+    New(Option<Inherited>),
     Busy,
     Reuse(Arc<RunHandle>, String),
 }
@@ -409,7 +411,11 @@ impl Registry {
         (req, limits): (&ChatRequest, &Limits),
         can_start: Result<(), StartError>,
     ) -> Result<Next, StartError> {
-        let runs: Vec<_> = self.inner().runs.values().cloned().collect();
+        let runs: Vec<_> = {
+            let inner = self.inner();
+            // A run that is leaving has answered or was ended: the session is not busy with it.
+            inner.runs.values().filter(|h| !inner.is_leaving(&h.run_id)).cloned().collect()
+        };
         for h in runs {
             if !h.key_matches(Some(key))
                 || h.account.as_deref() != account
@@ -420,20 +426,18 @@ impl Registry {
             }
             let mut guard = h.conversation();
             let Some(c) = guard.as_mut().filter(|c| c.id == Some(id)) else { continue };
-            if h.evicted.load(Ordering::SeqCst) {
+            if self.is_over(&h) {
                 continue;
             }
             if !c.idle {
                 // Claim under the same lock as continuation. Once a follow-up has
                 // claimed the results there is no longer a parked turn to evict.
-                if let Some(turn) = h.take_for_eviction(|p| can_start.is_ok() && !p.calls.is_empty()) {
-                    drop(guard);
-                    self.remove_calls(&turn.calls);
-                    h.evict.notify_one();
+                if let Some(inherited) = self.end_waiting(&h, Some(true), |p| can_start.is_ok() && !p.calls.is_empty())
+                {
                     Restart::MissingResults.log();
-                    return Ok(Next::New(true));
+                    return Ok(Next::New(Some(inherited)));
                 }
-                if h.evicted.load(Ordering::SeqCst) {
+                if self.is_over(&h) {
                     continue;
                 }
                 if h.parked().is_some() {
@@ -442,10 +446,11 @@ impl Registry {
                 return Ok(Next::Busy);
             }
             let mut parked = h.parked();
+            // Under the lock that ends a waiting run.
+            if self.is_over(&h) {
+                continue;
+            }
             if parked.is_none() {
-                if h.evicted.load(Ordering::SeqCst) {
-                    continue;
-                }
                 return Ok(Next::Busy);
             }
             let change = c.next_change(req, limits, &h.tools);
@@ -457,16 +462,15 @@ impl Registry {
                 return Ok(Next::Reuse(h.clone(), input));
             }
             can_start?;
-            *parked = None;
             drop(parked);
+            // Another request may have ended it for its slot since.
+            let Some(inherited) = self.end_waiting(&h, Some(true), |_| true) else { continue };
             if let Some(why) = change {
                 why.log();
             }
-            h.evicted.store(true, Ordering::SeqCst);
-            h.evict.notify_one();
-            return Ok(Next::New(true));
+            return Ok(Next::New(Some(inherited)));
         }
-        Ok(Next::New(false))
+        Ok(Next::New(None))
     }
 }
 
@@ -482,6 +486,8 @@ pub(super) struct Saved {
     pub(super) expires: Instant,
     pub(super) conversation: Conversation,
     pub(super) tools: Vec<openai::ToolDef>,
+    /// Its place among the saves (see `Inner::save`).
+    pub(super) number: u64,
 }
 
 impl fmt::Debug for Saved {
@@ -506,11 +512,81 @@ impl Saved {
     }
 }
 
+/// A saved thread taken out for a request of its session. Unless the request's process starts
+/// (`spent`), it goes back when this is dropped.
+pub(super) struct Reserved {
+    state: Arc<State>,
+    saved: Option<Saved>,
+    /// The key's limit as the request came (see `State::key_runs`).
+    cap: Option<usize>,
+}
+
+/// The saved thread of this session, whether or not the request fits it.
+pub(super) fn reserve_thread(state: &Arc<State>, scope: Hash, cap: Option<usize>) -> Option<Reserved> {
+    let mut inner = state.registry.inner();
+    let index = inner.saved.iter().position(|s| s.scope == scope)?;
+    let saved = inner.saved.remove(index);
+    Some(Reserved { state: state.clone(), saved, cap })
+}
+
+impl Reserved {
+    pub(super) fn thread(&self) -> Option<&Saved> {
+        self.saved.as_ref()
+    }
+
+    pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
+        self.thread().is_some_and(|saved| saved.matches(req, limits))
+    }
+
+    pub(super) fn spent(mut self) -> Option<Saved> {
+        self.saved.take()
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let Some(saved) = self.saved.take() else { return };
+        let most = self.state.limits().max_runs;
+        let key = saved.key_id.clone().zip(self.cap);
+        // Removed outside the lock. Nothing is kept once the gateway stops.
+        let mut removed = Vec::new();
+        let mut inner = self.state.registry.inner();
+        if *self.state.shutdown.borrow() || inner.saved.iter().any(|s| s.scope == saved.scope) {
+            removed.push(Some(saved));
+        } else {
+            // Back in its place: the oldest goes first when there are too many.
+            let at = inner.saved.iter().position(|s| s.number > saved.number).unwrap_or(inner.saved.len());
+            inner.saved.insert(at, saved);
+            while inner.saved.len() > most {
+                removed.push(inner.saved.pop_front());
+            }
+        }
+        drop(inner);
+        drop(removed);
+        // Runs that started meanwhile did not count it.
+        if let Some((id, cap)) = key {
+            self.state.registry.trim_saved(&id, self.state.key_runs(&id, cap));
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn save(&mut self, mut saved: Saved) {
+        self.saves += 1;
+        saved.number = self.saves;
+        self.saved.push_back(saved);
+    }
+}
+
 impl Registry {
+    /// The key's runs and saved threads together stay within its limit. Only runs with a process
+    /// count: one that is still being started may come to nothing, and looks at the threads itself
+    /// when it is there. None that is leaving: its place is free in a moment, or a run counted here
+    /// has it.
     pub(super) fn trim_saved(&self, key_id: &str, cap: usize) {
         let mut inner = self.inner();
-        let active = inner.runs.values().filter(|r| r.meta.key_id.as_deref() == Some(key_id)).count();
-        let keep = cap.saturating_sub(active);
+        let started = |h: &&Arc<RunHandle>| inner.held.get(&h.run_id).is_some_and(|run| run.started);
+        let keep = cap.saturating_sub(inner.staying(key_id).filter(started).count());
         let mut removed = Vec::new();
         while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
             let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };
@@ -518,12 +594,6 @@ impl Registry {
         }
         drop(inner);
         drop(removed);
-    }
-
-    pub(super) fn take_saved(&self, scope: Hash) -> Option<Saved> {
-        let mut inner = self.inner();
-        let index = inner.saved.iter().position(|s| s.scope == scope)?;
-        inner.saved.remove(index)
     }
 
     pub(crate) async fn expire_saved(&self, all: bool) {
@@ -540,21 +610,25 @@ impl Registry {
     }
 }
 
+/// Hands the next turn to an idle run. When the run did not take it, for whatever reason, the run
+/// is leaving, and the request gets what it has instead, to start one of its own.
 pub(crate) async fn send_turn(
+    registry: &Registry,
     h: &RunHandle,
     input: String,
     req: &ChatRequest,
     payer: Payer,
     sink: mpsc::Sender<Event>,
-) -> bool {
+) -> Result<(), Inherited> {
     let (accepted, rx) = oneshot::channel();
     let sent = Sent::new(req);
     let allowed = Allowed::new(req);
-    h.follow_tx
-        .send(FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer, allowed })
-        .await
-        .is_ok()
-        && rx.await.is_ok()
+    let turn = FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer, allowed };
+    match h.follow_tx.send(turn).await {
+        Ok(()) => rx.await.unwrap_or_else(|_| Err(registry.bequeath(h))),
+        // It was leaving before the turn came.
+        Err(_) => Err(registry.bequeath(h)),
+    }
 }
 
 #[cfg(test)]
@@ -610,8 +684,13 @@ mod tests {
             registry.insert_run(&h, None);
             let calls = h.parked().as_ref().unwrap().calls.clone();
             registry.add_calls(&calls, &h);
-            let results =
-                [ToolOut { id: calls[0].gateway_id.clone(), text: "done".into(), is_error: false, images: vec![] }];
+            let results = [ToolOut {
+                id: calls[0].gateway_id.clone(),
+                text: "done".into(),
+                is_error: false,
+                images: vec![],
+                notes: None,
+            }];
             let follow = || continuation(&registry, &results, "haiku", Some(&key));
             let next = |can_start| registry.next_turn(id, &key, None, &h.meta, (&req, &limits), can_start);
             assert!(matches!(next(Err(StartError::Busy)), Err(StartError::Busy)));
@@ -621,7 +700,7 @@ mod tests {
                 assert!(matches!(next(Ok(())), Ok(Next::Busy)));
                 assert!(!h.evicted.load(Ordering::SeqCst));
             } else {
-                assert!(matches!(next(Ok(())), Ok(Next::New(true))));
+                assert!(matches!(next(Ok(())), Ok(Next::New(Some(_)))));
                 assert!(h.evicted.load(Ordering::SeqCst));
                 // An actor publishing its calls late cannot put them back.
                 registry.add_calls(&calls, &h);
