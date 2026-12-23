@@ -777,7 +777,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
             match events.recv().await {
                 Some(Event::Text(t)) => text.push_str(&t),
                 Some(Event::ToolCalls(calls, usage)) => {
-                    counts.tokens(&usage);
+                    counts.tokens(&usage.take());
                     let named = calls.iter().any(|c| c.name == "gateway_check");
                     // The run waits for the result; end it.
                     if let Some(call) = calls.first() {
@@ -792,7 +792,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                     };
                 }
                 Some(Event::Done(usage, _)) => {
-                    counts.tokens(&usage);
+                    counts.tokens(&usage.take());
                     return if tools {
                         Err("the model answered without calling the tool")
                     } else if text.to_ascii_lowercase().contains("ok") {

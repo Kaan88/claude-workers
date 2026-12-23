@@ -868,3 +868,141 @@ fn reformatted_tool_loop_stays_live_and_usage_is_split_even_across_user_turns() 
     assert_eq!(total["cache_read"], 600);
     assert_eq!(total["output"], 220);
 }
+
+/// A request that ends with the results of a run that is gone starts a conversation of its own
+/// beside the one kept for the session. The newer one must be the one that goes on.
+#[test]
+fn a_newer_conversation_of_a_session_replaces_the_kept_one() {
+    let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
+    session(&g, KEY, "one", &json!({"model":AGY_MODEL,"messages":[user("Compacted summary")]}));
+    let old = g.records().pop().unwrap();
+    let call = json!({"id":"call_of_a_run_that_is_gone","type":"function",
+        "function":{"name":"get_weather","arguments":"{}"}});
+    let body = json!({"model":AGY_MODEL,"messages":[user("Weather?"),
+        {"role":"assistant","content":null,"tool_calls":[call]},
+        {"role":"tool","tool_call_id":"call_of_a_run_that_is_gone","content":"sunny"}]});
+    let answer = session(&g, KEY, "one", &body);
+    assert_eq!(answer["choices"][0]["message"]["content"], "Fresh tool result");
+    let new = g.records().into_iter().find(|r| r["conversation"] != old["conversation"]).unwrap();
+    session(&g, KEY, "one", &next_body(&body, &answer));
+    let records = g.records();
+    let resumed = records.iter().find(|r| is_resume(r)).expect("the newer conversation goes on");
+    assert_eq!(resumed["conversation"], new["conversation"]);
+    // The older one is cleaned up like any other the gateway gives up.
+    let db = Path::new(old["db"].as_str().unwrap());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while db.exists() {
+        assert!(std::time::Instant::now() < until, "the older conversation was left behind");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn a_request_over_the_input_limit_does_not_end_a_waiting_run() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let long = "x".repeat(AGY_BYTES + 1);
+    // From another session, as a new turn of the waiting run's own, and with its results but
+    // another history.
+    let mut ended = vec![];
+    for case in ["other", "turn", "history"] {
+        let g = Gateway::start(script(with_lookup()), &args, Some(KEY));
+        let first = lookup_body();
+        let follow = lookup_result(&first, &session(&g, KEY, "one", &first));
+        let (id, body) = match case {
+            "other" => ("two", json!({"model":AGY_MODEL,"messages":[user(&long)]})),
+            "turn" => ("one", json!({"model":AGY_MODEL,"messages":[user(&long)]})),
+            _ => {
+                let mut edited = follow.clone();
+                edited["messages"][0] = user(&long);
+                ("one", edited)
+            }
+        };
+        let refused = request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: {id}\r\n"),
+            Some(&body.to_string()),
+        );
+        assert_eq!(refused.status, 400, "{case}: {}", refused.body);
+        assert_eq!(refused.json()["error"]["code"], "context_length_exceeded");
+        let answer = session(&g, KEY, "one", &follow);
+        if answer["choices"][0]["message"]["content"] != "get_weather=sunny;" || g.records().len() != 1 {
+            ended.push(case);
+        }
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+/// A history over the input limit that goes on only in the conversation kept for its session.
+fn over_long_history(g: &Gateway) -> Value {
+    let first =
+        json!({"model":AGY_MODEL,"messages":[user(&format!("Compacted summary{}", "x".repeat(AGY_BYTES - 30)))]});
+    next_body(&first, &session(g, KEY, "one", &first))
+}
+
+fn send_as_one(g: &Gateway, body: &Value) -> Resp {
+    let headers = format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: one\r\n");
+    request_with(g.addr, "POST", "/v1/chat/completions", &headers, Some(&body.to_string()))
+}
+
+#[test]
+fn an_over_long_history_ends_a_waiting_run_only_for_a_usable_conversation() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let mut ended = vec![];
+    for case in ["gone", "changed", "usable"] {
+        let g = Gateway::start(script(with_lookup()), &args, Some(KEY));
+        let next = over_long_history(&g);
+        let record = g.records().pop().unwrap();
+        let db = Path::new(record["db"].as_str().unwrap());
+        let waiting = lookup_body();
+        let follow = lookup_result(&waiting, &session(&g, KEY, "two", &waiting));
+        match case {
+            "gone" => std::fs::remove_file(db).unwrap(),
+            "changed" => std::fs::write(db, "operator edit").unwrap(),
+            _ => {}
+        }
+        let reply = send_as_one(&g, &next);
+        if case == "usable" {
+            assert_eq!(reply.json()["choices"][0]["message"]["content"], "Next answer", "{}", reply.body);
+            assert!(g.records().iter().any(is_resume));
+            continue;
+        }
+        assert_eq!(reply.status, 400, "{case}: {}", reply.body);
+        assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+        let answer = session(&g, KEY, "two", &follow);
+        if answer["choices"][0]["message"]["content"] != "get_weather=sunny;" || g.records().len() != 2 {
+            ended.push(case);
+        }
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+/// A request that finds no free slot leaves the conversation it would have gone on in.
+#[test]
+fn a_busy_gateway_gives_the_kept_conversation_back() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let mut scenarios = with_lookup();
+    scenarios
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"when":"Work a while","steps":[{"wait_for_release":true},{"text":"Done."}]}));
+    let g = Gateway::start(script(scenarios), &args, Some(KEY));
+    let next = over_long_history(&g);
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| g.chat(Some(KEY), &json!({"model":"haiku","messages":[user("Work a while")]})));
+        g.wait_records(2);
+        let refused = send_as_one(&g, &next);
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
+        assert_eq!(refused.status, 429, "{}", refused.body);
+        assert_eq!(busy.join().unwrap().status, 200);
+    });
+    g.assert_no_cli_left();
+    let reply = send_as_one(&g, &next);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json()["choices"][0]["message"]["content"], "Next answer");
+    assert!(g.records().iter().any(is_resume));
+}

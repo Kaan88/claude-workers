@@ -855,6 +855,7 @@ fn results_of(
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
+    can_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
@@ -874,16 +875,14 @@ fn results_of(
         return Ok((vec![], false));
     };
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
-    if history_limits.is_some() {
-        // Let continuation reject malformed results before either a history
-        // edit or a new user message can turn them into a replay.
-        let mut seen = std::collections::HashSet::new();
-        if waiting.len() != results.len()
-            || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
-            || results.iter().any(|t| !seen.insert(&t.id))
-        {
-            return Ok((results, false));
-        }
+    // Let continuation reject malformed results before a history edit, other
+    // tools or a new user message can turn them into a replay.
+    let mut seen = std::collections::HashSet::new();
+    if waiting.len() != results.len()
+        || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
+        || results.iter().any(|t| !seen.insert(&t.id))
+    {
+        return Ok((results, false));
     }
     let restart = if new_turn {
         Some(run::Restart::NewTurn)
@@ -891,12 +890,10 @@ fn results_of(
         handle.tool_change(chat, limits, &results)
     } else {
         // A stateless Claude or Codex client may send just the current tool round.
-        (fresh_allowed && waiting.iter().any(|h| h.tools != chat.tools)).then_some(run::Restart::Tools)
+        (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
     let Some(why) = restart else { return Ok((results, false)) };
-    if !fresh_allowed {
-        return Err(Refusal::Draining);
-    }
+    can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended {
         why.log();
@@ -1048,14 +1045,28 @@ async fn answer(
         _ => None,
     };
     let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits)?;
+    // Asked before a waiting run is ended for a request that cannot start.
+    let kept = if backend == run::Backend::Agy {
+        run::agy_session::reserve(state, &chat, &limits, session, key.as_ref(), &meta).await
+    } else {
+        Ok(None)
+    };
+    let too_long = kept.is_err();
+    let named = identity.id.as_deref().zip(key_cap(state, identity));
+    let can_start = || run::can_start(state, named, account, too_long);
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, can_start)?;
+    let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
+            let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                 if state.is_draining() || *state.shutdown.borrow() {
                     return Err(Refusal::Draining);
                 }
-                state.registry.next_turn(id, key, account_name, &meta, &chat, &limits)
+                state
+                    .registry
+                    .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
+                    .map_err(|e| start_refusal(state, &chat, e))?
             } else {
                 run::Next::New(false)
             };
@@ -1063,7 +1074,7 @@ async fn answer(
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
                     // Replay only when the actor never accepted the new input.
-                    (!run::send_turn(&handle, input, sink.clone()).await).then_some(true)
+                    (!run::send_turn(&handle, input, &chat, payer(), sink.clone()).await).then_some(true)
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
@@ -1075,6 +1086,7 @@ async fn answer(
                     response_usage,
                     account: account.cloned(),
                     session,
+                    agy_kept,
                 };
                 drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
                 started = true;
@@ -1084,7 +1096,7 @@ async fn answer(
             // A parked process keeps the effort it was launched with.
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
-            if !run::resume(&handle, results, sink).await {
+            if !run::resume(&handle, results, &chat, payer(), sink).await {
                 return Err(Refusal::RunEnded);
             }
         }
@@ -1152,13 +1164,21 @@ async fn start_run(
     if state.is_draining() {
         return Err(Refusal::Draining);
     }
-    // A named key's own limit, or half the gateway's when it has none (at least one).
-    let key_cap = identity
-        .id
-        .as_ref()
-        .map(|_| identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)));
-    run::start(state, chat, key, sink, meta, key_cap, options).await.map_err(|error| match error {
+    run::start(state, chat, key, sink, meta, key_cap(state, identity), options)
+        .await
+        .map_err(|e| start_refusal(state, chat, e))
+}
+
+/// A named key's own limit, or half the gateway's when it has none (at least one).
+fn key_cap(state: &State, identity: &Identity) -> Option<usize> {
+    identity.id.as_ref()?;
+    Some(identity.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(state.limits().max_runs)))
+}
+
+fn start_refusal(state: &State, chat: &openai::ChatRequest, error: StartError) -> Refusal {
+    match error {
         StartError::Busy => Refusal::Busy,
+        StartError::Draining => Refusal::Draining,
         StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
@@ -1167,7 +1187,7 @@ async fn start_run(
             run::Backend::Agy => Refusal::AgyStart,
         },
         StartError::Internal => Refusal::Internal,
-    })
+    }
 }
 
 async fn image_answer(
@@ -1503,8 +1523,8 @@ async fn collect_whole(
             }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
-            Some(Event::ToolCalls(calls, usage)) => break (calls, usage, None),
-            Some(Event::Done(usage, finish)) => break (Vec::new(), usage, Some(finish)),
+            Some(Event::ToolCalls(calls, usage)) => break (calls, usage.take(), None),
+            Some(Event::Done(usage, finish)) => break (Vec::new(), usage.take(), Some(finish)),
             Some(Event::Error(message)) => return Err((message, text, image_report)),
             None => return Err((ended, text, image_report)),
         }
@@ -1616,10 +1636,12 @@ fn stream(
                     }
                     out.extend(match end {
                         Some(Event::ToolCalls(calls, usage)) => {
+                            let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&calls, &usage, &Finish::Stop)
                         }
                         Some(Event::Done(usage, finish)) => {
+                            let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&[], &usage, &finish)
                         }

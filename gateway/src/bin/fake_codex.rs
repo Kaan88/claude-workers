@@ -43,7 +43,8 @@
 //! `debug models` prints a model catalog as codex-cli 0.173.0 does: `$CODEX_HOME/catalog.json`
 //! as it is when there is one, else a catalog whose models have a `multi_agent_version` and an
 //! `apply_patch_tool_type`. With `$CODEX_HOME/catalog-exit` it exits with the code written there
-//! instead. Each time it adds a line to `$CODEX_HOME/catalogs.log`.
+//! instead, and while there is a `$CODEX_HOME/catalog-hold` it waits. Each time it adds a line
+//! to `$CODEX_HOME/catalogs.log`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -329,6 +330,10 @@ fn catalog(home: &Path) -> ExitCode {
     let mut log = std::fs::read_to_string(home.join("catalogs.log")).unwrap_or_default();
     log.push_str("debug models\n");
     let _ = std::fs::write(home.join("catalogs.log"), log);
+    let since = std::time::Instant::now();
+    while home.join("catalog-hold").exists() && since.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if let Ok(code) = std::fs::read_to_string(home.join("catalog-exit")) {
         return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
     }

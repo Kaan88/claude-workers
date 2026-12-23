@@ -638,3 +638,40 @@ fn another_keys_call_ids_neither_end_nor_continue_a_waiting_run() {
     gateway.stop();
     let _ = std::fs::remove_dir_all(files);
 }
+
+/// After `max-runs` was lowered, a run that ends frees no slot: a key at its own limit then
+/// keeps its waiting run, and the new request is told to try again.
+#[test]
+fn a_keys_waiting_run_is_not_ended_for_a_slot_that_goes_to_no_one() {
+    let files = unique_dir();
+    let (keys, state) = (files.join("keys.json"), files.join("state"));
+    let key = |label: &str| {
+        let (ok, out, err) = ctl(&["keys", "new", label, "--max-runs", "1"], &keys, &files.join("unused-state"));
+        assert!(ok, "{err}");
+        out.lines().next().unwrap().to_string()
+    };
+    let (phone, desk) = (key("phone"), key("desk"));
+    let gateway = Gateway::start(
+        json!({"scenarios": [
+            {"when": "Find my invoices", "steps": two_tool_steps()},
+            {"when": "Say hello", "steps": [{"text": "Hello."}]},
+        ]}),
+        &["--keys", keys.to_str().unwrap(), "--state-dir", state.to_str().unwrap(), "--max-runs", "2"],
+        None,
+    );
+    let ask = json!({"model": "haiku", "messages": [user("Find my invoices")], "tools": tools()});
+    let first = gateway.chat(Some(&phone), &ask);
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(gateway.chat(Some(&desk), &ask).status, 200);
+    let client = model_gateway::admin::Client::new(&state).unwrap();
+    client.call(json!({"cmd": "set", "name": "max-runs", "value": "1"})).unwrap();
+    let refused = gateway.chat(Some(&phone), &hello());
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    let follow = follow_up(&[user("Find my invoices")], &calls_of_whole(&first.json()), &[(0, "A"), (1, "B")], false);
+    let continued = gateway.chat(Some(&phone), &follow);
+    assert_eq!(continued.status, 200, "{}", continued.body);
+    let text = continued.json()["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string();
+    assert!(text.starts_with("search_mail=A;list_folders=B;"), "{}", continued.body);
+    gateway.stop();
+    let _ = std::fs::remove_dir_all(files);
+}

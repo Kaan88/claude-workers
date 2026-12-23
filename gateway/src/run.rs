@@ -53,14 +53,69 @@ pub enum Event {
     Text(String),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
-    ToolCalls(Vec<OutCall>, Usage),
+    ToolCalls(Vec<OutCall>, Tokens),
     /// Images the model generated (a Codex run), at the end of the answer's text and before
     /// `Done`. They are not text: no stop sequence and no token limit looks at them.
     Images(Vec<Image>),
     ImageReport(ImageReport),
-    Done(Usage, Finish),
+    Done(Tokens, Finish),
     /// A fixed sentence of the gateway's; never the CLI's own text.
     Error(&'static str),
+}
+
+/// The tokens of a response on their way to it. Who takes them counts them; when the event is
+/// dropped unread (the client left), they go into the usage history here.
+#[derive(Debug)]
+pub struct Tokens {
+    usage: Usage,
+    payer: Option<Payer>,
+}
+
+impl Tokens {
+    pub fn take(mut self) -> Usage {
+        self.payer = None;
+        self.usage
+    }
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        if let Some(payer) = self.payer.take() {
+            payer.count(&self.usage);
+        }
+    }
+}
+
+/// Where the tokens of the attached response are counted: under the request it answers, which
+/// may have come on another route than the one that started the run.
+#[derive(Debug, Clone)]
+pub struct Payer {
+    state: Arc<State>,
+    label: String,
+    model: String,
+    route: &'static str,
+}
+
+impl Payer {
+    pub(crate) fn new(state: &Arc<State>, meta: &RunMeta, model: &str) -> Self {
+        Self { state: state.clone(), label: meta.label.clone(), model: model.into(), route: meta.route }
+    }
+
+    fn tokens(&self, usage: Usage) -> Tokens {
+        Tokens { usage, payer: Some(self.clone()) }
+    }
+
+    /// Counts tokens into the usage history that no response counts (its client had gone, or
+    /// none was attached), so that what a key used is counted whether or not its answer arrived.
+    fn count(&self, usage: &Usage) {
+        if *usage == Usage::default() {
+            return;
+        }
+        let mut counts = crate::usage::Counts::default();
+        counts.tokens(usage);
+        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), &self.label, &self.model, self.route, &counts);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -303,6 +358,8 @@ struct FollowUp {
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
     sink: mpsc::Sender<Event>,
+    sent: conversation::Sent,
+    payer: Payer,
 }
 
 /// A turn waiting for the client's results.
@@ -557,6 +614,17 @@ impl Registry {
         true
     }
 
+    /// The runs of a named key that no request can end to make room: not waiting, and not
+    /// ended already.
+    fn at_work(&self, key_id: &str) -> usize {
+        let (runs, starting): (Vec<_>, usize) = {
+            let inner = self.inner();
+            let runs = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).cloned().collect();
+            (runs, inner.starting.get(key_id).copied().unwrap_or(0))
+        };
+        runs.iter().filter(|h| h.parked().is_none() && !h.evicted.load(Ordering::SeqCst)).count() + starting
+    }
+
     /// Waits until some run leaves the registry, or a short while, at most until `deadline`.
     async fn left(&self, deadline: Instant) {
         let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
@@ -807,8 +875,15 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 }
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
-pub async fn resume(handle: &RunHandle, results: Vec<(String, ToolReply)>, sink: mpsc::Sender<Event>) -> bool {
-    handle.follow_tx.send(FollowUp { results, sink, input: None }).await.is_ok()
+pub async fn resume(
+    handle: &RunHandle,
+    results: Vec<(String, ToolReply)>,
+    req: &ChatRequest,
+    payer: Payer,
+    sink: mpsc::Sender<Event>,
+) -> bool {
+    let sent = conversation::Sent::new(req);
+    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -863,11 +938,51 @@ pub(crate) async fn codex_catalog(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     AgyInputTooLong,
+    Draining,
     Busy,
     /// The key has as many runs as it may have, and none of them waits for tool results.
     KeyBusy,
     Cli,
     Internal,
+}
+
+/// Whether a fresh run can start once a waiting run is ended for it, as far as that can be known.
+/// Every request asks this before it ends one: a run must not be lost to a request that is then
+/// refused. `key` is the named key's id with the most runs it may have; `too_long` says that
+/// the prompt is over its CLI's limit.
+pub(crate) fn can_start(
+    state: &State,
+    key: Option<(&str, usize)>,
+    account: Option<&crate::config::ClaudeAccount>,
+    too_long: bool,
+) -> Result<(), StartError> {
+    if state.is_draining() || *state.shutdown.borrow() {
+        return Err(StartError::Draining);
+    }
+    if too_long {
+        return Err(StartError::AgyInputTooLong);
+    }
+    room_for(state, key, account)
+}
+
+/// The part of [`can_start`] that `start` asks again.
+fn room_for(
+    state: &State,
+    key: Option<(&str, usize)>,
+    account: Option<&crate::config::ClaudeAccount>,
+) -> Result<(), StartError> {
+    if account.is_some_and(|a| !a.dir.is_dir()) {
+        return Err(StartError::Cli);
+    }
+    // Its limit may have been lowered below the runs that are at work.
+    if key.is_some_and(|(id, cap)| state.registry.at_work(id) >= cap.max(1)) {
+        return Err(StartError::KeyBusy);
+    }
+    // While slots are owed, that of a run that ends goes to no one.
+    if state.slots.available_permits() == 0 && state.slots_owed() {
+        return Err(StartError::Busy);
+    }
+    Ok(())
 }
 
 /// How long a request waits for the run it ended to make room.
@@ -881,6 +996,7 @@ pub(crate) struct StartOptions {
     pub response_usage: bool,
     pub room_coming: bool,
     pub image: Option<Arc<image_work::Lease>>,
+    pub agy_kept: Option<agy_session::Reserved>,
 }
 
 /// Starts a run for `req`, attached to `sink`.
@@ -905,7 +1021,7 @@ pub(crate) async fn start(
     sink: mpsc::Sender<Event>,
     meta: RunMeta,
     key_cap: Option<usize>,
-    StartOptions { room_coming, image, response_usage, account, session, claude_mode }: StartOptions,
+    StartOptions { room_coming, image, response_usage, account, session, claude_mode, mut agy_kept }: StartOptions,
 ) -> Result<tokio::task::JoinHandle<()>, StartError> {
     if *state.shutdown.borrow() {
         return Err(StartError::Busy);
@@ -919,6 +1035,9 @@ pub(crate) async fn start(
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
     let mut codex_scope =
         scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
+    // Asked before (see `can_start`), but things can have changed. A run of the key may still be
+    // on its way out here, so the key's limit is looked at below.
+    room_for(state, None, account.as_ref())?;
     let mut made_room = room_coming;
     let place = match (&meta.key_id, key_cap) {
         (Some(id), Some(cap)) => {
@@ -931,6 +1050,7 @@ pub(crate) async fn start(
                     state.registry.left(leaving_until).await;
                     continue;
                 }
+                room_for(state, Some((id, cap)), account.as_ref())?;
                 // At its limit: only a run of this same key that waits for tool results may go.
                 let Some(ended) = state.registry.evict_longest_parked_of(id) else {
                     return Err(StartError::KeyBusy);
@@ -945,14 +1065,15 @@ pub(crate) async fn start(
         _ => None,
     };
     let permit = match state.slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
+        // A `Slot` at once: if the client leaves before the run is up, it pays what is owed.
+        Ok(permit) => Slot::new(state, permit),
         // A run was ended just now for this request (above), or one is ended here: it gives its
         // slot back once its process is gone. Not while `max-runs` was lowered and slots are
         // still to be taken back: the slot of a run that ends then goes to no one, so the
         // waiting run is left alone and the request is told to try again.
         Err(_) if made_room || (!state.slots_owed() && state.registry.evict_longest_parked(key.as_ref())) => {
             match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
+                Ok(Ok(permit)) => Slot::new(state, permit),
                 _ => return Err(StartError::Busy),
             }
         }
@@ -1113,7 +1234,13 @@ pub(crate) async fn start(
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
                 let next =
                     agy::user_message_line(&user.clone().not_a_command().text()).ok_or(StartError::AgyInputTooLong)?;
-                if let Some((id, total)) = state.registry.claim_agy(scope, req, &limits).await {
+                // One reserved earlier is looked at again: making room can take a while.
+                agy_kept = agy_kept.or_else(|| agy_session::claim(state, scope, req, &limits));
+                let usable = match &agy_kept {
+                    Some(kept) => kept.usable().await,
+                    None => None,
+                };
+                if let Some((id, total)) = usable {
                     command.arg("--conversation").arg(&id);
                     agy_reader = Some(agy::Translator::resumed(total));
                     agy_retry = Some(agy_session::Retry { args, input });
@@ -1279,19 +1406,23 @@ pub(crate) async fn start(
             lines: LineReader::new(BufReader::new(stdout), max_line),
         }
     };
+    if let Some(kept) = agy_kept {
+        kept.spent();
+    }
     state.stats.run_started(&req.model);
     let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
     let cli_names: HashMap<String, String> =
         req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
         writer,
-        answer: String::new(),
+        sent: conversation::Sent::new(req),
+        payer: Payer::new(state, &handle.meta, &req.model),
         state: state.clone(),
         limits: (*limits).clone(),
         handle: handle.clone(),
         process,
         dir: Some(dir),
-        permit: Some(Slot::new(state, permit)),
+        permit: Some(permit),
         mcp_rx,
         follow_rx,
         shutdown: state.shutdown.clone(),
@@ -1479,7 +1610,8 @@ impl Process {
 
 struct Actor {
     writer: Option<mpsc::Sender<String>>,
-    answer: String,
+    sent: conversation::Sent,
+    payer: Payer,
     state: Arc<State>,
     limits: Limits,
     handle: Arc<RunHandle>,
@@ -1642,8 +1774,8 @@ impl Actor {
             // Even a Codex session that cannot save a thread (e.g. an image)
             // needs the outgoing text while waiting for tools.
             if let Some(c) = self.handle.conversation().as_mut() {
-                if self.answer.len().saturating_add(t.len()) <= self.limits.max_body {
-                    self.answer.push_str(t)
+                if self.sent.len().saturating_add(t.len()) <= self.limits.max_body {
+                    self.sent.push(t)
                 } else {
                     c.reusable = false
                 }
@@ -1827,12 +1959,12 @@ impl Actor {
                     {
                         let mut guard = self.handle.conversation();
                         let Some(c) = guard.as_mut() else { return Some(End::Internal) };
-                        c.assistant(std::mem::take(&mut self.answer), &[]);
+                        c.assistant(self.sent.take(false), &[]);
                         c.idle = true;
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
                     }
                     let usage = self.take_usage();
-                    if !self.deliver(usage, Event::Done(usage, finish)).await {
+                    if !self.deliver(Event::Done(self.payer.tokens(usage), finish)).await {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
@@ -1900,28 +2032,10 @@ impl Actor {
         usage
     }
 
-    /// Counts tokens into the usage history that no response carried (its client had gone, or
-    /// none was attached), so that what a key used is counted whether or not its answer arrived.
-    fn account(&self, usage: &Usage) {
-        if *usage == Usage::default() {
-            return;
-        }
-        let mut counts = crate::usage::Counts::default();
-        counts.tokens(usage);
-        let meta = &self.handle.meta;
-        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.record(crate::keys::now(), &meta.label, &self.handle.model, meta.route, &counts);
-    }
-
-    /// Sends the end of a response with its usage. When nobody takes it, the usage goes to the
-    /// history here, since the response's own count will not see it.
-    async fn deliver(&mut self, usage: Usage, event: Event) -> bool {
+    /// Sends the end of a response with its usage (see [`Tokens`]); false when nobody takes it.
+    async fn deliver(&mut self, event: Event) -> bool {
         let attached = self.sink.is_some();
-        let delivered = self.emit(event).await && attached;
-        if !delivered {
-            self.account(&usage);
-        }
-        delivered
+        self.emit(event).await && attached
     }
 
     /// Text of the answer, through the stop sequences.
@@ -1935,13 +2049,13 @@ impl Actor {
         if full {
             // The visible text reached the request's token limit.
             let usage = self.take_usage();
-            self.deliver(usage, Event::Done(usage, Finish::Length)).await;
+            self.deliver(Event::Done(self.payer.tokens(usage), Finish::Length)).await;
             return Some(End::Cut);
         }
         match hit {
             Some(stop) => {
                 let usage = self.take_usage();
-                self.deliver(usage, Event::Done(usage, Finish::StopSequence(stop))).await;
+                self.deliver(Event::Done(self.payer.tokens(usage), Finish::StopSequence(stop))).await;
                 Some(End::Cut)
             }
             None => None,
@@ -1968,7 +2082,7 @@ impl Actor {
             }
         }
         let usage = self.take_usage();
-        self.deliver(usage, Event::Done(usage, finish)).await;
+        self.deliver(Event::Done(self.payer.tokens(usage), finish)).await;
         End::Cut
     }
 
@@ -2054,7 +2168,7 @@ impl Actor {
         }
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         if let Some(c) = self.handle.conversation().as_mut() {
-            c.assistant(std::mem::take(&mut self.answer), &out)
+            c.assistant(self.sent.take(true), &out)
         }
         *self.handle.parked() = Some(Parked { calls: map.clone(), since: Instant::now() });
         let registered = self.state.registry.add_calls(&map, &self.handle);
@@ -2070,10 +2184,10 @@ impl Actor {
         };
         self.turn_chars = 0;
         if !registered {
-            self.account(&usage);
+            self.payer.count(&usage);
             return Some(End::Evicted);
         }
-        let delivered = self.deliver(usage, Event::ToolCalls(out, usage)).await;
+        let delivered = self.deliver(Event::ToolCalls(out, self.payer.tokens(usage))).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
@@ -2171,6 +2285,8 @@ impl Actor {
     fn on_follow(&mut self, follow: FollowUp) {
         self.parked_until = None;
         self.sink = Some(follow.sink);
+        self.sent = follow.sent;
+        self.payer = follow.payer;
         self.streamed = false;
         self.usage = Usage::default();
         self.announced = false;
@@ -2195,7 +2311,7 @@ impl Actor {
         if !conversation.reusable || self.saved.as_ref().is_some_and(|s| s.thread != thread) {
             return None;
         }
-        conversation.assistant(std::mem::take(&mut self.answer), &[]);
+        conversation.assistant(self.sent.take(false), &[]);
         let home = self.private_codex_home.clone()?;
         let start = self.saved.as_ref().map_or(0, |s| s.offset);
         let id = thread.clone();
@@ -2250,7 +2366,7 @@ impl Actor {
         }
         // What the run used and no response carried (the client had gone, the run was ended).
         let unheard = self.take_usage();
-        self.account(&unheard);
+        self.payer.count(&unheard);
         // Held MCP calls get an error answer as their senders drop.
         self.held.clear();
         let mut clean_exit = false;
@@ -2318,7 +2434,7 @@ impl Actor {
             self.state.registry.changed.notify_waiters();
             drop(removed);
             drop(self.permit.take());
-            self.deliver(usage, Event::Done(usage, Finish::Stop)).await;
+            self.deliver(Event::Done(self.payer.tokens(usage), Finish::Stop)).await;
             self.sink = None;
         }
         if let Some(dir) = self.dir.take() {
@@ -2533,7 +2649,7 @@ mod tests {
             registry.insert_run(&h, None);
             assert!(registry.add_calls(&parked(), &h));
             let (tx, mut rx) = mpsc::channel(1);
-            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Usage::default()));
+            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Tokens { usage: Usage::default(), payer: None }));
             tokio::pin!(delivery);
             if blocked {
                 tx.try_send(Event::Text("full".into())).unwrap();
@@ -2576,8 +2692,87 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         Arc::get_mut(&mut h).unwrap().follow_tx = tx;
         let (sink, _events) = mpsc::channel(1);
-        let (accepted, ()) = tokio::join!(send_turn(&h, "next".into(), sink), async move { drop(rx.recv().await) });
+        let req = ChatRequest::new("haiku", vec![]);
+        let payer = Payer::new(&Arc::new(crate::state::tests::state()), &h.meta, "haiku");
+        let (accepted, ()) =
+            tokio::join!(send_turn(&h, "next".into(), &req, payer, sink), async move { drop(rx.recv().await) });
         assert!(!accepted);
+    }
+
+    #[test]
+    fn a_fresh_run_can_start_only_with_a_folder_a_place_and_a_slot() {
+        let state = Arc::new(crate::state::tests::state());
+        let max = state.limits().max_runs;
+        let check = |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, false);
+        assert_eq!(check(None, None), Ok(()));
+        assert_eq!(can_start(&state, None, None, true), Err(StartError::AgyInputTooLong));
+
+        let mut account = crate::config::ClaudeAccount { name: "work".into(), keys: vec![], dir: std::env::temp_dir() };
+        assert_eq!(check(None, Some(&account)), Ok(()));
+        account.dir.push("model-gateway-no-such-folder");
+        assert_eq!(check(None, Some(&account)), Err(StartError::Cli));
+
+        // One run at work and one that waits: only the first counts against the key's limit.
+        let (busy, waiting) = (handle("haiku", None), handle("haiku", None));
+        *busy.parked() = None;
+        state.registry.insert_run(&busy, None);
+        state.registry.insert_run(&waiting, None);
+        assert_eq!(check(Some(("k1", 2)), None), Ok(()));
+        assert_eq!(check(Some(("k1", 1)), None), Err(StartError::KeyBusy));
+        assert_eq!(check(Some(("other", 1)), None), Ok(()));
+        busy.evicted.store(true, Ordering::SeqCst);
+        assert_eq!(check(Some(("k1", 1)), None), Ok(()), "it is on its way out");
+
+        let mut slots: Vec<_> = std::iter::from_fn(|| state.slots.clone().try_acquire_owned().ok()).collect();
+        assert_eq!(check(None, None), Ok(()), "a run that ends gives its slot");
+        state.resize_slots(max, max - 1);
+        assert_eq!(check(None, None), Err(StartError::Busy));
+        drop(slots.pop());
+        assert_eq!(check(None, None), Ok(()), "there is a free one");
+
+        state.draining.store(true, Ordering::SeqCst);
+        assert_eq!(check(None, None), Err(StartError::Draining));
+    }
+
+    /// A run started on Chat whose follow-up came on Messages: the last event of that answer,
+    /// left in the channel or read, is counted once and under Messages.
+    #[tokio::test]
+    async fn the_last_event_is_counted_once_on_the_route_it_answers_read_or_not() {
+        let usage = Usage { input: 5, output: 7, ..Usage::default() };
+        for read in [false, true] {
+            for calls in [false, true] {
+                let state = Arc::new(crate::state::tests::state());
+                let mut h = handle("haiku", Some("a"));
+                let (tx, mut follow_ups) = mpsc::channel(1);
+                Arc::get_mut(&mut h).unwrap().follow_tx = tx;
+                let meta = RunMeta { route: "messages", ..h.meta.clone() };
+                let (sink, mut events) = mpsc::channel(1);
+                let req = ChatRequest::new("haiku", vec![]);
+                assert!(resume(&h, vec![], &req, Payer::new(&state, &meta, "haiku"), sink).await);
+                let follow = follow_ups.recv().await.unwrap();
+                let tokens = follow.payer.tokens(usage);
+                let last = if calls { Event::ToolCalls(vec![], tokens) } else { Event::Done(tokens, Finish::Stop) };
+                assert_eq!(h.send_event(&follow.sink, last).await, None);
+                let rows = || state.history.lock().unwrap().summary(1, crate::keys::now())["by_route"].clone();
+                assert_eq!(rows(), serde_json::json!([]), "nothing is counted while the event waits");
+                if read {
+                    let (Some(Event::Done(tokens, _)) | Some(Event::ToolCalls(_, tokens))) = events.recv().await else {
+                        panic!("the last event")
+                    };
+                    // The response counts what it takes, as `server::Meter` does.
+                    let taken = tokens.take();
+                    assert_eq!(rows(), serde_json::json!([]));
+                    follow.payer.count(&taken);
+                }
+                drop(events);
+                let rows = rows();
+                assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+                assert_eq!(
+                    (&rows[0]["name"], &rows[0]["input"], &rows[0]["output"]),
+                    (&"messages".into(), &5.into(), &7.into())
+                );
+            }
+        }
     }
 
     #[test]

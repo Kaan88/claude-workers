@@ -156,31 +156,122 @@ struct Saved {
     total: Usage,
     expires: Instant,
     owned: Owned,
+    /// Its place among the saves (see `Store::save`).
+    number: u64,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Store {
     saved: VecDeque<Saved>,
     retired: VecDeque<Owned>,
+    saves: u64,
+}
+
+/// A kept conversation taken out of the store for one request. Unless its new process starts
+/// (`spent`), it goes back when this is dropped.
+pub(crate) struct Reserved {
+    state: Arc<State>,
+    saved: Option<Saved>,
+}
+
+impl Reserved {
+    fn new(state: &Arc<State>, saved: Saved) -> Self {
+        Self { state: state.clone(), saved: Some(saved) }
+    }
+
+    /// The conversation to go on in, if its database is as the gateway left it. A missing or
+    /// externally changed file must never be passed to --conversation.
+    pub(super) async fn usable(&self) -> Option<(String, Usage)> {
+        let saved = self.saved.as_ref()?;
+        saved.owned.intact().await.then(|| (saved.owned.id.clone(), saved.total))
+    }
+
+    pub(super) fn spent(mut self) {
+        self.saved = None;
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let Some(saved) = self.saved.take() else { return };
+        let most = self.state.limits().max_runs;
+        let mut inner = self.state.registry.inner();
+        let store = &mut inner.agy;
+        if store.saved.iter().any(|s| s.scope == saved.scope) {
+            store.retired.push_back(saved.owned);
+            return;
+        }
+        // Back in its place: the oldest goes first when there are too many.
+        let at = store.saved.iter().position(|s| s.number > saved.number).unwrap_or(store.saved.len());
+        store.saved.insert(at, saved);
+        store.trim(most);
+    }
+}
+
+impl Store {
+    fn take(&mut self, scope: Hash) -> Option<Saved> {
+        let index = self.saved.iter().position(|s| s.scope == scope)?;
+        self.saved.remove(index)
+    }
+
+    fn save(&mut self, mut saved: Saved) {
+        self.saves += 1;
+        saved.number = self.saves;
+        self.saved.push_back(saved);
+    }
+
+    fn trim(&mut self, most: usize) {
+        while self.saved.len() > most {
+            self.retired.extend(self.saved.pop_front().map(|old| old.owned));
+        }
+    }
+}
+
+/// Before any run is ended for a fresh AGY request: refuses one that is too long, and takes
+/// the kept conversation for one that fits only by going on in it.
+pub(crate) async fn reserve(
+    state: &Arc<State>,
+    req: &ChatRequest,
+    limits: &Limits,
+    session: Option<Hash>,
+    key: Option<&Secret>,
+    meta: &RunMeta,
+) -> Result<Option<Reserved>, StartError> {
+    let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
+    // Any nonce of the length `start` uses.
+    if !over(req.prompt(&"0".repeat(16)).1.text()) {
+        return Ok(None);
+    }
+    let too_long = StartError::AgyInputTooLong;
+    let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
+    if over(user.clone().not_a_command().text()) {
+        return Err(too_long);
+    }
+    let (id, key) = session.zip(key).ok_or(too_long)?;
+    let scope = Registry::scope(id, key, None, meta);
+    let saved = state.registry.inner().agy.take(scope).ok_or(too_long)?;
+    let reserved = Reserved::new(state, saved);
+    let goes_on =
+        reserved.saved.as_ref().is_some_and(|s| s.expires > Instant::now() && s.conversation.agy_matches(req, limits));
+    if !goes_on || reserved.usable().await.is_none() {
+        return Err(too_long);
+    }
+    Ok(Some(reserved))
+}
+
+/// The kept conversation this request goes on in. One it does not match is given up.
+pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<Reserved> {
+    let mut inner = state.registry.inner();
+    let saved = inner.agy.take(scope)?;
+    if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
+        inner.agy.retired.push_back(saved.owned);
+        return None;
+    }
+    drop(inner);
+    Some(Reserved::new(state, saved))
 }
 
 impl Registry {
-    pub(super) async fn claim_agy(&self, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<(String, Usage)> {
-        let saved = {
-            let mut inner = self.inner();
-            let sessions = &mut inner.agy.saved;
-            let index = sessions.iter().position(|s| s.scope == scope)?;
-            sessions.remove(index)?
-        };
-        if saved.expires <= Instant::now() || !saved.conversation.agy_matches(req, limits) {
-            self.inner().agy.retired.push_back(saved.owned);
-            return None;
-        }
-        // Taking the record under the registry lock gives this process exclusive use.
-        // Missing or externally changed files must never be passed to --conversation.
-        saved.owned.intact().await.then_some((saved.owned.id, saved.total))
-    }
-
     async fn expire_agy(&self, state: &State, all: bool) {
         loop {
             let expired = {
@@ -271,14 +362,14 @@ impl Actor {
             agy.total,
             conversation.filter(|c| c.reusable),
         ) {
-            conversation.assistant(std::mem::take(&mut self.answer), &[]);
+            conversation.assistant(self.sent.take(false), &[]);
             let expires = Instant::now() + self.limits.agy_idle_timeout;
-            store.saved.push_back(Saved { scope, total, conversation, owned, expires });
-            while store.saved.len() > self.limits.max_runs {
-                if let Some(old) = store.saved.pop_front() {
-                    store.retired.push_back(old.owned);
-                }
+            // `Store::take` finds one conversation of a scope: only the newest may be there.
+            if let Some(old) = store.take(scope) {
+                store.retired.push_back(old.owned);
             }
+            store.save(Saved { scope, total, conversation, owned, expires, number: 0 });
+            store.trim(self.limits.max_runs);
         } else {
             store.retired.push_back(owned);
         }
@@ -288,6 +379,29 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The idle time was lowered between the two: the newer one expires first.
+    #[test]
+    fn a_conversation_given_back_keeps_its_place_whatever_its_expiry() {
+        let state = Arc::new(crate::state::tests::state());
+        let req = ChatRequest::new("gemini", vec![]);
+        for (n, idle) in [(1, 1800), (2, 60)] {
+            let conversation = conversation::Conversation::new(None, &req, &state.limits(), Backend::Agy).unwrap();
+            let owned = Owned { id: String::new(), workspace: String::new(), fingerprint: [n; 32] };
+            let expires = Instant::now() + Duration::from_secs(idle);
+            let saved = Saved { scope: [n; 32], conversation, total: Usage::default(), expires, owned, number: 0 };
+            state.registry.inner().agy.save(saved);
+        }
+        let give_back = |n: u8| {
+            let saved = state.registry.inner().agy.take([n; 32]).unwrap();
+            drop(Reserved::new(&state, saved));
+            state.registry.inner().agy.saved.iter().map(|s| s.scope[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(give_back(2), [1, 2]);
+        assert_eq!(give_back(1), [1, 2]);
+        state.set_limits(Limits { max_runs: 1, ..(*state.limits()).clone() });
+        assert_eq!(give_back(1), [2], "the older one goes when there are too many");
+    }
 
     #[test]
     fn cleanup_needs_a_full_id_and_an_unambiguous_preview() {
