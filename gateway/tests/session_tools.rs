@@ -855,6 +855,31 @@ fn a_kept_antigravity_conversation_goes_with_the_change_to_another_cli() {
     }
 }
 
+/// A new process of Antigravity's own that cannot go on in what is kept gives it up too: here the
+/// request ends with a tool result that no run waits for, and the answer that would take the kept
+/// one's place never comes.
+#[test]
+fn a_kept_antigravity_conversation_goes_when_its_session_starts_without_it() {
+    let g = Agy.gateway(&[]);
+    let mut body = Agy.body("new question");
+    let mut answer = Agy.answer(&Agy.post(&g, &body, SESSION));
+    let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+    assert!(kept.exists());
+    let function = json!({"name":"lookup","arguments":"{}"});
+    answer["tool_calls"] = json!([{"id":"call_of_a_run_that_is_gone","type":"function","function":function}]);
+    let result = json!({"role":"tool","tool_call_id":"call_of_a_run_that_is_gone","content":"result only"});
+    body["messages"].as_array_mut().unwrap().extend([answer, result]);
+    let refused = Agy.post(&g, &body, SESSION);
+    // Its process started, and ended with an error.
+    assert_eq!((refused.status, g.records().len()), (400, 2), "{}", refused.body);
+    let start = std::time::Instant::now();
+    while kept.exists() {
+        assert!(start.elapsed() < Duration::from_secs(15), "the conversation was left behind");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    finish(&g);
+}
+
 /// The change to another CLI, or to another model of Antigravity's, does not come to a run: the
 /// conversation is still there for the session's next turn.
 #[test]

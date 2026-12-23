@@ -422,7 +422,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
         Some(cmd @ ("keys" | "key_new" | "key_revoke" | "key_rotate" | "key_prune" | "key_set" | "key_set_mode")) => {
             keys_command(state, cmd, request).await
         }
-        Some("reload") => match state.keys.reload(true) {
+        Some("reload") => match state.reload_keys(true) {
             Ok(changed) => ok(json!({"changed": changed})),
             Err(e) => err(&e),
         },
@@ -491,7 +491,7 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
             if let Some(said) = said {
                 log::line(format_args!("admin: {said}"));
                 // In force before the answer: a revoked key's next request is refused.
-                let _ = state.keys.reload(true);
+                let _ = state.reload_keys(true);
             }
             ok(answer)
         }
@@ -542,6 +542,8 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     // The bytes all request bodies may hold at once follow the number of runs.
     let budget = |runs| crate::server::body_budget_kib(max_body, runs);
     resize(&state.body_budget, budget(old_runs), budget(new_runs));
+    // A key without a limit of its own may have as many runs as `max-runs` gives it.
+    state.registry.recheck();
     Ok(())
 }
 

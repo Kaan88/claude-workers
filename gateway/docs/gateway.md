@@ -1020,6 +1020,7 @@ same way). A conversation of several turns begins with the gateway's own words a
     them it ends no waiting run any more, as it might be too late to use that run's room.
   - The key's limit, draining and the public switch are looked at again after the wait and right
     before the CLI starts. A request that waited does not start a run after `drain` or `public off`.
+    When the key's limit is raised, it goes on at once.
   - Requests that wait for a place of the same key get it in no fixed order. For a slot they wait
     in the order in which they came to it.
 - **A run ended for a request** hands its slot and its place among its key's runs straight to

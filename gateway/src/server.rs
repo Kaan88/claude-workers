@@ -1922,7 +1922,7 @@ async fn housekeeping(state: Arc<State>, usage_path: std::path::PathBuf, mut sto
             _ = stop.changed() => return,
         }
         state.registry.expire_saved(false).await;
-        match state.keys.reload(false) {
+        match state.reload_keys(false) {
             Ok(true) => {
                 reported = false;
                 log::line(format_args!("the keys file was read again"));

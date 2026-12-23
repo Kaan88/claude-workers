@@ -579,12 +579,14 @@ impl Inner {
 }
 
 impl Registry {
-    /// The key's runs and saved threads together stay within its limit. Only runs that are there
-    /// count, and none that is leaving: its place is free in a moment, or a run counted here has
-    /// it. A request that is still waiting may never start, and has its own thread with it.
+    /// The key's runs and saved threads together stay within its limit. Only runs with a process
+    /// count: one that is still being started may come to nothing, and looks at the threads itself
+    /// when it is there. None that is leaving: its place is free in a moment, or a run counted here
+    /// has it.
     pub(super) fn trim_saved(&self, key_id: &str, cap: usize) {
         let mut inner = self.inner();
-        let keep = cap.saturating_sub(inner.staying(key_id).count());
+        let started = |h: &&Arc<RunHandle>| inner.held.get(&h.run_id).is_some_and(|run| run.started);
+        let keep = cap.saturating_sub(inner.staying(key_id).filter(started).count());
         let mut removed = Vec::new();
         while inner.saved.iter().filter(|s| s.key_id.as_deref() == Some(key_id)).count() > keep {
             let Some(i) = inner.saved.iter().position(|s| s.key_id.as_deref() == Some(key_id)) else { break };

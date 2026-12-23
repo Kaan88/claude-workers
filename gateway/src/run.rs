@@ -527,12 +527,19 @@ impl RunHandle {
 }
 
 /// The live runs, by run id (for the MCP endpoint) and by the ids of their waiting tool calls.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Registry {
     inner: Mutex<Inner>,
-    /// Told whenever a run leaves the registry (a request that ended a run to make room waits
-    /// for exactly that).
-    changed: Notify,
+    /// Told whenever a request that waits may find room: a run left, a key's place came free, or
+    /// a limit was changed.
+    changed: Arc<Notify>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        let inner = Inner::default();
+        Registry { changed: inner.places.freed.clone(), inner: Mutex::new(inner) }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -556,11 +563,15 @@ struct Inner {
 /// How many places of each named key are taken: one for each [`KeyPlace`] there is, whoever has it.
 /// Locked alone or under the registry's lock.
 #[derive(Debug, Default, Clone)]
-struct Places(Arc<Mutex<HashMap<String, usize>>>);
+struct Places {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    /// Told when one is given back: the registry's `changed`.
+    freed: Arc<Notify>,
+}
 
 impl Places {
     fn counts(&self) -> MutexGuard<'_, HashMap<String, usize>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn of(&self, key_id: &str) -> usize {
@@ -591,6 +602,8 @@ impl Drop for KeyPlace {
                 counts.remove(&self.key_id);
             }
         }
+        drop(counts);
+        self.places.freed.notify_waiters();
     }
 }
 
@@ -608,6 +621,8 @@ struct Held {
     /// Takes the slot for the request the run was ended for.
     heir: Option<oneshot::Sender<Slot>>,
     leaving: bool,
+    /// Its process is there. Until then the run may still come to nothing.
+    started: bool,
 }
 
 /// What a request has of a run that was ended for it. Dropped (the request is refused, fails or
@@ -630,6 +645,12 @@ struct Registered {
 }
 
 impl Registered {
+    fn started(&self) {
+        if let Some(run) = self.state.registry.inner().held.get_mut(&self.handle.run_id) {
+            run.started = true;
+        }
+    }
+
     fn leave(&self) {
         self.state.registry.inner().leave(&self.handle);
     }
@@ -675,6 +696,13 @@ impl Inner {
         let has =
             |run: &&Held| (run.leaving || !leaving) && run.place.as_ref().is_some_and(|place| place.key_id == key_id);
         self.held.values().filter(has).count()
+    }
+
+    /// Whether a run of the key has to end for a request: the key is at its limit, or over it when
+    /// the request has a place already, and no run of it is on its way out.
+    fn must_end_one(&self, key_id: &str, cap: usize, has_place: bool) -> bool {
+        let others = self.places_of(key_id) - usize::from(has_place);
+        others >= cap && self.places_held(key_id, true) == 0
     }
 
     /// Takes a place among the key's runs if it has fewer than `cap`.
@@ -782,13 +810,24 @@ impl Registry {
         place: Option<bool>,
         eligible: impl FnOnce(&Parked) -> bool,
     ) -> Option<Inherited> {
+        self.end_waiting_if(handle, place, eligible, |_| true)
+    }
+
+    /// The same, if it is still `needed` in the step that ends the run.
+    fn end_waiting_if(
+        &self,
+        handle: &RunHandle,
+        place: Option<bool>,
+        eligible: impl FnOnce(&Parked) -> bool,
+        needed: impl FnOnce(&Inner) -> bool,
+    ) -> Option<Inherited> {
         let mut parked = handle.parked();
         if !eligible(parked.as_ref()?) {
             return None;
         }
         let inherited = {
             let mut inner = self.inner();
-            if !inner.leave(handle) {
+            if !needed(&inner) || !inner.leave(handle) {
                 return None;
             }
             handle.evicted.store(true, Ordering::SeqCst);
@@ -909,7 +948,7 @@ impl Registry {
     fn insert_run(&self, handle: &Arc<RunHandle>, place: Option<KeyPlace>) {
         let mut inner = self.inner();
         let place = place.or_else(|| handle.meta.key_id.as_deref().map(|id| inner.places.take(id)));
-        inner.held.insert(handle.run_id.clone(), Held { place, ..Default::default() });
+        inner.held.insert(handle.run_id.clone(), Held { place, started: true, ..Default::default() });
         inner.runs.insert(handle.run_id.clone(), handle.clone());
     }
 
@@ -958,15 +997,27 @@ impl Registry {
     /// Reclaim completed sessions first. Pending tools can only be evicted by their own key.
     /// Only the slot goes to the caller, which has its key's place already.
     fn evict_longest_parked(&self, key: Option<&Secret>) -> Option<Inherited> {
-        self.evict_longest(|h| h.key_matches(key), true, false)
+        self.evict_longest(|h| h.key_matches(key), true, false, |_| true)
     }
 
     /// The same for a named key, by its id; with `place` the run's place goes to the caller too.
-    fn evict_longest_parked_of(&self, key_id: &str, place: bool) -> Option<Inherited> {
-        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id), false, place)
+    /// `needed` is asked in the step that ends the run: what the caller counted can have changed.
+    fn evict_longest_parked_of(
+        &self,
+        key_id: &str,
+        place: bool,
+        needed: impl FnMut(&Inner) -> bool,
+    ) -> Option<Inherited> {
+        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id), false, place, needed)
     }
 
-    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool, global: bool, place: bool) -> Option<Inherited> {
+    fn evict_longest(
+        &self,
+        mine: impl Fn(&RunHandle) -> bool,
+        global: bool,
+        place: bool,
+        mut needed: impl FnMut(&Inner) -> bool,
+    ) -> Option<Inherited> {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
         let mut parked: Vec<_> = runs
             .into_iter()
@@ -977,7 +1028,8 @@ impl Registry {
             .collect();
         parked.sort_by_key(|(pending, since, _)| (*pending, *since));
         parked.into_iter().find_map(|(pending, since, handle)| {
-            self.end_waiting(&handle, Some(place), |p| p.since == since && pending != p.calls.is_empty())
+            let same = |p: &Parked| p.since == since && pending != p.calls.is_empty();
+            self.end_waiting_if(&handle, Some(place), same, &mut needed)
         })
     }
 }
@@ -1208,6 +1260,9 @@ struct Admission<'a> {
     public: Option<u64>,
     /// The operator's own test runs while the gateway is draining, too.
     operator: bool,
+    /// What a test does between the count and the end of a waiting run.
+    #[cfg(test)]
+    in_between: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
 impl Admission<'_> {
@@ -1224,6 +1279,10 @@ impl Admission<'_> {
     }
 
     fn may_end_a_run(&self) -> bool {
+        #[cfg(test)]
+        if let Some(act) = &self.in_between {
+            act();
+        }
         Instant::now() + TIME_TO_LEAVE <= self.until
     }
 }
@@ -1288,7 +1347,16 @@ async fn place_for(
             return Err(StartError::KeyBusy);
         }
         // At its limit: only a run of this same key that waits for tool results may go.
-        let ended = registry.evict_longest_parked_of(id, place.is_none()).ok_or(StartError::KeyBusy)?;
+        // The count above can be out of date by now, so it is made again in the step that ends one.
+        let has_place = place.is_some();
+        let needed = |inner: &Inner| inner.must_end_one(id, state.key_runs(id, asked), has_place);
+        let Some(ended) = registry.evict_longest_parked_of(id, !has_place, needed) else {
+            if needed(&registry.inner()) {
+                return Err(StartError::KeyBusy);
+            }
+            // Room came meanwhile, or is coming.
+            continue;
+        };
         place = place.or(ended.place);
         if let Some(slot) = slot.as_deref_mut().filter(|slot| slot.is_none()) {
             *slot = ended.slot;
@@ -1402,6 +1470,8 @@ async fn launch(
         until: Instant::now() + ROOM_WAIT,
         public: meta.public.then(|| state.registry.inner().public_cuts),
         operator,
+        #[cfg(test)]
+        in_between: None,
     };
     let limits = state.limits();
     let routing = state.routing();
@@ -1481,8 +1551,6 @@ async fn launch(
     };
     let mut codex_work = None;
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
-    // A session that goes on elsewhere, or otherwise than Antigravity knows it.
-    let mut outdated_agy = backend != Backend::Agy;
     let mut agy_id = None;
     let mut agy_retry = None;
     let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
@@ -1604,7 +1672,6 @@ async fn launch(
                 // One reserved earlier is looked at again: making room can take a while.
                 if agy_kept.is_none() {
                     agy_kept = agy_session::claim(state, scope, req, &limits);
-                    outdated_agy = agy_kept.is_none();
                 }
                 let usable = match &agy_kept {
                     Some(kept) => kept.usable().await,
@@ -1793,10 +1860,13 @@ async fn launch(
         }
     };
     // The process is there: what was kept for the session's next turn is used, or out of date.
-    match (agy_kept, scope) {
-        (Some(kept), _) => kept.spent(),
-        (None, Some(scope)) if outdated_agy => state.registry.retire_agy(scope),
-        _ => {}
+    seat.started();
+    if let Some(kept) = agy_kept {
+        kept.spent();
+    }
+    if let Some(scope) = scope {
+        // One it goes on in was taken out before: any that is there is an older one.
+        state.registry.retire_agy(scope);
     }
     let saved = thread.take().and_then(conversation::Reserved::spent).filter(|_| resumes);
     if let Some((id, cap)) = named {
@@ -3202,7 +3272,7 @@ mod tests {
     }
 
     pub(super) fn admission(state: &Arc<State>) -> Admission<'_> {
-        Admission { state, until: Instant::now() + ROOM_WAIT, public: None, operator: false }
+        Admission { state, until: Instant::now() + ROOM_WAIT, public: None, operator: false, in_between: None }
     }
 
     #[test]
@@ -3550,11 +3620,11 @@ mod tests {
             started: Instant::now(),
         });
         registry.insert_run(&theirs, None);
-        assert!(registry.evict_longest_parked_of("nobody", true).is_none());
-        assert!(registry.evict_longest_parked_of("k1", true).is_some(), "its own waiting run");
+        assert!(registry.evict_longest_parked_of("nobody", true, |_| true).is_none());
+        assert!(registry.evict_longest_parked_of("k1", true, |_| true).is_some(), "its own waiting run");
         assert!(run.evicted.load(Ordering::SeqCst));
         assert!(theirs.parked().is_some() && !theirs.evicted.load(Ordering::SeqCst));
-        assert!(registry.evict_longest_parked_of("k1", true).is_none(), "nothing of k1 waits any more");
+        assert!(registry.evict_longest_parked_of("k1", true, |_| true).is_none(), "nothing of k1 waits any more");
         assert_eq!(registry.parked_count(), 1);
     }
 
@@ -3680,7 +3750,7 @@ mod tests {
         *first.parked() = Some(Parked { calls: parked(), since: Instant::now() });
         first.evicted.store(false, Ordering::SeqCst);
         state.registry.insert_run(&first, None);
-        let mut inherited = state.registry.evict_longest_parked_of("k1", true).unwrap();
+        let mut inherited = state.registry.evict_longest_parked_of("k1", true, |_| true).unwrap();
         assert_eq!(places(), 2, "the successor counts and the run does not");
         // The limit is 1 by now: the other waiting run goes as well before the place is used.
         let admission = admission(&state);

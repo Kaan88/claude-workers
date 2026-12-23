@@ -126,6 +126,14 @@ impl State {
         }
     }
 
+    /// Reads the keys file again (see `KeyStore::reload`). A key may have more runs since: the
+    /// requests that wait look again.
+    pub fn reload_keys(&self, force: bool) -> Result<bool, String> {
+        let changed = self.keys.reload(force);
+        self.registry.recheck();
+        changed
+    }
+
     /// For the time a limit is being changed (see `admin::set_limit`): one change at a time.
     pub fn changing_limits(&self) -> std::sync::MutexGuard<'_, ()> {
         self.limits_change.lock().unwrap_or_else(|e| e.into_inner())

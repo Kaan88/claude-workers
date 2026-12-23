@@ -2,6 +2,7 @@
 use super::conversation::{Conversation, Next, Saved};
 use super::tests::{admission, handle, parked};
 use super::*;
+use crate::keys::{KeyFile, KeyOptions, KeyStore};
 use crate::openai::Message;
 use std::future::Future;
 
@@ -644,7 +645,8 @@ async fn a_run_whose_code_fails_gives_everything_back() {
             let run = tokio::spawn(launch_by(&state, &with_lookup(), sink, run_by(script)).await.run());
             cli.says(&a_call());
             soon(async { while !matches!(events.recv().await.expect("the calls"), Event::ToolCalls(..)) {} }).await;
-            let room_coming = successor.then(|| state.registry.evict_longest_parked_of(KEY_ID, true).unwrap());
+            let room_coming =
+                successor.then(|| state.registry.evict_longest_parked_of(KEY_ID, true, |_| true).unwrap());
             if !(successor && as_it_ends) {
                 cli.say.send(Say::Panic).unwrap();
             }
@@ -735,6 +737,161 @@ async fn a_waiting_requests_own_thread_is_kept_for_it() {
         state.registry.trim_saved(KEY_ID, 1);
         assert!(state.registry.inner().saved.is_empty());
         gone(&state, &busy, two);
+    }
+}
+
+/// Two sessions of a key start, and it has a saved thread of a third. While one of them may still
+/// come to nothing, the other does not throw away a thread that has room without it.
+#[tokio::test]
+async fn a_run_that_has_not_started_costs_no_saved_thread() {
+    let state = state(4);
+    let req = ChatRequest::new("haiku", vec![Message::User("one".into())]);
+    state.registry.inner().save(thread(&state, &req, [9; 32]));
+    let kept = || state.registry.inner().saved.len();
+    let meta = handle("haiku", None).meta.clone();
+    let run = |session| {
+        let (_cli, script) = Cli::new();
+        let options = StartOptions { session: Some([session; 32]), ..run_by(script) };
+        launch(&state, &req, Some(key()), mpsc::channel(1).0, meta.clone(), Some(2), options)
+    };
+    let place = state.registry.inner().take_place(KEY_ID, 2);
+    let unstarted = Registry::admit(&state, &handle("haiku", Some("a")), (place, slot(&state)), |_| Ok(())).ok();
+    let started = soon(run(2)).await.unwrap();
+    assert_eq!((kept(), places(&state)), (1, 2), "both count for the limit, one for the thread");
+    // Its CLI could not be started.
+    drop(unstarted);
+    assert_eq!(kept(), 1);
+    let second = soon(run(3)).await.unwrap();
+    assert_eq!(kept(), 0, "two runs are all the key may have");
+    drop((started, second));
+}
+
+/// What a request counted can change before it ends a waiting run for its key's place: then no run
+/// is ended for nothing, and the request looks again.
+#[tokio::test]
+async fn a_waiting_run_is_ended_only_if_that_is_still_needed() {
+    // After a limit was lowered from 4 to 3 two requests with a place are one run too many. For
+    // one without a place the key is full.
+    let cases = [
+        ("another ends one", true, true),
+        ("another ends the only one", true, false),
+        ("the limit is back", true, true),
+        ("a place is free", false, true),
+    ];
+    for (what, has_place, two_wait) in cases {
+        let mut state = state(6);
+        let mut keys = KeyFile::default();
+        let limited = |runs| KeyOptions { max_runs: Some(runs), ..Default::default() };
+        let id = keys.generate("phone", limited(3)).unwrap().1.id;
+        let file = KeysFile::new(&keys);
+        Arc::get_mut(&mut state).unwrap().keys = KeyStore::new(vec![], Some(file.0.clone())).unwrap();
+        let mine = || {
+            let mut run = handle("haiku", Some("a"));
+            Arc::get_mut(&mut run).unwrap().meta.key_id = Some(id.clone());
+            state.registry.insert_run(&run, None);
+            run
+        };
+        let first = mine();
+        let second = two_wait.then(mine);
+        let _at_work = (!two_wait).then(|| state.registry.inner().take_place(&id, 9));
+        let ended = what.starts_with("another");
+        let other = Mutex::new(state.registry.inner().take_place(&id, 9));
+        let own = has_place.then(|| state.registry.inner().take_place(&id, 9).unwrap());
+        let mut admission = admission(&state);
+        admission.in_between = Some(Box::new(|| match what {
+            _ if ended => drop(state.registry.end_waiting(&first, Some(false), |_| true)),
+            "the limit is back" => {
+                keys_limit(&file, &id, 4);
+                state.reload_keys(true).unwrap();
+            }
+            _ => drop(other.lock().unwrap().take()),
+        }));
+        let mut place = Box::pin(place_for(&admission, (&id, 3), None, own, None));
+        let there = now(&mut place).await;
+        assert!(second.is_none_or(|run| !run.evicted.load(Ordering::SeqCst)), "{what}: ended for nothing");
+        assert_eq!(first.evicted.load(Ordering::SeqCst), ended, "{what}");
+        if ended {
+            assert!(there.is_none(), "{what}: it waits for that one");
+            gone(&state, &first, slot(&state));
+            soon(place).await.unwrap();
+        } else {
+            assert!(there.expect(what).is_ok());
+        }
+    }
+}
+
+/// A keys file of the test's own.
+struct KeysFile(std::path::PathBuf);
+
+impl KeysFile {
+    fn new(keys: &KeyFile) -> KeysFile {
+        let file = KeysFile(std::env::temp_dir().join(format!("gateway-keys-{}.json", random_hex(8).unwrap())));
+        keys.save(&file.0).unwrap();
+        file
+    }
+}
+
+impl Drop for KeysFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The limit as another program writes it into the file.
+fn keys_limit(file: &KeysFile, id: &str, runs: usize) {
+    let mut keys = KeyFile::load(&file.0).unwrap();
+    keys.keys.iter_mut().find(|key| key.id == id).unwrap().max_runs = Some(runs);
+    keys.save(&file.0).unwrap();
+}
+
+/// A request waits for the place of a run that is leaving. It goes on as soon as there is another:
+/// one that a request gave back, or one more under a raised limit.
+#[tokio::test]
+async fn a_request_that_waits_for_a_place_sees_every_place_that_comes() {
+    use serde_json::json;
+    for how in ["given back", "key_set", "reload", "file", "max-runs"] {
+        let mut state = state(2);
+        let mut keys = KeyFile::default();
+        let own_limit = (how != "max-runs").then_some(1);
+        let id = keys.generate("phone", KeyOptions { max_runs: own_limit, ..Default::default() }).unwrap().1.id;
+        let file = KeysFile::new(&keys);
+        Arc::get_mut(&mut state).unwrap().keys = KeyStore::new(vec![], Some(file.0.clone())).unwrap();
+        let mut leaving = handle("haiku", Some("a"));
+        Arc::get_mut(&mut leaving).unwrap().meta.key_id = Some(id.clone());
+        let mut other = None;
+        if how == "given back" {
+            keys_limit(&file, &id, 2);
+            state.keys.reload(true).unwrap();
+            other = state.registry.inner().take_place(&id, 2);
+        }
+        state.registry.insert_run(&leaving, None);
+        state.registry.inner().leave(&leaving);
+        let admission = admission(&state);
+        let mut place = Box::pin(place_for(&admission, (&id, 1), None, None, None));
+        assert!(now(&mut place).await.is_none(), "{how}");
+        let ok = |answer: serde_json::Value| assert_eq!(answer["ok"], true, "{how}: {answer}");
+        match how {
+            "given back" => drop(other),
+            "key_set" => ok(crate::admin::handle(
+                &state,
+                &json!({"cmd": "key_set", "name": id, "max_runs": 2, "models": null, "routes": null, "expires": "keep"}),
+            )
+            .await),
+            "max-runs" => {
+                ok(crate::admin::handle(&state, &json!({"cmd": "set", "name": "max-runs", "value": "4"})).await)
+            }
+            _ => {
+                keys_limit(&file, &id, 2);
+                if how == "reload" {
+                    ok(crate::admin::handle(&state, &json!({"cmd": "reload"})).await);
+                } else {
+                    // As the gateway looks at the file by itself.
+                    assert!(state.reload_keys(false).unwrap());
+                }
+            }
+        }
+        assert!(now(&mut place).await.expect(how).is_ok(), "{how}");
+        assert!(state.registry.is_leaving(&leaving), "the run is still there");
     }
 }
 
