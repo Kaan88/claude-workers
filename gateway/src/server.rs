@@ -988,12 +988,6 @@ async fn answer(
     if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
     }
-    if !backend.supports_image_input()
-        && (shape.images > 0
-            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
-    {
-        return Err(Refusal::AgyImages);
-    }
     let meta = RunMeta {
         route: route_name,
         protocol: match protocol {
@@ -1034,6 +1028,21 @@ async fn answer(
                 return Err(Refusal::ToolScope);
             }
         }
+    }
+    if !backend.supports_image_input()
+        && (shape.images > 0
+            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
+    {
+        // The run that waits for these results can never get them.
+        let mut results = chat.trailing_results();
+        if let (true, Some(openai::AfterResults::Reminders(with) | openai::AfterResults::UserTurn(with))) =
+            (results.is_empty(), chat.after_results())
+        {
+            results = with;
+        }
+        results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
+        run::abandon(&state.registry, &results, key.as_ref());
+        return Err(Refusal::AgyImages);
     }
     // Reserve before possibly abandoning a waiting turn. A competing request
     // must not start another run in the gap between eviction and replacement.

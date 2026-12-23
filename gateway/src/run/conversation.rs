@@ -143,24 +143,17 @@ impl Restart {
 }
 
 // Only the tool definitions are a set. Call and message order remain significant.
-fn same_tools(left: &[ToolDef], right: &[ToolDef]) -> bool {
-    left.len() == right.len() && left.iter().all(|tool| right.contains(tool))
+fn same_tools(left: &[ToolDef], right: &[&ToolDef]) -> bool {
+    left.len() == right.len() && left.iter().all(|tool| right.contains(&tool))
 }
 
-fn agy_options(req: &ChatRequest, limits: &Limits) -> Option<Hash> {
-    let mut tools: Vec<_> = req.tools.iter().collect();
+/// What an AGY process is started with, the choice of tools its system prompt asks for included.
+/// Stop sequences, the token limit and parallel calls are the gateway's own work: each request's
+/// hold for its answer.
+fn agy_options(req: &ChatRequest, limits: &Limits, choice: &openai::Choice) -> Option<Hash> {
+    let mut tools: Vec<_> = req.all_tools().collect();
     tools.sort_by_key(|t| &t.name);
-    let settings = (
-        &req.model,
-        &req.effort,
-        req.notes(),
-        limits.client_note,
-        req.parallel_calls,
-        &req.assistant_prefill,
-        &req.stop,
-        req.max_tokens,
-        tools,
-    );
+    let settings = (&req.model, &req.effort, req.notes_with(choice), limits.client_note, &req.assistant_prefill, tools);
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
 }
 
@@ -180,6 +173,7 @@ pub(super) struct Conversation {
     id: Option<Hash>,
     agy: bool,
     options: Hash,
+    choice: openai::Choice,
     model: String,
     history: Option<Vec<Stamp>>,
     pending: Option<Pending>,
@@ -208,7 +202,7 @@ impl Conversation {
         let agy = backend == Backend::Agy;
         let options = if agy {
             // Even a one-off run needs a digest while waiting for tool results.
-            agy_options(req, limits)?
+            agy_options(req, limits, &req.choice)?
         } else {
             id?;
             options(req, limits)
@@ -217,6 +211,7 @@ impl Conversation {
             id,
             agy,
             options,
+            choice: req.choice.clone(),
             model: req.model.clone(),
             history: history(&req.messages),
             pending: None,
@@ -280,7 +275,7 @@ impl Conversation {
         !user.text().trim().is_empty()
             && req.assistant_prefill.is_none()
             && self.reusable
-            && Some(self.options) == agy_options(req, limits)
+            && Some(self.options) == agy_options(req, limits, &req.choice)
             && self.difference(earlier, &[]).is_none()
     }
     pub(super) fn assistant(&mut self, text: String, calls: &[OutCall]) {
@@ -288,7 +283,7 @@ impl Conversation {
             .iter()
             .map(|c| CallIn { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
             .collect();
-        if !self.agy && calls.len() > 1 {
+        if calls.len() > 1 {
             self.pending = calls
                 .iter()
                 .map(|c| Some((c.id.clone(), call_hash(c)?)))
@@ -313,7 +308,9 @@ impl RunHandle {
         if self.model != req.model {
             return Some(Restart::Model);
         }
-        if self.tools != req.tools && (!c.agy || !same_tools(&self.tools, &req.tools)) {
+        let same = self.tools == req.tools
+            || c.agy && !req.tools.is_empty() && same_tools(&self.tools, &req.all_tools().collect::<Vec<_>>());
+        if !same {
             return Some(Restart::Tools);
         }
         let Some(end) = tool_boundary(&req.messages) else {
@@ -327,7 +324,10 @@ impl RunHandle {
             if let Some(i) = req.messages[end..].iter().position(|m| matches!(m, Message::System(_))) {
                 return Some(Restart::History(end + i, "system"));
             }
-            if !c.reusable || Some(c.options) != agy_options(req, limits) {
+            // `auto` asks for less than the process was told: it can go on. The next user turn is
+            // compared with what it was told (see `agy_matches`).
+            let asks_more = req.choice != c.choice && req.choice != openai::Choice::Auto;
+            if !c.reusable || asks_more || Some(c.options) != agy_options(req, limits, &c.choice) {
                 return Some(Restart::Options);
             }
         }
@@ -552,7 +552,8 @@ pub(crate) async fn send_turn(
 ) -> Result<(), Inherited> {
     let (accepted, rx) = oneshot::channel();
     let sent = Sent::new(req);
-    let turn = FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer };
+    let allowed = Allowed::new(req);
+    let turn = FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer, allowed };
     match h.follow_tx.send(turn).await {
         Ok(()) => rx.await.unwrap_or_else(|_| Err(registry.bequeath(h))),
         // It was leaving before the turn came.
@@ -588,6 +589,7 @@ mod tests {
             id: Some([1; 32]),
             agy: false,
             options: [0; 32],
+            choice: Default::default(),
             model: "haiku".into(),
             pending: None,
             history: None,

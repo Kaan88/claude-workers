@@ -254,13 +254,14 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         }
     }
     openai::check_conversation(&messages, limits)?;
-    let (tools, choice) = match choice {
-        None => (Vec::new(), Choice::Auto),
+    let (tools, others, choice) = match choice {
+        None => (Vec::new(), Vec::new(), Choice::Auto),
         Some(choice) => openai::apply_choice(tools_of(&body, limits)?, choice)?,
     };
     Ok(ChatRequest {
         stream,
         tools,
+        others,
         effort,
         thinking: openai::thinking_of(body.get("thinking")),
         max_tokens,

@@ -8,4 +8,7 @@ Gateway sessions now use the history you send after a compaction, even during a 
 - A request that waits for room no longer starts after draining begins or public access is switched off, and it follows a key limit changed meanwhile.
 - Without a session, changing the model to Antigravity during a tool call returns 409, as the opposite change already did.
 - Claude leaves compaction to the client in session mode. Invalid session headers return 400. A 409 distinguishes incorrect results from results for another account, route or session.
+- Antigravity models can read tool results over 10 KiB (10,240 bytes) in full. The gateway hands them over in parts, which the model reads with a tool of the gateway's own, instead of letting the CLI cut out the middle.
+- With Antigravity models, a forced tool call (`tool_choice`) followed by `auto` keeps the waiting run, and `max_tokens`, stop sequences and `parallel_tool_calls` may change between requests.
+- A tool result with an image, which Antigravity models cannot take, no longer leaves a run waiting.
 - Update separately hosted Gateway servers to use these changes.
