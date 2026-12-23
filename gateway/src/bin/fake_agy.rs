@@ -6,7 +6,9 @@
 //! (`init`, `step_update`, `result`) to standard output, enforces the suffixed-model / `--effort`
 //! conflict check, and when `.agents/mcp_config.json` exists in its working directory it talks
 //! JSON-RPC to `mcpServers.app` (`server/discover`, `initialize`, `notifications/initialized`,
-//! `tools/list`, `tools/call`).
+//! `tools/list`, `tools/call`). As agy 1.6.3 does, it gives the model only the two ends of a
+//! tool result over 10,240 bytes, and the first 49,115 bytes of an error. Its model reads the parts
+//! of a result that says it comes in parts.
 //!
 //! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
 
@@ -129,6 +131,7 @@ fn main() -> ExitCode {
         "settings": settings,
         "mcp_config": mcp_config,
         "calls": [],
+        "parts": [],
     });
 
     if resume.is_some() && (prior.is_none() || scenario["missing"] == true) {
@@ -310,8 +313,21 @@ fn main() -> ExitCode {
                 });
                 next_id += 1;
                 let (status, reply) = rpc(url, auth, req);
-                let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
                 let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
+                let mut text = shown(&reply);
+                if let Some(asks) = asks_for_parts(&text) {
+                    text = text.split_once('\n').map(|(_, part)| part.to_string()).unwrap_or_default();
+                    for (tool, arguments) in asks {
+                        let req = json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+                            "params": {"name": tool, "arguments": arguments}});
+                        next_id += 1;
+                        let part = shown(&rpc(url, auth, req).1);
+                        text.push_str(part.split_once('\n').map(|(_, part)| part).unwrap_or_default());
+                        if let Some(list) = record["parts"].as_array_mut() {
+                            list.push(json!({"tool": tool, "text": part}));
+                        }
+                    }
+                }
                 line(json!({
                     "event": "step_update",
                     "step_update": {
@@ -365,6 +381,41 @@ fn main() -> ExitCode {
         }
     }));
     ExitCode::SUCCESS
+}
+
+/// What the model sees of a tool's result.
+fn shown(reply: &Value) -> String {
+    const WHOLE: usize = 10_240;
+    const END: usize = 4_948;
+    const ERROR: usize = 49_115;
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let is_error = reply["result"]["isError"] == true;
+    if text.len() <= if is_error { ERROR } else { WHOLE } {
+        return text.to_string();
+    }
+    if is_error {
+        let head = text.floor_char_boundary(ERROR);
+        return format!("{}<truncated {} bytes>", &text[..head], text.len() - head);
+    }
+    let (head, tail) = (text.floor_char_boundary(END), text.ceil_char_boundary(text.len() - END));
+    format!(
+        "The tool's output was truncated due to being too long. You can find the full output in a file at \
+         file:///fake.\nHere is a preview with the middle of the output truncated:\n{}\n<truncated {} of {} \
+         bytes from the middle of the output>\n{}",
+        &text[..head],
+        tail - head,
+        text.len(),
+        &text[tail..]
+    )
+}
+
+/// The calls that read the other parts of a result given in parts, as its first line says.
+fn asks_for_parts(text: &str) -> Option<Vec<(String, Value)>> {
+    let note = text.strip_prefix("[Part 1 of ")?.lines().next()?;
+    let count: u64 = note.split(' ').next()?.parse().ok()?;
+    let (tool, rest) = note.split_once(" with the tool ")?.1.split_once(" (result \"")?;
+    let id = rest.split('"').next()?;
+    Some((2..=count).map(|part| (tool.to_string(), json!({"result": id, "part": part}))).collect())
 }
 
 fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {

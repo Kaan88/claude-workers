@@ -5,7 +5,8 @@
 //! JSON-RPC over plain `application/json` for the CLI: `initialize`, `tools/list` with the client's
 //! tools, and `tools/call`, which waits for the client's result. The result is passed to the CLI
 //! unchanged as the tool's text content (marked as an error when the client says it is one); the
-//! gateway adds nothing to it.
+//! gateway adds nothing to it. Only a result too long for the Antigravity CLI goes in parts, the
+//! later ones through a tool of the gateway's own (see `agy::LongResults`).
 //!
 //! The Claude CLI says which of the model's tool uses a call belongs to
 //! (`_meta.claudecode/toolUseId`). The Codex CLI does not, and for its runs the call itself is
@@ -78,7 +79,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("ping") => rpc(id, Ok(json!({}))),
         Some("tools/list") => {
-            let tools: Vec<Value> = run
+            let mut tools: Vec<Value> = run
                 .tools
                 .iter()
                 // A name too long for the CLI goes by a short alias (see `openai::cli_tool_name`).
@@ -88,6 +89,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                         "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}})
                 })
                 .collect();
+            tools.extend(run.long_results.as_ref().map(|long| long.definition()));
             if let Some(tx) = &run.terminal_tools {
                 let _ = tx.try_send(());
             }
@@ -95,6 +97,15 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(long) = run.long_results.as_ref().filter(|long| long.tool == name) {
+                return rpc(
+                    id,
+                    Ok(match long.part(&params["arguments"]) {
+                        Some(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                        None => tool_error(crate::agy::NO_PART),
+                    }),
+                );
+            }
             if matches!(Backend::of(&state.routing(), &run.model), Backend::Codex | Backend::Agy) {
                 // An id of the gateway's own when Codex gave none: it only tells the calls of a
                 // run apart, and never leaves the gateway.
@@ -139,7 +150,13 @@ async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, ask
         return rpc(id, Ok(tool_error("the run has ended")));
     }
     match answer.await {
-        Ok(reply) => {
+        Ok(mut reply) => {
+            if let Some(long) = &run.long_results {
+                let Ok(text) = long.first(reply.text, reply.is_error) else {
+                    return rpc(id, Ok(tool_error(crate::run::INTERNAL)));
+                };
+                reply.text = text;
+            }
             let mut content = vec![json!({"type": "text", "text": reply.text})];
             content.extend(reply.images.iter().map(Image::mcp_block));
             rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))

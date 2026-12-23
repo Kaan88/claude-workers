@@ -24,14 +24,17 @@
 //!   per-run bearer secret, `timeoutSeconds`, and `"eager": true` for every offered tool so tool
 //!   schemas are registered upfront without needing `read_file`.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use crate::config::valid_model_name;
-use crate::secret::Secret;
+use crate::openai::{self, ToolDef};
+use crate::secret::{random_hex, RandomError, Secret};
 use crate::stream::{CliEvent, Usage};
 
 /// The name of the per-run workspace custom agent written into `<work>/.agents/agents/gateway.md`.
@@ -193,6 +196,110 @@ pub const INPUT_TOO_LONG: &str =
 /// Check the decoded text, including history fences, before JSON escaping.
 pub fn user_message_line(text: &str) -> Option<String> {
     (text.len() <= MAX_INPUT_BYTES).then(|| format!("{}\n", json!({"event": "user", "message": {"content": text}})))
+}
+
+/// The longest tool result AGY gives the model whole, in UTF-8 bytes of all its text blocks
+/// together (measured with AGY 1.6.3, which has no setting for it). Of a longer one the model
+/// gets the two ends and the name of a file on this machine.
+pub const MAX_RESULT_BYTES: usize = 10_240;
+
+/// The same for a result marked as an error. AGY cuts one of 100,000 bytes after 49,115: 48 KiB
+/// less its own words around it, for which this leaves room.
+const MAX_ERROR_BYTES: usize = 48_000;
+
+/// What a part leaves free for the line above its text.
+const PART_NOTE: usize = 512;
+
+/// Up to this many parts (about 480 KB) the model is told to read them all; of a longer result,
+/// the parts it needs.
+const READ_ALL_PARTS: usize = 50;
+
+pub const NO_PART: &str = "there is no such part, or the gateway no longer keeps this result; \
+     if you still need it, make the original tool call again";
+
+/// The long tool results of one run. The model gets the first part as the call's result and
+/// asks for the others with a tool of the gateway's own, which the client never hears of.
+pub(crate) struct LongResults {
+    /// The tool's name, unlike any of the client's.
+    pub tool: String,
+    /// The most text kept, in bytes. The oldest result goes first.
+    most: usize,
+    kept: Mutex<VecDeque<(String, String)>>,
+}
+
+impl LongResults {
+    pub fn new(tools: &[ToolDef], most: usize) -> Self {
+        let mut tool = "read_result_part".to_owned();
+        while openai::tool_by_cli_name(tools, &tool).is_some() {
+            tool.push('_');
+        }
+        Self { tool, most, kept: Mutex::default() }
+    }
+
+    pub fn definition(&self) -> Value {
+        json!({
+            "name": self.tool,
+            "description": "Reads one more part of a tool result that was too long to be handed over at once. \
+                Only for a result that says it comes in parts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "result": {"type": "string", "description": "The id given with the first part."},
+                    "part": {"type": "integer", "description": "The number of the part."},
+                },
+                "required": ["result", "part"],
+            },
+        })
+    }
+
+    /// A result as AGY can take it: unchanged if it is short, else its first part.
+    pub fn first(&self, text: String, is_error: bool) -> Result<String, RandomError> {
+        if text.len() <= if is_error { MAX_ERROR_BYTES } else { MAX_RESULT_BYTES } {
+            return Ok(text);
+        }
+        let id = random_hex(8)?;
+        let parts = cut(&text);
+        let count = parts.len();
+        let which = if count <= READ_ALL_PARTS {
+            format!("Before you go on, read all the others, up to part {count}, in one step")
+        } else {
+            "Read the others you need, several in one step".to_owned()
+        };
+        let first = format!(
+            "[Part 1 of {count} of this tool result, which has {} bytes. {which}, with the tool {} \
+             (result \"{id}\", part 2 and so on). The parts follow on each other with nothing left out.]\n{}",
+            text.len(),
+            self.tool,
+            parts[0]
+        );
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push_back((id, text));
+        while kept.len() > 1 && kept.iter().map(|(_, text)| text.len()).sum::<usize>() > self.most {
+            kept.pop_front();
+        }
+        Ok(first)
+    }
+
+    /// The part a call of the gateway's tool asks for.
+    pub fn part(&self, arguments: &Value) -> Option<String> {
+        let id = arguments["result"].as_str()?;
+        let number = usize::try_from(arguments["part"].as_u64()?).ok()?;
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, text) = kept.iter().find(|(kept, _)| kept == id)?;
+        let parts = cut(text);
+        let part = parts.get(number.checked_sub(1)?)?;
+        Some(format!("[Part {number} of {} of tool result \"{id}\".]\n{part}", parts.len()))
+    }
+}
+
+fn cut(mut text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    while !text.is_empty() {
+        let (part, rest) = text.split_at(text.floor_char_boundary(MAX_RESULT_BYTES - PART_NOTE));
+        parts.push(part);
+        text = rest;
+    }
+    parts
 }
 
 /// `agy`'s scrubbed environment: the search path, home/profile and temp directories, and locale
@@ -475,6 +582,41 @@ mod tests {
         assert_eq!(app["timeoutSeconds"], 1815);
         assert_eq!(app["tools"]["get_weather"]["eager"], true);
         assert_eq!(app["tools"]["search_mail"]["eager"], true);
+    }
+
+    #[test]
+    fn a_long_result_is_cut_between_characters_and_joins_again() {
+        let tool = |name: &str| ToolDef { name: name.into(), description: String::new(), parameters: json!({}) };
+        let long = LongResults::new(&[tool("read_result_part")], 100_000);
+        assert_eq!(long.tool, "read_result_part_");
+        let exact = "x".repeat(MAX_RESULT_BYTES);
+        assert_eq!(long.first(exact.clone(), false).unwrap(), exact);
+        let error = "x".repeat(MAX_ERROR_BYTES);
+        assert_eq!(long.first(error.clone(), true).unwrap(), error);
+        assert!(long.first(error + "x", true).unwrap().len() <= MAX_RESULT_BYTES);
+
+        let text = format!("a{}", "ü漢😀".repeat(3_500));
+        let first = long.first(text.clone(), false).unwrap();
+        let id = first.split('"').nth(1).unwrap().to_owned();
+        let count = cut(&text).len();
+        assert!(first.contains(&format!("Part 1 of {count} ")) && first.contains("all the others"));
+        let mut joined = first.split_once('\n').unwrap().1.to_owned();
+        for part in 2..=count {
+            let part = long.part(&json!({"result": id, "part": part})).unwrap();
+            assert!(part.len() <= MAX_RESULT_BYTES);
+            joined.push_str(part.split_once('\n').unwrap().1);
+        }
+        assert!(first.len() <= MAX_RESULT_BYTES && joined == text);
+        for wrong in [json!({"result": id, "part": 0}), json!({"result": id, "part": count + 1}), json!({"part": 1})] {
+            assert_eq!(long.part(&wrong), None);
+        }
+
+        // A result over the whole allowance is still kept, but no older one beside it.
+        let first = long.first("y".repeat(600_000), false).unwrap();
+        assert!(first.contains("the others you need") && first.len() <= MAX_RESULT_BYTES);
+        let newer = first.split('"').nth(1).unwrap();
+        assert!(long.part(&json!({"result": newer, "part": 2})).is_some());
+        assert_eq!(long.part(&json!({"result": id, "part": 2})), None);
     }
 
     #[test]

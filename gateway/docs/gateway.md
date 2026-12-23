@@ -803,6 +803,18 @@ JSON arguments keeps the waiting process. A system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
 same session can replace a run waiting for results.
 
+AGY gives the model a tool result whole only up to 10,240 bytes (UTF-8, measured with 1.6.3;
+an error up to about 48 KiB). It cuts a longer one and names a file on the gateway's
+machine, which the model cannot read. The CLI has no setting for this. The gateway therefore hands
+over a longer result, or an error over 48,000 bytes, in parts of at most 10,240 bytes, cut between
+characters and numbered. The first is the call's result. It tells the model to read the others with
+`read_result_part`, a tool the gateway adds to every AGY run that has tools and answers
+itself; the client never sees those calls. Up to 50 parts (about 480 KB) the model is told to
+read them all, which usually takes one more model step; of a longer result, the parts it needs.
+Whether it does is up to the model. The gateway keeps the parts while the process runs, up to
+`--max-body` bytes in all, the oldest going first. After that the model is told to make the
+original call again. The client's history holds the whole result, so a replay is not affected.
+
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
 They use no idle CLI process or run slot. The provider controls cache hits.
@@ -1515,8 +1527,8 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
 - **Client tools via MCP.** When a request offers tools, the run writes
   `<work>/.agents/mcp_config.json` pointing `mcpServers.app` at the gateway's loopback MCP endpoint
   with the per-run bearer secret, `timeoutSeconds` set 15 s beyond `--followup-timeout`, and every
-  offered tool marked `"eager": true` (so tool schemas are declared upfront without needing
-  `read_file`). `--settings` sets `toolPermission: "request-review"` and
+  offered tool and the gateway's own `read_result_part` marked `"eager": true` (so tool schemas
+  are declared upfront without needing `read_file`). `--settings` sets `toolPermission: "request-review"` and
   `permissions.allow: ["mcp(app/*)"]`. Verified with `agy 1.5.30`: `agy` connects over Streamable
   HTTP (`server/discover`, `initialize`, `notifications/initialized`, `tools/list`, `tools/call`),
   and the gateway parks and resumes the run the same way as for Codex.
@@ -1645,7 +1657,8 @@ What the CLI can do:
   `CLAUDE_CONFIG_DIR`, ...), exactly one of `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` if the
   gateway has one, `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
 - tool results from the client are passed to the CLI unchanged as the tool's text; the gateway adds
-  no instructions of its own.
+  no instructions of its own, except the line above each part of a result too long for Antigravity
+  (see [Antigravity sessions](#keeping-an-antigravity-conversation-between-turns)).
 
 What the operator's side can do, and cannot:
 

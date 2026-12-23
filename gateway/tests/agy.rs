@@ -383,11 +383,92 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     assert_eq!(r["settings"]["toolPermission"], "request-review");
     assert_eq!(r["settings"]["permissions"]["allow"], json!(["mcp(app/*)"]));
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["get_weather"]["eager"], true);
-    assert_eq!(r["tools"], json!(["get_weather"]));
+    assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["read_result_part"]["eager"], true);
+    assert_eq!(r["tools"], json!(["get_weather", "read_result_part"]));
     assert_eq!(r["handshake"], json!([200, 200, 202]));
     assert_eq!(r["calls"][0]["name"], "get_weather");
     assert_eq!(r["calls"][0]["text"], "Sunny 22C");
     gateway.assert_no_cli_left();
+}
+
+/// AGY cuts the middle out of a tool result over 10,240 bytes.
+#[test]
+fn long_tool_results_reach_the_model_whole_and_short_ones_unchanged() {
+    let long = format!("{}MIDDLE-MARKER{}", "line of a file\n".repeat(2_035), "line of a file\n".repeat(2_034));
+    let results = [
+        ("Ankara", long),
+        ("Beijing", "ü漢😀".repeat(3_000)),
+        ("Cairo", "sunny".to_string()),
+        ("Dakar", "x".repeat(10_240)),
+    ];
+    let calls: Vec<Value> =
+        results.iter().map(|(city, _)| json!({"name":"get_weather","input":{"city":city}})).collect();
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[{"text":"Next answer"}]},
+            {"when":"four cities","steps":[{"tools":calls},{"echo":true}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let mut body = json!({"model":AGY_MODEL,"tools":[weather_tool()],"messages":[user("Weather in four cities")]});
+    let mut reply = session(&g, KEY, "long", &body);
+    for (city, text) in &results {
+        // AGY runs the calls of one step one after the other. The client hears of its own only.
+        let calls = reply["choices"][0]["message"]["tool_calls"].as_array().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert!(calls[0]["function"]["arguments"].as_str().unwrap().contains(city));
+        let result = json!({"role":"tool","tool_call_id":calls[0]["id"],"content":text});
+        body["messages"].as_array_mut().unwrap().extend([reply["choices"][0]["message"].clone(), result]);
+        reply = session(&g, KEY, "long", &body);
+    }
+    let expected: String = results.iter().map(|(_, text)| format!("get_weather={text};")).collect();
+    let answer = reply["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(answer == expected, "the model did not get every result whole: {} bytes", answer.len());
+
+    let record = g.records().pop().unwrap();
+    let parts = record["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 6 + 2, "only the two long results came in parts");
+    assert!(parts.iter().all(|p| p["tool"] == "read_result_part" && p["text"].as_str().unwrap().len() <= 10_240));
+
+    // The parts are not in the client's history, and the kept conversation goes on all the same.
+    let next = session(&g, KEY, "long", &next_body(&body, &reply));
+    assert_eq!(next["choices"][0]["message"]["content"], "Next answer");
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+    g.assert_no_cli_left();
+}
+
+/// AGY cuts the end off an error over about 48 KiB.
+#[test]
+fn long_errors_reach_the_model_whole_and_an_unknown_part_is_refused_without_the_client() {
+    for (repeats, parts) in [(5_000, 0), (15_000, 10)] {
+        let g = agy_gateway(
+            json!([{"when":"forecast","steps":[
+                {"tools":[{"name":"read_result_part","input":{"result":"unknown","part":2}}]},
+                {"echo":true},
+                {"tools":[{"name":"get_weather","input":{"city":"Paris"}}]},
+                {"echo":true}
+            ]}]),
+            &[],
+        );
+        let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
+        let mut body = json!({"model":AGY_MODEL,"max_tokens":64_000,"tools":[tool],"messages":[user("forecast")]});
+        let first = messages(g.addr, None, &body).json();
+        let content = first["content"].as_array().unwrap();
+        assert!(content[0]["text"].as_str().unwrap().starts_with("read_result_part!=there is no such part"));
+        assert_eq!((content.len(), &content[1]["name"]), (2, &json!("get_weather")));
+        let text = "failed ".repeat(repeats);
+        let result = json!([{"type":"tool_result","tool_use_id":content[1]["id"],"is_error":true,"content":text}]);
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"role":"assistant","content":content}), json!({"role":"user","content":result})]);
+        let answer = messages(g.addr, None, &body).json();
+        assert!(answer["content"][0]["text"] == format!("get_weather!={text};"), "an error of {} bytes", text.len());
+        assert_eq!(g.records()[0]["parts"].as_array().unwrap().len(), parts);
+        g.assert_no_cli_left();
+    }
 }
 
 fn session(g: &Gateway, key: &str, id: &str, body: &Value) -> Value {
@@ -543,7 +624,7 @@ fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
     assert_eq!(resumed["prompt"], "Next question");
     assert_eq!(resumed["agent_md"], initial["agent_md"]);
     assert_eq!(resumed["settings"], initial["settings"]);
-    assert_eq!(resumed["tools"], json!(["get_weather"]));
+    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part"]));
     assert_ne!(resumed["mcp_secret"], initial["mcp_secret"]);
     assert_ne!(resumed["mcp_url"], initial["mcp_url"]);
     assert_ne!(resumed["cwd"], initial["cwd"]);

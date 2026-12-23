@@ -388,6 +388,8 @@ pub struct RunHandle {
     pub tools: Vec<ToolDef>,
     mcp_tx: mpsc::Sender<McpCall>,
     pub(crate) terminal_tools: Option<std::sync::mpsc::SyncSender<()>>,
+    /// Antigravity with tools: the results it cannot take at once.
+    pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
     abort: Notify,
@@ -1119,6 +1121,8 @@ pub(crate) async fn start(
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
     let mut agy_id = None;
     let mut agy_retry = None;
+    let long_results =
+        (backend == Backend::Agy && !req.tools.is_empty()).then(|| agy::LongResults::new(&req.tools, limits.max_body));
     let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
@@ -1211,7 +1215,8 @@ pub(crate) async fn start(
             if has_tools {
                 let tool_names: Vec<std::borrow::Cow<'_, str>> =
                     req.tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
-                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).collect();
+                let own = long_results.iter().map(|long| long.tool.as_str());
+                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).chain(own).collect();
                 let mcp_json = agy::mcp_config_json(
                     state.mcp_port,
                     &run_id,
@@ -1338,6 +1343,7 @@ pub(crate) async fn start(
         tools: req.tools.clone(),
         mcp_tx,
         terminal_tools,
+        long_results,
         follow_tx,
         parked: Mutex::new(None),
         abort: Notify::new(),
@@ -2608,6 +2614,7 @@ mod tests {
             tools: vec![],
             mcp_tx,
             terminal_tools: None,
+            long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
             abort: Notify::new(),
@@ -2954,6 +2961,7 @@ mod tests {
             tools: vec![],
             mcp_tx: mpsc::channel(1).0,
             terminal_tools: None,
+            long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
             abort: Notify::new(),
@@ -2991,6 +2999,7 @@ mod tests {
                 tools: vec![],
                 mcp_tx: mpsc::channel(1).0,
                 terminal_tools: None,
+                long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
                 abort: Notify::new(),
