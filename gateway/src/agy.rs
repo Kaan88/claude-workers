@@ -362,7 +362,9 @@ impl LongResults {
         for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
             // As `server::results_of` read them when they came.
             let mut results = openai::trailing_results_of(turn);
-            if let (true, Some(AfterResults::Reminders(with))) = (results.is_empty(), openai::after_results_of(turn)) {
+            if let (true, Some(AfterResults::Reminders(with) | AfterResults::Words(with, _))) =
+                (results.is_empty(), openai::after_results_of(turn))
+            {
                 results = with;
             }
             for result in results {
@@ -486,6 +488,12 @@ pub struct Translator {
 impl Translator {
     pub(crate) fn resumed(previous: Usage) -> Self {
         Self { reported: previous, ..Self::default() }
+    }
+
+    /// For the process that goes on with the conversation of this one, which was ended in the
+    /// middle of its turn: the conversation's total still covers what this one used.
+    pub(crate) fn continued(&self) -> Self {
+        Self { reported: self.reported, steps: self.steps, missing: self.missing, ..Self::default() }
     }
 
     /// 1.6.1 writes a DONE agent_response (sometimes with no text) before tools/call.

@@ -834,14 +834,28 @@ async fn run_request(
     }
 }
 
-/// The tool results a request ends with, for finding the run that waits for them, and whether
-/// a waiting run was ended instead of continued.
+/// What a request brings for a run that waits.
+#[derive(Default)]
+struct Follow {
+    /// The tool results it ends with, for finding the run that waits for them.
+    results: Vec<openai::ToolOut>,
+    /// What the user wrote while that run was working.
+    words: Option<openai::Content>,
+    /// What a waiting run held that was ended instead of continued.
+    room: Option<run::Inherited>,
+}
+
+/// The tool results a request ends with, and whether a waiting run was ended instead of
+/// continued.
 ///
-/// When something follows the results it is one of two things (`openai::AfterResults`). Notes
+/// When something follows the results it is one of three things (`openai::AfterResults`). Notes
 /// of the client itself (Claude Code's `<system-reminder>` blocks) go with the results into the
-/// run that waits for exactly these results. The user's own words are a new turn: the waiting
-/// run is ended and the request starts a fresh run from the whole conversation, where they are
-/// the user's message and not part of a tool's output. When no run waits, nothing is changed
+/// run that waits for exactly these results. What the user wrote while the model was working,
+/// marked as that by the client, goes into that run too, but as a message of the user's outside
+/// the results. Other words of the user's are a new turn, and so are those for a run that cannot
+/// take any (`RunHandle::takes_words`): the waiting run is ended and the request starts a fresh
+/// run from the whole conversation, where they are the user's message and not part of a tool's
+/// output. When no run waits, nothing is changed
 /// either way: the request starts a fresh run as it was sent.
 ///
 /// A request that offers other tools than the waiting run was started with is not continued in
@@ -860,9 +874,10 @@ fn results_of(
     history_limits: Option<&crate::config::Limits>,
     other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
-) -> Result<(Vec<openai::ToolOut>, Option<run::Inherited>), Refusal> {
+) -> Result<Follow, Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
+    let mut words = None;
     if results.is_empty() {
         results = match chat.after_results() {
             Some(openai::AfterResults::Reminders(with)) => with,
@@ -870,13 +885,17 @@ fn results_of(
                 new_turn = true;
                 with
             }
-            None => return Ok((results, None)),
+            Some(openai::AfterResults::Words(with, said)) => {
+                words = Some(said);
+                with
+            }
+            None => return Ok(Follow::default()),
         };
     }
     let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
     let Some(handle) = waiting.first() else {
         // No live calls: start with the request as supplied, notes and user messages included.
-        return Ok((vec![], None));
+        return Ok(Follow::default());
     };
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
     // Let continuation reject malformed results before a history edit, other
@@ -887,9 +906,9 @@ fn results_of(
         || results.iter().any(|t| !seen.insert(&t.id))
         || other_cli(handle)
     {
-        return Ok((results, None));
+        return Ok(Follow { results, ..Follow::default() });
     }
-    let restart = if new_turn {
+    let restart = if new_turn || (words.is_some() && !handle.takes_words()) {
         Some(run::Restart::NewTurn)
     } else if let Some(limits) = history_limits {
         handle.tool_change(chat, limits, &results)
@@ -897,13 +916,13 @@ fn results_of(
         // A stateless Claude or Codex client may send just the current tool round.
         (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
-    let Some(why) = restart else { return Ok((results, None)) };
+    let Some(why) = restart else { return Ok(Follow { results, words, room: None }) };
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
         why.log();
     }
-    Ok((vec![], ended))
+    Ok(Follow { room: ended, ..Follow::default() })
 }
 
 async fn answer(
@@ -1040,10 +1059,11 @@ async fn answer(
     {
         // The run that waits for these results can never get them.
         let mut results = chat.trailing_results();
-        if let (true, Some(openai::AfterResults::Reminders(with) | openai::AfterResults::UserTurn(with))) =
-            (results.is_empty(), chat.after_results())
-        {
-            results = with;
+        if results.is_empty() {
+            use openai::AfterResults::{Reminders, UserTurn, Words};
+            if let Some(Reminders(with) | UserTurn(with) | Words(with, _)) = chat.after_results() {
+                results = with;
+            }
         }
         results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
         run::abandon(&state.registry, &results, key.as_ref());
@@ -1068,7 +1088,8 @@ async fn answer(
     let named = identity.id.as_deref().zip(key_cap(state, identity));
     let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
     let can_start = || run::can_start(state, named, account, (public, too_long));
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
+    let Follow { results, words, room: room_coming } =
+        results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
@@ -1110,7 +1131,12 @@ async fn answer(
             // A parked process keeps the effort it was launched with.
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
-            if !run::resume(&handle, results, &chat, payer(), sink).await {
+            let words = words.map(|said| {
+                let nonce = random_hex(8).ok().filter(|_| backend == run::Backend::Agy);
+                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.text());
+                run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
+            });
+            if !run::resume(&handle, results, words, &chat, payer(), sink).await {
                 return Err(Refusal::RunEnded);
             }
         }

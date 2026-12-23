@@ -24,6 +24,20 @@ pub enum SystemArg<'a> {
     File(&'a Path),
 }
 
+/// Whether the CLI gives this model a message sent in the middle of a turn as a user message of
+/// its own. For Haiku 4.5, Sonnet 4.6, Opus 4.7 and every older model it writes the words into
+/// the tool's result instead, where a model takes them for data (seen with CLI 2.1.355).
+/// `model` is the full name the CLI says at its start; one that cannot be read is not trusted.
+pub(crate) fn takes_mid_turn_words(model: &str) -> bool {
+    let name = model.split('[').next().unwrap_or_default();
+    let Some((_, version)) = name.strip_prefix("claude-").and_then(|rest| rest.split_once('-')) else { return false };
+    let mut parts = version.split('-').map_while(|part| part.parse::<u32>().ok());
+    let Some(major) = parts.next() else { return false };
+    // A date follows a model without a minor version.
+    let minor = parts.next().filter(|n| *n < 1000).unwrap_or(0);
+    (major, minor) > (4, 7)
+}
+
 /// The CLI's arguments. `mcp_config` is the gateway's own MCP config file, when the run has tools.
 /// `effort` reaches the command line only when it is one of [`EFFORTS`]. `stream_json`: the
 /// prompt comes as one stream-json user message (it holds images), not as plain text.

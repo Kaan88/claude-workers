@@ -159,7 +159,23 @@ pub enum CliEvent {
     },
     /// The CLI says why the service gave no answer (see [`Refused`]); its `result` follows.
     Refused(Refused),
+    /// Claude: the model the CLI runs, by its full name (an alias like `opus` says too little).
+    Model(String),
+    /// Claude: what became of the input line with this id (its `uuid`).
+    Input {
+        id: String,
+        state: InputState,
+    },
     Other,
+}
+
+/// What the Claude CLI says of a line of its input (`command_lifecycle`, CLI 2.1.355).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputState {
+    /// It was read, and goes to the model before its next step.
+    Queued,
+    /// It is on its way to the model.
+    Started,
 }
 
 /// Why the service gave the CLI no answer, where the gateway can tell the client something more
@@ -214,6 +230,17 @@ pub fn parse_line(line: &str) -> CliEvent {
             v.get("event").map(stream_event).unwrap_or(CliEvent::Other)
         }
         Some("assistant") if v.get("parent_tool_use_id").is_none_or(Value::is_null) => refusal_of(&v),
+        Some("system") if v["subtype"] == "init" => {
+            v["model"].as_str().map_or(CliEvent::Other, |model| CliEvent::Model(model.to_owned()))
+        }
+        Some("command_lifecycle") => {
+            let state = match v["state"].as_str() {
+                Some("queued") => InputState::Queued,
+                Some("started") => InputState::Started,
+                _ => return CliEvent::Other,
+            };
+            v["command_uuid"].as_str().map_or(CliEvent::Other, |id| CliEvent::Input { id: id.to_owned(), state })
+        }
         _ => CliEvent::Other,
     }
 }

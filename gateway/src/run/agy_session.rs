@@ -95,17 +95,27 @@ struct Owned {
     fingerprint: Hash,
 }
 
+fn workspace_of(run_id: &str) -> String {
+    format!("model-gateway-{run_id}")
+}
+
+/// Whether the CLI of this run said that the conversation is the run's own: begun in its random
+/// workspace, or the one the gateway told it to go on in.
+fn attested(init: &agy::Init, run_id: &str, resumed: Option<&str>) -> bool {
+    let own = match (resumed, init.first_step) {
+        (None, Some(0)) => true,
+        (Some(id), Some(n)) => n > 0 && id == init.id,
+        _ => false,
+    };
+    own && uuid(&init.id) && Path::new(&init.cwd).ends_with(Path::new(&workspace_of(run_id)).join("work"))
+}
+
 impl Owned {
     async fn checkpoint(init: &agy::Init, run_id: &str, resumed: Option<&str>) -> Option<Self> {
-        let workspace = format!("model-gateway-{run_id}");
-        if !Path::new(&init.cwd).ends_with(Path::new(&workspace).join("work")) || !uuid(&init.id) {
+        if !attested(init, run_id, resumed) {
             return None;
         }
-        match (resumed, init.first_step?) {
-            (None, 0) => {}
-            (Some(id), n) if n > 0 && id == init.id => {}
-            _ => return None,
-        }
+        let workspace = workspace_of(run_id);
         let id = init.id.clone();
         tokio::task::spawn_blocking(move || Some(Self { fingerprint: fingerprint(&id, &workspace)?, id, workspace }))
             .await
@@ -337,9 +347,61 @@ impl Actor {
         // Once waited, the old process group ID must not be signalled again.
         timeout(Duration::from_secs(2), child.wait()).await.map_err(|_| End::CliGone)?.map_err(|_| End::CliGone)?;
         *pid = None;
+        self.agy_id = None;
+        self.agy = Some(agy::Translator::default());
+        self.spawn_agy(retry.args, input)
+    }
+
+    /// Gives the user's words to a turn that waits for tool results. AGY reads a further line of
+    /// its input only when the turn is over (1.6.3), so its process is ended, and a new one goes
+    /// on with the same conversation: it gets the results as data and then the words, in one
+    /// message of the user's. AGY keeps every step as it is made, so nothing is lost, and the
+    /// model's cache still holds the conversation. The new process has the run's own directory,
+    /// secret and tools. When the conversation cannot go on, it gets the whole of it instead.
+    pub(super) async fn resume_agy(&mut self, results: Vec<(String, ToolReply)>, words: Words) -> Result<(), End> {
+        let ended = self.agy.take().ok_or(End::Internal)?;
+        let run_id = self.handle.run_id.clone();
+        let own = ended.init.as_ref().filter(|init| attested(init, &run_id, self.agy_id.as_deref()));
+        let id = own.map(|init| init.id.clone());
+        self.end_process().await;
+        // No call of the old process is anybody's any more.
+        while self.mcp_rx.try_recv().is_ok() {}
+        self.held.clear();
+        self.waiting.clear();
+        self.gathered.clear();
+        self.gather_until = None;
+        self.step_over = false;
+        let mut done = Vec::with_capacity(results.len());
+        for (call, mut reply) in results {
+            if let Some(long) = &self.handle.long_results {
+                reply.text = long.first(reply.text, reply.is_error, reply.notes);
+            }
+            done.push((self.expected.remove(&call).unwrap_or_default(), reply));
+        }
+        let nonce = random_hex(8).map_err(|_| End::Internal)?;
+        let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce));
+        let mut args = self.agy_args.clone();
+        if let (Some(id), Some(input)) = (id, input) {
+            self.agy_retry = Some(Retry { args: args.clone(), input: words.replay });
+            args.extend(["--conversation".into(), id.clone().into()]);
+            self.agy = Some(ended.continued());
+            self.agy_id = Some(id);
+            return self.spawn_agy(args, input);
+        }
+        self.agy = Some(agy::Translator::default());
+        self.agy_id = None;
+        let Some(input) = words.replay else {
+            self.emit(Event::Error(agy::INPUT_TOO_LONG)).await;
+            return Err(End::CliFailed);
+        };
+        self.spawn_agy(args, input)
+    }
+
+    /// A new AGY process for this run, in the place of one that is gone.
+    fn spawn_agy(&mut self, args: Vec<std::ffi::OsString>, input: String) -> Result<(), End> {
         let dir = self.dir.as_ref().ok_or(End::Internal)?;
         let mut cmd = tokio::process::Command::new(self.state.config.agy.as_ref().ok_or(End::Internal)?);
-        cmd.args(retry.args).env_clear().envs(self.state.agy_env.iter().cloned());
+        cmd.args(args).env_clear().envs(self.state.agy_env.iter().cloned());
         configure_process(&mut cmd, &dir.work);
         let mut child = cmd.spawn().map_err(|_| End::CliGone)?;
         let mut stdin = child.stdin.take().ok_or(End::Internal)?;
@@ -349,8 +411,6 @@ impl Actor {
             child: Box::new(child),
             lines: LineReader::new(BufReader::new(stdout), max_text_line(&self.limits)),
         };
-        self.agy_id = None;
-        self.agy = Some(agy::Translator::default());
         tokio::spawn(async move {
             let _ = stdin.write_all(input.as_bytes()).await;
         });

@@ -425,9 +425,16 @@ impl Content {
     /// One text of a message whose role is `user`: what the client wrapped of the user's own words
     /// is taken out of the wrapper. `joined`: the text may be several of the client's texts in one.
     pub(crate) fn push_user_text(&mut self, text: &str, joined: bool) {
-        let Some((notice, words)) = sent_meanwhile(text, joined) else { return self.push_text(text) };
-        self.push_text(notice);
+        let Some(Meanwhile { notice, words, note }) = sent_meanwhile(text, joined) else {
+            return self.push_text(text);
+        };
+        if !notice.is_empty() {
+            self.0.push(Part::Text(notice.to_owned()));
+        }
         self.0.extend(words.into_iter().filter(|w| !w.trim().is_empty()).map(|w| Part::Words(w.to_owned())));
+        if !note.is_empty() {
+            self.0.push(Part::Text(note.to_owned()));
+        }
     }
 
     /// Whether some of it is the user's words sent while the model was working.
@@ -436,7 +443,7 @@ impl Content {
     }
 
     /// The same as a model reads it: the user's words as plain text, a blank line around them.
-    fn plain(&self) -> Content {
+    pub(crate) fn plain(&self) -> Content {
         let mut out = Content::default();
         let mut words_before = false;
         for part in &self.0 {
@@ -850,6 +857,17 @@ const WORDS_OPEN: &str = "<system-reminder>\nThe user sent this while you were w
 const WORDS_CLOSE: &str = "\n</system-reminder>";
 /// How Switch's notice of finished background work begins.
 const NOTICE_OPEN: &str = "<system-reminder>\n<task-notification>\n";
+/// How Switch's note of the date and the git branch begins (its `prompt.rs`).
+const NOTE_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\nDate: ";
+
+/// A text with the user's words in it: the client's notice before them and its note after them,
+/// each empty when there is none.
+#[derive(Debug, PartialEq)]
+struct Meanwhile<'a> {
+    notice: &'a str,
+    words: Vec<&'a str>,
+    note: &'a str,
+}
 
 /// The user's words in one text of a user message, when the client wrapped them as sent while the
 /// model was working: each message's, whole, and the client's own notice before them.
@@ -858,9 +876,10 @@ const NOTICE_OPEN: &str = "<system-reminder>\n<task-notification>\n";
 /// a file or a page in a reminder of its own, and a wrapper in there is not the user's. A closing
 /// tag inside the words ends nothing. Only when `joined` (a Chat Completions message is one string,
 /// in which Switch joins its texts by line breaks) may a notice of finished work stand before
-/// them. Switch breaks every such tag in the output it quotes there, so a notice that holds
-/// another one is not Switch's and nothing after it is taken for the user's.
-fn sent_meanwhile(text: &str, joined: bool) -> Option<(&str, Vec<&str>)> {
+/// them, and the note of the date after them. Switch breaks every such tag in the output it
+/// quotes in a notice, so a notice that holds another one is not Switch's and nothing after it is
+/// taken for the user's.
+fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
     let between = format!("{WORDS_CLOSE}\n{WORDS_OPEN}");
     let (notice, rest) = match text.strip_prefix(WORDS_OPEN) {
         Some(rest) => ("", rest),
@@ -874,25 +893,27 @@ fn sent_meanwhile(text: &str, joined: bool) -> Option<(&str, Vec<&str>)> {
         }
         None => return None,
     };
-    let words = rest.strip_suffix(WORDS_CLOSE)?;
+    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")).filter(|_| joined) {
+        // The date, the branch and the closing tag: exactly the note, and nothing after it.
+        Some(at) if rest[at + WORDS_CLOSE.len() + 1..].lines().count() == 5 => {
+            let (words, note) = rest.split_at(at + WORDS_CLOSE.len());
+            (words, &note[1..])
+        }
+        _ => (rest, ""),
+    };
+    let words = rest.strip_suffix(WORDS_CLOSE).filter(|_| note.is_empty() || note.ends_with(WORDS_CLOSE))?;
     // Without a break between two texts there is only one, whatever it holds.
-    Some((notice, if joined { words.split(&between).collect() } else { vec![words] }))
+    let words = if joined { words.split(&between).collect() } else { vec![words] };
+    Some(Meanwhile { notice, words, note })
 }
 
-/// What a conversation goes on with whose process ended while it waited for `calls` (each one's
-/// id and tool): their results as data, then the user's words.
-pub(crate) fn results_then_words(
-    calls: &[(String, String)],
-    results: &[ToolOut],
-    words: &Content,
-    nonce: &str,
-) -> String {
+/// What a conversation goes on with whose process was ended while it waited for calls: each
+/// one's tool and result as data, then the user's words.
+pub(crate) fn results_then_words(results: &[(String, crate::run::ToolReply)], words: &Content, nonce: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
-    for (id, name) in calls {
-        let result = results.iter().find(|r| r.id == *id);
-        let (text, failed) = result.map_or((crate::run::NO_RESULT, true), |r| (r.text.as_str(), r.is_error));
-        let error = if failed { " error=\"true\"" } else { "" };
-        block(&mut out, "tool_result", &format!(" name=\"{}\"{error}", attr(name)), nonce, text);
+    for (name, reply) in results {
+        let error = if reply.is_error { " error=\"true\"" } else { "" };
+        block(&mut out, "tool_result", &format!(" name=\"{}\"{error}", attr(name)), nonce, &reply.text);
     }
     out.push_text("The user now says:\n");
     out.append(words);

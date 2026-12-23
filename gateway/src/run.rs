@@ -362,11 +362,34 @@ struct FollowUp {
     input: Option<(String, oneshot::Sender<Result<(), Inherited>>)>,
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
+    /// What the user wrote while the run waited.
+    words: Option<Words>,
     sink: mpsc::Sender<Event>,
     sent: conversation::Sent,
     payer: Payer,
     allowed: Allowed,
 }
+
+/// The user's words for a run that waits for tool results.
+pub(crate) struct Words {
+    pub said: openai::Content,
+    /// Antigravity: the whole conversation as one input line, for when the CLI's own cannot go
+    /// on. None: it is too long for that.
+    pub replay: Option<String>,
+}
+
+/// Results that wait until the CLI has the user's words, so that the model gets both before its
+/// next step.
+struct Uptake {
+    /// The words' line, as the CLI names it.
+    id: String,
+    results: Vec<(String, ToolReply)>,
+    until: Instant,
+}
+
+/// How long the CLI may take to say that it has read the words. It takes milliseconds. A CLI that
+/// says nothing has them on its input before the results all the same.
+const UPTAKE: Duration = Duration::from_secs(5);
 
 /// What a request says about its answer that the gateway itself sees to.
 struct Allowed {
@@ -427,6 +450,8 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
+    /// The run can be given words of the user's while it waits (see [`Words`]).
+    takes_words: AtomicBool,
     abort: Notify,
     /// Ended to make room for a new request.
     evict: Notify,
@@ -487,6 +512,10 @@ impl RunHandle {
             (Some(k), Some(p)) => k.matches(p.expose().as_bytes()),
             _ => false,
         }
+    }
+
+    pub(crate) fn takes_words(&self) -> bool {
+        self.takes_words.load(Ordering::SeqCst)
     }
 
     fn parked(&self) -> MutexGuard<'_, Option<Parked>> {
@@ -1130,16 +1159,17 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 }
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
-pub async fn resume(
+pub(crate) async fn resume(
     handle: &RunHandle,
     results: Vec<(String, ToolReply)>,
+    words: Option<Words>,
     req: &ChatRequest,
     payer: Payer,
     sink: mpsc::Sender<Event>,
 ) -> bool {
     let sent = conversation::Sent::new(req);
     let allowed = Allowed::new(req);
-    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None, allowed }).await.is_ok()
+    handle.follow_tx.send(FollowUp { results, words, sink, sent, payer, input: None, allowed }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -1553,6 +1583,10 @@ async fn launch(
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
     let mut agy_id = None;
     let mut agy_retry = None;
+    let mut agy_args = Vec::new();
+    let mut codex_reader = (backend == Backend::Codex).then(codex::Translator::default);
+    // The process gets more than its first message on standard input.
+    let mut takes_lines = false;
     let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
@@ -1599,7 +1633,7 @@ async fn launch(
                 codex_work = Some(s.dir.work.clone());
                 Some(s.dir.cfg.join("codex"))
             } else {
-                (image.is_some() || codex_scope.is_some() || (private && response_usage && endpoint.is_some()))
+                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some()))
                     .then_some(())
                     .and_then(|_| {
                         let path = dir.cfg.join("codex");
@@ -1612,7 +1646,12 @@ async fn launch(
             let session = codex::Session {
                 work: codex_work.as_ref().unwrap_or(&dir.work),
                 private_home: private_home.as_deref(),
+                // Only a run that can wait for tools can be sent words. Without a private home
+                // the app-server would read the user's own configuration.
+                app_server: private_home.is_some() && endpoint.is_some(),
             };
+            takes_lines = session.app_server;
+            let work = session.work;
             let mut args =
                 codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
@@ -1622,6 +1661,14 @@ async fn launch(
             let text = if saved.is_some() {
                 let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
                 user.clone().not_a_command().text()
+            } else {
+                text
+            };
+            let text = if takes_lines {
+                let going_on = saved.map(|s| s.thread.as_str());
+                let (lines, reader) = codex::app_server(&req.model, work, &text, &files, going_on);
+                codex_reader = Some(reader);
+                lines
             } else {
                 text
             };
@@ -1661,6 +1708,7 @@ async fn launch(
                 .write_private("agy-settings.json", agy::settings_json(has_tools).as_bytes())
                 .map_err(|_| StartError::Internal)?;
             let args = agy::arguments(upstream, effort, &settings_path);
+            agy_args.clone_from(&args);
             let mut command = tokio::process::Command::new(agy_path);
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
@@ -1691,12 +1739,16 @@ async fn launch(
             (command, input.ok_or(StartError::AgyInputTooLong)?, dir, None)
         }
         _ => {
-            // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
-            let stream_json = prompt.images() > 0 || session.is_some();
-            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+            // Images need the CLI's stream-json input, and so does a run that can be told more: a
+            // session's next turn, or what the user writes while it waits for tools. Any other
+            // text goes as plain text.
+            let needs_lines = prompt.images() > 0 || session.is_some();
             interactive = claude_mode.resolve(limits.claude_mode) == crate::config::ClaudeMode::Cli
-                && !stream_json
-                && terminal::eligible(&input);
+                && !needs_lines
+                && terminal::eligible(&prompt.text());
+            takes_lines = !interactive && (session.is_some() || !req.tools.is_empty());
+            let stream_json = needs_lines || takes_lines;
+            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
             if interactive && !private {
                 return Err(StartError::Internal);
             }
@@ -1779,6 +1831,8 @@ async fn launch(
         long_results,
         follow_tx,
         parked: Mutex::new(None),
+        // Claude: once the CLI says which model it runs.
+        takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
         abort: Notify::new(),
         evict: Notify::new(),
         evicted: AtomicBool::new(false),
@@ -1835,7 +1889,7 @@ async fn launch(
         // Written from its own task, so a long prompt cannot block reading the answer.
         let stdin_lease = image.clone();
         let (tx, mut rx) = mpsc::channel::<String>(1);
-        if session.is_some() && backend == Backend::Claude {
+        if takes_lines {
             writer = Some(tx)
         } else {
             drop(tx)
@@ -1909,8 +1963,11 @@ async fn launch(
         usage: Usage::default(),
         refused: false,
         no_answer: None,
-        codex: (backend == Backend::Codex).then(codex::Translator::default),
+        codex: codex_reader,
+        uptake: None,
+        unread: None,
         agy: agy_reader,
+        agy_args,
         agy_id,
         agy_scope,
         agy_retry,
@@ -2086,7 +2143,11 @@ impl Process {
 }
 
 struct Actor {
+    /// Further lines for the process's standard input, which is open while this is here.
     writer: Option<mpsc::Sender<String>>,
+    uptake: Option<Uptake>,
+    /// Claude: a line with the user's words that the CLI has, and the model not yet.
+    unread: Option<String>,
     sent: conversation::Sent,
     payer: Payer,
     state: Arc<State>,
@@ -2161,6 +2222,8 @@ struct Actor {
     codex: Option<codex::Translator>,
     /// A run of the Antigravity CLI (`agy`): the reader of its output.
     agy: Option<agy::Translator>,
+    /// Its arguments for a new conversation.
+    agy_args: Vec<std::ffi::OsString>,
     agy_id: Option<String>,
     agy_scope: Option<[u8; 32]>,
     agy_retry: Option<agy_session::Retry>,
@@ -2265,7 +2328,11 @@ impl Actor {
                         self.expected.clear();
                         self.waiting.clear();
                     }
+                    let (results, words) = (std::mem::take(&mut follow.results), follow.words.take());
                     self.on_follow(follow);
+                    if let Some(end) = self.hand_over(results, words).await {
+                        return end;
+                    }
                     if let Some(end) = self.after_follow().await {
                         return end;
                     }
@@ -2277,6 +2344,7 @@ impl Actor {
                         return end;
                     }
                 }
+                _ = sleep_opt(self.uptake.as_ref().map(|u| u.until)) => self.answer_after_words(),
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
                 _ = sleep_until(self.deadline) => return End::RunTimeout,
@@ -2362,7 +2430,13 @@ impl Actor {
         let events = if let Process::Terminal(session) = &mut self.process {
             session.events(line)
         } else if let Some(codex) = self.codex.as_mut() {
-            codex.line(line)
+            let events = codex.line(line);
+            for line in std::mem::take(&mut codex.outgoing) {
+                if !self.write_line(line).await {
+                    return Some(End::CliGone);
+                }
+            }
+            events
         } else if let Some(agy) = self.agy.as_mut() {
             if self.agy_id.as_ref().is_some_and(|id| agy.missing_thread(line, id)) {
                 return self.retry_missing_agy().await.err();
@@ -2493,6 +2567,26 @@ impl Actor {
                 }
             }
             CliEvent::Refused(why) => self.no_answer = Some(why),
+            CliEvent::Model(model) => {
+                let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
+                self.handle.takes_words.store(takes, Ordering::SeqCst);
+            }
+            CliEvent::Input { id, state } => {
+                let read = state == stream::InputState::Started;
+                if self.uptake.as_ref().is_some_and(|u| u.id == id) {
+                    self.unread = (!read).then_some(id);
+                    self.answer_after_words();
+                } else if read && self.unread.as_ref() == Some(&id) {
+                    self.unread = None;
+                }
+            }
+            CliEvent::Result { is_error: false, .. } if self.unread.is_some() => {
+                // The turn ended without another step of the model's: the CLI begins one with the
+                // user's words now, and the answer goes on with it.
+                if self.streamed {
+                    return self.on_text("\n\n").await;
+                }
+            }
             CliEvent::Result { is_error, text } => {
                 if is_error {
                     if self.image_work.is_some() {
@@ -2911,7 +3005,44 @@ impl Actor {
             self.only = allowed.only;
         }
         self.visible_left = self.visible_limit;
-        for (id, reply) in follow.results {
+    }
+
+    /// Gives a waiting run its results and, when the user wrote something meanwhile, those words
+    /// first, outside every result.
+    async fn hand_over(&mut self, results: Vec<(String, ToolReply)>, words: Option<Words>) -> Option<End> {
+        let Some(words) = words else {
+            self.answer_calls(results);
+            return None;
+        };
+        if self.agy.is_some() {
+            return self.resume_agy(results, words).await.err();
+        }
+        let steer = match self.codex.as_mut() {
+            Some(codex) => codex.steer(&words.said),
+            None => line_id().map(|id| (id.clone(), words.said.mid_turn_line(&id))),
+        };
+        let Some((id, line)) = steer else { return Some(End::Internal) };
+        if !self.write_line(line).await {
+            return Some(End::CliGone);
+        }
+        self.uptake = Some(Uptake { id, results, until: Instant::now() + UPTAKE });
+        None
+    }
+
+    /// One more line for the process; false when it takes none any more.
+    async fn write_line(&self, line: String) -> bool {
+        let Some(writer) = &self.writer else { return false };
+        matches!(timeout(UPTAKE, writer.send(line)).await, Ok(Ok(())))
+    }
+
+    fn answer_after_words(&mut self) {
+        if let Some(uptake) = self.uptake.take() {
+            self.answer_calls(uptake.results);
+        }
+    }
+
+    fn answer_calls(&mut self, results: Vec<(String, ToolReply)>) {
+        for (id, reply) in results {
             match self.held.remove(&id) {
                 Some(held) => {
                     let _ = held.send(reply);
@@ -2954,7 +3085,29 @@ impl Actor {
         })
     }
 
+    /// Ends the process and everything it started, and waits until it is gone.
+    async fn end_process(&mut self) {
+        self.writer = None;
+        match &mut self.process {
+            Process::Terminal(session) => session.stop().await,
+            #[cfg(test)]
+            Process::Scripted(script) => script.stop().await,
+            Process::Pipe { child, pid, .. } => {
+                // While its leader is not waited for: see `finish`.
+                #[cfg(unix)]
+                if let Some(pid) = *pid {
+                    let _ = kill_group(pid);
+                }
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(10), child.wait()).await;
+                *pid = None;
+            }
+        }
+    }
+
     async fn finish(mut self, end: End) {
+        // A CLI whose input stays open does not leave by itself.
+        self.writer = None;
         // A send that gave up says why better than "the client went away".
         let end = match (end, self.emit_end) {
             (End::ClientGone, Some(why)) => why,
@@ -3083,6 +3236,12 @@ impl Actor {
         // no room meanwhile waits for them. Saved threads released it before publishing Done.
         self.seat.settle();
     }
+}
+
+/// A UUID, as the Claude CLI wants for the id of an input line.
+fn line_id() -> Option<String> {
+    let hex = random_hex(16).ok()?;
+    Some(format!("{}-{}-4{}-8{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..]))
 }
 
 /// Kills the process group `pid` leads (the CLI was started as the leader of its own group).
@@ -3255,6 +3414,7 @@ mod tests {
             long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
@@ -3404,7 +3564,7 @@ mod tests {
                 let meta = RunMeta { route: "messages", ..h.meta.clone() };
                 let (sink, mut events) = mpsc::channel(1);
                 let req = ChatRequest::new("haiku", vec![]);
-                assert!(resume(&h, vec![], &req, Payer::new(&state, &meta, "haiku"), sink).await);
+                assert!(resume(&h, vec![], None, &req, Payer::new(&state, &meta, "haiku"), sink).await);
                 let follow = follow_ups.recv().await.unwrap();
                 let tokens = follow.payer.tokens(usage);
                 let last = if calls { Event::ToolCalls(vec![], tokens) } else { Event::Done(tokens, Finish::Stop) };
@@ -3612,6 +3772,7 @@ mod tests {
             long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
@@ -3650,6 +3811,7 @@ mod tests {
                 long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
+                takes_words: AtomicBool::new(true),
                 abort: Notify::new(),
                 evict: Notify::new(),
                 evicted: AtomicBool::new(false),
