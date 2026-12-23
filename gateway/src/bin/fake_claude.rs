@@ -39,9 +39,10 @@
 //!
 //! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
 //! MCP secret, results) to
-//! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check. `beside` is how many other fake-claudes
-//! were there when it started: each holds a lock on a file of its own (`live-*`), which goes with
-//! its process, on every system.
+//! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check. With
+//! `"count_beside": true` in the script, `beside` is how many other fake-claudes were there when it
+//! started: each holds a lock on a file of its own (`live-*`), which goes with its process, on
+//! every system. Only then: Windows does not rename a directory that has an open file in it.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -139,7 +140,7 @@ fn main() -> ExitCode {
     let cwd_entries = cwd.as_ref().and_then(|c| std::fs::read_dir(c).ok()).map(|d| d.count()).unwrap_or(999);
     let mut record = json!({
         "pid": std::process::id(),
-        "beside": beside(&dir),
+        "beside": (script["count_beside"] == true).then(|| beside(&dir)),
         "args": args,
         "env": env,
         "mcp_tool_timeout": std::env::var("MCP_TOOL_TIMEOUT").ok(),

@@ -13,7 +13,7 @@ use support::*;
 const SESSION: &str = "model-gateway-session: one\r\n";
 
 fn scenarios() -> Value {
-    json!({"scenarios": [
+    json!({"count_beside": true, "scenarios": [
         // The gateway has sent the whole answer and gives the CLI 2 seconds to end by itself.
         {"when": "slow exit", "steps": [{"text": "answered"}, {"slow_exit": true}]},
         // The same by a process it leaves behind, which keeps its output open.
