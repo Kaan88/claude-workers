@@ -175,11 +175,6 @@ fn tool_boundary(messages: &[Message]) -> Option<usize> {
     messages[start..].iter().position(|m| matches!(m, Message::Tool { .. })).map(|i| start + i)
 }
 
-/// Keep a client's AGY session distinct from its Claude process and Codex thread.
-pub(crate) fn agy_session_id(id: Hash) -> Hash {
-    Sha256::new().chain_update(b"agy\0").chain_update(id).finalize().into()
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Option<Hash>,
@@ -365,7 +360,8 @@ pub(crate) fn session_id(value: &str) -> Option<Hash> {
 }
 
 pub(crate) enum Next {
-    New(bool),
+    /// With what the run that was ended for it held, if there was one.
+    New(Option<Inherited>),
     Busy,
     Reuse(Arc<RunHandle>, String),
 }
@@ -409,7 +405,11 @@ impl Registry {
         (req, limits): (&ChatRequest, &Limits),
         can_start: Result<(), StartError>,
     ) -> Result<Next, StartError> {
-        let runs: Vec<_> = self.inner().runs.values().cloned().collect();
+        let runs: Vec<_> = {
+            let inner = self.inner();
+            // The answer of a run that is ending is out: the session is not busy with it.
+            inner.runs.values().filter(|h| !inner.ending.contains(&h.run_id)).cloned().collect()
+        };
         for h in runs {
             if !h.key_matches(Some(key))
                 || h.account.as_deref() != account
@@ -429,9 +429,10 @@ impl Registry {
                 if let Some(turn) = h.take_for_eviction(|p| can_start.is_ok() && !p.calls.is_empty()) {
                     drop(guard);
                     self.remove_calls(&turn.calls);
+                    let inherited = self.bequeath(&h, true);
                     h.evict.notify_one();
                     Restart::MissingResults.log();
-                    return Ok(Next::New(true));
+                    return Ok(Next::New(Some(inherited)));
                 }
                 if h.evicted.load(Ordering::SeqCst) {
                     continue;
@@ -463,10 +464,11 @@ impl Registry {
                 why.log();
             }
             h.evicted.store(true, Ordering::SeqCst);
+            let inherited = self.bequeath(&h, true);
             h.evict.notify_one();
-            return Ok(Next::New(true));
+            return Ok(Next::New(Some(inherited)));
         }
-        Ok(Next::New(false))
+        Ok(Next::New(None))
     }
 }
 
@@ -616,7 +618,7 @@ mod tests {
                 assert!(matches!(next(Ok(())), Ok(Next::Busy)));
                 assert!(!h.evicted.load(Ordering::SeqCst));
             } else {
-                assert!(matches!(next(Ok(())), Ok(Next::New(true))));
+                assert!(matches!(next(Ok(())), Ok(Next::New(Some(_)))));
                 assert!(h.evicted.load(Ordering::SeqCst));
                 // An actor publishing its calls late cannot put them back.
                 registry.add_calls(&calls, &h);

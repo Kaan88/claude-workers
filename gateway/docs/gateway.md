@@ -738,6 +738,13 @@ undo tools the client has already run. Include their results in the history
 when they matter. A session still starting or generating returns a retryable
 429 `session_busy` instead.
 
+A session can change its model between Claude, Codex and Antigravity, also
+while a tool call waits. The gateway ends the session's waiting or idle run of
+the other CLI and starts the new one from the supplied history and results, as
+for a change between two Claude models. The result of a call that waits under a
+named Claude account (`model-gateway-account`) gets 409 from Codex and
+Antigravity models, which take no account.
+
 ### Keeping a Codex thread between turns
 
 Send `model-gateway-session` on authenticated Codex text requests, including
@@ -801,7 +808,7 @@ waiting process and sends the supplied history and tool results to a fresh one.
 Splitting adjacent text blocks, reordering tool definitions or reformatting
 JSON arguments keeps the waiting process. A system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
-same session can replace a run waiting for results.
+same session can replace a run waiting for results, also one of another CLI.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -958,6 +965,15 @@ same way). A conversation of several turns begins with the gateway's own words a
   new request with the same key ends that key's run that has waited longest, and takes its
   place. For global capacity, completed idle sessions of any key are reclaimed first.
   A pending tool exchange can only be displaced by a request from its own key.
+- **A run that is ending**: the answer goes out before the CLI's process is gone, and the run
+  holds its slot until then (normally some milliseconds; a CLI that leaves something running has
+  2 seconds before all of it is killed). A request that finds no slot or no place for its key in
+  that time waits for the ending run, 15 seconds at most, before a waiting run is ended for it or
+  it gets 429. So a client can ask again as soon as it has its answer, and there are never more
+  CLI processes than slots.
+- **A run ended for a request** hands its slot and its place among its key's runs straight to
+  that request; no other request can take them in between. If the request is then refused, fails
+  to start or is cancelled, both are free again.
 - **Images**: OpenAI `image_url` and `input_image` parts (the URL as a string or as `{"url"}`;
   `detail` is ignored) and Anthropic `image` blocks with a `base64` source, in user messages,
   earlier ones included. Only `data:image/{png,jpeg,gif,webp};base64,...` URLs and base64 sources
@@ -1168,7 +1184,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
   - 409 `tool_results_scope_mismatch`: a live result belongs to another account
     or session of the same key. Session runs also require the original route
-    and public/private scope. Without a session on either request, the route
+    and public/private scope. A change of model, also to another CLI, is no
+    such case. Without a session on either request, the route
     and public/private scope may change. Call IDs from another key are treated
     exactly like unknown IDs.
   - 400 `invalid_session`: the header is repeated, malformed, sent without
@@ -2074,9 +2091,11 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   - At its limit, a new request ends that key's own run that has waited longest for tool
     results and takes its place (a client stops a chat by never sending the results, so its next
     question must not be refused for that). If the client comes back for the ended run after
-    all, its conversation goes on in a fresh run. While runs from before a lowered `max-runs`
+    all, its conversation goes on in a fresh run. The place goes from the ended run to the new one
+    directly: a third request at that moment gets 429. While runs from before a lowered `max-runs`
     still hold more slots than there are now, the request gets 429 instead and the run stays.
-  - A key whose runs are all at work gets 429 (`retry-after: 1`). No request ends a run of
+  - A key whose runs are all at work gets 429 (`retry-after: 1`); a run whose answer is out is
+    not at work any more, and its place is waited for. No request ends a run of
     another key. The count and the start are one step, so requests at the same moment cannot
     go over the limit together.
   - The keys of `--key-file` have no limit of their own, only the gateway's.

@@ -42,7 +42,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
-pub(crate) use conversation::{agy_session_id, send_turn, session_id, Next, Restart};
+pub(crate) use conversation::{send_turn, session_id, Next, Restart};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -466,7 +466,8 @@ impl RunHandle {
 
     /// Wait for response space without holding a lock. Once space is available,
     /// publish tool IDs under the same lock that retires the parked turn.
-    async fn send_event(&self, sink: &mpsc::Sender<Event>, event: Event) -> Option<End> {
+    /// `before` runs when the event is sure to go out, and before it does.
+    async fn send_event(&self, sink: &mpsc::Sender<Event>, event: Event, before: impl FnOnce()) -> Option<End> {
         let permit = tokio::select! {
             biased;
             ready = sink.reserve() => match ready {
@@ -479,6 +480,7 @@ impl RunHandle {
         if turn.is_some() && self.evicted.load(Ordering::SeqCst) {
             return Some(End::Evicted);
         }
+        before();
         permit.send(event);
         None
     }
@@ -527,35 +529,85 @@ struct Inner {
     session_starts: std::collections::HashSet<[u8; 32]>,
     runs: HashMap<String, Arc<RunHandle>>,
     calls: HashMap<String, Arc<RunHandle>>,
-    /// Runs of a named key that are being started: counted against the key's limit from the
+    /// The places of runs that are being started: counted against the key's limit from the
     /// check until the run is in `runs`, so two requests at once cannot both take the last place.
-    starting: HashMap<String, usize>,
+    starting: Places,
+    /// Runs whose answer is out or that are being ended: each still holds its slot, and gives it
+    /// back in a moment. A request that finds no room waits for them (see `slot_for`).
+    ending: std::collections::HashSet<String>,
+    /// Runs ended for one request, by run id: what they hold goes to that request.
+    heirs: HashMap<String, Heir>,
 }
 
-/// A place among a named key's runs, held while its run is being started. Dropped without a
-/// run (the start failed), it gives the place back.
+/// How many runs of each named key are being started. Locked alone or under the registry's lock.
+#[derive(Debug, Default, Clone)]
+struct Places(Arc<Mutex<HashMap<String, usize>>>);
+
+impl Places {
+    fn counts(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn of(&self, key_id: &str) -> usize {
+        self.counts().get(key_id).copied().unwrap_or(0)
+    }
+
+    fn take(&self, key_id: &str) -> KeyPlace {
+        *self.counts().entry(key_id.to_string()).or_default() += 1;
+        KeyPlace { places: self.clone(), key_id: key_id.to_string() }
+    }
+}
+
+/// A place among a named key's runs, held while its run is being started. Dropped, it gives the
+/// place back: when the run is registered (and counted itself), or when the start failed.
 struct KeyPlace {
-    state: Arc<State>,
+    places: Places,
     key_id: String,
-    held: bool,
 }
 
 impl Drop for KeyPlace {
     fn drop(&mut self) {
-        if self.held {
-            self.state.registry.inner().give_back(&self.key_id);
+        let mut counts = self.places.counts();
+        if let Some(n) = counts.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&self.key_id);
+            }
         }
     }
 }
 
+/// The request a run was ended for, as the run sees it.
+struct Heir {
+    /// Takes the run's slot once its process is gone.
+    slot: oneshot::Sender<Slot>,
+    /// The run's place among its key's runs is the request's already.
+    place: bool,
+}
+
+impl fmt::Debug for Heir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Heir").field("place", &self.place).finish_non_exhaustive()
+    }
+}
+
+/// What a request has of a run that was ended for it. Dropped (the request is refused, fails or
+/// is cancelled), it gives everything back: the place at once, the slot when the run is gone.
+#[derive(Default)]
+pub(crate) struct Inherited {
+    /// None when the run was already leaving by itself: its slot then comes free as any other.
+    slot: Option<oneshot::Receiver<Slot>>,
+    place: Option<KeyPlace>,
+}
+
 impl Inner {
-    fn give_back(&mut self, key_id: &str) {
-        if let Some(n) = self.starting.get_mut(key_id) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                self.starting.remove(key_id);
-            }
-        }
+    /// The places a key's runs take: running, waiting and being started. A run whose place
+    /// went to its successor is counted there and not again.
+    fn places_of(&self, key_id: &str) -> usize {
+        let holds = |h: &&Arc<RunHandle>| {
+            h.meta.key_id.as_deref() == Some(key_id) && !self.heirs.get(&h.run_id).is_some_and(|heir| heir.place)
+        };
+        self.runs.values().filter(holds).count() + self.starting.of(key_id)
     }
 }
 
@@ -603,15 +655,9 @@ impl Registry {
 
     /// Takes a place among the key's runs if it has fewer than `cap` (running, waiting and
     /// being started); the count and the taking are one step under the registry's lock.
-    fn take_place(&self, key_id: &str, cap: usize) -> bool {
-        let mut inner = self.inner();
-        let running = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).count();
-        let starting = inner.starting.get(key_id).copied().unwrap_or(0);
-        if running.saturating_add(starting) >= cap {
-            return false;
-        }
-        *inner.starting.entry(key_id.to_string()).or_default() += 1;
-        true
+    fn take_place(&self, key_id: &str, cap: usize) -> Option<KeyPlace> {
+        let inner = self.inner();
+        (inner.places_of(key_id) < cap).then(|| inner.starting.take(key_id))
     }
 
     /// The runs of a named key that no request can end to make room: not waiting, and not
@@ -619,32 +665,66 @@ impl Registry {
     fn at_work(&self, key_id: &str) -> usize {
         let (runs, starting): (Vec<_>, usize) = {
             let inner = self.inner();
-            let runs = inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).cloned().collect();
-            (runs, inner.starting.get(key_id).copied().unwrap_or(0))
+            let mine =
+                |h: &&Arc<RunHandle>| h.meta.key_id.as_deref() == Some(key_id) && !inner.ending.contains(&h.run_id);
+            (inner.runs.values().filter(mine).cloned().collect(), inner.starting.of(key_id))
         };
         runs.iter().filter(|h| h.parked().is_none() && !h.evicted.load(Ordering::SeqCst)).count() + starting
     }
 
-    /// Waits until some run leaves the registry, or a short while, at most until `deadline`.
-    async fn left(&self, deadline: Instant) {
-        let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
-        let _ = tokio::time::timeout_at(soon, self.changed.notified()).await;
+    /// Whether a run of the key is on its way out and its place comes free with it.
+    fn place_coming(&self, key_id: &str) -> bool {
+        let inner = self.inner();
+        inner.runs.values().filter(|h| h.meta.key_id.as_deref() == Some(key_id)).any(|h| {
+            !inner.heirs.get(&h.run_id).is_some_and(|heir| heir.place)
+                && (h.evicted.load(Ordering::SeqCst) || inner.ending.contains(&h.run_id))
+        })
     }
 
-    /// Waits until the run is out of the registry; false if it is still there at `deadline`.
-    async fn gone(&self, run_id: &str, deadline: Instant) -> bool {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            // Registered before the look, so a removal between the look and the wait is not missed.
-            changed.as_mut().enable();
-            if self.run(run_id).is_none() {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                return self.run(run_id).is_none();
-            }
+    /// Whether a run is on its way out and its slot comes free for whoever waits.
+    fn slot_coming(&self) -> bool {
+        let inner = self.inner();
+        !inner.ending.is_empty() || inner.heirs.values().any(|heir| heir.slot.is_closed())
+    }
+
+    /// Says that the run gives its slot back in a moment, unless a request already has it.
+    fn mark_ending(&self, run_id: &str) {
+        let mut inner = self.inner();
+        if !inner.heirs.contains_key(run_id) {
+            inner.ending.insert(run_id.to_string());
         }
+    }
+
+    /// Makes over what a run holds to the request it is ended for: its slot when it is gone and,
+    /// with `place`, its place among its key's runs at once. Called before the run is told to
+    /// end. A run that has left the registry by itself has given its place back.
+    pub(crate) fn bequeath(&self, handle: &RunHandle, place: bool) -> Inherited {
+        let mut inner = self.inner();
+        if !inner.runs.contains_key(&handle.run_id) {
+            return Inherited::default();
+        }
+        let place = handle.meta.key_id.as_deref().filter(|_| place).map(|id| inner.starting.take(id));
+        let (tx, rx) = oneshot::channel();
+        inner.ending.remove(&handle.run_id);
+        inner.heirs.insert(handle.run_id.clone(), Heir { slot: tx, place: place.is_some() });
+        Inherited { slot: Some(rx), place }
+    }
+
+    /// The end of a run that has left the registry: its slot goes to the request the run was
+    /// ended for, or back to all when there is none (any more).
+    fn release(&self, run_id: &str, slot: Slot) {
+        let heir = {
+            let mut inner = self.inner();
+            inner.ending.insert(run_id.to_string());
+            inner.heirs.remove(run_id)
+        };
+        // Refused by a request that has gone, the slot comes back here and is dropped.
+        drop(match heir {
+            Some(heir) => heir.slot.send(slot).err(),
+            None => Some(slot),
+        });
+        self.inner().ending.remove(run_id);
+        self.changed.notify_waiters();
     }
 
     /// The runs whose id starts with `prefix` (at least 4 characters).
@@ -708,10 +788,7 @@ impl Registry {
     fn insert_run(&self, handle: &Arc<RunHandle>, place: Option<KeyPlace>) {
         let mut inner = self.inner();
         inner.runs.insert(handle.run_id.clone(), handle.clone());
-        if let Some(mut place) = place {
-            place.held = false;
-            inner.give_back(&place.key_id);
-        }
+        drop(place);
     }
 
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) -> bool {
@@ -743,19 +820,20 @@ impl Registry {
     }
 
     /// Reclaim completed sessions first. Pending tools can only be evicted by their own key.
-    fn evict_longest_parked(&self, key: Option<&Secret>) -> bool {
-        self.evict_longest(|h| h.key_matches(key), true).is_some()
+    /// Only the slot goes to the caller, which has its key's place already.
+    fn evict_longest_parked(&self, key: Option<&Secret>) -> Option<Inherited> {
+        self.evict_longest(|h| h.key_matches(key), true, false)
     }
 
-    /// The same for a named key, by its id: the run that was ended, if there was one.
-    fn evict_longest_parked_of(&self, key_id: &str) -> Option<Arc<RunHandle>> {
-        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id), false)
+    /// The same for a named key, by its id; with `place` the run's place goes to the caller too.
+    fn evict_longest_parked_of(&self, key_id: &str, place: bool) -> Option<Inherited> {
+        self.evict_longest(|h| h.meta.key_id.as_deref() == Some(key_id), false, place)
     }
 
     /// The parked turn is taken under its lock, as a follow-up takes it: either the follow-up
     /// continues the run or the eviction ends it, never both, and two requests never evict the
     /// same run.
-    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool, global: bool) -> Option<Arc<RunHandle>> {
+    fn evict_longest(&self, mine: impl Fn(&RunHandle) -> bool, global: bool, place: bool) -> Option<Inherited> {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
         let mut parked: Vec<_> = runs
             .into_iter()
@@ -769,8 +847,9 @@ impl Registry {
             let taken = handle.take_for_eviction(|p| p.since == since && pending != p.calls.is_empty());
             if let Some(turn) = taken {
                 self.remove_calls(&turn.calls);
+                let inherited = self.bequeath(&handle, place);
                 handle.evict.notify_one();
-                return Some(handle);
+                return Some(inherited);
             }
         }
         None
@@ -849,16 +928,16 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
 
 /// Ends the waiting run these tool results belong to, without continuing it: the request that
 /// carries them goes on in a fresh run (the user wrote something new after the results). Only a
-/// run of the same key. True if one was ended; its slot comes free once its process is gone.
-pub fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -> bool {
-    let mut ended = false;
+/// run of the same key. What the ended run held, if one was ended.
+pub(crate) fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Secret>) -> Option<Inherited> {
+    let mut ended = None;
     for result in results {
         let Some(handle) = registry.waiting(&result.id, key) else { continue };
         let taken = handle.take_for_eviction(|_| true);
         if let Some(turn) = taken {
             registry.remove_calls(&turn.calls);
+            ended = Some(registry.bequeath(&handle, true));
             handle.evict.notify_one();
-            ended = true;
         }
     }
     ended
@@ -985,7 +1064,7 @@ fn room_for(
     Ok(())
 }
 
-/// How long a request waits for the run it ended to make room.
+/// How long a request waits for the run it ended to make room, or for one that is ending.
 const ROOM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -994,9 +1073,98 @@ pub(crate) struct StartOptions {
     pub session: Option<[u8; 32]>,
     pub account: Option<crate::config::ClaudeAccount>,
     pub response_usage: bool,
-    pub room_coming: bool,
+    pub room_coming: Option<Inherited>,
     pub image: Option<Arc<image_work::Lease>>,
     pub agy_kept: Option<agy_session::Reserved>,
+}
+
+/// A place among the runs of a named key: that of the run ended for this request, a free one,
+/// that of a run on its way out, or that of the key's longest-waiting run, which is ended for it.
+async fn place_for(
+    state: &State,
+    (id, cap): (&str, usize),
+    account: Option<&crate::config::ClaudeAccount>,
+    inherited: &mut Inherited,
+) -> Result<KeyPlace, StartError> {
+    let registry = &state.registry;
+    let deadline = Instant::now() + ROOM_WAIT;
+    let mut place = inherited.place.take();
+    loop {
+        let changed = registry.changed.notified();
+        tokio::pin!(changed);
+        // Registered, and the runs on their way out looked at, before the count: one that leaves
+        // in between is not missed.
+        changed.as_mut().enable();
+        let coming = registry.place_coming(id);
+        match place.take() {
+            // The limit may have been lowered: with an inherited place it still has to hold.
+            Some(own) if registry.inner().places_of(id) <= cap => return Ok(own),
+            Some(own) => place = Some(own),
+            None => {
+                if let Some(free) = registry.take_place(id, cap) {
+                    return Ok(free);
+                }
+            }
+        }
+        if coming {
+            tokio::time::timeout_at(deadline, changed).await.map_err(|_| StartError::KeyBusy)?;
+            continue;
+        }
+        // The place it has is counted as a run being started; it is not in its own way.
+        room_for(state, Some((id, cap + usize::from(place.is_some()))), account)?;
+        // At its limit: only a run of this same key that waits for tool results may go.
+        let ended = registry.evict_longest_parked_of(id, place.is_none()).ok_or(StartError::KeyBusy)?;
+        place = place.or(ended.place);
+        inherited.slot = inherited.slot.take().or(ended.slot);
+    }
+}
+
+/// A slot for a new run: a free one, that of the run ended for this request, that of a run on
+/// its way out, or that of a waiting run, which is ended for it. Whoever's it was, its process is
+/// gone when the slot is there, so there are never more processes than slots.
+async fn slot_for(state: &Arc<State>, key: Option<&Secret>, inherited: Inherited) -> Result<Slot, StartError> {
+    // A `Slot` at once, here and below: if the client leaves before the run is up, it pays what
+    // is owed.
+    if let Ok(permit) = state.slots.clone().try_acquire_owned() {
+        return Ok(Slot::new(state, permit));
+    }
+    let deadline = Instant::now() + ROOM_WAIT;
+    let mut own = inherited.slot;
+    loop {
+        if let Some(own) = own {
+            return tokio::time::timeout_at(deadline, own).await.ok().and_then(Result::ok).ok_or(StartError::Busy);
+        }
+        // Before a waiting run is ended for it.
+        if let Some(slot) = next_free_slot(state, deadline).await {
+            return Ok(slot);
+        }
+        // Not while `max-runs` was lowered and slots are still to be taken back: the waiting run
+        // is left alone and the request is told to try again.
+        if state.slots_owed() {
+            return Err(StartError::Busy);
+        }
+        own = state.registry.evict_longest_parked(key).ok_or(StartError::Busy)?.slot;
+    }
+}
+
+/// The next slot that comes free, for as long as some run is on its way out.
+async fn next_free_slot(state: &Arc<State>, deadline: Instant) -> Option<Slot> {
+    // One place in the queue for the whole wait.
+    let permit = state.slots.clone().acquire_owned();
+    tokio::pin!(permit);
+    loop {
+        let changed = state.registry.changed.notified();
+        tokio::pin!(changed);
+        // Looked at before the slots, and given up after them (see `Registry::release`).
+        changed.as_mut().enable();
+        let until = if state.registry.slot_coming() { deadline } else { Instant::now() };
+        tokio::select! {
+            biased;
+            permit = &mut permit => return permit.ok().map(|p| Slot::new(state, p)),
+            _ = changed => {}
+            _ = sleep_until(until) => return None,
+        }
+    }
 }
 
 /// Starts a run for `req`, attached to `sink`.
@@ -1012,8 +1180,8 @@ pub(crate) struct StartOptions {
 /// the registry's lock and held until the run is registered, so requests at the same moment
 /// cannot go over the cap together.
 ///
-/// `room_coming`: a run of this key was ended just now for this request (see [`abandon`]); its
-/// slot comes free in a moment and is waited for.
+/// `room_coming`: a run of this key was ended just now for this request (see [`abandon`]): the
+/// request has its place, and its slot as soon as its process is gone.
 pub(crate) async fn start(
     state: &Arc<State>,
     req: &ChatRequest,
@@ -1035,50 +1203,23 @@ pub(crate) async fn start(
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
     let mut codex_scope =
         scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
+    let mut inherited = room_coming.unwrap_or_default();
     // Asked before (see `can_start`), but things can have changed. A run of the key may still be
     // on its way out here, so the key's limit is looked at below.
-    room_for(state, None, account.as_ref())?;
-    let mut made_room = room_coming;
+    match room_for(state, None, account.as_ref()) {
+        // Slots are owed since then, but that of the run ended for this request is its own.
+        Err(StartError::Busy) if inherited.slot.is_some() => {}
+        room => room?,
+    }
     let place = match (&meta.key_id, key_cap) {
-        (Some(id), Some(cap)) => {
-            let deadline = Instant::now() + ROOM_WAIT;
-            // A run of this key may be on its way out (ended for this very request): its place
-            // comes free when it leaves the registry, which takes a moment.
-            let leaving_until = Instant::now() + if room_coming { Duration::from_secs(3) } else { Duration::ZERO };
-            while !state.registry.take_place(id, cap.max(1)) {
-                if Instant::now() < leaving_until {
-                    state.registry.left(leaving_until).await;
-                    continue;
-                }
-                room_for(state, Some((id, cap)), account.as_ref())?;
-                // At its limit: only a run of this same key that waits for tool results may go.
-                let Some(ended) = state.registry.evict_longest_parked_of(id) else {
-                    return Err(StartError::KeyBusy);
-                };
-                made_room = true;
-                if !state.registry.gone(&ended.run_id, deadline).await {
-                    return Err(StartError::KeyBusy);
-                }
-            }
-            Some(KeyPlace { state: state.clone(), key_id: id.clone(), held: true })
-        }
+        (Some(id), Some(cap)) => Some(place_for(state, (id, cap.max(1)), account.as_ref(), &mut inherited).await?),
         _ => None,
     };
-    let permit = match state.slots.clone().try_acquire_owned() {
-        // A `Slot` at once: if the client leaves before the run is up, it pays what is owed.
-        Ok(permit) => Slot::new(state, permit),
-        // A run was ended just now for this request (above), or one is ended here: it gives its
-        // slot back once its process is gone. Not while `max-runs` was lowered and slots are
-        // still to be taken back: the slot of a run that ends then goes to no one, so the
-        // waiting run is left alone and the request is told to try again.
-        Err(_) if made_room || (!state.slots_owed() && state.registry.evict_longest_parked(key.as_ref())) => {
-            match timeout(ROOM_WAIT, state.slots.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => Slot::new(state, permit),
-                _ => return Err(StartError::Busy),
-            }
-        }
-        Err(_) => return Err(StartError::Busy),
-    };
+    let permit = slot_for(state, key.as_ref(), inherited).await?;
+    if *state.shutdown.borrow() {
+        // It began while the request waited: no process is started any more.
+        return Err(StartError::Draining);
+    }
     // A rejected request must leave idle threads available for retry. Only
     // claim or evict after both the key and the global slot are secured.
     let mut saved = scope
@@ -1462,6 +1603,7 @@ pub(crate) async fn start(
         visible_limit,
         visible_left: visible_limit,
         announced: false,
+        stays: false,
         emit_end: None,
         turn_start: None,
         turn_chars: 0,
@@ -1642,6 +1784,8 @@ struct Actor {
     /// The attached response heard of the current turn's start.
     announced: bool,
     deadline: Instant,
+    /// The answer that ends now is not the run's last: the process waits for the next user turn.
+    stays: bool,
     /// Why a send to the response gave up, when it did not simply go away.
     emit_end: Option<End>,
     /// The usage the service gave at the start of the model turn that is going on; none between
@@ -1783,8 +1927,15 @@ impl Actor {
         }
         let Some(sink) = self.sink.clone() else { return true };
         let stall = self.limits.followup_timeout;
+        // The client may ask again the moment it has the end of its answer.
+        let last = self.permit.is_some() && !self.stays && matches!(event, Event::Done(..) | Event::Error(_));
+        let ending = || {
+            if last {
+                self.state.registry.mark_ending(&self.handle.run_id);
+            }
+        };
         let outcome = tokio::select! {
-            sent = self.handle.send_event(&sink, event) => sent,
+            sent = self.handle.send_event(&sink, event, ending) => sent,
             _ = tokio::time::sleep(stall) => Some(End::Stalled),
             _ = sleep_until(self.deadline) => Some(End::RunTimeout),
             _ = self.shutdown.changed() => Some(End::Shutdown),
@@ -1964,7 +2115,10 @@ impl Actor {
                         *self.handle.parked() = Some(Parked { calls: vec![], since: Instant::now() });
                     }
                     let usage = self.take_usage();
-                    if !self.deliver(Event::Done(self.payer.tokens(usage), finish)).await {
+                    self.stays = true;
+                    let delivered = self.deliver(Event::Done(self.payer.tokens(usage), finish)).await;
+                    self.stays = false;
+                    if !delivered {
                         return Some(End::ClientGone);
                     }
                     self.sink = None;
@@ -2344,7 +2498,9 @@ impl Actor {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
             end => end,
         };
+        // A kept conversation is saved before its answer ends: until then the run is at work.
         if self.pending_done.is_none() {
+            self.state.registry.mark_ending(&self.handle.run_id);
             self.state.registry.remove_run(&self.handle);
         }
         let message = match end {
@@ -2433,7 +2589,7 @@ impl Actor {
             };
             self.state.registry.changed.notify_waiters();
             drop(removed);
-            drop(self.permit.take());
+            self.release();
             self.deliver(Event::Done(self.payer.tokens(usage), Finish::Stop)).await;
             self.sink = None;
         }
@@ -2447,8 +2603,15 @@ impl Actor {
         self.state.stats.run_ended(end.describe());
         let meta = &self.handle.meta;
         log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
-        // One-off runs return the slot here. Saved threads released it before
-        // publishing Done so a client can start the next turn immediately.
+        // One-off runs return the slot here, long after their answer: a request that finds no
+        // room meanwhile waits for it. Saved threads released it before publishing Done.
+        self.release();
+    }
+
+    fn release(&mut self) {
+        if let Some(slot) = self.permit.take() {
+            self.state.registry.release(&self.handle.run_id, slot);
+        }
     }
 }
 
@@ -2649,7 +2812,8 @@ mod tests {
             registry.insert_run(&h, None);
             assert!(registry.add_calls(&parked(), &h));
             let (tx, mut rx) = mpsc::channel(1);
-            let delivery = h.send_event(&tx, Event::ToolCalls(vec![], Tokens { usage: Usage::default(), payer: None }));
+            let calls = Event::ToolCalls(vec![], Tokens { usage: Usage::default(), payer: None });
+            let delivery = h.send_event(&tx, calls, || ());
             tokio::pin!(delivery);
             if blocked {
                 tx.try_send(Event::Text("full".into())).unwrap();
@@ -2679,10 +2843,10 @@ mod tests {
         idle.parked().as_mut().unwrap().calls.clear();
         registry.insert_run(&pending, None);
         registry.insert_run(&idle, None);
-        assert!(registry.evict_longest_parked(Some(&key)));
+        assert!(registry.evict_longest_parked(Some(&key)).is_some());
         assert!(idle.evicted.load(Ordering::SeqCst));
         assert!(pending.parked().is_some());
-        assert!(!registry.evict_longest_parked(Some(&Secret::new("b".into()))));
+        assert!(registry.evict_longest_parked(Some(&Secret::new("b".into()))).is_none());
         assert!(pending.parked().is_some());
     }
 
@@ -2752,7 +2916,7 @@ mod tests {
                 let follow = follow_ups.recv().await.unwrap();
                 let tokens = follow.payer.tokens(usage);
                 let last = if calls { Event::ToolCalls(vec![], tokens) } else { Event::Done(tokens, Finish::Stop) };
-                assert_eq!(h.send_event(&follow.sink, last).await, None);
+                assert_eq!(h.send_event(&follow.sink, last, || ()).await, None);
                 let rows = || state.history.lock().unwrap().summary(1, crate::keys::now())["by_route"].clone();
                 assert_eq!(rows(), serde_json::json!([]), "nothing is counted while the event waits");
                 if read {
@@ -2831,18 +2995,18 @@ mod tests {
         registry.insert_run(&newer, None);
         // The first eviction takes the longest parked run, the second the other one, the third
         // finds nothing: never the same run twice.
-        assert!(registry.evict_longest_parked(None));
+        assert!(registry.evict_longest_parked(None).is_some());
         assert!(older.evicted.load(Ordering::SeqCst) && older.parked().is_none());
         assert!(!newer.evicted.load(Ordering::SeqCst));
-        assert!(registry.evict_longest_parked(None));
+        assert!(registry.evict_longest_parked(None).is_some());
         assert!(newer.evicted.load(Ordering::SeqCst));
-        assert!(!registry.evict_longest_parked(None));
+        assert!(registry.evict_longest_parked(None).is_none());
         // The eviction gave up the run's call ids: its follow-up starts a fresh run.
         let ok = results(&[("call_a", "A"), ("call_b", "B")]);
         let evicted = handle("haiku", None);
         registry.insert_run(&evicted, None);
         registry.add_calls(&parked(), &evicted);
-        assert!(registry.evict_longest_parked(None));
+        assert!(registry.evict_longest_parked(None).is_some());
         assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Fresh));
         // A follow-up that found the run just before the eviction took its parked turn (the ids
         // still known, the turn gone) is not refused either.
@@ -2893,7 +3057,7 @@ mod tests {
             assert!(matches!(continuation(&registry, &ok, "haiku", theirs), Continuation::Fresh));
             assert!(matches!(continuation(&registry, &ok, "opus", theirs), Continuation::Fresh));
             assert!(matches!(continuation(&registry, &mixed, "haiku", theirs), Continuation::Fresh));
-            assert!(!abandon(&registry, &ok, theirs));
+            assert!(abandon(&registry, &ok, theirs).is_none());
             assert!(registry.waiting("call_a", theirs).is_none());
         }
         assert!(h.parked().is_some() && !h.evicted.load(Ordering::SeqCst));
@@ -2915,13 +3079,13 @@ mod tests {
         registry.insert_run(&mine, None);
         registry.insert_run(&theirs, None);
         let key = Secret::new("k".into());
-        assert!(registry.evict_longest_parked(Some(&key)));
+        assert!(registry.evict_longest_parked(Some(&key)).is_some());
         let stranger = Secret::new("nobody".into());
-        assert!(!registry.evict_longest_parked(Some(&stranger)));
+        assert!(registry.evict_longest_parked(Some(&stranger)).is_none());
         // A run that is not waiting for results is never evicted.
         mine.parked().take();
         theirs.parked().take();
-        assert!(!registry.evict_longest_parked(Some(&key)));
+        assert!(registry.evict_longest_parked(Some(&key)).is_none());
     }
 
     #[test]
@@ -2931,14 +3095,13 @@ mod tests {
         registry.insert_run(&run, None);
         // The key `k1` (see `handle`) has one run: with a cap of 2 there is one more place, and
         // it is gone as soon as it is taken, before any run is registered for it.
-        assert!(registry.take_place("k1", 2));
-        assert!(!registry.take_place("k1", 2), "a start in progress counts");
-        assert!(registry.take_place("other", 1), "another key has its own places");
-        registry.inner().give_back("k1");
-        assert!(registry.take_place("k1", 2), "a failed start gives its place back");
-        registry.inner().give_back("k1");
-        registry.inner().give_back("other");
-        assert!(registry.inner().starting.is_empty());
+        let place = registry.take_place("k1", 2);
+        assert!(place.is_some());
+        assert!(registry.take_place("k1", 2).is_none(), "a start in progress counts");
+        assert!(registry.take_place("other", 1).is_some(), "another key has its own places");
+        drop(place);
+        assert!(registry.take_place("k1", 2).is_some(), "a failed start gives its place back");
+        assert!(registry.inner().starting.counts().is_empty());
         // Only this key's own waiting run is ended for it, never another key's.
         let theirs = handle("haiku", Some("x"));
         let mut meta = theirs.meta.clone();
@@ -2964,11 +3127,11 @@ mod tests {
             started: Instant::now(),
         });
         registry.insert_run(&theirs, None);
-        assert!(registry.evict_longest_parked_of("nobody").is_none());
-        let ended = registry.evict_longest_parked_of("k1").expect("its own waiting run");
-        assert!(Arc::ptr_eq(&ended, &run));
+        assert!(registry.evict_longest_parked_of("nobody", true).is_none());
+        assert!(registry.evict_longest_parked_of("k1", true).is_some(), "its own waiting run");
+        assert!(run.evicted.load(Ordering::SeqCst));
         assert!(theirs.parked().is_some() && !theirs.evicted.load(Ordering::SeqCst));
-        assert!(registry.evict_longest_parked_of("k1").is_none(), "nothing of k1 waits any more");
+        assert!(registry.evict_longest_parked_of("k1", true).is_none(), "nothing of k1 waits any more");
         assert_eq!(registry.parked_count(), 1);
     }
 
@@ -3019,20 +3182,124 @@ mod tests {
         assert_eq!((empty.public_count(), empty.cancel_public()), (0, 0));
     }
 
+    /// The only place of a key and the only slot, both a waiting run's: the request it is ended
+    /// for has them from then on, whoever asks while the run is leaving, and gives them back
+    /// when it fails or is cancelled.
     #[tokio::test]
-    async fn a_request_waits_for_the_run_it_ended() {
-        let registry = Arc::new(Registry::default());
-        let run = handle("haiku", None);
-        registry.insert_run(&run, None);
-        let soon = Instant::now() + Duration::from_millis(50);
-        assert!(!registry.gone(&run.run_id, soon).await, "still there at the deadline");
-        let (r, h) = (registry.clone(), run.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            r.remove_run(&h);
-        });
-        assert!(registry.gone(&run.run_id, Instant::now() + Duration::from_secs(5)).await);
-        assert!(registry.gone("never-there", Instant::now()).await);
+    async fn what_a_replaced_run_held_goes_to_its_successor_alone() {
+        for cancelled in [None, Some("before the run is gone"), Some("with the slot unread")] {
+            let mut config = crate::state::tests::config();
+            config.limits.max_runs = 1;
+            config.claude = std::env::temp_dir().join("model-gateway-no-such-cli");
+            let state = Arc::new(crate::state::tests::state_with(config));
+            let slot = Slot::new(&state, state.slots.clone().try_acquire_owned().unwrap());
+            let old = handle("haiku", Some("a"));
+            state.registry.insert_run(&old, None);
+            state.registry.add_calls(&parked(), &old);
+            let (key, req) = (Secret::new("a".into()), ChatRequest::new("haiku", vec![]));
+            let ask = |room_coming| {
+                let options = StartOptions { room_coming, ..Default::default() };
+                start(&state, &req, Some(key.clone()), mpsc::channel(1).0, old.meta.clone(), Some(1), options)
+            };
+            let room = abandon(&state.registry, &results(&[("call_a", "A")]), Some(&key));
+            let mut successor = Box::pin(ask(room));
+            tokio::select! {
+                biased;
+                _ = &mut successor => panic!("the run's process is not gone"),
+                _ = std::future::ready(()) => {}
+            }
+            state.registry.remove_run(&old);
+            assert_eq!(ask(Default::default()).await.err(), Some(StartError::KeyBusy), "the place is taken");
+            assert_eq!(state.slots.available_permits(), 0);
+            match cancelled {
+                Some("before the run is gone") => {
+                    drop(successor);
+                    state.registry.release(&old.run_id, slot);
+                }
+                Some(_) => {
+                    state.registry.release(&old.run_id, slot);
+                    assert_eq!(state.slots.available_permits(), 0, "it is the successor's");
+                    drop(successor);
+                }
+                None => {
+                    state.registry.release(&old.run_id, slot);
+                    assert_eq!(successor.await.err(), Some(StartError::Cli));
+                }
+            }
+            assert_eq!(state.slots.available_permits(), 1, "{cancelled:?}");
+            let inner = state.registry.inner();
+            assert_eq!(inner.places_of("k1"), 0, "{cancelled:?}");
+            assert!(inner.heirs.is_empty() && inner.ending.is_empty() && inner.runs.is_empty());
+        }
+    }
+
+    /// Another key's idle session gives its slot, never its place among its own key's runs. A
+    /// limit lowered meanwhile holds for the successor too.
+    #[tokio::test]
+    async fn a_place_goes_only_to_the_same_key_and_never_over_its_limit() {
+        let state = Arc::new(crate::state::tests::state());
+        let (first, second) = (handle("haiku", Some("a")), handle("haiku", Some("a")));
+        state.registry.insert_run(&first, None);
+        state.registry.insert_run(&second, None);
+        let places = || state.registry.inner().places_of("k1");
+        first.parked().as_mut().unwrap().calls.clear();
+        let slot_only = state.registry.evict_longest_parked(Some(&Secret::new("b".into()))).unwrap();
+        assert!(slot_only.place.is_none() && slot_only.slot.is_some());
+        assert_eq!(places(), 2, "the run still has its place");
+        state.registry.remove_run(&first);
+        assert_eq!(places(), 1);
+
+        *first.parked() = Some(Parked { calls: parked(), since: Instant::now() });
+        first.evicted.store(false, Ordering::SeqCst);
+        state.registry.insert_run(&first, None);
+        let mut inherited = state.registry.evict_longest_parked_of("k1", true).unwrap();
+        assert_eq!(places(), 2, "the successor counts and the run does not");
+        // The limit is 1 by now: the other waiting run goes as well before the place is used.
+        let mut place = Box::pin(place_for(&state, ("k1", 1), None, &mut inherited));
+        tokio::select! {
+            biased;
+            _ = &mut place => panic!("two runs under a limit of one"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(first.evicted.load(Ordering::SeqCst) && second.evicted.load(Ordering::SeqCst));
+        state.registry.remove_run(&first);
+        state.registry.remove_run(&second);
+        let place = place.await.unwrap();
+        assert_eq!(places(), 1);
+        drop(place);
+        assert_eq!(places(), 0);
+    }
+
+    /// A run whose answer is out makes a request wait; without one it is refused at once.
+    #[tokio::test]
+    async fn a_request_waits_only_while_a_run_is_ending() {
+        let mut config = crate::state::tests::config();
+        config.limits.max_runs = 1;
+        let state = Arc::new(crate::state::tests::state_with(config));
+        let slot = Slot::new(&state, state.slots.clone().try_acquire_owned().unwrap());
+        let run = handle("haiku", Some("a"));
+        *run.parked() = None;
+        state.registry.insert_run(&run, None);
+        let mut nothing = Inherited::default();
+        assert!(place_for(&state, ("k1", 1), None, &mut nothing).await.is_err());
+        assert!(slot_for(&state, None, Inherited::default()).await.is_err());
+        state.registry.mark_ending(&run.run_id);
+        assert_eq!(room_for(&state, Some(("k1", 1)), None), Ok(()));
+        let wait = async {
+            let place = place_for(&state, ("k1", 1), None, &mut nothing).await.unwrap();
+            (place, slot_for(&state, None, Inherited::default()).await.unwrap())
+        };
+        let end = async {
+            tokio::task::yield_now().await;
+            state.registry.remove_run(&run);
+            tokio::task::yield_now().await;
+            assert_eq!(state.slots.available_permits(), 0);
+            state.registry.release(&run.run_id, slot);
+        };
+        let ((place, slot), ()) = tokio::join!(wait, end);
+        assert_eq!((state.slots.available_permits(), state.registry.inner().places_of("k1")), (0, 1));
+        drop((place, slot));
+        assert_eq!((state.slots.available_permits(), state.registry.inner().places_of("k1")), (1, 0));
     }
 
     #[test]

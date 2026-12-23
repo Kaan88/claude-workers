@@ -856,7 +856,7 @@ fn results_of(
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
     can_start: impl Fn() -> Result<(), StartError>,
-) -> Result<(Vec<openai::ToolOut>, bool), Refusal> {
+) -> Result<(Vec<openai::ToolOut>, Option<run::Inherited>), Refusal> {
     let mut results = chat.trailing_results();
     let mut new_turn = false;
     if results.is_empty() {
@@ -866,13 +866,13 @@ fn results_of(
                 new_turn = true;
                 with
             }
-            None => return Ok((results, false)),
+            None => return Ok((results, None)),
         };
     }
     let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
     let Some(handle) = waiting.first() else {
         // No live calls: start with the request as supplied, notes and user messages included.
-        return Ok((vec![], false));
+        return Ok((vec![], None));
     };
     let fresh_allowed = !(state.is_draining() || *state.shutdown.borrow());
     // Let continuation reject malformed results before a history edit, other
@@ -882,7 +882,7 @@ fn results_of(
         || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
         || results.iter().any(|t| !seen.insert(&t.id))
     {
-        return Ok((results, false));
+        return Ok((results, None));
     }
     let restart = if new_turn {
         Some(run::Restart::NewTurn)
@@ -892,10 +892,10 @@ fn results_of(
         // A stateless Claude or Codex client may send just the current tool round.
         (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
-    let Some(why) = restart else { return Ok((results, false)) };
+    let Some(why) = restart else { return Ok((results, None)) };
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
-    if ended {
+    if ended.is_some() {
         why.log();
     }
     Ok((vec![], ended))
@@ -1024,7 +1024,6 @@ async fn answer(
     let mut started = false;
     // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    let session = if backend == run::Backend::Agy { session.map(run::agy_session_id) } else { session };
     for msg in &chat.messages {
         if let openai::Message::Tool { call_id, .. } = msg {
             if state
@@ -1068,20 +1067,21 @@ async fn answer(
                     .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
                     .map_err(|e| start_refusal(state, &chat, e))?
             } else {
-                run::Next::New(false)
+                run::Next::New(None)
             };
             let fresh = match next {
                 run::Next::Busy => return Err(Refusal::SessionBusy),
                 run::Next::Reuse(handle, input) => {
-                    // Replay only when the actor never accepted the new input.
-                    (!run::send_turn(&handle, input, &chat, payer(), sink.clone()).await).then_some(true)
+                    // Replay only when the actor never accepted the new input. It is ending then.
+                    let accepted = run::send_turn(&handle, input, &chat, payer(), sink.clone()).await;
+                    (!accepted).then(|| Some(state.registry.bequeath(&handle, true)))
                 }
                 run::Next::New(replaced) => Some(replaced),
             };
             if let Some(replaced) = fresh {
                 let options = run::StartOptions {
                     claude_mode: identity.claude_mode,
-                    room_coming: room_coming || replaced,
+                    room_coming: replaced.or(room_coming),
                     image: None,
                     response_usage,
                     account: account.cloned(),
