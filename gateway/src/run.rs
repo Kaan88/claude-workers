@@ -362,6 +362,36 @@ struct FollowUp {
     sink: mpsc::Sender<Event>,
     sent: conversation::Sent,
     payer: Payer,
+    allowed: Allowed,
+}
+
+/// What a request says about its answer that the gateway itself sees to.
+struct Allowed {
+    stop: Vec<String>,
+    max_tokens: Option<u32>,
+    one_call: bool,
+    /// The only tool that may be called, by its name toward the CLI.
+    only: Option<String>,
+}
+
+impl Allowed {
+    fn new(req: &ChatRequest) -> Self {
+        Self {
+            stop: req.stop.clone(),
+            max_tokens: req.max_tokens,
+            one_call: !req.parallel_calls,
+            only: match &req.choice {
+                openai::Choice::Named(name) => Some(openai::cli_tool_name(name).into_owned()),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The visible text a request's token limit allows, in characters, when it is small enough to be
+/// meant.
+fn visible_limit(max_tokens: Option<u32>, limits: &Limits) -> Option<usize> {
+    max_tokens.filter(|n| *n < limits.ignore_max_tokens_from).map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN))
 }
 
 /// A turn waiting for the client's results.
@@ -887,7 +917,8 @@ pub async fn resume(
     sink: mpsc::Sender<Event>,
 ) -> bool {
     let sent = conversation::Sent::new(req);
-    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None }).await.is_ok()
+    let allowed = Allowed::new(req);
+    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None, allowed }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -1097,10 +1128,16 @@ pub(crate) async fn start(
     if limits.client_note && !req.tools.is_empty() {
         notes.push(openai::CLIENT_NOTE.to_string());
     }
+    // An AGY process has the tools beside a named one too, for when a later round may use them:
+    // the gateway refuses them until then (see `Actor::on_model_call`).
+    let tools: Vec<ToolDef> =
+        if backend == Backend::Agy { req.all_tools().cloned().collect() } else { req.tools.clone() };
     let long_results =
-        (backend == Backend::Agy && !req.tools.is_empty()).then(|| agy::LongResults::new(&req.tools, limits.max_body));
+        (backend == Backend::Agy && !tools.is_empty()).then(|| agy::LongResults::new(&tools, limits.max_body));
     let asked = req.choice != openai::Choice::Auto;
-    notes.extend(long_results.iter().filter(|_| asked || limits.client_note).map(|long| long.note(asked)));
+    let json = req.format.is_some();
+    let told = asked || json || limits.client_note;
+    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(asked, json)));
     for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -1218,7 +1255,7 @@ pub(crate) async fn start(
                 .map_err(|_| StartError::Internal)?;
             if has_tools {
                 let tool_names: Vec<std::borrow::Cow<'_, str>> =
-                    req.tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
+                    tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
                 let own = long_results.iter().map(|long| long.tool.as_str());
                 let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).chain(own).collect();
                 let mcp_json = agy::mcp_config_json(
@@ -1328,8 +1365,6 @@ pub(crate) async fn start(
         }
     };
     configure_process(&mut command, codex_work.as_ref().unwrap_or(&dir.work));
-    // The request's own token limit, when it is small enough to be meant (see above).
-    let enforced = req.max_tokens.filter(|n| *n < limits.ignore_max_tokens_from);
 
     let (mcp_tx, mcp_rx) = mpsc::channel(16);
     let (terminal_tools, tool_ready) = if interactive && !req.tools.is_empty() {
@@ -1347,7 +1382,7 @@ pub(crate) async fn start(
         secret,
         model: req.model.clone(),
         key,
-        tools: req.tools.clone(),
+        tools,
         mcp_tx,
         terminal_tools,
         long_results,
@@ -1423,9 +1458,9 @@ pub(crate) async fn start(
         kept.spent();
     }
     state.stats.run_started(&req.model);
-    let visible_limit = enforced.map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN));
+    let visible_limit = visible_limit(req.max_tokens, &limits);
     let cli_names: HashMap<String, String> =
-        req.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
+        handle.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
     let actor = Actor {
         writer,
         sent: conversation::Sent::new(req),
@@ -1444,8 +1479,13 @@ pub(crate) async fn start(
         turn: Turn::default(),
         tool_names: cli_names,
         stop: StopFilter::new(req.stop.clone()),
-        cut_at_length: enforced.is_some(),
+        cut_at_length: visible_limit.is_some(),
         one_call: !req.parallel_calls,
+        only: Allowed::new(req).only,
+        json,
+        step_over: false,
+        spaced: false,
+        step_text: String::new(),
         expected: HashMap::new(),
         held: HashMap::new(),
         waiting: HashMap::new(),
@@ -1665,6 +1705,16 @@ struct Actor {
     turn_chars: usize,
     /// The client takes one tool call per turn.
     one_call: bool,
+    /// The only tool the model may call for the attached response.
+    only: Option<String>,
+    /// The client asked for a JSON answer.
+    json: bool,
+    /// AGY: the model step that gave the last text is over, and that text ended with whitespace.
+    step_over: bool,
+    spaced: bool,
+    /// AGY, a JSON answer: the text of the current step, held back while the model may read parts
+    /// of a long result. What it says before a read is not part of the answer.
+    step_text: String,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
     expected: HashMap<String, String>,
     /// `tools/call` requests waiting for their result, by CLI id.
@@ -1709,13 +1759,6 @@ async fn closed(sink: &Option<mpsc::Sender<Event>>) {
     }
 }
 
-async fn reads_spent(run: &RunHandle) {
-    match &run.long_results {
-        Some(long) => long.spent.notified().await,
-        None => std::future::pending().await,
-    }
-}
-
 async fn sleep_opt(until: Option<Instant>) {
     match until {
         Some(t) => sleep_until(t).await,
@@ -1747,6 +1790,9 @@ impl Actor {
                         if self.image_work.is_some() {
                             self.emit_image_report().await;
                         }
+                        if let Some(end) = self.out_of_reads().await {
+                            return end;
+                        }
                         return End::CliGone;
                     }
                 },
@@ -1775,10 +1821,6 @@ impl Actor {
                         return end;
                     }
                 }
-                _ = reads_spent(&self.handle) => {
-                    self.emit(Event::Error(TOO_MANY_READS)).await;
-                    return End::Limit;
-                }
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
                 _ = sleep_until(self.deadline) => return End::RunTimeout,
@@ -1787,6 +1829,17 @@ impl Actor {
                 _ = self.shutdown.changed() => return End::Shutdown,
             }
         }
+    }
+
+    /// Ends the run if the model has used up its reads of long results. Asked at every line of the
+    /// CLI's, which writes one after each read, and before a call goes out: nothing the model does
+    /// after the read that was refused reaches the client.
+    async fn out_of_reads(&mut self) -> Option<End> {
+        if !self.handle.long_results.as_ref().is_some_and(|long| long.is_spent()) {
+            return None;
+        }
+        self.emit(Event::Error(TOO_MANY_READS)).await;
+        Some(End::Limit)
     }
 
     /// Sends to the attached response; false if it has gone away, or has read nothing for
@@ -1839,6 +1892,9 @@ impl Actor {
     }
 
     async fn on_line(&mut self, line: &str) -> Option<End> {
+        if let Some(end) = self.out_of_reads().await {
+            return Some(end);
+        }
         let events = if let Process::Terminal(session) = &mut self.process {
             session.events(line)
         } else if let Some(codex) = self.codex.as_mut() {
@@ -1860,10 +1916,49 @@ impl Actor {
                 return Some(end);
             }
         }
-        if self.agy.as_ref().is_some_and(|agy| agy.counted) {
-            self.turn_chars = 0;
+        if let Some((over, counted)) = self.agy.as_ref().map(|agy| (agy.step_over, agy.counted)) {
+            if over {
+                // No stop sequence goes on into the next step, so nothing is held back for one.
+                if self.sink.is_some() && !self.flush_text().await {
+                    return Some(End::ClientGone);
+                }
+                self.step_over = true;
+            }
+            if counted {
+                self.turn_chars = 0;
+            }
         }
         None
+    }
+
+    /// AGY's text for the attached response, the texts of two model steps apart from each other.
+    async fn on_agy_text(&mut self, text: &str) -> Option<End> {
+        let next_step = std::mem::take(&mut self.step_over);
+        if self.json && self.handle.long_results.as_ref().is_some_and(|long| long.any()) {
+            if next_step {
+                self.step_text.clear();
+            }
+            self.step_text.push_str(text);
+            return None;
+        }
+        // Past the stop sequences: a gap of the gateway's own completes none.
+        let gap = next_step && self.streamed && !self.spaced && self.visible_left != Some(0);
+        if gap && !self.emit(Event::Text("\n\n".into())).await {
+            return Some(End::ClientGone);
+        }
+        self.streamed = true;
+        self.spaced = text.ends_with(char::is_whitespace);
+        self.on_text(text).await
+    }
+
+    /// Gives out the text held back for a JSON answer.
+    async fn release_step(&mut self) -> Option<End> {
+        let text = std::mem::take(&mut self.step_text);
+        if text.is_empty() {
+            return None;
+        }
+        self.streamed = true;
+        self.on_text(&text).await
     }
 
     fn backend(&self) -> Backend {
@@ -1907,8 +2002,7 @@ impl Actor {
                     self.unsent.push_str(&text);
                     return None;
                 }
-                self.streamed = true;
-                return self.on_text(&text).await;
+                return self.on_agy_text(&text).await;
             }
             CliEvent::Text(text) => {
                 self.streamed = true;
@@ -1953,8 +2047,18 @@ impl Actor {
                     self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);
                 }
-                // AGY's reader gives only what was not streamed.
-                if !self.streamed || self.agy.is_some() {
+                if let Some(agy) = &self.agy {
+                    // Its reader gives only what was not streamed.
+                    if let Some(text) = text {
+                        self.step_over &= !agy.told;
+                        if let Some(end) = self.on_agy_text(&text).await {
+                            return Some(end);
+                        }
+                    }
+                    if let Some(end) = self.release_step().await {
+                        return Some(end);
+                    }
+                } else if !self.streamed {
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         if let Some(end) = self.on_text(&text).await {
                             return Some(end);
@@ -2148,6 +2252,12 @@ impl Actor {
         if calls.is_empty() {
             return None;
         }
+        if let Some(end) = self.out_of_reads().await {
+            return Some(end);
+        }
+        if let Some(end) = self.release_step().await {
+            return Some(end);
+        }
         if !self.flush_text().await {
             return Some(End::ClientGone);
         }
@@ -2280,6 +2390,9 @@ impl Actor {
         if !self.tool_names.contains_key(&call.name) {
             return refuse(call.reply, NOT_OFFERED);
         }
+        if let Some(only) = self.only.as_ref().filter(|only| **only != call.name) {
+            return refuse(call.reply, &format!("the client asks for a call of {only} now, and of no other tool"));
+        }
         if self.held.contains_key(&call.tool_use_id) {
             return refuse(call.reply, NO_MATCH);
         }
@@ -2318,6 +2431,13 @@ impl Actor {
         self.streamed = false;
         self.usage = Usage::default();
         self.announced = false;
+        if self.agy.is_some() {
+            let allowed = follow.allowed;
+            self.stop = StopFilter::new(allowed.stop);
+            self.visible_limit = visible_limit(allowed.max_tokens, &self.limits);
+            self.one_call = allowed.one_call;
+            self.only = allowed.only;
+        }
         self.visible_left = self.visible_limit;
         for (id, reply) in follow.results {
             match self.held.remove(&id) {

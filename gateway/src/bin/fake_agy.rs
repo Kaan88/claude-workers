@@ -10,7 +10,14 @@
 //! tool result over 10,240 bytes, and the first 49,115 bytes of an error. Its model reads
 //! the parts of a result that says it comes in parts at once, unless the call has a `keep` name: a
 //! `read` step then reads the parts it lists, `[["a", 3], ["a", "all"]]`, in this process or, as the
-//! real model remembers the ids, in a later one of the same conversation.
+//! real model remembers the ids, in a later one of the same conversation. Calls of one step go out one
+//! by one, or at once with `"together": true`.
+//!
+//! As recorded with agy 1.6.3: every model step ends with a DONE `agent_response`, one without text
+//! too, before the tool steps it asks for; `response` is the texts of all steps of the process,
+//! one after the other; and a resumed conversation keeps the system prompt it was begun with
+//! (`system` in the record). A script's `no_deltas` and `response_last` are shapes that were not seen.
+//! A tool the MCP config does not declare up front, or the settings do not allow, is not called.
 //!
 //! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
 
@@ -151,8 +158,14 @@ fn main() -> ExitCode {
     let mut steps_so_far = prior.as_ref().and_then(|p| p["steps"].as_u64()).unwrap_or_default();
     let mut usage = prior.as_ref().map(|p| p["usage"].clone()).unwrap_or_else(|| json!({}));
     let mut kept = prior.as_ref().map(|p| p["kept"].clone()).unwrap_or_else(|| json!({}));
+    let system = prior.as_ref().map_or_else(|| record["agent_md"].clone(), |p| p["system"].clone());
+    record["system"] = system.clone();
+    let tools_declared = record["mcp_config"]["mcpServers"]["app"]["tools"].clone();
+    let tools_allowed = record["settings"]["permissions"]["allow"] == json!(["mcp(app/*)"]);
+    let allowed = |name: &str| tools_allowed && tools_declared[name]["eager"] == true;
     let checkpoint = |steps, usage: &Value, kept: &Value| {
-        let value = json!({"fake_agy":true, "id":conv_id, "steps":steps, "usage":usage, "cwd":cwd, "kept":kept});
+        let value = json!({"fake_agy":true, "id":conv_id, "steps":steps, "usage":usage, "cwd":cwd, "kept":kept,
+            "system":system});
         std::fs::write(&db, value.to_string()).unwrap();
     };
     checkpoint(steps_so_far, &usage, &kept);
@@ -226,7 +239,14 @@ fn main() -> ExitCode {
     steps_so_far += 1;
     let mut step_index = steps_so_far;
     let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
+    // The model step that is going on has ended already, with its text or its usage.
+    let mut ended = false;
     for step in steps {
+        let calls = step["tools"].is_array() || step["read"].is_array();
+        if calls && !ended && !step["usage"].is_object() {
+            line(silent_step(&conv_id, &mut step_index));
+        }
+        ended = step["text"].is_string();
         if step["usage"].is_object() {
             let event = json!({"event": "step_update", "step_update": {
                 "conversation_id": conv_id, "step_index": step_index, "state":"DONE",
@@ -290,59 +310,77 @@ fn main() -> ExitCode {
         } else if let Some(calls) = step["tools"].as_array() {
             let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
             last_results.clear();
+            // Each call, as `(name, arguments, step index, id)`.
+            let mut made = Vec::new();
             for call in calls {
-                let name = call["name"].as_str().unwrap_or("").to_string();
-                let arguments = if call.get("arguments").is_some() { &call["arguments"] } else { &call["input"] };
-                let tool_name = format!("mcp_app_{name}");
-                line(json!({
-                    "event": "step_update",
-                    "step_update": {
-                        "conversation_id": conv_id,
-                        "step_index": step_index,
-                        "state": "ACTIVE",
-                        "step_type": "tool",
-                        "tool_name": tool_name,
-                        "tool_info": {"name": tool_name, "parameters": arguments}
-                    }
-                }));
-                let req = json!({
-                    "jsonrpc": "2.0",
-                    "id": next_id,
-                    "method": "tools/call",
-                    "params": {
-                        "_meta": {
-                            "antigravity.google/conversation_id": conv_id,
-                            "progressToken": format!("{conv_id}:{step_index}"),
-                        },
-                        "name": name,
-                        "arguments": arguments,
-                    }
+                // A read beside the client's calls: `{"part_of": "a", "part": 2}`.
+                let of = &kept[call["part_of"].as_str().unwrap_or_default()];
+                made.push(if of.is_object() {
+                    let arguments = json!({"result": of["result"], "part": call["part"]});
+                    (of["tool"].as_str().unwrap_or_default().to_string(), arguments, step_index, next_id)
+                } else {
+                    let arguments = if call.get("arguments").is_some() { &call["arguments"] } else { &call["input"] };
+                    (call["name"].as_str().unwrap_or("").to_string(), arguments.clone(), step_index, next_id)
                 });
-                next_id += 1;
-                let (status, reply) = rpc(url, auth, req);
-                let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
-                let given = shown(&reply);
-                let mut text = given.clone();
-                line(json!({
-                    "event": "step_update",
-                    "step_update": {
-                        "conversation_id": conv_id,
-                        "step_index": step_index,
-                        "state": "DONE",
-                        "step_type": "tool",
-                        "tool_name": tool_name,
-                        "tool_info": {"name": tool_name, "parameters": arguments, "output": text}
-                    }
-                }));
                 step_index += 1;
+                next_id += 1;
+            }
+            let event = |(name, arguments, index, _): &(String, Value, u64, u64), output: Option<&str>| {
+                let tool_name = format!("mcp_app_{name}");
+                let mut info = json!({"name": tool_name, "parameters": arguments});
+                if let Some(output) = output {
+                    info["output"] = json!(output);
+                }
+                json!({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": index,
+                    "state": if output.is_some() { "DONE" } else { "ACTIVE" }, "step_type": "tool",
+                    "tool_name": tool_name, "tool_info": info}})
+            };
+            let ask = |(name, arguments, index, id): &(String, Value, u64, u64)| {
+                let req = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                    "_meta": {
+                        "antigravity.google/conversation_id": conv_id,
+                        "progressToken": format!("{conv_id}:{index}"),
+                    },
+                    "name": name, "arguments": arguments}});
+                call_tool((url, auth), allowed(name), req)
+            };
+            let mut replies = Vec::new();
+            if step["together"] == true {
+                made.iter().for_each(|call| line(event(call, None)));
+                std::thread::scope(|scope| {
+                    let asked: Vec<_> = made.iter().map(|call| scope.spawn(|| ask(call))).collect();
+                    replies.extend(asked.into_iter().map(|reply| reply.join().unwrap()));
+                });
+            }
+            for (n, call) in made.iter().enumerate() {
+                if step["together"] != true {
+                    line(event(call, None));
+                    replies.push(ask(call));
+                }
+                let (status, reply) = &replies[n];
+                let given = shown(reply);
+                line(event(call, Some(&given)));
+                let is_error = reply["result"]["isError"] == true;
+                push(
+                    &mut record["calls"],
+                    json!({"name": call.0, "status": status, "text": given, "is_error": is_error, "given": given}),
+                );
+                save(&fixtures, &record);
+            }
+            // The model reads on in a step of its own, when it has the results of all its calls.
+            let first = record["calls"].as_array().map_or(0, Vec::len) - made.len();
+            for (n, call) in calls.iter().enumerate() {
+                let given = shown(&replies[n].1);
+                let mut text = given.clone();
                 if let Some(parts) = asks_for_parts(&given) {
                     text = body(&given).to_string();
                     if let Some(key) = call["keep"].as_str() {
                         kept[key] = parts;
                     } else {
+                        line(silent_step(&conv_id, &mut step_index));
                         for part in 2..=parts["count"].as_u64().unwrap_or_default() {
                             let (_, more) = read_part(
-                                (url, auth),
+                                (url, auth, allowed(parts["tool"].as_str().unwrap_or_default())),
                                 &conv_id,
                                 &mut next_id,
                                 &mut step_index,
@@ -354,12 +392,11 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                push(
-                    &mut record["calls"],
-                    json!({"name": name, "status": status, "text": text, "is_error": is_error, "given": given}),
-                );
+                record["calls"][first + n]["text"] = json!(text);
                 save(&fixtures, &record);
-                last_results.push((if is_error { format!("{name}!") } else { name }, text));
+                let name = &made[n].0;
+                let failed = replies[n].1["result"]["isError"] == true;
+                last_results.push((if failed { format!("{name}!") } else { name.clone() }, text));
             }
         } else if let Some(reads) = step["read"].as_array() {
             let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
@@ -374,8 +411,14 @@ fn main() -> ExitCode {
                         None => 2..=parts["count"].as_u64().unwrap_or_default(),
                     };
                     for part in numbers {
-                        let (is_error, text) =
-                            read_part((url, auth), &conv_id, &mut next_id, &mut step_index, (&parts, part), &mut line);
+                        let (is_error, text) = read_part(
+                            (url, auth, allowed(parts["tool"].as_str().unwrap_or_default())),
+                            &conv_id,
+                            &mut next_id,
+                            &mut step_index,
+                            (&parts, part),
+                            &mut line,
+                        );
                         push(&mut record["parts"], json!({"tool": parts["tool"], "text": text}));
                         save(&fixtures, &record);
                         last_results.push(if is_error {
@@ -472,7 +515,7 @@ fn push(list: &mut Value, item: Value) {
 
 /// One read as a tool step of its own: whether it failed, and what the model sees.
 fn read_part(
-    (url, auth): (&str, &str),
+    (url, auth, allowed): (&str, &str, bool),
     conv_id: &str,
     next_id: &mut u64,
     step_index: &mut u64,
@@ -488,12 +531,26 @@ fn read_part(
     line(step("ACTIVE", json!({"name": name, "parameters": arguments})));
     let req = json!({"jsonrpc": "2.0", "id": *next_id, "method": "tools/call",
         "params": {"name": parts["tool"], "arguments": arguments}});
-    let reply = rpc(url, auth, req).1;
+    let reply = call_tool((url, auth), allowed, req).1;
     let text = shown(&reply);
     line(step("DONE", json!({"name": name, "parameters": arguments, "output": text})));
     *next_id += 1;
     *step_index += 1;
     (reply["result"]["isError"] == true, text)
+}
+
+/// The end of a model step that gave no text.
+fn silent_step(conv_id: &str, step_index: &mut u64) -> Value {
+    *step_index += 1;
+    json!({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": *step_index - 1,
+        "state": "DONE", "step_type": "agent_response"}})
+}
+
+fn call_tool((url, auth): (&str, &str), allowed: bool, req: Value) -> (u16, Value) {
+    if allowed {
+        return rpc(url, auth, req);
+    }
+    (0, json!({"result": {"isError": true, "content": [{"type": "text", "text": "agy: tool not available"}]}}))
 }
 
 fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {

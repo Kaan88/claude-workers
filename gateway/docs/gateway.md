@@ -777,8 +777,9 @@ before enabling Antigravity.
 After a successful turn, the gateway can start a new `agy --conversation <id>`
 process with just the next user message. The CLI supplies the conversation ID.
 The client header selects a session scoped to the key, route and public or
-private access. The model, effort, system prompt, tools, generation settings
-and complete earlier exchange must match. The gateway ignores trailing whitespace
+private access. The model, effort, system prompt, tools, `tool_choice`, `response_format`
+and complete earlier exchange must match: AGY keeps the system prompt a conversation was begun
+with. `max_tokens`, stop sequences and `parallel_tool_calls` may change with every request. The gateway ignores trailing whitespace
 in assistant text when comparing AGY history, including text before tool calls.
 User, system and tool-result text must match exactly. Edits, retries, missing or expired
 state, or a request without the header start from the supplied messages. If
@@ -799,7 +800,9 @@ During a tool exchange the process stays open, even without a session header.
 If the client replaces earlier messages with a summary, the gateway ends the
 waiting process and sends the supplied history and tool results to a fresh one.
 Splitting adjacent text blocks, reordering tool definitions or reformatting
-JSON arguments keeps the waiting process. A system message after the results
+JSON arguments keeps the waiting process. So does a `tool_choice` that goes back to `auto` after a
+forced call, with the same tools; a client may also leave out a call of several, as below. A choice
+that asks for more, another `response_format` or a system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
 same session can replace a run waiting for results.
 
@@ -813,18 +816,28 @@ answers itself. If the client has a tool of that name, the gateway's is `read_re
 the next free number).
 
 - The client gets no tool call for these reads. It can notice them in the time and the tokens
-  they take, and the model may mention them in its answer.
+  they take, and the model may mention them in its answer. Text before a read and text after it are
+  kept apart by a blank line, unless AGY ends the first with whitespace (1.6.3 writes a line break).
+  A stop sequence is looked for in each of the two alone.
+- Of an answer in JSON (`response_format`) the client gets only the last step's text, at once, while
+  there are long results to read: what the model says before a read would make it invalid. The
+  model is also asked to write nothing there.
+- Notes the client sent with the result (`<system-reminder>` blocks) stand at its end. Up to 4,096
+  bytes of them go with the first part too; of longer ones it says in which part they begin.
 - Up to 50 parts (about 480 KB) the model is told to read them all, at once or in batches; of a
   longer result, the parts it needs. Whether it does is up to the model.
 - The gateway keeps the parts in memory while the process runs, up to `--max-body` bytes in all,
   the oldest result going first. When a session goes on in a new process, it takes them from the
-  client's history, under the same ids. The model is told of a part that is gone, and that only a
-  call that merely reads may be repeated for it.
-- A run may read 100 parts, and two more for every part of its long results. Wrong and repeated
-  reads count. After that it ends with "the model read parts of long tool results too many
+  client's history, under the same ids. The model is told of a result that is gone, and that only a
+  call that merely reads may be repeated for it. For a wrong part number it is told which there are.
+- A run may read 100 parts, two more for every part of its long results, and one more for every
+  part of those from earlier turns. Wrong and repeated reads count. After that it ends with "the model read parts of long tool results too many
   times". These reads do not count against `--max-rounds`.
 - A replay puts the whole history into one message, long results included, so it needs a history
   within `max_input_bytes`. A session with more can only go on in its kept conversation.
+- Antigravity takes no images. A tool result with one is refused (400), and the run that waits for
+  it ends.
+
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
 They use no idle CLI process or run slot. The provider controls cache hits.
@@ -930,7 +943,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   prompt as fenced data. A run is continued, refused or ended only by its own key: with another
   key its call ids are ids the gateway does not know, and the run goes on waiting.
 - **A follow-up that offers other tools** than the waiting run was started with (another
-  name, description or schema, a tool more or fewer, a `tool_choice` that leaves others) does
+  name, description or schema, a tool more or fewer, a `tool_choice` that leaves others; for Antigravity see `tool_choice`) does
   not continue that run: a CLI process keeps the tools it began with, and with the services
   each request says anew which tools the model may call. The waiting run is ended and the
   request starts a fresh run from the whole conversation with its own tools. Claude Code does
@@ -1039,6 +1052,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
   the model may still answer in text. An Antigravity run also has the gateway's own reader for long
   results, with a named function too; the system prompt says that it is not the call asked for.
+  For a named function an Antigravity run knows the client's other tools as well, and the gateway
+  refuses their calls. When the next round of the same exchange says `auto`, the run goes on and may
+  call them; `required` and a named function may be repeated in each round.
 - **The note about the client's machine** (`--client-note`, on by default). The CLI ends every
   system prompt, a client's own included, with an "Environment" section that names the working
   directory, platform, shell and OS version of the machine the gateway runs on (checked with CLI

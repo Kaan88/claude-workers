@@ -101,12 +101,8 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 return rpc(
                     id,
                     Ok(match long.part(&params["arguments"]) {
-                        Ok(Some(text)) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
-                        Ok(None) => tool_error(crate::agy::NO_PART),
-                        Err(()) => {
-                            long.spent.notify_one();
-                            tool_error(crate::run::TOO_MANY_READS)
-                        }
+                        Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                        Err(why) => tool_error(&why),
                     }),
                 );
             }

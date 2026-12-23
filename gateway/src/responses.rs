@@ -334,8 +334,8 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             None => json!({"type": "function", "name": name}),
         },
     };
-    let (tools, choice) = match choice {
-        None => (Vec::new(), Choice::Auto),
+    let (tools, others, choice) = match choice {
+        None => (Vec::new(), Vec::new(), Choice::Auto),
         Some(choice) => openai::apply_choice(offered?.tools, choice)?,
     };
 
@@ -359,6 +359,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     let req = ChatRequest {
         stream,
         tools,
+        others,
         effort,
         max_tokens,
         format,
