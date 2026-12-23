@@ -812,15 +812,24 @@ fn a_change_to_or_from_antigravity_replaces_the_waiting_run() {
 #[test]
 fn a_change_to_or_from_antigravity_without_a_session_is_refused_both_ways() {
     for (from, to) in [("haiku", AGY_MODEL), (AGY_MODEL, "haiku")] {
-        let g = Agy.gateway(&[]);
-        let mut body = Chat.body("original text");
-        body["model"] = json!(from);
-        let answer = Chat.answer(&Chat.post(&g, &body, ""));
-        Chat.round(&mut body, answer);
-        body["model"] = json!(to);
-        refusal(&Chat.post(&g, &body, ""), 409, "tool_results_mismatch");
-        assert_eq!(g.records().len(), 1, "{from} to {to}");
-        finish(&g);
+        for change in ["nothing", "other tools", "new words"] {
+            let g = Agy.gateway(&[]);
+            let mut body = Chat.body("original text");
+            body["model"] = json!(from);
+            let answer = Chat.answer(&Chat.post(&g, &body, ""));
+            Chat.round(&mut body, answer);
+            match change {
+                "other tools" => body["tools"][0]["function"]["description"] = json!("new definition"),
+                "new words" => body["messages"].as_array_mut().unwrap().push(user("new question")),
+                _ => {}
+            }
+            body["model"] = json!(to);
+            let refused = Chat.post(&g, &body, "");
+            assert_eq!(refused.status, 409, "{from} to {to}, {change}: {}", refused.body);
+            refusal(&refused, 409, "tool_results_mismatch");
+            assert_eq!(g.records().len(), 1, "{from} to {to}, {change}");
+            finish(&g);
+        }
     }
 }
 
@@ -844,6 +853,41 @@ fn a_kept_antigravity_conversation_goes_with_the_change_to_another_cli() {
             std::thread::sleep(Duration::from_millis(30));
         }
     }
+}
+
+/// The change to another CLI, or to another model of Antigravity's, does not come to a run: the
+/// conversation is still there for the session's next turn.
+#[test]
+fn a_kept_antigravity_conversation_outlives_a_change_that_fails() {
+    let g = Agy.gateway(&codex_args());
+    let mut body = Chat.body("new question");
+    body["model"] = json!(AGY_MODEL);
+    let answer = Chat.answer(&Chat.post(&g, &body, SESSION));
+    let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+    body["messages"].as_array_mut().unwrap().extend([answer, user("second summary")]);
+    // Codex is asked for its models between the slot and the process.
+    std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
+    let asked = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count();
+    let before = asked();
+    let mut other = body.clone();
+    other["model"] = json!(CODEX_MODEL);
+    let refused = std::thread::scope(|scope| {
+        let changed = scope.spawn(|| Chat.post(&g, &other, SESSION));
+        let start = std::time::Instant::now();
+        while asked() == before {
+            assert!(start.elapsed() < Duration::from_secs(15), "{}", g.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        admin(&g, json!({"cmd":"drain","on":true}));
+        std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
+        changed.join().unwrap()
+    });
+    assert_eq!((refused.status, &refused.json()["error"]["code"]), (503, &json!("draining")), "{}", refused.body);
+    admin(&g, json!({"cmd":"drain","on":false}));
+    assert!(kept.exists());
+    assert_eq!(Chat.post(&g, &body, SESSION).status, 200);
+    assert!(Agy.went_on(&g), "{}", g.log());
+    finish(&g);
 }
 
 /// The same change under another session, route, account or key leaves the waiting run alone.

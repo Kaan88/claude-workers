@@ -160,6 +160,94 @@ fn a_limit_lowered_while_a_request_waits_holds_for_it() {
     all_free(&g, 2);
 }
 
+/// How often Codex was asked for its list of models, which happens between the slot and the process.
+fn asked(g: &Gateway) -> usize {
+    std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count()
+}
+
+fn wait_asked(g: &Gateway, before: usize) {
+    let start = Instant::now();
+    while asked(g) == before {
+        assert!(start.elapsed() < Duration::from_secs(20), "{}", g.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Two keys of at most two runs each, and the first one's id.
+fn two_keys(dir: &Path, slots: &str) -> (Gateway, String, String, String) {
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let limit = || KeyOptions { max_runs: Some(2), ..Default::default() };
+    let (phone, record) = keys.generate("phone", limit()).unwrap();
+    let (tablet, _) = keys.generate("tablet", limit()).unwrap();
+    keys.save(&path).unwrap();
+    let args = [&codex_args()[..], &["--keys", path.to_str().unwrap(), "--max-runs", slots]].concat();
+    (Gateway::start(scenarios(), &args, None), phone.expose().into(), tablet.expose().into(), record.id)
+}
+
+fn limit_to_one(g: &Gateway, id: &str) {
+    let limits =
+        json!({"cmd": "key_set", "name": id, "max_runs": 1, "models": null, "routes": null, "expires": "keep"});
+    assert_eq!(admin(g, limits)["max_runs"], 1);
+}
+
+/// The key's limit is lowered when its request has a slot and only the process is still to come.
+#[test]
+fn a_limit_lowered_while_a_run_is_being_started_holds_for_it() {
+    let dir = Dir(unique_dir());
+    let (g, phone, _, id) = two_keys(&dir.0, "4");
+    let busy = send(g.addr, "POST", "/v1/chat/completions", Some(&phone), Some(&ask("work a while").to_string()), true);
+    g.wait_records(1);
+    std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
+    let mut body = ask("hello");
+    body["model"] = json!(CODEX_MODEL);
+    let before = asked(&g);
+    let starting = send(g.addr, "POST", "/v1/chat/completions", Some(&phone), Some(&body.to_string()), true);
+    wait_asked(&g, before);
+    limit_to_one(&g, &id);
+    std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
+    let refused = read(starting);
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    assert_eq!(g.records().len(), 1, "a run started over the limit");
+    std::fs::write(g.dir.join("release"), "ok").unwrap();
+    assert_eq!(read(busy).status, 200);
+    g.assert_no_cli_left();
+    all_free(&g, 4);
+}
+
+/// The key's limit is lowered while its request waits for a slot, and its waiting run goes for the
+/// place: that run's slot is free for all while the request, which has one, is still starting.
+#[test]
+fn a_request_that_has_a_slot_keeps_no_second_one_while_it_starts() {
+    for attempt in 0.. {
+        let dir = Dir(unique_dir());
+        let (g, phone, tablet, id) = two_keys(&dir.0, "2");
+        assert_eq!(post(&g, &phone, "", &ask("lookup")).status, 200);
+        std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
+        // For 2 seconds its slot is what the next request waits for.
+        assert_eq!(post(&g, &tablet, "", &ask("slow exit")).status, 200);
+        let mut body = ask("hello");
+        body["model"] = json!(CODEX_MODEL);
+        let before = asked(&g);
+        let starting = waits(&g, &phone, &body);
+        let in_time = asked(&g) == before;
+        limit_to_one(&g, &id);
+        wait_asked(&g, before);
+        // On a machine that stands still that long the request had its slot before the change.
+        let in_time = in_time && g.wait_log("a new request needed its slot");
+        if in_time {
+            all_free(&g, 1);
+        }
+        std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
+        let answer = read(starting);
+        if in_time {
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            return;
+        }
+        assert!(attempt < 5, "it was never in time: {}", g.log());
+    }
+}
+
 /// The gateway starts to drain, or public access is switched off, while a request waits for a
 /// slot or for what comes between the slot and its process (here Codex's own list of models).
 #[test]
@@ -184,15 +272,10 @@ fn a_request_that_waited_does_not_start_after_draining_or_public_off() {
                 std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
                 let mut body = ask("hello");
                 body["model"] = json!(CODEX_MODEL);
-                let asked = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count();
-                let before = asked();
+                let before = asked(&g);
                 let body = body.to_string();
                 let waiting = send(g.addr, "POST", "/v1/chat/completions", Some(KEY), Some(&body), true);
-                let start = Instant::now();
-                while asked() == before {
-                    assert!(start.elapsed() < Duration::from_secs(20), "{}", g.log());
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                wait_asked(&g, before);
                 refuse(&g, how);
                 std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
                 read(waiting)
@@ -349,17 +432,12 @@ fn a_successor_that_never_runs_gives_everything_back() {
         let mut successor = follow_up(&[user("lookup")], &calls, &[(0, "found")], false);
         successor["model"] = json!(CODEX_MODEL);
         if case == "cancelled" {
-            let asked = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count();
-            let before = asked();
+            let before = asked(&g);
             std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
             let headers = format!("Authorization: Bearer {key}\r\n{SESSION}");
             let client =
                 send_with(g.addr, "POST", "/v1/chat/completions", &headers, Some(&successor.to_string()), false);
-            let start = Instant::now();
-            while asked() == before {
-                assert!(start.elapsed() < Duration::from_secs(20), "{}", g.log());
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_asked(&g, before);
             drop(client);
             let start = Instant::now();
             while free(&g) == 0 {

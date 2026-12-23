@@ -521,6 +521,9 @@ pub struct ToolOut {
     pub is_error: bool,
     /// Images of the result (Anthropic `tool_result` image blocks, Responses `input_image`).
     pub images: Vec<Image>,
+    /// Where in `text` the client's notes begin, with [`SENT_WITH_RESULTS`], when it sent some
+    /// after its results. The same words may stand in the result itself.
+    pub notes: Option<usize>,
 }
 
 /// A request's own word on thinking: the Messages API's `thinking`.
@@ -754,6 +757,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
         }
     }
     if let (false, Some(last)) = (added.is_empty(), results.last_mut()) {
+        last.notes = Some(last.text.len());
         last.text.push_str(SENT_WITH_RESULTS);
         last.text.push_str(&added);
     }
@@ -803,7 +807,8 @@ pub(crate) fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
         .filter(|m| !matches!(m, Message::System(_)))
         .map_while(|m| match m {
             Message::Tool { call_id, text, is_error, images } => {
-                Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error, images: images.clone() })
+                let (text, images) = (text.clone(), images.clone());
+                Some(ToolOut { id: call_id.clone(), text, is_error: *is_error, images, notes: None })
             }
             _ => None,
         })
@@ -1936,7 +1941,13 @@ mod tests {
         .unwrap();
         assert!(req.stream);
         assert_eq!(req.messages[1], Message::User("Find invoices".into()));
-        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false, images: vec![] };
+        let out = |id: &str, text: &str| ToolOut {
+            id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![],
+            notes: None,
+        };
         assert_eq!(req.trailing_results(), vec![out("call_a", "two mails"), out("call_b", "Inbox")]);
         assert_eq!(req.effort, None);
         assert!(!req.include_usage);

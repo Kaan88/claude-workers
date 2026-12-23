@@ -734,7 +734,13 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false, images: vec![] };
+        let out = |id: &str, text: &str| ToolOut {
+            id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![],
+            notes: None,
+        };
         assert_eq!(req.trailing_results(), vec![out("call_a", "one"), out("call_b", "two")]);
     }
 

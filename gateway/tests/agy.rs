@@ -865,6 +865,32 @@ fn a_choice_that_is_no_longer_forced_goes_on_in_the_waiting_run() {
     }
 }
 
+/// A model that keeps calling another tool than the one asked for does not hold its slot until the
+/// run's time is up: each call that is refused is one of the rounds the run may have.
+#[test]
+fn calls_refused_for_a_named_tool_count_as_rounds() {
+    for (refused, ends) in [(2, false), (4, true)] {
+        let mut steps = vec![json!({"tools":[{"name":"other","input":{}}]}); refused];
+        steps.push(kept_call("get_weather", "a"));
+        let g = agy_gateway(forecast(json!(steps)), &["--max-rounds", "3"]);
+        let mut body = forecast_body();
+        let mut other = weather_tool();
+        other["function"]["name"] = json!("other");
+        body["tools"].as_array_mut().unwrap().push(other);
+        body["tool_choice"] = json!({"type":"function","function":{"name":"get_weather"}});
+        let answer = g.chat(None, &body);
+        if ends {
+            assert_eq!(answer.status, 502, "{}", answer.body);
+            assert!(answer.body.contains("the model used too many tool rounds"), "{}", answer.body);
+        } else {
+            let call = &answer.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"];
+            assert_eq!(call, "get_weather", "{}", answer.body);
+        }
+        model_gateway::admin::Client::new(&g.dir.join("state")).unwrap().call(json!({"cmd":"evict"})).unwrap();
+        g.assert_no_cli_left();
+    }
+}
+
 /// A conversation keeps the system prompt it was begun with, so it goes on only for a turn that
 /// asks for the same.
 #[test]

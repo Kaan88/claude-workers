@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{Lockout, ProxyCeiling};
 use crate::config::{Config, Limits};
@@ -216,6 +216,47 @@ impl Drop for Slot {
         } else {
             drop(permit);
         }
+    }
+}
+
+type Queued = std::pin::Pin<Box<dyn std::future::Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+/// A request's place in the queue for a slot. The queue may have given it one that it has not
+/// looked at yet: given up, that one goes the way of every slot, and pays what is owed.
+pub struct SlotQueue {
+    state: Arc<State>,
+    permit: Option<Queued>,
+}
+
+impl SlotQueue {
+    pub fn new(state: &Arc<State>) -> SlotQueue {
+        // Without tokio's budget: a permit that is there is always seen, also when this is dropped.
+        let queued = tokio::task::unconstrained(state.slots.clone().acquire_owned());
+        SlotQueue { state: state.clone(), permit: Some(Box::pin(queued)) }
+    }
+
+    /// The slot when it is there; none when there are no slots any more. May be asked again after
+    /// it was cancelled.
+    pub async fn slot(&mut self) -> Option<Slot> {
+        let permit = self.permit.as_mut()?.await;
+        self.permit = None;
+        permit.ok().map(|permit| Slot::new(&self.state, permit))
+    }
+}
+
+impl Drop for SlotQueue {
+    fn drop(&mut self) {
+        let Some(mut queued) = self.permit.take() else { return };
+        // Slots only come free under this lock, so none is given to the queue in between.
+        let mut debt = self.state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(Ok(permit)) = queued.as_mut().poll(&mut context) {
+            if *debt > 0 {
+                *debt -= 1;
+                permit.forget();
+            }
+        }
+        drop(queued);
     }
 }
 

@@ -850,11 +850,15 @@ async fn run_request(
 /// them all away for a last answer). The waiting run is ended and the request starts a fresh
 /// run with its own tools. Sessions and all AGY runs also need the original conversation:
 /// a client may have replaced the history with a summary while the process was waiting.
+///
+/// `other_cli`: whether the request goes from the waiting run to or from Antigravity without a
+/// session. `continuation` refuses that, whatever else the follow-up changes.
 fn results_of(
     state: &State,
     chat: &openai::ChatRequest,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
+    other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<(Vec<openai::ToolOut>, Option<run::Inherited>), Refusal> {
     let mut results = chat.trailing_results();
@@ -881,6 +885,7 @@ fn results_of(
     if waiting.len() != results.len()
         || waiting.iter().any(|h| !Arc::ptr_eq(handle, h))
         || results.iter().any(|t| !seen.insert(&t.id))
+        || other_cli(handle)
     {
         return Ok((results, None));
     }
@@ -1061,8 +1066,9 @@ async fn answer(
     };
     let too_long = kept.is_err();
     let named = identity.id.as_deref().zip(key_cap(state, identity));
+    let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
     let can_start = || run::can_start(state, named, account, (public, too_long));
-    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, can_start)?;
+    let (results, room_coming) = results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
@@ -1090,12 +1096,11 @@ async fn answer(
                 let options = run::StartOptions {
                     claude_mode: identity.claude_mode,
                     room_coming: replaced.or(room_coming),
-                    image: None,
                     response_usage,
                     account: account.cloned(),
                     session,
                     agy_kept,
-                    operator: false,
+                    ..Default::default()
                 };
                 drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
                 started = true;

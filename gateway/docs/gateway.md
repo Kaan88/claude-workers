@@ -764,7 +764,8 @@ new tool endpoint and secret when tools are enabled. Reported usage excludes
 prior turns, including with `model-gateway-usage: response`.
 Changed history, missing or compacted state, image inputs, assistant prefills
 and unavailable private storage use a fresh turn. Without the header, the
-gateway retains no Codex thread between requests.
+gateway retains no Codex thread between requests. A thread that the next request
+does not use is given up once that request's own process has started.
 
 During a tool exchange, matching results continue the same process. With a
 session ID, replacing earlier messages with a summary or changing the model
@@ -791,7 +792,8 @@ in assistant text when comparing AGY history, including text before tool calls.
 User, system and tool-result text must match exactly. Edits, retries, missing or expired
 state, or a request without the header start from the supplied messages. If
 AGY reports the conversation missing before accepting any input, the gateway
-retries once with the full history. Each process gets a new workspace, the
+retries once with the full history. A conversation that the session's next request
+does not use is given up once that request's process has started. Each process gets a new workspace, the
 same tool restrictions and fresh MCP credentials when tools are offered.
 
 `/v1/models` and `/v1/models/{id}` report `max_input_bytes: 191985` for
@@ -947,7 +949,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   (the kweb mail app, for one, takes at most 8 calls of one turn and answers only those). A
   follow-up mixing live and unknown calls, repeating an ID, or changing the Claude or
   Codex model without a session, also to or from Antigravity, is refused (409)
-  and the waiting run is ended.
+  and the waiting run is ended. A change to or from Antigravity is refused too when the
+  follow-up also offers other tools or adds the user's own words.
   Results whose ids name no waiting run of the request's key (the gateway restarted, the
   run timed out or was ended to make room, or the ids are those of another key's run) start a
   fresh run with the whole conversation, earlier tool calls and results included, put into the
@@ -1015,8 +1018,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   there are never more CLI processes than slots.
   - A request waits 15 seconds at most, for the place and the slot together. In the last 5 of
     them it ends no waiting run any more, as it might be too late to use that run's room.
-  - The key's limit, draining and the public switch are looked at again after the wait. A request
-    that waited does not start a run after `drain` or `public off`.
+  - The key's limit, draining and the public switch are looked at again after the wait and right
+    before the CLI starts. A request that waited does not start a run after `drain` or `public off`.
   - Requests that wait for a place of the same key get it in no fixed order. For a slot they wait
     in the order in which they came to it.
 - **A run ended for a request** hands its slot and its place among its key's runs straight to
@@ -1087,7 +1090,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   the model may still answer in text. An Antigravity run also has the gateway's own reader for long
   results, with a named function too; the system prompt says that it is not the call asked for.
   For a named function an Antigravity run knows the client's other tools as well, and the gateway
-  refuses their calls. When the next round of the same exchange says `auto`, the run goes on and may
+  refuses their calls; each refusal counts as a round of `--max-rounds`. When the next round of the same exchange says `auto`, the run goes on and may
   call them; `required` and a named function may be repeated in each round.
 - **The note about the client's machine** (`--client-note`, on by default). The CLI ends every
   system prompt, a client's own included, with an "Environment" section that names the working
