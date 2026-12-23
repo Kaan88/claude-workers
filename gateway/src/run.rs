@@ -207,6 +207,8 @@ pub const AGY_ENDED: &str = "the Antigravity CLI ended without an answer";
 pub const IMAGE_CONTENT_POLICY: &str = "The image was refused by OpenAI's content filter. Try rewording the prompt.";
 pub const TOO_MANY_CALLS: &str = "the model asked for too many tool calls at once";
 pub const TOO_MANY_ROUNDS: &str = "the model used too many tool rounds";
+/// Antigravity: the reads of long results by parts (see `agy::LongResults`).
+pub const TOO_MANY_READS: &str = "the model read parts of long tool results too many times";
 pub const BAD_CALL: &str = "the model made a tool call whose arguments are too large or not a JSON object";
 pub const TOO_LONG: &str = "the run took too long";
 pub const SHUTTING_DOWN: &str = "the gateway is shutting down";
@@ -1095,6 +1097,10 @@ pub(crate) async fn start(
     if limits.client_note && !req.tools.is_empty() {
         notes.push(openai::CLIENT_NOTE.to_string());
     }
+    let long_results =
+        (backend == Backend::Agy && !req.tools.is_empty()).then(|| agy::LongResults::new(&req.tools, limits.max_body));
+    let asked = req.choice != openai::Choice::Auto;
+    notes.extend(long_results.iter().filter(|_| asked || limits.client_note).map(|long| long.note(asked)));
     for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -1121,8 +1127,6 @@ pub(crate) async fn start(
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
     let mut agy_id = None;
     let mut agy_retry = None;
-    let long_results =
-        (backend == Backend::Agy && !req.tools.is_empty()).then(|| agy::LongResults::new(&req.tools, limits.max_body));
     let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
@@ -1247,6 +1251,9 @@ pub(crate) async fn start(
                 };
                 if let Some((id, total)) = usable {
                     command.arg("--conversation").arg(&id);
+                    if let Some(long) = &long_results {
+                        long.restore(&req.messages);
+                    }
                     agy_reader = Some(agy::Translator::resumed(total));
                     agy_retry = Some(agy_session::Retry { args, input });
                     agy_id = Some(id);
@@ -1702,6 +1709,13 @@ async fn closed(sink: &Option<mpsc::Sender<Event>>) {
     }
 }
 
+async fn reads_spent(run: &RunHandle) {
+    match &run.long_results {
+        Some(long) => long.spent.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_opt(until: Option<Instant>) {
     match until {
         Some(t) => sleep_until(t).await,
@@ -1760,6 +1774,10 @@ impl Actor {
                     if let Some(end) = self.park(calls).await {
                         return end;
                     }
+                }
+                _ = reads_spent(&self.handle) => {
+                    self.emit(Event::Error(TOO_MANY_READS)).await;
+                    return End::Limit;
                 }
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
@@ -1841,6 +1859,9 @@ impl Actor {
             if let Some(end) = self.on_event(event).await {
                 return Some(end);
             }
+        }
+        if self.agy.as_ref().is_some_and(|agy| agy.counted) {
+            self.turn_chars = 0;
         }
         None
     }
@@ -1932,7 +1953,8 @@ impl Actor {
                     self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);
                 }
-                if !self.streamed {
+                // AGY's reader gives only what was not streamed.
+                if !self.streamed || self.agy.is_some() {
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         if let Some(end) = self.on_text(&text).await {
                             return Some(end);
@@ -2023,10 +2045,10 @@ impl Actor {
     fn take_usage(&mut self) -> Usage {
         let mut usage = std::mem::take(&mut self.usage);
         if let Some(agy) = self.agy.as_mut() {
-            let pending = agy.unreported();
-            if pending != Usage::default() {
-                usage.add(&pending);
-                self.turn_start = None;
+            // The steps that ended; what is estimated below is the text after them.
+            usage.add(&agy.unreported());
+            if agy.counted {
+                self.turn_chars = 0;
             }
         }
         if let Some(mut cut) = self.turn_start.take() {

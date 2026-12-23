@@ -101,8 +101,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 return rpc(
                     id,
                     Ok(match long.part(&params["arguments"]) {
-                        Some(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
-                        None => tool_error(crate::agy::NO_PART),
+                        Ok(Some(text)) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                        Ok(None) => tool_error(crate::agy::NO_PART),
+                        Err(()) => {
+                            long.spent.notify_one();
+                            tool_error(crate::run::TOO_MANY_READS)
+                        }
                     }),
                 );
             }
@@ -152,10 +156,7 @@ async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, ask
     match answer.await {
         Ok(mut reply) => {
             if let Some(long) = &run.long_results {
-                let Ok(text) = long.first(reply.text, reply.is_error) else {
-                    return rpc(id, Ok(tool_error(crate::run::INTERNAL)));
-                };
-                reply.text = text;
+                reply.text = long.first(reply.text, reply.is_error);
             }
             let mut content = vec![json!({"type": "text", "text": reply.text})];
             content.extend(reply.images.iter().map(Image::mcp_block));

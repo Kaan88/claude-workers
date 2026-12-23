@@ -803,18 +803,28 @@ JSON arguments keeps the waiting process. A system message after the results
 requires a fresh AGY process. As with Claude and Codex, a new message on the
 same session can replace a run waiting for results.
 
-AGY gives the model a tool result whole only up to 10,240 bytes (UTF-8, measured with 1.6.3;
-an error up to about 48 KiB). It cuts a longer one and names a file on the gateway's
-machine, which the model cannot read. The CLI has no setting for this. The gateway therefore hands
-over a longer result, or an error over 48,000 bytes, in parts of at most 10,240 bytes, cut between
-characters and numbered. The first is the call's result. It tells the model to read the others with
-`read_result_part`, a tool the gateway adds to every AGY run that has tools and answers
-itself; the client never sees those calls. Up to 50 parts (about 480 KB) the model is told to
-read them all, which usually takes one more model step; of a longer result, the parts it needs.
-Whether it does is up to the model. The gateway keeps the parts while the process runs, up to
-`--max-body` bytes in all, the oldest going first. After that the model is told to make the
-original call again. The client's history holds the whole result, so a replay is not affected.
+AGY gives the model a tool result whole only up to 10 KiB (10,240 bytes of UTF-8, measured with
+1.6.3; an error up to about 48 KiB). It cuts a longer one and names a file on the gateway's
+machine, which the model cannot read. We found no CLI setting for this. The gateway therefore
+hands over a longer result, or an error over 48,000 bytes, in numbered parts of at most 10,240
+bytes, cut between characters. The first is the call's result. It tells the model to read the
+others with `read_result_part`, a tool the gateway adds to every AGY run that has tools and
+answers itself. If the client has a tool of that name, the gateway's is `read_result_part_2` (or
+the next free number).
 
+- The client gets no tool call for these reads. It can notice them in the time and the tokens
+  they take, and the model may mention them in its answer.
+- Up to 50 parts (about 480 KB) the model is told to read them all, at once or in batches; of a
+  longer result, the parts it needs. Whether it does is up to the model.
+- The gateway keeps the parts in memory while the process runs, up to `--max-body` bytes in all,
+  the oldest result going first. When a session goes on in a new process, it takes them from the
+  client's history, under the same ids. The model is told of a part that is gone, and that only a
+  call that merely reads may be repeated for it.
+- A run may read 100 parts, and two more for every part of its long results. Wrong and repeated
+  reads count. After that it ends with "the model read parts of long tool results too many
+  times". These reads do not count against `--max-rounds`.
+- A replay puts the whole history into one message, long results included, so it needs a history
+  within `max_input_bytes`. A session with more can only go on in its kept conversation.
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
 They use no idle CLI process or run slot. The provider controls cache hits.
@@ -831,7 +841,9 @@ Each response reports its share. The last response subtracts previously
 reported tool steps and user turns from the cumulative CLI total. If the CLI
 omits intermediate counts, Chat Completions marks the tool response
 `usage.provisional: true` and the final `usage.rounds` says how many rounds
-its counts cover.
+its counts cover. An answer cut by a stop sequence or token limit reports the
+completed steps and an estimate of the last step's output from its text; AGY
+gives no input count for that step.
 
 ### Keeping a Claude process between turns
 
@@ -1025,7 +1037,8 @@ same way). A conversation of several turns begins with the gateway's own words a
 - **`tool_choice`**: `none` offers no tools; `auto` is the default; a named function (Anthropic
   `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
-  the model may still answer in text.
+  the model may still answer in text. An Antigravity run also has the gateway's own reader for long
+  results, with a named function too; the system prompt says that it is not the call asked for.
 - **The note about the client's machine** (`--client-note`, on by default). The CLI ends every
   system prompt, a client's own included, with an "Environment" section that names the working
   directory, platform, shell and OS version of the machine the gateway runs on (checked with CLI
@@ -1042,7 +1055,10 @@ same way). A conversation of several turns begins with the gateway's own words a
   > syntax.
 
   - A request without tools (or with `tool_choice: "none"`) never gets it, on any route.
-  - It is the only text the gateway adds without the client asking for something
+  - For Antigravity one sentence follows it: the gateway's own `read_result_part` runs in the
+    gateway, not on the client's machine. With `tool_choice` `required` or a named function it is
+    there with the note switched off too.
+  - It is the only other text the gateway adds without the client asking for something
     (`response_format` and `tool_choice` are asked for in words too, above). It says where the
     tools run and nothing about what the model may do. A client whose system prompt names its
     system is followed either way.
@@ -1657,8 +1673,8 @@ What the CLI can do:
   `CLAUDE_CONFIG_DIR`, ...), exactly one of `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` if the
   gateway has one, `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
 - tool results from the client are passed to the CLI unchanged as the tool's text; the gateway adds
-  no instructions of its own, except the line above each part of a result too long for Antigravity
-  (see [Antigravity sessions](#keeping-an-antigravity-conversation-between-turns)).
+  no instructions of its own, except the lines about Antigravity's `read_result_part`: one in the system prompt and one above each
+  part of a long result (see [Antigravity sessions](#keeping-an-antigravity-conversation-between-turns)).
 
 What the operator's side can do, and cannot:
 
@@ -1902,7 +1918,8 @@ flags**, at the end of its line:
 2026-11-25T14:02:11Z api POST /v1/chat/completions 200 5321ms 18422B key=phone tools=12 images=0 stream=yes msgs=41 sys=18234 fmt=no
 ```
 
-- `tools`: the tools the model was offered (0 with `tool_choice: "none"`, 1 with a named tool);
+- `tools`: the client's tools the model was offered (0 with `tool_choice: "none"`, 1 with a named
+  tool), without the gateway's own `read_result_part` of an Antigravity run;
 - `images`: the images in the user messages;
 - `stream`: the client asked for a streamed answer;
 - `msgs`: the messages of the request as the gateway reads them, system messages included (an

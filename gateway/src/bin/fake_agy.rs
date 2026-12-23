@@ -7,8 +7,10 @@
 //! conflict check, and when `.agents/mcp_config.json` exists in its working directory it talks
 //! JSON-RPC to `mcpServers.app` (`server/discover`, `initialize`, `notifications/initialized`,
 //! `tools/list`, `tools/call`). As agy 1.6.3 does, it gives the model only the two ends of a
-//! tool result over 10,240 bytes, and the first 49,115 bytes of an error. Its model reads the parts
-//! of a result that says it comes in parts.
+//! tool result over 10,240 bytes, and the first 49,115 bytes of an error. Its model reads
+//! the parts of a result that says it comes in parts at once, unless the call has a `keep` name: a
+//! `read` step then reads the parts it lists, `[["a", 3], ["a", "all"]]`, in this process or, as the
+//! real model remembers the ids, in a later one of the same conversation.
 //!
 //! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
 
@@ -148,11 +150,12 @@ fn main() -> ExitCode {
     }
     let mut steps_so_far = prior.as_ref().and_then(|p| p["steps"].as_u64()).unwrap_or_default();
     let mut usage = prior.as_ref().map(|p| p["usage"].clone()).unwrap_or_else(|| json!({}));
-    let checkpoint = |steps, usage: &Value| {
-        let value = json!({"fake_agy":true, "id":conv_id, "steps":steps, "usage":usage, "cwd":cwd});
+    let mut kept = prior.as_ref().map(|p| p["kept"].clone()).unwrap_or_else(|| json!({}));
+    let checkpoint = |steps, usage: &Value, kept: &Value| {
+        let value = json!({"fake_agy":true, "id":conv_id, "steps":steps, "usage":usage, "cwd":cwd, "kept":kept});
         std::fs::write(&db, value.to_string()).unwrap();
     };
-    checkpoint(steps_so_far, &usage);
+    checkpoint(steps_so_far, &usage, &kept);
     let mcp = mcp_config.as_ref().and_then(|cfg| {
         let app = &cfg["mcpServers"]["app"];
         Some((app["serverUrl"].as_str()?.to_string(), app["headers"]["Authorization"].as_str()?.to_string()))
@@ -236,6 +239,9 @@ fn main() -> ExitCode {
             step_index += 1;
         }
         if let Some(text) = step["text"].as_str() {
+            if scenario["response_last"] == true {
+                answer.clear();
+            }
             if step["no_deltas"].as_bool() == Some(true) {
                 answer.push_str(text);
             } else {
@@ -261,6 +267,7 @@ fn main() -> ExitCode {
                         "state": "DONE",
                         "step_type": "agent_response",
                         "text_delta": b,
+                        "usage": step["done_usage"],
                     }
                 }));
                 step_index += 1;
@@ -314,20 +321,8 @@ fn main() -> ExitCode {
                 next_id += 1;
                 let (status, reply) = rpc(url, auth, req);
                 let is_error = reply["result"]["isError"].as_bool().unwrap_or(false);
-                let mut text = shown(&reply);
-                if let Some(asks) = asks_for_parts(&text) {
-                    text = text.split_once('\n').map(|(_, part)| part.to_string()).unwrap_or_default();
-                    for (tool, arguments) in asks {
-                        let req = json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call",
-                            "params": {"name": tool, "arguments": arguments}});
-                        next_id += 1;
-                        let part = shown(&rpc(url, auth, req).1);
-                        text.push_str(part.split_once('\n').map(|(_, part)| part).unwrap_or_default());
-                        if let Some(list) = record["parts"].as_array_mut() {
-                            list.push(json!({"tool": tool, "text": part}));
-                        }
-                    }
-                }
+                let given = shown(&reply);
+                let mut text = given.clone();
                 line(json!({
                     "event": "step_update",
                     "step_update": {
@@ -340,11 +335,57 @@ fn main() -> ExitCode {
                     }
                 }));
                 step_index += 1;
-                if let Some(list) = record["calls"].as_array_mut() {
-                    list.push(json!({"name": name, "status": status, "text": text, "is_error": is_error}));
+                if let Some(parts) = asks_for_parts(&given) {
+                    text = body(&given).to_string();
+                    if let Some(key) = call["keep"].as_str() {
+                        kept[key] = parts;
+                    } else {
+                        for part in 2..=parts["count"].as_u64().unwrap_or_default() {
+                            let (_, more) = read_part(
+                                (url, auth),
+                                &conv_id,
+                                &mut next_id,
+                                &mut step_index,
+                                (&parts, part),
+                                &mut line,
+                            );
+                            text.push_str(body(&more));
+                            push(&mut record["parts"], json!({"tool": parts["tool"], "text": more}));
+                        }
+                    }
                 }
+                push(
+                    &mut record["calls"],
+                    json!({"name": name, "status": status, "text": text, "is_error": is_error, "given": given}),
+                );
                 save(&fixtures, &record);
                 last_results.push((if is_error { format!("{name}!") } else { name }, text));
+            }
+        } else if let Some(reads) = step["read"].as_array() {
+            let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
+            last_results.clear();
+            for _ in 0..step["times"].as_u64().unwrap_or(1) {
+                for read in reads {
+                    let key = read[0].as_str().unwrap_or_default();
+                    let unknown = json!({"tool": "read_result_part", "result": "unknown", "count": 1});
+                    let parts = if kept[key].is_object() { kept[key].clone() } else { unknown };
+                    let numbers = match read[1].as_u64() {
+                        Some(number) => number..=number,
+                        None => 2..=parts["count"].as_u64().unwrap_or_default(),
+                    };
+                    for part in numbers {
+                        let (is_error, text) =
+                            read_part((url, auth), &conv_id, &mut next_id, &mut step_index, (&parts, part), &mut line);
+                        push(&mut record["parts"], json!({"tool": parts["tool"], "text": text}));
+                        save(&fixtures, &record);
+                        last_results.push(if is_error {
+                            (format!("{key}{part}!"), text)
+                        } else {
+                            (format!("{key}{part}"), body(&text).to_string())
+                        });
+                        std::thread::sleep(Duration::from_millis(step["pause_ms"].as_u64().unwrap_or_default()));
+                    }
+                }
             }
         } else if let Some(words) = step["error"].as_str() {
             line(json!({
@@ -369,7 +410,7 @@ fn main() -> ExitCode {
         let increment = scenario["usage"][key].as_u64().unwrap_or(amount);
         usage[key] = json!(usage[key].as_u64().unwrap_or_default() + increment);
     }
-    checkpoint(step_index, &usage);
+    checkpoint(step_index, &usage, &kept);
     line(json!({
         "event": "result",
         "result": {
@@ -409,13 +450,50 @@ fn shown(reply: &Value) -> String {
     )
 }
 
-/// The calls that read the other parts of a result given in parts, as its first line says.
-fn asks_for_parts(text: &str) -> Option<Vec<(String, Value)>> {
+/// How to read the other parts of a result given in parts, as its first line says.
+fn asks_for_parts(text: &str) -> Option<Value> {
     let note = text.strip_prefix("[Part 1 of ")?.lines().next()?;
     let count: u64 = note.split(' ').next()?.parse().ok()?;
     let (tool, rest) = note.split_once(" with the tool ")?.1.split_once(" (result \"")?;
     let id = rest.split('"').next()?;
-    Some((2..=count).map(|part| (tool.to_string(), json!({"result": id, "part": part}))).collect())
+    Some(json!({"tool": tool, "result": id, "count": count}))
+}
+
+/// A part without the line above it.
+fn body(part: &str) -> &str {
+    part.split_once('\n').map(|(_, body)| body).unwrap_or_default()
+}
+
+fn push(list: &mut Value, item: Value) {
+    if let Some(list) = list.as_array_mut() {
+        list.push(item);
+    }
+}
+
+/// One read as a tool step of its own: whether it failed, and what the model sees.
+fn read_part(
+    (url, auth): (&str, &str),
+    conv_id: &str,
+    next_id: &mut u64,
+    step_index: &mut u64,
+    (parts, part): (&Value, u64),
+    line: &mut impl FnMut(Value),
+) -> (bool, String) {
+    let arguments = json!({"result": parts["result"], "part": part});
+    let name = format!("mcp_app_{}", parts["tool"].as_str().unwrap_or_default());
+    let step = |state: &str, info: Value| {
+        json!({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": *step_index,
+            "state": state, "step_type": "tool", "tool_name": name, "tool_info": info}})
+    };
+    line(step("ACTIVE", json!({"name": name, "parameters": arguments})));
+    let req = json!({"jsonrpc": "2.0", "id": *next_id, "method": "tools/call",
+        "params": {"name": parts["tool"], "arguments": arguments}});
+    let reply = rpc(url, auth, req).1;
+    let text = shown(&reply);
+    line(step("DONE", json!({"name": name, "parameters": arguments, "output": text})));
+    *next_id += 1;
+    *step_index += 1;
+    (reply["result"]["isError"] == true, text)
 }
 
 fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {

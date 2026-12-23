@@ -31,10 +31,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 use crate::config::valid_model_name;
-use crate::openai::{self, ToolDef};
-use crate::secret::{random_hex, RandomError, Secret};
+use crate::openai::{self, AfterResults, ChatRequest, Message, ToolDef};
+use crate::secret::Secret;
 use crate::stream::{CliEvent, Usage};
 
 /// The name of the per-run workspace custom agent written into `<work>/.agents/agents/gateway.md`.
@@ -214,26 +216,50 @@ const PART_NOTE: usize = 512;
 /// the parts it needs.
 const READ_ALL_PARTS: usize = 50;
 
-pub const NO_PART: &str = "there is no such part, or the gateway no longer keeps this result; \
-     if you still need it, make the original tool call again";
+/// The reads a run has beside two for every part of its long results: for wrong and repeated ones.
+const SPARE_READS: usize = 100;
+
+pub const NO_PART: &str = "there is no such part, or it is no longer available. Make the original tool call again \
+     only if all it does is read: a call that changes something must not be repeated for this";
 
 /// The long tool results of one run. The model gets the first part as the call's result and
-/// asks for the others with a tool of the gateway's own, which the client never hears of.
+/// asks for the others with a tool of the gateway's own, whose calls the client never sees.
 pub(crate) struct LongResults {
-    /// The tool's name, unlike any of the client's.
+    /// The tool's name toward the CLI, unlike any of the client's.
     pub tool: String,
     /// The most text kept, in bytes. The oldest result goes first.
     most: usize,
-    kept: Mutex<VecDeque<(String, String)>>,
+    kept: Mutex<Kept>,
+    /// Told when the model has used up its reads: the run ends.
+    pub spent: Notify,
+}
+
+struct Kept {
+    results: VecDeque<Long>,
+    reads: usize,
+}
+
+struct Long {
+    id: String,
+    text: String,
+    /// Where each part begins.
+    starts: Vec<usize>,
+}
+
+fn is_long(text: &str, is_error: bool) -> bool {
+    text.len() > if is_error { MAX_ERROR_BYTES } else { MAX_RESULT_BYTES }
 }
 
 impl LongResults {
     pub fn new(tools: &[ToolDef], most: usize) -> Self {
         let mut tool = "read_result_part".to_owned();
+        let mut number = 1;
         while openai::tool_by_cli_name(tools, &tool).is_some() {
-            tool.push('_');
+            number += 1;
+            tool = format!("read_result_part_{number}");
         }
-        Self { tool, most, kept: Mutex::default() }
+        let kept = Mutex::new(Kept { results: VecDeque::new(), reads: SPARE_READS });
+        Self { tool, most, kept, spent: Notify::new() }
     }
 
     pub fn definition(&self) -> Value {
@@ -252,56 +278,110 @@ impl LongResults {
         })
     }
 
-    /// A result as AGY can take it: unchanged if it is short, else its first part.
-    pub fn first(&self, text: String, is_error: bool) -> Result<String, RandomError> {
-        if text.len() <= if is_error { MAX_ERROR_BYTES } else { MAX_RESULT_BYTES } {
-            return Ok(text);
+    /// What the system prompt says of the tool. `asked`: the client wants a tool called.
+    pub fn note(&self, asked: bool) -> String {
+        let mut note = format!(
+            "The tool {} is the gateway's own: it runs in the gateway, not on the client's machine, and only \
+             reads further parts of a long tool result.",
+            self.tool
+        );
+        if asked {
+            note.push_str(" Calling it is not the tool call you are asked for.");
         }
-        let id = random_hex(8)?;
-        let parts = cut(&text);
-        let count = parts.len();
+        note
+    }
+
+    /// A result as AGY can take it: unchanged if it is short, else its first part.
+    pub fn first(&self, text: String, is_error: bool) -> String {
+        if !is_long(&text, is_error) {
+            return text;
+        }
+        let long = Long::new(text);
+        let (count, bytes) = (long.starts.len(), long.text.len());
+        if bytes > self.most {
+            // Only when `max-body` was raised during the run.
+            return format!(
+                "[This tool result has {bytes} bytes, more than the gateway can keep. Only its beginning follows; \
+                 the rest is not available.]\n{}",
+                long.part(1).unwrap_or_default()
+            );
+        }
         let which = if count <= READ_ALL_PARTS {
-            format!("Before you go on, read all the others, up to part {count}, in one step")
+            format!("Before you go on, read all the others, up to part {count},")
         } else {
-            "Read the others you need, several in one step".to_owned()
+            "Read the others you need".to_owned()
         };
         let first = format!(
-            "[Part 1 of {count} of this tool result, which has {} bytes. {which}, with the tool {} \
-             (result \"{id}\", part 2 and so on). The parts follow on each other with nothing left out.]\n{}",
-            text.len(),
+            "[Part 1 of {count} of this tool result, which has {bytes} bytes. {which} with the tool {} \
+             (result \"{}\", part 2 and so on), several in one step or in smaller batches. The parts follow on \
+             each other with nothing left out.]\n{}",
             self.tool,
-            parts[0]
+            long.id,
+            long.part(1).unwrap_or_default()
         );
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.push_back((id, text));
-        while kept.len() > 1 && kept.iter().map(|(_, text)| text.len()).sum::<usize>() > self.most {
-            kept.pop_front();
+        self.keep(long);
+        first
+    }
+
+    /// The long results of a conversation that goes on in a new process, from the client's
+    /// history: the ids the model was given come from the text, so they are the same again.
+    pub fn restore(&self, history: &[Message]) {
+        for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
+            // As `server::results_of` read them when they came.
+            let turn = ChatRequest::new("", turn.to_vec());
+            let mut results = turn.trailing_results();
+            if let (true, Some(AfterResults::Reminders(with))) = (results.is_empty(), turn.after_results()) {
+                results = with;
+            }
+            for result in results {
+                if is_long(&result.text, result.is_error) && result.text.len() <= self.most {
+                    self.keep(Long::new(result.text));
+                }
+            }
         }
-        Ok(first)
     }
 
-    /// The part a call of the gateway's tool asks for.
-    pub fn part(&self, arguments: &Value) -> Option<String> {
-        let id = arguments["result"].as_str()?;
-        let number = usize::try_from(arguments["part"].as_u64()?).ok()?;
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, text) = kept.iter().find(|(kept, _)| kept == id)?;
-        let parts = cut(text);
-        let part = parts.get(number.checked_sub(1)?)?;
-        Some(format!("[Part {number} of {} of tool result \"{id}\".]\n{part}", parts.len()))
+    fn keep(&self, long: Long) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.reads += 2 * long.starts.len();
+        kept.results.retain(|old| old.id != long.id);
+        kept.results.push_back(long);
+        while kept.results.iter().map(|long| long.text.len()).sum::<usize>() > self.most {
+            kept.results.pop_front();
+        }
+    }
+
+    /// The part a call of the gateway's tool asks for, if there is one. An error: the run has
+    /// used up its reads, wrong and repeated ones included.
+    pub fn part(&self, arguments: &Value) -> Result<Option<String>, ()> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.reads = kept.reads.checked_sub(1).ok_or(())?;
+        let number = arguments["part"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
+        let long = kept.results.iter().find(|long| arguments["result"] == long.id);
+        Ok(long.and_then(|long| {
+            let part = long.part(number)?;
+            Some(format!("[Part {number} of {} of tool result \"{}\".]\n{part}", long.starts.len(), long.id))
+        }))
     }
 }
 
-fn cut(mut text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    while !text.is_empty() {
-        let (part, rest) = text.split_at(text.floor_char_boundary(MAX_RESULT_BYTES - PART_NOTE));
-        parts.push(part);
-        text = rest;
+impl Long {
+    fn new(text: String) -> Self {
+        let mut starts = vec![0];
+        let mut at = 0;
+        while text.len() - at > MAX_RESULT_BYTES - PART_NOTE {
+            at = text.floor_char_boundary(at + MAX_RESULT_BYTES - PART_NOTE);
+            starts.push(at);
+        }
+        let id = Sha256::digest(&text)[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+        Self { id, text, starts }
     }
-    parts
-}
 
+    fn part(&self, number: usize) -> Option<&str> {
+        let start = *self.starts.get(number.checked_sub(1)?)?;
+        Some(&self.text[start..self.starts.get(number).copied().unwrap_or(self.text.len())])
+    }
+}
 /// `agy`'s scrubbed environment: the search path, home/profile and temp directories, and locale
 /// from [`crate::cli::PASSED_ON`], without `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or any API keys.
 pub fn child_env(source: &dyn Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
@@ -341,6 +421,12 @@ pub struct Translator {
     steps: Usage,
     reported: Usage,
     missing: u32,
+    /// The last line ended a step and gave its usage: the text so far is counted.
+    pub(crate) counted: bool,
+    /// All text given so far, what of it came since the last tool step, and the text before that.
+    said: String,
+    block: String,
+    before: String,
 }
 
 impl Translator {
@@ -364,6 +450,13 @@ impl Translator {
         std::mem::take(&mut self.steps)
     }
 
+    /// What of the final `response` was not given as text before. It may hold the whole answer or
+    /// only its last text, and AGY need not write the text after a tool step as deltas.
+    fn untold(&self, response: &str) -> Option<String> {
+        let rest = response.strip_prefix(&self.said).unwrap_or(response);
+        (self.block.is_empty() && !rest.is_empty() && rest.trim() != self.before.trim()).then(|| rest.to_owned())
+    }
+
     /// A missing thread is the only failure we can retry without replaying accepted input.
     pub(crate) fn missing_thread(&self, line: &str, id: &str) -> bool {
         if self.started || self.saw_step || !line.contains("not found") {
@@ -385,6 +478,7 @@ impl Translator {
     /// `agy` reports `input_tokens` excluding `cache_read_tokens`, and `output_tokens` including
     /// `thinking_tokens`, which matches [`Usage`].
     pub fn line(&mut self, line: &str) -> Vec<CliEvent> {
+        self.counted = false;
         let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
         match v.get("event").and_then(Value::as_str) {
             Some("init") => {
@@ -409,6 +503,9 @@ impl Translator {
                         init.first_step = step["step_index"].as_u64();
                     }
                 }
+                if step["step_type"] == "tool" && !self.block.is_empty() {
+                    self.before = std::mem::take(&mut self.block);
+                }
                 if step.get("step_type").and_then(Value::as_str) != Some("agent_response") {
                     return Vec::new();
                 }
@@ -417,12 +514,15 @@ impl Translator {
                         if self.last_step.is_none_or(|last| index > last) {
                             self.steps.add(&usage);
                             self.last_step = Some(index);
+                            self.counted = true;
                         }
                     }
                 }
                 let Some(delta) = step.get("text_delta").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
                     return Vec::new();
                 };
+                self.said.push_str(delta);
+                self.block.push_str(delta);
                 let mut events = Vec::new();
                 if !self.started {
                     self.started = true;
@@ -460,7 +560,7 @@ impl Translator {
                 if self.missing != 0 {
                     usage.rounds = self.missing + 1;
                 }
-                let response = res.get("response").and_then(Value::as_str).map(str::to_owned);
+                let response = res.get("response").and_then(Value::as_str).and_then(|text| self.untold(text));
                 let mut events = Vec::new();
                 if !self.started {
                     self.started = true;
@@ -584,39 +684,68 @@ mod tests {
         assert_eq!(app["tools"]["search_mail"]["eager"], true);
     }
 
+    fn tool(name: &str) -> ToolDef {
+        ToolDef { name: name.into(), description: String::new(), parameters: json!({}) }
+    }
+
     #[test]
     fn a_long_result_is_cut_between_characters_and_joins_again() {
-        let tool = |name: &str| ToolDef { name: name.into(), description: String::new(), parameters: json!({}) };
         let long = LongResults::new(&[tool("read_result_part")], 100_000);
-        assert_eq!(long.tool, "read_result_part_");
         let exact = "x".repeat(MAX_RESULT_BYTES);
-        assert_eq!(long.first(exact.clone(), false).unwrap(), exact);
+        assert_eq!(long.first(exact.clone(), false), exact);
         let error = "x".repeat(MAX_ERROR_BYTES);
-        assert_eq!(long.first(error.clone(), true).unwrap(), error);
-        assert!(long.first(error + "x", true).unwrap().len() <= MAX_RESULT_BYTES);
+        assert_eq!(long.first(error.clone(), true), error);
+        assert!(long.first(error + "x", true).len() <= MAX_RESULT_BYTES);
 
         let text = format!("a{}", "ü漢😀".repeat(3_500));
-        let first = long.first(text.clone(), false).unwrap();
+        let first = long.first(text.clone(), false);
         let id = first.split('"').nth(1).unwrap().to_owned();
-        let count = cut(&text).len();
+        let count = Long::new(text.clone()).starts.len();
         assert!(first.contains(&format!("Part 1 of {count} ")) && first.contains("all the others"));
         let mut joined = first.split_once('\n').unwrap().1.to_owned();
         for part in 2..=count {
-            let part = long.part(&json!({"result": id, "part": part})).unwrap();
+            let part = long.part(&json!({"result": id, "part": part})).unwrap().unwrap();
             assert!(part.len() <= MAX_RESULT_BYTES);
             joined.push_str(part.split_once('\n').unwrap().1);
         }
         assert!(first.len() <= MAX_RESULT_BYTES && joined == text);
         for wrong in [json!({"result": id, "part": 0}), json!({"result": id, "part": count + 1}), json!({"part": 1})] {
-            assert_eq!(long.part(&wrong), None);
+            assert_eq!(long.part(&wrong), Ok(None));
         }
+    }
 
-        // A result over the whole allowance is still kept, but no older one beside it.
-        let first = long.first("y".repeat(600_000), false).unwrap();
-        assert!(first.contains("the others you need") && first.len() <= MAX_RESULT_BYTES);
-        let newer = first.split('"').nth(1).unwrap();
-        assert!(long.part(&json!({"result": newer, "part": 2})).is_some());
-        assert_eq!(long.part(&json!({"result": id, "part": 2})), None);
+    #[test]
+    fn the_store_of_long_results_never_holds_more_than_its_bound() {
+        let long = LongResults::new(&[], 100_000);
+        let held = || long.kept.lock().unwrap().results.iter().map(|l| l.text.len()).collect::<Vec<_>>();
+        for (byte, size, left) in [
+            ("a", 60_000, vec![60_000]),
+            ("b", 40_000, vec![60_000, 40_000]),
+            ("b", 40_000, vec![60_000, 40_000]),
+            ("c", 20_000, vec![40_000, 20_000]),
+        ] {
+            long.first(byte.repeat(size), false);
+            assert_eq!(held(), left, "{byte}");
+        }
+        let over = long.first("d".repeat(100_001), false);
+        assert!(over.contains("more than the gateway can keep") && over.len() <= MAX_RESULT_BYTES);
+        long.restore(&[Message::Tool {
+            call_id: "c".into(),
+            text: "e".repeat(100_001),
+            is_error: false,
+            images: vec![],
+        }]);
+        assert_eq!(held(), [40_000, 20_000]);
+    }
+
+    #[test]
+    fn the_readers_name_is_its_own_and_short_enough_among_many_like_it() {
+        let mut tools = vec![tool("read_result_part")];
+        tools.extend((1..200).map(|n| tool(&format!("read_result_part_{n}"))));
+        tools.extend((1..48).map(|n| tool(&format!("read_result_part{}", "_".repeat(n)))));
+        let name = LongResults::new(&tools, 1).tool;
+        assert_eq!(name, "read_result_part_200");
+        assert!(name.len() <= openai::CLI_TOOL_NAME_MAX);
     }
 
     #[test]
@@ -661,7 +790,8 @@ mod tests {
                 CliEvent::Text("Hel".into()),
                 CliEvent::Text("lo!".into()),
                 CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
-                CliEvent::Result { is_error: false, text: Some("Hello!".into()) },
+                // All of it was given as text already.
+                CliEvent::Result { is_error: false, text: None },
             ]
         );
     }
