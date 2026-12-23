@@ -30,7 +30,13 @@ pub enum SystemArg<'a> {
 /// `model` is the full name the CLI says at its start; one that cannot be read is not trusted.
 pub(crate) fn takes_mid_turn_words(model: &str) -> bool {
     let name = model.split('[').next().unwrap_or_default();
-    let Some((_, version)) = name.strip_prefix("claude-").and_then(|rest| rest.split_once('-')) else { return false };
+    let Some((family, version)) = name.strip_prefix("claude-").and_then(|rest| rest.split_once('-')) else {
+        return false;
+    };
+    // The oldest names have the version first (`claude-3-5-haiku-20241022`).
+    if !family.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
     let mut parts = version.split('-').map_while(|part| part.parse::<u32>().ok());
     let Some(major) = parts.next() else { return false };
     // A date follows a model without a minor version.

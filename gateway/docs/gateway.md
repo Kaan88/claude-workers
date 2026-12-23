@@ -1000,7 +1000,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   Chat Completions, where Switch joins its texts into one string, Switch's own notice of finished
   work may stand before it and its note of the date after it; both go with the results as the
   client's notes. The same wrapper in a tool's result, or quoted inside another reminder, stays
-  data; so do words after a notice that themselves hold `</task-notification>`. The model is never told of a marker, so there is none for a tool's output to copy.
+  data. Words after a notice that themselves hold `</task-notification>` are not taken out: they
+  could be a copy that the notice quotes. A client has to break such tags in what it quotes, as
+  Switch does; a reminder that a quoted closing tag ends early is no reminder, and starts a new turn. The model is never told of a marker, so there is none for a tool's output to copy.
 
   How the words get there depends on the CLI:
 
