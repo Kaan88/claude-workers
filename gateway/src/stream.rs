@@ -379,7 +379,7 @@ mod tests {
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
                 CliEvent::MessageStart { usage } => start = Some(usage),
-                CliEvent::Refused(_) | CliEvent::Other => {}
+                CliEvent::Refused(_) | CliEvent::Model(_) | CliEvent::Input { .. } | CliEvent::Other => {}
             }
         }
         assert_eq!(turns.len(), 2);

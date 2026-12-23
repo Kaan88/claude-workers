@@ -9,6 +9,13 @@
 //! `bearer_token_env_var`. A tool call is in its output only as an item that shares no id with
 //! the MCP request.
 //!
+//! As `codex app-server` it is the same model behind JSON-RPC, as seen on codex-cli 0.179.0:
+//! `initialize`, `thread/start` or `thread/resume`, `turn/start` with the prompt, then the turn's
+//! notifications, and it stays until its standard input ends. `turn/steer` is answered at once,
+//! and the model gets its message after the results of the tools step that is going on: `words`
+//! in the record, with the number of results before it. `{"words": true}` is a step that writes
+//! what the user said that way; `"no_steer": true` in a scenario refuses it.
+//!
 //! What it does is scripted, as fake-claude is. The test harness points `XDG_DATA_HOME` at
 //! `script.json` and the test records so a private `CODEX_HOME` can be used for Images runs:
 //!
@@ -78,14 +85,17 @@ fn main() -> ExitCode {
         .filter(|path| path.join("script.json").is_file())
         .unwrap_or_else(|| home.clone());
     // `exec -`: the prompt is standard input.
-    let resume = arg_after(&args, "resume").cloned();
-    if args.first().map(String::as_str) != Some("exec")
+    let app = args.first().is_some_and(|a| a == "app-server").then(App::open);
+    let mut resume = arg_after(&args, "resume").cloned();
+    if let Some(app) = &app {
+        resume.clone_from(&app.resume);
+    } else if args.first().map(String::as_str) != Some("exec")
         || (args.get(1).map(String::as_str) != Some("-") && resume.is_none())
     {
         return ExitCode::from(7);
     }
-    let mut prompt = String::new();
-    if std::io::stdin().read_to_string(&mut prompt).is_err() {
+    let mut prompt = app.as_ref().map(|app| app.prompt.clone()).unwrap_or_default();
+    if app.is_none() && std::io::stdin().read_to_string(&mut prompt).is_err() {
         return ExitCode::from(4);
     }
     let script: Value = std::fs::read_to_string(fixtures.join("script.json"))
@@ -102,19 +112,25 @@ fn main() -> ExitCode {
     let mut env: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
     env.sort();
     let cwd = std::env::current_dir().ok();
-    let work = arg_after(&args, "-C").map(PathBuf::from);
+    let work = match &app {
+        Some(app) => app.start["cwd"].as_str().map(PathBuf::from),
+        None => arg_after(&args, "-C").map(PathBuf::from),
+    };
     let work_entries = work.as_ref().and_then(|c| std::fs::read_dir(c).ok()).map(|d| d.count()).unwrap_or(999);
-    // Each `-i <file>`: how long the file is and how it begins.
-    let images: Vec<Value> = args
-        .windows(2)
-        .filter(|w| w[0] == "-i")
-        .map(|w| {
-            let bytes = std::fs::read(&w[1]).unwrap_or_default();
+    // Each `-i <file>` (or `localImage`): how long the file is and how it begins.
+    let files: Vec<&String> = match &app {
+        Some(app) => app.images.iter().collect(),
+        None => args.windows(2).filter(|w| w[0] == "-i").map(|w| &w[1]).collect(),
+    };
+    let images: Vec<Value> = files
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(path).unwrap_or_default();
             let head: String = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            json!({"path": w[1], "bytes": bytes.len(), "head": head})
+            json!({"path": path, "bytes": bytes.len(), "head": head})
         })
         .collect();
-    let thread = resume.clone().unwrap_or_else(|| format!("0fa4e000-{:08x}", std::process::id()));
+    let thread = resume.clone().unwrap_or_else(new_thread);
     let mut record = json!({
         "pid": std::process::id(),
         "cli": "codex",
@@ -126,6 +142,13 @@ fn main() -> ExitCode {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok()),
         "images": images,
+        "app_server": app.is_some(),
+        "resumed": resume.is_some(),
+        "model": match &app {
+            Some(app) => app.start["model"].clone(),
+            None => json!(arg_after(&args, "-m")),
+        },
+        "sandbox": app.as_ref().map(|app| json!([app.start["sandbox"], app.start["approvalPolicy"]])),
         "cwd_is_work": cwd.is_some() && cwd == work,
         "work_entries": work_entries,
         "thread": thread,
@@ -154,11 +177,23 @@ fn main() -> ExitCode {
     }
     save(&fixtures, &record);
 
-    let out = Mutex::new(std::io::stdout());
-    let line = |v: Value| {
-        if let Ok(mut out) = out.lock() {
-            let _ = writeln!(out, "{v}");
-            let _ = out.flush();
+    let steered: Mutex<Vec<Value>> = Mutex::default();
+    let steered = std::sync::Arc::new(steered);
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let input = app.as_ref().map(|_| read_steers(steered.clone(), over.clone(), scenario["no_steer"] == true));
+    let line = |v: Value| match &app {
+        Some(_) => app_form(&thread, &v).into_iter().for_each(say),
+        None => say(v),
+    };
+    // The app-server says that a turn failed and stays; `exec` leaves.
+    let leave = |input: Option<std::thread::JoinHandle<()>>, code: u8| {
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        match input {
+            Some(input) => {
+                let _ = input.join();
+                ExitCode::SUCCESS
+            }
+            None => ExitCode::from(code),
         }
     };
     line(json!({"type": "thread.started", "thread_id": thread}));
@@ -180,6 +215,14 @@ fn main() -> ExitCode {
         } else if step["echo"].as_bool() == Some(true) {
             let text: String = last_results.iter().map(|(n, r)| format!("{n}={r};")).collect();
             message(&text);
+        } else if step["words"] == true {
+            let said: String = record["words"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|w| format!("heard {};", w["text"].as_str().unwrap_or_default()))
+                .collect();
+            message(&said);
         } else if let Some(calls) = step["tools"].as_array() {
             let Some((url, _, secret)) = &mcp else { return ExitCode::from(5) };
             let auth = format!("Bearer {secret}");
@@ -241,6 +284,17 @@ fn main() -> ExitCode {
                     list.push(answer);
                 }
             }
+            let after = record["calls"].as_array().map_or(0, Vec::len);
+            for input in std::mem::take(&mut *steered.lock().unwrap()) {
+                let parts = || input.as_array().into_iter().flatten();
+                let text: String = parts().filter_map(|p| p["text"].as_str()).collect();
+                let kinds: Vec<&Value> = parts().map(|p| &p["type"]).collect();
+                let words = json!({"text": text, "after": after, "content_types": kinds});
+                match record["words"].as_array_mut() {
+                    Some(list) => list.push(words),
+                    None => record["words"] = json!([words]),
+                }
+            }
             save(&fixtures, &record);
         } else if let Some(kind) = step["image"].as_str() {
             // Where Codex puts what its model generates: a folder of the thread, nothing in
@@ -288,10 +342,10 @@ fn main() -> ExitCode {
         } else if let Some(words) = step["error"].as_str() {
             line(json!({"type": "error", "message": words}));
             line(json!({"type": "turn.failed", "error": {"message": words}}));
-            return ExitCode::from(1);
+            return leave(input, 1);
         } else if step["error"].is_object() {
             line(json!({"type": "turn.failed", "error": step["error"]}));
-            return ExitCode::from(1);
+            return leave(input, 1);
         } else if let Some(code) = step["exit"].as_u64() {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
@@ -312,7 +366,129 @@ fn main() -> ExitCode {
         std::fs::write(fixtures.join("turn-over"), "").unwrap();
         std::thread::sleep(Duration::from_secs(20));
     }
-    ExitCode::SUCCESS
+    leave(input, 0)
+}
+
+const TURN: &str = "0fa4e000-turn";
+
+fn new_thread() -> String {
+    format!("0fa4e000-{:08x}", std::process::id())
+}
+
+fn say(v: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+/// What `codex app-server` was asked for before its turn began.
+struct App {
+    start: Value,
+    resume: Option<String>,
+    prompt: String,
+    images: Vec<String>,
+}
+
+impl App {
+    /// The requests up to `turn/start`, answered in turn.
+    fn open() -> App {
+        let mut app = App { start: Value::Null, resume: None, prompt: String::new(), images: Vec::new() };
+        let mut text = String::new();
+        while std::io::stdin().read_line(&mut text).is_ok_and(|n| n > 0) {
+            let Ok(v) = serde_json::from_str::<Value>(&text) else { std::process::exit(6) };
+            text.clear();
+            let (id, params) = (&v["id"], &v["params"]);
+            match v["method"].as_str() {
+                Some("initialize") => say(json!({"id": id, "result": {"userAgent": "fake"}})),
+                Some("initialized") => {}
+                Some(method @ ("thread/start" | "thread/resume")) => {
+                    app.start = params.clone();
+                    app.resume = params["threadId"].as_str().filter(|_| method == "thread/resume").map(str::to_owned);
+                    let thread = app.resume.clone().unwrap_or_else(new_thread);
+                    say(json!({"id": id, "result": {"thread": {"id": thread}}}));
+                }
+                Some("turn/start") => {
+                    for part in params["input"].as_array().into_iter().flatten() {
+                        app.prompt.push_str(part["text"].as_str().unwrap_or_default());
+                        app.images.extend(part["path"].as_str().map(str::to_owned));
+                    }
+                    say(json!({"id": id, "result": {"turn": {"id": TURN}}}));
+                    return app;
+                }
+                _ => std::process::exit(6),
+            }
+        }
+        std::process::exit(0)
+    }
+}
+
+/// Takes `turn/steer` while the turn goes on, until the input ends.
+fn read_steers(
+    steered: std::sync::Arc<Mutex<Vec<Value>>>,
+    over: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    refuse: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for text in std::io::stdin().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&text) else { std::process::exit(6) };
+            let over = over.load(std::sync::atomic::Ordering::SeqCst);
+            if v["method"] == "turn/steer" && v["params"]["expectedTurnId"] == TURN && !over && !refuse {
+                steered.lock().unwrap().push(v["params"]["input"].clone());
+                say(json!({"id": v["id"], "result": {"turnId": TURN}}));
+            } else {
+                say(json!({"id": v["id"], "error": {"code": -32600, "message": "no active turn to steer"}}));
+            }
+        }
+    })
+}
+
+/// A line of `codex exec --json` as the notifications the app-server sends for the same.
+fn app_form(thread: &str, v: &Value) -> Vec<Value> {
+    let tell = |method: &str, more: Value| {
+        let mut params = json!({"threadId": thread, "turnId": TURN});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"method": method, "params": params})
+    };
+    let item = &v["item"];
+    match (v["type"].as_str().unwrap_or_default(), item["type"].as_str().unwrap_or_default()) {
+        ("turn.started", _) => vec![tell("turn/started", json!({"turn": {"id": TURN, "status": "inProgress"}}))],
+        ("item.completed", "agent_message") => {
+            let text = item["text"].as_str().unwrap_or_default();
+            let half = text.floor_char_boundary(text.len() / 2);
+            vec![
+                tell("item/agentMessage/delta", json!({"itemId": item["id"], "delta": &text[..half]})),
+                tell("item/agentMessage/delta", json!({"itemId": item["id"], "delta": &text[half..]})),
+                tell("item/completed", json!({"item": {"type": "agentMessage", "id": item["id"], "text": text}})),
+            ]
+        }
+        ("item.started" | "item.completed", "mcp_tool_call") => {
+            let method = if v["type"] == "item.started" { "item/started" } else { "item/completed" };
+            let shown =
+                json!({"type": "mcpToolCall", "id": item["id"], "tool": item["tool"], "result": item["result"]});
+            vec![tell(method, json!({"item": shown}))]
+        }
+        ("error", _) => vec![tell("error", json!({"error": {"message": v["message"]}, "willRetry": true}))],
+        ("turn.completed", _) => {
+            let used = &v["usage"];
+            let total = json!({"inputTokens": used["input_tokens"], "cachedInputTokens": used["cached_input_tokens"],
+                "cacheWriteInputTokens": used["cache_write_input_tokens"], "outputTokens": used["output_tokens"],
+                "reasoningOutputTokens": used["reasoning_output_tokens"]});
+            vec![
+                tell("thread/tokenUsage/updated", json!({"tokenUsage": {"total": total}})),
+                tell("turn/completed", json!({"turn": {"id": TURN, "status": "completed", "error": null}})),
+            ]
+        }
+        ("turn.failed", _) => {
+            let info = match v["error"]["code"].as_str() {
+                Some("context_length_exceeded") => json!("contextWindowExceeded"),
+                Some("usage_limit_reached" | "insufficient_quota") => json!("usageLimitExceeded"),
+                _ => Value::Null,
+            };
+            let error = json!({"message": v["error"]["message"], "codexErrorInfo": info});
+            vec![tell("turn/completed", json!({"turn": {"id": TURN, "status": "failed", "error": error}}))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn write_rollout(home: &Path, thread: &str, records: &[Value]) -> PathBuf {

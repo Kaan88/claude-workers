@@ -676,7 +676,8 @@ mod tests {
                     };
                     let (tx, rx) = mpsc::channel(16);
                     assert!(
-                        run::resume(&handle, replies, None, &req, run::Payer::new(&state, &handle.meta, "haiku"), tx).await
+                        run::resume(&handle, replies, None, &req, run::Payer::new(&state, &handle.meta, "haiku"), tx)
+                            .await
                     );
                     events = rx;
                 }

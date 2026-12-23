@@ -1633,12 +1633,12 @@ async fn launch(
                 codex_work = Some(s.dir.work.clone());
                 Some(s.dir.cfg.join("codex"))
             } else {
-                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some()))
-                    .then_some(())
-                    .and_then(|_| {
+                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some())).then_some(()).and_then(
+                    |_| {
                         let path = dir.cfg.join("codex");
                         codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-                    })
+                    },
+                )
             };
             if private_home.is_none() {
                 codex_scope = None;
@@ -3030,7 +3030,7 @@ impl Actor {
     }
 
     /// One more line for the process; false when it takes none any more.
-    async fn write_line(&self, line: String) -> bool {
+    async fn write_line(&mut self, line: String) -> bool {
         let Some(writer) = &self.writer else { return false };
         matches!(timeout(UPTAKE, writer.send(line)).await, Ok(Ok(())))
     }

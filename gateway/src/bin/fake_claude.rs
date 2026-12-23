@@ -37,6 +37,15 @@
 //! With `--input-format stream-json` it reads the lines as the CLI does, matches the scenario on
 //! the text blocks of the user messages, and records the lines as it got them (`stdin_json`).
 //!
+//! A line that comes in the middle of a turn is handled as CLI 2.1.355 does: with a `uuid` its
+//! `command_lifecycle` is told (`queued` when it is read, `started` when the model gets it), and
+//! the model gets it after the results of the tools step that is going on, as a user message of
+//! its own: `words` in the record, with the number of results before it. A model of Opus 4.7's
+//! time or older (`"model"` in the script, else Opus 5.6) finds it inside the last result
+//! instead. `{"words": true}` is a step that writes what the user said that way. A scenario with
+//! `"late_words": true` gives the line to the model only after the turn's `result`, in a turn of
+//! its own, as the CLI does with one that begins with `/`.
+//!
 //! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
 //! MCP secret, results) to
 //! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check. With
@@ -102,6 +111,7 @@ fn main() -> ExitCode {
     }
     // A session leaves stdin open between turns. Its first message is one JSON line.
     let stream_json = arg_after(&args, "--input-format").is_some_and(|f| f == "stream-json");
+    let mut later = None;
     let read = if stream_json {
         std::io::stdin().read_line(&mut prompt)
     } else {
@@ -122,6 +132,7 @@ fn main() -> ExitCode {
             }
             stdin_json.push(v);
         }
+        later = Some(read_on());
     }
     let script: Value = std::fs::read_to_string(dir.join("script.json"))
         .ok()
@@ -175,12 +186,12 @@ fn main() -> ExitCode {
     }
     save(&dir, &record);
 
-    let mut out = std::io::stdout().lock();
-    let mut line = |v: Value| {
-        let _ = writeln!(out, "{v}");
-        let _ = out.flush();
-    };
-    line(json!({"type": "system", "subtype": "init", "tools": [], "model": "fake"}));
+    let mut line = say;
+    let model = script["model"].as_str().unwrap_or("claude-opus-5-6").to_string();
+    let folds = ["claude-haiku-4", "claude-sonnet-4", "claude-opus-4"].iter().any(|old| model.starts_with(old));
+    let late = scenario["late_words"] == true;
+    let mut waiting: Vec<Value> = Vec::new();
+    line(json!({"type": "system", "subtype": "init", "tools": [], "model": model}));
     line(event(json!({"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
         "content": [], "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3,
         "cache_read_input_tokens": 3400, "output_tokens": 1, "service_tier": "standard",
@@ -209,6 +220,10 @@ fn main() -> ExitCode {
             let text: String = last_results.iter().map(|(n, r)| format!("{n}={r};")).collect();
             text_deltas(&mut line, &text);
             answer.push_str(&text);
+        } else if step["words"] == true {
+            let said: String = heard(&record).iter().map(|w| format!("heard {w};")).collect();
+            text_deltas(&mut line, &said);
+            answer.push_str(&said);
         } else if let Some(calls) = step["tools"].as_array() {
             let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
             let pid = std::process::id();
@@ -252,6 +267,23 @@ fn main() -> ExitCode {
                 // An error result echoes as `name!=text;`.
                 last_results.push((if is_error { format!("{name}!") } else { name }, text));
             }
+            for v in later.iter().flat_map(std::sync::mpsc::Receiver::try_iter) {
+                record["stdin_json"].as_array_mut().unwrap().push(v.clone());
+                if late {
+                    waiting.push(v);
+                    continue;
+                }
+                lifecycle(&v, "started");
+                let text = text_of(&v);
+                if folds {
+                    let (_, result) = last_results.last_mut().unwrap();
+                    result.push_str(&text);
+                    record["calls"].as_array_mut().unwrap().last_mut().unwrap()["text"] = json!(result);
+                } else {
+                    hear(&mut record, &v, text);
+                }
+            }
+            save(&dir, &record);
         } else if step["wait_for_release"] == true {
             // Tests hold a generation open until the competing request has returned.
             let since = std::time::Instant::now();
@@ -332,15 +364,69 @@ fn main() -> ExitCode {
         std::fs::write(dir.join("turn-over"), "").unwrap();
         std::thread::sleep(Duration::from_secs(20));
     }
-    if stream_json {
-        for next in std::io::stdin().lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&next) else { return ExitCode::from(6) };
+    for v in waiting {
+        lifecycle(&v, "started");
+        let text = text_of(&v);
+        text_deltas(&mut line, &format!("later {text}"));
+        hear(&mut record, &v, text);
+        save(&dir, &record);
+        line(json!({"type": "result", "subtype": "success", "is_error": false, "result": ""}));
+    }
+    if let Some(later) = later {
+        for v in later {
             record["stdin_json"].as_array_mut().unwrap().push(v);
             save(&dir, &record);
             line(json!({"type":"result","is_error":false,"result":"next turn"}));
         }
     }
     ExitCode::SUCCESS
+}
+
+fn say(v: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+/// The lines that come after the first one, for as long as the input is open.
+fn read_on() -> std::sync::mpsc::Receiver<Value> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for next in std::io::stdin().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&next) else { std::process::exit(6) };
+            // First to where the model finds it: what is told here lets its results go.
+            let told = v.clone();
+            if tx.send(v).is_err() {
+                return;
+            }
+            lifecycle(&told, "queued");
+        }
+    });
+    rx
+}
+
+fn lifecycle(line: &Value, state: &str) {
+    if let Some(id) = line["uuid"].as_str() {
+        say(json!({"type": "command_lifecycle", "command_uuid": id, "state": state}));
+    }
+}
+
+fn text_of(line: &Value) -> String {
+    line["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect()
+}
+
+fn hear(record: &mut Value, line: &Value, text: String) {
+    let kinds: Vec<&Value> = line["message"]["content"].as_array().into_iter().flatten().map(|b| &b["type"]).collect();
+    let after = record["calls"].as_array().map_or(0, Vec::len);
+    let words = json!({"text": text, "after": after, "content_types": kinds});
+    match record["words"].as_array_mut() {
+        Some(list) => list.push(words),
+        None => record["words"] = json!([words]),
+    }
+}
+
+fn heard(record: &Value) -> Vec<String> {
+    record["words"].as_array().into_iter().flatten().filter_map(|w| w["text"].as_str().map(str::to_owned)).collect()
 }
 
 /// See the top: takes this process's own lock, for as long as it lives, and counts the others'.
