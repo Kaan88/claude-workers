@@ -837,6 +837,66 @@ pub fn call_arguments(params: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The app-server is held by the switches that hold `codex exec`, and has no other input.
+    #[test]
+    fn the_app_server_keeps_every_safety_switch() {
+        let run = |app_server, home: Option<&Path>| {
+            let endpoint = Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815) };
+            arguments(
+                Session { work: Path::new("w"), private_home: home, app_server },
+                "gpt-6.2-sol",
+                Some("high"),
+                Path::new("c.json"),
+                Some(Path::new("s.txt")),
+                Some(endpoint),
+                &[PathBuf::from("image.png")],
+            )
+            .map(strings)
+        };
+        // It would read the user's own config and rules.
+        assert_eq!(run(true, None), None);
+        let home = Some(Path::new("home"));
+        let (app, exec) = (run(true, home).unwrap(), run(false, home).unwrap());
+        let switches = |args: &[String]| -> Vec<(String, String)> {
+            let both = args.windows(2).filter(|w| w[0] == "-c" || w[0] == "--disable");
+            both.map(|w| (w[0].clone(), w[1].clone())).collect()
+        };
+        assert_eq!(switches(&app), switches(&exec));
+        assert_eq!(app[0], "app-server");
+        assert_eq!(app.len(), 1 + 2 * switches(&app).len(), "nothing else: {app:?}");
+    }
+
+    #[test]
+    fn the_app_server_is_steered_only_during_its_turn() {
+        let id = "019a2b3c-4d5e-7f60-8123-456789abcdef";
+        let read = |line: &str| serde_json::from_str::<Value>(line).unwrap();
+        let (lines, mut codex) = app_server("gpt-6.2-sol", Path::new("w"), "hello", &[], None);
+        let thread = read(lines.lines().last().unwrap());
+        assert_eq!((&thread["method"], &thread["params"]["sandbox"]), (&"thread/start".into(), &"read-only".into()));
+        assert_eq!(thread["params"]["approvalPolicy"], "never");
+        let words = Content::from("use metres");
+        assert!(codex.steer(&words).is_none());
+        codex.line(&format!(r#"{{"id":"thread","result":{{"thread":{{"id":"{id}"}}}}}}"#));
+        let start = read(&codex.outgoing.remove(0));
+        assert_eq!((&start["method"], &start["params"]["threadId"]), (&"turn/start".into(), &id.into()));
+        assert!(codex.steer(&words).is_none(), "no turn yet");
+        codex.line(r#"{"id":"turn","result":{"turn":{"id":"t1"}}}"#);
+        let (name, line) = codex.steer(&words).unwrap();
+        let steer = read(&line);
+        assert_eq!((&steer["id"], &steer["method"]), (&name.as_str().into(), &"turn/steer".into()));
+        assert_eq!(steer["params"]["expectedTurnId"], "t1");
+        assert_eq!(steer["params"]["input"][0]["text"], "use metres");
+        // Nobody can approve anything.
+        codex.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{}}"#);
+        let refused = read(&codex.outgoing.remove(0));
+        assert!(refused["id"] == 7 && refused["error"].is_object() && refused.get("result").is_none());
+        let done = codex.line(&format!(
+            r#"{{"method":"turn/completed","params":{{"threadId":"{id}","turn":{{"status":"completed"}}}}}}"#
+        ));
+        assert!(matches!(done.last(), Some(CliEvent::Result { is_error: false, .. })), "{done:?}");
+        assert!(codex.steer(&words).is_none(), "the turn is over");
+    }
+
     fn strings(args: Vec<OsString>) -> Vec<String> {
         args.into_iter().map(|a| a.into_string().unwrap()).collect()
     }

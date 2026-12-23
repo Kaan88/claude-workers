@@ -759,7 +759,7 @@ or execution slot. The provider controls cache hits.
 
 For a matching key, session, route, public/private access, model, tools,
 settings and history followed by one new user message, `codex exec resume`
-reads only that message from stdin. Each process gets the locked catalog and a
+(with tools `thread/resume` of `codex app-server`) gets only that message. Each process gets the locked catalog and a
 new tool endpoint and secret when tools are enabled. Reported usage excludes
 prior turns, including with `model-gateway-usage: response`.
 Changed history, missing or compacted state, image inputs, assistant prefills
@@ -857,8 +857,9 @@ The gateway checks for expired sessions every two seconds and also retires
 one-off runs, superseded sessions and sessions evicted for capacity or on
 graceful shutdown. It asks `agy conversations clean` to remove only a verified
 database from one of its own runs, after checking the full ID in a dry run.
-If the file changes externally, ownership is uncertain or the gateway crashes,
-the file can remain. The gateway never scans the operator's chat history to
+If the file changes externally, ownership is uncertain, the gateway crashes or a process is
+killed in the middle of a turn that does not go on, the file can remain. A turn that goes on after a
+message of the user's does not leave one: the new process tidies up when it ends (agy 1.6.3). The gateway never scans the operator's chat history to
 recover sessions after a restart.
 
 With `agy 1.6.1`, completed agent steps carry usage before a tool call.
@@ -923,7 +924,7 @@ history). For a history change it gives the first differing message's
 zero-based index and role, without message content.
 
 For Claude print mode, the gateway runs `claude -p` with the conversation on standard input: as plain text, or, when
-the request has a session ID or an image, as one user message of the CLI's `--input-format stream-json`
+the request has a session ID, an image or tools, as one user message of the CLI's `--input-format stream-json`
 (see Images below). A single user message goes in exactly as it was sent, with one exception:
 the CLI takes a prompt that begins with `/` and the name of one of its own commands as that
 command (`/cost` alone was answered by the CLI itself, with the account's usage, and never
@@ -965,12 +966,15 @@ same way). A conversation of several turns begins with the gateway's own words a
   last answer in words gets a run without tools. During draining, requests that
   need to replace a session or AGY run get 503 and leave it waiting. Claude and
   Codex without a session can continue with their existing tools while draining.
-- **What a client sends after the results** is one of two things:
+- **What a client sends after the results** is one of three things:
   - **Notes of the client itself**: text that is nothing but `<system-reminder>` blocks, as
     Claude Code puts beside its `tool_result` blocks. They go to the model after the last
     result's text, under the line `[Sent with the tool results]`. Trailing system messages
     also keep Claude and Codex running; the process keeps its original system prompt.
-  - **The user's own words** (a user message after OpenAI `tool` messages, a Responses `message`
+  - **What the user wrote while the model was working**, marked as that by the client. The waiting
+    run goes on, and the words reach the model as a message of the user's, outside every tool
+    result (see "A message in the middle of a turn" below).
+  - **Any other words of the user's** (a user message after OpenAI `tool` messages, a Responses `message`
     item after `function_call_output` items, a text block beside the `tool_result` blocks that is
     not a reminder, or an image): a new turn of the user's. The waiting run is ended and the
     request starts a fresh run from the whole conversation, where the words are the user's
@@ -980,6 +984,39 @@ same way). A conversation of several turns begins with the gateway's own words a
     gets its 503 and the waiting run is left as it is, for its results to continue.
   - When no run waits for the results (it timed out, the gateway restarted), nothing is moved
     either way: the request starts a fresh run as it was sent.
+- **A message in the middle of a turn.** Claude Switch sends what the user writes while the model
+  works after the tool results, in this wrapper, one for each message:
+
+  ```
+  <system-reminder>
+  The user sent this while you were working. Read it before you go on:
+
+  <the user's words>
+  </system-reminder>
+  ```
+
+  The gateway takes the words out of it, whole, also when they hold a closing tag themselves. The
+  wrapper is recognised only in a message whose role is `user`, and only as the whole of a text. In
+  Chat Completions, where Switch joins its texts into one string, Switch's own notice of finished
+  work may stand before it and its note of the date after it; both go with the results as the
+  client's notes. The same wrapper in a tool's result, or quoted inside another reminder, stays
+  data; so do words after a notice that themselves hold `</task-notification>`. The model is never told of a marker, so there is none for a tool's output to copy.
+
+  How the words get there depends on the CLI:
+
+  | CLI | What the gateway does |
+  |---|---|
+  | Claude, newer than Opus 4.7 | Writes a user line to the waiting process, and hands over the results once the CLI says it has read the line. The model gets it as a user message before its next step (CLI 2.1.355). |
+  | Claude, Opus 4.7, Sonnet 4.6, Haiku 4.5 and older | Starts a fresh run from the whole conversation: for these models the CLI writes the words into the tool's result. The same for a model whose version the gateway cannot read. |
+  | Codex | Sends `turn/steer` to the waiting `codex app-server` (codex-cli 0.179.0), then the results. `codex exec` takes no input during a turn. |
+  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the results as data and then the words, in one user message. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
+
+  A Claude run in interactive mode and a Codex run without a private `CODEX_HOME` cannot take words;
+  they too start afresh. The Claude CLI keeps a line that begins with `/` until the turn is over, so
+  such words get "The user's message: " in front. If the turn ends before Claude has taken them, the
+  CLI goes on with them by itself, and that is part of the same answer. If Codex refuses the words, the answer
+  fails and sending the request again starts a fresh run that has them. In the history of later requests
+  the words are a message of the user's.
 - **[Effort](../README.md#effort)**: omit the field for the model's default. Read
   `default_effort`, `efforts` and `thinking` in the model catalog and `x-effort-used` on
   answers. Mapping logs include only the registered model ID and the requested and used levels.
@@ -1459,8 +1496,8 @@ file restores the previous startup behavior, including `--claude-catalog on`.
 
 `--codex <path>` names the Codex executable and `--codex-model <id>` (repeatable) the models it
 serves. Each is listed in `/v1/models` under exactly that id, after the Claude ones, and a
-request for it runs `codex exec - --json` instead of `claude -p`; every other model runs the
-Claude CLI as before. The id is checked like a `--model` name and reaches Codex as `-m <id>`. A
+request for it runs `codex exec - --json`, or with tools `codex app-server`, instead of `claude -p`;
+every other model runs the Claude CLI as before. The id is checked like a `--model` name and reaches Codex as `-m <id>`. A
 `--codex-model` without `--codex`, a `--codex` without a model, and an id that is also a Claude
 model's name are refused at the start. A named key's `--models` restriction covers these ids
 like any other. Everything here was checked with codex-cli 0.170.0 and `gpt-6.2-sol` on Windows
@@ -1782,6 +1819,11 @@ how), and do not offer a Codex model to anyone you would not let try.
   `view_image`, `hooks`, `skill_search`, `tool_suggest`, `browser_use`, `browser_use_external`,
   `computer_use`, `in_app_browser` and `workspace_dependencies`. A unit test
   (`arguments_keep_every_safety_switch`, src/codex.rs) pins every one of them;
+- a request with tools runs `codex app-server` instead, which takes the user's words in the middle of a
+  turn. It gets the same `-c` and `--disable` switches. It has no switch to ignore the user's
+  configuration and rules, so it runs only in a private `CODEX_HOME`, which holds neither; without
+  one the gateway uses `codex exec`. The read-only sandbox and the approval policy are also set for
+  its thread, and every question it asks its client is refused;
 - it gets a model catalog of the gateway's (`-c model_catalog_json="<file in the run's private
   directory>"`) in the place of its own: what `codex debug models` prints, asked anew for each
   run with the run's environment, with `multi_agent_version` taken out of every model and
@@ -2989,12 +3031,16 @@ The Codex CLI has a stand-in of its own, `fake-codex` (`src/bin/fake_codex.rs`),
 `tests/codex.rs` starts the real gateway with it (and with `fake-claude`, so that one test sees
 both CLIs behind one gateway). It writes the JSON lines of `codex exec --json` as codex-cli
 0.170.0 does (whole messages, a notice, a dropped stream, the turn's usage at its end, a failed
-turn), makes Codex's MCP calls (`initialize`, `notifications/initialized`, `tools/list`,
+turn) and the JSON-RPC of `codex app-server` as 0.179.0 does (`thread/start`, `thread/resume`,
+`turn/start`, `turn/steer`), makes Codex's MCP calls (`initialize`, `notifications/initialized`, `tools/list`,
 `tools/call` with `_meta.callId`, the bearer token from the variable its arguments name) one
 after the other or all at once, and saves "generated" images in `$CODEX_HOME/generated_images/<thread>/`.
 It can also write Codex 0.173-style rollouts under `$CODEX_HOME/sessions/` when persistence is
 enabled. The test harness puts `script.json` and the recorded arguments and files in
 `$XDG_DATA_HOME`, outside the private Codex home used by the Images routes.
+
+`tests/mid_turn.rs` sends what the user writes while the model works, as Claude Switch does, on both
+routes and to all three stand-ins, with the imitations that have to stay data.
 
 What of the Codex path was run against the real CLI (codex-cli 0.170.0, `gpt-6.2-sol`, Windows
 11, through a gateway on loopback): a whole answer on the chat route with a system prompt, a

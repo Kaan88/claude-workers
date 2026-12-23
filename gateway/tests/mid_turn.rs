@@ -190,7 +190,20 @@ impl Talk {
 
     fn end(self) {
         model_gateway::admin::Client::new(&self.g.dir.join("state")).unwrap().call(json!({"cmd": "evict"})).unwrap();
-        self.g.assert_no_cli_left();
+        if self.api != Agy {
+            return self.g.assert_no_cli_left();
+        }
+        // One run may have had several processes, all in its one directory.
+        let records = self.records();
+        for record in &records {
+            assert!(wait_gone(record["pid"].as_u64().unwrap() as u32, Duration::from_secs(15)));
+        }
+        let runs: std::collections::HashSet<_> = records.iter().map(|r| r["cwd"].to_string()).collect();
+        let since = Instant::now();
+        while self.g.log().matches("run ended:").count() < runs.len() {
+            assert!(since.elapsed() < Duration::from_secs(15), "a run did not end: {}", self.g.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -419,7 +432,9 @@ fn two_of_the_same_request_give_the_message_once() {
             std::fs::write(talk.g.dir.join("release"), "").unwrap();
             both.map(|one| one.join().unwrap())
         });
-        assert!(answers.contains(&200) && answers.contains(&409), "{api:?} {answers:?}");
+        // The other finds no call waiting, or the session at work.
+        let refused = answers.iter().any(|status| matches!(status, 409 | 429));
+        assert!(answers.contains(&200) && refused, "{api:?} {answers:?}");
         assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "{api:?}");
         talk.end();
     }

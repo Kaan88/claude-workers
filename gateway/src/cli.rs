@@ -352,6 +352,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_newer_models_take_words_in_the_middle_of_a_turn() {
+        for model in ["claude-opus-4-8", "claude-opus-5-6", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-6[1m]"]
+        {
+            assert!(takes_mid_turn_words(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-7[1m]",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-20250514",
+            "claude-3-5-haiku-20241022",
+            "opus",
+            "claude-opus",
+            "",
+        ] {
+            assert!(!takes_mid_turn_words(model), "{model}");
+        }
+    }
+
+    #[test]
     fn arguments_keep_every_safety_flag() {
         let args = arguments(
             "haiku",
