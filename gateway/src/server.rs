@@ -631,12 +631,10 @@ async fn authorized(
             let default_limit = matches!(protocol, Protocol::Anthropic(_)).then_some(20);
             let routing = state.routing();
             // Resolve cursors and page boundaries only within this key's catalog.
-            let visible: Option<Vec<_>> = identity
-                .models
-                .as_ref()
-                .map(|_| routing.models.iter().filter(|id| identity.allows_model(id)).cloned().collect());
-            let models = visible.as_deref().unwrap_or(&routing.models);
-            match openai::catalog_page(models, req.uri().query(), default_limit, Some(&routing)) {
+            let aliases = state.account_names.aliases(&routing, &identity);
+            let models: Vec<_> =
+                routing.models.iter().filter(|id| identity.allows_model(id)).chain(aliases.keys()).cloned().collect();
+            match openai::catalog_page(&models, req.uri().query(), default_limit, Some((&routing, &aliases))) {
                 Ok(page) => http::json(200, page),
                 Err(refusal) => refuse(protocol, refusal),
             }
@@ -646,11 +644,11 @@ async fn authorized(
             let raw = req.uri().path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
             let id = openai::percent_decode(raw).unwrap_or_default();
             let routing = state.routing();
-            match routing.models.iter().find(|m| **m == id) {
-                Some(model) if identity.allows_model(model) => {
-                    http::json(200, openai::catalog_model(model, Some(&routing)))
-                }
-                _ => refuse(protocol, Refusal::NotFound),
+            let aliases = state.account_names.aliases(&routing, &identity);
+            if aliases.contains_key(&id) || (routing.models.contains(&id) && identity.allows_model(&id)) {
+                http::json(200, openai::catalog_model(&id, Some((&routing, &aliases))))
+            } else {
+                refuse(protocol, Refusal::NotFound)
             }
         }
         (Route::CountTokens, &Method::POST) => count_tokens(state, req, &identity, protocol).await,
@@ -789,8 +787,13 @@ async fn count_tokens(
         Ok(body) => body,
         Err(refusal) => return refuse(protocol, refusal),
     };
-    match anthropic::parse_request(&body.bytes, &limits, &state.routing().models) {
-        Ok(chat) if !identity.allows_model(&chat.model) => refuse(protocol, Refusal::KeyModel),
+    let routing = state.routing();
+    let aliases = state.account_names.aliases(&routing, identity);
+    let models = with_aliases(&routing.models, &aliases);
+    match anthropic::parse_request(&body.bytes, &limits, &models) {
+        Ok(chat) if !aliases.contains_key(&chat.model) && !identity.allows_model(&chat.model) => {
+            refuse(protocol, Refusal::KeyModel)
+        }
         Ok(chat) => {
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
@@ -799,6 +802,16 @@ async fn count_tokens(
         }
         Err(refusal) => refuse(protocol, refusal.on_route("messages")),
     }
+}
+
+fn with_aliases<'a>(
+    models: &'a [String],
+    aliases: &crate::account_names::Aliases<'_>,
+) -> std::borrow::Cow<'a, [String]> {
+    if aliases.is_empty() {
+        return std::borrow::Cow::Borrowed(models);
+    }
+    std::borrow::Cow::Owned(models.iter().chain(aliases.keys()).cloned().collect())
 }
 
 /// The model of a request that was refused before its model was known, in the usage history.
@@ -925,7 +938,8 @@ async fn answer(
         _ => return Err(Refusal::InvalidSession),
     };
     let mut requested = req.headers().get_all("model-gateway-account").iter();
-    let account = match (requested.next(), requested.next()) {
+    let explicit = req.headers().contains_key("model-gateway-account");
+    let mut account = match (requested.next(), requested.next()) {
         (None, None) => None,
         (Some(v), None) if v == "default" => None,
         (Some(v), None) => Some(
@@ -942,6 +956,8 @@ async fn answer(
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
     let mut image_reply = None;
+    let routing = state.routing();
+    let aliases = state.account_names.aliases(&routing, identity);
     let mut chat = if let Route::Images(operation) = route {
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
@@ -960,8 +976,7 @@ async fn answer(
         chat
     } else {
         let bytes = &body.bytes;
-        let routing = state.routing();
-        let models = &routing.models;
+        let models = &*with_aliases(&routing.models, &aliases);
         let parsed = match route {
             Route::Messages => anthropic::parse_request(bytes, &limits, models),
             Route::Complete => anthropic::parse_completion(bytes, &limits, models),
@@ -980,10 +995,17 @@ async fn answer(
         meter.model = chat.model.clone();
         meter.shape = Some(shape);
     }
+    let client_model = chat.model.clone();
+    if let Some(&(base, selected)) = aliases.get(&chat.model) {
+        if explicit && account.map(|a| &a.name) != Some(&selected.name) {
+            return Err(Refusal::KeyAccount);
+        }
+        account = Some(selected);
+        chat.model = base.to_owned();
+    }
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
-    let routing = state.routing();
     let backend = run::Backend::of(&routing, &chat.model);
     if account.is_some() && backend != run::Backend::Claude {
         return Err(Refusal::KeyAccount);
@@ -1114,7 +1136,7 @@ async fn answer(
     let json = chat.format.is_some();
     // The answer's id, as the route's own service writes one.
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
-    let model = chat.model.clone();
+    let model = client_model;
     let writer = match route {
         Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
         Route::Complete => {

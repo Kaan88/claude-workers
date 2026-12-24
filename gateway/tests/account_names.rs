@@ -1,0 +1,110 @@
+mod support;
+use model_gateway::{
+    keys::{KeyFile, KeyOptions},
+    panel,
+};
+use serde_json::json;
+use support::*;
+
+#[test]
+fn model_names_select_only_the_authorized_profile_and_survive_restart() {
+    let dir = unique_dir();
+    let state = dir.join("state");
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (allowed, record) =
+        keys.generate("phone", KeyOptions { models: Some(vec!["haiku".into()]), ..Default::default() }).unwrap();
+    let (other, _) = keys.generate("other", Default::default()).unwrap();
+    keys.save(&path).unwrap();
+    std::fs::write(
+        dir.join("script.json"),
+        json!({"scenarios":[
+            {"when":"which","steps":[{"text":"work profile"}]},
+            {"when":"lookup","steps":[{"tools":[{"name":"search_mail","input":{}}]},{"text":"ok"}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let spec = format!("work:{}={}", record.id, dir.display());
+    let second = unique_dir();
+    let other_spec = format!("other:{}={}", record.id, second.display());
+    let start = || {
+        Gateway::start(
+            json!({"scenarios":[]}),
+            &[
+                "--keys",
+                path.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--claude-account",
+                &spec,
+                "--claude-account",
+                &other_spec,
+            ],
+            None,
+        )
+    };
+    let g = start();
+    let key = Some(allowed.expose());
+    let panel = panel::Gateway::local(state.clone(), None);
+    let apply = |value: &str| {
+        let set = |plan| panel.set_limit_planned("claude-names:work", value, false, plan);
+        let ask = set(None).unwrap_err();
+        set(Some(ask.plan.as_deref().unwrap())).unwrap();
+    };
+    assert_eq!(g.request("GET", "/v1/models/cc-haiku", key, None).status, 404);
+    for bad in ["{model}", "cc-", "../{model}", "{model}-{model}"] {
+        assert!(panel.set_limit_planned("claude-names:work", bad, false, None).unwrap_err().plan.is_none());
+    }
+    apply("cc-{model}");
+    let duplicate = |plan| panel.set_limit_planned("claude-names:other", "cc-{model}", false, plan);
+    let question = duplicate(None).unwrap_err();
+    let conflict = duplicate(Some(question.plan.as_deref().unwrap())).unwrap_err();
+    assert!(conflict.message.contains("already uses"), "{}", conflict.message);
+    let page = g.request("GET", "/v1/models?limit=1&after_id=haiku", key, None).json();
+    assert_eq!(page["first_id"], "cc-haiku");
+    assert_eq!(page["has_more"], false);
+    let alias = g.request("GET", "/v1/models/cc-haiku", key, None).json();
+    let base = g.request("GET", "/v1/models/haiku", key, None).json();
+    for field in ["efforts", "default_effort", "gateway_provider", "capabilities"] {
+        assert_eq!(alias[field], base[field]);
+    }
+    assert_eq!(g.request("GET", "/v1/models/cc-opus", key, None).status, 404);
+    assert_eq!(g.request("GET", "/v1/models/cc-haiku", Some(other.expose()), None).status, 404);
+    let body = json!({"model":"cc-haiku","messages":[user("which")],"max_tokens":100});
+    assert_ne!(g.chat(Some(other.expose()), &body).status, 200);
+    let conflict = request_with(
+        g.addr,
+        "POST",
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {}\r\nmodel-gateway-account: default\r\n", allowed.expose()),
+        Some(&body.to_string()),
+    );
+    assert_eq!(conflict.status, 403);
+    assert_eq!(g.request("POST", "/v1/messages/count_tokens", key, Some(&body.to_string())).status, 200);
+    let r = g.chat(key, &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.head.to_ascii_lowercase().contains("model-gateway-account: work"));
+    assert_eq!(r.json()["model"], "cc-haiku");
+    assert_eq!(r.json()["choices"][0]["message"]["content"], "work profile");
+    let first = vec![user("lookup")];
+    let called = g.chat(key, &json!({"model":"cc-haiku","messages":first,"tools":tools()}));
+    let calls = calls_of_whole(&called.json());
+    assert_eq!(calls.len(), 1);
+    let mut follow = follow_up(&first, &calls, &[(0, "found")], false);
+    follow["model"] = json!("haiku");
+    assert_eq!(g.chat(key, &follow).status, 409);
+    follow["model"] = json!("cc-haiku");
+    assert_eq!(g.chat(key, &follow).status, 200);
+    assert!(g.records().is_empty());
+    apply("{model}-second");
+    assert_eq!(g.request("GET", "/v1/models/cc-haiku", key, None).status, 404);
+    drop(g);
+    let g = start();
+    assert_eq!(g.request("GET", "/v1/models/haiku-second", key, None).status, 200);
+    apply("off");
+    assert_eq!(g.request("GET", "/v1/models/haiku-second", key, None).status, 404);
+    drop(g);
+    std::fs::remove_dir_all(second).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

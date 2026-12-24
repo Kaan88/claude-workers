@@ -28,6 +28,8 @@ pub enum Kind {
     Switch,
     /// One of a few words.
     Choice,
+    /// A Claude account model naming pattern.
+    Pattern,
 }
 
 /// One limit.

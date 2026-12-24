@@ -701,10 +701,25 @@ account. Never place tokens in this option.
 
 `GET /v1/accounts` returns `{"accounts":["default","work"]}` for an allowed key.
 Use `model-gateway-account: work` on every request, including tool results.
-Missing or `default` uses the existing service login. A selected profile replaces
+For ordinary model names, a missing header or `default` uses the existing service login. A selected profile replaces
 the default Claude credentials for that child only; other providers reject named
 Claude profiles. The response header identifies the selected account, including
 when the CLI reaches a 429. Selection and failover are client decisions.
+
+#### Select a Claude account by model name
+
+In Desktop or the WebUI, open **Limits** and find `claude-names:work` (replace `work`
+with the account name). Enter `cc-{model}` for `cc-opus`, or `{model}-second` for
+`opus-second`. Click **Apply** and refresh your client's model list. The pattern
+applies to existing Claude IDs only: `cc-fable` is offered only if `fable` is a
+Claude route. Use `off` (the default) to remove the extra names. Changes save
+immediately in `claude-model-names.json` in the gateway state directory, independently
+of the limits save checkbox. No restart or client code change is needed.
+
+Only keys allowed to use both the profile and the underlying model see or can use
+its extra names. Existing model names keep their meaning. Use the selected name
+on every turn and tool result; omit the account header or send the matching name.
+A conflicting header is refused. Finish active conversations before renaming.
 
 ### Cache reuse for independent Claude requests
 

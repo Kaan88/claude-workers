@@ -17,6 +17,7 @@ use crate::usage::{History, Stats};
 
 pub struct State {
     pub config: Config,
+    pub(crate) account_names: crate::account_names::Names,
     pub(crate) discovery: crate::discovery::Catalog,
     /// The address the client-facing listener actually has.
     pub public_addr: SocketAddr,
@@ -103,6 +104,7 @@ impl State {
             limits: RwLock::new(Arc::new(limits)),
             limits_change: Mutex::new(()),
             draining: AtomicBool::new(false),
+            account_names: crate::account_names::Names::load(&config),
             discovery: crate::discovery::Catalog::new(&config),
             config,
         }

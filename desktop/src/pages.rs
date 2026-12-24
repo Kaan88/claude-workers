@@ -1054,7 +1054,8 @@ impl App {
         let control_x = x + w - 330.0;
         for (i, l) in view.limits.iter().enumerate() {
             let claude = l.name == "claude-mode";
-            let row_h = if claude {
+            let expanded = claude || l.kind == LimitKind::Pattern;
+            let row_h = if expanded {
                 76.0 + p.paragraph_height(Face::Ui, 12.0, w - 32.0, &l.help)
             } else {
                 64.0
@@ -1070,7 +1071,7 @@ impl App {
                 y + 20.0,
                 label,
                 pal.text,
-                if claude { w - 32.0 } else { left_w },
+                if expanded { w - 32.0 } else { left_w },
             );
             let mut chip_x = x + 16.0 + p.measure(Face::Mono, 13.0, label) + 10.0;
             if l.live {
@@ -1081,7 +1082,7 @@ impl App {
             if l.on_command_line {
                 ui.chip(p, chip_x, y + 20.0, "on the command line", Level::Warn);
             }
-            if claude {
+            if expanded {
                 ui::para(p, x + 16.0, y + 68.0, w - 32.0, &l.help, 12.0, pal.muted);
             } else {
                 p.text(
@@ -1102,7 +1103,7 @@ impl App {
                 LimitKind::Number if !l.unit.is_empty() => format!("{} {}", l.value, l.unit),
                 _ => l.value.clone(),
             };
-            let cy = if claude { y + 47.0 } else { y + row_h / 2.0 };
+            let cy = if expanded { y + 47.0 } else { y + row_h / 2.0 };
             p.text_right(Face::Semibold, 13.0, control_x - 20.0, cy, &now, pal.text);
             if !l.live {
                 p.text(
@@ -1119,7 +1120,7 @@ impl App {
             }
             let picked = self.limit_value(&l.name).unwrap_or_default();
             match l.kind {
-                LimitKind::Number | LimitKind::Seconds => {
+                LimitKind::Pattern | LimitKind::Number | LimitKind::Seconds => {
                     let id = FieldId::Limit(i as u8);
                     self.paint_field(
                         ui,
