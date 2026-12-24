@@ -847,6 +847,16 @@ mod tests {
         assert!(parse_bridge_version(BUNDLED_BRIDGE_VERSION).is_some());
     }
 
+    /// Stands in for a bridge that reports no version. The status starts it, and Windows shows a
+    /// message box ("Unsupported 16-Bit Application") for a file that is no program, so there it
+    /// is a copy of a real one that rejects `--version`.
+    fn write_program_without_version(path: &Path) {
+        #[cfg(windows)]
+        fs::copy(PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32").join("where.exe"), path).unwrap();
+        #[cfg(not(windows))]
+        fs::write(path, b"stub").unwrap();
+    }
+
     #[test]
     fn bridge_status_and_auth_helper_discover_rust_bridge_without_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -859,8 +869,8 @@ mod tests {
 
         let bundled_exe = bundled_dir.join(BRIDGE_BIN);
         let reg_exe = reg_dir.join(BRIDGE_BIN);
-        fs::write(&bundled_exe, b"stub").unwrap();
-        fs::write(&reg_exe, b"stub").unwrap();
+        write_program_without_version(&bundled_exe);
+        write_program_without_version(&reg_exe);
 
         let paths = LocalPaths::for_home(&home, &home);
 
@@ -880,6 +890,7 @@ mod tests {
         assert!(!legacy_status.claude_code);
         assert!(!legacy_status.claude_desktop);
         assert_eq!(legacy_status.dir, bundled_dir);
+        assert_eq!(legacy_status.version, None);
         assert_eq!(legacy_status.bundled_version.as_deref(), Some(BUNDLED_BRIDGE_VERSION));
 
         // Registered Rust bridge takes precedence over bundled copy.
