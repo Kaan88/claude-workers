@@ -167,7 +167,9 @@ fn a_model_without_an_answer_does_not_cost_the_others_their_windows() {
 /// that all are asked for again.
 #[test]
 fn windows_are_remembered_across_restarts() {
-    let state = unique_dir();
+    let dir = unique_dir();
+    // Made by the gateway, which takes no directory that others can read.
+    let state = dir.join("state");
     let file = state.join("model-windows.json");
     let args = ["--claude-catalog", "on", "--state-dir", state.to_str().unwrap()];
     let sonnet = |g: &Gateway| {
@@ -186,7 +188,7 @@ fn windows_are_remembered_across_restarts() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(saved["sonnet"], json!({"context":200000,"output":64000}));
     drop(again);
-    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
