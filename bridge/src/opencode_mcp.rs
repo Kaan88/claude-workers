@@ -1,4 +1,4 @@
-//! OpenCode hosts the bridge: expose only external runners, using one view
+//! OpenCode hosts the bridge: namespace explicitly configured workers, using one view
 //! for discovery, dispatch and session lookup. Never rewrite workers.json.
 use crate::config::WorkerSettings;
 use std::{collections::HashSet, fs, path::PathBuf};
@@ -34,7 +34,7 @@ impl Host {
         let mut preferred = None;
         set.workers.retain_mut(|worker| {
             let prefix = match worker.runs {
-                WorkerRuns::OpenCode => return false,
+                WorkerRuns::OpenCode => "oc-",
                 WorkerRuns::Claude => "cc-",
                 WorkerRuns::Codex => "codex-",
                 WorkerRuns::Antigravity => "agy-",
@@ -84,7 +84,10 @@ mod tests {
             }
         }));
         let filtered = Host { default: None }.filter(original.clone(), &[]);
-        assert_eq!(filtered.names(), ["cc-fast", "codex-review", "agy-gem"]);
+        assert_eq!(
+            filtered.names(),
+            ["oc-native", "cc-fast", "codex-review", "agy-gem"]
+        );
         assert_eq!(filtered.def, "codex-review");
         assert_eq!(filtered.quota_reserve, 17.0);
         let review = filtered.get("codex-review").unwrap();
