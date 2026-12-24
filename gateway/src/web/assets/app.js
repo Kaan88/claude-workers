@@ -773,7 +773,9 @@
       const rows = v.limits.map((l) => {
         let input = null;
         if (l.live) {
-          if (l.kind === "switch" || l.kind === "choice") {
+          if (l.kind === "pattern") {
+            input = h("input", { type: "text", maxlength: 32, placeholder: "cc-{model}", value: l.value, "aria-label": l.name });
+          } else if (l.kind === "switch" || l.kind === "choice") {
             input = h("select", { "aria-label": l.name }, l.options.map((o) => h("option", { value: o, selected: o === l.value }, o)));
           } else {
             input = h("input", { type: "number", min: l.min, max: l.max, value: l.value, "aria-label": l.name, class: "narrow" });
@@ -792,7 +794,7 @@
       fill(this.box, table([{ label: "Limit" }, { label: "Now", num: true }, { label: "" }, { label: "New value" }], rows, "No limits reported."));
     },
     async apply(button, name, value) {
-      const done = await doing(button, () => act("/api/limits", { name, value: String(value).trim(), save: this.save.checked }, { title: "Change the limit?", yes: "Change it" }));
+      const done = await doing(button, () => act("/api/limits", { name, value: String(value).trim(), save: this.save.checked }, { title: name.startsWith("claude-names:") ? "Save Claude model names?" : "Change the limit?", yes: "Change it" }));
       if (done) notify(done.note, "good");
       this.load();
       refreshStatus();

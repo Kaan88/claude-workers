@@ -940,6 +940,31 @@ impl Gateway {
     /// or there is no file).
     pub fn set_limit_planned(&self, name: &str, value: &str, save: bool, plan: Option<&str>) -> Result<LimitChange> {
         let value = value.trim();
+        if let Some(account) = name.strip_prefix(crate::account_names::PREFIX) {
+            crate::account_names::validate(value).map_err(Error::invalid)?;
+            let mut old = String::new();
+            decide(Go::plan(plan), || {
+                old = self
+                    .limits()?
+                    .limits
+                    .into_iter()
+                    .find(|l| l.name == name)
+                    .ok_or_else(|| Error::invalid("Unknown Claude account"))?
+                    .value;
+                Ok(Asked {
+                    question: format!("Change Claude model names for {account} from {old} to {value}? This saves immediately. Clients using the previous names must refresh their models."),
+                    state: format!("{name}|{old}|{value}"),
+                    warnings: vec![],
+                })
+            })?;
+            self.call(json!({"cmd":"account_names","account":account,"old":old,"value":value}))?;
+            return Ok(LimitChange {
+                name: name.into(),
+                value: value.into(),
+                saved_to: None,
+                note: format!("Saved model names for {account}. Refresh your client's models."),
+            });
+        }
         crate::limits::check(name, value).map_err(Error::invalid)?;
         decide(Go::plan(plan), || {
             let view = self.limits()?;
@@ -1007,7 +1032,8 @@ impl Gateway {
             let Some(file) = &view.config_file else {
                 return Err(Error::invalid(crate::admin::NO_CONFIG_FILE));
             };
-            let live: Vec<&LimitInfo> = view.limits.iter().filter(|l| l.live).collect();
+            let live: Vec<&LimitInfo> =
+                view.limits.iter().filter(|l| l.live && l.kind != crate::limits::Kind::Pattern).collect();
             let question = format!(
                 "Save the gateway's {} live limits as they are now to {file}? Every other line of the file is kept; \
                  when the gateway starts again it reads them from there.",
@@ -1336,7 +1362,7 @@ fn info_of(spec: &crate::limits::Spec, value: String, live: bool, on_command_lin
 /// The limits the gateway's `limits` answer holds: the gateway's values and which are live, with
 /// this panel's account of what each one is.
 fn limits_of(v: &Value) -> LimitsView {
-    let limits = v["limits"]
+    let mut limits: Vec<_> = v["limits"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1350,6 +1376,22 @@ fn limits_of(v: &Value) -> LimitsView {
             ))
         })
         .collect();
+    if let Some(accounts) = v["account_names"].as_object() {
+        for (name, value) in accounts {
+            limits.push(LimitInfo {
+                name: format!("{}{name}", crate::account_names::PREFIX),
+                value: value.as_str().unwrap_or("off").to_owned(),
+                live: true,
+                kind: crate::limits::Kind::Pattern,
+                unit: String::new(),
+                min: 0,
+                max: 32,
+                options: vec![],
+                help: crate::account_names::HELP.into(),
+                on_command_line: false,
+            });
+        }
+    }
     LimitsView { limits, config_file: v["config_file"].as_str().map(str::to_string), note: None }
 }
 
