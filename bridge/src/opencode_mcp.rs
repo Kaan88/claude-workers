@@ -84,7 +84,10 @@ mod tests {
             }
         }));
         let filtered = Host { default: None }.filter(original.clone(), &[]);
-        assert_eq!(filtered.names(), ["oc-native", "cc-fast", "codex-review", "agy-gem"]);
+        assert_eq!(
+            filtered.names(),
+            ["oc-native", "cc-fast", "codex-review", "agy-gem"]
+        );
         assert_eq!(filtered.def, "codex-review");
         assert_eq!(filtered.quota_reserve, 17.0);
         let review = filtered.get("codex-review").unwrap();

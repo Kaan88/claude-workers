@@ -145,7 +145,10 @@ fn opencode_mcp_filters_discovery_and_dispatch_and_reloads_host_names() {
         run["inputSchema"]["properties"]["worker"].clone()
     };
     let worker = schema(&mut client);
-    assert_eq!(worker["enum"], json!(["oc-native", "codex-review", "cc-fast"]));
+    assert_eq!(
+        worker["enum"],
+        json!(["oc-native", "codex-review", "cc-fast"])
+    );
     assert!(worker["description"]
         .as_str()
         .unwrap()
@@ -157,6 +160,8 @@ fn opencode_mcp_filters_discovery_and_dispatch_and_reloads_host_names() {
     let host = dir.join("opencode.jsonc");
     fs::write(&host, r#"{"agents":{"native":{}}}"#).unwrap();
     assert_eq!(schema(&mut client), worker);
+    // A change is seen by the file's time, in milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(&host, "// clash\n{\"agents\":{\"codex-review\":{}}}").unwrap();
     assert_eq!(schema(&mut client)["enum"], json!([]));
     fs::remove_file(host).unwrap();
