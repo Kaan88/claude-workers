@@ -45,6 +45,8 @@ fn script() -> Value {
         {"when": "wait here", "steps": [{"tools": [call("Paris")]}, {"wait_for_release": true}, {"text": "over"}]},
         {"when": "two calls", "steps": [{"tools": [call("Paris"), call("Oslo")], "together": true}, {"words": true}]},
         {"when": "late", "late_words": true, "steps": [{"tools": [call("Paris")]}, {"text": "first."}]},
+        {"when": "silent", "no_ack": true, "steps": [{"tools": [call("Paris")]}, {"text": "never"}]},
+        {"when": "one by one", "steps": [{"tools": [call("Paris"), call("Oslo")]}, {"text": "never"}]},
         {"when": "refuses", "no_steer": true, "steps": [{"tools": [call("Paris")]}, {"text": "never"}]},
         {"when": "start", "steps": [{"text": "Looking. "}, {"tools": [call("Paris")]}, {"words": true},
             {"tools": [call("Rome")]}, {"text": "all done"}]},
@@ -58,6 +60,7 @@ struct Talk {
     messages: Vec<Value>,
     answer: Value,
     model: Option<&'static str>,
+    stop: Option<&'static str>,
 }
 
 impl Talk {
@@ -73,7 +76,8 @@ impl Talk {
             _ => vec![],
         };
         let g = Gateway::start(script, &args, Some(KEY));
-        let mut talk = Talk { api, g, session, messages: vec![user(text)], answer: Value::Null, model: None };
+        let mut talk =
+            Talk { api, g, session, messages: vec![user(text)], answer: Value::Null, model: None, stop: None };
         talk.send();
         assert!(!talk.calls().is_empty(), "{api:?}: {}", talk.answer);
         talk
@@ -91,11 +95,24 @@ impl Talk {
         } else {
             json!({"type": "function", "function": {"name": "lookup", "parameters": schema}})
         };
-        json!({"model": model, "tools": [tool], "messages": self.messages, "max_tokens": 9000})
+        let mut body = json!({"model": model, "tools": [tool], "messages": self.messages, "max_tokens": 9000});
+        if let Some(stop) = self.stop {
+            body[if self.api == Messages { "stop_sequences" } else { "stop" }] = json!([stop]);
+        }
+        body
     }
 
     fn post(&self) -> Resp {
         request_with(self.g.addr, "POST", self.path(), &self.headers(), Some(&self.body().to_string()))
+    }
+
+    /// The request, whose answer nobody has read yet.
+    fn post_and_leave_open(&self) -> std::net::TcpStream {
+        let body = self.body().to_string();
+        let mut stream = std::net::TcpStream::connect(self.g.addr).unwrap();
+        let head = format!("POST {} HTTP/1.1\r\nHost: x\r\n{}", self.path(), self.headers());
+        write!(stream, "{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stream
     }
 
     fn path(&self) -> &'static str {
@@ -239,17 +256,32 @@ fn one_message_reaches_the_waiting_run_as_the_users() {
 
 #[test]
 fn an_antigravity_run_goes_on_in_its_own_conversation() {
-    let mut talk = Talk::begin(Agy, true, "start");
+    let mut counted = script();
+    counted["count_beside"] = json!(true);
+    let mut talk = Talk::with(Agy, false, "start", counted);
     talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
     talk.send();
     let records = talk.records();
     let second = records.iter().find(|r| r["prompt"].as_str().unwrap().contains(WISH)).unwrap();
     let first = records.iter().find(|r| r["prompt"] == "start").unwrap();
     assert_eq!(first["conversation"], second["conversation"]);
-    assert_eq!((&first["cwd"], &first["mcp_secret"]), (&second["cwd"], &second["mcp_secret"]));
+    assert_eq!(first["cwd"], second["cwd"]);
+    // What the old process still had on its way opens nothing any more.
+    assert_ne!(first["mcp_secret"], second["mcp_secret"]);
+    assert_eq!((&first["beside"], &second["beside"]), (&json!(false), &json!(false)), "never two at once");
+    let db = std::path::PathBuf::from(first["db"].as_str().unwrap());
+    let beside = |suffix: &str| db.with_extension(format!("db{suffix}")).exists();
+    assert!(beside("") && beside("-wal") && beside("-shm"));
     let args: Vec<_> = second["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
     assert!(args.windows(2).any(|w| w[0] == "--conversation" && w[1] == first["conversation"]), "{args:?}");
-    assert!(wait_gone(first["pid"].as_u64().unwrap() as u32, Duration::from_secs(5)), "never two at once");
+    // The process that goes on leaves nothing behind when it is done.
+    talk.answer_calls(&["Rome: 25"], &[]);
+    assert!(talk.send().contains("all done"));
+    let since = Instant::now();
+    while ["", "-wal", "-shm"].iter().any(|suffix| beside(suffix)) {
+        assert!(since.elapsed() < Duration::from_secs(20), "the conversation is still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // A conversation that is not there any more: the whole of it starts a new one.
     let mut script = script();
     script["scenarios"][0]["missing"] = json!(true);
@@ -259,6 +291,118 @@ fn an_antigravity_run_goes_on_in_its_own_conversation() {
     let prompts: Vec<_> = talk.records().iter().map(|r| r["prompt"].as_str().unwrap().to_owned()).collect();
     let whole = prompts.iter().find(|p| p.starts_with("Earlier in this conversation")).expect("the whole conversation");
     assert!(whole.contains("Paris: 20") && whole.ends_with(&format!("The user now says:\n{WISH}")), "{whole}");
+}
+
+/// AGY makes the calls of a step one by one. It is ended with the first one's result, and its model
+/// asks again for the others.
+#[test]
+fn an_antigravity_step_that_was_not_over_is_told_as_that() {
+    let mut talk = Talk::begin(Agy, true, "one by one");
+    assert_eq!(talk.calls().len(), 1);
+    talk.answer_calls(&["20"], &[wrap(WISH)]);
+    talk.send();
+    let prompts: Vec<_> = talk.records().iter().map(|r| r["prompt"].as_str().unwrap().to_owned()).collect();
+    let next = prompts.iter().find(|p| p.contains(WISH)).unwrap();
+    // The result alone does not say what it answers.
+    let (call, rest) = next.split_once(r#"{"city":"Paris"}"#).expect("the call's arguments");
+    assert!(call.contains("<tool_call name=\"lookup\"") && rest.contains("\n20\n</tool_result"), "{next}");
+    assert!(rest.contains("they were not made. Ask for them again") && !next.contains("Oslo"), "{next}");
+    talk.end();
+}
+
+/// Neither the short way nor the whole conversation is open: the calls go on waiting.
+#[test]
+fn a_message_too_long_for_antigravity_ends_nothing() {
+    let mut talk = Talk::begin(Agy, true, "start");
+    let before = talk.messages.clone();
+    talk.answer_calls(&["Paris: 20"], &[wrap(&"a long message ".repeat(12_700))]);
+    let refused = talk.post();
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.body.contains("too long"), "{}", refused.body);
+    talk.messages = before;
+    talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+    talk.send();
+    assert_eq!(talk.heard(), (vec![WISH.to_owned()], 2), "{}", talk.g.log());
+    assert_eq!(talk.records()[0]["conversation"], talk.records()[1]["conversation"]);
+    talk.end();
+}
+
+/// The CLI never says that it has the words: the results are not given without them.
+#[test]
+fn words_that_are_not_taken_fail_the_answer_and_are_not_lost() {
+    std::thread::scope(|scope| {
+        for api in [Chat, Messages, Codex] {
+            scope.spawn(move || {
+                let mut talk = Talk::begin(api, true, "silent");
+                talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+                assert_eq!(talk.post().status, 502, "{api:?}: {}", talk.g.log());
+                assert!(!talk.results().contains("Paris: 20"), "{api:?}");
+                talk.send();
+                let records = talk.records();
+                assert_eq!(records.len(), 2, "{api:?}");
+                let asked = records.iter().filter(|r| r["prompt"].as_str().unwrap().contains(WISH)).count();
+                assert_eq!(asked, 1, "{api:?}");
+                talk.end();
+            });
+        }
+    });
+}
+
+/// The client goes away before the CLI has said that it has the words, and asks again.
+#[test]
+fn a_disconnect_before_the_words_are_taken_loses_and_repeats_nothing() {
+    for api in [Chat, Messages, Codex] {
+        let mut talk = Talk::begin(api, true, "silent");
+        talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+        let first = talk.records()[0]["pid"].as_u64().unwrap() as u32;
+        let stream = talk.post_and_leave_open();
+        std::thread::sleep(Duration::from_millis(500));
+        drop(stream);
+        assert!(wait_gone(first, Duration::from_secs(8)), "{api:?}");
+        talk.send();
+        let records = talk.records();
+        let said = |r: &&Value| r["prompt"].as_str().unwrap().ends_with(&format!("The user now says:\n{WISH}"));
+        assert_eq!((records.len(), records.iter().filter(said).count()), (2, 1), "{api:?}");
+        talk.end();
+    }
+}
+
+/// A session with a picture cannot be kept by Codex: its next message starts a process of its own.
+#[test]
+fn a_codex_session_with_a_picture_takes_the_next_message() {
+    let mut talk = Talk::begin(Codex, true, "start");
+    let picture = json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG}")}});
+    talk.messages = vec![json!({"role": "user", "content": [{"type": "text", "text": "start again"}, picture]})];
+    talk.send();
+    for result in ["Paris: 20", "Rome: 25"] {
+        talk.answer_calls(&[result], &[]);
+        talk.send();
+    }
+    assert!(talk.answer.to_string().contains("all done"));
+    let before = talk.records().len();
+    talk.messages.push(user("and now?"));
+    let since = Instant::now();
+    talk.send();
+    assert!(since.elapsed() < Duration::from_secs(15));
+    assert_eq!(talk.records().len(), before + 1);
+    talk.end();
+}
+
+/// Texts that cannot be told apart start a new turn as they are, and go into no tool's result.
+#[test]
+fn what_may_hold_the_users_words_is_never_a_tools_result() {
+    for api in [Chat, Codex, Agy] {
+        for text in [
+            format!("{}\n<system-reminder>\na page\n</system-reminder>", wrap(WISH)),
+            format!("{NOTICE}\n{}", wrap("Why does it say </task-notification>?")),
+        ] {
+            let mut talk = Talk::begin(api, true, "start");
+            talk.answer_calls(&["Paris: 20"], std::slice::from_ref(&text));
+            talk.send();
+            assert_eq!(talk.heard(), (vec![text], 2), "{api:?}");
+            talk.end();
+        }
+    }
 }
 
 #[test]
@@ -413,10 +557,7 @@ fn a_retry_gives_the_message_once() {
             talk.end();
             continue;
         }
-        let body = talk.body().to_string();
-        let mut stream = std::net::TcpStream::connect(talk.g.addr).unwrap();
-        let head = format!("POST {} HTTP/1.1\r\nHost: x\r\n{}", talk.path(), talk.headers());
-        write!(stream, "{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let stream = talk.post_and_leave_open();
         let since = Instant::now();
         while talk.heard().0.is_empty() {
             assert!(since.elapsed() < Duration::from_secs(20), "{api:?}: {}", talk.g.log());
@@ -442,8 +583,8 @@ fn a_retry_gives_the_message_once() {
 /// once.
 #[test]
 fn two_of_the_same_request_give_the_message_once() {
-    for api in [Chat, Messages, Codex] {
-        let mut talk = Talk::begin(api, true, "wait here");
+    for (api, session) in [Chat, Messages, Codex].into_iter().flat_map(|api| [(api, true), (api, false)]) {
+        let mut talk = Talk::begin(api, session, "wait here");
         talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
         let answers = std::thread::scope(|scope| {
             let both = [scope.spawn(|| talk.post().status), scope.spawn(|| talk.post().status)];
@@ -454,7 +595,7 @@ fn two_of_the_same_request_give_the_message_once() {
         // The other finds no call waiting, or the session at work.
         let refused = answers.iter().any(|status| matches!(status, 409 | 429));
         assert!(answers.contains(&200) && refused, "{api:?} {answers:?}");
-        assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "{api:?}");
+        assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "{api:?} {session}");
         talk.end();
     }
 }
@@ -463,12 +604,15 @@ fn two_of_the_same_request_give_the_message_once() {
 fn a_change_of_model_or_a_summary_keeps_the_message_the_users() {
     for api in [Chat, Messages] {
         let mut talk = Talk::begin(api, true, "start");
-        talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+        talk.answer_calls(&["Paris: 20"], &[NOTICE.into(), wrap(WISH), NOTE.into()]);
         talk.model = Some("sonnet");
         talk.send();
         let prompts: Vec<_> = talk.records().iter().map(|r| r["prompt"].as_str().unwrap().to_owned()).collect();
         assert_eq!(prompts.len(), 2, "{api:?}");
-        assert!(prompts.iter().any(|p| p.ends_with(&format!("The user now says:\n{WISH}"))), "{prompts:?}");
+        // The client's notes are fenced apart: only the words are the user's.
+        let fresh = prompts.iter().find(|p| p.ends_with(&format!("The user now says:\n{WISH}"))).expect("the words");
+        assert_eq!(fresh.matches("<client_note ").count(), 2, "{fresh}");
+        assert!(fresh.contains(NOTICE) && fresh.contains(NOTE));
     }
     for api in ALL {
         let mut talk = Talk::begin(api, true, "start");
@@ -504,14 +648,27 @@ fn an_older_claude_model_gets_the_words_in_a_fresh_run() {
         assert!(talk.g.log().contains("run restart: new user turn after tool results"));
         talk.end();
     }
+    let mut script = script();
+    script["model"] = json!("claude-opus-4-8");
+    let mut talk = Talk::with(Messages, true, "start", script);
+    talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+    talk.send();
+    assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "the first that takes them");
+    talk.end();
 }
 
 #[test]
 fn a_message_the_cli_kept_for_later_belongs_to_the_same_answer() {
     let mut talk = Talk::begin(Chat, true, "late");
     talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
-    let answer = talk.send();
-    assert_eq!(talk.answer["content"], format!("first.\n\nlater {WISH}"), "{answer}");
+    // The gap between the two is the gateway's own.
+    talk.stop = Some("\n\n");
+    let reply = talk.post().json();
+    let answer = &reply["choices"][0]["message"]["content"];
+    assert_eq!(*answer, format!("first.\n\nlater {WISH}"), "{reply}");
+    // Both of the CLI's turns: 9 and 6.
+    assert_eq!(reply["usage"]["completion_tokens"], 15, "{reply}");
+    talk.messages.push(json!({"role": "assistant", "content": answer}));
     talk.messages.push(user("and now?"));
     talk.send();
     assert_eq!(talk.records().len(), 1, "{}", talk.g.log());
@@ -559,7 +716,21 @@ fn the_usage_of_an_ended_antigravity_process_is_counted_once() {
          "usage": {"input_tokens": 40, "output_tokens": 4, "thinking_tokens": 0, "cache_read_tokens": 90}},
         {"when": "start", "steps": [{"usage": step, "tools": null}, {"tools": [call("Paris")]}]},
     ]});
-    let mut talk = Talk::with(Agy, true, "start", script);
+    let g = Gateway::start(script, &agy_args(), Some(KEY));
+    let mut talk = Talk {
+        api: Agy,
+        g,
+        session: true,
+        messages: vec![user("start")],
+        answer: Value::Null,
+        model: None,
+        stop: None,
+    };
+    let first = talk.post().json();
+    assert_eq!((&first["usage"]["prompt_tokens"], &first["usage"]["completion_tokens"]), (&json!(100), &json!(10)));
+    let message = &first["choices"][0]["message"];
+    talk.answer = json!({"role": "assistant", "content": message["content"], "tool_calls": message["tool_calls"]});
+    talk.messages.push(talk.answer.clone());
     talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
     let usage = talk.post().json()["usage"].clone();
     assert_eq!((&usage["prompt_tokens"], &usage["completion_tokens"]), (&json!(130), &json!(4)), "{usage}");

@@ -269,6 +269,15 @@ pub(crate) async fn reserve(
     Ok(Some(reserved))
 }
 
+/// Whether the message that gives a waiting run these results and the user's words is sure to be
+/// short enough (see [`Actor::resume_agy`]). Asked before its process is ended for them.
+pub(crate) fn words_fit(results: &[ToolOut], words: &openai::Content) -> bool {
+    // The call and its arguments, the tags and the sentences around them.
+    const AROUND: usize = ARGUMENTS_TOLD + 500;
+    let results = results.iter().map(|r| r.text.len().min(agy::most_at_once(r.is_error)) + AROUND);
+    words.text().len() + results.sum::<usize>() + AROUND <= agy::MAX_INPUT_BYTES
+}
+
 /// The kept conversation this request goes on in. One it does not match stays where it is: it is
 /// given up once the request's process has started (see [`Registry::retire_agy`]).
 pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<Reserved> {
@@ -359,13 +368,19 @@ impl Actor {
     /// model's cache still holds the conversation. The new process has the run's own directory,
     /// secret and tools. When the conversation cannot go on, it gets the whole of it instead.
     pub(super) async fn resume_agy(&mut self, results: Vec<(String, ToolReply)>, words: Words) -> Result<(), End> {
+        if !self.end_process().await {
+            return Err(End::CliGone);
+        }
+        // Nobody may be there any more for a new one to answer.
+        if self.sink.as_ref().is_some_and(mpsc::Sender::is_closed) {
+            return Err(End::ClientGone);
+        }
         let ended = self.agy.take().ok_or(End::Internal)?;
         let run_id = self.handle.run_id.clone();
         let own = ended.init.as_ref().filter(|init| attested(init, &run_id, self.agy_id.as_deref()));
         let id = own.map(|init| init.id.clone());
-        self.end_process().await;
-        // No call of the old process is anybody's any more.
-        while self.mcp_rx.try_recv().is_ok() {}
+        // No call of the old process is anybody's any more, also none that comes only now.
+        self.renew_pass().ok_or(End::Internal)?;
         self.held.clear();
         self.waiting.clear();
         self.gathered.clear();
@@ -376,7 +391,11 @@ impl Actor {
             if let Some(long) = &self.handle.long_results {
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
-            done.push((self.expected.remove(&call).unwrap_or_default(), reply));
+            done.push(openai::Answered {
+                name: self.expected.remove(&call).unwrap_or_default(),
+                arguments: self.asked.remove(&call).unwrap_or_default(),
+                reply,
+            });
         }
         let nonce = random_hex(8).map_err(|_| End::Internal)?;
         let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce));
@@ -395,6 +414,18 @@ impl Actor {
             return Err(End::CliFailed);
         };
         self.spawn_agy(args, input)
+    }
+
+    /// A new secret for the tool endpoint, in the file the next process reads.
+    fn renew_pass(&self) -> Option<()> {
+        let path = self.dir.as_ref()?.work.join(".agents").join("mcp_config.json");
+        let secret = Secret::random(32).ok()?;
+        let mut pass = self.handle.pass();
+        let config = fs::read_to_string(&path).ok()?.replace(pass.secret.expose(), secret.expose());
+        fs::remove_file(&path).ok()?;
+        write_private_at(&path, config.as_bytes()).ok()?;
+        *pass = Pass { number: pass.number + 1, secret };
+        Some(())
     }
 
     /// A new AGY process for this run, in the place of one that is gone.

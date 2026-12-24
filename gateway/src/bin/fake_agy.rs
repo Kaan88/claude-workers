@@ -19,9 +19,10 @@
 //! (`system` in the record). A script's `no_deltas` and `response_last` are shapes that were not seen.
 //! A tool the MCP config does not declare up front, or the settings do not allow, is not called.
 //!
-//! It keeps the conversation at every tool call, and a write-ahead log beside it until it leaves by
-//! itself: a process that is killed in the middle of a turn leaves both, and `--conversation` goes
-//! on from there (as agy 1.6.3 does).
+//! It keeps the conversation at every tool call, and a write-ahead log and its index beside it until
+//! it leaves by itself: a process that is killed in the middle of a turn leaves all three, and
+//! `--conversation` goes on from there (as agy 1.6.3 does). With `"count_beside": true` in the
+//! script, `beside` says whether another process was in the conversation when this one started.
 //!
 //! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
 
@@ -129,8 +130,16 @@ fn main() -> ExitCode {
         .map(|d| d.flatten().filter(|e| e.file_name() != ".agents").count())
         .unwrap_or(999);
 
+    // Its own lock on the conversation goes with the process, on every system.
+    let alone = (script["count_beside"] == true).then(|| {
+        let live = std::fs::File::create(fixtures.join(format!("agy-live-{conv_id}"))).unwrap();
+        let alone = live.try_lock().is_ok();
+        std::mem::forget(live);
+        alone
+    });
     let mut record = json!({
         "pid": std::process::id(),
+        "beside": alone.map(|alone| !alone),
         "cli": "agy",
         "conversation": conv_id,
         "db": db,
@@ -174,7 +183,9 @@ fn main() -> ExitCode {
     };
     checkpoint(steps_so_far, &usage, &kept);
     let wal = db_dir.join(format!("{conv_id}.db-wal"));
+    let shm = db_dir.join(format!("{conv_id}.db-shm"));
     std::fs::write(&wal, "").unwrap();
+    std::fs::write(&shm, "").unwrap();
     // The usage of the steps this process has made.
     let mut spent = usage.clone();
     let mcp = mcp_config.as_ref().and_then(|cfg| {
@@ -467,6 +478,7 @@ fn main() -> ExitCode {
     }
     checkpoint(step_index, &usage, &kept);
     std::fs::remove_file(&wal).unwrap();
+    std::fs::remove_file(&shm).unwrap();
     line(json!({
         "event": "result",
         "result": {

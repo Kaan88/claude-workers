@@ -894,6 +894,10 @@ fn results_of(
     }
     let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
     let Some(handle) = waiting.first() else {
+        // The user's words are with a run that is at work on them: a second would answer them too.
+        if words.is_some() && state.registry.answering(&results, key) {
+            return Err(Refusal::SessionBusy);
+        }
         // No live calls: start with the request as supplied, notes and user messages included.
         return Ok(Follow::default());
     };
@@ -1090,6 +1094,13 @@ async fn answer(
     let can_start = || run::can_start(state, named, account, (public, too_long));
     let Follow { results, words, room: room_coming } =
         results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
+    // Neither way to give them to the run that waits is open: it goes on waiting.
+    if backend == run::Backend::Agy
+        && too_long
+        && words.as_ref().is_some_and(|said| !run::agy_session::words_fit(&results, said))
+    {
+        return Err(Refusal::AgyInputTooLong);
+    }
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {

@@ -42,9 +42,9 @@
 //! the model gets it after the results of the tools step that is going on, as a user message of
 //! its own: `words` in the record, with the number of results before it. A model of Opus 4.7's
 //! time or older (`"model"` in the script, else Opus 5.6) finds it inside the last result
-//! instead. `{"words": true}` is a step that writes what the user said that way. A scenario with
-//! `"late_words": true` gives the line to the model only after the turn's `result`, in a turn of
-//! its own, as the CLI does with one that begins with `/`.
+//! instead. `{"words": true}` is a step that writes what the user said that way. A line that begins
+//! with `/`, or any in a scenario with `"late_words": true`, reaches the model only after the
+//! turn's `result`, in a turn of its own. With `"no_ack": true` nothing is told of the lines.
 //!
 //! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
 //! MCP secret, results) to
@@ -132,7 +132,6 @@ fn main() -> ExitCode {
             }
             stdin_json.push(v);
         }
-        later = Some(read_on());
     }
     let script: Value = std::fs::read_to_string(dir.join("script.json"))
         .ok()
@@ -144,6 +143,9 @@ fn main() -> ExitCode {
         .find(|s| s["when"].as_str().is_some_and(|w| prompt.contains(w)))
         .cloned()
         .unwrap_or(json!({"steps": [{"text": "no scenario matched"}]}));
+    if stream_json {
+        later = Some(read_on(scenario["no_ack"] == true));
+    }
 
     let mut env: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
     env.sort();
@@ -188,7 +190,10 @@ fn main() -> ExitCode {
 
     let mut line = say;
     let model = script["model"].as_str().unwrap_or("claude-opus-5-6").to_string();
-    let folds = ["claude-haiku-4", "claude-sonnet-4", "claude-opus-4"].iter().any(|old| model.starts_with(old));
+    // As seen: Haiku 4.5, Sonnet 4.6 and Opus 4.7 do, Opus 4.8 does not.
+    let folds =
+        ["claude-3", "claude-haiku-4", "claude-sonnet-4", "claude-opus-4"].iter().any(|old| model.starts_with(old))
+            && !model.starts_with("claude-opus-4-8");
     let late = scenario["late_words"] == true;
     let mut waiting: Vec<Value> = Vec::new();
     line(json!({"type": "system", "subtype": "init", "tools": [], "model": model}));
@@ -269,7 +274,7 @@ fn main() -> ExitCode {
             }
             for v in later.iter().flat_map(std::sync::mpsc::Receiver::try_iter) {
                 record["stdin_json"].as_array_mut().unwrap().push(v.clone());
-                if late {
+                if late || text_of(&v).trim_start().starts_with('/') {
                     waiting.push(v);
                     continue;
                 }
@@ -367,9 +372,12 @@ fn main() -> ExitCode {
     for v in waiting {
         lifecycle(&v, "started");
         let text = text_of(&v);
+        line(event(json!({"type": "message_start", "message": {"usage": {"input_tokens": 50, "output_tokens": 1}}})));
         text_deltas(&mut line, &format!("later {text}"));
         hear(&mut record, &v, text);
         save(&dir, &record);
+        line(event(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 50, "output_tokens": 6}})));
         line(json!({"type": "result", "subtype": "success", "is_error": false, "result": ""}));
     }
     if let Some(later) = later {
@@ -389,7 +397,7 @@ fn say(v: Value) {
 }
 
 /// The lines that come after the first one, for as long as the input is open.
-fn read_on() -> std::sync::mpsc::Receiver<Value> {
+fn read_on(silent: bool) -> std::sync::mpsc::Receiver<Value> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for next in std::io::stdin().lines().map_while(Result::ok) {
@@ -399,7 +407,9 @@ fn read_on() -> std::sync::mpsc::Receiver<Value> {
             if tx.send(v).is_err() {
                 return;
             }
-            lifecycle(&told, "queued");
+            if !silent {
+                lifecycle(&told, "queued");
+            }
         }
     });
     rx

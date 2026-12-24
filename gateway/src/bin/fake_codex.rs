@@ -14,7 +14,8 @@
 //! notifications, and it stays until its standard input ends. `turn/steer` is answered at once,
 //! and the model gets its message after the results of the tools step that is going on: `words`
 //! in the record, with the number of results before it. `{"words": true}` is a step that writes
-//! what the user said that way; `"no_steer": true` in a scenario refuses it.
+//! what the user said that way; `"no_steer": true` in a scenario refuses it, `"no_ack": true` never
+//! answers it.
 //!
 //! What it does is scripted, as fake-claude is. The test harness points `XDG_DATA_HOME` at
 //! `script.json` and the test records so a private `CODEX_HOME` can be used for Images runs:
@@ -180,7 +181,7 @@ fn main() -> ExitCode {
     let steered: Mutex<Vec<Value>> = Mutex::default();
     let steered = std::sync::Arc::new(steered);
     let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let input = app.as_ref().map(|_| read_steers(steered.clone(), over.clone(), scenario["no_steer"] == true));
+    let input = app.as_ref().map(|_| read_steers(steered.clone(), over.clone(), scenario.clone()));
     let line = |v: Value| match &app {
         Some(_) => app_form(&thread, &v).into_iter().for_each(say),
         None => say(v),
@@ -351,7 +352,11 @@ fn main() -> ExitCode {
         }
     }
     // The whole turn's usage, the cached tokens counted inside the input as Codex does.
-    let turns = if resume.is_some() { 2 } else { 1 };
+    // The totals are the thread's, over all its turns.
+    let count = home.join(format!("fake-turns-{thread}"));
+    let before = std::fs::read_to_string(&count).ok().and_then(|n| n.parse().ok());
+    let turns: u64 = 1 + before.unwrap_or(u64::from(resume.is_some()));
+    let _ = std::fs::write(&count, turns.to_string());
     if args.iter().any(|a| a == "model_auto_compact_token_limit=10000000") {
         write_rollout(&home, &thread, &[json!({"type":"event_msg","payload":{"type":"task_complete"}})]);
     }
@@ -426,11 +431,15 @@ impl App {
 fn read_steers(
     steered: std::sync::Arc<Mutex<Vec<Value>>>,
     over: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    refuse: bool,
+    scenario: Value,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         for text in std::io::stdin().lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&text) else { std::process::exit(6) };
+            if scenario["no_ack"] == true {
+                continue;
+            }
+            let refuse = scenario["no_steer"] == true;
             let over = over.load(std::sync::atomic::Ordering::SeqCst);
             if v["method"] == "turn/steer" && v["params"]["expectedTurnId"] == TURN && !over && !refuse {
                 steered.lock().unwrap().push(v["params"]["input"].clone());

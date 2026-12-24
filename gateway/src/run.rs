@@ -341,6 +341,21 @@ pub struct McpCall {
     pub name: String,
     pub asked: Asked,
     pub reply: oneshot::Sender<ToolReply>,
+    /// The [`Pass`] it came with.
+    pub pass: u32,
+}
+
+/// What opens a run's tool endpoint. A process that takes the place of another has a new one, so
+/// that no request the old one still had on its way is taken for a call of the new one's.
+struct Pass {
+    number: u32,
+    secret: Secret,
+}
+
+impl Pass {
+    fn first(secret: Secret) -> Mutex<Pass> {
+        Mutex::new(Pass { number: 0, secret })
+    }
 }
 
 /// What a `tools/call` request is to its run.
@@ -387,9 +402,13 @@ struct Uptake {
     until: Instant,
 }
 
-/// How long the CLI may take to say that it has read the words. It takes milliseconds. A CLI that
-/// says nothing has them on its input before the results all the same.
-const UPTAKE: Duration = Duration::from_secs(5);
+/// How long the CLI may take to say that it has read the words. It takes milliseconds. One that says
+/// nothing gets no results either: the answer fails, and asking again starts a fresh run in which
+/// the words are the user's message.
+const UPTAKE: Duration = Duration::from_secs(10);
+
+/// The most of a call's arguments that is told again with its result (see [`Actor::asked`]).
+const ARGUMENTS_TOLD: usize = 1000;
 
 /// What a request says about its answer that the gateway itself sees to.
 struct Allowed {
@@ -440,7 +459,7 @@ pub struct RunHandle {
     conversation: Mutex<Option<conversation::Conversation>>,
     pub(crate) account: Option<String>,
     pub run_id: String,
-    secret: Secret,
+    pass: Mutex<Pass>,
     pub model: String,
     key: Option<Secret>,
     pub tools: Vec<ToolDef>,
@@ -450,6 +469,7 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
+    answered: Mutex<Vec<String>>,
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
     abort: Notify,
@@ -503,7 +523,26 @@ impl fmt::Debug for RunHandle {
 impl RunHandle {
     /// Whether an `Authorization` header value carries this run's MCP secret (constant time).
     pub fn authorizes(&self, header: &[u8]) -> bool {
-        Secret::new(format!("Bearer {}", self.secret.expose())).matches(header)
+        self.pass_of(header).is_some()
+    }
+
+    /// The number of the pass the header carries, when it is the run's present one.
+    pub(crate) fn pass_of(&self, header: &[u8]) -> Option<u32> {
+        let pass = self.pass();
+        Secret::new(format!("Bearer {}", pass.secret.expose())).matches(header).then_some(pass.number)
+    }
+
+    pub(crate) fn has_pass(&self, number: u32) -> bool {
+        self.pass().number == number
+    }
+
+    fn pass(&self) -> MutexGuard<'_, Pass> {
+        self.pass.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The calls a follow-up has taken, until the run waits again (see [`Registry::answering`]).
+    fn answered(&self) -> MutexGuard<'_, Vec<String>> {
+        self.answered.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key_matches(&self, presented: Option<&Secret>) -> bool {
@@ -783,6 +822,16 @@ impl Registry {
         self.by_call(call_id).filter(|h| h.key_matches(key))
     }
 
+    /// Whether a run of this key is at work on the results of these calls: the same request came
+    /// before, and its run would be there a second time.
+    pub(crate) fn answering(&self, results: &[ToolOut], key: Option<&Secret>) -> bool {
+        let inner = self.inner();
+        let runs: Vec<_> = inner.runs.values().filter(|h| !inner.is_leaving(&h.run_id)).cloned().collect();
+        drop(inner);
+        let has = |h: &RunHandle| results.iter().any(|t| h.answered().contains(&t.id));
+        runs.iter().any(|h| h.key_matches(key) && has(h))
+    }
+
     pub fn len(&self) -> usize {
         self.inner().runs.len()
     }
@@ -993,6 +1042,7 @@ impl Registry {
         if let Some(c) = conversation.as_mut() {
             c.idle = calls.is_empty();
         }
+        handle.answered().clear();
         *parked = Some(Parked { calls: calls.to_vec(), since: Instant::now() });
     }
 
@@ -1112,7 +1162,13 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
         }
         return Continuation::Refuse;
     }
-    let taken = handle.parked().take();
+    let taken = {
+        let mut parked = handle.parked();
+        if let Some(parked) = parked.as_ref() {
+            *handle.answered() = parked.calls.iter().map(|c| c.gateway_id.clone()).collect();
+        }
+        parked.take()
+    };
     let leaving = registry.is_leaving(&handle);
     let Some(parked) = taken.filter(|_| !leaving) else {
         if leaving || handle.evicted.load(Ordering::SeqCst) {
@@ -1822,7 +1878,7 @@ async fn launch(
         conversation: Mutex::new(conversation::Conversation::new(session, req, &limits, backend)),
         account: account.map(|a| a.name),
         run_id,
-        secret,
+        pass: Pass::first(secret),
         model: req.model.clone(),
         key,
         tools,
@@ -1831,6 +1887,7 @@ async fn launch(
         long_results,
         follow_tx,
         parked: Mutex::new(None),
+        answered: Mutex::default(),
         // Claude: once the CLI says which model it runs.
         takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
         abort: Notify::new(),
@@ -1956,6 +2013,7 @@ async fn launch(
         spaced: false,
         step_text: String::new(),
         expected: HashMap::new(),
+        asked: HashMap::new(),
         held: HashMap::new(),
         waiting: HashMap::new(),
         parked_until: None,
@@ -2206,6 +2264,9 @@ struct Actor {
     step_text: String,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
     expected: HashMap<String, String>,
+    /// AGY: the arguments of these calls (the beginning of long ones). A new process gets them with
+    /// the results, which may not say what they answer.
+    asked: HashMap<String, String>,
     /// `tools/call` requests waiting for their result, by CLI id.
     held: HashMap<String, oneshot::Sender<ToolReply>>,
     /// Results that came before their `tools/call`, by CLI id.
@@ -2337,14 +2398,15 @@ impl Actor {
                         return end;
                     }
                 }
-                _ = sleep_opt(self.gather_until) => {
+                // Not before the results of the step before are out.
+                _ = sleep_opt(self.gather_until), if self.uptake.is_none() => {
                     self.gather_until = None;
                     let calls = std::mem::take(&mut self.gathered);
                     if let Some(end) = self.park(calls).await {
                         return end;
                     }
                 }
-                _ = sleep_opt(self.uptake.as_ref().map(|u| u.until)) => self.answer_after_words(),
+                _ = sleep_opt(self.uptake.as_ref().map(|u| u.until)) => return self.words_not_taken().await,
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
                 _ = sleep_until(self.deadline) => return End::RunTimeout,
@@ -2580,11 +2642,20 @@ impl Actor {
                     self.unread = None;
                 }
             }
+            // The turn is over, and nobody knows whether the model has the words.
+            CliEvent::Result { is_error: false, .. } if self.uptake.is_some() => {
+                return Some(self.words_not_taken().await)
+            }
             CliEvent::Result { is_error: false, .. } if self.unread.is_some() => {
                 // The turn ended without another step of the model's: the CLI begins one with the
-                // user's words now, and the answer goes on with it.
-                if self.streamed {
-                    return self.on_text("\n\n").await;
+                // user's words now, and the answer goes on with it. Past the stop sequences: a gap
+                // of the gateway's own completes none.
+                if !self.flush_text().await {
+                    return Some(End::ClientGone);
+                }
+                let gap = self.streamed && self.visible_left != Some(0);
+                if gap && !self.emit(Event::Text("\n\n".into())).await {
+                    return Some(End::ClientGone);
                 }
             }
             CliEvent::Result { is_error, text } => {
@@ -2640,6 +2711,7 @@ impl Actor {
                     return Some(End::Finished);
                 }
                 if self.writer.is_some()
+                    && self.codex.is_none()
                     && !self.refused
                     && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
                 {
@@ -2830,6 +2902,17 @@ impl Actor {
             return Some(end);
         }
         self.expected = calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        if self.agy.is_some() {
+            let told = |c: &ToolUse| {
+                let mut arguments = c.arguments.clone().unwrap_or_default();
+                if arguments.len() > ARGUMENTS_TOLD {
+                    arguments.truncate(arguments.floor_char_boundary(ARGUMENTS_TOLD));
+                    arguments.push_str("...");
+                }
+                (c.id.clone(), arguments)
+            };
+            self.asked = calls.iter().map(told).collect();
+        }
         self.waiting.clear();
         let mut calls = calls;
         if self.one_call {
@@ -2901,6 +2984,10 @@ impl Actor {
     }
 
     async fn on_mcp(&mut self, call: McpCall) -> Option<End> {
+        if !self.handle.has_pass(call.pass) {
+            // Of a process that is gone.
+            return None;
+        }
         match call.asked {
             Asked::Result => self.on_result_call(call),
             Asked::Call(_) => return self.on_model_call(call).await,
@@ -3035,6 +3122,14 @@ impl Actor {
         matches!(timeout(UPTAKE, writer.send(line)).await, Ok(Ok(())))
     }
 
+    /// The CLI did not say that it has the user's words. Its results stay here: with them the model
+    /// would go on without the words.
+    async fn words_not_taken(&mut self) -> End {
+        log::line(format_args!("a run did not take the user's message; its answer fails"));
+        self.emit(Event::Error(self.backend().error())).await;
+        End::CliFailed
+    }
+
     fn answer_after_words(&mut self) {
         if let Some(uptake) = self.uptake.take() {
             self.answer_calls(uptake.results);
@@ -3085,13 +3180,20 @@ impl Actor {
         })
     }
 
-    /// Ends the process and everything it started, and waits until it is gone.
-    async fn end_process(&mut self) {
+    /// Ends the process and everything it started, and waits until it is gone. False when that
+    /// could not be seen: nothing may take its place then.
+    async fn end_process(&mut self) -> bool {
         self.writer = None;
         match &mut self.process {
-            Process::Terminal(session) => session.stop().await,
+            Process::Terminal(session) => {
+                session.stop().await;
+                true
+            }
             #[cfg(test)]
-            Process::Scripted(script) => script.stop().await,
+            Process::Scripted(script) => {
+                script.stop().await;
+                true
+            }
             Process::Pipe { child, pid, .. } => {
                 // While its leader is not waited for: see `finish`.
                 #[cfg(unix)]
@@ -3099,8 +3201,11 @@ impl Actor {
                     let _ = kill_group(pid);
                 }
                 let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(10), child.wait()).await;
-                *pid = None;
+                let gone = matches!(timeout(Duration::from_secs(10), child.wait()).await, Ok(Ok(_)));
+                if gone {
+                    *pid = None;
+                }
+                gone
             }
         }
     }
@@ -3405,7 +3510,7 @@ mod tests {
             conversation: Mutex::new(None),
             account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
-            secret: Secret::new("s".into()),
+            pass: Pass::first(Secret::new("s".into())),
             model: model.into(),
             key: key.map(|k| Secret::new(k.into())),
             tools: vec![],
@@ -3414,6 +3519,7 @@ mod tests {
             long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            answered: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -3763,7 +3869,7 @@ mod tests {
             conversation: Mutex::new(None),
             account: None,
             run_id: "r-theirs".into(),
-            secret: Secret::new("s".into()),
+            pass: Pass::first(Secret::new("s".into())),
             model: "haiku".into(),
             key: None,
             tools: vec![],
@@ -3772,6 +3878,7 @@ mod tests {
             long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            answered: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -3802,7 +3909,7 @@ mod tests {
                 conversation: Mutex::new(None),
                 account: None,
                 run_id: id.into(),
-                secret: Secret::new("s".into()),
+                pass: Pass::first(Secret::new("s".into())),
                 model: "haiku".into(),
                 key: None,
                 tools: vec![],
@@ -3811,6 +3918,7 @@ mod tests {
                 long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
+                answered: Mutex::default(),
                 takes_words: AtomicBool::new(true),
                 abort: Notify::new(),
                 evict: Notify::new(),

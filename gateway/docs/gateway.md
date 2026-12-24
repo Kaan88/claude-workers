@@ -793,7 +793,7 @@ User, system and tool-result text must match exactly. Edits, retries, missing or
 state, or a request without the header start from the supplied messages. If
 AGY reports the conversation missing before accepting any input, the gateway
 retries once with the full history. A conversation that the session's next request
-does not use is given up once that request's process has started. Each process gets a new workspace, the
+does not use is given up once that request's process has started. Each such process gets a new workspace, the
 same tool restrictions and fresh MCP credentials when tools are offered.
 
 `/v1/models` and `/v1/models/{id}` report `max_input_bytes: 191985` for
@@ -859,7 +859,7 @@ graceful shutdown. It asks `agy conversations clean` to remove only a verified
 database from one of its own runs, after checking the full ID in a dry run.
 If the file changes externally, ownership is uncertain, the gateway crashes or a process is
 killed in the middle of a turn that does not go on, the file can remain. A turn that goes on after a
-message of the user's does not leave one: the new process tidies up when it ends (agy 1.6.3). The gateway never scans the operator's chat history to
+message of the user's leaves none when it ends normally: the new process tidies up (agy 1.6.3). The gateway never scans the operator's chat history to
 recover sessions after a restart.
 
 With `agy 1.6.1`, completed agent steps carry usage before a tool call.
@@ -1000,25 +1000,29 @@ same way). A conversation of several turns begins with the gateway's own words a
   Chat Completions, where Switch joins its texts into one string, Switch's own notice of finished
   work may stand before it and its note of the date after it; both go with the results as the
   client's notes. The same wrapper in a tool's result, or quoted inside another reminder, stays
-  data. Words after a notice that themselves hold `</task-notification>` are not taken out: they
-  could be a copy that the notice quotes. A client has to break such tags in what it quotes, as
-  Switch does; a reminder that a quoted closing tag ends early is no reminder, and starts a new turn. The model is never told of a marker, so there is none for a tool's output to copy.
+  data. A client has to break such tags in what it quotes, as Switch does. A joined text in which
+  the user's words cannot be told from the rest starts a new turn, whole: another reminder of the client's after the
+  words, words that hold the end of one reminder and the beginning of another, or words after a
+  notice that hold `</task-notification>`. Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a marker, so there is none for a tool's output to copy.
 
   How the words get there depends on the CLI:
 
   | CLI | What the gateway does |
   |---|---|
-  | Claude, newer than Opus 4.7 | Writes a user line to the waiting process, and hands over the results once the CLI says it has read the line. The model gets it as a user message before its next step (CLI 2.1.355). |
+  | Claude, newer than Opus 4.7 | Writes a user line to the waiting process, and hands over the results once the CLI says it has read the line (`command_lifecycle`). The model gets it as a user message before its next step (CLI 2.1.355). |
   | Claude, Opus 4.7, Sonnet 4.6, Haiku 4.5 and older | Starts a fresh run from the whole conversation: for these models the CLI writes the words into the tool's result. The same for a model whose version the gateway cannot read. |
-  | Codex | Sends `turn/steer` to the waiting `codex app-server` (codex-cli 0.179.0), then the results. `codex exec` takes no input during a turn. |
-  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the results as data and then the words, in one user message. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
+  | Codex | Sends `turn/steer` to the waiting `codex app-server` (codex-cli 0.179.0), and the results once Codex has confirmed it. `codex exec` takes no input during a turn. |
+  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the calls and results as data and then the words, in one user message, and a new tool secret. It makes the calls of a step one after the other: the model is told that those the ended process did not get to were not made, and asks for them again. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
 
   A Claude run in interactive mode and a Codex run without a private `CODEX_HOME` cannot take words;
   they too start afresh. The Claude CLI keeps a line that begins with `/` until the turn is over, so
   such words get "The user's message: " in front. If the turn ends before Claude has taken them, the
-  CLI goes on with them by itself, and that is part of the same answer. If Codex refuses the words, the answer
-  fails and sending the request again starts a fresh run that has them. In the history of later requests
-  the words are a message of the user's.
+  CLI goes on with them by itself, and that is part of the same answer. A CLI that refuses the words, or
+  says nothing of them for 10 seconds, gets no results either: the answer fails (502), and sending the
+  request again starts a fresh run that has the words. While a run is at work on them, the same request
+  gets 429 (`session_busy`), also without a session ID. Words too long for Antigravity are refused (400)
+  and the run goes on waiting. In the history of later requests, and in a fresh run, the words are a message
+  of the user's, and the client's notes around them are fenced apart from it.
 - **[Effort](../README.md#effort)**: omit the field for the model's default. Read
   `default_effort`, `efforts` and `thinking` in the model catalog and `x-effort-used` on
   answers. Mapping logs include only the registered model ID and the requested and used levels.
@@ -1502,7 +1506,8 @@ request for it runs `codex exec - --json`, or with tools `codex app-server`, ins
 every other model runs the Claude CLI as before. The id is checked like a `--model` name and reaches Codex as `-m <id>`. A
 `--codex-model` without `--codex`, a `--codex` without a model, and an id that is also a Claude
 model's name are refused at the start. A named key's `--models` restriction covers these ids
-like any other. Everything here was checked with codex-cli 0.170.0 and `gpt-6.2-sol` on Windows
+like any other. `codex app-server` gets the model, the images and the directory in its requests, not as
+`-m`, `-i` and `-C`. Everything here was checked with codex-cli 0.170.0 and `gpt-6.2-sol` on Windows
 (see Development for what was run).
 
 What is the same: the routes and their answers, the limits, keys and status, the run's empty
@@ -1843,7 +1848,7 @@ how), and do not offer a Codex model to anyone you would not let try.
   and `codex: no model catalog (...)` is logged;
 - your Codex `config.toml` (its MCP servers, plugins, notify hook) and rules are ignored
   (`--ignore-user-config`, `--ignore-rules`). Text routes normally use `--ephemeral` and the usual
-  `CODEX_HOME` (default `~/.codex`). Images, opt-in text sessions and per-response tool runs use a private `CODEX_HOME` in the run
+  `CODEX_HOME` (default `~/.codex`). Images, opt-in text sessions and runs with tools use a private `CODEX_HOME` in the run
   directory to capture the tool result, with links to the usual `auth.json` and `auth.lock`
   for file-based login and token refresh. The rollout and generated files go into that private
   home and are removed with the run directory. Images runs use `--ephemeral` when the private

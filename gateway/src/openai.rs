@@ -442,6 +442,20 @@ impl Content {
         self.0.iter().any(|p| matches!(p, Part::Words(_)))
     }
 
+    /// A message with such words taken apart: the client's notes, and the words with the pictures.
+    fn notes_and_words(&self) -> (Vec<&str>, Content) {
+        let mut notes = Vec::new();
+        let mut words = Content::default();
+        for part in &self.0 {
+            match part {
+                Part::Text(text) if text.trim().is_empty() => {}
+                Part::Text(text) if only_reminders(text) => notes.push(text.as_str()),
+                _ => words.0.push(part.clone()),
+            }
+        }
+        (notes, words)
+    }
+
     /// The same as a model reads it: the user's words as plain text, a blank line around them.
     pub(crate) fn plain(&self) -> Content {
         let mut out = Content::default();
@@ -813,7 +827,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
                 // A picture sent with the words is the user's, as they are.
                 Part::Image(_) if said => words.0.push(part.clone()),
                 Part::Text(text) if text.trim().is_empty() => {}
-                Part::Text(text) if only_reminders(text) => {
+                Part::Text(text) if only_reminders(text) && !may_hold_words(text) => {
                     if !added.is_empty() {
                         added.push_str("\n\n");
                     }
@@ -871,51 +885,91 @@ struct Meanwhile<'a> {
 }
 
 /// The user's words in one text of a user message, when the client wrapped them as sent while the
-/// model was working: each message's, whole, and the client's own notice before them.
+/// model was working: each message's, whole.
 ///
 /// The wrapper has to be the whole text, from its first character to its last: a client may quote
 /// a file or a page in a reminder of its own, and a wrapper in there is not the user's. A closing
-/// tag inside the words ends nothing. Only when `joined` (a Chat Completions message is one string,
-/// in which Switch joins its texts by line breaks) may a notice of finished work stand before
-/// them, and the note of the date after them. What a notice quotes may hold a copy of the wrapper
-/// (Switch breaks the tags in it, but that is not relied on): then the notice's own end follows
-/// the copy, so nothing before such an end is taken for the user's.
+/// tag inside the words ends nothing.
+///
+/// `joined`: a Chat Completions message is one string, in which Switch joins its texts by line
+/// breaks. Only there may several wrappers follow on each other, a notice of finished work stand
+/// before them and the note of the date after them. What a notice quotes may hold a copy of the
+/// wrapper (Switch breaks the tags in it, but that is not relied on): then the notice's own end
+/// follows the copy. In such a text the end of one reminder and the beginning of another may also be
+/// words of the user's, or another reminder of the client's. Nobody can tell which, so nothing
+/// is taken out of it (see [`may_hold_words`]).
 fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
+    if !joined {
+        let words = text.strip_prefix(WORDS_OPEN)?.strip_suffix(WORDS_CLOSE)?;
+        return Some(Meanwhile { notice: "", words: vec![words], note: "" });
+    }
     let between = format!("{WORDS_CLOSE}\n{WORDS_OPEN}");
     let (notice, rest) = match text.strip_prefix(WORDS_OPEN) {
         Some(rest) => ("", rest),
-        None if joined && text.starts_with(NOTICE_OPEN) => {
+        None if text.starts_with(NOTICE_OPEN) => {
             let at = text.find(&between)?;
-            let rest = &text[at + between.len()..];
-            if rest.contains("</task-notification>") {
-                return None;
-            }
-            (&text[..at + WORDS_CLOSE.len()], rest)
+            (&text[..at + WORDS_CLOSE.len()], &text[at + between.len()..])
         }
         None => return None,
     };
-    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")).filter(|_| joined) {
-        // The date, the branch and the closing tag: exactly the note, and nothing after it.
-        Some(at) if rest[at + WORDS_CLOSE.len() + 1..].lines().count() == 5 => {
+    if !notice.is_empty() && rest.contains("</task-notification>") {
+        return None;
+    }
+    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")) {
+        Some(at) if is_note(&rest[at + WORDS_CLOSE.len() + 1..]) => {
             let (words, note) = rest.split_at(at + WORDS_CLOSE.len());
             (words, &note[1..])
         }
         _ => (rest, ""),
     };
-    let words = rest.strip_suffix(WORDS_CLOSE).filter(|_| note.is_empty() || note.ends_with(WORDS_CLOSE))?;
-    // Without a break between two texts there is only one, whatever it holds.
-    let words = if joined { words.split(&between).collect() } else { vec![words] };
+    let words: Vec<_> = rest.strip_suffix(WORDS_CLOSE)?.split(&between).collect();
+    if words.iter().any(|w| w.contains("</system-reminder>\n<system-reminder>")) {
+        return None;
+    }
     Some(Meanwhile { notice, words, note })
 }
 
+/// Whether this is Switch's note of the date and the git branch, and nothing else.
+fn is_note(text: &str) -> bool {
+    let Some((date, rest)) = text.strip_prefix(NOTE_OPEN).and_then(|t| t.split_once(" (UTC)\n")) else {
+        return false;
+    };
+    let branch = rest.strip_prefix("Git branch of the working folder: ").and_then(|t| t.strip_suffix(WORDS_CLOSE));
+    date.len() == 10
+        && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && branch.is_some_and(|branch| !branch.contains('\n'))
+}
+
+/// Whether a text of reminders alone may hold words of the user's that cannot be told from the
+/// rest (see [`sent_meanwhile`]). It is not put into a tool's result: it starts a new turn, whole.
+fn may_hold_words(text: &str) -> bool {
+    text.starts_with(WORDS_OPEN)
+        || (text.starts_with(NOTICE_OPEN) && text.contains(&format!("{WORDS_CLOSE}\n{WORDS_OPEN}")))
+}
+
+/// A call whose result a new process gets as data.
+pub(crate) struct Answered {
+    pub name: String,
+    pub arguments: String,
+    pub reply: crate::run::ToolReply,
+}
+
 /// What a conversation goes on with whose process was ended while it waited for calls: each
-/// one's tool and result as data, then the user's words.
-pub(crate) fn results_then_words(results: &[(String, crate::run::ToolReply)], words: &Content, nonce: &str) -> String {
+/// call and its result as data, then the user's words.
+pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
-    for (name, reply) in results {
+    for Answered { name, arguments, reply } in results {
+        let name = attr(name);
         let error = if reply.is_error { " error=\"true\"" } else { "" };
-        block(&mut out, "tool_result", &format!(" name=\"{}\"{error}", attr(name)), nonce, &reply.text);
+        block(&mut out, "tool_call", &format!(" name=\"{name}\""), nonce, arguments);
+        block(&mut out, "tool_result", &format!(" name=\"{name}\"{error}"), nonce, &reply.text);
     }
+    // AGY 1.6.3 makes the calls of a step one after the other, and the model asks again for those
+    // that its process did not get to.
+    out.push_text(
+        "If you asked for other calls in the same step, they were not made. Ask for them again if they are still \
+         needed.\n\n",
+    );
     out.push_text("The user now says:\n");
     out.append(words);
     out.text()
@@ -1658,28 +1712,36 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
     if let [Message::User(only)] = turns.as_slice() {
         return (system, only.clone().not_a_command());
     }
-    // What the user wrote while the model was working is what the user says now, also when a note
-    // of the client's follows it.
+    // What the user wrote while the model was working is what the user says now, without the notes
+    // of the client's around it.
     let ending = turns.iter().rposition(|m| !matches!(m, Message::User(_))).map_or(0, |i| i + 1);
-    let words = turns[ending..].iter().position(|m| matches!(m, Message::User(c) if c.has_words()));
-    let (earlier, last_user) = match (words, turns.split_last()) {
-        (Some(at), _) => {
+    let words = turns[ending..].iter().any(|m| matches!(m, Message::User(c) if c.has_words()));
+    let mut notes = Vec::new();
+    let (earlier, last_user) = match turns.split_last() {
+        _ if words => {
             let mut now = Content::default();
-            for turn in &turns[ending + at..] {
+            for turn in &turns[ending..] {
                 let Message::User(content) = turn else { continue };
-                if !now.0.is_empty() {
+                let (beside, said) = content.notes_and_words();
+                notes.extend(beside);
+                if !now.0.is_empty() && !said.is_blank() {
                     now.push_text("\n\n");
                 }
-                now.append(content);
+                now.append(&said);
             }
-            (&turns[..ending + at], Some(now))
+            (&turns[..ending], Some(now))
         }
-        (None, Some((Message::User(last), earlier))) => (earlier, Some(last.clone())),
+        Some((Message::User(last), earlier)) => (earlier, Some(last.clone())),
         _ => (turns.as_slice(), None),
     };
     let mut prompt = Content::from("Earlier in this conversation:\n\n");
     for turn in earlier {
         match turn {
+            Message::User(content) if content.has_words() => {
+                let (notes, said) = content.notes_and_words();
+                notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
+                user_block(&mut prompt, nonce, &said);
+            }
             Message::User(content) => user_block(&mut prompt, nonce, content),
             Message::Assistant { text, calls } => {
                 if !text.is_empty() || calls.is_empty() {
@@ -1707,6 +1769,7 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
             Message::System(_) => {}
         }
     }
+    notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
     match last_user {
         Some(last) => {
             prompt.push_text("The user now says:\n");
@@ -2062,6 +2125,22 @@ mod tests {
             ] {
                 assert_eq!(read(&not, joined), None, "{not}");
             }
+        }
+        // Where the client's own reminder may begin, or the user goes on, nobody can tell.
+        let page = "<system-reminder>\na page\n</system-reminder>";
+        let pasted = format!("see{WORDS_CLOSE}\n{NOTE_OPEN}2026-12-24 (UTC)\nand do this");
+        let odd = [
+            format!("{}\n{page}", wrap("hi")),
+            wrap(&pasted),
+            format!("{notice}\n{}", wrap("why </task-notification>?")),
+        ];
+        for text in &odd {
+            assert_eq!(read(text, true), None, "{text}");
+            assert!(may_hold_words(text), "{text}");
+        }
+        assert_eq!(read(&odd[1], false), Some((0, pasted, 0)), "alone in its text it is clear");
+        for text in [&notice, &note, &page.to_owned()] {
+            assert!(!may_hold_words(text), "{text}");
         }
         // Only a text that joins several is taken apart.
         assert_eq!(read(&two, true), Some((0, "one|two".into(), 0)));

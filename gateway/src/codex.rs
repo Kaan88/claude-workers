@@ -316,8 +316,12 @@ struct App {
     /// The `turn/start` request, until the thread it names is known.
     turn_start: Option<Value>,
     turn: Option<String>,
-    /// All tokens of the thread so far, earlier turns included.
-    total: Usage,
+    /// The thread it was told to go on in.
+    resume: Option<String>,
+    /// All tokens of the thread so far, earlier turns included. None until Codex has told them.
+    total: Option<Usage>,
+    /// Why the turn is failing, when Codex said so before its end.
+    refused: Option<Refused>,
     steers: u32,
 }
 
@@ -360,7 +364,8 @@ pub(crate) fn app_server(
     let mut input = vec![app_text(text)];
     input.extend(images.iter().map(|path| json!({"type": "localImage", "path": path})));
     let turn_start = Some(json!({"id": APP_TURN, "method": "turn/start", "params": {"input": input}}));
-    let app = App { turn_start, turn: None, total: Usage::default(), steers: 0 };
+    let resume = resume.map(str::to_owned);
+    let app = App { turn_start, turn: None, resume, total: None, refused: None, steers: 0 };
     let lines = first.iter().map(|line| format!("{line}\n")).collect();
     (lines, Translator { app: Some(app), ..Translator::default() })
 }
@@ -459,11 +464,12 @@ impl Translator {
         let Some(app) = self.app.as_mut() else { return Vec::new() };
         let Some(method) = v["method"].as_str() else {
             if v.get("result").is_none() {
-                return failed();
+                return refusal(&v["error"]).map(CliEvent::Refused).into_iter().chain(failed()).collect();
             }
             match v["id"].as_str().unwrap_or_default() {
                 APP_THREAD => {
-                    let thread = v["result"]["thread"]["id"].as_str().filter(|id| valid_thread_id(id));
+                    let asked = |id: &&str| app.resume.as_deref().is_none_or(|resume| resume == *id);
+                    let thread = v["result"]["thread"]["id"].as_str().filter(|id| valid_thread_id(id)).filter(asked);
                     let (Some(thread), Some(mut start)) = (thread, app.turn_start.take()) else { return failed() };
                     start["params"]["threadId"] = thread.into();
                     self.thread = Some(thread.to_owned());
@@ -471,6 +477,8 @@ impl Translator {
                 }
                 APP_TURN => app.turn = v["result"]["turn"]["id"].as_str().map(str::to_owned),
                 APP_INIT => {}
+                // Taken into another turn than the one that waits, or into none.
+                _ if app.turn.is_none() || v["result"]["turnId"].as_str() != app.turn.as_deref() => return failed(),
                 steer => return vec![CliEvent::Input { id: steer.to_owned(), state: InputState::Started }],
             }
             return Vec::new();
@@ -486,10 +494,22 @@ impl Translator {
         if params["threadId"].as_str() != self.thread.as_deref() {
             return Vec::new();
         }
+        // Of another turn of the thread.
+        let turn = params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str());
+        if turn.is_some() && app.turn.is_some() && turn != app.turn.as_deref() {
+            return Vec::new();
+        }
         match method {
-            "turn/started" => vec![CliEvent::MessageStart { usage: Usage::default() }],
+            "turn/started" => {
+                app.turn = app.turn.take().or_else(|| turn.map(str::to_owned));
+                vec![CliEvent::MessageStart { usage: Usage::default() }]
+            }
             "thread/tokenUsage/updated" => {
-                app.total = app_counts(&params["tokenUsage"]["total"]);
+                app.total = Some(app_counts(&params["tokenUsage"]["total"]));
+                Vec::new()
+            }
+            "error" if params["willRetry"] != true => {
+                app.refused = refusal(&params["error"]);
                 Vec::new()
             }
             "item/completed" => match (params["item"]["type"].as_str(), params["item"]["text"].as_str()) {
@@ -499,15 +519,13 @@ impl Translator {
             "turn/completed" => {
                 app.turn = None;
                 let turn = &params["turn"];
+                // Without a total the thread is not kept: its next turn would pay for this one too.
+                let usage = app.total.map(|usage| CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage });
                 if turn["status"] == "completed" {
-                    let usage = app.total;
-                    return vec![
-                        CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
-                        CliEvent::Result { is_error: false, text: None },
-                    ];
+                    return usage.into_iter().chain([CliEvent::Result { is_error: false, text: None }]).collect();
                 }
-                let refused = refusal(&turn["error"]).map(CliEvent::Refused);
-                refused.into_iter().chain(failed()).collect()
+                let refused = refusal(&turn["error"]).or(app.refused).map(CliEvent::Refused);
+                usage.into_iter().chain(refused).chain(failed()).collect()
             }
             _ => Vec::new(),
         }
@@ -890,11 +908,43 @@ mod tests {
         codex.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{}}"#);
         let refused = read(&codex.outgoing.remove(0));
         assert!(refused["id"] == 7 && refused["error"].is_object() && refused.get("result").is_none());
-        let done = codex.line(&format!(
-            r#"{{"method":"turn/completed","params":{{"threadId":"{id}","turn":{{"status":"completed"}}}}}}"#
-        ));
-        assert!(matches!(done.last(), Some(CliEvent::Result { is_error: false, .. })), "{done:?}");
+        // An answer that names another turn is no answer.
+        let answer = |turn: &str| format!(r#"{{"id":"{name}","result":{{"turnId":"{turn}"}}}}"#);
+        assert!(matches!(codex.line(&answer("t0"))[..], [CliEvent::Result { is_error: true, .. }]));
+        assert!(matches!(codex.line(&answer("t1"))[..], [CliEvent::Input { state: InputState::Started, .. }]));
+        let over = |turn: &str, status: &str| {
+            format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"{id}","turn":{{"id":"{turn}","status":"{status}"}}}}}}"#
+            )
+        };
+        assert!(codex.line(&over("t0", "completed")).is_empty(), "the end of another turn");
+        // Without a total of the thread there is none to go on from.
+        let done = codex.line(&over("t1", "completed"));
+        assert!(matches!(done[..], [CliEvent::Result { is_error: false, .. }]), "{done:?}");
         assert!(codex.steer(&words).is_none(), "the turn is over");
+    }
+
+    #[test]
+    fn the_app_server_goes_on_in_its_own_thread_and_says_why_it_failed() {
+        let (_, mut codex) = app_server("m", Path::new("w"), "hello", &[], Some("one"));
+        let other = codex.line(r#"{"id":"thread","result":{"thread":{"id":"two"}}}"#);
+        assert!(matches!(other[..], [CliEvent::Result { is_error: true, .. }]) && codex.outgoing.is_empty());
+        for (lines, why) in [
+            (vec![r#"{"id":"turn","error":{"codexErrorInfo":"contextWindowExceeded"}}"#], Refused::TooLong),
+            (
+                vec![
+                    r#"{"method":"error","params":{"threadId":"one","willRetry":true,"error":{"codexErrorInfo":"contextWindowExceeded"}}}"#,
+                    r#"{"method":"error","params":{"threadId":"one","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded"}}}"#,
+                    r#"{"method":"turn/completed","params":{"threadId":"one","turn":{"id":"t","status":"failed","error":null}}}"#,
+                ],
+                Refused::RateLimit,
+            ),
+        ] {
+            let (_, mut codex) = app_server("m", Path::new("w"), "hello", &[], Some("one"));
+            codex.line(r#"{"id":"thread","result":{"thread":{"id":"one"}}}"#);
+            let events: Vec<_> = lines.into_iter().flat_map(|line| codex.line(line)).collect();
+            assert!(matches!(events[..], [CliEvent::Refused(w), CliEvent::Result { is_error: true, .. }] if w == why));
+        }
     }
 
     fn strings(args: Vec<OsString>) -> Vec<String> {

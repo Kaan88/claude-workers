@@ -253,8 +253,17 @@ struct Long {
     notes: Option<usize>,
 }
 
+/// The most of a result that is given at once: a longer one goes in parts.
+pub(crate) fn most_at_once(is_error: bool) -> usize {
+    if is_error {
+        MAX_ERROR_BYTES
+    } else {
+        MAX_RESULT_BYTES
+    }
+}
+
 fn is_long(text: &str, is_error: bool) -> bool {
-    text.len() > if is_error { MAX_ERROR_BYTES } else { MAX_RESULT_BYTES }
+    text.len() > most_at_once(is_error)
 }
 
 impl LongResults {
