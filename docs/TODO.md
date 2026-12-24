@@ -86,3 +86,7 @@ What is left:
   an in-session subagent would not. On hold while the `cc-*` workers are off (anthropics/claude-code#97074).
 - **One bridge for all sessions.** Each Claude Code tab starts its own bridge (about 325 MB together); share one
   over a named pipe. Also A/B `BUN_OPTIONS=--smol` on one job.
+
+- **`list` in `--opencode-mcp` mode does not name OpenCode sessions that are still busy after their job
+  ended** (for example a command that outlives a timed-out job). Asking the usual way would start a worker
+  service only for the list. Ask a service that runs already, and none otherwise.

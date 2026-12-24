@@ -112,7 +112,7 @@ async fn main() {
                        auth       Manage worker profile sign-ins (list, login, logout, status, key, prune)\n  \
                        install    Register workers-bridge in Claude Code and Claude Desktop\n  \
                        uninstall  Remove the workers registration from Claude Code and Claude Desktop\n  \
-                       --opencode-mcp [default-alias]  Serve external CLI workers only\n  \
+                       --opencode-mcp [default-alias]  Serve namespaced, configured workers\n  \
                        --version  Print the bridge version",
                     env!("CARGO_PKG_VERSION")
                 );
