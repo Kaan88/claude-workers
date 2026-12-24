@@ -129,14 +129,12 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(get("/v1/models/claude-sonnet-test").get("max_output_tokens").is_none());
     assert_eq!(get("/v1/models/claude:claude-sonnet-test")["max_output_tokens"], 64000);
     let list = get("/v1/models?limit=1000");
-    for (id, provider, images) in [
-        ("claude-sonnet-test", "Antigravity", false),
-        ("claude:claude-sonnet-test", "Claude", true),
-        ("gpt-6.2-sol", "Codex", true),
-    ] {
+    for (id, provider) in
+        [("claude-sonnet-test", "Antigravity"), ("claude:claude-sonnet-test", "Claude"), ("gpt-6.2-sol", "Codex")]
+    {
         let single = gateway.request("GET", &format!("/v1/models/{id}"), None, None).json();
         assert_eq!(single["gateway_provider"], provider);
-        assert_eq!(single["capabilities"]["image_input"]["supported"], images);
+        assert_eq!(single["capabilities"]["image_input"]["supported"], true);
         assert!(list["data"].as_array().unwrap().contains(&single));
     }
     let codex = get("/v1/models/gpt-6.2-sol");

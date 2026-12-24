@@ -383,7 +383,7 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     assert_eq!(r["settings"]["permissions"]["allow"], json!(["mcp(app/*)"]));
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["get_weather"]["eager"], true);
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["read_result_part"]["eager"], true);
-    assert_eq!(r["tools"], json!(["get_weather", "read_result_part"]));
+    assert_eq!(r["tools"], json!(["get_weather", "read_result_part", "gateway_view_picture"]));
     assert_eq!(r["handshake"], json!([200, 200, 202]));
     assert_eq!(r["calls"][0]["name"], "get_weather");
     assert_eq!(r["calls"][0]["text"], "Sunny 22C");
@@ -632,7 +632,7 @@ fn a_clients_tool_with_the_readers_name_is_the_clients() {
     let answer = g.chat(None, &with_result(&body, &call, &text)).json();
     assert!(content(&answer) == format!("a2={};", part(&text, 2)));
     let record = g.records().pop().unwrap();
-    assert_eq!(record["tools"], json!(["read_result_part", "read_result_part_2"]));
+    assert_eq!(record["tools"], json!(["read_result_part", "read_result_part_2", "gateway_view_picture"]));
     assert_eq!(record["parts"][0]["tool"], "read_result_part_2");
     g.assert_no_cli_left();
 }
@@ -858,7 +858,10 @@ fn a_choice_that_is_no_longer_forced_goes_on_in_the_waiting_run() {
             next["max_tokens"] = json!(2);
             assert_eq!(content(&g.chat(None, &next).json()), "Rain and");
             assert_eq!(g.records().len(), 1);
-            assert_eq!(g.records()[0]["tools"], json!(["get_weather", "other", "read_result_part"]));
+            assert_eq!(
+                g.records()[0]["tools"],
+                json!(["get_weather", "other", "read_result_part", "gateway_view_picture"])
+            );
             g.assert_no_cli_left();
         }
     }
@@ -1013,7 +1016,7 @@ fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
 }
 
 #[test]
-fn a_result_with_an_image_ends_the_run_that_waits_for_it_only_for_its_own_session() {
+fn a_result_with_an_image_goes_to_the_run_that_waits_for_it_only_from_its_own_session() {
     let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
     let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
     let mut body = json!({"model":AGY_MODEL,"max_tokens":1_000,"tools":[tool],"messages":[user("forecast")]});
@@ -1031,8 +1034,10 @@ fn a_result_with_an_image_ends_the_run_that_waits_for_it_only_for_its_own_sessio
     let refused = send("two", &body);
     assert_eq!(refused.status, 409, "{}", refused.body);
     assert!(pid_alive(pid));
-    let refused = send("one", &body);
-    assert_eq!(refused.status, 400, "{}", refused.body);
+    let answer = send("one", &body);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.json()["stop_reason"], "end_turn");
+    assert_eq!(g.records().len(), 1, "the waiting run took the result");
     assert!(wait_gone(pid, std::time::Duration::from_secs(10)), "the run went on waiting");
 }
 
@@ -1189,7 +1194,7 @@ fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
     assert_eq!(resumed["prompt"], "Next question");
     assert_eq!(resumed["agent_md"], initial["agent_md"]);
     assert_eq!(resumed["settings"], initial["settings"]);
-    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part"]));
+    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part", "gateway_view_picture"]));
     assert_ne!(resumed["mcp_secret"], initial["mcp_secret"]);
     assert_ne!(resumed["mcp_url"], initial["mcp_url"]);
     assert_ne!(resumed["cwd"], initial["cwd"]);
