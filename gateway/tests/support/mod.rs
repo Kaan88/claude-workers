@@ -168,6 +168,19 @@ impl Gateway {
         }
     }
 
+    /// Waits for a line of the log: what the gateway wrote before it answered may be read here
+    /// only after the answer.
+    pub fn wait_log(&self, text: &str) -> bool {
+        let start = Instant::now();
+        while !self.log().contains(text) {
+            if start.elapsed() > Duration::from_secs(20) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Every fake-claude process this gateway started is gone (waits a little).
     pub fn assert_no_cli_left(&self) {
         for record in self.records() {

@@ -334,8 +334,8 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
             None => json!({"type": "function", "name": name}),
         },
     };
-    let (tools, choice) = match choice {
-        None => (Vec::new(), Choice::Auto),
+    let (tools, others, choice) = match choice {
+        None => (Vec::new(), Vec::new(), Choice::Auto),
         Some(choice) => openai::apply_choice(offered?.tools, choice)?,
     };
 
@@ -359,6 +359,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     let req = ChatRequest {
         stream,
         tools,
+        others,
         effort,
         max_tokens,
         format,
@@ -733,7 +734,13 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false, images: vec![] };
+        let out = |id: &str, text: &str| ToolOut {
+            id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![],
+            notes: None,
+        };
         assert_eq!(req.trailing_results(), vec![out("call_a", "one"), out("call_b", "two")]);
     }
 

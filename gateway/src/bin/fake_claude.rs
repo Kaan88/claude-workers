@@ -24,7 +24,9 @@
 //!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
 //!                                // the service gave no answer: a message of the CLI's own
 //!                                // making that names the failure, then an error result
-//!     {"big_text": 20000000}     // that many bytes of text, in pieces of 64 KiB
+//!     {"big_text": 20000000},    // that many bytes of text, in pieces of 64 KiB
+//!     {"slow_exit": true}        // after the whole answer it writes a file turn-over and stays
+//!                                // for 20 s, its output open, unless it is ended
 //! ]}]}
 //!
 //! Every run begins with a `message_start` carrying input usage, as the CLI's first API call
@@ -37,7 +39,10 @@
 //!
 //! Each run writes what it saw (arguments, environment names, the token variables' values, prompt,
 //! MCP secret, results) to
-//! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check.
+//! `$CLAUDE_CONFIG_DIR/run-*.json` for the tests to check. With
+//! `"count_beside": true` in the script, `beside` is how many other fake-claudes were there when it
+//! started: each holds a lock on a file of its own (`live-*`), which goes with its process, on
+//! every system. Only then: Windows does not rename a directory that has an open file in it.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -135,6 +140,7 @@ fn main() -> ExitCode {
     let cwd_entries = cwd.as_ref().and_then(|c| std::fs::read_dir(c).ok()).map(|d| d.count()).unwrap_or(999);
     let mut record = json!({
         "pid": std::process::id(),
+        "beside": (script["count_beside"] == true).then(|| beside(&dir)),
         "args": args,
         "env": env,
         "mcp_tool_timeout": std::env::var("MCP_TOOL_TIMEOUT").ok(),
@@ -250,7 +256,7 @@ fn main() -> ExitCode {
             // Tests hold a generation open until the competing request has returned.
             let since = std::time::Instant::now();
             while !dir.join("release").exists() {
-                if since.elapsed() >= Duration::from_secs(20) {
+                if since.elapsed() >= Duration::from_secs(60) {
                     return ExitCode::FAILURE;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -322,6 +328,10 @@ fn main() -> ExitCode {
                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
                 "type": "message"}]}})));
     line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
+    if scenario["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["slow_exit"] == true)) {
+        std::fs::write(dir.join("turn-over"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    }
     if stream_json {
         for next in std::io::stdin().lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&next) else { return ExitCode::from(6) };
@@ -331,6 +341,19 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// See the top: takes this process's own lock, for as long as it lives, and counts the others'.
+fn beside(dir: &Path) -> usize {
+    let id = getrandom::u64().expect("a file name");
+    let own = std::fs::File::create(dir.join(format!("live-{id}"))).unwrap();
+    own.lock().unwrap();
+    std::mem::forget(own);
+    let files = std::fs::read_dir(dir).unwrap().flatten();
+    files
+        .filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with("live-") && n != format!("live-{id}")))
+        .filter(|f| std::fs::File::open(f.path()).is_ok_and(|f| f.try_lock().is_err()))
+        .count()
 }
 
 fn event(e: Value) -> Value {

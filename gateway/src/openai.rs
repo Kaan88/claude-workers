@@ -90,6 +90,8 @@ pub enum Refusal {
     CustomTool,
     /// The gateway takes no new runs for now (drain).
     Draining,
+    /// Public access was switched off while the request waited (see `public`).
+    PublicOff,
     /// The key may not use this model, or this route.
     KeyModel,
     KeyAccount,
@@ -117,7 +119,7 @@ impl Refusal {
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 403
             }
-            Refusal::Draining => 503,
+            Refusal::Draining | Refusal::PublicOff => 503,
             Refusal::Internal => 500,
             Refusal::CliStart | Refusal::CodexStart | Refusal::AgyStart => 502,
             _ => 400,
@@ -228,6 +230,7 @@ impl Refusal {
             Refusal::NotCompletions => "the request is not a completions request",
             Refusal::CustomTool => "custom (free-form) tools are not supported; use function tools",
             Refusal::Draining => "the gateway is draining and takes no new runs for now; try again later",
+            Refusal::PublicOff => crate::public::OFF_MESSAGE,
             Refusal::KeyModel => "this key may not use this model",
             Refusal::KeyAccount => "this key may not use this account with this model",
             Refusal::KeyRoute => "this key may not use this route",
@@ -251,6 +254,7 @@ impl Refusal {
             Refusal::InvalidSession => "invalid_session",
             Refusal::ToolScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
+            Refusal::PublicOff => "public_access_off",
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 "permission_denied"
             }
@@ -517,6 +521,9 @@ pub struct ToolOut {
     pub is_error: bool,
     /// Images of the result (Anthropic `tool_result` image blocks, Responses `input_image`).
     pub images: Vec<Image>,
+    /// Where in `text` the client's notes begin, with [`SENT_WITH_RESULTS`], when it sent some
+    /// after its results. The same words may stand in the result itself.
+    pub notes: Option<usize>,
 }
 
 /// A request's own word on thinking: the Messages API's `thinking`.
@@ -553,6 +560,8 @@ pub struct ChatRequest {
     /// A partial assistant answer supplied to legacy Anthropic Text Completions.
     pub assistant_prefill: Option<String>,
     pub tools: Vec<ToolDef>,
+    /// The client's other tools, when a named one is asked for and `tools` has only that.
+    pub others: Vec<ToolDef>,
     /// Validated request word, resolved against the selected backend before admission.
     pub effort: Option<String>,
     /// What the request says about thinking (the Messages API's `thinking`), when it says it.
@@ -637,6 +646,7 @@ impl ChatRequest {
             messages,
             assistant_prefill: None,
             tools: Vec::new(),
+            others: Vec::new(),
             effort: None,
             thinking: None,
             include_usage: false,
@@ -663,6 +673,16 @@ impl ChatRequest {
     /// What the gateway adds to the system prompt for what the client asked: a structured answer
     /// or a tool call. The CLI has no setting for either, so the model is asked in words.
     pub fn notes(&self) -> Vec<String> {
+        self.notes_with(&self.choice)
+    }
+
+    /// All tools of the client, the ones left out for a named one too.
+    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> {
+        self.tools.iter().chain(&self.others)
+    }
+
+    /// The same as if the client had made this choice of tools.
+    pub fn notes_with(&self, choice: &Choice) -> Vec<String> {
         let mut notes = Vec::new();
         match &self.format {
             None => {}
@@ -671,7 +691,7 @@ impl ChatRequest {
                 notes.push(format!("{JSON_NOTE} The object must match this JSON Schema:\n{schema}"))
             }
         }
-        match &self.choice {
+        match choice {
             Choice::Auto => {}
             Choice::Required => notes.push("Answer by calling one of the tools.".to_string()),
             Choice::Named(name) => notes.push(format!("Answer by calling the tool {name}.")),
@@ -708,35 +728,40 @@ impl ChatRequest {
     /// The messages themselves stay as they are; the caller decides by this what the request is
     /// (see [`AfterResults`]).
     pub fn after_results(&self) -> Option<AfterResults> {
-        let end = self.messages.len();
-        let mut start = end;
-        while start > 0 && matches!(self.messages[start - 1], Message::System(_) | Message::User(_)) {
-            start -= 1;
-        }
-        if start == end || start == 0 || !matches!(self.messages[start - 1], Message::Tool { .. }) {
-            return None;
-        }
-        let mut results = trailing_results_of(&self.messages[..start]);
-        let mut added = String::new();
-        for m in &self.messages[start..] {
-            let Message::User(c) = m else { continue };
-            let text = c.text();
-            if c.images() > 0 || !(text.trim().is_empty() || only_reminders(&text)) {
-                return Some(AfterResults::UserTurn(results));
-            }
-            if !text.trim().is_empty() {
-                if !added.is_empty() {
-                    added.push_str("\n\n");
-                }
-                added.push_str(&text);
-            }
-        }
-        if let (false, Some(last)) = (added.is_empty(), results.last_mut()) {
-            last.text.push_str(SENT_WITH_RESULTS);
-            last.text.push_str(&added);
-        }
-        Some(AfterResults::Reminders(results))
+        after_results_of(&self.messages)
     }
+}
+
+pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
+    let end = messages.len();
+    let mut start = end;
+    while start > 0 && matches!(messages[start - 1], Message::System(_) | Message::User(_)) {
+        start -= 1;
+    }
+    if start == end || start == 0 || !matches!(messages[start - 1], Message::Tool { .. }) {
+        return None;
+    }
+    let mut results = trailing_results_of(&messages[..start]);
+    let mut added = String::new();
+    for m in &messages[start..] {
+        let Message::User(c) = m else { continue };
+        let text = c.text();
+        if c.images() > 0 || !(text.trim().is_empty() || only_reminders(&text)) {
+            return Some(AfterResults::UserTurn(results));
+        }
+        if !text.trim().is_empty() {
+            if !added.is_empty() {
+                added.push_str("\n\n");
+            }
+            added.push_str(&text);
+        }
+    }
+    if let (false, Some(last)) = (added.is_empty(), results.last_mut()) {
+        last.notes = Some(last.text.len());
+        last.text.push_str(SENT_WITH_RESULTS);
+        last.text.push_str(&added);
+    }
+    Some(AfterResults::Reminders(results))
 }
 
 /// What a client sent after its tool results, at the end of a request.
@@ -773,7 +798,7 @@ pub fn only_reminders(text: &str) -> bool {
 }
 
 /// The tool messages at the very end of `messages`, in order.
-fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
+pub(crate) fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
     let mut out: Vec<ToolOut> = messages
         .iter()
         .rev()
@@ -782,7 +807,8 @@ fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
         .filter(|m| !matches!(m, Message::System(_)))
         .map_while(|m| match m {
             Message::Tool { call_id, text, is_error, images } => {
-                Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error, images: images.clone() })
+                let (text, images) = (text.clone(), images.clone());
+                Some(ToolOut { id: call_id.clone(), text, is_error: *is_error, images, notes: None })
             }
             _ => None,
         })
@@ -1127,13 +1153,14 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         Some(_) => return Err(Refusal::BadToolChoice),
     };
     // `tool_choice: "none"` offers no tools.
-    let (tools, choice) = match choice {
-        None => (Vec::new(), Choice::Auto),
+    let (tools, others, choice) = match choice {
+        None => (Vec::new(), Vec::new(), Choice::Auto),
         Some(choice) => apply_choice(tools_of(&body, limits)?, choice)?,
     };
     Ok(ChatRequest {
         stream,
         tools,
+        others,
         effort,
         include_usage,
         max_tokens,
@@ -1286,19 +1313,20 @@ pub fn format_of(value: Option<&Value>, limits: &Limits) -> Result<Option<Format
     }
 }
 
-/// The tools offered for a choice: a named tool must be one of them and is then the only one.
+/// The tools offered for a choice, and the others: a named tool must be one of the client's and
+/// is then the only one offered.
 /// A choice that needs a tool, with none offered, is left to the model.
-pub fn apply_choice(tools: Vec<ToolDef>, choice: Choice) -> Result<(Vec<ToolDef>, Choice), Refusal> {
+pub fn apply_choice(tools: Vec<ToolDef>, choice: Choice) -> Result<(Vec<ToolDef>, Vec<ToolDef>, Choice), Refusal> {
     match choice {
         Choice::Named(name) => {
-            let tools: Vec<ToolDef> = tools.into_iter().filter(|t| t.name == name).collect();
+            let (tools, others): (Vec<_>, Vec<_>) = tools.into_iter().partition(|t| t.name == name);
             if tools.is_empty() {
                 return Err(Refusal::BadToolChoice);
             }
-            Ok((tools, Choice::Named(name)))
+            Ok((tools, others, Choice::Named(name)))
         }
-        Choice::Required if tools.is_empty() => Ok((tools, Choice::Auto)),
-        other => Ok((tools, other)),
+        Choice::Required if tools.is_empty() => Ok((tools, Vec::new(), Choice::Auto)),
+        other => Ok((tools, Vec::new(), other)),
     }
 }
 
@@ -1913,7 +1941,13 @@ mod tests {
         .unwrap();
         assert!(req.stream);
         assert_eq!(req.messages[1], Message::User("Find invoices".into()));
-        let out = |id: &str, text: &str| ToolOut { id: id.into(), text: text.into(), is_error: false, images: vec![] };
+        let out = |id: &str, text: &str| ToolOut {
+            id: id.into(),
+            text: text.into(),
+            is_error: false,
+            images: vec![],
+            notes: None,
+        };
         assert_eq!(req.trailing_results(), vec![out("call_a", "two mails"), out("call_b", "Inbox")]);
         assert_eq!(req.effort, None);
         assert!(!req.include_usage);
