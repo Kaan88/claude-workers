@@ -404,7 +404,7 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
         Some("evict") => {
             let n = state.registry.evict_parked(run);
             if n > 0 {
-                log::line(format_args!("admin: {n} waiting runs ended"));
+                log::line(format_args!("admin: {n} waiting or idle runs ended"));
             }
             ok(json!({"evicted": n}))
         }
@@ -664,13 +664,16 @@ pub fn status(state: &State) -> Value {
         .map(|r| {
             // The request that started the run, in counts and flags (never its content).
             let s = r.meta.shape;
-            json!({"id": r.id, "age_secs": r.age_secs, "parked_secs": r.parked_secs, "model": r.model,
+            json!({"id": r.id, "age_secs": r.age_secs, "parked_secs": r.parked_secs, "idle": r.idle,
+                "model": r.model,
                 "route": r.meta.route, "protocol": r.meta.protocol, "key": r.meta.label, "public": r.meta.public,
                 "tools": s.tools, "images": s.images, "stream": s.stream, "msgs": s.msgs, "sys": s.sys,
                 "fmt": s.fmt})
         })
         .collect();
+    // Waiting for tool results or idle; `idle` says how many of them are the latter.
     let parked = runs.iter().filter(|r| !r["parked_secs"].is_null()).count();
+    let idle = runs.iter().filter(|r| r["idle"] == true).count();
     let file = state.keys.file();
     let now = crate::keys::now();
     let named = file.keys.iter().filter(|k| k.revoked.is_none() && k.expires.is_none_or(|e| now < e)).count();
@@ -697,6 +700,7 @@ pub fn status(state: &State) -> Value {
             "per_key_default": crate::keys::default_key_runs(limits.max_runs)},
         "runs": runs,
         "parked": parked,
+        "idle": idle,
         "locked_addresses": state.lockout.locked_count() + state.proxy_ceiling.locked_count(),
         "stats": state.stats.json(),
         "limits": limits_json(&limits),

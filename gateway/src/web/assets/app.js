@@ -207,6 +207,7 @@
       if (g.public.configured) chips.push(chip("public " + (g.public.on ? "ON" : "OFF"), g.public.on ? "good" : "warn"));
       chips.push(chip("runs " + g.slots.in_use + " of " + g.slots.max, g.slots.free === 0 ? "warn" : ""));
       if (g.waiting_for_tools) chips.push(chip(g.waiting_for_tools + " waiting for tools", ""));
+      if (g.idle) chips.push(chip(g.idle + " idle", ""));
       if (g.locked_addresses) chips.push(chip(g.locked_addresses + " locked out", "bad"));
       if (g.version_note) chips.push(chip("another version", "warn"));
     } else {
@@ -239,7 +240,7 @@
         h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
       const errors = Object.entries(g.errors);
       const drain = h("button", { type: "button", onclick: (e) => drainClick(e.currentTarget, !g.draining) }, g.draining ? "Stop draining" : "Drain (refuse new runs)");
-      const endAll = h("button", { type: "button", disabled: !g.waiting_for_tools, onclick: (e) => endWaiting(e.currentTarget, null) }, "End all waiting runs");
+      const endAll = h("button", { type: "button", disabled: !(g.waiting_for_tools || g.idle), onclick: (e) => endWaiting(e.currentTarget, null) }, "End all waiting and idle runs");
       fill(
         this.box,
         g.version_note ? h("div", { class: "notice warn" }, g.version_note) : null,
@@ -247,6 +248,7 @@
           stat("State", g.draining ? "Draining" : "Up", "for " + duration(g.uptime_secs) + ", version " + g.version),
           stat("Runs in use", g.slots.in_use + " of " + g.slots.max, g.slots.per_key_default + " at most per key without a limit"),
           stat("Waiting for tool results", number(g.waiting_for_tools)),
+          stat("Idle", number(g.idle), "finished, kept for the next message"),
           stat("Requests", number(g.requests), number(g.runs_started) + " runs started, " + number(g.busy_429) + " busy (429)"),
           stat("Public access", g.public.configured ? (g.public.on ? "On" : "Off") : "Nothing public", g.public.configured ? g.public.runs + " public runs now" : "no trusted proxy"),
           stat("Locked-out addresses", number(g.locked_addresses)),
@@ -268,7 +270,7 @@
       h("tr", {},
         h("td", { class: "mono" }, r.id),
         h("td", {}, duration(r.age_secs)),
-        h("td", {}, r.waiting_secs === null ? "working" : "waiting " + duration(r.waiting_secs)),
+        h("td", {}, r.waiting_secs === null ? "working" : (r.idle ? "idle " : "waiting ") + duration(r.waiting_secs)),
         h("td", {}, r.public ? chip("tunnel", "warn") : "direct"),
         h("td", {}, r.key),
         h("td", {}, r.model),
@@ -293,7 +295,7 @@
   async function endWaiting(button, id) {
     const body = id ? { id } : {};
     const done = await doing(button, () => act("/api/runs/end", body, { yes: "End" }));
-    if (done) notify(done.ended ? done.ended + " waiting runs were ended." : "No run was waiting.", "good");
+    if (done) notify(done.ended ? done.ended + " waiting or idle runs were ended." : "No run was waiting or idle.", "good");
     refreshStatus();
   }
 
@@ -313,7 +315,7 @@
         h("div", { class: "toolbar" },
           h("label", { for: "runs-filter", class: "sr-only" }, "Filter the runs"),
           h("div", { class: "grow" }, this.filter),
-          h("button", { type: "button", onclick: (e) => endWaiting(e.currentTarget, null) }, "End all waiting runs"),
+          h("button", { type: "button", onclick: (e) => endWaiting(e.currentTarget, null) }, "End all waiting and idle runs"),
           h("button", { type: "button", onclick: () => refreshStatus() }, "Refresh")),
         this.box);
     },

@@ -375,7 +375,7 @@ fn plan(places: &Places, service: &mut dyn Service, force: bool) -> Result<Plann
     let (answer, refusal) = match (&status, was_active) {
         (Some(v), true) => {
             let runs = v["runs"].as_array().map(Vec::len).unwrap_or(0);
-            let parked = v["parked"].as_u64().unwrap_or(0);
+            let parked = v["parked"].as_u64().unwrap_or(0).saturating_sub(v["idle"].as_u64().unwrap_or(0));
             let answer = format!("{runs} runs in progress, {parked} of them waiting for tool results");
             let refusal = (runs > 0 && !force).then(|| {
                 format!(

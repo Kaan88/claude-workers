@@ -400,16 +400,16 @@ impl Gateway {
         self.call(json!({"cmd": "cancel", "run": id})).map(|_| ())
     }
 
-    /// Ends the runs that wait for tool results: one (by id), or all of them. How many.
+    /// Ends the runs that wait for tool results or are idle: one (by id), or all of them. How many.
     pub fn end_waiting(&self, id: Option<&str>, confirm: bool) -> Result<u64> {
         if !confirm {
             return Err(Error::confirm(match id {
                 Some(id) => format!(
-                    "End run {id}, which waits for its client's tool results? If the client sends them after all, \
-                     its conversation goes on in a fresh run."
+                    "End run {id}, which waits for its client's tool results or its session's next message? If one \
+                     comes after all, the conversation goes on in a fresh run."
                 ),
-                None => "End every run that waits for tool results? A client that sends its results after all goes \
-                         on in a fresh run."
+                None => "End every run that waits for tool results or is idle? A client that goes on after all gets \
+                         a fresh run."
                     .to_string(),
             }));
         }
@@ -428,18 +428,18 @@ impl Gateway {
             waiting.sort();
             if waiting.is_empty() {
                 return Err(Error::invalid(match id {
-                    Some(_) => "no run with this id waits for tool results",
-                    None => "no run waits for tool results",
+                    Some(_) => "no run with this id is waiting or idle",
+                    None => "no run is waiting or idle",
                 }));
             }
             let question = match id {
                 Some(id) => format!(
-                    "End run {id}, which waits for its client's tool results? If the client sends them after all, \
-                     its conversation goes on in a fresh run."
+                    "End run {id}, which waits for its client's tool results or its session's next message? If one \
+                     comes after all, the conversation goes on in a fresh run."
                 ),
                 None => format!(
-                    "End the {} runs that wait for tool results? A client that sends its results after all goes on \
-                     in a fresh run.",
+                    "End the {} runs that wait for tool results or are idle? A client that goes on after all gets a \
+                     fresh run.",
                     waiting.len()
                 ),
             };

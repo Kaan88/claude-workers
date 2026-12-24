@@ -140,6 +140,7 @@ impl App {
                 "runs parked for their client".into(),
                 Level::Plain,
             ),
+            ("Idle", count(g.idle), "finished, kept for the next message".into(), Level::Plain),
             (
                 "Requests",
                 count(g.requests),
@@ -174,8 +175,8 @@ impl App {
         let label = if g.draining { "Stop draining" } else { "Drain (refuse new runs)" };
         bx += ui.button(p, bx, y, label, Kind::Secondary, (!busy).then_some(Act::Drain(!g.draining))).w + 8.0;
         let end_busy = self.busy_any(|j| matches!(j, Job::EndWaiting { id: None, .. }));
-        let end = (g.waiting_for_tools > 0 && !end_busy).then_some(Act::EndAll);
-        bx += ui.button(p, bx, y, "End all waiting runs", Kind::Secondary, end).w + 8.0;
+        let end = (g.waiting_for_tools + g.idle > 0 && !end_busy).then_some(Act::EndAll);
+        bx += ui.button(p, bx, y, "End all waiting and idle runs", Kind::Secondary, end).w + 8.0;
         ui.button(p, bx, y, "View activity", Kind::Subtle, Some(Act::GoRuns));
         y += button::HEIGHT + GAP;
 
@@ -308,6 +309,7 @@ impl App {
                     Cell::Text(duration(r.age_secs)),
                     match r.waiting_secs {
                         None => Cell::Chips(vec![("working".into(), Level::Good)]),
+                        Some(s) if r.idle => Cell::Chips(vec![(format!("idle {}", duration(s)), Level::Plain)]),
                         Some(s) => Cell::Chips(vec![(format!("waiting {}", duration(s)), Level::Warn)]),
                     },
                     if r.public {
@@ -376,10 +378,10 @@ impl App {
         let fw = 340.0_f32.min(w * 0.45);
         self.paint_field(ui, p, FieldId::RunsFilter, Rect::new(x, y, fw, button::HEIGHT), focused);
         let mut bx = x + fw + 12.0;
-        let waiting = self.running().is_some_and(|g| g.waiting_for_tools > 0);
+        let waiting = self.running().is_some_and(|g| g.waiting_for_tools + g.idle > 0);
         let end_busy = self.busy_any(|j| matches!(j, Job::EndWaiting { id: None, .. }));
         bx += ui
-            .button(p, bx, y, "End all waiting runs", Kind::Secondary, (waiting && !end_busy).then_some(Act::EndAll))
+            .button(p, bx, y, "End all waiting and idle runs", Kind::Secondary, (waiting && !end_busy).then_some(Act::EndAll))
             .w
             + 8.0;
         ui.button(p, bx, y, "Refresh", Kind::Subtle, Some(Act::Refresh));

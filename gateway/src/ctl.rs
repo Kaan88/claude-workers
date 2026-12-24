@@ -469,10 +469,11 @@ pub fn status_text(v: &Value) -> String {
     );
     let draining = if v["draining"] == true { ", DRAINING" } else { "" };
     out += &format!(
-        "runs {} of {} slots in use, {} waiting for tool results{draining}\n",
+        "runs {} of {} slots in use, {} waiting for tool results, {} idle{draining}\n",
         n("/slots/max").saturating_sub(n("/slots/free")),
         n("/slots/max"),
-        n("/parked")
+        n("/parked").saturating_sub(n("/idle")),
+        n("/idle")
     );
     out += &format!(
         "requests {}, runs started {}, busy (429) {}, locked-out addresses {}\n",
@@ -503,7 +504,8 @@ pub fn status_text(v: &Value) -> String {
         out += &format!("agy: {agy} serves {}\n", models.join(", "));
     }
     for run in v["runs"].as_array().into_iter().flatten() {
-        let waiting = run["parked_secs"].as_u64().map(|p| format!(", waiting {}", duration(p))).unwrap_or_default();
+        let word = if run["idle"] == true { "idle" } else { "waiting" };
+        let waiting = run["parked_secs"].as_u64().map(|p| format!(", {word} {}", duration(p))).unwrap_or_default();
         // The request that started it, in numbers (a gateway older than these fields sends none).
         let facts = match (run["tools"].as_u64(), run["msgs"].as_u64()) {
             (Some(tools), Some(msgs)) => {
@@ -1507,17 +1509,20 @@ mod tests {
     #[test]
     fn status_text_names_runs_without_content() {
         let v = json!({"version": "1", "pid": 7, "listen": "http://127.0.0.1:1/v1", "draining": true,
-            "slots": {"max": 2, "free": 1}, "parked": 1, "locked_addresses": 0,
+            "slots": {"max": 4, "free": 1}, "parked": 2, "idle": 1, "locked_addresses": 0,
             "stats": {"uptime_secs": 3700, "requests": 5, "runs_started": 2, "busy_429": 1, "errors": {"invalid_api_key": 3}},
             "keys": {"required": true, "unnamed": 1, "named_live": 2, "file": "/k.json"},
             "runs": [{"id": "abcd1234", "model": "haiku", "route": "messages", "protocol": "anthropic",
                 "key": "phone", "age_secs": 30, "parked_secs": 5},
+                {"id": "12ab34cd", "model": "haiku", "route": "chat", "protocol": "openai",
+                "key": "desk", "age_secs": 90, "parked_secs": 60, "idle": true},
                 {"id": "ef015678", "model": "opus", "route": "chat", "protocol": "openai", "key": "app",
                 "age_secs": 2, "parked_secs": null, "public": true, "tools": 3, "images": 1, "stream": true,
                 "msgs": 41, "sys": 18234, "fmt": false}]});
         let text = status_text(&v);
         assert!(text.contains("up 61m"));
-        assert!(text.contains("1 of 2 slots"));
+        assert!(text.contains("3 of 4 slots in use, 1 waiting for tool results, 1 idle"), "{text}");
+        assert!(text.contains("run 12ab34cd haiku chat openai key desk, age 90s, idle 60s\n"), "{text}");
         assert!(text.contains("DRAINING"));
         assert!(text.contains("run abcd1234 haiku messages anthropic key phone, age 30s, waiting 5s\n"));
         assert!(

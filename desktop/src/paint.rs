@@ -293,6 +293,9 @@ impl App {
             if g.waiting_for_tools > 0 {
                 out.push((format!("{} waiting for tools", g.waiting_for_tools), Level::Plain));
             }
+            if g.idle > 0 {
+                out.push((format!("{} idle", g.idle), Level::Plain));
+            }
             if g.locked_addresses > 0 {
                 out.push((format!("{} locked out", g.locked_addresses), Level::Bad));
             }

@@ -508,8 +508,10 @@ pub struct RunInfo {
     /// The first 8 characters of the run id: enough to name it for cancel and evict.
     pub id: String,
     pub age_secs: u64,
-    /// How long it has waited for tool results, when it waits.
+    /// How long it has waited for tool results, or been idle, when it does either.
     pub parked_secs: Option<u64>,
+    /// Its answer is complete: it waits for no tool result, only for its session's next turn.
+    pub idle: bool,
     pub model: String,
     pub meta: RunMeta,
 }
@@ -589,11 +591,15 @@ impl RunHandle {
     }
 
     pub fn info(&self) -> RunInfo {
-        let parked_secs = self.parked().as_ref().map(|p| p.since.elapsed().as_secs());
+        let (parked_secs, idle) = match self.parked().as_ref() {
+            Some(p) => (Some(p.since.elapsed().as_secs()), p.calls.is_empty()),
+            None => (None, false),
+        };
         RunInfo {
             id: self.run_id.chars().take(8).collect(),
             age_secs: self.started.elapsed().as_secs(),
             parked_secs,
+            idle,
             model: self.model.clone(),
             meta: self.meta.clone(),
         }
@@ -1005,13 +1011,13 @@ impl Registry {
         runs.len()
     }
 
-    /// How many runs wait for tool results.
+    /// How many runs wait for tool results or for their session's next turn.
     pub fn parked_count(&self) -> usize {
         let runs: Vec<Arc<RunHandle>> = self.inner().runs.values().cloned().collect();
         runs.iter().filter(|h| h.parked().is_some()).count()
     }
 
-    /// Ends waiting runs: the one named by `prefix`, or all of them. Returns how many.
+    /// Ends waiting and idle runs: the one named by `prefix`, or all of them. Returns how many.
     pub fn evict_parked(&self, prefix: Option<&str>) -> usize {
         let runs = match prefix {
             Some(p) => self.named(p),
@@ -3747,6 +3753,9 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].model, "haiku");
         assert!(list[0].parked_secs.is_some() && list[1].parked_secs.is_none());
+        assert!(!list[0].idle && !list[1].idle, "one waits for a tool result, the other works");
+        a.parked().as_mut().unwrap().calls.clear();
+        assert!(a.info().idle && a.info().parked_secs.is_some(), "no call is open: only its session is kept");
         assert_eq!(list[0].id.len(), 8);
         assert_eq!(registry.count_for_key("k1"), 2);
         assert!(!registry.cancel("ab"), "too short a name");

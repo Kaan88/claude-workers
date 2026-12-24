@@ -151,7 +151,7 @@ model-gateway usage --days 30 --json
 
 ```
 model-gateway 0.1.0 (pid 45884), up 3m, http://192.168.1.3:18090/v1
-runs 1 of 8 slots in use, 1 waiting for tool results
+runs 1 of 8 slots in use, 1 waiting for tool results, 0 idle
 requests 9, runs started 8, busy (429) 0, locked-out addresses 0
 keys: required; 0 unnamed, 3 named live in /home/me/.config/model-gateway/keys.json
 tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
@@ -161,6 +161,11 @@ tunnel: ON, public requests (through 172.21.0.2) are let in; 0 public runs now
 A gateway with `--codex` has one more line before its runs, `codex: <path> serves <models>`, and
 `config.codex` and `config.codex_models` in `status --json`. A gateway with `--agy-model` has
 `agy: <path> serves <models>`, and `config.agy` and `config.agy_models` in `status --json`.
+
+A run is *waiting* while its client owes it tool results, and *idle* when its answer is complete and
+its process is only kept for the session's next message. Both hold a slot, and either is ended when a
+new request needs it, idle ones first. In `status --json` `parked` counts both, `idle` the second kind;
+each run has `parked_secs` for either and `idle`.
 
 (After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
 
@@ -2764,10 +2769,10 @@ status every 3 s, for the log every 3 s while the Log section is open, for the r
 while Access is open, and reads Cloudflare when Access is opened, after a change, on "Read
 Cloudflare again" and once a minute.
 
-- **Overview:** the gateway's state, runs in use and waiting, requests, public access, lockouts,
+- **Overview:** the gateway's state, runs in use, waiting and idle, requests, public access, lockouts,
   keys, its address, the runs in progress, errors by kind, the models; Drain and End all
-  waiting runs.
-- **Runs:** every run (id, age, working or waiting, tunnel or direct, key, model, route, the
+  waiting and idle runs.
+- **Runs:** every run (id, age, working, waiting or idle, tunnel or direct, key, model, route, the
   request in numbers), a filter, and End or Cancel on each.
 - **Keys:** a form for a new key (label, expiry, runs at once, models, routes); the list (id,
   label, state, made, limits) with Rotate and Revoke; Remove the revoked keys. A new key is shown
