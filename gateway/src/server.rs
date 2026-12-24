@@ -910,7 +910,7 @@ fn results_of(
         || results.iter().any(|t| !seen.insert(&t.id))
         || other_cli(handle)
     {
-        return Ok(Follow { results, ..Follow::default() });
+        return Ok(Follow { results, words, room: None });
     }
     let restart = if new_turn || (words.is_some() && !handle.takes_words()) {
         Some(run::Restart::NewTurn)
@@ -1104,6 +1104,10 @@ async fn answer(
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
         Continuation::Fresh => {
+            // The same request took the calls since `results_of` saw them waiting.
+            if words.is_some() && state.registry.answering(&results, key.as_ref()) {
+                return Err(Refusal::SessionBusy);
+            }
             let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
             let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                 if state.is_draining() || *state.shutdown.borrow() {

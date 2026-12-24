@@ -70,17 +70,20 @@ impl Talk {
     }
 
     fn with(api: Api, session: bool, text: &str, script: Value) -> Talk {
+        let mut talk = Talk::unsent(api, session, text, script);
+        talk.send();
+        assert!(!talk.calls().is_empty(), "{api:?}: {}", talk.answer);
+        talk
+    }
+
+    fn unsent(api: Api, session: bool, text: &str, script: Value) -> Talk {
         let args = match api {
             Codex => codex_args().to_vec(),
             Agy => agy_args().to_vec(),
             _ => vec![],
         };
         let g = Gateway::start(script, &args, Some(KEY));
-        let mut talk =
-            Talk { api, g, session, messages: vec![user(text)], answer: Value::Null, model: None, stop: None };
-        talk.send();
-        assert!(!talk.calls().is_empty(), "{api:?}: {}", talk.answer);
-        talk
+        Talk { api, g, session, messages: vec![user(text)], answer: Value::Null, model: None, stop: None }
     }
 
     fn body(&self) -> Value {
@@ -315,7 +318,7 @@ fn an_antigravity_step_that_was_not_over_is_told_as_that() {
 fn a_message_too_long_for_antigravity_ends_nothing() {
     let mut talk = Talk::begin(Agy, true, "start");
     let before = talk.messages.clone();
-    talk.answer_calls(&["Paris: 20"], &[wrap(&"a long message ".repeat(12_700))]);
+    talk.answer_calls(&["Paris: 20"], &[wrap(&"a long message ".repeat(13_000))]);
     let refused = talk.post();
     assert_eq!(refused.status, 400, "{}", refused.body);
     assert!(refused.body.contains("too long"), "{}", refused.body);
@@ -594,7 +597,7 @@ fn two_of_the_same_request_give_the_message_once() {
         });
         // The other finds no call waiting, or the session at work.
         let refused = answers.iter().any(|status| matches!(status, 409 | 429));
-        assert!(answers.contains(&200) && refused, "{api:?} {answers:?}");
+        assert!(answers.contains(&200) && refused, "{api:?} {session} {answers:?}: {}", talk.g.log());
         assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "{api:?} {session}");
         talk.end();
     }
@@ -659,10 +662,11 @@ fn an_older_claude_model_gets_the_words_in_a_fresh_run() {
 
 #[test]
 fn a_message_the_cli_kept_for_later_belongs_to_the_same_answer() {
-    let mut talk = Talk::begin(Chat, true, "late");
-    talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+    let mut talk = Talk::unsent(Chat, true, "late", script());
     // The gap between the two is the gateway's own.
     talk.stop = Some("\n\n");
+    talk.send();
+    talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
     let reply = talk.post().json();
     let answer = &reply["choices"][0]["message"]["content"];
     assert_eq!(*answer, format!("first.\n\nlater {WISH}"), "{reply}");
