@@ -12,6 +12,12 @@ Under **Workers → Worker settings**, **OpenCode MCP** offers configured worker
 
 The app grew out of Workers Studio and the Model Gateway desktop app. Gateway credentials and operator settings retain their existing paths. The [design notes](MERGED-DESIGN.md) and [desktop backlog](TODO.md) preserve that work.
 
+## Updates
+
+When it starts, the app asks GitHub whether there is a newer release and, if so, shows a bar with its version and an **Update** button. **Update** downloads the setup, checks its size and SHA-256 and opens it; nothing is installed before that. The setup asks for Claude Code and Claude Desktop to be closed, as described below. **Settings → About** has **Check now** and the switch for the check at start. No account or token is involved, and only `github.com` is contacted.
+
+Versions up to 0.8.9 have no update check. Install the next version by hand once.
+
 ## Upgrading and recovering on Windows
 
 Finish worker jobs, close every Claude Code session and quit Claude Desktop from the tray. Setup checks for running Claude processes before copying files and again before registration. Choose **Retry** once they have exited or **Cancel** to stop. In silent mode a failed pre-install check returns 7. If Claude reopens after that check, setup can return 42. Close Claude and rerun setup before starting new jobs. Do not run old Node sessions alongside the replacement bridge.

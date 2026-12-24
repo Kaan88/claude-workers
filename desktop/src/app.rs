@@ -208,6 +208,9 @@ pub enum Act {
     CopySecret,
     RevealSecret,
     Toast(usize),
+    /// The update bar: download and start the setup, or close the bar.
+    UpdateGo,
+    UpdateDismiss,
 }
 
 /// What is open over the page.
@@ -353,6 +356,7 @@ pub struct App {
     outbox: Vec<Outgoing>,
     pub settings: SettingsPage,
     pub setup: SetupPage,
+    pub update: crate::update::State,
     pub studio: crate::studio::Studio,
     // ---- the screen ----
     pub hits: Vec<(Rect, Act)>,
@@ -455,6 +459,7 @@ impl App {
             outbox: Vec::new(),
             settings,
             setup: SetupPage::default(),
+            update: crate::update::State::default(),
             studio: crate::studio::Studio::default(),
             hits: Vec::new(),
             hover: None,
@@ -886,6 +891,8 @@ impl App {
                     self.toasts.remove(i);
                 }
             }
+            Act::UpdateGo => self.begin_update(),
+            Act::UpdateDismiss => self.update.updates.dismiss(),
             Act::Caption(_)
             | Act::StudioArea(_)
             | Act::StudioScrollbar

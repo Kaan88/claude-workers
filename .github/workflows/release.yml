@@ -69,5 +69,6 @@ jobs:
         run: |
           version="${TAG#v}"
           notes="release/release-notes-$version.md"
-          gh release create "$TAG" "release/claude-workers-setup-$version.exe" \
+          # The manifest is what installed copies read, at releases/latest.
+          gh release create "$TAG" "release/claude-workers-setup-$version.exe" release/claude-workers-update.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Claude Workers $version" --notes-file "$notes" --latest

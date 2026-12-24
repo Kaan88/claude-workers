@@ -19,7 +19,10 @@ The local script writes `dist/release-<version>/` by default. The dry workflow u
 files as the `claude-workers-release` artifact.
 
 - `claude-workers-setup-<version>.exe` contains the per-user Windows x64 app and workers MCP bridge.
-- `release-notes-<version>.md` is the text of the GitHub release.
+- `release-notes-<version>.md` is the text of the GitHub release. Its first line is also shown in the app's update bar.
+- `claude-workers-update.txt` is what installed copies read to find the release: its version, and the setup's address, size and SHA-256. `packaging/inno/write-update-manifest.ps1` writes it.
 
 Push `v<version>` once the build is verified. The release workflow checks that the tag matches
-the desktop version and publishes the installer, with those notes, as the public latest release.
+the desktop version and publishes the installer and the update manifest, with those notes, as the
+public latest release. From then on installed copies offer it, so publish only what should go to
+everyone.

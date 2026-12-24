@@ -9,11 +9,13 @@ use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::controls::field::{self, Look as FieldLook};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
+use mdshared_ui::notice::{self, UpdateBarState};
 use mdshared_ui::overlay::{self, Toast as RichToast};
 use mdshared_ui::{glyph, scroll};
 
 use crate::app::{Act, App, Dialog, FieldId, Page, ROUTES};
 use crate::ui::{self, ink, Level, Ui};
+use crate::update;
 
 pub const TITLE_H: f32 = chrome::TITLE_H;
 pub const SIDEBAR_W: f32 = 212.0;
@@ -152,7 +154,8 @@ impl App {
         self.paint_sidebar(&mut ui, p, h);
 
         let bar_h = if self.show_local_bar() { 58.0 } else { 0.0 };
-        let view = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), (h - TITLE_H - bar_h).max(0.0));
+        let top = TITLE_H + self.paint_update_bar(&mut ui, p, w);
+        let view = Rect::new(SIDEBAR_W, top, (w - SIDEBAR_W).max(0.0), (h - top - bar_h).max(0.0));
         self.view = view;
         page_surface(&ui, p, view);
         if self.page == Page::Settings {
@@ -207,6 +210,26 @@ impl App {
             ui.hits.clear();
         }
         self.hits = ui.hits;
+    }
+
+    /// The bar that offers a newer version, under the title row; the height it takes.
+    fn paint_update_bar(&self, ui: &mut Ui, p: &mut Painter, w: f32) -> f32 {
+        let Some(stage) = self.update.updates.bar() else { return 0.0 };
+        let hovered = |act: Act| ui.hover.as_ref() == Some(&act);
+        let state = UpdateBarState {
+            go_hovered: hovered(Act::UpdateGo),
+            go_pressed: ui.pressed == Some(Act::UpdateGo),
+            close_hovered: hovered(Act::UpdateDismiss),
+            ..UpdateBarState::default()
+        };
+        let bar = Rect::new(SIDEBAR_W, TITLE_H, (w - SIDEBAR_W).max(0.0), update::BAR_H);
+        let hits = notice::draw_update_bar(p, &ui.pal, bar, &update::APP, stage, state);
+        for (rect, act) in [(hits.go, Act::UpdateGo), (hits.close, Act::UpdateDismiss)] {
+            if let Some(rect) = rect {
+                ui.hit(rect, act);
+            }
+        }
+        update::BAR_H
     }
 
     fn paint_scrolled(&mut self, ui: &mut Ui, p: &mut Painter, view: Rect, focused: bool) {

@@ -747,7 +747,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -1682,6 +1682,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1745,6 +1755,16 @@ source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=d9b4e7cfee970fca9
 dependencies = [
  "libc",
  "notify",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "mdshared-fetch"
+version = "0.1.0"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=d9b4e7cfee970fca9cdfaf43f49809e25484f00e#d9b4e7cfee970fca9cdfaf43f49809e25484f00e"
+dependencies = [
+ "libc",
+ "libloading 0.9.1",
  "windows-sys 0.59.0",
 ]
 
@@ -1890,6 +1910,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "mdshared-app",
+ "mdshared-fetch",
  "mdshared-text",
  "mdshared-ui",
  "model-gateway",
@@ -4295,7 +4316,7 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "once_cell",
  "rustix 1.1.6",
  "x11rb-protocol",

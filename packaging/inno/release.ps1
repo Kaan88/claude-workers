@@ -29,3 +29,5 @@ $setupName = "claude-workers-setup-$version.exe"
 $setupPath = Join-Path $OutDir $setupName
 if (!(Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "The build made no $setupName." }
 Copy-Item -LiteralPath $notes.FullName -Destination (Join-Path $OutDir $notesName)
+& (Join-Path $PSScriptRoot 'write-update-manifest.ps1') -Version $version -Setup $setupPath -Notes $summary `
+    -Out (Join-Path $OutDir 'claude-workers-update.txt')
