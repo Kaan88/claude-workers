@@ -27,24 +27,5 @@ if (!$OutDir) { $OutDir = Join-Path $root "dist\release-$version" }
 
 $setupName = "claude-workers-setup-$version.exe"
 $setupPath = Join-Path $OutDir $setupName
-$hubManifest = Join-Path $OutDir 'hub.txt'
+if (!(Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "The build made no $setupName." }
 Copy-Item -LiteralPath $notes.FullName -Destination (Join-Path $OutDir $notesName)
-& (Join-Path $root 'tools\write-hub-txt.ps1') -App 'claude-workers' -Repo 'claude-workers' -Version $version `
-    -Notes $summary -NotesFile $notesName -Kind setup -Exe 'claude-workers.exe' `
-    -Uninstall '{a95ad41d-45dc-4d47-a6bc-67ba26bd9cd9}_is1' -Wait 'claude-workers.exe' `
-    -Files @{
-        Name = $setupName
-        Path = $setupPath
-        Role = 'setup'
-        Scope = 'user'
-        Silent = '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
-    } -Out $hubManifest
-if ($LASTEXITCODE -ne 0) { throw 'The Hub release manifest was not written.' }
-
-$lines = Get-Content -LiteralPath $hubManifest
-$sha = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$size = (Get-Item -LiteralPath $setupPath).Length
-if ($lines -cnotcontains "windows-x86_64.setup.sha256: $sha" -or
-    $lines -cnotcontains "windows-x86_64.setup.size: $size") {
-    throw 'The Hub release manifest does not match the installer.'
-}
