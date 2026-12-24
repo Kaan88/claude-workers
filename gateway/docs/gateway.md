@@ -1427,7 +1427,8 @@ same way). A conversation of several turns begins with the gateway's own words a
     kept in `model-windows.json` in the state directory. Startup waits, for at most 12 s, only for
     models that are not in it. The Gateway then confirms the rest while it serves and offers a
     changed window without a restart. A model that gives an error, or no answer within 5 s, is
-    skipped, named in the log and asked again every hour; until then its saved window stays.
+    skipped, named in the log and asked again after an hour, or up to two when the model list was
+    refreshed meanwhile; until then its saved window stays.
     Offline or telemetry-disabled mode can return fewer models. A failed probe leaves the
     configured list intact. Explicit Codex and Antigravity routes take precedence. Keys match
     exact names: select both `haiku` and `claude-haiku-5-5` to allow both spellings. Unrestricted
