@@ -82,11 +82,11 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let catalog = std::fs::read_to_string(dir.join("script.json"))
+    let script = std::fs::read_to_string(dir.join("script.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .map(|script| script["catalog"].clone())
         .unwrap_or_default();
+    let catalog = script["catalog"].clone();
     if catalog == true || catalog == "empty" {
         let mut model = String::new();
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -98,6 +98,13 @@ fn main() -> ExitCode {
                 }
                 Some("set_model") => {
                     model = v["request"]["model"].as_str().unwrap().to_owned();
+                    // `"catalog_mute_once": [names]`: the first question about each gets no answer.
+                    let mute = script["catalog_mute_once"].as_array().is_some_and(|m| m.contains(&json!(model)));
+                    let asked = dir.join(format!("asked-{model}"));
+                    if mute && !asked.exists() {
+                        std::fs::write(asked, "").unwrap();
+                        continue;
+                    }
                     json!({})
                 }
                 _ => json!({"model":"claude-sonnet-test","maxTokens":if model.ends_with("[1m]"){1000000}else{200000}}),

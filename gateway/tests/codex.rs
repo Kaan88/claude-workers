@@ -144,6 +144,51 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(codex.get("max_output_tokens").is_none());
 }
 
+/// Three silent models use up the time startup has. The one between them is known at once, and
+/// those that were not reached get their windows without a restart.
+#[test]
+fn a_model_without_an_answer_does_not_cost_the_others_their_windows() {
+    let gateway = Gateway::start(
+        json!({"catalog":true,"catalog_mute_once":["default","haiku","opus"]}),
+        &["--claude-catalog", "on", "--model", "sonnet[1m]"],
+        None,
+    );
+    let window =
+        |id: &str| gateway.request("GET", &format!("/v1/models/{id}"), None, None).json()["context_window"].clone();
+    assert_eq!(window("sonnet"), 200000);
+    assert!(gateway.wait_log("probe incomplete"));
+    assert!(gateway.log().contains("No answer for:"), "{}", gateway.log());
+    wait_for("the windows that were not reached", || {
+        window("sonnet%5B1m%5D") == 1000000 && window("claude-sonnet-test") == 200000
+    });
+}
+
+/// A window outlives a restart at which Claude Code tells nothing, and a damaged file only means
+/// that all are asked for again.
+#[test]
+fn windows_are_remembered_across_restarts() {
+    let state = unique_dir();
+    let file = state.join("model-windows.json");
+    let args = ["--claude-catalog", "on", "--state-dir", state.to_str().unwrap()];
+    let sonnet = |g: &Gateway| {
+        let model = g.request("GET", "/v1/models/sonnet", None, None).json();
+        (model["context_window"].clone(), model["max_output_tokens"].clone())
+    };
+    let first = Gateway::start(json!({"catalog":true}), &args, None);
+    let told = sonnet(&first);
+    assert_eq!(told, (json!(200000), json!(64000)));
+    drop(first);
+    assert_eq!(sonnet(&Gateway::start(json!({"catalog":"empty"}), &args, None)), told);
+    std::fs::write(&file, "{").unwrap();
+    let again = Gateway::start(json!({"catalog":true}), &args, None);
+    assert_eq!(sonnet(&again), told);
+    assert!(again.log().contains("model-windows.json is damaged"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["sonnet"], json!({"context":200000,"output":64000}));
+    drop(again);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
 #[test]
 fn overlapping_claude_and_antigravity_keys_authorize_only_their_own_route() {
     use model_gateway::keys::{KeyFile, KeyOptions};

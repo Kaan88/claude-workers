@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     process::Stdio,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -195,7 +195,13 @@ impl Catalog {
     }
 }
 
-pub(crate) fn start(state: &Arc<State>, policy: Option<Policy>, explicit: Vec<String>) {
+/// `unconfirmed`: the Claude models whose window Claude Code has not told since this start.
+pub(crate) fn start(
+    state: &Arc<State>,
+    policy: Option<Policy>,
+    explicit: Vec<String>,
+    mut unconfirmed: BTreeSet<String>,
+) {
     let mut ctl = state.discovery.control.lock().unwrap_or_else(|e| e.into_inner());
     ctl.policy = policy;
     ctl.baseline =
@@ -207,7 +213,7 @@ pub(crate) fn start(state: &Arc<State>, policy: Option<Policy>, explicit: Vec<St
         loop {
             tokio::select! {
                 _=shutdown.changed()=>break,
-                _=scan(&state)=>{}
+                _=async { windows(&state, &mut unconfirmed).await; scan(&state).await }=>{}
             }
             tokio::select! {
                 _=shutdown.changed()=>break,
@@ -216,6 +222,30 @@ pub(crate) fn start(state: &Arc<State>, policy: Option<Policy>, explicit: Vec<St
             }
         }
     });
+}
+
+/// Asks for the windows still unconfirmed and offers those that come. The rest wait for the next round.
+async fn windows(state: &State, unconfirmed: &mut BTreeSet<String>) {
+    if unconfirmed.is_empty() {
+        return;
+    }
+    let cat = &state.discovery;
+    let mut asked = (*cat.routing()).clone();
+    let known = asked.models.iter().filter(|m| !unconfirmed.contains(*m)).cloned().collect();
+    let within = crate::claude_catalog::BESIDE;
+    let left = crate::claude_catalog::load(&mut asked, &state.child_env, false, &known, within).await;
+    crate::claude_catalog::save_windows(&asked);
+    {
+        let _ctl = cat.control.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = (*cat.routing()).clone();
+        for model in unconfirmed.difference(&left) {
+            if let Some(limits) = asked.model_limits.get(model) {
+                next.model_limits.insert(model.clone(), *limits);
+            }
+        }
+        *cat.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    }
+    unconfirmed.retain(|m| left.contains(m));
 }
 
 async fn scan(state: &State) {
@@ -279,7 +309,7 @@ async fn claude(state: &State) -> (Option<Entries>, BTreeMap<String, String>) {
     c.model_limits.clear();
     c.upstream_models.clear();
     c.claude_aliases.clear();
-    crate::claude_catalog::load(&mut c, &state.child_env, true).await;
+    crate::claude_catalog::load(&mut c, &state.child_env, true, &BTreeSet::new(), crate::claude_catalog::BESIDE).await;
     (
         Some(
             c.models
