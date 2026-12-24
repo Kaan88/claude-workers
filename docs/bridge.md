@@ -477,9 +477,10 @@ ignore unknown flags and expose the full catalog. Add this entry under
 }
 ```
 
-The bridge reads the usual `workers.json` directly. Disabled and OpenCode
-workers are excluded from discovery and execution. Claude, Codex and
-Antigravity names receive `cc-`, `codex-` and `agy-` respectively unless
+The bridge reads enabled workers from `workers.json` directly. An OpenCode
+worker such as `glm-5.4-read` appears as `oc-glm-5.4-read` and uses the original
+agent and permissions. OpenCode, Claude, Codex and Antigravity names receive
+`oc-`, `cc-`, `codex-` and `agy-` respectively unless
 already prefixed. An optional alias after the flag selects the default.
 Otherwise the configured default wins if available, then the first visible
 worker. Use the same alias to resume a job.
@@ -487,8 +488,9 @@ worker. Use the same alias to resume a job.
 The bridge checks global `opencode.json` and `opencode.jsonc` for agent and
 provider names. A duplicate alias or unreadable host configuration leaves
 the catalog empty until corrected. Project-specific names are outside this
-check. This mode skips OpenCode model discovery and disables arbitrary
-model selection, nested delegation and MCP tasks. The separate state path
+check. Listing tools does not launch OpenCode. The bridge checks its model
+catalog when dispatching an OpenCode worker. Arbitrary model selection,
+nested delegation and MCP tasks remain disabled. The separate state path
 isolates job lists, slot counts and quota files. Claude's usual registration
 can continue to run without the flag.
 

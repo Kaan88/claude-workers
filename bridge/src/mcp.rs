@@ -898,7 +898,7 @@ pub async fn handle_message(
             }
         }
         "tools/list" => {
-            let rx_opt = demand_catalog(state.clone(), tx.clone()).await;
+            let rx_opt = demand_catalog(state.clone(), tx.clone(), false).await;
             let has_catalog = state.lock().await.cfg.catalog.is_some();
             if !has_catalog {
                 if let Some(rx) = rx_opt {
@@ -1849,10 +1849,13 @@ async fn refresh_catalog(
 async fn demand_catalog(
     state: Arc<Mutex<ServerState>>,
     tx: mpsc::UnboundedSender<String>,
+    dispatch: bool,
 ) -> Option<watch::Receiver<Option<bool>>> {
     let need_refresh = {
         let mut st = state.lock().await;
-        if st.cfg.opencode_mcp.is_some() {
+        // Listing the host's own MCP tools must not launch another OpenCode.
+        // Only fetch its catalog for a named run after the nesting guard.
+        if !dispatch && st.cfg.opencode_mcp.is_some() {
             return None;
         }
         let mode = st.cfg.worker_set().magic;
@@ -1955,14 +1958,11 @@ pub(crate) async fn run_problem_async(
             session.as_deref(),
             |_| prev_runner_map,
         );
-        if kind == WorkerRuns::OpenCode && st.cfg.opencode_mcp.is_some() {
-            return Err("OpenCode workers are unavailable in --opencode-mcp mode".into());
-        }
         (resolved_worker, prev_runner_map, kind)
     };
 
     if kind == WorkerRuns::OpenCode {
-        let rx_opt = demand_catalog(state.clone(), tx.clone()).await;
+        let rx_opt = demand_catalog(state.clone(), tx.clone(), true).await;
         let has_catalog = state.lock().await.cfg.catalog.is_some();
         if !has_catalog {
             if let Some(rx) = rx_opt {
