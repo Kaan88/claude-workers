@@ -54,7 +54,7 @@ pub enum Job {
         id: String,
         plan: Option<String>,
     },
-    /// One waiting run, or all of them.
+    /// One waiting or idle run, or all of them.
     EndWaiting {
         id: Option<String>,
         plan: Option<String>,

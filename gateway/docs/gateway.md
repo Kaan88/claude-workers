@@ -163,8 +163,9 @@ A gateway with `--codex` has one more line before its runs, `codex: <path> serve
 `agy: <path> serves <models>`, and `config.agy` and `config.agy_models` in `status --json`.
 
 A run is *waiting* while its client owes it tool results, and *idle* when its answer is complete and
-its process is only kept for the session's next message. Both hold a slot, and either is ended when a
-new request needs it, idle ones first. In `status --json` `parked` counts both, `idle` the second kind;
+its process is only kept for the session's next message. Both hold a slot. When a new
+request needs one, idle runs are ended first, whichever key they are of, then waiting ones of the
+request's own key. In `status --json` `parked` counts both, `idle` the second kind;
 each run has `parked_secs` for either and `idle`.
 
 (After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
@@ -1975,8 +1976,8 @@ Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 M
 phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
 20 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
 (`--output-tokens`; a client `max_tokens` below 32000, `--ignore-max-tokens-from`, is used and
-enforced instead), 8 runs at a time (`--max-runs`; waiting runs
-count; more get 429 unless a waiting run of the same key can be ended for them; a named key has
+enforced instead), 8 runs at a time (`--max-runs`; waiting and idle
+runs count; more get 429 unless an idle run or a waiting one of the same key can be ended for them; a named key has
 its own limit, see Named keys), 2048 messages, 128 tools,
 64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
 request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the

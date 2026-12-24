@@ -590,6 +590,7 @@ fn status() -> Status {
             draining: false,
             slots: Slots { max: 8, free: 6, in_use: 2, ..Default::default() },
             waiting_for_tools: 1,
+            idle: 0,
             requests: 64,
             runs_started: 40,
             busy_429: 0,

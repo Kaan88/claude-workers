@@ -293,14 +293,15 @@ impl App {
             if g.waiting_for_tools > 0 {
                 out.push((format!("{} waiting for tools", g.waiting_for_tools), Level::Plain));
             }
-            if g.idle > 0 {
-                out.push((format!("{} idle", g.idle), Level::Plain));
-            }
             if g.locked_addresses > 0 {
                 out.push((format!("{} locked out", g.locked_addresses), Level::Bad));
             }
             if g.version_note.is_some() {
                 out.push(("another version".into(), Level::Warn));
+            }
+            // Last: where there is no room for every chip, the warnings stay.
+            if g.idle > 0 {
+                out.push((format!("{} idle", g.idle), Level::Plain));
             }
         }
         out
