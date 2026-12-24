@@ -35,6 +35,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::valid_model_name;
+use crate::image::Image;
 use crate::openai::{self, AfterResults, Message, ToolDef};
 use crate::secret::Secret;
 use crate::stream::{CliEvent, Usage};
@@ -200,6 +201,13 @@ pub fn user_message_line(text: &str) -> Option<String> {
     (text.len() <= MAX_INPUT_BYTES).then(|| format!("{}\n", json!({"event": "user", "message": {"content": text}})))
 }
 
+/// The gateway's own tool that shows the model a picture: AGY's stream-json input takes only text
+/// (seen with AGY 1.6.4), its MCP results take small pictures.
+pub const VIEWER: &str = "gateway_view_picture";
+
+/// The longest text a picture's pieces go beside. AGY counts all text of a result together.
+const MAX_BESIDE_PICTURE: usize = 8_000;
+
 /// The longest tool result AGY gives the model whole, in UTF-8 bytes of all its text blocks
 /// together (measured with AGY 1.6.3, which has no setting for it). Of a longer one the model
 /// gets the two ends and the name of a file on this machine.
@@ -235,6 +243,8 @@ pub(crate) struct LongResults {
     /// The most text kept, in bytes. The oldest result goes first.
     most: usize,
     kept: Mutex<Kept>,
+    /// The pictures the model may look at.
+    pictures: Mutex<Vec<Image>>,
     /// The model has used up its reads: the run ends, whatever the model does next.
     spent: AtomicBool,
 }
@@ -266,16 +276,72 @@ impl LongResults {
             tool = format!("read_result_part_{number}");
         }
         let kept = Mutex::new(Kept { results: VecDeque::new(), reads: SPARE_READS });
-        Self { tool, most, kept, spent: AtomicBool::new(false) }
+        Self { tool, most, kept, pictures: Mutex::default(), spent: AtomicBool::new(false) }
     }
 
     pub fn is_spent(&self) -> bool {
         self.spent.load(Ordering::SeqCst)
     }
 
-    /// Whether there is a result the model may read parts of.
+    /// Pictures the model is told of by their markers.
+    pub fn add_pictures(&self, images: impl IntoIterator<Item = Image>) {
+        let mut pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        for image in images {
+            if !pictures.contains(&image) {
+                pictures.push(image);
+            }
+        }
+    }
+
+    /// The picture a call of the viewer asks for, or what the model is told instead. It counts as a read.
+    pub fn picture(&self, arguments: &Value) -> Result<Image, String> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(left) = kept.reads.checked_sub(1) else {
+            self.spent.store(true, Ordering::SeqCst);
+            return Err(crate::run::TOO_MANY_READS.to_owned());
+        };
+        kept.reads = left;
+        drop(kept);
+        let id = arguments["picture"].as_str().unwrap_or_default().trim();
+        let pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = pictures.iter().find(|image| image.id() == id).cloned();
+        found.ok_or_else(|| "there is no picture with this id: give the id that stands after \"picture\"".to_owned())
+    }
+
+    pub fn viewer(&self) -> Value {
+        json!({
+            "name": VIEWER,
+            "description": "Shows you a picture of this conversation. Where the text says [picture ID: ...] there is \
+                a picture you have not seen: call this with the ID before you say anything about it. It runs in \
+                the gateway and changes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"picture": {"type": "string", "description": "The ID of the picture."}},
+                "required": ["picture"],
+            },
+        })
+    }
+
+    /// Takes the pictures out of a result that goes to the model as text, and puts markers there.
+    pub fn mark_pictures(&self, reply: &mut crate::run::ToolReply) {
+        for image in &reply.images {
+            reply.text.push('\n');
+            reply.text.push_str(&image.marker());
+        }
+        self.add_pictures(std::mem::take(&mut reply.images));
+    }
+
+    /// The same unless its one picture can go beside its text.
+    pub fn mark_most_pictures(&self, reply: &mut crate::run::ToolReply) {
+        if reply.images.len() > 1 || reply.text.len() > MAX_BESIDE_PICTURE {
+            self.mark_pictures(reply);
+        }
+    }
+
+    /// Whether there is a result the model may read parts of, or a picture it may look at.
     pub fn any(&self) -> bool {
-        !self.kept.lock().unwrap_or_else(PoisonError::into_inner).results.is_empty()
+        !self.pictures.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            || !self.kept.lock().unwrap_or_else(PoisonError::into_inner).results.is_empty()
     }
 
     pub fn definition(&self) -> Value {

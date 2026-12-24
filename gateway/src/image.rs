@@ -46,6 +46,17 @@ impl Image {
         serde_json::json!({"type": "image", "data": self.data, "mimeType": self.media_type})
     }
 
+    /// A short name for the image, the same whenever the client sends it again.
+    pub(crate) fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&self.data)[..6].iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// What stands in a text for an image that AGY's model has to ask for.
+    pub(crate) fn marker(&self) -> String {
+        format!("[picture {}: look at it with the tool {}]", self.id(), crate::agy::VIEWER)
+    }
+
     pub fn block(&self) -> Value {
         json!({"type": "image", "source": {"type": "base64", "media_type": self.media_type, "data": self.data}})
     }

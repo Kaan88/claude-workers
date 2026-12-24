@@ -68,7 +68,7 @@ pub(crate) fn public_id(c: &Config, provider: &str, id: &str) -> Option<String> 
     (valid_model_name(&name) && !c.models.contains(&name)).then_some(name)
 }
 
-fn insert(c: &mut Config, provider: &str, id: &str, limits: ModelLimits) {
+pub(crate) fn insert(c: &mut Config, provider: &str, id: &str, limits: ModelLimits) {
     let at = match provider {
         "Codex" => {
             c.codex_models.push(id.into());
@@ -172,6 +172,7 @@ impl Catalog {
                     config.upstream_models.insert(model.into(), raw.clone());
                 }
                 insert(&mut config, provider, model, *limits);
+                crate::codex::offer_tiers(&mut config, model);
                 next = Some(config);
             }
             _ => return Err("discovery state changed or scan in progress; refresh the panel"),
@@ -204,8 +205,14 @@ pub(crate) fn start(
 ) {
     let mut ctl = state.discovery.control.lock().unwrap_or_else(|e| e.into_inner());
     ctl.policy = policy;
-    ctl.baseline =
-        state.config.models.iter().filter(|m| !explicit.contains(m)).map(|m| (m.clone(), "Claude".into())).collect();
+    ctl.baseline = state
+        .config
+        .models
+        .iter()
+        // The faster Codex versions are generated anew at each start.
+        .filter(|m| !explicit.contains(m) && !state.config.codex_tiers.contains_key(*m))
+        .map(|m| (m.clone(), "Claude".into()))
+        .collect();
     drop(ctl);
     let state = state.clone();
     tokio::spawn(async move {
@@ -316,6 +323,7 @@ async fn claude(state: &State) -> (Option<Entries>, BTreeMap<String, String>) {
     c.agy_models.clear();
     c.model_limits.clear();
     c.upstream_models.clear();
+    c.codex_tiers.clear();
     c.claude_aliases.clear();
     let none = BTreeSet::new();
     let round = crate::claude_catalog::Round::Beside(&none);

@@ -1120,22 +1120,6 @@ async fn answer(
             }
         }
     }
-    if !backend.supports_image_input()
-        && (shape.images > 0
-            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
-    {
-        // The run that waits for these results can never get them.
-        let mut results = chat.trailing_results();
-        if results.is_empty() {
-            use openai::AfterResults::{Reminders, UserTurn, Words};
-            if let Some(Reminders(with) | UserTurn(with) | Words(with, _)) = chat.after_results() {
-                results = with;
-            }
-        }
-        results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
-        run::abandon(&state.registry, &results, key.as_ref());
-        return Err(Refusal::AgyImages);
-    }
     // Reserve before possibly abandoning a waiting turn. A competing request
     // must not start another run in the gap between eviction and replacement.
     let reservation = match (session, key.as_ref()) {
@@ -1211,7 +1195,7 @@ async fn answer(
             handle.tool_history(&chat, &limits);
             let words = words.map(|said| {
                 let nonce = random_hex(8).ok().filter(|_| backend == run::Backend::Agy);
-                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.text());
+                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.marked_text());
                 run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
             });
             if !run::resume(&handle, results, words, &chat, payer(), sink).await {

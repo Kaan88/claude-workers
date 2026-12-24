@@ -92,7 +92,9 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                         "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}})
                 })
                 .collect();
-            tools.extend(run.long_results.as_ref().map(|long| long.definition()));
+            if let Some(long) = &run.long_results {
+                tools.extend([long.definition(), long.viewer()]);
+            }
             if let Some(tx) = &run.terminal_tools {
                 let _ = tx.try_send(());
             }
@@ -108,6 +110,18 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                     id,
                     Ok(match part {
                         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                        Err(why) => tool_error(&why),
+                    }),
+                );
+            }
+            if let Some(long) = run.long_results.as_ref().filter(|_| name == crate::agy::VIEWER) {
+                let Some(picture) = run.with_pass(pass, || long.picture(&params["arguments"])) else {
+                    return unauthorized();
+                };
+                return rpc(
+                    id,
+                    Ok(match picture {
+                        Ok(image) => json!({"content": crate::image_output::pieces(image).await, "isError": false}),
                         Err(why) => tool_error(&why),
                     }),
                 );
@@ -164,10 +178,17 @@ async fn held(
     match answer.await {
         Ok(mut reply) => {
             if let Some(long) = &run.long_results {
+                long.mark_most_pictures(&mut reply);
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
             let mut content = vec![json!({"type": "text", "text": reply.text})];
-            content.extend(reply.images.iter().map(Image::mcp_block));
+            if run.long_results.is_some() {
+                for image in reply.images {
+                    content.extend(crate::image_output::pieces(image).await);
+                }
+            } else {
+                content.extend(reply.images.iter().map(Image::mcp_block));
+            }
             rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
         }
         Err(_) => rpc(id, Ok(tool_error("the run has ended"))),

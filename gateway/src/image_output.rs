@@ -214,6 +214,110 @@ fn cover(source: RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Er
     RgbaImage::from_raw(width, height, target.into_vec()).ok_or(Error::Encode)
 }
 
+/// The most bytes of one picture in a tool result that AGY 1.6.4 shows the model (8,560 were
+/// shown, 15,652 were not). There can be several in one result: 12 were all seen.
+const MAX_PIECE_BYTES: usize = 8_000;
+/// Each costs the model about 1,100 tokens, whatever its size.
+const MAX_PIECES: usize = 16;
+const PIECE_SIDE: u32 = 512;
+const SMALLEST_SIDE: u32 = 96;
+const LONGEST_SIDE: u32 = 1568;
+
+/// A picture as MCP content AGY shows its model: whole if it is small, else in pieces with a list
+/// of where each belongs.
+pub(crate) async fn pieces(image: Image) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let failed = || vec![json!({"type": "text", "text": "[This picture could not be read. Tell the user.]"})];
+    let Ok(permit) = RENDERER.acquire().await else { return failed() };
+    let cut = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cut_up(image)
+    });
+    let Ok(Ok((about, images))) = cut.await else { return failed() };
+    let about = about.map(|text| json!({"type": "text", "text": text}));
+    about.into_iter().chain(images.iter().map(Image::mcp_block)).collect()
+}
+
+fn cut_up(image: Image) -> Result<(Option<String>, Vec<Image>), Error> {
+    let bytes = image.bytes().ok_or(Error::Decode)?;
+    if bytes.len() <= MAX_PIECE_BYTES {
+        return Ok((None, vec![image]));
+    }
+    let mut limits = decode_limits(MAX_DECODE_BYTES);
+    let mut decoder = open_header(&bytes, limits.clone())?;
+    let (width, height) = checked_dimensions(&decoder)?;
+    limits.reserve(decoder.total_bytes()).map_err(Error::decode)?;
+    decoder.set_limits(limits).map_err(Error::decode)?;
+    let mut pixels = DynamicImage::from_decoder(decoder).map_err(Error::decode)?.into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let mut longest = LONGEST_SIDE.min(width.max(height));
+    loop {
+        let scaled = |side: u32| (u64::from(side) * u64::from(longest) / u64::from(width.max(height))).max(1) as u32;
+        let size = (scaled(width), scaled(height));
+        let shown = if size == (width, height) { pixels.clone() } else { cover(pixels.clone(), size)? };
+        let mut out = Vec::new();
+        for y in (0..size.1).step_by(PIECE_SIDE as usize) {
+            for x in (0..size.0).step_by(PIECE_SIDE as usize) {
+                let area = (x, y, PIECE_SIDE.min(size.0 - x), PIECE_SIDE.min(size.1 - y));
+                piece(&shown, area, &mut out)?;
+            }
+        }
+        if out.len() <= MAX_PIECES || longest <= PIECE_SIDE {
+            let mut about = format!(
+                "[A picture of {width}x{height} pixels, shown at {}x{} in {} pieces that join without gaps. \
+                 Take them as one picture. Their places (left, top, width, height), in order:",
+                size.0,
+                size.1,
+                out.len()
+            );
+            for ((x, y, w, h), _) in &out {
+                about.push_str(&format!(" ({x},{y},{w},{h})"));
+            }
+            about.push(']');
+            return Ok((Some(about), out.into_iter().map(|(_, image)| image).collect()));
+        }
+        longest = longest * 3 / 4;
+    }
+}
+
+type Area = (u32, u32, u32, u32);
+
+/// One area as a picture that is small enough, or cut in two until it is.
+fn piece(pixels: &RgbaImage, area: Area, out: &mut Vec<(Area, Image)>) -> Result<(), Error> {
+    let (x, y, w, h) = area;
+    let part = image::imageops::crop_imm(pixels, x, y, w, h).to_image();
+    let small = w.max(h) <= SMALLEST_SIDE;
+    let tries = [(Format::Png, 0), (Format::Jpeg, 80), (Format::Jpeg, 60), (Format::Jpeg, 45)];
+    let last = [(Format::Jpeg, 20), (Format::Jpeg, 1)];
+    for &(format, compression) in tries.iter().chain(last.iter().filter(|_| small)) {
+        let settings = Settings { size: None, format, compression };
+        match settings.encode(part.clone(), false, MAX_PIECE_BYTES) {
+            Ok(bytes) => {
+                out.push((area, Image::from_bytes(&bytes).ok_or(Error::Encode)?));
+                return Ok(());
+            }
+            Err(Error::TooLarge) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if small {
+        return Err(Error::Encode);
+    }
+    let (first, second) = if w >= h {
+        ((x, y, w / 2, h), (x + w / 2, y, w - w / 2, h))
+    } else {
+        ((x, y, w, h / 2), (x, y + h / 2, w, h - h / 2))
+    };
+    piece(pixels, first, out)?;
+    piece(pixels, second, out)
+}
+
 struct BoundedBytes {
     bytes: Vec<u8>,
     max: usize,

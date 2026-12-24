@@ -279,6 +279,7 @@ pub(crate) fn words_fit(handle: &RunHandle, results: &[ToolOut], words: &openai:
     let Some(replies) = map_results(&calls, results) else { return true };
     let told = |(_, mut reply): (String, ToolReply)| {
         if let Some(long) = &handle.long_results {
+            long.mark_pictures(&mut reply);
             reply.text = long.preview(reply.text, reply.is_error, reply.notes);
         }
         openai::Answered { name: "n".repeat(64), arguments: "a".repeat(ARGUMENTS_TOLD + 3), reply }
@@ -398,6 +399,7 @@ impl Actor {
         let mut done = Vec::with_capacity(results.len());
         for (call, mut reply) in results {
             if let Some(long) = &self.handle.long_results {
+                long.mark_pictures(&mut reply);
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
             done.push(openai::Answered {
@@ -405,6 +407,9 @@ impl Actor {
                 arguments: self.asked.remove(&call).unwrap_or_default(),
                 reply,
             });
+        }
+        if let Some(long) = &self.handle.long_results {
+            long.add_pictures(words.said.image_list());
         }
         let nonce = random_hex(8).map_err(|_| End::Internal)?;
         let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce));

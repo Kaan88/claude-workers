@@ -300,7 +300,7 @@ fn streaming_and_result_fallback_and_three_backend_routing() {
 }
 
 #[test]
-fn agy_errors_and_exits_and_image_refusal() {
+fn agy_errors_and_exits_and_an_image() {
     let gateway = agy_gateway(plain(), &[]);
 
     // Error result -> 502 with fixed gateway sentence, never leaking CLI error text.
@@ -315,7 +315,7 @@ fn agy_errors_and_exits_and_image_refusal() {
     assert_eq!(r.status, 502, "{}", r.body);
     assert_eq!(r.json()["error"]["message"], "the Antigravity CLI ended without an answer");
 
-    // Image input refused with 400 before starting agy.
+    // An image starts agy, which gets it through a tool of the gateway's.
     let body = json!({
         "model": AGY_MODEL,
         "messages": [{
@@ -327,9 +327,8 @@ fn agy_errors_and_exits_and_image_refusal() {
         }]
     });
     let r = gateway.chat(None, &body);
-    assert_eq!(r.status, 400, "{}", r.body);
-    assert_eq!(r.json()["error"]["code"], "unsupported_content");
-    assert_eq!(gateway.wait_records(2).len(), 2, "image request did not start agy");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(gateway.wait_records(3).len(), 3);
     gateway.assert_no_cli_left();
 }
 
