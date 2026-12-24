@@ -197,7 +197,7 @@ fn read_item(item: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
             let content = item.get("content");
             match field("role")? {
                 "system" | "developer" => out.push(Message::System(openai::text_of(content)?)),
-                "user" => out.push(Message::User(openai::user_content(content, limits, images)?)),
+                "user" => out.push(Message::User(openai::user_message(content, limits, images)?)),
                 "assistant" => {
                     let text = openai::text_of(content)?;
                     match out.last_mut() {

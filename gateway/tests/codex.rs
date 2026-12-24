@@ -422,7 +422,7 @@ fn resumed_turn_uses_only_new_rollout_records_and_reconciles_tool_usage() {
     assert_eq!(last["usage"]["prompt_tokens"], 1920, "{last}");
     assert_eq!(last["usage"]["completion_tokens"], 5);
     let records = g.records();
-    let r = records.iter().find(|r| args_of(r).contains(&"resume".into())).unwrap();
+    let r = records.iter().find(|r| r["resumed"] == true).unwrap();
     assert_ne!(records[0]["mcp_url"], records[1]["mcp_url"]);
     assert_ne!(records[0]["mcp_secret"], records[1]["mcp_secret"]);
     wait_for("cleanup", || !Path::new(r["codex_home"].as_str().unwrap()).exists());

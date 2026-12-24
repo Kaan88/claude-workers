@@ -157,8 +157,8 @@ fn agy_options(req: &ChatRequest, limits: &Limits, choice: &openai::Choice) -> O
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
 }
 
-/// Match trailing_results and AfterResults::Reminders. The entire block, including
-/// client notes, is part of the history on the next round.
+/// Match trailing_results, AfterResults::Reminders and AfterResults::Words. The entire block,
+/// client notes and the user's words included, is part of the history on the next round.
 fn tool_boundary(messages: &[Message]) -> Option<usize> {
     let last = messages.iter().rposition(|m| matches!(m, Message::Tool { .. }))?;
     let start = messages[..last]
@@ -623,7 +623,7 @@ pub(crate) async fn send_turn(
     let (accepted, rx) = oneshot::channel();
     let sent = Sent::new(req);
     let allowed = Allowed::new(req);
-    let turn = FollowUp { input: Some((input, accepted)), results: vec![], sink, sent, payer, allowed };
+    let turn = FollowUp { input: Some((input, accepted)), results: vec![], words: None, sink, sent, payer, allowed };
     match h.follow_tx.send(turn).await {
         Ok(()) => rx.await.unwrap_or_else(|_| Err(registry.bequeath(h))),
         // It was leaving before the turn came.
