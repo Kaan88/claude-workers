@@ -126,7 +126,7 @@ fn model_names_select_only_the_authorized_profile_and_survive_restart() {
 fn saving_names_keeps_what_the_file_holds_for_others() {
     let dir = unique_dir();
     let state = dir.join("state");
-    std::fs::create_dir_all(&state).unwrap();
+    model_gateway::keys::make_private_dir(&state).unwrap();
     let file = state.join("claude-model-names.json");
     std::fs::write(&file, r#"{"away":"{model}-away"}"#).unwrap();
     let path = dir.join("keys.json");
