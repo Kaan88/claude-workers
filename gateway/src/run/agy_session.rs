@@ -270,12 +270,21 @@ pub(crate) async fn reserve(
 }
 
 /// Whether the message that gives a waiting run these results and the user's words is sure to be
-/// short enough (see [`Actor::resume_agy`]). Asked before its process is ended for them.
-pub(crate) fn words_fit(results: &[ToolOut], words: &openai::Content) -> bool {
-    // The call and its arguments, the tags and the sentences around them.
-    const AROUND: usize = ARGUMENTS_TOLD + 500;
-    let results = results.iter().map(|r| r.text.len().min(agy::most_at_once(r.is_error)) + AROUND);
-    words.text().len() + results.sum::<usize>() + AROUND <= agy::MAX_INPUT_BYTES
+/// short enough (see [`Actor::resume_agy`]). Asked before its process is ended for them. It is
+/// written as it will be, with the calls the client left out; only names and arguments, which
+/// the run's actor has, count as the longest there can be.
+pub(crate) fn words_fit(handle: &RunHandle, results: &[ToolOut], words: &openai::Content) -> bool {
+    let calls = handle.parked().as_ref().map(|parked| parked.calls.clone()).unwrap_or_default();
+    // What does not belong to these calls is refused by `continuation`.
+    let Some(replies) = map_results(&calls, results) else { return true };
+    let told = |(_, mut reply): (String, ToolReply)| {
+        if let Some(long) = &handle.long_results {
+            reply.text = long.preview(reply.text, reply.is_error, reply.notes);
+        }
+        openai::Answered { name: "n".repeat(64), arguments: "a".repeat(ARGUMENTS_TOLD + 3), reply }
+    };
+    let told: Vec<_> = replies.into_iter().map(told).collect();
+    openai::results_then_words(&told, words, &"0".repeat(16)).len() <= agy::MAX_INPUT_BYTES
 }
 
 /// The kept conversation this request goes on in. One it does not match stays where it is: it is

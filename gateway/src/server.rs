@@ -892,7 +892,7 @@ fn results_of(
             None => return Ok(Follow::default()),
         };
     }
-    let waiting: Vec<_> = results.iter().filter_map(|t| state.registry.waiting(&t.id, key)).collect();
+    let waiting: Vec<_> = state.registry.waiting_all(&results, key).into_iter().flatten().collect();
     let Some(handle) = waiting.first() else {
         // The user's words are with a run that is at work on them: a second would answer them too.
         if words.is_some() && state.registry.answering(&results, key) {
@@ -1095,11 +1095,11 @@ async fn answer(
     let Follow { results, words, room: room_coming } =
         results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
     // Neither way to give them to the run that waits is open: it goes on waiting.
-    if backend == run::Backend::Agy
-        && too_long
-        && words.as_ref().is_some_and(|said| !run::agy_session::words_fit(&results, said))
-    {
-        return Err(Refusal::AgyInputTooLong);
+    if let (run::Backend::Agy, true, Some(said)) = (backend, too_long, &words) {
+        let waiting = state.registry.waiting_all(&results, key.as_ref()).into_iter().flatten().next();
+        if waiting.is_some_and(|h| !run::agy_session::words_fit(&h, &results, said)) {
+            return Err(Refusal::AgyInputTooLong);
+        }
     }
     let payer = || run::Payer::new(state, &meta, &chat.model);
     match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {

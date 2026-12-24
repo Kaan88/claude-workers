@@ -536,6 +536,12 @@ impl RunHandle {
         self.pass().number == number
     }
 
+    /// Does this if the pass is the run's present one. No other process takes over meanwhile.
+    pub(crate) fn with_pass<T>(&self, number: u32, work: impl FnOnce() -> T) -> Option<T> {
+        let pass = self.pass();
+        (pass.number == number).then(work)
+    }
+
     fn pass(&self) -> MutexGuard<'_, Pass> {
         self.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -820,6 +826,14 @@ impl Registry {
     /// end a run that is not its own key's.
     pub fn waiting(&self, call_id: &str, key: Option<&Secret>) -> Option<Arc<RunHandle>> {
         self.by_call(call_id).filter(|h| h.key_matches(key))
+    }
+
+    /// [`Registry::waiting`] for all calls of a request at one moment. Looked up one by one, half of
+    /// them could be gone when a copy of the request takes them meanwhile, and the run that
+    /// answers the copy would be ended as one that does not match.
+    pub(crate) fn waiting_all(&self, results: &[ToolOut], key: Option<&Secret>) -> Vec<Option<Arc<RunHandle>>> {
+        let inner = self.inner();
+        results.iter().map(|t| inner.calls.get(&t.id).filter(|h| h.key_matches(key)).cloned()).collect()
     }
 
     /// Whether a run of this key is at work on the results of these calls: the same request came
@@ -1148,7 +1162,7 @@ pub enum Continuation {
 
 pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
     // Only runs of this key are looked at, before anything of a run is taken or ended.
-    let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.waiting(&t.id, key)).collect();
+    let handles = registry.waiting_all(trailing, key);
     let Some(handle) = handles.iter().flatten().next().cloned() else {
         // No id names a live run of this key: nothing to continue (no tool results, or the run
         // is gone because the gateway restarted or the run timed out, or the ids are those of
@@ -3490,6 +3504,30 @@ mod tests {
         assert_eq!(map_results(&parked(), &given), Some(replies(&[("toolu_1", "A", false), ("toolu_2", "B", true)])));
     }
 
+    /// A message close to the longest: what is told of the calls the client left out counts too.
+    #[test]
+    fn the_size_of_a_handoff_counts_the_calls_the_client_left_out() {
+        let h = handle("gemini", None);
+        let given = results(&[("call_0", "Paris: 20")]);
+        let words = openai::Content::from("w".repeat(188_000).as_str());
+        let fits = |calls: usize| {
+            let call =
+                |n| CallMap { gateway_id: format!("call_{n}"), tool_use_id: format!("t{n}"), name: "lookup".into() };
+            *h.parked() = Some(Parked { calls: (0..calls).map(call).collect(), since: Instant::now() });
+            agy_session::words_fit(&h, &given, &words)
+        };
+        assert!(fits(1));
+        assert!(!fits(20));
+        // It is longer than AGY takes also with the shortest arguments.
+        let told = |n: usize| openai::Answered {
+            name: "lookup".into(),
+            arguments: "{}".into(),
+            reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
+        };
+        let told: Vec<_> = (0..20).map(told).collect();
+        assert!(openai::results_then_words(&told, &words, "0123456789abcdef").len() > agy::MAX_INPUT_BYTES);
+    }
+
     #[test]
     fn answers_left_out_calls_and_refuses_extra_duplicate_or_unknown_ids() {
         assert_eq!(
@@ -3827,6 +3865,29 @@ mod tests {
         registry.add_calls(&parked(), &h);
         let partial = results(&[("call_a", "A"), ("call_zzz", "B")]);
         assert!(matches!(continuation(&registry, &partial, "haiku", None), Continuation::Refuse));
+    }
+
+    /// Two copies of a request with several calls, at the same moment: one goes on in the run, and
+    /// the other does not end it.
+    #[test]
+    fn a_copy_of_a_request_does_not_end_the_run_that_took_it() {
+        let ok = results(&[("call_a", "A"), ("call_b", "B")]);
+        for round in 0..3000 {
+            let registry = Registry::default();
+            let h = handle("haiku", None);
+            registry.insert_run(&h, None);
+            registry.add_calls(&parked(), &h);
+            let start = std::sync::Barrier::new(2);
+            let ask = || {
+                start.wait();
+                matches!(continuation(&registry, &ok, "haiku", None), Continuation::Continue(..))
+            };
+            let went_on = std::thread::scope(|scope| {
+                let other = scope.spawn(ask);
+                [ask(), other.join().unwrap()]
+            });
+            assert!(went_on[0] != went_on[1] && !registry.is_leaving(&h), "round {round}: {went_on:?}");
+        }
     }
 
     #[test]

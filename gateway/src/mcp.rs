@@ -101,9 +101,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             if let Some(long) = run.long_results.as_ref().filter(|long| long.tool == name) {
+                let Some(part) = run.with_pass(pass, || long.part(&params["arguments"])) else {
+                    return unauthorized();
+                };
                 return rpc(
                     id,
-                    Ok(match long.part(&params["arguments"]) {
+                    Ok(match part {
                         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                         Err(why) => tool_error(&why),
                     }),

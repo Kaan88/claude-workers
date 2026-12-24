@@ -253,17 +253,8 @@ struct Long {
     notes: Option<usize>,
 }
 
-/// The most of a result that is given at once: a longer one goes in parts.
-pub(crate) fn most_at_once(is_error: bool) -> usize {
-    if is_error {
-        MAX_ERROR_BYTES
-    } else {
-        MAX_RESULT_BYTES
-    }
-}
-
 fn is_long(text: &str, is_error: bool) -> bool {
-    text.len() > most_at_once(is_error)
+    text.len() > if is_error { MAX_ERROR_BYTES } else { MAX_RESULT_BYTES }
 }
 
 impl LongResults {
@@ -323,18 +314,29 @@ impl LongResults {
     /// A result as AGY can take it: unchanged if it is short, else its first part.
     /// `notes`: where the client's notes begin in it.
     pub fn first(&self, text: String, is_error: bool, notes: Option<usize>) -> String {
+        let (first, long) = self.cut(text, is_error, notes);
+        if let Some(long) = long {
+            let reads = 2 * long.starts.len();
+            self.keep(long).reads += reads;
+        }
+        first
+    }
+
+    /// What `first` gives, and the long result it is the beginning of, which is not kept yet.
+    fn cut(&self, text: String, is_error: bool, notes: Option<usize>) -> (String, Option<Long>) {
         if !is_long(&text, is_error) {
-            return text;
+            return (text, None);
         }
         let long = Long::new(text, notes);
         let (count, bytes) = (long.starts.len(), long.text.len());
         if bytes > self.most {
             // Not to be expected: a result came in a request of at most `most` bytes.
-            return format!(
+            let beginning = format!(
                 "[This tool result has {bytes} bytes, more than the gateway can keep. Only its beginning follows; \
                  the rest is not available.]\n{}",
                 long.part(1).unwrap_or_default()
             );
+            return (beginning, None);
         }
         let which = if count <= READ_ALL_PARTS {
             format!("Before you go on, read all the others, up to part {count},")
@@ -359,9 +361,12 @@ impl LongResults {
             long.id,
             long.part(1).unwrap_or_default()
         );
-        let reads = 2 * count;
-        self.keep(long).reads += reads;
-        first
+        (first, Some(long))
+    }
+
+    /// What `first` gives, when it is only asked how long that is.
+    pub(crate) fn preview(&self, text: String, is_error: bool, notes: Option<usize>) -> String {
+        self.cut(text, is_error, notes).0
     }
 
     /// The long results of a conversation that goes on in a new process, from the client's

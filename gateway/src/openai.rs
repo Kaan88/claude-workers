@@ -449,7 +449,7 @@ impl Content {
         for part in &self.0 {
             match part {
                 Part::Text(text) if text.trim().is_empty() => {}
-                Part::Text(text) if only_reminders(text) => notes.push(text.as_str()),
+                Part::Text(text) if only_notes(text) => notes.push(text.as_str()),
                 _ => words.0.push(part.clone()),
             }
         }
@@ -827,7 +827,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
                 // A picture sent with the words is the user's, as they are.
                 Part::Image(_) if said => words.0.push(part.clone()),
                 Part::Text(text) if text.trim().is_empty() => {}
-                Part::Text(text) if only_reminders(text) && !may_hold_words(text) => {
+                Part::Text(text) if only_notes(text) => {
                     if !added.is_empty() {
                         added.push_str("\n\n");
                     }
@@ -923,7 +923,7 @@ fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
         _ => (rest, ""),
     };
     let words: Vec<_> = rest.strip_suffix(WORDS_CLOSE)?.split(&between).collect();
-    if words.iter().any(|w| w.contains("</system-reminder>\n<system-reminder>")) {
+    if words.iter().any(|w| joins_reminders(w)) {
         return None;
     }
     Some(Meanwhile { notice, words, note })
@@ -938,6 +938,17 @@ fn is_note(text: &str) -> bool {
     date.len() == 10
         && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
         && branch.is_some_and(|branch| !branch.contains('\n'))
+}
+
+/// Whether a text is only the client's: reminders, with no words of the user's in them.
+fn only_notes(text: &str) -> bool {
+    only_reminders(text) && !may_hold_words(text)
+}
+
+/// Whether the end of one reminder and the beginning of another stand in a text, with nothing but
+/// white space between them.
+fn joins_reminders(text: &str) -> bool {
+    text.split("</system-reminder>").skip(1).any(|rest| rest.trim_start().starts_with("<system-reminder>"))
 }
 
 /// Whether a text of reminders alone may hold words of the user's that cannot be told from the
@@ -964,11 +975,12 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
         block(&mut out, "tool_call", &format!(" name=\"{name}\""), nonce, arguments);
         block(&mut out, "tool_result", &format!(" name=\"{name}\"{error}"), nonce, &reply.text);
     }
-    // AGY 1.6.3 makes the calls of a step one after the other, and the model asks again for those
-    // that its process did not get to.
+    // AGY 1.6.3 makes the calls of a step one after the other. Those before these have their results
+    // in the conversation, and the model asks again for those that its process did not get to.
     out.push_text(
-        "If you asked for other calls in the same step, they were not made. Ask for them again if they are still \
-         needed.\n\n",
+        "If you asked for other calls in the same step, look for their results earlier in this conversation. A call \
+         without one was not made: ask for it again if it is still needed. Never repeat a call that has its \
+         result.\n\n",
     );
     out.push_text("The user now says:\n");
     out.append(words);
@@ -2132,6 +2144,9 @@ mod tests {
         let odd = [
             format!("{}\n{page}", wrap("hi")),
             wrap(&pasted),
+            format!("{}\n\n{page}", wrap("hi")),
+            format!("{}\r\n{page}", wrap("hi")),
+            format!("{} {page}", wrap("hi")),
             format!("{notice}\n{}", wrap("why </task-notification>?")),
         ];
         for text in &odd {

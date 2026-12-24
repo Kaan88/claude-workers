@@ -1003,7 +1003,10 @@ same way). A conversation of several turns begins with the gateway's own words a
   data. A client has to break such tags in what it quotes, as Switch does. A joined text in which
   the user's words cannot be told from the rest starts a new turn, whole: another reminder of the client's after the
   words, words that hold the end of one reminder and the beginning of another, or words after a
-  notice that hold `</task-notification>`. Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a marker, so there is none for a tool's output to copy.
+  notice that hold `</task-notification>`. One case cannot be seen in a joined text: words that hold a
+  whole copy of Switch's note at their end, or of the wrapper's end and beginning, are taken apart there.
+  Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a
+  marker, so there is none for a tool's output to copy.
 
   How the words get there depends on the CLI:
 
@@ -1012,7 +1015,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   | Claude, newer than Opus 4.7 | Writes a user line to the waiting process, and hands over the results once the CLI says it has read the line (`command_lifecycle`). The model gets it as a user message before its next step (CLI 2.1.355). |
   | Claude, Opus 4.7, Sonnet 4.6, Haiku 4.5 and older | Starts a fresh run from the whole conversation: for these models the CLI writes the words into the tool's result. The same for a model whose version the gateway cannot read. |
   | Codex | Sends `turn/steer` to the waiting `codex app-server` (codex-cli 0.179.0), and the results once Codex has confirmed it. `codex exec` takes no input during a turn. |
-  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the calls and results as data and then the words, in one user message, and a new tool secret. It makes the calls of a step one after the other: the model is told that those the ended process did not get to were not made, and asks for them again. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
+  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the calls and results as data and then the words, in one user message, and a new tool secret. It makes the calls of a step one after the other: the model is told to ask again for those that have no result in the conversation, and for no others. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
 
   A Claude run in interactive mode and a Codex run without a private `CODEX_HOME` cannot take words;
   they too start afresh. The Claude CLI keeps a line that begins with `/` until the turn is over, so
@@ -1526,7 +1529,8 @@ the client note. What differs:
   instructions (a request with a one-line system prompt had 6013 input tokens, one without any
   11420). Without a system prompt Codex's own instructions, those of a coding agent, are in
   force.
-- **Streaming is one message at a time.** Codex writes whole messages, never pieces of one, so a
+- **Streaming is one message at a time.** `codex exec` writes whole messages, and the pieces that
+  `codex app-server` tells of are not used, so a
   streamed answer arrives as one delta per message: usually one for the whole answer. Several
   messages of one response (a few words before a tool call, then the answer) are joined with a
   blank line. Heartbeats keep the stream open meanwhile.

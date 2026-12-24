@@ -488,7 +488,13 @@ mod tests {
         assert!(!old.exists() && live.work.exists() && other.exists() && file.exists());
         assert!(!old_plain.exists() && old_live.exists(), "a held lock keeps an old-named directory too");
         drop(held);
-        assert_eq!(sweep_in(&temp, hour, none), 1);
+        // On Unix a process that another test is just starting has the lock too, until it runs its own
+        // program.
+        let since = std::time::Instant::now();
+        while sweep_in(&temp, hour, none) == 0 {
+            assert!(since.elapsed() < Duration::from_secs(10), "the lock is still held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!old_live.exists());
         // Still locked after being looked at three times; gone with its run.
         assert!(matches!(crate::keys::lock_file(&live.root.join(LOCK), None), Ok(None)));

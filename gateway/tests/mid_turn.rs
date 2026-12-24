@@ -309,7 +309,19 @@ fn an_antigravity_step_that_was_not_over_is_told_as_that() {
     // The result alone does not say what it answers.
     let (call, rest) = next.split_once(r#"{"city":"Paris"}"#).expect("the call's arguments");
     assert!(call.contains("<tool_call name=\"lookup\"") && rest.contains("\n20\n</tool_result"), "{next}");
-    assert!(rest.contains("they were not made. Ask for them again") && !next.contains("Oslo"), "{next}");
+    assert!(rest.contains("without one was not made: ask for it again") && !next.contains("Oslo"), "{next}");
+    talk.end();
+    // With the second one's result, the first call is made and has its own in the conversation.
+    let mut talk = Talk::begin(Agy, true, "one by one");
+    talk.answer_calls(&["20"], &[]);
+    talk.send();
+    assert_eq!(talk.calls().len(), 1);
+    talk.answer_calls(&["25"], &[wrap(WISH)]);
+    talk.send();
+    let prompts: Vec<_> = talk.records().iter().map(|r| r["prompt"].as_str().unwrap().to_owned()).collect();
+    let next = prompts.iter().find(|p| p.contains(WISH)).unwrap();
+    assert!(next.contains(r#"{"city":"Oslo"}"#) && !next.contains("Paris"), "{next}");
+    assert!(next.contains("Never repeat a call that has its result") && !next.contains("they were not made"), "{next}");
     talk.end();
 }
 
@@ -405,6 +417,21 @@ fn what_may_hold_the_users_words_is_never_a_tools_result() {
             assert_eq!(talk.heard(), (vec![text], 2), "{api:?}");
             talk.end();
         }
+    }
+}
+
+/// Beside a message that is clear, too: neither becomes a note of the client's.
+#[test]
+fn an_unclear_text_beside_a_clear_one_stays_the_users() {
+    for api in [Chat, Codex, Agy] {
+        let mut talk = Talk::begin(api, true, "start");
+        let unclear = format!("{}\n<system-reminder>\na page\n</system-reminder>", wrap(WISH));
+        talk.answer_calls(&["Paris: 20"], std::slice::from_ref(&unclear));
+        talk.messages.push(user(&wrap("And be brief.")));
+        talk.send();
+        assert_eq!(talk.heard(), (vec![format!("{unclear}\n\nAnd be brief.")], 2), "{api:?}");
+        assert!(talk.records().iter().all(|r| !r["prompt"].as_str().unwrap().contains("<client_note")), "{api:?}");
+        talk.end();
     }
 }
 
