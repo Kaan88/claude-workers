@@ -82,6 +82,13 @@ fn model_names_select_only_the_authorized_profile_and_survive_restart() {
     );
     assert_eq!(conflict.status, 403);
     assert_eq!(g.request("POST", "/v1/messages/count_tokens", key, Some(&body.to_string())).status, 200);
+    // Counting tokens judges the account as an answer does.
+    for (account, status) in [("default", 403), ("other", 403), ("work", 200)] {
+        let headers = format!("Authorization: Bearer {}\r\nmodel-gateway-account: {account}\r\n", allowed.expose());
+        let counted =
+            request_with(g.addr, "POST", "/v1/messages/count_tokens", &headers, Some(&body.to_string())).status;
+        assert_eq!(counted, status, "{account}");
+    }
     let r = g.chat(key, &body);
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.head.to_ascii_lowercase().contains("model-gateway-account: work"));
@@ -97,6 +104,10 @@ fn model_names_select_only_the_authorized_profile_and_survive_restart() {
     follow["model"] = json!("cc-haiku");
     assert_eq!(g.chat(key, &follow).status, 200);
     assert!(g.records().is_empty());
+    // The history counts them under the model that answered.
+    let usage = model_gateway::admin::Client::new(&state).unwrap().call(json!({"cmd": "usage", "days": 1})).unwrap();
+    let names: Vec<_> = usage["usage"]["by_model"].as_array().unwrap().iter().map(|r| r["name"].clone()).collect();
+    assert!(names.contains(&json!("haiku")) && !names.contains(&json!("cc-haiku")), "{names:?}");
     apply("{model}-second");
     assert_eq!(g.request("GET", "/v1/models/cc-haiku", key, None).status, 404);
     drop(g);
@@ -106,5 +117,52 @@ fn model_names_select_only_the_authorized_profile_and_survive_restart() {
     assert_eq!(g.request("GET", "/v1/models/haiku-second", key, None).status, 404);
     drop(g);
     std::fs::remove_dir_all(second).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One account's names never touch what is saved for another, also when that account is not
+/// configured now, and a file that cannot be read is not written over.
+#[test]
+fn saving_names_keeps_what_the_file_holds_for_others() {
+    let dir = unique_dir();
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = state.join("claude-model-names.json");
+    std::fs::write(&file, r#"{"away":"{model}-away"}"#).unwrap();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (_, record) = keys.generate("phone", Default::default()).unwrap();
+    keys.save(&path).unwrap();
+    let spec = format!("work:{}={}", record.id, dir.display());
+    let g = Gateway::start(
+        json!({"scenarios":[]}),
+        &["--keys", path.to_str().unwrap(), "--state-dir", state.to_str().unwrap(), "--claude-account", &spec],
+        None,
+    );
+    let panel = panel::Gateway::local(state.clone(), None);
+    let apply = |value: &str| {
+        let ask = panel.set_limit_planned("claude-names:work", value, false, None).unwrap_err();
+        panel.set_limit_planned("claude-names:work", value, false, Some(ask.plan.as_deref().unwrap()))
+    };
+    let saved = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    apply("cc-{model}").unwrap();
+    assert_eq!(saved(), json!({"away": "{model}-away", "work": "cc-{model}"}));
+    assert!(apply("{model}-away").unwrap_err().message.contains("already uses"));
+    apply("off").unwrap();
+    assert_eq!(saved(), json!({"away": "{model}-away"}));
+    drop(g);
+    std::fs::write(&file, "{").unwrap();
+    let g = Gateway::start(
+        json!({"scenarios":[]}),
+        &["--keys", path.to_str().unwrap(), "--state-dir", state.to_str().unwrap(), "--claude-account", &spec],
+        None,
+    );
+    assert!(apply("cc-{model}").unwrap_err().message.contains("damaged"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+    // Repaired, it is read again without a restart.
+    std::fs::write(&file, r#"{"away":"{model}-away"}"#).unwrap();
+    apply("cc-{model}").unwrap();
+    assert_eq!(saved(), json!({"away": "{model}-away", "work": "cc-{model}"}));
+    drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }

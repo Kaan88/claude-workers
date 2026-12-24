@@ -20,7 +20,7 @@ use crate::cli;
 use crate::codex::ModerationStage;
 use crate::codex_rollout::{Failure as ImageToolFailure, Report as Rollout};
 use crate::completions;
-use crate::config::Config;
+use crate::config::{ClaudeAccount, Config};
 use crate::http::{self, Body};
 use crate::image::Image;
 use crate::image_work;
@@ -770,6 +770,49 @@ async fn read_body(
     Ok(Read { bytes: Bytes::from(out), _budget: budget, _share: share })
 }
 
+/// The Claude account a request's header asks for.
+struct Requested<'a> {
+    account: Option<&'a ClaudeAccount>,
+    /// The header is there, if only to ask for the default account.
+    explicit: bool,
+}
+
+impl<'a> Requested<'a> {
+    /// The account to use when the model's name stands for one too: the header may not ask for
+    /// another.
+    fn with_name(self, named: Option<&'a ClaudeAccount>) -> Result<Option<&'a ClaudeAccount>, Refusal> {
+        match named {
+            Some(named) if self.explicit && self.account.map(|a| &a.name) != Some(&named.name) => {
+                Err(Refusal::KeyAccount)
+            }
+            Some(named) => Ok(Some(named)),
+            None => Ok(self.account),
+        }
+    }
+}
+
+fn requested_account<'a>(
+    state: &'a State,
+    headers: &hyper::HeaderMap,
+    identity: &Identity,
+) -> Result<Requested<'a>, Refusal> {
+    let mut values = headers.get_all("model-gateway-account").iter();
+    let account = match (values.next(), values.next()) {
+        (None, None) => return Ok(Requested { account: None, explicit: false }),
+        (Some(v), None) if v == "default" => None,
+        (Some(v), None) => Some(
+            state
+                .config
+                .claude_accounts
+                .iter()
+                .find(|a| v == a.name.as_str() && a.allows(identity.id.as_deref()))
+                .ok_or(Refusal::KeyAccount)?,
+        ),
+        _ => return Err(Refusal::KeyAccount),
+    };
+    Ok(Requested { account, explicit: true })
+}
+
 /// `count_tokens`: the request is read and checked as for `/v1/messages`, nothing runs, and the
 /// answer is the gateway's estimate (marked so in a header).
 async fn count_tokens(
@@ -782,6 +825,10 @@ async fn count_tokens(
     if !identity.allows_route(Route::CountTokens.key_scope()) {
         return refuse(protocol, Refusal::KeyRoute);
     }
+    let requested = match requested_account(state, req.headers(), identity) {
+        Ok(requested) => requested,
+        Err(refusal) => return refuse(protocol, refusal),
+    };
     let limits = state.limits();
     let body = match read_body(state, req, &limits, identity).await {
         Ok(body) => body,
@@ -795,6 +842,15 @@ async fn count_tokens(
             refuse(protocol, Refusal::KeyModel)
         }
         Ok(chat) => {
+            let alias = aliases.get(&chat.model).copied();
+            let model = alias.map_or(chat.model.as_str(), |(base, _)| base);
+            match requested.with_name(alias.map(|(_, selected)| selected)) {
+                Ok(Some(_)) if run::Backend::of(&routing, model) != run::Backend::Claude => {
+                    return refuse(protocol, Refusal::KeyAccount)
+                }
+                Ok(_) => {}
+                Err(refusal) => return refuse(protocol, refusal),
+            }
             let tokens = anthropic::estimate_tokens(&chat);
             let mut resp = http::json(200, serde_json::json!({"input_tokens": tokens}).to_string());
             resp.headers_mut().insert("model-gateway-token-count", HeaderValue::from_static("estimate"));
@@ -965,21 +1021,7 @@ async fn answer(
         }
         _ => return Err(Refusal::InvalidSession),
     };
-    let mut requested = req.headers().get_all("model-gateway-account").iter();
-    let explicit = req.headers().contains_key("model-gateway-account");
-    let mut account = match (requested.next(), requested.next()) {
-        (None, None) => None,
-        (Some(v), None) if v == "default" => None,
-        (Some(v), None) => Some(
-            state
-                .config
-                .claude_accounts
-                .iter()
-                .find(|a| v == a.name.as_str() && a.allows(identity.id.as_deref()))
-                .ok_or(Refusal::KeyAccount)?,
-        ),
-        _ => return Err(Refusal::KeyAccount),
-    };
+    let requested = requested_account(state, req.headers(), identity)?;
     let response_usage = req.headers().get("model-gateway-usage").is_some_and(|v| v == "response");
     let body = read_body(state, req, &limits, identity).await?;
     let mut echo = None;
@@ -1019,18 +1061,17 @@ async fn answer(
         parsed.map_err(|refusal| refusal.on_route(route_name))?
     };
     let shape = chat.shape();
+    let client_model = chat.model.clone();
+    let alias = aliases.get(&chat.model).copied();
+    if let Some((base, _)) = alias {
+        chat.model = base.to_owned();
+    }
+    // The history counts the model that answers, by whichever name it was asked.
     if let Some(meter) = meter.as_mut() {
         meter.model = chat.model.clone();
         meter.shape = Some(shape);
     }
-    let client_model = chat.model.clone();
-    if let Some(&(base, selected)) = aliases.get(&chat.model) {
-        if explicit && account.map(|a| &a.name) != Some(&selected.name) {
-            return Err(Refusal::KeyAccount);
-        }
-        account = Some(selected);
-        chat.model = base.to_owned();
-    }
+    let account = requested.with_name(alias.map(|(_, selected)| selected))?;
     if !identity.allows_model(&chat.model) {
         return Err(Refusal::KeyModel);
     }
