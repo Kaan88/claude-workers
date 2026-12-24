@@ -37,6 +37,8 @@ pub const TEST_ACCESS: u32 = 32;
 pub const FILE: u32 = 40;
 pub const PROBLEM: u32 = 41;
 pub const VERSION: u32 = 42;
+pub const UPDATES_AT_START: u32 = 43;
+pub const CHECK_UPDATES: u32 = 44;
 
 const GATEWAY: &str = "Gateway";
 const CLOUDFLARE: &str = "Cloudflare";
@@ -190,6 +192,7 @@ impl SettingsPage {
         };
         f.describe_action(SAVE, save_note);
         f.describe_action(REVERT, "Puts back the values of the saved file.");
+        f.describe_action(CHECK_UPDATES, "Asks GitHub for the newest release. Nothing is installed until you choose Update.");
         for (i, id) in [TEST_SSH, TEST_CF, TEST_ACCESS].into_iter().enumerate() {
             let (text, running) = match &self.tests[i] {
                 TestState::NotRun => ("Not tested yet.".to_string(), false),
@@ -347,6 +350,8 @@ fn rows(v: &Values, conf: &Conf, replacing: bool) -> Vec<Row> {
         Row::header(ABOUT),
         Row::text(FILE, "Settings file", conf.path.display().to_string()),
         Row::text(VERSION, "Version", env!("CARGO_PKG_VERSION")),
+        Row::toggle(UPDATES_AT_START, "Check for updates at start", crate::update::at_start(&conf.dir())),
+        Row::action(CHECK_UPDATES, "Updates", "Check now"),
     ]);
     if let Some(problem) = &conf.problem {
         rows.push(Row::text(PROBLEM, format!("The command line refuses this file: {problem}"), ""));
@@ -381,6 +386,7 @@ impl App {
             TEST_SSH => self.test(Test::Ssh),
             TEST_CF => self.test(Test::Cloudflare),
             TEST_ACCESS => self.test(Test::Access),
+            CHECK_UPDATES => self.check_for_updates(),
             _ => {}
         }
     }

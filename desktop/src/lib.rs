@@ -15,5 +15,6 @@ pub mod settings;
 pub mod setup;
 pub mod studio;
 pub mod ui;
+pub mod update;
 pub mod window;
 pub mod work;

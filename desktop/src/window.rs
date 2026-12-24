@@ -12,15 +12,16 @@ use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{App as HostApp, Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::palette::Outcome as FindOutcome;
-use mdshared_ui::settings::Outcome;
+use mdshared_ui::settings::{Outcome, Value};
 use mdshared_ui::submenu::{self, Cascade};
 use mdshared_ui::textfield::{ContextAction, FieldOutcome};
 use mdshared_ui::theme::{DARK, LIGHT};
 use mdshared_ui::{platform, seltext, window};
 
 use crate::app::{Act, App, Dialog, FieldId, Page, TICK};
-use crate::settings::BROWSE;
+use crate::settings::{BROWSE, UPDATES_AT_START};
 use crate::setup::{RunEvent, TextId};
+use crate::update;
 use crate::work::{self, Done};
 
 const TICK_TIMER: &str = "tick";
@@ -32,6 +33,7 @@ pub enum Msg {
     Local(Box<crate::studio::Reply>),
     SetupRun { serial: u64, event: RunEvent },
     KeyFile(PathBuf),
+    Update(Box<update::Msg>),
 }
 
 pub struct Window {
@@ -73,6 +75,10 @@ impl Window {
                 })
             });
         }
+        for task in self.app.take_update_tasks() {
+            let proxy = cx.proxy();
+            std::thread::spawn(move || proxy.send(Msg::Update(Box::new(task.run(&update::fetch)))));
+        }
         if let Some(at) = self.app.next_deadline() {
             cx.wake_at(at);
         }
@@ -99,6 +105,7 @@ impl Window {
 
     fn form_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
         match out {
+            Outcome::Changed { id: UPDATES_AT_START, value: Value::Bool(on) } => self.app.set_updates_at_start(on),
             Outcome::Changed { .. } => self.app.settings.edited(&self.app.conf),
             Outcome::Action(BROWSE) => {
                 let proxy = cx.proxy();
@@ -514,6 +521,7 @@ impl HostApp for Window {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.app.now = cx.now();
         cx.timer_at(TICK_TIMER, cx.now() + TICK);
+        self.app.start_updates();
         self.flush(cx);
     }
 
@@ -740,6 +748,19 @@ impl HostApp for Window {
             Msg::Local(reply) => self.app.local_done(*reply),
             Msg::SetupRun { serial, event } => self.app.setup_run_event(serial, event),
             Msg::KeyFile(path) => self.app.key_file_chosen(path),
+            Msg::Update(msg) => {
+                if let Some(setup) = self.app.update_done(*msg) {
+                    let started = setup.start();
+                    let running = started.is_ok();
+                    self.app.setup_started(started);
+                    // With edits to save, the app asks first; the setup waits for it to close.
+                    if running && self.app.request_local_exit() {
+                        self.app.clear_dialog_clipboard();
+                        cx.exit();
+                        return;
+                    }
+                }
+            }
         }
         self.flush(cx);
         cx.request_redraw_all();
