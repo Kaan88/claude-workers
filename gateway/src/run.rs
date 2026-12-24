@@ -341,6 +341,21 @@ pub struct McpCall {
     pub name: String,
     pub asked: Asked,
     pub reply: oneshot::Sender<ToolReply>,
+    /// The [`Pass`] it came with.
+    pub pass: u32,
+}
+
+/// What opens a run's tool endpoint. A process that takes the place of another has a new one, so
+/// that no request the old one still had on its way is taken for a call of the new one's.
+struct Pass {
+    number: u32,
+    secret: Secret,
+}
+
+impl Pass {
+    fn first(secret: Secret) -> Mutex<Pass> {
+        Mutex::new(Pass { number: 0, secret })
+    }
 }
 
 /// What a `tools/call` request is to its run.
@@ -362,11 +377,38 @@ struct FollowUp {
     input: Option<(String, oneshot::Sender<Result<(), Inherited>>)>,
     /// `(toolu id, reply)` in the parked turn's order.
     results: Vec<(String, ToolReply)>,
+    /// What the user wrote while the run waited.
+    words: Option<Words>,
     sink: mpsc::Sender<Event>,
     sent: conversation::Sent,
     payer: Payer,
     allowed: Allowed,
 }
+
+/// The user's words for a run that waits for tool results.
+pub(crate) struct Words {
+    pub said: openai::Content,
+    /// Antigravity: the whole conversation as one input line, for when the CLI's own cannot go
+    /// on. None: it is too long for that.
+    pub replay: Option<String>,
+}
+
+/// Results that wait until the CLI has the user's words, so that the model gets both before its
+/// next step.
+struct Uptake {
+    /// The words' line, as the CLI names it.
+    id: String,
+    results: Vec<(String, ToolReply)>,
+    until: Instant,
+}
+
+/// How long the CLI may take to say that it has read the words. It takes milliseconds. One that says
+/// nothing gets no results either: the answer fails, and asking again starts a fresh run in which
+/// the words are the user's message.
+const UPTAKE: Duration = Duration::from_secs(10);
+
+/// The most of a call's arguments that is told again with its result (see [`Actor::asked`]).
+const ARGUMENTS_TOLD: usize = 1000;
 
 /// What a request says about its answer that the gateway itself sees to.
 struct Allowed {
@@ -417,7 +459,7 @@ pub struct RunHandle {
     conversation: Mutex<Option<conversation::Conversation>>,
     pub(crate) account: Option<String>,
     pub run_id: String,
-    secret: Secret,
+    pass: Mutex<Pass>,
     pub model: String,
     key: Option<Secret>,
     pub tools: Vec<ToolDef>,
@@ -427,6 +469,9 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
+    answered: Mutex<Vec<String>>,
+    /// The run can be given words of the user's while it waits (see [`Words`]).
+    takes_words: AtomicBool,
     abort: Notify,
     /// Ended to make room for a new request.
     evict: Notify,
@@ -478,7 +523,32 @@ impl fmt::Debug for RunHandle {
 impl RunHandle {
     /// Whether an `Authorization` header value carries this run's MCP secret (constant time).
     pub fn authorizes(&self, header: &[u8]) -> bool {
-        Secret::new(format!("Bearer {}", self.secret.expose())).matches(header)
+        self.pass_of(header).is_some()
+    }
+
+    /// The number of the pass the header carries, when it is the run's present one.
+    pub(crate) fn pass_of(&self, header: &[u8]) -> Option<u32> {
+        let pass = self.pass();
+        Secret::new(format!("Bearer {}", pass.secret.expose())).matches(header).then_some(pass.number)
+    }
+
+    pub(crate) fn has_pass(&self, number: u32) -> bool {
+        self.pass().number == number
+    }
+
+    /// Does this if the pass is the run's present one. No other process takes over meanwhile.
+    pub(crate) fn with_pass<T>(&self, number: u32, work: impl FnOnce() -> T) -> Option<T> {
+        let pass = self.pass();
+        (pass.number == number).then(work)
+    }
+
+    fn pass(&self) -> MutexGuard<'_, Pass> {
+        self.pass.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The calls a follow-up has taken, until the run waits again (see [`Registry::answering`]).
+    fn answered(&self) -> MutexGuard<'_, Vec<String>> {
+        self.answered.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key_matches(&self, presented: Option<&Secret>) -> bool {
@@ -487,6 +557,10 @@ impl RunHandle {
             (Some(k), Some(p)) => k.matches(p.expose().as_bytes()),
             _ => false,
         }
+    }
+
+    pub(crate) fn takes_words(&self) -> bool {
+        self.takes_words.load(Ordering::SeqCst)
     }
 
     fn parked(&self) -> MutexGuard<'_, Option<Parked>> {
@@ -754,6 +828,24 @@ impl Registry {
         self.by_call(call_id).filter(|h| h.key_matches(key))
     }
 
+    /// [`Registry::waiting`] for all calls of a request at one moment. Looked up one by one, half of
+    /// them could be gone when a copy of the request takes them meanwhile, and the run that
+    /// answers the copy would be ended as one that does not match.
+    pub(crate) fn waiting_all(&self, results: &[ToolOut], key: Option<&Secret>) -> Vec<Option<Arc<RunHandle>>> {
+        let inner = self.inner();
+        results.iter().map(|t| inner.calls.get(&t.id).filter(|h| h.key_matches(key)).cloned()).collect()
+    }
+
+    /// Whether a run of this key is at work on the results of these calls: the same request came
+    /// before, and its run would be there a second time.
+    pub(crate) fn answering(&self, results: &[ToolOut], key: Option<&Secret>) -> bool {
+        let inner = self.inner();
+        let runs: Vec<_> = inner.runs.values().filter(|h| !inner.is_leaving(&h.run_id)).cloned().collect();
+        drop(inner);
+        let has = |h: &RunHandle| results.iter().any(|t| h.answered().contains(&t.id));
+        runs.iter().any(|h| h.key_matches(key) && has(h))
+    }
+
     pub fn len(&self) -> usize {
         self.inner().runs.len()
     }
@@ -964,6 +1056,7 @@ impl Registry {
         if let Some(c) = conversation.as_mut() {
             c.idle = calls.is_empty();
         }
+        handle.answered().clear();
         *parked = Some(Parked { calls: calls.to_vec(), since: Instant::now() });
     }
 
@@ -1069,7 +1162,7 @@ pub enum Continuation {
 
 pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
     // Only runs of this key are looked at, before anything of a run is taken or ended.
-    let handles: Vec<Option<Arc<RunHandle>>> = trailing.iter().map(|t| registry.waiting(&t.id, key)).collect();
+    let handles = registry.waiting_all(trailing, key);
     let Some(handle) = handles.iter().flatten().next().cloned() else {
         // No id names a live run of this key: nothing to continue (no tool results, or the run
         // is gone because the gateway restarted or the run timed out, or the ids are those of
@@ -1083,7 +1176,13 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
         }
         return Continuation::Refuse;
     }
-    let taken = handle.parked().take();
+    let taken = {
+        let mut parked = handle.parked();
+        if let Some(parked) = parked.as_ref() {
+            *handle.answered() = parked.calls.iter().map(|c| c.gateway_id.clone()).collect();
+        }
+        parked.take()
+    };
     let leaving = registry.is_leaving(&handle);
     let Some(parked) = taken.filter(|_| !leaving) else {
         if leaving || handle.evicted.load(Ordering::SeqCst) {
@@ -1130,16 +1229,17 @@ pub fn call_id(protocol: &str) -> Result<String, crate::secret::RandomError> {
 }
 
 /// Hands a follow-up's results to its run and attaches `sink`. False if the run has just ended.
-pub async fn resume(
+pub(crate) async fn resume(
     handle: &RunHandle,
     results: Vec<(String, ToolReply)>,
+    words: Option<Words>,
     req: &ChatRequest,
     payer: Payer,
     sink: mpsc::Sender<Event>,
 ) -> bool {
     let sent = conversation::Sent::new(req);
     let allowed = Allowed::new(req);
-    handle.follow_tx.send(FollowUp { results, sink, sent, payer, input: None, allowed }).await.is_ok()
+    handle.follow_tx.send(FollowUp { results, words, sink, sent, payer, input: None, allowed }).await.is_ok()
 }
 
 /// Writes a private file (mode 600 on Unix, never overwriting an existing file).
@@ -1553,6 +1653,10 @@ async fn launch(
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
     let mut agy_id = None;
     let mut agy_retry = None;
+    let mut agy_args = Vec::new();
+    let mut codex_reader = (backend == Backend::Codex).then(codex::Translator::default);
+    // The process gets more than its first message on standard input.
+    let mut takes_lines = false;
     let mut agy_reader = (backend == Backend::Agy).then(agy::Translator::default);
     let (mut command, input, dir, private_codex_home) = match (backend, &state.config.codex, &state.config.agy) {
         (Backend::Codex, Some(codex_path), _) => {
@@ -1599,12 +1703,12 @@ async fn launch(
                 codex_work = Some(s.dir.work.clone());
                 Some(s.dir.cfg.join("codex"))
             } else {
-                (image.is_some() || codex_scope.is_some() || (private && response_usage && endpoint.is_some()))
-                    .then_some(())
-                    .and_then(|_| {
+                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some())).then_some(()).and_then(
+                    |_| {
                         let path = dir.cfg.join("codex");
                         codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-                    })
+                    },
+                )
             };
             if private_home.is_none() {
                 codex_scope = None;
@@ -1612,7 +1716,12 @@ async fn launch(
             let session = codex::Session {
                 work: codex_work.as_ref().unwrap_or(&dir.work),
                 private_home: private_home.as_deref(),
+                // Only a run that can wait for tools can be sent words. Without a private home
+                // the app-server would read the user's own configuration.
+                app_server: private_home.is_some() && endpoint.is_some(),
             };
+            takes_lines = session.app_server;
+            let work = session.work;
             let mut args =
                 codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
@@ -1622,6 +1731,14 @@ async fn launch(
             let text = if saved.is_some() {
                 let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
                 user.clone().not_a_command().text()
+            } else {
+                text
+            };
+            let text = if takes_lines {
+                let going_on = saved.map(|s| s.thread.as_str());
+                let (lines, reader) = codex::app_server(&req.model, work, &text, &files, going_on);
+                codex_reader = Some(reader);
+                lines
             } else {
                 text
             };
@@ -1661,6 +1778,7 @@ async fn launch(
                 .write_private("agy-settings.json", agy::settings_json(has_tools).as_bytes())
                 .map_err(|_| StartError::Internal)?;
             let args = agy::arguments(upstream, effort, &settings_path);
+            agy_args.clone_from(&args);
             let mut command = tokio::process::Command::new(agy_path);
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
@@ -1691,12 +1809,16 @@ async fn launch(
             (command, input.ok_or(StartError::AgyInputTooLong)?, dir, None)
         }
         _ => {
-            // Images need the CLI's stream-json input; a text-only conversation goes as plain text.
-            let stream_json = prompt.images() > 0 || session.is_some();
-            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
+            // Images need the CLI's stream-json input, and so does a run that can be told more: a
+            // session's next turn, or what the user writes while it waits for tools. Any other
+            // text goes as plain text.
+            let needs_lines = prompt.images() > 0 || session.is_some();
             interactive = claude_mode.resolve(limits.claude_mode) == crate::config::ClaudeMode::Cli
-                && !stream_json
-                && terminal::eligible(&input);
+                && !needs_lines
+                && terminal::eligible(&prompt.text());
+            takes_lines = !interactive && (session.is_some() || !req.tools.is_empty());
+            let stream_json = needs_lines || takes_lines;
+            let input = if stream_json { prompt.stream_json_line() } else { prompt.text() };
             if interactive && !private {
                 return Err(StartError::Internal);
             }
@@ -1770,7 +1892,7 @@ async fn launch(
         conversation: Mutex::new(conversation::Conversation::new(session, req, &limits, backend)),
         account: account.map(|a| a.name),
         run_id,
-        secret,
+        pass: Pass::first(secret),
         model: req.model.clone(),
         key,
         tools,
@@ -1779,6 +1901,9 @@ async fn launch(
         long_results,
         follow_tx,
         parked: Mutex::new(None),
+        answered: Mutex::default(),
+        // Claude: once the CLI says which model it runs.
+        takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
         abort: Notify::new(),
         evict: Notify::new(),
         evicted: AtomicBool::new(false),
@@ -1835,7 +1960,7 @@ async fn launch(
         // Written from its own task, so a long prompt cannot block reading the answer.
         let stdin_lease = image.clone();
         let (tx, mut rx) = mpsc::channel::<String>(1);
-        if session.is_some() && backend == Backend::Claude {
+        if takes_lines {
             writer = Some(tx)
         } else {
             drop(tx)
@@ -1902,6 +2027,7 @@ async fn launch(
         spaced: false,
         step_text: String::new(),
         expected: HashMap::new(),
+        asked: HashMap::new(),
         held: HashMap::new(),
         waiting: HashMap::new(),
         parked_until: None,
@@ -1909,8 +2035,11 @@ async fn launch(
         usage: Usage::default(),
         refused: false,
         no_answer: None,
-        codex: (backend == Backend::Codex).then(codex::Translator::default),
+        codex: codex_reader,
+        uptake: None,
+        unread: None,
         agy: agy_reader,
+        agy_args,
         agy_id,
         agy_scope,
         agy_retry,
@@ -2086,7 +2215,11 @@ impl Process {
 }
 
 struct Actor {
+    /// Further lines for the process's standard input, which is open while this is here.
     writer: Option<mpsc::Sender<String>>,
+    uptake: Option<Uptake>,
+    /// Claude: a line with the user's words that the CLI has, and the model not yet.
+    unread: Option<String>,
     sent: conversation::Sent,
     payer: Payer,
     state: Arc<State>,
@@ -2145,6 +2278,9 @@ struct Actor {
     step_text: String,
     /// The calls of the parked (or just resumed) turn: CLI id to tool name.
     expected: HashMap<String, String>,
+    /// AGY: the arguments of these calls (the beginning of long ones). A new process gets them with
+    /// the results, which may not say what they answer.
+    asked: HashMap<String, String>,
     /// `tools/call` requests waiting for their result, by CLI id.
     held: HashMap<String, oneshot::Sender<ToolReply>>,
     /// Results that came before their `tools/call`, by CLI id.
@@ -2161,6 +2297,8 @@ struct Actor {
     codex: Option<codex::Translator>,
     /// A run of the Antigravity CLI (`agy`): the reader of its output.
     agy: Option<agy::Translator>,
+    /// Its arguments for a new conversation.
+    agy_args: Vec<std::ffi::OsString>,
     agy_id: Option<String>,
     agy_scope: Option<[u8; 32]>,
     agy_retry: Option<agy_session::Retry>,
@@ -2265,18 +2403,24 @@ impl Actor {
                         self.expected.clear();
                         self.waiting.clear();
                     }
+                    let (results, words) = (std::mem::take(&mut follow.results), follow.words.take());
                     self.on_follow(follow);
+                    if let Some(end) = self.hand_over(results, words).await {
+                        return end;
+                    }
                     if let Some(end) = self.after_follow().await {
                         return end;
                     }
                 }
-                _ = sleep_opt(self.gather_until) => {
+                // Not before the results of the step before are out.
+                _ = sleep_opt(self.gather_until), if self.uptake.is_none() => {
                     self.gather_until = None;
                     let calls = std::mem::take(&mut self.gathered);
                     if let Some(end) = self.park(calls).await {
                         return end;
                     }
                 }
+                _ = sleep_opt(self.uptake.as_ref().map(|u| u.until)) => return self.words_not_taken().await,
                 _ = closed(&self.sink) => return End::ClientGone,
                 _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
                 _ = sleep_until(self.deadline) => return End::RunTimeout,
@@ -2362,7 +2506,13 @@ impl Actor {
         let events = if let Process::Terminal(session) = &mut self.process {
             session.events(line)
         } else if let Some(codex) = self.codex.as_mut() {
-            codex.line(line)
+            let events = codex.line(line);
+            for line in std::mem::take(&mut codex.outgoing) {
+                if !self.write_line(line).await {
+                    return Some(End::CliGone);
+                }
+            }
+            events
         } else if let Some(agy) = self.agy.as_mut() {
             if self.agy_id.as_ref().is_some_and(|id| agy.missing_thread(line, id)) {
                 return self.retry_missing_agy().await.err();
@@ -2493,6 +2643,35 @@ impl Actor {
                 }
             }
             CliEvent::Refused(why) => self.no_answer = Some(why),
+            CliEvent::Model(model) => {
+                let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
+                self.handle.takes_words.store(takes, Ordering::SeqCst);
+            }
+            CliEvent::Input { id, state } => {
+                let read = state == stream::InputState::Started;
+                if self.uptake.as_ref().is_some_and(|u| u.id == id) {
+                    self.unread = (!read).then_some(id);
+                    self.answer_after_words();
+                } else if read && self.unread.as_ref() == Some(&id) {
+                    self.unread = None;
+                }
+            }
+            // The turn is over, and nobody knows whether the model has the words.
+            CliEvent::Result { is_error: false, .. } if self.uptake.is_some() => {
+                return Some(self.words_not_taken().await)
+            }
+            CliEvent::Result { is_error: false, .. } if self.unread.is_some() => {
+                // The turn ended without another step of the model's: the CLI begins one with the
+                // user's words now, and the answer goes on with it. Past the stop sequences: a gap
+                // of the gateway's own completes none.
+                if !self.flush_text().await {
+                    return Some(End::ClientGone);
+                }
+                let gap = self.streamed && self.visible_left != Some(0);
+                if gap && !self.emit(Event::Text("\n\n".into())).await {
+                    return Some(End::ClientGone);
+                }
+            }
             CliEvent::Result { is_error, text } => {
                 if is_error {
                     if self.image_work.is_some() {
@@ -2546,6 +2725,7 @@ impl Actor {
                     return Some(End::Finished);
                 }
                 if self.writer.is_some()
+                    && self.codex.is_none()
                     && !self.refused
                     && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
                 {
@@ -2736,6 +2916,17 @@ impl Actor {
             return Some(end);
         }
         self.expected = calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        if self.agy.is_some() {
+            let told = |c: &ToolUse| {
+                let mut arguments = c.arguments.clone().unwrap_or_default();
+                if arguments.len() > ARGUMENTS_TOLD {
+                    arguments.truncate(arguments.floor_char_boundary(ARGUMENTS_TOLD));
+                    arguments.push_str("...");
+                }
+                (c.id.clone(), arguments)
+            };
+            self.asked = calls.iter().map(told).collect();
+        }
         self.waiting.clear();
         let mut calls = calls;
         if self.one_call {
@@ -2807,6 +2998,10 @@ impl Actor {
     }
 
     async fn on_mcp(&mut self, call: McpCall) -> Option<End> {
+        if !self.handle.has_pass(call.pass) {
+            // Of a process that is gone.
+            return None;
+        }
         match call.asked {
             Asked::Result => self.on_result_call(call),
             Asked::Call(_) => return self.on_model_call(call).await,
@@ -2911,7 +3106,52 @@ impl Actor {
             self.only = allowed.only;
         }
         self.visible_left = self.visible_limit;
-        for (id, reply) in follow.results {
+    }
+
+    /// Gives a waiting run its results and, when the user wrote something meanwhile, those words
+    /// first, outside every result.
+    async fn hand_over(&mut self, results: Vec<(String, ToolReply)>, words: Option<Words>) -> Option<End> {
+        let Some(words) = words else {
+            self.answer_calls(results);
+            return None;
+        };
+        if self.agy.is_some() {
+            return self.resume_agy(results, words).await.err();
+        }
+        let steer = match self.codex.as_mut() {
+            Some(codex) => codex.steer(&words.said),
+            None => line_id().map(|id| (id.clone(), words.said.mid_turn_line(&id))),
+        };
+        let Some((id, line)) = steer else { return Some(End::Internal) };
+        if !self.write_line(line).await {
+            return Some(End::CliGone);
+        }
+        self.uptake = Some(Uptake { id, results, until: Instant::now() + UPTAKE });
+        None
+    }
+
+    /// One more line for the process; false when it takes none any more.
+    async fn write_line(&mut self, line: String) -> bool {
+        let Some(writer) = &self.writer else { return false };
+        matches!(timeout(UPTAKE, writer.send(line)).await, Ok(Ok(())))
+    }
+
+    /// The CLI did not say that it has the user's words. Its results stay here: with them the model
+    /// would go on without the words.
+    async fn words_not_taken(&mut self) -> End {
+        log::line(format_args!("a run did not take the user's message; its answer fails"));
+        self.emit(Event::Error(self.backend().error())).await;
+        End::CliFailed
+    }
+
+    fn answer_after_words(&mut self) {
+        if let Some(uptake) = self.uptake.take() {
+            self.answer_calls(uptake.results);
+        }
+    }
+
+    fn answer_calls(&mut self, results: Vec<(String, ToolReply)>) {
+        for (id, reply) in results {
             match self.held.remove(&id) {
                 Some(held) => {
                     let _ = held.send(reply);
@@ -2954,7 +3194,39 @@ impl Actor {
         })
     }
 
+    /// Ends the process and everything it started, and waits until it is gone. False when that
+    /// could not be seen: nothing may take its place then.
+    async fn end_process(&mut self) -> bool {
+        self.writer = None;
+        match &mut self.process {
+            Process::Terminal(session) => {
+                session.stop().await;
+                true
+            }
+            #[cfg(test)]
+            Process::Scripted(script) => {
+                script.stop().await;
+                true
+            }
+            Process::Pipe { child, pid, .. } => {
+                // While its leader is not waited for: see `finish`.
+                #[cfg(unix)]
+                if let Some(pid) = *pid {
+                    let _ = kill_group(pid);
+                }
+                let _ = child.start_kill();
+                let gone = matches!(timeout(Duration::from_secs(10), child.wait()).await, Ok(Ok(_)));
+                if gone {
+                    *pid = None;
+                }
+                gone
+            }
+        }
+    }
+
     async fn finish(mut self, end: End) {
+        // A CLI whose input stays open does not leave by itself.
+        self.writer = None;
         // A send that gave up says why better than "the client went away".
         let end = match (end, self.emit_end) {
             (End::ClientGone, Some(why)) => why,
@@ -3083,6 +3355,12 @@ impl Actor {
         // no room meanwhile waits for them. Saved threads released it before publishing Done.
         self.seat.settle();
     }
+}
+
+/// A UUID, as the Claude CLI wants for the id of an input line.
+fn line_id() -> Option<String> {
+    let hex = random_hex(16).ok()?;
+    Some(format!("{}-{}-4{}-8{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..]))
 }
 
 /// Kills the process group `pid` leads (the CLI was started as the leader of its own group).
@@ -3226,6 +3504,30 @@ mod tests {
         assert_eq!(map_results(&parked(), &given), Some(replies(&[("toolu_1", "A", false), ("toolu_2", "B", true)])));
     }
 
+    /// A message close to the longest: what is told of the calls the client left out counts too.
+    #[test]
+    fn the_size_of_a_handoff_counts_the_calls_the_client_left_out() {
+        let h = handle("gemini", None);
+        let given = results(&[("call_0", "Paris: 20")]);
+        let words = openai::Content::from("w".repeat(188_000).as_str());
+        let fits = |calls: usize| {
+            let call =
+                |n| CallMap { gateway_id: format!("call_{n}"), tool_use_id: format!("t{n}"), name: "lookup".into() };
+            *h.parked() = Some(Parked { calls: (0..calls).map(call).collect(), since: Instant::now() });
+            agy_session::words_fit(&h, &given, &words)
+        };
+        assert!(fits(1));
+        assert!(!fits(20));
+        // It is longer than AGY takes also with the shortest arguments.
+        let told = |n: usize| openai::Answered {
+            name: "lookup".into(),
+            arguments: "{}".into(),
+            reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
+        };
+        let told: Vec<_> = (0..20).map(told).collect();
+        assert!(openai::results_then_words(&told, &words, "0123456789abcdef").len() > agy::MAX_INPUT_BYTES);
+    }
+
     #[test]
     fn answers_left_out_calls_and_refuses_extra_duplicate_or_unknown_ids() {
         assert_eq!(
@@ -3246,7 +3548,7 @@ mod tests {
             conversation: Mutex::new(None),
             account: None,
             run_id: format!("r-{}", random_hex(8).unwrap()),
-            secret: Secret::new("s".into()),
+            pass: Pass::first(Secret::new("s".into())),
             model: model.into(),
             key: key.map(|k| Secret::new(k.into())),
             tools: vec![],
@@ -3255,6 +3557,8 @@ mod tests {
             long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            answered: Mutex::default(),
+            takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
@@ -3404,7 +3708,7 @@ mod tests {
                 let meta = RunMeta { route: "messages", ..h.meta.clone() };
                 let (sink, mut events) = mpsc::channel(1);
                 let req = ChatRequest::new("haiku", vec![]);
-                assert!(resume(&h, vec![], &req, Payer::new(&state, &meta, "haiku"), sink).await);
+                assert!(resume(&h, vec![], None, &req, Payer::new(&state, &meta, "haiku"), sink).await);
                 let follow = follow_ups.recv().await.unwrap();
                 let tokens = follow.payer.tokens(usage);
                 let last = if calls { Event::ToolCalls(vec![], tokens) } else { Event::Done(tokens, Finish::Stop) };
@@ -3563,6 +3867,29 @@ mod tests {
         assert!(matches!(continuation(&registry, &partial, "haiku", None), Continuation::Refuse));
     }
 
+    /// Two copies of a request with several calls, at the same moment: one goes on in the run, and
+    /// the other does not end it.
+    #[test]
+    fn a_copy_of_a_request_does_not_end_the_run_that_took_it() {
+        let ok = results(&[("call_a", "A"), ("call_b", "B")]);
+        for round in 0..3000 {
+            let registry = Registry::default();
+            let h = handle("haiku", None);
+            registry.insert_run(&h, None);
+            registry.add_calls(&parked(), &h);
+            let start = std::sync::Barrier::new(2);
+            let ask = || {
+                start.wait();
+                matches!(continuation(&registry, &ok, "haiku", None), Continuation::Continue(..))
+            };
+            let went_on = std::thread::scope(|scope| {
+                let other = scope.spawn(ask);
+                [ask(), other.join().unwrap()]
+            });
+            assert!(went_on[0] != went_on[1] && !registry.is_leaving(&h), "round {round}: {went_on:?}");
+        }
+    }
+
     #[test]
     fn evicts_the_longest_parked_run_of_the_same_key() {
         let registry = Registry::default();
@@ -3603,7 +3930,7 @@ mod tests {
             conversation: Mutex::new(None),
             account: None,
             run_id: "r-theirs".into(),
-            secret: Secret::new("s".into()),
+            pass: Pass::first(Secret::new("s".into())),
             model: "haiku".into(),
             key: None,
             tools: vec![],
@@ -3612,6 +3939,8 @@ mod tests {
             long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            answered: Mutex::default(),
+            takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
             evicted: AtomicBool::new(false),
@@ -3641,7 +3970,7 @@ mod tests {
                 conversation: Mutex::new(None),
                 account: None,
                 run_id: id.into(),
-                secret: Secret::new("s".into()),
+                pass: Pass::first(Secret::new("s".into())),
                 model: "haiku".into(),
                 key: None,
                 tools: vec![],
@@ -3650,6 +3979,8 @@ mod tests {
                 long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
+                answered: Mutex::default(),
+                takes_words: AtomicBool::new(true),
                 abort: Notify::new(),
                 evict: Notify::new(),
                 evicted: AtomicBool::new(false),

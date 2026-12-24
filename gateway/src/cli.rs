@@ -24,6 +24,26 @@ pub enum SystemArg<'a> {
     File(&'a Path),
 }
 
+/// Whether the CLI gives this model a message sent in the middle of a turn as a user message of
+/// its own. For Haiku 4.5, Sonnet 4.6, Opus 4.7 and every older model it writes the words into
+/// the tool's result instead, where a model takes them for data (seen with CLI 2.1.355).
+/// `model` is the full name the CLI says at its start; one that cannot be read is not trusted.
+pub(crate) fn takes_mid_turn_words(model: &str) -> bool {
+    let name = model.split('[').next().unwrap_or_default();
+    let Some((family, version)) = name.strip_prefix("claude-").and_then(|rest| rest.split_once('-')) else {
+        return false;
+    };
+    // The oldest names have the version first (`claude-3-5-haiku-20241022`).
+    if !family.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut parts = version.split('-').map_while(|part| part.parse::<u32>().ok());
+    let Some(major) = parts.next() else { return false };
+    // A date follows a model without a minor version.
+    let minor = parts.next().filter(|n| *n < 1000).unwrap_or(0);
+    (major, minor) > (4, 7)
+}
+
 /// The CLI's arguments. `mcp_config` is the gateway's own MCP config file, when the run has tools.
 /// `effort` reaches the command line only when it is one of [`EFFORTS`]. `stream_json`: the
 /// prompt comes as one stream-json user message (it holds images), not as plain text.
@@ -338,6 +358,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_newer_models_take_words_in_the_middle_of_a_turn() {
+        for model in ["claude-opus-4-8", "claude-opus-5-6", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-6[1m]"]
+        {
+            assert!(takes_mid_turn_words(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-7[1m]",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-20250514",
+            "claude-3-5-haiku-20241022",
+            "opus",
+            "claude-opus",
+            "",
+        ] {
+            assert!(!takes_mid_turn_words(model), "{model}");
+        }
+    }
+
+    #[test]
     fn arguments_keep_every_safety_flag() {
         let args = arguments(
             "haiku",
@@ -447,7 +488,13 @@ mod tests {
         assert!(!old.exists() && live.work.exists() && other.exists() && file.exists());
         assert!(!old_plain.exists() && old_live.exists(), "a held lock keeps an old-named directory too");
         drop(held);
-        assert_eq!(sweep_in(&temp, hour, none), 1);
+        // On Unix a process that another test is just starting has the lock too, until it runs its own
+        // program.
+        let since = std::time::Instant::now();
+        while sweep_in(&temp, hour, none) == 0 {
+            assert!(since.elapsed() < Duration::from_secs(10), "the lock is still held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!old_live.exists());
         // Still locked after being looked at three times; gone with its run.
         assert!(matches!(crate::keys::lock_file(&live.root.join(LOCK), None), Ok(None)));

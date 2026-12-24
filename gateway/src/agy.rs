@@ -314,18 +314,29 @@ impl LongResults {
     /// A result as AGY can take it: unchanged if it is short, else its first part.
     /// `notes`: where the client's notes begin in it.
     pub fn first(&self, text: String, is_error: bool, notes: Option<usize>) -> String {
+        let (first, long) = self.cut(text, is_error, notes);
+        if let Some(long) = long {
+            let reads = 2 * long.starts.len();
+            self.keep(long).reads += reads;
+        }
+        first
+    }
+
+    /// What `first` gives, and the long result it is the beginning of, which is not kept yet.
+    fn cut(&self, text: String, is_error: bool, notes: Option<usize>) -> (String, Option<Long>) {
         if !is_long(&text, is_error) {
-            return text;
+            return (text, None);
         }
         let long = Long::new(text, notes);
         let (count, bytes) = (long.starts.len(), long.text.len());
         if bytes > self.most {
             // Not to be expected: a result came in a request of at most `most` bytes.
-            return format!(
+            let beginning = format!(
                 "[This tool result has {bytes} bytes, more than the gateway can keep. Only its beginning follows; \
                  the rest is not available.]\n{}",
                 long.part(1).unwrap_or_default()
             );
+            return (beginning, None);
         }
         let which = if count <= READ_ALL_PARTS {
             format!("Before you go on, read all the others, up to part {count},")
@@ -350,9 +361,12 @@ impl LongResults {
             long.id,
             long.part(1).unwrap_or_default()
         );
-        let reads = 2 * count;
-        self.keep(long).reads += reads;
-        first
+        (first, Some(long))
+    }
+
+    /// What `first` gives, when it is only asked how long that is.
+    pub(crate) fn preview(&self, text: String, is_error: bool, notes: Option<usize>) -> String {
+        self.cut(text, is_error, notes).0
     }
 
     /// The long results of a conversation that goes on in a new process, from the client's
@@ -362,7 +376,9 @@ impl LongResults {
         for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
             // As `server::results_of` read them when they came.
             let mut results = openai::trailing_results_of(turn);
-            if let (true, Some(AfterResults::Reminders(with))) = (results.is_empty(), openai::after_results_of(turn)) {
+            if let (true, Some(AfterResults::Reminders(with) | AfterResults::Words(with, _))) =
+                (results.is_empty(), openai::after_results_of(turn))
+            {
                 results = with;
             }
             for result in results {
@@ -486,6 +502,12 @@ pub struct Translator {
 impl Translator {
     pub(crate) fn resumed(previous: Usage) -> Self {
         Self { reported: previous, ..Self::default() }
+    }
+
+    /// For the process that goes on with the conversation of this one, which was ended in the
+    /// middle of its turn: the conversation's total still covers what this one used.
+    pub(crate) fn continued(&self) -> Self {
+        Self { reported: self.reported, steps: self.steps, missing: self.missing, ..Self::default() }
     }
 
     /// 1.6.1 writes a DONE agent_response (sometimes with no text) before tools/call.

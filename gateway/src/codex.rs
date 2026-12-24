@@ -29,7 +29,7 @@ use crate::config::valid_model_name;
 use crate::effort::LEVELS as EFFORTS;
 use crate::image::Image;
 use crate::openai::{Content, Part};
-use crate::stream::{CliEvent, Refused, Usage, MAX_ARGUMENTS};
+use crate::stream::{CliEvent, InputState, Refused, Usage, MAX_ARGUMENTS};
 
 /// The variable the run's MCP secret travels in. Codex is told its name
 /// (`bearer_token_env_var`), never its value.
@@ -133,6 +133,9 @@ pub struct Endpoint<'a> {
 pub struct Session<'a> {
     pub work: &'a Path,
     pub private_home: Option<&'a Path>,
+    /// `codex app-server` in the place of `codex exec`: it takes the user's words in the middle
+    /// of a turn.
+    pub app_server: bool,
 }
 
 /// A string as a TOML basic string: the value of a `-c key=value` is read as TOML, and a
@@ -166,15 +169,26 @@ pub fn arguments(
     endpoint: Option<Endpoint<'_>>,
     images: &[PathBuf],
 ) -> Option<Vec<OsString>> {
-    let mut args: Vec<OsString> =
+    // The app-server has no switch to leave the user's config and rules unread. It only ever runs
+    // in a private home, which holds neither (see `prepare_private_home`).
+    let app_server = session.app_server;
+    if app_server && session.private_home.is_none() {
+        return None;
+    }
+    let mut args: Vec<OsString> = if app_server {
+        vec!["app-server".into()]
+    } else {
         ["exec", "-", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
             .into_iter()
             .map(OsString::from)
-            .collect();
+            .collect()
+    };
     if session.private_home.is_none() {
         args.push("--ephemeral".into());
     }
-    args.extend(["-C".into(), session.work.as_os_str().to_owned()]);
+    if !app_server {
+        args.extend(["-C".into(), session.work.as_os_str().to_owned()]);
+    }
     let set = |args: &mut Vec<OsString>, key: &str, value: &str| {
         args.push("-c".into());
         args.push(format!("{key}={value}").into());
@@ -193,7 +207,7 @@ pub fn arguments(
     }
     // In the place of Codex's own catalog: what no switch takes away is not in it.
     set(&mut args, "model_catalog_json", &toml_string(catalog.to_str()?));
-    if valid_model_name(model) {
+    if !app_server && valid_model_name(model) {
         args.push("-m".into());
         args.push(model.into());
     }
@@ -213,8 +227,9 @@ pub fn arguments(
         // Without it every call fails: "requires approval, but approval policy is never".
         set(&mut args, "mcp_servers.app.default_tools_approval_mode", "\"approve\"");
     }
-    // `-i` takes every argument that follows it, so the images come last.
-    for image in images {
+    // `-i` takes every argument that follows it, so the images come last. The app-server gets them
+    // with the prompt (see `App`).
+    for image in images.iter().filter(|_| !app_server) {
         args.push("-i".into());
         args.push(image.as_os_str().to_owned());
     }
@@ -228,6 +243,10 @@ pub(crate) fn session_args(args: &mut Vec<OsString>, thread: Option<&str>) -> Op
         return None;
     }
     args.extend(["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
+    if args.first().is_some_and(|a| a == "app-server") {
+        // Its thread is named in a request (see `App`).
+        return Some(());
+    }
     if let Some(id) = thread {
         if !valid_thread_id(id) || id.starts_with('-') || args.get(1)? != "-" {
             return None;
@@ -276,9 +295,9 @@ pub(crate) fn prepare_private_home(path: &Path, env: &[(OsString, OsString)]) ->
 pub fn prompt(content: &Content) -> (String, Vec<Image>) {
     let mut text = String::new();
     let mut images = Vec::new();
-    for part in &content.0 {
+    for part in &content.plain().0 {
         match part {
-            Part::Text(t) => text.push_str(t),
+            Part::Text(t) | Part::Words(t) => text.push_str(t),
             Part::Image(image) => {
                 images.push(image.clone());
                 text.push_str(&format!("[image {}]", images.len()));
@@ -288,9 +307,90 @@ pub fn prompt(content: &Content) -> (String, Vec<Image>) {
     (text, images)
 }
 
+/// One run's talk with `codex app-server`: JSON-RPC, a line each, over its standard streams (seen
+/// with codex-cli 0.179.0). It starts or resumes one thread and runs one turn in it. While the
+/// turn waits for a tool, `turn/steer` adds a user message that the model gets before its next
+/// step. The process ends by itself when its standard input does.
+#[derive(Debug)]
+struct App {
+    /// The `turn/start` request, until the thread it names is known.
+    turn_start: Option<Value>,
+    turn: Option<String>,
+    /// The thread it was told to go on in.
+    resume: Option<String>,
+    /// All tokens of the thread so far, earlier turns included. None until Codex has told them.
+    total: Option<Usage>,
+    /// Why the turn is failing, when Codex said so before its end.
+    refused: Option<Refused>,
+    steers: u32,
+}
+
+const APP_INIT: &str = "init";
+const APP_THREAD: &str = "thread";
+const APP_TURN: &str = "turn";
+
+fn app_text(text: &str) -> Value {
+    serde_json::json!({"type": "text", "text": text, "text_elements": []})
+}
+
+/// The first lines for `codex app-server`, and the reader of what it answers. `images` are the
+/// files of the prompt's images, `resume` the thread to go on in.
+pub(crate) fn app_server(
+    model: &str,
+    work: &Path,
+    text: &str,
+    images: &[PathBuf],
+    resume: Option<&str>,
+) -> (String, Translator) {
+    use serde_json::json;
+    let mut thread = json!({"cwd": work, "sandbox": "read-only", "approvalPolicy": "never"});
+    if valid_model_name(model) {
+        thread["model"] = model.into();
+    }
+    let method = match resume {
+        Some(id) => {
+            thread["threadId"] = id.into();
+            thread["excludeTurns"] = true.into();
+            "thread/resume"
+        }
+        None => "thread/start",
+    };
+    let client = json!({"name": "model-gateway", "version": env!("CARGO_PKG_VERSION")});
+    let first = [
+        json!({"id": APP_INIT, "method": "initialize", "params": {"clientInfo": client}}),
+        json!({"method": "initialized"}),
+        json!({"id": APP_THREAD, "method": method, "params": thread}),
+    ];
+    let mut input = vec![app_text(text)];
+    input.extend(images.iter().map(|path| json!({"type": "localImage", "path": path})));
+    let turn_start = Some(json!({"id": APP_TURN, "method": "turn/start", "params": {"input": input}}));
+    let resume = resume.map(str::to_owned);
+    let app = App { turn_start, turn: None, resume, total: None, refused: None, steers: 0 };
+    let lines = first.iter().map(|line| format!("{line}\n")).collect();
+    (lines, Translator { app: Some(app), ..Translator::default() })
+}
+
+/// The app-server's counters, by their names there.
+fn app_counts(value: &Value) -> Usage {
+    let n = |k: &str| value[k].as_u64().unwrap_or(0);
+    Usage {
+        input: n("inputTokens").saturating_sub(n("cachedInputTokens")),
+        cache_read: n("cachedInputTokens"),
+        cache_creation: n("cacheWriteInputTokens"),
+        output: n("outputTokens"),
+        thinking: n("reasoningOutputTokens"),
+        ..Usage::default()
+    }
+}
+
 // codex-rs/protocol/src/error.rs (0.177.4). Only a terminal failure counts;
 // retryable rate-limit notices and model text never come through here.
 fn refusal(error: &Value) -> Option<Refused> {
+    match error["codexErrorInfo"].as_str() {
+        Some("contextWindowExceeded") => return Some(Refused::TooLong),
+        Some("usageLimitExceeded") => return Some(Refused::RateLimit),
+        _ => {}
+    }
     match error["code"].as_str() {
         Some("context_length_exceeded") => return Some(Refused::TooLong),
         Some("usage_limit_reached" | "insufficient_quota") => return Some(Refused::RateLimit),
@@ -327,9 +427,110 @@ pub(crate) fn counts(value: &Value) -> Usage {
 pub struct Translator {
     thread: Option<String>,
     image_tool: ImageTool,
+    /// The run is one of `codex app-server`.
+    app: Option<App>,
+    /// Lines for the app-server's standard input.
+    pub(crate) outgoing: Vec<String>,
 }
 
 impl Translator {
+    /// The line that gives the turn a message of the user's, and its id: the CLI's answer to it
+    /// comes as [`CliEvent::Input`]. None when no turn is going on that could take one.
+    pub(crate) fn steer(&mut self, words: &Content) -> Option<(String, String)> {
+        let app = self.app.as_mut()?;
+        app.steers += 1;
+        let id = format!("steer-{}", app.steers);
+        let plain = words.plain();
+        let input: Vec<Value> = plain
+            .0
+            .iter()
+            .map(|part| match part {
+                Part::Text(t) | Part::Words(t) => app_text(t),
+                Part::Image(i) => {
+                    let url = format!("data:{};base64,{}", i.media_type, i.data);
+                    serde_json::json!({"type": "image", "url": url})
+                }
+            })
+            .collect();
+        let params = serde_json::json!({"threadId": self.thread.as_ref()?, "expectedTurnId": app.turn.as_ref()?,
+            "input": input});
+        let line = serde_json::json!({"id": id, "method": "turn/steer", "params": params});
+        Some((id, format!("{line}\n")))
+    }
+
+    /// One line of `codex app-server`, as [`Translator::line`] reads one of `codex exec --json`.
+    fn app_line(&mut self, v: &Value) -> Vec<CliEvent> {
+        let failed = || vec![CliEvent::Result { is_error: true, text: None }];
+        let Some(app) = self.app.as_mut() else { return Vec::new() };
+        let Some(method) = v["method"].as_str() else {
+            if v.get("result").is_none() {
+                return refusal(&v["error"]).map(CliEvent::Refused).into_iter().chain(failed()).collect();
+            }
+            match v["id"].as_str().unwrap_or_default() {
+                APP_THREAD => {
+                    let asked = |id: &&str| app.resume.as_deref().is_none_or(|resume| resume == *id);
+                    let thread = v["result"]["thread"]["id"].as_str().filter(|id| valid_thread_id(id)).filter(asked);
+                    let (Some(thread), Some(mut start)) = (thread, app.turn_start.take()) else { return failed() };
+                    start["params"]["threadId"] = thread.into();
+                    self.thread = Some(thread.to_owned());
+                    self.outgoing.push(format!("{start}\n"));
+                }
+                APP_TURN => app.turn = v["result"]["turn"]["id"].as_str().map(str::to_owned),
+                APP_INIT => {}
+                // Taken into another turn than the one that waits, or into none.
+                _ if app.turn.is_none() || v["result"]["turnId"].as_str() != app.turn.as_deref() => return failed(),
+                steer => return vec![CliEvent::Input { id: steer.to_owned(), state: InputState::Started }],
+            }
+            return Vec::new();
+        };
+        if let Some(id) = v.get("id") {
+            // It asks its client for something (an approval, an answer of the user's): there is
+            // nobody to ask, and no answer would leave the turn waiting.
+            let error = serde_json::json!({"code": -32601, "message": "not supported"});
+            self.outgoing.push(format!("{}\n", serde_json::json!({"id": id, "error": error})));
+            return Vec::new();
+        }
+        let params = &v["params"];
+        if params["threadId"].as_str() != self.thread.as_deref() {
+            return Vec::new();
+        }
+        // Of another turn of the thread.
+        let turn = params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str());
+        if turn.is_some() && app.turn.is_some() && turn != app.turn.as_deref() {
+            return Vec::new();
+        }
+        match method {
+            "turn/started" => {
+                app.turn = app.turn.take().or_else(|| turn.map(str::to_owned));
+                vec![CliEvent::MessageStart { usage: Usage::default() }]
+            }
+            "thread/tokenUsage/updated" => {
+                app.total = Some(app_counts(&params["tokenUsage"]["total"]));
+                Vec::new()
+            }
+            "error" if params["willRetry"] != true => {
+                app.refused = refusal(&params["error"]);
+                Vec::new()
+            }
+            "item/completed" => match (params["item"]["type"].as_str(), params["item"]["text"].as_str()) {
+                (Some("agentMessage"), Some(text)) if !text.is_empty() => vec![CliEvent::Text(text.to_owned())],
+                _ => Vec::new(),
+            },
+            "turn/completed" => {
+                app.turn = None;
+                let turn = &params["turn"];
+                // Without a total the thread is not kept: its next turn would pay for this one too.
+                let usage = app.total.map(|usage| CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage });
+                if turn["status"] == "completed" {
+                    return usage.into_iter().chain([CliEvent::Result { is_error: false, text: None }]).collect();
+                }
+                let refused = refusal(&turn["error"]).or(app.refused).map(CliEvent::Refused);
+                usage.into_iter().chain(refused).chain(failed()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// One line of `codex exec --json` as the events the actor handles. A message comes whole
     /// (`Text`); the end of the turn is the end of the one model turn the gateway sees
     /// (`MessageEnd` with the turn's whole usage) and of the run (`Result`). The stream's own
@@ -338,6 +539,9 @@ impl Translator {
     /// or the last word before a failed exit) decides anything: `turn.failed` or the exit does.
     pub fn line(&mut self, line: &str) -> Vec<CliEvent> {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        if self.app.is_some() {
+            return self.app_line(&v);
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("thread.started") => {
                 let id = v.get("thread_id").and_then(Value::as_str).filter(|id| valid_thread_id(id));
@@ -651,6 +855,98 @@ pub fn call_arguments(params: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The app-server is held by the switches that hold `codex exec`, and has no other input.
+    #[test]
+    fn the_app_server_keeps_every_safety_switch() {
+        let run = |app_server, home: Option<&Path>| {
+            let endpoint = Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815) };
+            arguments(
+                Session { work: Path::new("w"), private_home: home, app_server },
+                "gpt-6.2-sol",
+                Some("high"),
+                Path::new("c.json"),
+                Some(Path::new("s.txt")),
+                Some(endpoint),
+                &[PathBuf::from("image.png")],
+            )
+            .map(strings)
+        };
+        // It would read the user's own config and rules.
+        assert_eq!(run(true, None), None);
+        let home = Some(Path::new("home"));
+        let (app, exec) = (run(true, home).unwrap(), run(false, home).unwrap());
+        let switches = |args: &[String]| -> Vec<(String, String)> {
+            let both = args.windows(2).filter(|w| w[0] == "-c" || w[0] == "--disable");
+            both.map(|w| (w[0].clone(), w[1].clone())).collect()
+        };
+        assert_eq!(switches(&app), switches(&exec));
+        assert_eq!(app[0], "app-server");
+        assert_eq!(app.len(), 1 + 2 * switches(&app).len(), "nothing else: {app:?}");
+    }
+
+    #[test]
+    fn the_app_server_is_steered_only_during_its_turn() {
+        let id = "019a2b3c-4d5e-7f60-8123-456789abcdef";
+        let read = |line: &str| serde_json::from_str::<Value>(line).unwrap();
+        let (lines, mut codex) = app_server("gpt-6.2-sol", Path::new("w"), "hello", &[], None);
+        let thread = read(lines.lines().last().unwrap());
+        assert_eq!((&thread["method"], &thread["params"]["sandbox"]), (&"thread/start".into(), &"read-only".into()));
+        assert_eq!(thread["params"]["approvalPolicy"], "never");
+        let words = Content::from("use metres");
+        assert!(codex.steer(&words).is_none());
+        codex.line(&format!(r#"{{"id":"thread","result":{{"thread":{{"id":"{id}"}}}}}}"#));
+        let start = read(&codex.outgoing.remove(0));
+        assert_eq!((&start["method"], &start["params"]["threadId"]), (&"turn/start".into(), &id.into()));
+        assert!(codex.steer(&words).is_none(), "no turn yet");
+        codex.line(r#"{"id":"turn","result":{"turn":{"id":"t1"}}}"#);
+        let (name, line) = codex.steer(&words).unwrap();
+        let steer = read(&line);
+        assert_eq!((&steer["id"], &steer["method"]), (&name.as_str().into(), &"turn/steer".into()));
+        assert_eq!(steer["params"]["expectedTurnId"], "t1");
+        assert_eq!(steer["params"]["input"][0]["text"], "use metres");
+        // Nobody can approve anything.
+        codex.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{}}"#);
+        let refused = read(&codex.outgoing.remove(0));
+        assert!(refused["id"] == 7 && refused["error"].is_object() && refused.get("result").is_none());
+        // An answer that names another turn is no answer.
+        let answer = |turn: &str| format!(r#"{{"id":"{name}","result":{{"turnId":"{turn}"}}}}"#);
+        assert!(matches!(codex.line(&answer("t0"))[..], [CliEvent::Result { is_error: true, .. }]));
+        assert!(matches!(codex.line(&answer("t1"))[..], [CliEvent::Input { state: InputState::Started, .. }]));
+        let over = |turn: &str, status: &str| {
+            format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"{id}","turn":{{"id":"{turn}","status":"{status}"}}}}}}"#
+            )
+        };
+        assert!(codex.line(&over("t0", "completed")).is_empty(), "the end of another turn");
+        // Without a total of the thread there is none to go on from.
+        let done = codex.line(&over("t1", "completed"));
+        assert!(matches!(done[..], [CliEvent::Result { is_error: false, .. }]), "{done:?}");
+        assert!(codex.steer(&words).is_none(), "the turn is over");
+    }
+
+    #[test]
+    fn the_app_server_goes_on_in_its_own_thread_and_says_why_it_failed() {
+        let (_, mut codex) = app_server("m", Path::new("w"), "hello", &[], Some("one"));
+        let other = codex.line(r#"{"id":"thread","result":{"thread":{"id":"two"}}}"#);
+        assert!(matches!(other[..], [CliEvent::Result { is_error: true, .. }]) && codex.outgoing.is_empty());
+        for (lines, why) in [
+            (vec![r#"{"id":"turn","error":{"codexErrorInfo":"contextWindowExceeded"}}"#], Refused::TooLong),
+            (
+                vec![
+                    r#"{"method":"error","params":{"threadId":"one","willRetry":true,"error":{"codexErrorInfo":"contextWindowExceeded"}}}"#,
+                    r#"{"method":"error","params":{"threadId":"one","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded"}}}"#,
+                    r#"{"method":"turn/completed","params":{"threadId":"one","turn":{"id":"t","status":"failed","error":null}}}"#,
+                ],
+                Refused::RateLimit,
+            ),
+        ] {
+            let (_, mut codex) = app_server("m", Path::new("w"), "hello", &[], Some("one"));
+            codex.line(r#"{"id":"thread","result":{"thread":{"id":"one"}}}"#);
+            let events: Vec<_> = lines.into_iter().flat_map(|line| codex.line(line)).collect();
+            assert!(matches!(events[..], [CliEvent::Refused(w), CliEvent::Result { is_error: true, .. }] if w == why));
+        }
+    }
+
     fn strings(args: Vec<OsString>) -> Vec<String> {
         args.into_iter().map(|a| a.into_string().unwrap()).collect()
     }
@@ -663,7 +959,7 @@ mod tests {
         let images = [PathBuf::from("/tmp/x/cfg/image-1.png"), PathBuf::from("/tmp/x/cfg/image-2.jpeg")];
         let args = strings(
             arguments(
-                Session { work: Path::new("/tmp/x/work"), private_home: None },
+                Session { work: Path::new("/tmp/x/work"), private_home: None, app_server: false },
                 "gpt-6.2-sol",
                 Some("high"),
                 Path::new("/tmp/x/cfg/models.json"),
@@ -751,7 +1047,7 @@ mod tests {
         // an effort or a model that is not what it should be never reaches the command line.
         let plain = strings(
             arguments(
-                Session { work: Path::new("w"), private_home: None },
+                Session { work: Path::new("w"), private_home: None, app_server: false },
                 "--oss",
                 Some("--bogus"),
                 Path::new("c.json"),
@@ -775,7 +1071,7 @@ mod tests {
         let windows = Path::new("C:\\Temp\\model-gateway-0f\\cfg\\system-prompt.txt");
         let args = strings(
             arguments(
-                Session { work: Path::new("w"), private_home: None },
+                Session { work: Path::new("w"), private_home: None, app_server: false },
                 "m",
                 None,
                 Path::new("c.json"),

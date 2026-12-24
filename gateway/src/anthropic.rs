@@ -99,9 +99,8 @@ fn read_message(m: &Value, out: &mut Vec<Message>, limits: &Limits, images: &mut
             let mut content = Content::default();
             for block in &blocks {
                 match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        content.push_text(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?)
-                    }
+                    Some("text") => content
+                        .push_user_text(block.get("text").and_then(Value::as_str).ok_or(Refusal::NotChat)?, false),
                     Some("image") => {
                         openai::count_image(images, limits)?;
                         content.push_image(image_of(block, limits)?);

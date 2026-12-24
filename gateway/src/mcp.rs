@@ -45,10 +45,9 @@ fn unauthorized() -> Response<Body> {
 async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
     let Some(run_id) = req.uri().path().strip_prefix("/mcp/") else { return unauthorized() };
     let Some(run) = state.registry.run(run_id) else { return unauthorized() };
-    let authorized = req.headers().get(AUTHORIZATION).is_some_and(|h| run.authorizes(h.as_bytes()));
-    if !authorized {
+    let Some(pass) = req.headers().get(AUTHORIZATION).and_then(|h| run.pass_of(h.as_bytes())) else {
         return unauthorized();
-    }
+    };
     if req.method() != Method::POST {
         return http::response(405, None, Body::empty());
     }
@@ -57,6 +56,10 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         Ok(collected) => collected.to_bytes(),
         Err(_) => return http::response(413, None, Body::empty()),
     };
+    // Its process may have been replaced while the body came.
+    if !run.has_pass(pass) {
+        return unauthorized();
+    }
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return rpc(Value::Null, Err((-32700, "parse error")));
     };
@@ -98,9 +101,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             if let Some(long) = run.long_results.as_ref().filter(|long| long.tool == name) {
+                let Some(part) = run.with_pass(pass, || long.part(&params["arguments"])) else {
+                    return unauthorized();
+                };
                 return rpc(
                     id,
-                    Ok(match long.part(&params["arguments"]) {
+                    Ok(match part {
                         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                         Err(why) => tool_error(&why),
                     }),
@@ -114,7 +120,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                     return rpc(id, Ok(tool_error(crate::run::INTERNAL)));
                 };
                 let asked = Asked::Call(crate::codex::call_arguments(&params));
-                return held(run.as_ref(), id, call_id, name, asked).await;
+                return held(run.as_ref(), id, (call_id, pass), name, asked).await;
             }
             let tool_use_id = params
                 .get("_meta")
@@ -132,7 +138,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 }
                 return rpc(id, Ok(tool_error(NO_ID)));
             };
-            held(run.as_ref(), id, tool_use_id, name, Asked::Result).await
+            held(run.as_ref(), id, (tool_use_id, pass), name, Asked::Result).await
         }
         _ => rpc(id, Err((-32601, "method not found"))),
     }
@@ -144,9 +150,15 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
 const MAX_RESULT_CHARS: u32 = 500_000;
 
 /// Hands a call to its run and waits, with the request open, for the client's result.
-async fn held(run: &RunHandle, id: Value, tool_use_id: String, name: String, asked: Asked) -> Response<Body> {
+async fn held(
+    run: &RunHandle,
+    id: Value,
+    (tool_use_id, pass): (String, u32),
+    name: String,
+    asked: Asked,
+) -> Response<Body> {
     let (reply, answer) = oneshot::channel();
-    if !run.call(McpCall { tool_use_id, name, asked, reply }).await {
+    if !run.call(McpCall { tool_use_id, name, asked, reply, pass }).await {
         return rpc(id, Ok(tool_error("the run has ended")));
     }
     match answer.await {

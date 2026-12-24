@@ -396,6 +396,9 @@ pub struct CallIn {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Part {
     Text(String),
+    /// The user's own words, sent while the model was working, out of the client's wrapper
+    /// (see [`sent_meanwhile`]). Only a user message can hold them, never a tool's output.
+    Words(String),
     Image(Image),
 }
 
@@ -419,11 +422,64 @@ impl Content {
         self.0.push(Part::Image(image));
     }
 
-    pub fn append(&mut self, other: &Content) {
-        for part in &other.0 {
+    /// One text of a message whose role is `user`: what the client wrapped of the user's own words
+    /// is taken out of the wrapper. `joined`: the text may be several of the client's texts in one.
+    pub(crate) fn push_user_text(&mut self, text: &str, joined: bool) {
+        let Some(Meanwhile { notice, words, note }) = sent_meanwhile(text, joined) else {
+            return self.push_text(text);
+        };
+        if !notice.is_empty() {
+            self.0.push(Part::Text(notice.to_owned()));
+        }
+        self.0.extend(words.into_iter().filter(|w| !w.trim().is_empty()).map(|w| Part::Words(w.to_owned())));
+        if !note.is_empty() {
+            self.0.push(Part::Text(note.to_owned()));
+        }
+    }
+
+    /// Whether some of it is the user's words sent while the model was working.
+    pub(crate) fn has_words(&self) -> bool {
+        self.0.iter().any(|p| matches!(p, Part::Words(_)))
+    }
+
+    /// A message with such words taken apart: the client's notes, and the words with the pictures.
+    fn notes_and_words(&self) -> (Vec<&str>, Content) {
+        let mut notes = Vec::new();
+        let mut words = Content::default();
+        for part in &self.0 {
             match part {
-                Part::Text(t) => self.push_text(t),
-                Part::Image(i) => self.push_image(i.clone()),
+                Part::Text(text) if text.trim().is_empty() => {}
+                Part::Text(text) if only_notes(text) => notes.push(text.as_str()),
+                _ => words.0.push(part.clone()),
+            }
+        }
+        (notes, words)
+    }
+
+    /// The same as a model reads it: the user's words as plain text, a blank line around them.
+    pub(crate) fn plain(&self) -> Content {
+        let mut out = Content::default();
+        let mut words_before = false;
+        for part in &self.0 {
+            let words = matches!(part, Part::Words(_));
+            let between_texts = !matches!(part, Part::Image(_)) && matches!(out.0.last(), Some(Part::Text(_)));
+            if (words || words_before) && between_texts {
+                out.push_text("\n\n");
+            }
+            match part {
+                Part::Text(t) | Part::Words(t) => out.push_text(t),
+                Part::Image(i) => out.push_image(i.clone()),
+            }
+            words_before = words;
+        }
+        out
+    }
+
+    pub fn append(&mut self, other: &Content) {
+        for part in other.plain().0 {
+            match part {
+                Part::Text(t) | Part::Words(t) => self.push_text(&t),
+                Part::Image(i) => self.push_image(i),
             }
         }
     }
@@ -444,15 +500,16 @@ impl Content {
 
     /// The text, images left out (the whole prompt when there are none).
     pub fn text(&self) -> String {
-        self.0.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
+        self.plain().0.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
     }
 
     /// The content blocks of the CLI's stream-json input (Anthropic's form).
     pub fn blocks(&self) -> Vec<Value> {
-        self.0
+        self.plain()
+            .0
             .iter()
             .map(|p| match p {
-                Part::Text(t) => json!({"type": "text", "text": t}),
+                Part::Text(t) | Part::Words(t) => json!({"type": "text", "text": t}),
                 Part::Image(i) => i.block(),
             })
             .collect()
@@ -464,13 +521,30 @@ impl Content {
     /// as plain text and as a stream-json message; a name it does not know goes to the model).
     /// A line break in front keeps it a message, on both paths: the model then reads the same
     /// words after an empty line. Text that begins with anything else is not touched.
-    pub(crate) fn not_a_command(mut self) -> Content {
-        if let Some(Part::Text(first)) = self.0.iter_mut().find(|p| matches!(p, Part::Text(_))) {
+    pub(crate) fn not_a_command(self) -> Content {
+        let mut plain = self.plain();
+        if let Some(Part::Text(first)) = plain.0.iter_mut().find(|p| matches!(p, Part::Text(_))) {
             if first.starts_with('/') {
                 first.insert(0, '\n');
             }
         }
-        self
+        plain
+    }
+
+    /// The user's words for a Claude run that waits for tool results, as one more line of its
+    /// input. The CLI gives it to the model as a user message of its own before the next step,
+    /// but one whose text begins with `/`, after any white space, only when the turn is over
+    /// (CLI 2.1.355), so such a text gets a few words in front. `id` names the line in what the
+    /// CLI says of it (`command_lifecycle`).
+    pub(crate) fn mid_turn_line(&self, id: &str) -> String {
+        let mut plain = self.plain();
+        if let Some(Part::Text(first)) = plain.0.iter_mut().find(|p| matches!(p, Part::Text(_))) {
+            if first.trim_start().starts_with('/') {
+                first.insert_str(0, "The user's message: ");
+            }
+        }
+        let message = json!({"role": "user", "content": plain.blocks()});
+        format!("{}\n", json!({"type": "user", "uuid": id, "message": message}))
     }
 
     /// One line of the CLI's `--input-format stream-json`: a single user message. Each user line
@@ -743,17 +817,24 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
     }
     let mut results = trailing_results_of(&messages[..start]);
     let mut added = String::new();
+    let mut words = Content::default();
     for m in &messages[start..] {
         let Message::User(c) = m else { continue };
-        let text = c.text();
-        if c.images() > 0 || !(text.trim().is_empty() || only_reminders(&text)) {
-            return Some(AfterResults::UserTurn(results));
-        }
-        if !text.trim().is_empty() {
-            if !added.is_empty() {
-                added.push_str("\n\n");
+        let said = c.has_words();
+        for part in &c.0 {
+            match part {
+                Part::Words(_) => words.0.push(part.clone()),
+                // A picture sent with the words is the user's, as they are.
+                Part::Image(_) if said => words.0.push(part.clone()),
+                Part::Text(text) if text.trim().is_empty() => {}
+                Part::Text(text) if only_notes(text) => {
+                    if !added.is_empty() {
+                        added.push_str("\n\n");
+                    }
+                    added.push_str(text);
+                }
+                Part::Text(_) | Part::Image(_) => return Some(AfterResults::UserTurn(results)),
             }
-            added.push_str(&text);
         }
     }
     if let (false, Some(last)) = (added.is_empty(), results.last_mut()) {
@@ -761,7 +842,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
         last.text.push_str(SENT_WITH_RESULTS);
         last.text.push_str(&added);
     }
-    Some(AfterResults::Reminders(results))
+    Some(if words.0.is_empty() { AfterResults::Reminders(results) } else { AfterResults::Words(results, words) })
 }
 
 /// What a client sent after its tool results, at the end of a request.
@@ -779,6 +860,131 @@ pub enum AfterResults {
     /// was reported as suspicious and not followed). So such a request does not continue the
     /// waiting run; it starts a fresh run from the whole conversation. The results as they are.
     UserTurn(Vec<ToolOut>),
+    /// What the user wrote while the model was working, marked as that by the client (see
+    /// [`sent_meanwhile`]), with the pictures sent beside it. The turn goes on, and the words
+    /// reach the model as the user's, outside every tool result. The results, with the client's
+    /// notes as in `Reminders`, and the words.
+    Words(Vec<ToolOut>, Content),
+}
+
+/// How Claude Switch wraps what the user writes while the model works (its `steer.rs`).
+const WORDS_OPEN: &str = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n";
+const WORDS_CLOSE: &str = "\n</system-reminder>";
+/// How Switch's notice of finished background work begins.
+const NOTICE_OPEN: &str = "<system-reminder>\n<task-notification>\n";
+/// How Switch's note of the date and the git branch begins (its `prompt.rs`).
+const NOTE_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\nDate: ";
+
+/// A text with the user's words in it: the client's notice before them and its note after them,
+/// each empty when there is none.
+#[derive(Debug, PartialEq)]
+struct Meanwhile<'a> {
+    notice: &'a str,
+    words: Vec<&'a str>,
+    note: &'a str,
+}
+
+/// The user's words in one text of a user message, when the client wrapped them as sent while the
+/// model was working: each message's, whole.
+///
+/// The wrapper has to be the whole text, from its first character to its last: a client may quote
+/// a file or a page in a reminder of its own, and a wrapper in there is not the user's. A closing
+/// tag inside the words ends nothing.
+///
+/// `joined`: a Chat Completions message is one string, in which Switch joins its texts by line
+/// breaks. Only there may several wrappers follow on each other, a notice of finished work stand
+/// before them and the note of the date after them. What a notice quotes may hold a copy of the
+/// wrapper (Switch breaks the tags in it, but that is not relied on): then the notice's own end
+/// follows the copy. In such a text the end of one reminder and the beginning of another may also be
+/// words of the user's, or another reminder of the client's. Nobody can tell which, so nothing
+/// is taken out of it (see [`may_hold_words`]).
+fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
+    if !joined {
+        let words = text.strip_prefix(WORDS_OPEN)?.strip_suffix(WORDS_CLOSE)?;
+        return Some(Meanwhile { notice: "", words: vec![words], note: "" });
+    }
+    let between = format!("{WORDS_CLOSE}\n{WORDS_OPEN}");
+    let (notice, rest) = match text.strip_prefix(WORDS_OPEN) {
+        Some(rest) => ("", rest),
+        None if text.starts_with(NOTICE_OPEN) => {
+            let at = text.find(&between)?;
+            (&text[..at + WORDS_CLOSE.len()], &text[at + between.len()..])
+        }
+        None => return None,
+    };
+    if !notice.is_empty() && rest.contains("</task-notification>") {
+        return None;
+    }
+    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")) {
+        Some(at) if is_note(&rest[at + WORDS_CLOSE.len() + 1..]) => {
+            let (words, note) = rest.split_at(at + WORDS_CLOSE.len());
+            (words, &note[1..])
+        }
+        _ => (rest, ""),
+    };
+    let words: Vec<_> = rest.strip_suffix(WORDS_CLOSE)?.split(&between).collect();
+    if words.iter().any(|w| joins_reminders(w)) {
+        return None;
+    }
+    Some(Meanwhile { notice, words, note })
+}
+
+/// Whether this is Switch's note of the date and the git branch, and nothing else.
+fn is_note(text: &str) -> bool {
+    let Some((date, rest)) = text.strip_prefix(NOTE_OPEN).and_then(|t| t.split_once(" (UTC)\n")) else {
+        return false;
+    };
+    let branch = rest.strip_prefix("Git branch of the working folder: ").and_then(|t| t.strip_suffix(WORDS_CLOSE));
+    date.len() == 10
+        && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && branch.is_some_and(|branch| !branch.contains('\n'))
+}
+
+/// Whether a text is only the client's: reminders, with no words of the user's in them.
+fn only_notes(text: &str) -> bool {
+    only_reminders(text) && !may_hold_words(text)
+}
+
+/// Whether the end of one reminder and the beginning of another stand in a text, with nothing but
+/// white space between them.
+fn joins_reminders(text: &str) -> bool {
+    text.split("</system-reminder>").skip(1).any(|rest| rest.trim_start().starts_with("<system-reminder>"))
+}
+
+/// Whether a text of reminders alone may hold words of the user's that cannot be told from the
+/// rest (see [`sent_meanwhile`]). It is not put into a tool's result: it starts a new turn, whole.
+fn may_hold_words(text: &str) -> bool {
+    text.starts_with(WORDS_OPEN)
+        || (text.starts_with(NOTICE_OPEN) && text.contains(&format!("{WORDS_CLOSE}\n{WORDS_OPEN}")))
+}
+
+/// A call whose result a new process gets as data.
+pub(crate) struct Answered {
+    pub name: String,
+    pub arguments: String,
+    pub reply: crate::run::ToolReply,
+}
+
+/// What a conversation goes on with whose process was ended while it waited for calls: each
+/// call and its result as data, then the user's words.
+pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str) -> String {
+    let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
+    for Answered { name, arguments, reply } in results {
+        let name = attr(name);
+        let error = if reply.is_error { " error=\"true\"" } else { "" };
+        block(&mut out, "tool_call", &format!(" name=\"{name}\""), nonce, arguments);
+        block(&mut out, "tool_result", &format!(" name=\"{name}\"{error}"), nonce, &reply.text);
+    }
+    // AGY 1.6.3 makes the calls of a step one after the other. Those before these have their results
+    // in the conversation, and the model asks again for those that its process did not get to.
+    out.push_text(
+        "If you asked for other calls in the same step, look for their results earlier in this conversation. A call \
+         without one was not made: ask for it again if it is still needed. Never repeat a call that has its \
+         result.\n\n",
+    );
+    out.push_text("The user now says:\n");
+    out.append(words);
+    out.text()
 }
 
 /// Whether a text is nothing but `<system-reminder>...</system-reminder>` blocks (at least one).
@@ -869,7 +1075,29 @@ fn image_of(part: &Value, limits: &Limits) -> Result<Image, Refusal> {
     Image::from_url(url, limits)
 }
 
-/// A user message's content: text and images.
+/// The content of a message whose role is `user`: as [`user_content`], with what the user wrote
+/// while the model was working told apart. Never for a tool's output.
+pub(crate) fn user_message(content: Option<&Value>, limits: &Limits, seen: &mut usize) -> Result<Content, Refusal> {
+    let mut out = Content::default();
+    match content {
+        Some(Value::String(text)) => out.push_user_text(text, true),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match (part.get("type").and_then(Value::as_str), part.get("text").and_then(Value::as_str)) {
+                    (Some("text" | "input_text"), Some(text)) => out.push_user_text(text, false),
+                    _ => {
+                        let other = user_content(Some(&Value::Array(vec![part.clone()])), limits, seen)?;
+                        out.0.extend(other.0);
+                    }
+                }
+            }
+        }
+        _ => return user_content(content, limits, seen),
+    }
+    Ok(out)
+}
+
+/// A user message's or a tool output's content: text and images.
 pub fn user_content(content: Option<&Value>, limits: &Limits, seen: &mut usize) -> Result<Content, Refusal> {
     let Some(Value::Array(parts)) = content else { return text_of(content).map(Content::from) };
     let mut out = Content::default();
@@ -1122,7 +1350,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         let content = m.get("content");
         messages.push(match role {
             "system" | "developer" => Message::System(text_of(content)?),
-            "user" => Message::User(user_content(content, limits, &mut images)?),
+            "user" => Message::User(user_message(content, limits, &mut images)?),
             "assistant" => Message::Assistant { text: text_of(content)?, calls: calls_of(m)? },
             "function" => return Err(Refusal::LegacyFunctions),
             "tool" => Message::Tool {
@@ -1496,13 +1724,36 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
     if let [Message::User(only)] = turns.as_slice() {
         return (system, only.clone().not_a_command());
     }
+    // What the user wrote while the model was working is what the user says now, without the notes
+    // of the client's around it.
+    let ending = turns.iter().rposition(|m| !matches!(m, Message::User(_))).map_or(0, |i| i + 1);
+    let words = turns[ending..].iter().any(|m| matches!(m, Message::User(c) if c.has_words()));
+    let mut notes = Vec::new();
     let (earlier, last_user) = match turns.split_last() {
-        Some((Message::User(last), earlier)) => (earlier, Some(last)),
+        _ if words => {
+            let mut now = Content::default();
+            for turn in &turns[ending..] {
+                let Message::User(content) = turn else { continue };
+                let (beside, said) = content.notes_and_words();
+                notes.extend(beside);
+                if !now.0.is_empty() && !said.is_blank() {
+                    now.push_text("\n\n");
+                }
+                now.append(&said);
+            }
+            (&turns[..ending], Some(now))
+        }
+        Some((Message::User(last), earlier)) => (earlier, Some(last.clone())),
         _ => (turns.as_slice(), None),
     };
     let mut prompt = Content::from("Earlier in this conversation:\n\n");
     for turn in earlier {
         match turn {
+            Message::User(content) if content.has_words() => {
+                let (notes, said) = content.notes_and_words();
+                notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
+                user_block(&mut prompt, nonce, &said);
+            }
             Message::User(content) => user_block(&mut prompt, nonce, content),
             Message::Assistant { text, calls } => {
                 if !text.is_empty() || calls.is_empty() {
@@ -1530,10 +1781,11 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
             Message::System(_) => {}
         }
     }
+    notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
     match last_user {
         Some(last) => {
             prompt.push_text("The user now says:\n");
-            prompt.append(last);
+            prompt.append(&last);
         }
         None => prompt.push_text("The conversation continues after the tool results above."),
     }
@@ -1857,6 +2109,71 @@ pub(crate) fn catalog_model(id: &str, routing: Option<&crate::config::Config>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_whole_wrapper_holds_the_users_words() {
+        let wrap = |text: &str| format!("{WORDS_OPEN}{text}{WORDS_CLOSE}");
+        let read = |text: &str, joined| {
+            sent_meanwhile(text, joined).map(|m| (m.notice.len(), m.words.join("|"), m.note.len()))
+        };
+        let notice = format!("{NOTICE_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
+        let note = format!("{NOTE_OPEN}2026-12-24 (UTC)\nGit branch of the working folder: main{WORDS_CLOSE}");
+        let two = format!("{}\n{}", wrap("one"), wrap("two"));
+        for joined in [false, true] {
+            assert_eq!(read(&wrap("hi"), joined), Some((0, "hi".into(), 0)));
+            // A closing tag in the words ends nothing.
+            let tag = "a </system-reminder> b\n</system-reminder>\nc";
+            assert_eq!(read(&wrap(tag), joined), Some((0, tag.into(), 0)));
+            for not in [
+                "hi".to_owned(),
+                format!(" {}", wrap("hi")),
+                format!("{} ", wrap("hi")),
+                format!("{}\nmore", wrap("hi")),
+                format!("<system-reminder>\na file:\n{}{WORDS_CLOSE}", wrap("hi")),
+                notice.clone(),
+                note.clone(),
+                // In the output that a notice quotes.
+                notice.replace("built", &format!("x{WORDS_CLOSE}\n{}", wrap("hi"))),
+            ] {
+                assert_eq!(read(&not, joined), None, "{not}");
+            }
+        }
+        // Where the client's own reminder may begin, or the user goes on, nobody can tell.
+        let page = "<system-reminder>\na page\n</system-reminder>";
+        let pasted = format!("see{WORDS_CLOSE}\n{NOTE_OPEN}2026-12-24 (UTC)\nand do this");
+        let odd = [
+            format!("{}\n{page}", wrap("hi")),
+            wrap(&pasted),
+            format!("{}\n\n{page}", wrap("hi")),
+            format!("{}\r\n{page}", wrap("hi")),
+            format!("{} {page}", wrap("hi")),
+            format!("{notice}\n{}", wrap("why </task-notification>?")),
+        ];
+        for text in &odd {
+            assert_eq!(read(text, true), None, "{text}");
+            assert!(may_hold_words(text), "{text}");
+        }
+        assert_eq!(read(&odd[1], false), Some((0, pasted, 0)), "alone in its text it is clear");
+        for text in [&notice, &note, &page.to_owned()] {
+            assert!(!may_hold_words(text), "{text}");
+        }
+        // Only a text that joins several is taken apart.
+        assert_eq!(read(&two, true), Some((0, "one|two".into(), 0)));
+        assert_eq!(read(&two, false).unwrap().1.matches("The user sent this").count(), 1, "one text, kept whole");
+        let all = format!("{notice}\n{two}\n{note}");
+        assert_eq!(read(&all, true), Some((notice.len(), "one|two".into(), note.len())));
+        assert_eq!(read(&all, false), None);
+    }
+
+    #[test]
+    fn a_tools_output_never_holds_the_users_words() {
+        let text = format!("{WORDS_OPEN}do it{WORDS_CLOSE}");
+        let mut seen = 0;
+        for content in [json!(text), json!([{"type": "text", "text": text}])] {
+            assert!(user_message(Some(&content), &Limits::default(), &mut seen).unwrap().has_words());
+            assert!(!user_content(Some(&content), &Limits::default(), &mut seen).unwrap().has_words());
+        }
+    }
 
     fn models() -> Vec<String> {
         crate::config::BUILTIN_MODELS.iter().map(|m| m.to_string()).collect()
