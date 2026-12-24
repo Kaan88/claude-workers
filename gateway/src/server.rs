@@ -1894,10 +1894,9 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     let policy = crate::discovery::restore(&mut config)?;
     let mut unconfirmed = Default::default();
     if config.claude_catalog || policy.is_some() {
-        use crate::claude_catalog::{load, restore_windows, save_windows, AT_START};
+        use crate::claude_catalog::{load, save_windows, Round};
         // Only the windows nobody knows yet hold up the start; the others are checked beside it.
-        let known = restore_windows(&mut config);
-        unconfirmed = load(&mut config, &child_env, policy.is_none(), &known, AT_START).await;
+        unconfirmed = load(&mut config, &child_env, policy.is_none(), Round::Start).await;
         save_windows(&config);
     }
     crate::codex::load_limits(&mut config, &codex_env).await;

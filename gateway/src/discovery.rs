@@ -210,10 +210,16 @@ pub(crate) fn start(
     let state = state.clone();
     tokio::spawn(async move {
         let mut shutdown = state.shutdown.clone();
+        let mut asked: Option<tokio::time::Instant> = None;
         loop {
+            // A scan someone asked for does not wait for windows that were asked for just now.
+            let due = asked.is_none_or(|at| at.elapsed() >= PERIOD);
+            if due {
+                asked = Some(tokio::time::Instant::now());
+            }
             tokio::select! {
                 _=shutdown.changed()=>break,
-                _=async { windows(&state, &mut unconfirmed).await; scan(&state).await }=>{}
+                _=async { if due { windows(&state, &mut unconfirmed).await } scan(&state).await }=>{}
             }
             tokio::select! {
                 _=shutdown.changed()=>break,
@@ -232,9 +238,11 @@ async fn windows(state: &State, unconfirmed: &mut BTreeSet<String>) {
     let cat = &state.discovery;
     let mut asked = (*cat.routing()).clone();
     let known = asked.models.iter().filter(|m| !unconfirmed.contains(*m)).cloned().collect();
-    let within = crate::claude_catalog::BESIDE;
-    let left = crate::claude_catalog::load(&mut asked, &state.child_env, false, &known, within).await;
-    crate::claude_catalog::save_windows(&asked);
+    let round = crate::claude_catalog::Round::Beside(&known);
+    let left = crate::claude_catalog::load(&mut asked, &state.child_env, false, round).await;
+    // Restricting the file to the user runs programs on Windows.
+    let copy = asked.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::claude_catalog::save_windows(&copy)).await;
     {
         let _ctl = cat.control.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (*cat.routing()).clone();
@@ -309,7 +317,9 @@ async fn claude(state: &State) -> (Option<Entries>, BTreeMap<String, String>) {
     c.model_limits.clear();
     c.upstream_models.clear();
     c.claude_aliases.clear();
-    crate::claude_catalog::load(&mut c, &state.child_env, true, &BTreeSet::new(), crate::claude_catalog::BESIDE).await;
+    let none = BTreeSet::new();
+    let round = crate::claude_catalog::Round::Beside(&none);
+    crate::claude_catalog::load(&mut c, &state.child_env, true, round).await;
     (
         Some(
             c.models

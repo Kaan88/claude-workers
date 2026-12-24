@@ -144,12 +144,12 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(codex.get("max_output_tokens").is_none());
 }
 
-/// Three silent models use up the time startup has. The one between them is known at once, and
+/// Three silent models use up the time startup has. The one after the first is known at once, and
 /// those that were not reached get their windows without a restart.
 #[test]
 fn a_model_without_an_answer_does_not_cost_the_others_their_windows() {
     let gateway = Gateway::start(
-        json!({"catalog":true,"catalog_mute_once":["default","haiku","opus"]}),
+        json!({"catalog":true,"catalog_mute_once":["default","opus","fable"]}),
         &["--claude-catalog", "on", "--model", "sonnet[1m]"],
         None,
     );
@@ -188,6 +188,61 @@ fn windows_are_remembered_across_restarts() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(saved["sonnet"], json!({"context":200000,"output":64000}));
     drop(again);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An answer that comes after its model was skipped is not taken for the next model's.
+#[test]
+fn a_late_window_is_not_given_to_another_model() {
+    let gateway = Gateway::start(
+        json!({"catalog":true,"catalog_late_once":"sonnet[1m]"}),
+        &["--claude-catalog", "on", "--model", "sonnet[1m]"],
+        None,
+    );
+    let window =
+        |id: &str| gateway.request("GET", &format!("/v1/models/{id}"), None, None).json()["context_window"].clone();
+    assert_eq!(window("claude-sonnet-test"), 200000);
+    assert!(gateway.log().contains("No answer for: sonnet[1m]"), "{}", gateway.log());
+    wait_for("the skipped model's own window", || window("sonnet%5B1m%5D") == 1000000);
+    assert_eq!(window("claude-sonnet-test"), 200000);
+}
+
+/// A model that Claude Code refuses is named in the log and does not cost the others theirs.
+#[test]
+fn a_refused_model_does_not_cost_the_others_their_windows() {
+    let gateway = Gateway::start(json!({"catalog":true,"catalog_refuse":["opus"]}), &["--claude-catalog", "on"], None);
+    let model = |id: &str| gateway.request("GET", &format!("/v1/models/{id}"), None, None).json();
+    assert!(model("opus").get("context_window").is_none());
+    assert_eq!(model("sonnet")["context_window"], 200000);
+    assert_eq!(model("claude-sonnet-test")["context_window"], 200000);
+    let log = gateway.log();
+    assert!(log.lines().any(|l| l.ends_with("No answer for: opus")), "{log}");
+}
+
+/// Models that only Claude Code's own list names have their saved windows at once too. A saved
+/// window that is wrong is corrected while the gateway serves; one that cannot be is not used.
+#[test]
+fn saved_windows_cover_listed_models_and_are_corrected() {
+    let dir = unique_dir();
+    let state = dir.join("state");
+    let file = state.join("model-windows.json");
+    let args = ["--claude-catalog", "on", "--state-dir", state.to_str().unwrap()];
+    let window = |g: &Gateway, id: &str| {
+        g.request("GET", &format!("/v1/models/{id}"), None, None).json()["context_window"].clone()
+    };
+    drop(Gateway::start(json!({"catalog":true}), &args, None));
+    let silent = json!({"catalog":true,"catalog_mute_once":["sonnet","claude-sonnet-test"]});
+    let second = Gateway::start(silent, &args, None);
+    assert_eq!(window(&second, "claude-sonnet-test"), 200000);
+    assert_eq!(window(&second, "sonnet"), 200000);
+    drop(second);
+    std::fs::write(&file, json!({"sonnet":{"context":1234},"claude-sonnet-test":{"context":0}}).to_string()).unwrap();
+    let third = Gateway::start(json!({"catalog":true}), &args, None);
+    assert_eq!(window(&third, "claude-sonnet-test"), 200000);
+    wait_for("the corrected window", || window(&third, "sonnet") == 200000);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["sonnet"]["context"], 200000);
+    drop(third);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
