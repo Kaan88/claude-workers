@@ -89,8 +89,10 @@ fn main() -> ExitCode {
     let catalog = script["catalog"].clone();
     if catalog == true || catalog == "empty" {
         let mut model = String::new();
+        let mut held: Option<Value> = None;
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let v: Value = serde_json::from_str(&line).unwrap();
+            let answer = |subtype: &str, reply: Value| json!({"type":"control_response","response":{"request_id":v["request_id"],"subtype":subtype,"response":reply}});
             let reply = match v["request"]["subtype"].as_str() {
                 Some("initialize") if catalog == "empty" => json!({"models":[]}),
                 Some("initialize") => {
@@ -105,14 +107,29 @@ fn main() -> ExitCode {
                         std::fs::write(asked, "").unwrap();
                         continue;
                     }
+                    // `"catalog_refuse": [names]`: these cannot be selected.
+                    if script["catalog_refuse"].as_array().is_some_and(|m| m.contains(&json!(model))) {
+                        println!("{}", answer("error", Value::Null));
+                        continue;
+                    }
                     json!({})
                 }
-                _ => json!({"model":"claude-sonnet-test","maxTokens":if model.ends_with("[1m]"){1000000}else{200000}}),
+                _ => {
+                    let usage = json!({"model":"claude-sonnet-test","maxTokens":if model.ends_with("[1m]"){1000000}else{200000}});
+                    // `"catalog_late_once": name`: its first window comes only just before the next one.
+                    let asked = dir.join(format!("late-{model}"));
+                    if script["catalog_late_once"] == model.as_str() && !asked.exists() {
+                        std::fs::write(asked, "").unwrap();
+                        held = Some(answer("success", usage));
+                        continue;
+                    }
+                    if let Some(late) = held.take() {
+                        println!("{late}");
+                    }
+                    usage
+                }
             };
-            println!(
-                "{}",
-                json!({"type":"control_response","response":{"request_id":v["request_id"],"subtype":"success","response":reply}})
-            );
+            println!("{}", answer("success", reply));
         }
         return ExitCode::SUCCESS;
     }

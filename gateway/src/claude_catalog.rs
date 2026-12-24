@@ -14,9 +14,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{cli, config, log, openai::ModelLimits};
 
 /// How long startup waits for the models whose window no earlier run has saved.
-pub(crate) const AT_START: Duration = Duration::from_secs(12);
+const AT_START: Duration = Duration::from_secs(12);
 /// How long a round beside the serving gateway may take. Claude Code needs up to 2 s for a model.
-pub(crate) const BESIDE: Duration = Duration::from_secs(60);
+const BESIDE: Duration = Duration::from_secs(60);
 /// How long one answer may take, so that a model without one does not cost the others theirs.
 const ANSWER: Duration = Duration::from_secs(5);
 /// The last window reported for each model, by the name Claude Code takes.
@@ -29,6 +29,14 @@ struct Window {
     output: Option<u64>,
 }
 
+/// Which models a round does not ask about.
+pub(crate) enum Round<'a> {
+    /// Startup: those with a saved window, which they get here.
+    Start,
+    /// Beside the serving gateway: those named.
+    Beside(&'a BTreeSet<String>),
+}
+
 fn claude_models(config: &config::Config) -> impl Iterator<Item = &String> {
     config.models.iter().filter(|m| !config.is_agy(m) && !config.is_codex(m))
 }
@@ -37,17 +45,17 @@ fn upstream<'a>(config: &'a config::Config, model: &'a String) -> &'a String {
     config.upstream_models.get(model).unwrap_or(model)
 }
 
-fn saved(config: &config::Config) -> BTreeMap<String, Window> {
-    let Ok(bytes) = std::fs::read(config.state_dir.join(WINDOWS)) else { return BTreeMap::new() };
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        log::line(format_args!("{WINDOWS} is damaged; asking Claude Code for every window again"));
-        BTreeMap::new()
-    })
+/// The saved windows, without those no model can have. `None`: the file is damaged.
+fn saved(config: &config::Config) -> Option<BTreeMap<String, Window>> {
+    let Ok(bytes) = std::fs::read(config.state_dir.join(WINDOWS)) else { return Some(BTreeMap::new()) };
+    let mut windows: BTreeMap<String, Window> = serde_json::from_slice(&bytes).ok()?;
+    let real = |n: u64| (1..=u64::from(u32::MAX)).contains(&n);
+    windows.retain(|_, w| real(w.context) && w.output.is_none_or(real));
+    Some(windows)
 }
 
-/// Gives the Claude models the windows an earlier run saved. Returns the models that got one.
-pub(crate) fn restore_windows(config: &mut config::Config) -> BTreeSet<String> {
-    let saved = saved(config);
+/// Gives the Claude models their saved windows. Returns the models that got one.
+fn restore_windows(config: &mut config::Config, saved: &BTreeMap<String, Window>) -> BTreeSet<String> {
     let found: Vec<_> =
         claude_models(config).filter_map(|m| Some((m.clone(), *saved.get(upstream(config, m))?))).collect();
     for (model, window) in &found {
@@ -60,7 +68,7 @@ pub(crate) fn restore_windows(config: &mut config::Config) -> BTreeSet<String> {
 
 /// Saves the windows known now. A model that is not offered at the moment keeps its own.
 pub(crate) fn save_windows(config: &config::Config) {
-    let before = saved(config);
+    let before = saved(config).unwrap_or_default();
     let mut now = before.clone();
     for model in claude_models(config) {
         let Some(limits) = config.model_limits.get(model) else { continue };
@@ -79,20 +87,29 @@ pub(crate) fn save_windows(config: &config::Config) {
     }
 }
 
-/// Asks Claude Code for its models and, one by one, for the window of each that is not in `known`.
-/// Returns every Claude model it gave no answer for, those in `known` included.
+/// Asks Claude Code for its models and, one by one, for the window of each that `round` does not
+/// leave out. Returns every Claude model it gave no answer for, those left out included.
 pub(crate) async fn load(
     config: &mut config::Config,
     env: &[(OsString, OsString)],
     expand: bool,
-    known: &BTreeSet<String>,
-    within: Duration,
+    round: Round<'_>,
 ) -> BTreeSet<String> {
     let before = config.models.len();
     let mut answered = BTreeSet::new();
-    let result = tokio::time::timeout(within, probe(config, env, expand, known, &mut answered)).await;
+    let (mut known, windows, within) = match round {
+        Round::Start => {
+            let windows = saved(config).unwrap_or_else(|| {
+                log::line(format_args!("{WINDOWS} is damaged; asking Claude Code for every window again"));
+                BTreeMap::new()
+            });
+            (restore_windows(config, &windows), windows, AT_START)
+        }
+        Round::Beside(known) => (known.clone(), BTreeMap::new(), BESIDE),
+    };
+    let result = tokio::time::timeout(within, probe(config, env, expand, &windows, &mut known, &mut answered)).await;
     let left: BTreeSet<String> = claude_models(config).filter(|m| !answered.contains(*m)).cloned().collect();
-    let silent: Vec<&str> = left.difference(known).map(String::as_str).collect();
+    let silent: Vec<&str> = left.difference(&known).map(String::as_str).collect();
     if !matches!(result, Ok(Some(()))) || !silent.is_empty() {
         log::line(format_args!(
             "Claude catalog probe incomplete; keeping only verified entries. No answer for: {}",
@@ -120,12 +137,13 @@ fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
     added
 }
 
-/// Fills in `config` and `answered` as it goes, so a round that is cut off keeps what it has.
+/// Fills in `config`, `known` and `answered` as it goes, so a round that is cut off keeps what it has.
 async fn probe(
     config: &mut config::Config,
     env: &[(OsString, OsString)],
     expand: bool,
-    known: &BTreeSet<String>,
+    windows: &BTreeMap<String, Window>,
+    known: &mut BTreeSet<String>,
     answered: &mut BTreeSet<String>,
 ) -> Option<()> {
     let dir = cli::RunDir::create(&crate::secret::random_hex(16).ok()?).ok()?;
@@ -163,6 +181,7 @@ async fn probe(
             let ids = parse(line.as_bytes())?;
             if expand {
                 merge(config, ids);
+                known.extend(restore_windows(config, windows));
             }
             break frame;
         }
@@ -171,7 +190,10 @@ async fn probe(
     // A CLI without these controls still supplies its catalog.
     let entries = init["response"]["response"]["models"].as_array()?;
     config.claude_aliases = aliases(entries);
-    let ask: Vec<String> = claude_models(config).filter(|m| !known.contains(*m)).take(256).cloned().collect();
+    let mut ask: Vec<String> = claude_models(config).filter(|m| !known.contains(*m)).cloned().collect();
+    // A round can be cut off: those that have no window at all go first.
+    ask.sort_by_key(|m| config.model_limits.get(m).is_some_and(|l| l.context.is_some()));
+    ask.truncate(256);
     'models: for (i, model) in ask.into_iter().enumerate() {
         let upstream = &upstream(config, &model).clone();
         let base = upstream.strip_suffix("[1m]").unwrap_or(upstream);
@@ -212,6 +234,7 @@ async fn probe(
                 Err(_) => continue 'models,
             };
             if reply["subtype"] != "success" {
+                // Not an answer: the reason can pass, such as a login that has expired.
                 continue 'models;
             }
             if subtype == "get_context_usage" {
