@@ -383,11 +383,658 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     assert_eq!(r["settings"]["toolPermission"], "request-review");
     assert_eq!(r["settings"]["permissions"]["allow"], json!(["mcp(app/*)"]));
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["get_weather"]["eager"], true);
-    assert_eq!(r["tools"], json!(["get_weather"]));
+    assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["read_result_part"]["eager"], true);
+    assert_eq!(r["tools"], json!(["get_weather", "read_result_part"]));
     assert_eq!(r["handshake"], json!([200, 200, 202]));
     assert_eq!(r["calls"][0]["name"], "get_weather");
     assert_eq!(r["calls"][0]["text"], "Sunny 22C");
     gateway.assert_no_cli_left();
+}
+
+/// AGY cuts the middle out of a tool result over 10,240 bytes.
+#[test]
+fn long_tool_results_reach_the_model_whole_and_short_ones_unchanged() {
+    let long = format!("{}MIDDLE-MARKER{}", "line of a file\n".repeat(2_035), "line of a file\n".repeat(2_034));
+    let results = [
+        ("Ankara", long),
+        ("Beijing", "ü漢😀".repeat(3_000)),
+        ("Cairo", "sunny".to_string()),
+        ("Dakar", "x".repeat(10_240)),
+    ];
+    let calls: Vec<Value> =
+        results.iter().map(|(city, _)| json!({"name":"get_weather","input":{"city":city}})).collect();
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[{"text":"Next answer"}]},
+            {"when":"four cities","steps":[{"tools":calls},{"echo":true}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let mut body = json!({"model":AGY_MODEL,"tools":[weather_tool()],"messages":[user("Weather in four cities")]});
+    let mut reply = session(&g, KEY, "long", &body);
+    for (city, text) in &results {
+        // AGY runs the calls of one step one after the other. The client hears of its own only.
+        let calls = reply["choices"][0]["message"]["tool_calls"].as_array().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert!(calls[0]["function"]["arguments"].as_str().unwrap().contains(city));
+        let result = json!({"role":"tool","tool_call_id":calls[0]["id"],"content":text});
+        body["messages"].as_array_mut().unwrap().extend([reply["choices"][0]["message"].clone(), result]);
+        reply = session(&g, KEY, "long", &body);
+    }
+    let expected: String = results.iter().map(|(_, text)| format!("get_weather={text};")).collect();
+    let answer = reply["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(answer == expected, "the model did not get every result whole: {} bytes", answer.len());
+
+    let record = g.records().pop().unwrap();
+    let parts = record["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 6 + 2, "only the two long results came in parts");
+    assert!(parts.iter().all(|p| p["tool"] == "read_result_part" && p["text"].as_str().unwrap().len() <= 10_240));
+
+    // The parts are not in the client's history, and the kept conversation goes on all the same.
+    let next = session(&g, KEY, "long", &next_body(&body, &reply));
+    assert_eq!(next["choices"][0]["message"]["content"], "Next answer");
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+    g.assert_no_cli_left();
+}
+
+/// AGY cuts the end off an error over about 48 KiB.
+#[test]
+fn long_errors_reach_the_model_whole_and_an_unknown_part_is_refused_without_the_client() {
+    for (repeats, parts) in [(5_000, 0), (15_000, 10)] {
+        let g = agy_gateway(
+            json!([{"when":"forecast","steps":[
+                {"tools":[{"name":"read_result_part","input":{"result":"unknown","part":2}}]},
+                {"echo":true},
+                {"tools":[{"name":"get_weather","input":{"city":"Paris"}}]},
+                {"echo":true}
+            ]}]),
+            &[],
+        );
+        let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
+        let mut body = json!({"model":AGY_MODEL,"max_tokens":64_000,"tools":[tool],"messages":[user("forecast")]});
+        let first = messages(g.addr, None, &body).json();
+        let content = first["content"].as_array().unwrap();
+        assert!(content[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("read_result_part!=this tool result is not known here, or no longer available"));
+        assert_eq!((content.len(), &content[1]["name"]), (2, &json!("get_weather")));
+        let text = "failed ".repeat(repeats);
+        let result = json!([{"type":"tool_result","tool_use_id":content[1]["id"],"is_error":true,"content":text}]);
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"role":"assistant","content":content}), json!({"role":"user","content":result})]);
+        let answer = messages(g.addr, None, &body).json();
+        assert!(answer["content"][0]["text"] == format!("get_weather!={text};"), "an error of {} bytes", text.len());
+        assert_eq!(g.records()[0]["parts"].as_array().unwrap().len(), parts);
+        g.assert_no_cli_left();
+    }
+}
+
+/// The text of a full part of a long result, in bytes.
+const PART: usize = 9_728;
+
+/// Text no two parts of which are the same.
+fn numbered(bytes: usize) -> String {
+    let mut text: String = (0..bytes / 8 + 1).map(|n| format!("{n:07}\n")).collect();
+    text.truncate(bytes);
+    text
+}
+
+fn part(text: &str, number: usize) -> &str {
+    &text[(number - 1) * PART..text.len().min(number * PART)]
+}
+
+/// A call whose long result the fake keeps under this name, for `read` steps.
+fn kept_call(tool: &str, key: &str) -> Value {
+    json!({"tools":[{"name":tool,"input":{"city":key},"keep":key}]})
+}
+
+fn forecast(steps: Value) -> Value {
+    json!([{"when":"forecast","steps":steps}])
+}
+
+fn forecast_body() -> Value {
+    json!({"model":AGY_MODEL,"tools":[weather_tool()],"messages":[user("forecast")]})
+}
+
+/// The request with the result of the one call in `reply`.
+fn with_result(body: &Value, reply: &Value, text: &str) -> Value {
+    let message = &reply["choices"][0]["message"];
+    assert_eq!(message["tool_calls"].as_array().map(Vec::len), Some(1), "{reply}");
+    let mut body = body.clone();
+    let result = json!({"role":"tool","tool_call_id":message["tool_calls"][0]["id"],"content":text});
+    body["messages"].as_array_mut().unwrap().extend([message.clone(), result]);
+    body
+}
+
+fn content(reply: &Value) -> &str {
+    reply["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("{reply}"))
+}
+
+#[test]
+fn parts_can_be_read_after_the_conversation_goes_on_in_a_new_process() {
+    let text = numbered(600_000);
+    let reminder = "<system-reminder>Be brief.</system-reminder>";
+    for reminded in [false, true] {
+        let g = Gateway::start(
+            script(json!([
+                {"when":"Next question","steps":[{"read":[["a",62],["a",2]]},{"echo":true}]},
+                {"when":"forecast","steps":[kept_call("get_weather", "a"),{"text":"Only the start."}]}
+            ])),
+            &agy_args(),
+            Some(KEY),
+        );
+        let first = forecast_body();
+        let mut follow = with_result(&first, &session(&g, KEY, "long", &first), &text);
+        let mut given = text.clone();
+        let mut notes = String::new();
+        if reminded {
+            // Goes to the model with the result, but stands on its own in the client's history.
+            follow["messages"].as_array_mut().unwrap().push(user(reminder));
+            notes = format!("{}{reminder}", model_gateway::openai::SENT_WITH_RESULTS);
+            given += &notes;
+        }
+        let answer = session(&g, KEY, "long", &follow);
+        assert_eq!(content(&answer), "Only the start.");
+        let next = session(&g, KEY, "long", &next_body(&follow, &answer));
+        // The first part has the notes too, and is shorter by as much.
+        let shift = notes.len();
+        let expected = format!("a62={};a2={};", &given[61 * PART - shift..], &given[PART - shift..2 * PART - shift]);
+        assert!(content(&next) == expected, "{reminded}");
+        let first_part = g.records().iter().find(|r| !is_resume(r)).unwrap()["calls"][0]["given"].clone();
+        assert!(first_part.as_str().unwrap().ends_with(if reminded { &notes } else { &given[PART - 8..PART] }));
+        assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+        g.assert_no_cli_left();
+    }
+}
+
+#[test]
+fn reads_of_parts_have_a_limit_and_use_no_round_of_the_client() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-rounds", "1"]);
+    let refused = |g: &Gateway, body: &Value, reads: usize| {
+        let refused = g.chat(None, body);
+        assert_eq!(refused.status, 502, "{}", refused.body);
+        assert_eq!(refused.json()["error"]["message"], "the model read parts of long tool results too many times");
+        g.assert_no_cli_left();
+        // Some more may be refused before the process is ended.
+        let parts = g.records()[0]["parts"].clone();
+        let refused = |part: &&Value| part["text"] == "the model read parts of long tool results too many times";
+        assert_eq!(parts.as_array().unwrap().iter().filter(|part| !refused(part)).count(), reads);
+    };
+    let g = Gateway::start(script(forecast(json!([{"read":[["none",2]],"times":1000}]))), &args, None);
+    refused(&g, &forecast_body(), 100);
+    // Two more for each of its two parts.
+    let steps = json!([kept_call("get_weather", "a"), {"read":[["a",2]],"times":1000}]);
+    let g = Gateway::start(script(forecast(steps)), &args, None);
+    let body = forecast_body();
+    refused(&g, &with_result(&body, &g.chat(None, &body).json(), &numbered(PART + 600)), 104);
+}
+
+#[test]
+fn a_result_of_up_to_50_parts_is_to_be_read_whole_and_any_can_be() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--max-rounds", "1"]);
+    for (bytes, count, all) in [(50 * PART, 50, true), (50 * PART + 1, 51, false)] {
+        let steps = json!([kept_call("get_weather", "a"), {"read":[["a","all"],["a","all"]]}, {"echo":true}]);
+        let g = Gateway::start(script(forecast(steps)), &args, None);
+        let (body, text) = (forecast_body(), numbered(bytes));
+        let answer = g.chat(None, &with_result(&body, &g.chat(None, &body).json(), &text)).json();
+        let once: String = (2..=count).map(|n| format!("a{n}={};", part(&text, n))).collect();
+        assert!(content(&answer) == once.repeat(2), "{count}");
+        let record = g.records().pop().unwrap();
+        let given = record["calls"][0]["given"].as_str().unwrap();
+        assert!(given.starts_with(&format!("[Part 1 of {count} ")));
+        assert_eq!(given.contains("read all the others"), all);
+        assert_eq!(given.contains("Read the others you need"), !all);
+        assert!(given.contains("smaller batches"));
+        g.assert_no_cli_left();
+    }
+}
+
+#[test]
+fn two_long_results_can_be_read_in_any_order_and_a_stream_shows_nothing_of_it() {
+    let steps = json!([
+        {"tools":[kept_call("get_weather", "a")["tools"][0], kept_call("get_weather", "b")["tools"][0]]},
+        {"text":"Looking. "},
+        {"read":[["b",3],["a",2],["b",2],["a",3]]},
+        {"echo":true}
+    ]);
+    let g = agy_gateway(forecast(steps), &[]);
+    let (a, b) = (numbered(25_000), numbered(29_000).replace('0', "x"));
+    let body = forecast_body();
+    let body = with_result(&body, &g.chat(None, &body).json(), &a);
+    let mut body = with_result(&body, &g.chat(None, &body).json(), &b);
+    body["stream"] = json!(true);
+    let answer = g.chat(None, &body).body;
+    let read = read_sse(&answer);
+    let expected = format!("Looking. b3={};a2={};b2={};a3={};", part(&b, 3), part(&a, 2), part(&b, 2), part(&a, 3));
+    assert!(read.text == expected, "{} bytes", read.text.len());
+    assert!(read.calls.is_empty() && read.done && read.error.is_none());
+    assert_eq!(read.finish.as_deref(), Some("stop"));
+    assert!(!answer.contains("read_result_part"));
+    assert_eq!(g.records()[0]["parts"].as_array().unwrap().len(), 4);
+    g.assert_no_cli_left();
+}
+
+#[test]
+fn a_clients_tool_with_the_readers_name_is_the_clients() {
+    let steps = json!([kept_call("read_result_part", "a"), {"read":[["a",2]]}, {"echo":true}]);
+    let g = agy_gateway(forecast(steps), &[]);
+    let mut body = forecast_body();
+    body["tools"][0]["function"]["name"] = json!("read_result_part");
+    let call = g.chat(None, &body).json();
+    assert_eq!(call["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_result_part");
+    let text = numbered(12_000);
+    let answer = g.chat(None, &with_result(&body, &call, &text)).json();
+    assert!(content(&answer) == format!("a2={};", part(&text, 2)));
+    let record = g.records().pop().unwrap();
+    assert_eq!(record["tools"], json!(["read_result_part", "read_result_part_2"]));
+    assert_eq!(record["parts"][0]["tool"], "read_result_part_2");
+    g.assert_no_cli_left();
+}
+
+#[test]
+fn the_model_is_told_that_the_reader_is_the_gateways_and_not_the_call_asked_for() {
+    for (note, choice, told, asked) in [
+        ("on", json!("auto"), true, false),
+        ("off", json!("auto"), false, false),
+        ("off", json!("required"), true, true),
+        ("on", json!({"type":"function","function":{"name":"read_result_part"}}), true, true),
+    ] {
+        let g = agy_gateway(plain(), &["--client-note", note]);
+        let mut body = json!({"model":AGY_MODEL,"tools":[weather_tool()],"messages":[user("Say hello")]});
+        body["tools"][0]["function"]["name"] = json!("read_result_part");
+        body["tool_choice"] = choice.clone();
+        assert_eq!(g.chat(None, &body).status, 200);
+        let record = g.records().pop().unwrap();
+        let system = record["agent_md"].as_str().unwrap();
+        let reader = "The tool read_result_part_2 is the gateway's own: it runs in the gateway, not on the client's";
+        assert_eq!(system.contains(reader), told, "{note} {choice}: {system}");
+        assert_eq!(system.contains("is not the tool call you are asked for"), asked, "{note} {choice}: {system}");
+    }
+}
+
+/// The step that asked for the parts ended and gave its usage; the step that is cut did not.
+#[test]
+fn an_answer_cut_after_a_read_counts_the_steps_before_it_and_its_own_text() {
+    let usage = json!({"input_tokens":100,"cache_read_tokens":40,"output_tokens":30,"thinking_tokens":20});
+    let steps = json!([
+        kept_call("get_weather", "a"),
+        {"text":"Let me look. ","done_usage":usage},
+        {"read":[["a",2]]},
+        {"text":"visible words STOP and what nobody sees"}
+    ]);
+    for (field, value, text, tokens) in [
+        ("stop", json!(["STOP"]), "Let me look. visible words ", 30 + 4),
+        // Four characters a token: 32, of which 19 belong to the last step.
+        ("max_tokens", json!(8), "Let me look. visible words STOP a", 30 + 5),
+    ] {
+        let g = agy_gateway(forecast(steps.clone()), &[]);
+        let mut body = forecast_body();
+        body[field] = value;
+        let answer = g.chat(None, &with_result(&body, &g.chat(None, &body).json(), &numbered(12_000))).json();
+        assert_eq!(content(&answer), &text[..text.len().min(32)], "{field}");
+        assert_eq!(answer["usage"]["completion_tokens"], tokens, "{field}");
+        assert_eq!(answer["usage"]["prompt_tokens"], 140, "{field}");
+        g.assert_no_cli_left();
+    }
+}
+
+#[test]
+fn an_answer_only_in_the_final_result_is_given_after_a_read_too() {
+    for (last_only, end, expected) in [
+        (false, json!({"text":"Final answer.","no_deltas":true}), "Looking. Final answer."),
+        (true, json!({"text":"Final answer.","no_deltas":true}), "Looking. Final answer."),
+        (false, json!({}), "Looking. "),
+    ] {
+        let steps = json!([kept_call("get_weather", "a"), {"text":"Looking. "}, {"read":[["a",2]]}, end]);
+        let mut scenarios = forecast(steps);
+        scenarios[0]["response_last"] = json!(last_only);
+        let g = agy_gateway(scenarios, &[]);
+        let body = forecast_body();
+        let answer = g.chat(None, &with_result(&body, &g.chat(None, &body).json(), &numbered(12_000))).json();
+        assert_eq!(content(&answer), expected, "{last_only}");
+    }
+}
+
+#[test]
+fn a_client_that_leaves_while_parts_are_read_ends_the_run() {
+    let steps = json!([kept_call("get_weather", "a"), {"read":[["a",2]],"times":100,"pause_ms":300}]);
+    let mut scenarios = forecast(steps);
+    scenarios.as_array_mut().unwrap().insert(0, json!({"when":"Once more","steps":[{"text":"Here."}]}));
+    let g = agy_gateway(scenarios, &[]);
+    let body = forecast_body();
+    let mut follow = with_result(&body, &g.chat(None, &body).json(), &numbered(12_000));
+    follow["stream"] = json!(true);
+    let stream = send(g.addr, "POST", "/v1/chat/completions", None, Some(&follow.to_string()), true);
+    let reads = || g.records()[0]["parts"].as_array().unwrap().len();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while reads() < 2 {
+        assert!(std::time::Instant::now() < until, "no part was read");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    drop(stream);
+    g.assert_no_cli_left();
+    assert!(reads() < 40, "{}", reads());
+    // The client asks again: its history starts another run.
+    follow["stream"] = json!(false);
+    follow["messages"][0] = user("Once more");
+    assert_eq!(content(&g.chat(None, &follow).json()), "Here.");
+    assert!(g.log().contains("run ended: the client went away"), "{}", g.log());
+}
+
+/// AGY gives in the end the texts of all steps, those of answers the client has already too.
+#[test]
+fn an_answer_is_told_from_the_text_before_a_client_call() {
+    for (before, last, deltas, expected) in [
+        ("Pending.\n", "Pending.\n", true, "Pending.\n"),
+        ("Pending.\n", "Pending.\n", false, "Pending.\n"),
+        ("Status: ", "Status: complete", false, "Status: complete"),
+        ("Pending.\n", "", true, ""),
+    ] {
+        for size in [10, 12_000] {
+            let end = if last.is_empty() { json!({}) } else { json!({"text":last,"no_deltas":!deltas}) };
+            let steps = json!([{"text":before}, kept_call("get_weather", "a"), end]);
+            let g = agy_gateway(forecast(steps), &[]);
+            let body = forecast_body();
+            let first = g.chat(None, &body).json();
+            assert_eq!(content(&first), before);
+            let answer = g.chat(None, &with_result(&body, &first, &numbered(size))).json();
+            assert_eq!(answer["choices"][0]["message"]["content"].as_str().unwrap_or_default(), expected, "{deltas}");
+        }
+    }
+}
+
+/// A stop sequence is not made up of the end of one step and the start of the next.
+#[test]
+fn the_texts_before_and_after_a_read_are_apart() {
+    let usage = json!({"input_tokens":100,"cache_read_tokens":40,"output_tokens":30,"thinking_tokens":20});
+    let read = |before: &str, after: &str| json!([kept_call("get_weather", "a"), {"text":before,"done_usage":usage}, {"read":[["a",2]]}, {"text":after}]);
+    for (before, after, text, tokens) in [
+        ("Let me look.", "# It rains", "Let me look.\n\n# It rains", None),
+        ("Let me look.\n", "# It rains", "Let me look.\n# It rains", None),
+        ("A sign: S", "TOP is on it.", "A sign: S\n\nTOP is on it.", None),
+        // What was held back for a stop sequence belongs to the step that has given its count.
+        ("A sign: S", "abc STOP", "A sign: S\n\nabc ", Some(30 + 1)),
+    ] {
+        for stream in [false, true] {
+            let g = agy_gateway(forecast(read(before, after)), &[]);
+            let mut body = forecast_body();
+            body["stop"] = json!(["STOP"]);
+            let mut follow = with_result(&body, &g.chat(None, &body).json(), &numbered(12_000));
+            follow["stream"] = json!(stream);
+            let answer = g.chat(None, &follow);
+            if stream {
+                assert_eq!(read_sse(&answer.body).text, text);
+                continue;
+            }
+            assert_eq!(content(&answer.json()), text);
+            if let Some(tokens) = tokens {
+                assert_eq!(answer.json()["usage"]["completion_tokens"], tokens);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_json_answer_has_none_of_the_text_before_a_read() {
+    let json_text = "{\"rain\":true}";
+    let steps = json!([
+        kept_call("get_weather", "a"),
+        {"text":"I read the rest.\n"}, {"read":[["a",2]]},
+        {"text":"One more call.\n"}, {"tools":[{"name":"get_weather","input":{"city":"b"}}]},
+        {"text":"And again.\n"}, {"read":[["a",2]]},
+        {"text":json_text}
+    ]);
+    for stream in [false, true] {
+        let g = agy_gateway(forecast(steps.clone()), &[]);
+        let mut body = forecast_body();
+        body["response_format"] = json!({"type":"json_object"});
+        let body = with_result(&body, &g.chat(None, &body).json(), &numbered(12_000));
+        let call = g.chat(None, &body).json();
+        assert_eq!(content(&call), "One more call.\n");
+        let mut follow = with_result(&body, &call, "short");
+        follow["stream"] = json!(stream);
+        let answer = g.chat(None, &follow);
+        let text = if stream { read_sse(&answer.body).text } else { content(&answer.json()).to_owned() };
+        assert_eq!(text, json_text);
+        let record = g.records().pop().unwrap();
+        assert!(record["agent_md"].as_str().unwrap().contains("Write no text before you call it."));
+        assert_eq!(g.records().len(), 1);
+    }
+}
+
+/// A forced call in the first round and `auto` in the next is the ordinary pattern. The result is
+/// too long for a new process to be told of it.
+#[test]
+fn a_choice_that_is_no_longer_forced_goes_on_in_the_waiting_run() {
+    let named = json!({"type":"function","function":{"name":"get_weather"}});
+    for choice in [json!("required"), named] {
+        for later in [json!("auto"), choice.clone()] {
+            let steps = json!([
+                {"tools":[{"name":"other","input":{}}]},
+                {"echo":true},
+                kept_call("get_weather", "a"),
+                {"read":[["a",62]]},
+                {"tools":[{"name":"other","input":{}}, {"name":"get_weather","input":{"city":"b"}}]},
+                {"text":"Rain and more rain STOP"}
+            ]);
+            let is_named = choice.is_object();
+            let steps = if is_named { steps } else { json!(steps.as_array().unwrap()[2..]) };
+            let g = agy_gateway(forecast(steps), &[]);
+            let mut body = forecast_body();
+            let mut other = weather_tool();
+            other["function"]["name"] = json!("other");
+            body["tools"].as_array_mut().unwrap().push(other);
+            body["tool_choice"] = choice.clone();
+            body["parallel_tool_calls"] = json!(false);
+            let call = g.chat(None, &body).json();
+            if is_named {
+                assert_eq!(
+                    content(&call),
+                    "other!=the client asks for a call of get_weather now, and of no other tool;"
+                );
+            }
+            assert_eq!(call["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+            let mut next = with_result(&body, &call, &numbered(600_000));
+            next["tool_choice"] = later.clone();
+            next["parallel_tool_calls"] = json!(true);
+            next["max_tokens"] = json!(1_000);
+            let mut call = g.chat(None, &next).json();
+            let name = |call: &Value| call["choices"][0]["message"]["tool_calls"][0]["function"]["name"].clone();
+            if !is_named || later == "auto" {
+                // The other tool is there as soon as it is no longer ruled out.
+                assert_eq!(name(&call), "other", "{call}");
+                next = with_result(&next, &call, "short");
+                call = g.chat(None, &next).json();
+            }
+            assert_eq!(name(&call), "get_weather", "{call}");
+            let mut next = with_result(&next, &call, "short");
+            next["stop"] = json!([" STOP"]);
+            next["max_tokens"] = json!(2);
+            assert_eq!(content(&g.chat(None, &next).json()), "Rain and");
+            assert_eq!(g.records().len(), 1);
+            assert_eq!(g.records()[0]["tools"], json!(["get_weather", "other", "read_result_part"]));
+            g.assert_no_cli_left();
+        }
+    }
+}
+
+/// A model that keeps calling another tool than the one asked for does not hold its slot until the
+/// run's time is up: each call that is refused is one of the rounds the run may have.
+#[test]
+fn calls_refused_for_a_named_tool_count_as_rounds() {
+    for (refused, ends) in [(2, false), (4, true)] {
+        let mut steps = vec![json!({"tools":[{"name":"other","input":{}}]}); refused];
+        steps.push(kept_call("get_weather", "a"));
+        let g = agy_gateway(forecast(json!(steps)), &["--max-rounds", "3"]);
+        let mut body = forecast_body();
+        let mut other = weather_tool();
+        other["function"]["name"] = json!("other");
+        body["tools"].as_array_mut().unwrap().push(other);
+        body["tool_choice"] = json!({"type":"function","function":{"name":"get_weather"}});
+        let answer = g.chat(None, &body);
+        if ends {
+            assert_eq!(answer.status, 502, "{}", answer.body);
+            assert!(answer.body.contains("the model used too many tool rounds"), "{}", answer.body);
+        } else {
+            let call = &answer.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"];
+            assert_eq!(call, "get_weather", "{}", answer.body);
+        }
+        model_gateway::admin::Client::new(&g.dir.join("state")).unwrap().call(json!({"cmd":"evict"})).unwrap();
+        g.assert_no_cli_left();
+    }
+}
+
+/// A conversation keeps the system prompt it was begun with, so it goes on only for a turn that
+/// asks for the same.
+#[test]
+fn a_turn_goes_on_only_in_a_conversation_that_was_told_its_choice() {
+    for (next_choice, goes_on) in [("auto", false), ("required", true)] {
+        let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
+        let mut body = lookup_body();
+        body["tool_choice"] = json!("required");
+        let mut follow = lookup_result(&body, &session(&g, KEY, "choice", &body));
+        follow["tool_choice"] = json!("auto");
+        let answer = session(&g, KEY, "choice", &follow);
+        assert_eq!(content(&answer), "get_weather=sunny;");
+        assert_eq!(g.records().len(), 1);
+        let mut next = next_body(&follow, &answer);
+        next["tool_choice"] = json!(next_choice);
+        next["max_tokens"] = json!(500);
+        session(&g, KEY, "choice", &next);
+        let last = g.records().into_iter().find(|r| r["prompt"].as_str().unwrap().contains("Next question")).unwrap();
+        assert_eq!(is_resume(&last), goes_on);
+        let told = last["system"].as_str().unwrap().contains("Answer by calling one of the tools.");
+        assert_eq!(told, next_choice == "required");
+    }
+}
+
+#[test]
+fn one_read_too_many_ends_the_run_whatever_follows_it() {
+    let call = json!({"tools":[{"name":"get_weather","input":{"city":"b"}}]});
+    for end in [json!({"text":"All is well."}), json!({"text":"All is well.","no_deltas":true}), json!({}), call] {
+        for _ in 0..8 {
+            let g = agy_gateway(forecast(json!([{"read":[["none",2]],"times":101}, end])), &[]);
+            let answer = g.chat(None, &forecast_body());
+            assert_eq!(answer.status, 502, "{}", answer.body);
+            assert!(answer.body.contains("the model read parts of long tool results too many times"));
+            g.assert_no_cli_left();
+        }
+    }
+}
+
+#[test]
+fn a_read_beside_calls_of_the_client_is_not_shown_and_a_call_may_be_left_out() {
+    for left_out in [false, true] {
+        let calls = json!([{"name":"get_weather","input":{"city":"b"}}, {"part_of":"a","part":2},
+            {"name":"get_weather","input":{"city":"c"}}]);
+        let steps = json!([kept_call("get_weather", "a"), {"tools":calls,"together":true}, {"echo":true}]);
+        let g = agy_gateway(forecast(steps), &[]);
+        let (body, text) = (forecast_body(), numbered(12_000));
+        let mut body = with_result(&body, &g.chat(None, &body).json(), &text);
+        let mut message = g.chat(None, &body).json()["choices"][0]["message"].clone();
+        let calls = message["tool_calls"].as_array_mut().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c["function"]["name"] == "get_weather"));
+        if left_out {
+            calls.pop();
+        }
+        let results: Vec<Value> = calls
+            .iter()
+            .map(|c| json!({"role":"tool","tool_call_id":c["id"],"content":c["function"]["arguments"]}))
+            .collect();
+        let messages = body["messages"].as_array_mut().unwrap();
+        messages.push(message);
+        messages.extend(results);
+        let answer = g.chat(None, &body).json();
+        assert!(content(&answer).contains("read_result_part=[Part 2 of 2 of tool result"));
+        assert_eq!(content(&answer).contains("get_weather!=the client sent no result for this call;"), left_out);
+        assert_eq!(content(&answer).matches("get_weather={\"city\":").count(), if left_out { 1 } else { 2 });
+        assert_eq!(g.records().len(), 1);
+    }
+}
+
+/// On the other routes too, with a result marked as an error among them.
+#[test]
+fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[{"read":[["b",6],["a",2]]},{"echo":true}]},
+            {"when":"forecast","steps":[
+                {"tools":[kept_call("get_weather", "a")["tools"][0], kept_call("get_weather", "b")["tools"][0]],
+                 "together":true},
+                {"text":"Both are here."}
+            ]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let headers = format!("x-api-key: {KEY}\r\nmodel-gateway-session: long\r\n");
+    let send = |body: &Value| {
+        let reply = request_with(g.addr, "POST", "/v1/messages", &headers, Some(&body.to_string()));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.json()
+    };
+    let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
+    let mut body = json!({"model":AGY_MODEL,"max_tokens":64_000,"tools":[tool],"messages":[user("forecast")]});
+    let calls = send(&body)["content"].clone();
+    assert_eq!(calls.as_array().unwrap().len(), 2);
+    let (a, b) = (numbered(12_000), numbered(60_000).replace('0', "x"));
+    let by_city = |call: &Value| {
+        let error = call["input"]["city"] == "b";
+        json!({"type":"tool_result","tool_use_id":call["id"],"is_error":error,"content":if error { &b } else { &a }})
+    };
+    let results: Vec<Value> = calls.as_array().unwrap().iter().map(by_city).collect();
+    let more = [json!({"role":"assistant","content":calls}), json!({"role":"user","content":results})];
+    body["messages"].as_array_mut().unwrap().extend(more);
+    let answer = send(&body);
+    assert_eq!(answer["content"][0]["text"], "Both are here.");
+    let more = [json!({"role":"assistant","content":answer["content"]}), user("Next question")];
+    body["messages"].as_array_mut().unwrap().extend(more);
+    let next = send(&body);
+    assert!(next["content"][0]["text"] == format!("b6={};a2={};", part(&b, 6), part(&a, 2)));
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+
+    let g = agy_gateway(forecast(json!([kept_call("get_weather", "a"), {"read":[["a",2]]}, {"echo":true}])), &[]);
+    let tool = json!({"type":"function","name":"get_weather","parameters":{"type":"object"}});
+    let mut body = json!({"model":AGY_MODEL,"tools":[tool],"input":[user("forecast")]});
+    let ask = |body: &Value| g.request("POST", "/v1/responses", None, Some(&body.to_string())).json();
+    let call = ask(&body)["output"][0].clone();
+    let result = json!({"type":"function_call_output","call_id":call["call_id"],"output":a});
+    body["input"].as_array_mut().unwrap().extend([call, result]);
+    let answer = ask(&body);
+    assert!(answer["output"][0]["content"][0]["text"] == format!("a2={};", part(&a, 2)), "{answer}");
+    assert_eq!(answer["output"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_result_with_an_image_ends_the_run_that_waits_for_it_only_for_its_own_session() {
+    let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
+    let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
+    let mut body = json!({"model":AGY_MODEL,"max_tokens":1_000,"tools":[tool],"messages":[user("forecast")]});
+    let send = |session: &str, body: &Value| {
+        let headers = format!("x-api-key: {KEY}\r\nmodel-gateway-session: {session}\r\n");
+        request_with(g.addr, "POST", "/v1/messages", &headers, Some(&body.to_string()))
+    };
+    let calls = send("one", &body).json()["content"].clone();
+    let call = calls.as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}});
+    let result = json!([{"type":"tool_result","tool_use_id":call["id"],"content":[image]}]);
+    let more = [json!({"role":"assistant","content":calls}), json!({"role":"user","content":result})];
+    body["messages"].as_array_mut().unwrap().extend(more);
+    let pid = u32::try_from(g.records()[0]["pid"].as_u64().unwrap()).unwrap();
+    let refused = send("two", &body);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(pid_alive(pid));
+    let refused = send("one", &body);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(wait_gone(pid, std::time::Duration::from_secs(10)), "the run went on waiting");
 }
 
 fn session(g: &Gateway, key: &str, id: &str, body: &Value) -> Value {
@@ -543,7 +1190,7 @@ fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
     assert_eq!(resumed["prompt"], "Next question");
     assert_eq!(resumed["agent_md"], initial["agent_md"]);
     assert_eq!(resumed["settings"], initial["settings"]);
-    assert_eq!(resumed["tools"], json!(["get_weather"]));
+    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part"]));
     assert_ne!(resumed["mcp_secret"], initial["mcp_secret"]);
     assert_ne!(resumed["mcp_url"], initial["mcp_url"]);
     assert_ne!(resumed["cwd"], initial["cwd"]);

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{Lockout, ProxyCeiling};
 use crate::config::{Config, Limits};
@@ -128,9 +128,27 @@ impl State {
         }
     }
 
+    /// Reads the keys file again (see `KeyStore::reload`). A key may have more runs since: the
+    /// requests that wait look again.
+    pub fn reload_keys(&self, force: bool) -> Result<bool, String> {
+        let changed = self.keys.reload(force);
+        self.registry.recheck();
+        changed
+    }
+
     /// For the time a limit is being changed (see `admin::set_limit`): one change at a time.
     pub fn changing_limits(&self) -> std::sync::MutexGuard<'_, ()> {
         self.limits_change.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The most runs a named key may have now, by the keys file and the limits as they are, or
+    /// `asked` when the file no longer has the key.
+    pub fn key_runs(&self, id: &str, asked: usize) -> usize {
+        match self.keys.file().keys.iter().find(|k| k.id == id && k.revoked.is_none()) {
+            Some(key) => key.max_runs.unwrap_or_else(|| crate::keys::default_key_runs(self.limits().max_runs)),
+            None => asked,
+        }
+        .max(1)
     }
 
     pub fn is_draining(&self) -> bool {
@@ -167,9 +185,33 @@ pub struct Slot {
     state: Arc<State>,
 }
 
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
 impl Slot {
     pub fn new(state: &Arc<State>, permit: OwnedSemaphorePermit) -> Slot {
         Slot { permit: Some(permit), state: state.clone() }
+    }
+
+    /// Hands the slot to a request, or back to all when the request has gone. A slot that is owed
+    /// is taken back here and goes to no one, as when a run ends without a successor.
+    pub fn hand_to(mut self, request: tokio::sync::oneshot::Sender<Slot>) {
+        let state = self.state.clone();
+        // Until the slot has changed hands, as when it is dropped.
+        let mut debt = state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        if *debt > 0 {
+            if let Some(permit) = self.permit.take() {
+                *debt -= 1;
+                permit.forget();
+            }
+            return;
+        }
+        let refused = request.send(self).err();
+        drop(debt);
+        drop(refused);
     }
 }
 
@@ -184,6 +226,47 @@ impl Drop for Slot {
         } else {
             drop(permit);
         }
+    }
+}
+
+type Queued = std::pin::Pin<Box<dyn std::future::Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+/// A request's place in the queue for a slot. The queue may have given it one that it has not
+/// looked at yet: given up, that one goes the way of every slot, and pays what is owed.
+pub struct SlotQueue {
+    state: Arc<State>,
+    permit: Option<Queued>,
+}
+
+impl SlotQueue {
+    pub fn new(state: &Arc<State>) -> SlotQueue {
+        // Without tokio's budget: a permit that is there is always seen, also when this is dropped.
+        let queued = tokio::task::unconstrained(state.slots.clone().acquire_owned());
+        SlotQueue { state: state.clone(), permit: Some(Box::pin(queued)) }
+    }
+
+    /// The slot when it is there; none when there are no slots any more. May be asked again after
+    /// it was cancelled.
+    pub async fn slot(&mut self) -> Option<Slot> {
+        let permit = self.permit.as_mut()?.await;
+        self.permit = None;
+        permit.ok().map(|permit| Slot::new(&self.state, permit))
+    }
+}
+
+impl Drop for SlotQueue {
+    fn drop(&mut self) {
+        let Some(mut queued) = self.permit.take() else { return };
+        // Slots only come free under this lock, so none is given to the queue in between.
+        let mut debt = self.state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(Ok(permit)) = queued.as_mut().poll(&mut context) {
+            if *debt > 0 {
+                *debt -= 1;
+                permit.forget();
+            }
+        }
+        drop(queued);
     }
 }
 

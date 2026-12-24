@@ -31,6 +31,7 @@ fn script() -> Value {
         {"when":"race message","steps":[{"wait_for_release":true},{"text":"race done"}]},
         {"when":"race tool","steps":[call,{"wait_for_release":true},{"text":"race done"}]},
         {"when":"parallel calls","steps":[{"text":"Looking up "},pair,call,call,{"text":"finished \n"}]},
+        {"when":"slow exit","steps":[{"text":"slow answer"},{"slow_exit":true}]},
         {"when":"new question","steps":[{"text":"new answer"}]},
         {"when":"json in a fence","steps":[{"text":FENCED}]},
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
@@ -715,6 +716,25 @@ fn already_generating_session_is_retryable() {
     finish(&g);
 }
 
+/// Codex has printed its whole turn and is closing, and its thread is not kept yet: the answer is
+/// not out, so the session is busy and no second run starts in it.
+#[test]
+fn a_session_whose_thread_is_being_kept_is_still_answering() {
+    let g = Codex.gateway(&[]);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| Codex.send(&g, &Codex.body("slow exit")));
+        let start = std::time::Instant::now();
+        while !g.dir.join("turn-over").exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{}", g.log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The gateway gives the process two seconds more.
+        refusal(&Codex.post(&g, &Codex.body("new question"), SESSION), 429, "session_busy");
+        assert!(running.join().unwrap().to_string().contains("slow answer"));
+    });
+    finish(&g);
+}
+
 #[test]
 fn replacement_recovers_the_named_keys_only_place() {
     for api in [Chat, Messages, Codex] {
@@ -742,10 +762,210 @@ fn replacement_recovers_the_named_keys_only_place() {
     }
 }
 
-// Characterize the outstanding account/backend case. The same key cannot use
-// a live result in a different scope, even with a new user turn after it.
+/// One session changes between Antigravity and Claude while a tool call waits: the waiting run
+/// is ended and the conversation goes on in the other CLI, as from haiku to sonnet.
 #[test]
-fn pending_id_in_history_still_binds_the_original_account_and_backend() {
+fn a_change_to_or_from_antigravity_replaces_the_waiting_run() {
+    for route in [Chat, Messages] {
+        for (from, to) in [("haiku", AGY_MODEL), (AGY_MODEL, "haiku")] {
+            for case in ["results", "results and new words", "interrupted", "a new question"] {
+                let g = Agy.gateway(&["--max-runs", "1"]);
+                let mut body = route.body("original text");
+                body["model"] = json!(from);
+                let answer = route.send(&g, &body);
+                let old = pid(&g.records()[0]);
+                match case {
+                    "a new question" => body["messages"] = json!([user("new question")]),
+                    _ => route.round(&mut body, answer),
+                }
+                let messages = body["messages"].as_array_mut().unwrap();
+                match case {
+                    "results and new words" => messages.push(user("new question")),
+                    "interrupted" => {
+                        messages.extend([json!({"role":"assistant","content":"stopped"}), user("new question")])
+                    }
+                    _ => {}
+                }
+                body["model"] = json!(to);
+                let r = route.post(&g, &body, SESSION);
+                assert_eq!(r.status, 200, "{route:?} {from} to {to}, {case}: {}", r.body);
+                assert!(wait_gone(old, Duration::from_secs(10)));
+                let records = g.records();
+                assert_eq!(records.len(), 2, "{case}");
+                let fresh = records.iter().find(|r| pid(r) != old).unwrap();
+                assert_eq!(fresh["cli"] == "agy", to == AGY_MODEL);
+                assert_eq!(fresh["prompt"].as_str().unwrap().contains("found"), case != "a new question");
+                let why = match case {
+                    "results" => "model changed",
+                    "results and new words" => "new user turn after tool results",
+                    _ => "new request without pending results",
+                };
+                assert!(g.wait_log(&format!("run restart: {why}")), "{case}: {}", g.log());
+                finish(&g);
+            }
+        }
+    }
+}
+
+/// Without a session a waiting run is known by its calls alone: a model of another CLI does not fit
+/// them, whichever way the change goes.
+#[test]
+fn a_change_to_or_from_antigravity_without_a_session_is_refused_both_ways() {
+    for (from, to) in [("haiku", AGY_MODEL), (AGY_MODEL, "haiku")] {
+        for change in ["nothing", "other tools", "new words"] {
+            let g = Agy.gateway(&[]);
+            let mut body = Chat.body("original text");
+            body["model"] = json!(from);
+            let answer = Chat.answer(&Chat.post(&g, &body, ""));
+            Chat.round(&mut body, answer);
+            match change {
+                "other tools" => body["tools"][0]["function"]["description"] = json!("new definition"),
+                "new words" => body["messages"].as_array_mut().unwrap().push(user("new question")),
+                _ => {}
+            }
+            body["model"] = json!(to);
+            let refused = Chat.post(&g, &body, "");
+            assert_eq!(refused.status, 409, "{from} to {to}, {change}: {}", refused.body);
+            refusal(&refused, 409, "tool_results_mismatch");
+            assert_eq!(g.records().len(), 1, "{from} to {to}, {change}");
+            finish(&g);
+        }
+    }
+}
+
+/// Antigravity's own copy of a conversation is given up when its session goes on in another CLI:
+/// it takes the place of one that can still be used.
+#[test]
+fn a_kept_antigravity_conversation_goes_with_the_change_to_another_cli() {
+    for to in ["haiku", CODEX_MODEL] {
+        let g = Agy.gateway(&codex_args());
+        let mut body = Chat.body("new question");
+        body["model"] = json!(AGY_MODEL);
+        let answer = Chat.answer(&Chat.post(&g, &body, SESSION));
+        let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+        assert!(kept.exists());
+        body["messages"].as_array_mut().unwrap().extend([answer, user("second summary")]);
+        body["model"] = json!(to);
+        assert_eq!(Chat.post(&g, &body, SESSION).status, 200);
+        let start = std::time::Instant::now();
+        while kept.exists() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{to}: the conversation was left behind");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+/// A new process of Antigravity's own that cannot go on in what is kept gives it up too: here the
+/// request ends with a tool result that no run waits for, and the answer that would take the kept
+/// one's place never comes.
+#[test]
+fn a_kept_antigravity_conversation_goes_when_its_session_starts_without_it() {
+    let g = Agy.gateway(&[]);
+    let mut body = Agy.body("new question");
+    let mut answer = Agy.answer(&Agy.post(&g, &body, SESSION));
+    let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+    assert!(kept.exists());
+    let function = json!({"name":"lookup","arguments":"{}"});
+    answer["tool_calls"] = json!([{"id":"call_of_a_run_that_is_gone","type":"function","function":function}]);
+    let result = json!({"role":"tool","tool_call_id":"call_of_a_run_that_is_gone","content":"result only"});
+    body["messages"].as_array_mut().unwrap().extend([answer, result]);
+    let refused = Agy.post(&g, &body, SESSION);
+    // Its process started, and ended with an error.
+    assert_eq!((refused.status, g.records().len()), (400, 2), "{}", refused.body);
+    let start = std::time::Instant::now();
+    while kept.exists() {
+        assert!(start.elapsed() < Duration::from_secs(15), "the conversation was left behind");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    finish(&g);
+}
+
+/// The change to another CLI, or to another model of Antigravity's, does not come to a run: the
+/// conversation is still there for the session's next turn.
+#[test]
+fn a_kept_antigravity_conversation_outlives_a_change_that_fails() {
+    let g = Agy.gateway(&codex_args());
+    let mut body = Chat.body("new question");
+    body["model"] = json!(AGY_MODEL);
+    let answer = Chat.answer(&Chat.post(&g, &body, SESSION));
+    let kept = std::path::PathBuf::from(g.records()[0]["db"].as_str().unwrap());
+    body["messages"].as_array_mut().unwrap().extend([answer, user("second summary")]);
+    // Codex is asked for its models between the slot and the process.
+    std::fs::write(g.dir.join("catalog-hold"), "").unwrap();
+    let asked = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default().lines().count();
+    let before = asked();
+    let mut other = body.clone();
+    other["model"] = json!(CODEX_MODEL);
+    let refused = std::thread::scope(|scope| {
+        let changed = scope.spawn(|| Chat.post(&g, &other, SESSION));
+        let start = std::time::Instant::now();
+        while asked() == before {
+            assert!(start.elapsed() < Duration::from_secs(15), "{}", g.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        admin(&g, json!({"cmd":"drain","on":true}));
+        std::fs::remove_file(g.dir.join("catalog-hold")).unwrap();
+        changed.join().unwrap()
+    });
+    assert_eq!((refused.status, &refused.json()["error"]["code"]), (503, &json!("draining")), "{}", refused.body);
+    admin(&g, json!({"cmd":"drain","on":false}));
+    assert!(kept.exists());
+    assert_eq!(Chat.post(&g, &body, SESSION).status, 200);
+    assert!(Agy.went_on(&g), "{}", g.log());
+    finish(&g);
+}
+
+/// The same change under another session, route, account or key leaves the waiting run alone.
+#[test]
+fn a_change_to_or_from_antigravity_keeps_sessions_routes_accounts_and_keys_apart() {
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (key, record) = keys.generate("owner", Default::default()).unwrap();
+    let (other, _) = keys.generate("another", Default::default()).unwrap();
+    keys.save(&path).unwrap();
+    std::fs::write(dir.join("script.json"), script().to_string()).unwrap();
+    let account = format!("work:{}={}", record.id, dir.display());
+    for (from, to) in [("haiku", AGY_MODEL), (AGY_MODEL, "haiku")] {
+        let g = Agy.gateway(&["--keys", path.to_str().unwrap(), "--claude-account", &account]);
+        let own = |api: Api, body: &Value, headers: &str| api.with_key(&g, body, headers, key.expose());
+        let mut body = Chat.body("original text");
+        body["model"] = json!(from);
+        let answer = Chat.answer(&own(Chat, &body, SESSION));
+        let run = admin(&g, json!({"cmd":"status"}))["runs"][0]["id"].clone();
+        Chat.round(&mut body, answer);
+        let mut changed = body.clone();
+        changed["model"] = json!(to);
+        for headers in ["model-gateway-session: other\r\n", ""] {
+            refusal(&own(Chat, &changed, headers), 409, "tool_results_scope_mismatch");
+        }
+        if to == "haiku" {
+            let headers = format!("{SESSION}model-gateway-account: work\r\n");
+            refusal(&own(Chat, &changed, &headers), 409, "tool_results_scope_mismatch");
+        }
+        let mut messages = Messages.body("original text");
+        messages["model"] = json!(to);
+        let id = &body["messages"][2]["tool_call_id"];
+        messages["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"found"}]}));
+        refusal(&own(Messages, &messages, SESSION), 409, "tool_results_scope_mismatch");
+        // To another key the id is one that never was.
+        assert_eq!(Chat.with_key(&g, &changed, SESSION, other.expose()).status, 200);
+        let runs = admin(&g, json!({"cmd":"status"}))["runs"].clone();
+        assert!(runs.as_array().unwrap().iter().any(|r| r["id"] == run && !r["parked_secs"].is_null()), "{runs}");
+        let r = own(Chat, &body, SESSION);
+        assert!(r.body.contains("still working"), "{}", r.body);
+        assert_eq!(g.records().len(), 2, "one run for each key");
+        finish(&g);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A live result belongs to its account and route, even with a new user turn after it.
+#[test]
+fn pending_id_in_history_still_binds_the_original_account() {
     let dir = unique_dir();
     let path = dir.join("keys.json");
     let mut keys = KeyFile::default();
@@ -767,19 +987,16 @@ fn pending_id_in_history_still_binds_the_original_account_and_backend() {
     refusal(&Messages.with_key(&g, &other_route, SESSION, key.expose()), 409, "tool_results_scope_mismatch");
     Chat.round(&mut body, answer);
     body["messages"].as_array_mut().unwrap().push(user("new question"));
-    for (model, headers) in [("haiku", "model-gateway-account: work\r\n"), (AGY_MODEL, "")] {
-        body["model"] = json!(model);
-        refusal(&own(&body, headers), 409, "tool_results_scope_mismatch");
-        let mut earlier = body.clone();
-        earlier["messages"].as_array_mut().unwrap().insert(3, json!({"role":"assistant","content":"interrupted"}));
-        refusal(&own(&earlier, headers), 409, "tool_results_scope_mismatch");
-        let mut no_ids = body.clone();
-        // Keep even the original assistant call ID, only remove the tool
-        // result. Scope is checked on results, not on assistant references.
-        no_ids["messages"].as_array_mut().unwrap().remove(2);
-        assert_eq!(own(&no_ids, headers).status, 200);
-    }
-    body["model"] = json!("haiku");
+    let work = "model-gateway-account: work\r\n";
+    refusal(&own(&body, work), 409, "tool_results_scope_mismatch");
+    let mut earlier = body.clone();
+    earlier["messages"].as_array_mut().unwrap().insert(3, json!({"role":"assistant","content":"interrupted"}));
+    refusal(&own(&earlier, work), 409, "tool_results_scope_mismatch");
+    let mut no_ids = body.clone();
+    // Keep even the original assistant call ID, only remove the tool
+    // result. Scope is checked on results, not on assistant references.
+    no_ids["messages"].as_array_mut().unwrap().remove(2);
+    assert_eq!(own(&no_ids, work).status, 200);
     // Another key sees the same thing for the real ID and for an unknown ID.
     for id in [body["messages"][2]["tool_call_id"].clone(), json!("unknown")] {
         let mut copy = body.clone();
@@ -794,7 +1011,7 @@ fn pending_id_in_history_still_binds_the_original_account_and_backend() {
     // As soon as the original owner has claimed the round, the very same
     // result is historical data in both cases.
     body["messages"].as_array_mut().unwrap().push(user("new question"));
-    for (model, headers) in [("haiku", "model-gateway-account: work\r\n"), (AGY_MODEL, "")] {
+    for (model, headers) in [("haiku", work), (AGY_MODEL, "")] {
         body["model"] = json!(model);
         assert_eq!(own(&body, headers).status, 200);
     }

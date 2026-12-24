@@ -31,6 +31,7 @@
 //!     {"sleep_ms": 100}, {"hang_ms": 30000},
 //!     {"item": {...}},           // an item.completed with the supplied item
 //!     {"rollout": [rows]},       // rollout JSONL records (after_turn writes them after stdout turn.completed)
+//!     {"slow_exit": true},       // after turn.completed it writes a file turn-over and stays
 //!     {"error": "message"},      // turn.failed (also accepts an error object), then exit code 1
 //!     {"exit": 3}
 //! ]}]}
@@ -306,6 +307,10 @@ fn main() -> ExitCode {
         std::thread::sleep(Duration::from_millis(100));
         record["rollout"] = json!(write_rollout(&home, &thread, &rows));
         save(&fixtures, &record);
+    }
+    if scenario["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["slow_exit"] == true)) {
+        std::fs::write(fixtures.join("turn-over"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(20));
     }
     ExitCode::SUCCESS
 }
