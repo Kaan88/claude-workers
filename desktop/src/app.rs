@@ -1351,9 +1351,9 @@ impl App {
             (Job::CancelRun { id, .. }, _) => self.toast(format!("Run {id} was cancelled."), Level::Good),
             (Job::EndWaiting { .. }, Reply::Ended(n)) => self.toast(
                 match n {
-                    0 => "No run was waiting.".to_string(),
-                    1 => "1 waiting run was ended.".to_string(),
-                    n => format!("{n} waiting runs were ended."),
+                    0 => "No run was waiting or idle.".to_string(),
+                    1 => "1 waiting or idle run was ended.".to_string(),
+                    n => format!("{n} waiting or idle runs were ended."),
                 },
                 Level::Good,
             ),

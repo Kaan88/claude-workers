@@ -299,6 +299,10 @@ impl App {
             if g.version_note.is_some() {
                 out.push(("another version".into(), Level::Warn));
             }
+            // Last: where there is no room for every chip, the warnings stay.
+            if g.idle > 0 {
+                out.push((format!("{} idle", g.idle), Level::Plain));
+            }
         }
         out
     }

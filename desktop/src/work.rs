@@ -54,7 +54,7 @@ pub enum Job {
         id: String,
         plan: Option<String>,
     },
-    /// One waiting run, or all of them.
+    /// One waiting or idle run, or all of them.
     EndWaiting {
         id: Option<String>,
         plan: Option<String>,
@@ -174,8 +174,8 @@ impl Job {
     pub fn question_words(&self) -> (&'static str, &'static str) {
         match self {
             Job::CancelRun { .. } => ("Cancel the run?", "Cancel the run"),
-            Job::EndWaiting { id: Some(_), .. } => ("End the waiting run?", "End it"),
-            Job::EndWaiting { id: None, .. } => ("End every waiting run?", "End them"),
+            Job::EndWaiting { id: Some(_), .. } => ("End this run?", "End it"),
+            Job::EndWaiting { id: None, .. } => ("End every waiting and idle run?", "End them"),
             Job::Drain { .. } => ("Drain the gateway?", "Drain"),
             Job::RevokeKey { .. } => ("Revoke the key?", "Revoke the key"),
             Job::RotateKey { .. } => ("Rotate the key?", "Rotate the key"),

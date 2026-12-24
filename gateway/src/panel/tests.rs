@@ -157,3 +157,17 @@ fn cloudflare_is_asked_with_the_exact_change_and_marks_the_recent_addresses() {
     assert!(e.kind == ErrorKind::Failed && e.message.contains("(403)"), "{e:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An older gateway says nothing of idle runs and counts them as waiting; that stays readable.
+#[test]
+fn idle_runs_are_told_from_waiting_ones_where_the_gateway_says_so() {
+    let run = |idle: serde_json::Value| serde_json::json!({"id": "a", "parked_secs": 5, "idle": idle});
+    let of = |v: serde_json::Value| {
+        let g = super::types::Running::of(&v);
+        (g.waiting_for_tools, g.idle, g.runs.iter().map(|r| r.idle).collect::<Vec<_>>())
+    };
+    let new = serde_json::json!({"parked": 3, "idle": 1, "runs": [run(true.into()), run(false.into())]});
+    assert_eq!(of(new), (2, 1, vec![true, false]));
+    let old = serde_json::json!({"parked": 3, "runs": [{"id": "a", "parked_secs": 5}]});
+    assert_eq!(of(old), (3, 0, vec![false]));
+}

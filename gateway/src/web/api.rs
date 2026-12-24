@@ -451,7 +451,7 @@ async fn change(web: &Arc<Web>, peer: SocketAddr, path: &str, body: Value) -> Re
         "/api/keys/prune" => "the revoked keys were pruned".to_string(),
         "/api/public" => format!("public access was switched {}", if c.on == Some(true) { "on" } else { "off" }),
         "/api/runs/cancel" => "a run was cancelled".to_string(),
-        "/api/runs/end" => "waiting runs were ended".to_string(),
+        "/api/runs/end" => "waiting or idle runs were ended".to_string(),
         "/api/drain" => format!("draining was switched {}", if c.on == Some(true) { "on" } else { "off" }),
         "/api/firewall" => format!(
             "{} {} the {} list at Cloudflare",

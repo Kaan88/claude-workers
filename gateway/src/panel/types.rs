@@ -56,8 +56,11 @@ pub struct Running {
     /// New runs are refused while it drains.
     pub draining: bool,
     pub slots: Slots,
-    /// Runs parked until the client sends its tool results.
+    /// Runs parked until the client sends its tool results. A gateway older than `idle` counts
+    /// the idle ones here too.
     pub waiting_for_tools: u64,
+    /// Runs whose answer is complete, kept for their session's next turn.
+    pub idle: u64,
     pub requests: u64,
     pub runs_started: u64,
     pub busy_429: u64,
@@ -137,8 +140,10 @@ pub struct Run {
     /// The label of the key it came with.
     pub key: String,
     pub age_secs: u64,
-    /// How long it has waited for the client's tool results; none while it works.
+    /// How long it has waited for the client's tool results, or been idle; none while it works.
     pub waiting_secs: Option<u64>,
+    /// Its answer is complete and it is kept for its session's next turn.
+    pub idle: bool,
     /// It came through the tunnel (a trusted proxy).
     pub public: bool,
     /// The request that started it, in numbers.
@@ -160,6 +165,7 @@ impl Run {
             key: s(&r["key"]),
             age_secs: n(&r["age_secs"]),
             waiting_secs: r["parked_secs"].as_u64(),
+            idle: r["idle"] == true,
             public: r["public"] == true,
             tools: n(&r["tools"]),
             images: n(&r["images"]),
@@ -236,7 +242,8 @@ impl Running {
                 in_use: max.saturating_sub(free),
                 per_key_default: n(&v["slots"]["per_key_default"]),
             },
-            waiting_for_tools: n(&v["parked"]),
+            waiting_for_tools: n(&v["parked"]).saturating_sub(n(&v["idle"])),
+            idle: n(&v["idle"]),
             requests: n(&v["stats"]["requests"]),
             runs_started: n(&v["stats"]["runs_started"]),
             busy_429: n(&v["stats"]["busy_429"]),

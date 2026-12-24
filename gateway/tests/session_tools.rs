@@ -691,6 +691,39 @@ fn race(api: Api, tools: bool) {
     finish(&g);
 }
 
+/// A session whose answer is complete is idle, not waiting for tool results; one with an open call
+/// waits, and is idle once its results brought the answer.
+#[test]
+fn the_status_tells_a_finished_session_from_one_that_waits_for_results() {
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let state = |parked: usize, idle: usize| {
+            // The answer can reach the client a moment before the run is put aside.
+            let start = std::time::Instant::now();
+            loop {
+                let status = admin(&g, json!({"cmd":"status"}));
+                if status["parked"] == parked && status["idle"] == idle {
+                    let runs = status["runs"].as_array().unwrap();
+                    assert_eq!(runs.iter().filter(|r| r["idle"] == true).count(), idle, "{status}");
+                    assert!(runs.iter().all(|r| r["idle"] != true || !r["parked_secs"].is_null()), "{status}");
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{api:?}, not {parked} and {idle}: {status}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let mut body = api.body("first summary");
+        let call = api.send(&g, &body);
+        state(1, 0);
+        api.round(&mut body, call);
+        api.send(&g, &body);
+        // Codex keeps no process once it has answered.
+        let kept = usize::from(api != Codex);
+        state(kept, kept);
+        finish(&g);
+    }
+}
+
 #[test]
 fn simultaneous_starts_and_tool_followups_have_one_winner() {
     for api in [Chat, Messages, Codex] {
