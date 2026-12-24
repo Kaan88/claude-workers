@@ -1166,7 +1166,9 @@ impl App {
         let view = self.limits.data.as_ref()?;
         let (i, info) = view.limits.iter().enumerate().find(|(_, l)| l.name == name)?;
         Some(match info.kind {
-            model_gateway::limits::Kind::Number | model_gateway::limits::Kind::Seconds => {
+            model_gateway::limits::Kind::Pattern
+            | model_gateway::limits::Kind::Number
+            | model_gateway::limits::Kind::Seconds => {
                 self.field_text(FieldId::Limit(i as u8))
             }
             _ => self.limit_picks.get(name).cloned().unwrap_or_else(|| info.value.clone()),

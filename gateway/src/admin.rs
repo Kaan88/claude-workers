@@ -369,6 +369,20 @@ pub async fn handle(state: &Arc<State>, request: &Value) -> Value {
             _ => err("set needs name and value"),
         },
         Some("limits") => ok(limits_view(state)),
+        Some("account_names") => {
+            let state = state.clone();
+            let request = request.clone();
+            match tokio::task::spawn_blocking(move || {
+                let get = |k: &str| request[k].as_str().unwrap_or_default();
+                state.account_names.set(&state.routing(), get("account"), get("old"), get("value"))
+            })
+            .await
+            {
+                Ok(Ok(())) => ok(json!({})),
+                Ok(Err(e)) => err(&e),
+                Err(_) => err("Could not save model names"),
+            }
+        }
         Some("save_limits") => match save_live_blocking(state).await {
             Ok(file) => ok(json!({"saved": file})),
             Err(e) => err(&e),
@@ -582,7 +596,7 @@ pub fn limits_view(state: &State) -> Value {
                 "options": s.options, "help": s.help, "on_command_line": given.iter().any(|g| g == s.name)})
         })
         .collect();
-    json!({"limits": list, "config_file": state.config.config_file.as_ref().map(|f| f.to_string_lossy())})
+    json!({"account_names":state.account_names.view(&state.config),"limits": list, "config_file": state.config.config_file.as_ref().map(|f| f.to_string_lossy())})
 }
 
 /// Brings the body budget from `old` permits in all to `new`: more are added at once; fewer are

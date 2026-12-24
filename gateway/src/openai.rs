@@ -1950,7 +1950,9 @@ pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) ->
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
 /// Anthropic Models API's `type`, `display_name`, `created_at` and legacy effort capabilities.
 /// New clients should use the route-specific `efforts` array.
-fn model_json(id: &str, routing: Option<&crate::config::Config>) -> Value {
+type Catalog<'a> = (&'a crate::config::Config, &'a crate::account_names::Aliases<'a>);
+
+fn model_json(id: &str, routing: Option<Catalog<'_>>) -> Value {
     let level = json!({"supported": true});
     let mut entry = json!({
         "id": id,
@@ -1963,6 +1965,8 @@ fn model_json(id: &str, routing: Option<&crate::config::Config>) -> Value {
         "capabilities": {"effort": {"supported": true, "low": level, "medium": level, "high": level,
             "xhigh": level, "max": level}},
     });
+    let id = routing.and_then(|(_, aliases)| aliases.get(id)).map_or(id, |(base, _)| *base);
+    let routing = routing.map(|(config, _)| config);
     if let Some(config) = routing {
         use crate::run::Backend;
         let backend = Backend::of(config, id);
@@ -2009,7 +2013,7 @@ pub fn models_body(models: &[String], has_more: bool) -> Bytes {
     page_body(models, has_more, None)
 }
 
-fn page_body(models: &[String], has_more: bool, catalog: Option<&crate::config::Config>) -> Bytes {
+fn page_body(models: &[String], has_more: bool, catalog: Option<Catalog<'_>>) -> Bytes {
     let data: Vec<Value> = models.iter().map(|m| model_json(m, catalog)).collect();
     let page = json!({
         "object": "list",
@@ -2032,7 +2036,7 @@ pub(crate) fn catalog_page(
     models: &[String],
     query: Option<&str>,
     default_limit: Option<usize>,
-    catalog: Option<&crate::config::Config>,
+    catalog: Option<Catalog<'_>>,
 ) -> Result<Bytes, Refusal> {
     let mut limit = default_limit;
     let (mut after, mut before) = (None, None);
@@ -2102,7 +2106,7 @@ pub fn model_body(id: &str) -> Bytes {
     catalog_model(id, None)
 }
 
-pub(crate) fn catalog_model(id: &str, routing: Option<&crate::config::Config>) -> Bytes {
+pub(crate) fn catalog_model(id: &str, routing: Option<Catalog<'_>>) -> Bytes {
     Bytes::from(model_json(id, routing).to_string())
 }
 
