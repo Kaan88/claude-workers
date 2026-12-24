@@ -42,7 +42,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           ./packaging/inno/release.ps1 -Tag $env:RELEASE_TAG -OutDir dist/release
-          Get-Content -LiteralPath dist/release/hub.txt
+          Get-ChildItem -LiteralPath dist/release
       - uses: actions/upload-artifact@v7
         with:
           name: claude-workers-release
@@ -69,5 +69,5 @@ jobs:
         run: |
           version="${TAG#v}"
           notes="release/release-notes-$version.md"
-          gh release create "$TAG" "release/claude-workers-setup-$version.exe" release/hub.txt "$notes" \
+          gh release create "$TAG" "release/claude-workers-setup-$version.exe" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Claude Workers $version" --notes-file "$notes" --latest

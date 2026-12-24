@@ -19,8 +19,7 @@ The local script writes `dist/release-<version>/` by default. The dry workflow u
 files as the `claude-workers-release` artifact.
 
 - `claude-workers-setup-<version>.exe` contains the per-user Windows x64 app and workers MCP bridge.
-- `hub.txt` points to the tagged installer and records its SHA-256 and byte size.
-- `release-notes-<version>.md` is the Markdown asset linked by `hub.txt`.
+- `release-notes-<version>.md` is the text of the GitHub release.
 
 Push `v<version>` once the build is verified. The release workflow checks that the tag matches
-the desktop version and publishes those three assets as the public latest release.
+the desktop version and publishes the installer, with those notes, as the public latest release.
