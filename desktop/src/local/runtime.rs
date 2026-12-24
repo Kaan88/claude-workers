@@ -859,8 +859,14 @@ mod tests {
 
         let bundled_exe = bundled_dir.join(BRIDGE_BIN);
         let reg_exe = reg_dir.join(BRIDGE_BIN);
-        fs::write(&bundled_exe, b"stub").unwrap();
-        fs::write(&reg_exe, b"stub").unwrap();
+        for exe in [&bundled_exe, &reg_exe] {
+            // The status asks the program for its version. A real one, because Windows answers a file
+            // that is no program with a message box, and the test then waits for a click.
+            #[cfg(windows)]
+            fs::copy(r"C:\Windows\System32\where.exe", exe).unwrap();
+            #[cfg(not(windows))]
+            fs::write(exe, b"stub").unwrap();
+        }
 
         let paths = LocalPaths::for_home(&home, &home);
 
