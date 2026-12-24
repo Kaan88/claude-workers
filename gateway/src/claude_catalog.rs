@@ -1,19 +1,107 @@
 //! Claude Code's initialize response supplies the same resolved IDs clients send.
 //! No user message or inference request is sent during discovery.
-use std::{ffi::OsString, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    process::Stdio,
+    time::Duration,
+};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::{cli, config, log, openai::ModelLimits};
 
-pub(crate) async fn load(config: &mut config::Config, env: &[(OsString, OsString)], expand: bool) {
-    let result = tokio::time::timeout(Duration::from_secs(12), probe(config, env, expand)).await;
-    let Ok(Some(added)) = result else {
-        log::line(format_args!("Claude catalog probe incomplete; keeping only verified entries"));
+/// How long startup waits for the models whose window no earlier run has saved.
+pub(crate) const AT_START: Duration = Duration::from_secs(12);
+/// How long a round beside the serving gateway may take. Claude Code needs up to 2 s for a model.
+pub(crate) const BESIDE: Duration = Duration::from_secs(60);
+/// How long one answer may take, so that a model without one does not cost the others theirs.
+const ANSWER: Duration = Duration::from_secs(5);
+/// The last window reported for each model, by the name Claude Code takes.
+const WINDOWS: &str = "model-windows.json";
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Window {
+    context: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<u64>,
+}
+
+fn claude_models(config: &config::Config) -> impl Iterator<Item = &String> {
+    config.models.iter().filter(|m| !config.is_agy(m) && !config.is_codex(m))
+}
+
+fn upstream<'a>(config: &'a config::Config, model: &'a String) -> &'a String {
+    config.upstream_models.get(model).unwrap_or(model)
+}
+
+fn saved(config: &config::Config) -> BTreeMap<String, Window> {
+    let Ok(bytes) = std::fs::read(config.state_dir.join(WINDOWS)) else { return BTreeMap::new() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        log::line(format_args!("{WINDOWS} is damaged; asking Claude Code for every window again"));
+        BTreeMap::new()
+    })
+}
+
+/// Gives the Claude models the windows an earlier run saved. Returns the models that got one.
+pub(crate) fn restore_windows(config: &mut config::Config) -> BTreeSet<String> {
+    let saved = saved(config);
+    let found: Vec<_> =
+        claude_models(config).filter_map(|m| Some((m.clone(), *saved.get(upstream(config, m))?))).collect();
+    for (model, window) in &found {
+        let limits = config.model_limits.entry(model.clone()).or_default();
+        limits.context = Some(window.context);
+        limits.output = window.output;
+    }
+    found.into_iter().map(|(model, _)| model).collect()
+}
+
+/// Saves the windows known now. A model that is not offered at the moment keeps its own.
+pub(crate) fn save_windows(config: &config::Config) {
+    let before = saved(config);
+    let mut now = before.clone();
+    for model in claude_models(config) {
+        let Some(limits) = config.model_limits.get(model) else { continue };
+        if let Some(context) = limits.context {
+            now.insert(upstream(config, model).clone(), Window { context, output: limits.output });
+        }
+    }
+    if now == before {
         return;
-    };
-    log::line(format_args!("Claude catalog: added {added} model IDs"));
+    }
+    let result = serde_json::to_vec_pretty(&now)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| crate::keys::write_mine(&config.state_dir.join(WINDOWS), &bytes));
+    if let Err(e) = result {
+        log::line(format_args!("cannot save {WINDOWS}: {e}"));
+    }
+}
+
+/// Asks Claude Code for its models and, one by one, for the window of each that is not in `known`.
+/// Returns every Claude model it gave no answer for, those in `known` included.
+pub(crate) async fn load(
+    config: &mut config::Config,
+    env: &[(OsString, OsString)],
+    expand: bool,
+    known: &BTreeSet<String>,
+    within: Duration,
+) -> BTreeSet<String> {
+    let before = config.models.len();
+    let mut answered = BTreeSet::new();
+    let result = tokio::time::timeout(within, probe(config, env, expand, known, &mut answered)).await;
+    let left: BTreeSet<String> = claude_models(config).filter(|m| !answered.contains(*m)).cloned().collect();
+    let silent: Vec<&str> = left.difference(known).map(String::as_str).collect();
+    if !matches!(result, Ok(Some(()))) || !silent.is_empty() {
+        log::line(format_args!(
+            "Claude catalog probe incomplete; keeping only verified entries. No answer for: {}",
+            if silent.is_empty() { "the model list".into() } else { silent.join(", ") }
+        ));
+    } else {
+        log::line(format_args!("Claude catalog: added {} model IDs", config.models.len() - before));
+    }
+    left
 }
 
 fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
@@ -32,7 +120,14 @@ fn merge(config: &mut config::Config, ids: Vec<String>) -> usize {
     added
 }
 
-pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsString)], expand: bool) -> Option<usize> {
+/// Fills in `config` and `answered` as it goes, so a round that is cut off keeps what it has.
+async fn probe(
+    config: &mut config::Config,
+    env: &[(OsString, OsString)],
+    expand: bool,
+    known: &BTreeSet<String>,
+    answered: &mut BTreeSet<String>,
+) -> Option<()> {
     let dir = cli::RunDir::create(&crate::secret::random_hex(16).ok()?).ok()?;
     let mut command = tokio::process::Command::new(&config.claude);
     command
@@ -61,31 +156,24 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
     let mut input = child.stdin.take()?;
     let mut lines = BufReader::new(child.stdout.take()?.take(4 * 1024 * 1024)).lines();
     input.write_all(init).await.ok()?;
-    let frame = loop {
+    let init = loop {
         let line = lines.next_line().await.ok()??;
         let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
         if frame["type"] == "control_response" && frame["response"]["request_id"] == "catalog" {
             let ids = parse(line.as_bytes())?;
-            let added = if expand { merge(config, ids) } else { 0 };
-            break (added, frame);
+            if expand {
+                merge(config, ids);
+            }
+            break frame;
         }
     };
     // Ask the CLI in sequence: a context response must belong to the selected model.
     // A CLI without these controls still supplies its catalog.
-    let (added, init) = frame;
     let entries = init["response"]["response"]["models"].as_array()?;
     config.claude_aliases = aliases(entries);
-    'models: for (i, model) in config
-        .models
-        .iter()
-        .filter(|m| !config.is_agy(m) && !config.is_codex(m))
-        .take(256)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .enumerate()
-    {
-        let upstream = config.upstream_models.get(&model).unwrap_or(&model);
+    let ask: Vec<String> = claude_models(config).filter(|m| !known.contains(*m)).take(256).cloned().collect();
+    'models: for (i, model) in ask.into_iter().enumerate() {
+        let upstream = &upstream(config, &model).clone();
         let base = upstream.strip_suffix("[1m]").unwrap_or(upstream);
         let entry = entries
             .iter()
@@ -93,18 +181,11 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
             .or_else(|| entries.iter().find(|e| e["value"] == base));
         let resolved = entry.and_then(|e| e["resolvedModel"].as_str()).unwrap_or(upstream);
         if let Some(e) = entry {
-            config.model_limits.insert(
-                model.clone(),
-                ModelLimits {
-                    effort: Default::default(),
-                    context: if base == upstream {
-                        ModelLimits::reported(e, &["contextWindow", "maxInputTokens"])
-                    } else {
-                        None
-                    },
-                    output: ModelLimits::reported(e, &["maxOutputTokens"]),
-                },
-            );
+            let limits = config.model_limits.entry(model.clone()).or_default();
+            if base == upstream {
+                limits.context = ModelLimits::reported(e, &["contextWindow", "maxInputTokens"]).or(limits.context);
+            }
+            limits.output = ModelLimits::reported(e, &["maxOutputTokens"]).or(limits.output);
         }
         for subtype in ["set_model", "get_context_usage"] {
             let id = format!("{i}-{subtype}");
@@ -116,33 +197,39 @@ pub(crate) async fn probe(config: &mut config::Config, env: &[(OsString, OsStrin
             if input.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                 break 'models;
             }
-            loop {
-                let Ok(Some(line)) = lines.next_line().await else { break 'models };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                let reply = &v["response"];
-                if v["type"] != "control_response" || reply["request_id"] != id {
-                    continue;
-                }
-                if reply["subtype"] != "success" {
-                    continue 'models;
-                }
-                if subtype == "get_context_usage" {
-                    let result = &reply["response"];
-                    let expected = resolved.strip_suffix("[1m]").unwrap_or(resolved);
-                    if result["model"] == expected || result["model"] == model {
-                        let limits = config.model_limits.entry(model.clone()).or_default();
-                        limits.context =
-                            ModelLimits::reported(result, &["maxTokens", "rawMaxTokens"]).or(limits.context);
-                        limits.output = ModelLimits::reported(result, &["maxOutputTokens"]).or(limits.output);
+            let reply = async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if v["type"] == "control_response" && v["response"]["request_id"] == id {
+                        return Some(v["response"].take());
                     }
                 }
-                break;
+                None
+            };
+            let reply = match tokio::time::timeout(ANSWER, reply).await {
+                Ok(Some(reply)) => reply,
+                Ok(None) => break 'models,
+                Err(_) => continue 'models,
+            };
+            if reply["subtype"] != "success" {
+                continue 'models;
+            }
+            if subtype == "get_context_usage" {
+                let result = &reply["response"];
+                let expected = resolved.strip_suffix("[1m]").unwrap_or(resolved);
+                if result["model"] == expected || result["model"] == model {
+                    let limits = config.model_limits.entry(model.clone()).or_default();
+                    limits.context = ModelLimits::reported(result, &["maxTokens", "rawMaxTokens"]).or(limits.context);
+                    limits.output = ModelLimits::reported(result, &["maxOutputTokens"]).or(limits.output);
+                }
+                answered.insert(model.clone());
             }
         }
     }
     drop(input);
-    let _ = child.wait().await;
-    Some(added)
+    // Everything is read: a CLI that is slow to go is ended when it is dropped.
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    Some(())
 }
 
 fn aliases(entries: &[Value]) -> std::collections::BTreeMap<String, String> {

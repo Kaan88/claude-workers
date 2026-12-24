@@ -1892,8 +1892,13 @@ pub async fn run(mut config: Config) -> Result<(), String> {
     }
     let explicit = config.models.clone();
     let policy = crate::discovery::restore(&mut config)?;
+    let mut unconfirmed = Default::default();
     if config.claude_catalog || policy.is_some() {
-        crate::claude_catalog::load(&mut config, &child_env, policy.is_none()).await;
+        use crate::claude_catalog::{load, restore_windows, save_windows, AT_START};
+        // Only the windows nobody knows yet hold up the start; the others are checked beside it.
+        let known = restore_windows(&mut config);
+        unconfirmed = load(&mut config, &child_env, policy.is_none(), &known, AT_START).await;
+        save_windows(&config);
     }
     crate::codex::load_limits(&mut config, &codex_env).await;
     let limits = &config.limits;
@@ -1924,7 +1929,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         public: switch,
     };
     let state = Arc::new(State::new(config, parts));
-    crate::discovery::start(&state, policy, explicit);
+    crate::discovery::start(&state, policy, explicit, unconfirmed);
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
         (0, false) => "no key (loopback only)".to_string(),

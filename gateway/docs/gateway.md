@@ -1423,6 +1423,11 @@ same way). A conversation of several turns begins with the gateway's own words a
     `context_window` via `debug models`, scaled by `effective_context_window_percent`
     when present (500,000 at 95% gives 475,000). The optional maximum is not used.
     Antigravity does not currently supply these fields.
+    Claude Code answers for one model at a time and can take 2 s for each. The last answers are
+    kept in `model-windows.json` in the state directory. Startup waits, for at most 12 s, only for
+    models that are not in it. The Gateway then confirms the rest while it serves and offers a
+    changed window without a restart. A model that gives no answer within 5 s is skipped, named in
+    the log and asked again every hour; until then its saved window stays.
     Offline or telemetry-disabled mode can return fewer models. A failed probe leaves the
     configured list intact. Explicit Codex and Antigravity routes take precedence. Keys match
     exact names: select both `haiku` and `claude-haiku-5-5` to allow both spellings. Unrestricted
