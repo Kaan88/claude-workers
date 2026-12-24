@@ -299,15 +299,12 @@ fn three_rounds(api: Api, form: Form) {
     if form == Form::Options {
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|r| r["prompt"].as_str().unwrap().contains("original text")));
-        assert!(records.iter().all(|r| r["args"].as_array().unwrap().iter().all(|a| a != "resume")));
+        assert!(records.iter().all(|r| r["resumed"] != true));
     } else if api == Codex {
         // Codex exits at a completed turn. The next CLI must resume that very
         // thread with only the new message, never replay its history.
         assert_eq!(records.len(), 2);
-        let next = records
-            .iter()
-            .find(|r| r["args"].as_array().unwrap().iter().any(|a| a == "resume"))
-            .expect("resumed invocation");
+        let next = records.iter().find(|r| r["resumed"] == true).expect("resumed invocation");
         assert_eq!(next["thread"], first["thread"], "{form:?}: {}", g.log());
         assert_eq!(next["prompt"], "new question");
     } else {
@@ -1068,7 +1065,8 @@ impl Api {
         if matches!(self, Chat | Messages) {
             return records.len() == 1;
         }
-        let resumed = |r: &Value| r["args"].as_array().unwrap().iter().any(|a| a == "resume" || a == "--conversation");
+        let resumed =
+            |r: &Value| r["resumed"] == true || r["args"].as_array().unwrap().iter().any(|a| a == "--conversation");
         records.len() == 2 && records.iter().any(resumed)
     }
 }
