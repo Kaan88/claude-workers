@@ -1162,6 +1162,41 @@ fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
 }
 
 #[test]
+fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
+    // 1601 x 3, wide enough to need scaling even though the PNG compresses well.
+    const WIDE: &str =
+        "iVBORw0KGgoAAAANSUhEUgAABkEAAAADAQAAAAAMqZXMAAAAD0lEQVR4nGNgGAWjgFYAAAJeAAEkQ0mrAAAAAElFTkSuQmCC";
+    let id = picture_id(WIDE);
+    let g = agy_gateway(
+        forecast(json!([
+            kept_call("get_weather", "a"),
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right"}}]},
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"unknown"}}]},
+            {"text":"Done"}
+        ])),
+        &[],
+    );
+    let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+        "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+    let first = messages(g.addr, None, &body).json();
+    let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":WIDE}});
+    let result = json!({"type":"tool_result","tool_use_id":call["id"],"content":[image]});
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":first["content"]}), json!({"role":"user","content":[result]})]);
+    let answer = messages(g.addr, None, &body);
+    assert_eq!(answer.json()["content"][0]["text"], "Done");
+    let calls = &g.records()[0]["calls"];
+    assert_eq!(calls[0]["images"], 1);
+    assert_eq!(calls[1]["images"], 1);
+    assert!(calls[1]["text"].as_str().unwrap().contains("bottom-right region"));
+    assert_eq!(calls[2]["is_error"], true);
+    assert_eq!(calls[2]["images"], 0);
+}
+
+#[test]
 fn a_result_with_an_image_goes_to_the_run_that_waits_for_it_only_from_its_own_session() {
     let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
     let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});

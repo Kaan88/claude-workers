@@ -124,10 +124,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 return rpc(
                     id,
                     Ok(match picture {
-                        Ok(image) => match crate::image_output::pieces(image).await {
-                            Ok(content) => json!({"content": content, "isError": false}),
-                            Err(why) => tool_error(why),
-                        },
+                        Ok(image) => {
+                            match crate::image_output::pieces(image, &params["arguments"]["region"], &long.view).await {
+                                Ok(view) => json!({"content": view.content, "isError": false}),
+                                Err(why) => tool_error(why),
+                            }
+                        }
                         Err(why) => tool_error(why),
                     }),
                 );
@@ -189,10 +191,15 @@ async fn held(
             }
             let mut content = Vec::new();
             let mut is_error = reply.is_error;
-            if run.long_results.is_some() {
+            if let Some(long) = &run.long_results {
                 for image in reply.images {
-                    match crate::image_output::pieces(image.into()).await {
-                        Ok(pieces) => content.extend(pieces),
+                    match crate::image_output::pieces(image.into(), &Value::Null, &long.view).await {
+                        Ok(view) => {
+                            if let Some(original) = view.zoom_source {
+                                long.add_pictures([Arc::unwrap_or_clone(original)]);
+                            }
+                            content.extend(view.content);
+                        }
                         Err(why) => {
                             if !reply.text.is_empty() {
                                 reply.text.push_str("\n\n");

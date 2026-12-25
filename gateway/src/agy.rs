@@ -344,7 +344,14 @@ impl LongResults {
                 the gateway and changes nothing.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"picture": {"type": "string", "description": "The ID of the picture."}},
+                "properties": {
+                    "picture": {"type": "string", "description": "The ID of the picture."},
+                    "region": {
+                        "type": "string",
+                        "description": "Omit for overview. Zoom in to verify small text; full is expensive.",
+                        "enum": (["overview", "full"].into_iter().chain(crate::image_output::REGIONS).collect::<Vec<_>>())
+                    }
+                },
                 "required": ["picture"],
             },
         })
