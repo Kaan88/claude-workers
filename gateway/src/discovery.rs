@@ -140,7 +140,12 @@ impl Catalog {
         let mut policy = ctl.policy.clone().unwrap_or_else(|| Policy {
             enabled: false,
             approved: ctl.baseline.clone(),
-            upstream: current.upstream_models.clone(),
+            upstream: current
+                .upstream_models
+                .iter()
+                .filter(|(id, _)| ctl.baseline.contains_key(*id))
+                .map(|(id, raw)| (id.clone(), raw.clone()))
+                .collect(),
         });
         let mut next = None;
         match action {
@@ -172,7 +177,9 @@ impl Catalog {
                     config.upstream_models.insert(model.into(), raw.clone());
                 }
                 insert(&mut config, provider, model, *limits);
-                crate::codex::offer_tiers(&mut config, model);
+                crate::codex::offer_tiers(&mut config, model, |name| {
+                    ctl.candidates.get("Codex").is_some_and(|ids| ids.contains_key(name))
+                });
                 next = Some(config);
             }
             _ => return Err("discovery state changed or scan in progress; refresh the panel"),
@@ -182,10 +189,10 @@ impl Catalog {
             .map_err(|_| "cannot save approved-models.json")?;
         ctl.policy = Some(policy);
         if let Some(config) = next {
-            *self.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
             for ids in ctl.candidates.values_mut() {
-                ids.remove(model);
+                ids.retain(|id, _| !config.models.contains(id));
             }
+            *self.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
         } else {
             ctl.candidates.clear();
             ctl.failed.clear();
@@ -403,6 +410,60 @@ fn agy_ids(text: &str) -> Entries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faster_versions_stand_right_after_their_model() {
+        let mut cfg = crate::state::tests::config();
+        cfg.codex = Some("fixture".into());
+        let limits = crate::codex::catalog_limits(&serde_json::json!({
+            "service_tiers":[{"id":"priority"},{"id":"ultrafast"}]
+        }));
+        for model in ["gpt-a", "gpt-b"] {
+            insert(&mut cfg, "Codex", model, limits);
+        }
+        for model in ["gpt-a", "gpt-b"] {
+            crate::codex::offer_tiers(&mut cfg, model, |_| false);
+        }
+        let wanted = ["gpt-a", "gpt-a-fast", "gpt-a-ultrafast", "gpt-b", "gpt-b-fast", "gpt-b-ultrafast"];
+        for list in [&cfg.models, &cfg.codex_models] {
+            let listed: Vec<_> = list.iter().filter(|m| wanted.contains(&m.as_str())).collect();
+            assert_eq!(listed, wanted);
+        }
+    }
+
+    #[test]
+    fn approving_a_codex_model_keeps_native_slugs_and_only_saves_approved_routes() {
+        let mut cfg = crate::state::tests::config();
+        cfg.state_dir = std::env::temp_dir().join(crate::secret::random_hex(16).unwrap());
+        cfg.codex = Some("fixture".into());
+        let base = "gpt-test";
+        let native = "gpt-test-fast";
+        let tier = "gpt-test-ultrafast";
+        let limits = crate::codex::catalog_limits(&serde_json::json!({
+            "service_tiers":[{"id":"priority"},{"id":"ultrafast"}]
+        }));
+        let cat = Catalog::new(&cfg);
+        cat.change("enable", "", "").unwrap();
+        suggest(
+            &mut cat.control.lock().unwrap(),
+            &cfg,
+            "Codex",
+            [(base.into(), limits), (native.into(), ModelLimits::default())].into(),
+        );
+        assert!(!cat.routing().is_codex(base));
+        cat.change("approve", "Codex", base).unwrap();
+        assert!(!cat.routing().is_codex(native));
+        assert_eq!(cat.routing().codex_tiers[tier], "ultrafast");
+        cat.change("approve", "Codex", native).unwrap();
+        let policy = restore(&mut cfg).unwrap().unwrap();
+        assert!(cfg.is_codex(base) && cfg.is_codex(native));
+        assert!(!policy.approved.contains_key(tier) && !policy.upstream.contains_key(tier));
+        cfg.model_limits.insert(base.into(), limits);
+        crate::codex::offer_tiers(&mut cfg, base, |_| false);
+        assert_eq!(cfg.codex_tiers, cat.routing().codex_tiers);
+        assert!(!cfg.upstream_models.contains_key(native));
+        std::fs::remove_dir_all(cfg.state_dir).unwrap();
+    }
 
     #[test]
     fn overlapping_routes_require_approval_and_keep_their_targets_across_restart() {

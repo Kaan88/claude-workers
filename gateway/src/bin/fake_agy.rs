@@ -384,9 +384,15 @@ fn main() -> ExitCode {
                 let given = shown(reply);
                 line(event(call, Some(&given)));
                 let is_error = reply["result"]["isError"] == true;
+                let images = reply["result"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "image")
+                    .count();
                 push(
                     &mut record["calls"],
-                    json!({"name": call.0, "status": status, "text": given, "is_error": is_error, "given": given}),
+                    json!({"name": call.0, "status": status, "text": given, "is_error": is_error, "given": given, "images": images}),
                 );
                 save(&fixtures, &record);
             }

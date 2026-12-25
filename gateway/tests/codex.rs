@@ -142,6 +142,115 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(codex.get("max_output_tokens").is_none());
 }
 
+#[test]
+fn faster_codex_versions_keep_the_base_profile_and_have_separate_model_permissions() {
+    let mut fixtures = script(json!([
+        {"when":"Tier third turn","steps":[{"text":"Third"}]},
+        {"when":"Tier second turn","steps":[{"text":"Second"}]},
+        {"when":"Say hello","steps":[{"text":"Hello"}]},
+        {"when":"Draw","steps":[{"image":"png"}]}
+    ]));
+    fixtures["codex_catalog"] = json!({"models":[
+        {"slug":CODEX_MODEL,"default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}],
+         "service_tiers":[{"id":"priority"},{"id":"ultrafast"},{"id":"unknown"}]},
+        {"slug":"gpt-other","service_tiers":[{"id":"priority"},{"id":"ultrafast"}]},
+        {"slug":"gpt-other-fast"}
+    ]});
+    let files = unique_dir();
+    let keys = files.join("keys.json");
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-model", "gpt-other", "--model", "gpt-other-ultrafast", "--keys", keys.to_str().unwrap()]);
+    let gateway = Gateway::start(fixtures, &args, Some(KEY));
+    let admin = AdminGateway::local(gateway.dir.join("state"), None);
+    let fast = format!("{CODEX_MODEL}-fast");
+    let ultrafast = format!("{CODEX_MODEL}-ultrafast");
+    let key = |model: &str| {
+        admin
+            .create_key(&NewKey {
+                label: format!("use {model}"),
+                models: Some(vec![model.into()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .key
+    };
+    let base_key = key(CODEX_MODEL);
+    let fast_key = key(&fast);
+    let get = |model| gateway.request("GET", &format!("/v1/models/{model}"), Some(KEY), None);
+    let chat = |model, key: &str| gateway.chat(Some(key), &json!({"model":model,"messages":[user("Say hello")]}));
+    for (name, tier) in [(&fast, "priority"), (&ultrafast, "ultrafast")] {
+        let entry = get(name.as_str()).json();
+        assert_eq!(entry["base_model"], CODEX_MODEL);
+        assert_eq!(entry["service_tier"], tier);
+        assert_eq!(entry["default_effort"], "low");
+        assert_eq!(entry["efforts"], json!(["low"]));
+        assert_eq!(chat(name, &base_key).status, 403);
+        let reply = chat(name, KEY);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.json()["model"], *name);
+        let settings = format!("service_tier=\"{tier}\"");
+        let records = gateway.records();
+        let record = records.iter().find(|record| args_of(record).contains(&settings)).unwrap();
+        assert_eq!(record["model"], CODEX_MODEL);
+        assert!(args_of(record).contains(&"model_reasoning_effort=\"low\"".to_string()));
+    }
+    assert_eq!(get("gpt-other-fast").status, 404);
+    assert_eq!(get("gpt-other-ultrafast").json()["gateway_provider"], "Claude");
+    let draw = |model, key: &str| {
+        gateway.request("POST", IMAGES, Some(key), Some(&json!({"prompt":"Draw","model":model}).to_string()))
+    };
+    assert_eq!(draw(Some(&fast), &base_key).status, 403);
+    assert_eq!(draw(Some(&fast), &fast_key).status, 200);
+    assert_eq!(draw(None, &base_key).status, 200);
+    let records = gateway.records();
+    let images: Vec<_> = records.iter().filter(|record| record["prompt"] == "Draw").collect();
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|record| record["model"] == CODEX_MODEL));
+    assert_eq!(
+        images.iter().filter(|record| args_of(record).contains(&"service_tier=\"priority\"".to_string())).count(),
+        1
+    );
+    assert_eq!(
+        images.iter().filter(|record| !args_of(record).iter().any(|arg| arg.starts_with("service_tier="))).count(),
+        1
+    );
+
+    let send = |model: &str, messages: &Value| {
+        let response = request_with(
+            gateway.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: tier-check\r\n"),
+            Some(&json!({"model":model,"messages":messages}).to_string()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()["choices"][0]["message"].clone()
+    };
+    let mut history = json!([user("Say hello")]);
+    let base = send(CODEX_MODEL, &history);
+    history.as_array_mut().unwrap().extend([base, user("Tier second turn")]);
+    let second = send(&fast, &history);
+    history.as_array_mut().unwrap().extend([second, user("Tier third turn")]);
+    send(&fast, &history);
+    let records = gateway.records();
+    let switched = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("Tier second turn")).unwrap();
+    assert_eq!(switched["resumed"], false);
+    let continued = records.iter().find(|r| r["prompt"] == "Tier third turn").unwrap();
+    assert_eq!(continued["resumed"], true);
+    assert_eq!(continued["thread"], switched["thread"]);
+    assert!(args_of(continued).contains(&"service_tier=\"priority\"".to_string()));
+
+    let reported = model_gateway::admin::Client::new(&gateway.dir.join("state"))
+        .unwrap()
+        .call(json!({"cmd":"usage","days":1}))
+        .unwrap();
+    let models = reported["usage"]["by_model"].as_array().unwrap();
+    assert!(models.iter().any(|model| model["name"] == fast && model["runs"] == 4));
+    assert!(models.iter().any(|model| model["name"] == ultrafast && model["runs"] == 1));
+    assert!(!gateway.log().contains("Tier third turn"));
+    let _ = std::fs::remove_dir_all(files);
+}
+
 /// Three silent models use up the time startup has. The one after the first is known at once, and
 /// those that were not reached get their windows without a restart.
 #[test]

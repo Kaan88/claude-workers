@@ -93,7 +93,10 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 })
                 .collect();
             if let Some(long) = &run.long_results {
-                tools.extend([long.definition(), long.viewer()]);
+                if !run.tools.is_empty() {
+                    tools.push(long.definition());
+                }
+                tools.push(long.viewer());
             }
             if let Some(tx) = &run.terminal_tools {
                 let _ = tx.try_send(());
@@ -102,7 +105,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            if let Some(long) = run.long_results.as_ref().filter(|long| long.tool == name) {
+            if let Some(long) = run.long_results.as_ref().filter(|long| !run.tools.is_empty() && long.tool == name) {
                 let Some(part) = run.with_pass(pass, || long.part(&params["arguments"])) else {
                     return unauthorized();
                 };
@@ -114,15 +117,18 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                     }),
                 );
             }
-            if let Some(long) = run.long_results.as_ref().filter(|_| name == crate::agy::VIEWER) {
+            if let Some(long) = run.long_results.as_ref().filter(|long| name == long.view) {
                 let Some(picture) = run.with_pass(pass, || long.picture(&params["arguments"])) else {
                     return unauthorized();
                 };
                 return rpc(
                     id,
                     Ok(match picture {
-                        Ok(image) => json!({"content": crate::image_output::pieces(image).await, "isError": false}),
-                        Err(why) => tool_error(&why),
+                        Ok(image) => match crate::image_output::pieces(image).await {
+                            Ok(content) => json!({"content": content, "isError": false}),
+                            Err(why) => tool_error(why),
+                        },
+                        Err(why) => tool_error(why),
                     }),
                 );
             }
@@ -181,15 +187,26 @@ async fn held(
                 long.mark_most_pictures(&mut reply);
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
-            let mut content = vec![json!({"type": "text", "text": reply.text})];
+            let mut content = Vec::new();
+            let mut is_error = reply.is_error;
             if run.long_results.is_some() {
                 for image in reply.images {
-                    content.extend(crate::image_output::pieces(image).await);
+                    match crate::image_output::pieces(image.into()).await {
+                        Ok(pieces) => content.extend(pieces),
+                        Err(why) => {
+                            if !reply.text.is_empty() {
+                                reply.text.push_str("\n\n");
+                            }
+                            reply.text.push_str(why);
+                            is_error = true;
+                        }
+                    }
                 }
             } else {
                 content.extend(reply.images.iter().map(Image::mcp_block));
             }
-            rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
+            content.insert(0, json!({"type": "text", "text": reply.text}));
+            rpc(id, Ok(json!({"content": content, "isError": is_error})))
         }
         Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
     }

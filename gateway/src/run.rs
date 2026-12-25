@@ -1636,7 +1636,7 @@ async fn launch(
     let asked = req.choice != openai::Choice::Auto;
     let json = req.format.is_some();
     let told = asked || json || limits.client_note;
-    notes.extend(long_results.iter().filter(|_| told && !tools.is_empty()).map(|long| long.note(asked, json)));
+    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(!tools.is_empty(), asked, json)));
     for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -1773,8 +1773,13 @@ async fn launch(
             if has_tools {
                 let tool_names: Vec<std::borrow::Cow<'_, str>> =
                     tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
-                let own = long_results.iter().flat_map(|long| [long.tool.as_str(), agy::VIEWER]);
-                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).chain(own).collect();
+                let mut refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).collect();
+                if let Some(long) = &long_results {
+                    if !tools.is_empty() {
+                        refs.push(&long.tool);
+                    }
+                    refs.push(&long.view);
+                }
                 let mcp_json = agy::mcp_config_json(
                     state.mcp_port,
                     &run_id,
@@ -1794,9 +1799,10 @@ async fn launch(
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
             // Check the new message before taking ownership of a saved conversation.
-            let mut input = agy::user_message_line(&prompt.marked_text());
+            let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
+            let mut input = agy::user_message_line(&prompt.marked_text(viewer));
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
-                let next = agy::user_message_line(&user.clone().not_a_command().marked_text())
+                let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
                     .ok_or(StartError::AgyInputTooLong)?;
                 // One reserved earlier is looked at again: making room can take a while.
                 if agy_kept.is_none() {
@@ -3536,7 +3542,9 @@ mod tests {
             reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
         };
         let told: Vec<_> = (0..20).map(told).collect();
-        assert!(openai::results_then_words(&told, &words, "0123456789abcdef").len() > agy::MAX_INPUT_BYTES);
+        assert!(
+            openai::results_then_words(&told, &words, "0123456789abcdef", agy::VIEWER).len() > agy::MAX_INPUT_BYTES
+        );
     }
 
     #[test]

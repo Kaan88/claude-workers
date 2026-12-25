@@ -49,12 +49,12 @@ impl Image {
     /// A short name for the image, the same whenever the client sends it again.
     pub(crate) fn id(&self) -> String {
         use sha2::{Digest, Sha256};
-        Sha256::digest(&self.data)[..6].iter().map(|byte| format!("{byte:02x}")).collect()
+        Sha256::digest(&self.data)[..16].iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     /// What stands in a text for an image that AGY's model has to ask for.
-    pub(crate) fn marker(&self) -> String {
-        format!("[picture {}: look at it with the tool {}]", self.id(), crate::agy::VIEWER)
+    pub(crate) fn marker(&self, viewer: &str) -> String {
+        format!("[picture {}: look at it with the tool {viewer}]", self.id())
     }
 
     pub fn block(&self) -> Value {

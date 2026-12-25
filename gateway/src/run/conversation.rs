@@ -272,7 +272,7 @@ impl Conversation {
 
     pub(super) fn agy_matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
         let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
-        !user.text().trim().is_empty()
+        (!user.text().trim().is_empty() || user.images() > 0)
             && req.assistant_prefill.is_none()
             && self.reusable
             && Some(self.options) == agy_options(req, limits, &req.choice)

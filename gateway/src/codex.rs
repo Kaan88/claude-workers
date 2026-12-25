@@ -99,19 +99,27 @@ pub const TIERS: [(&str, &str); 2] = [("fast", "priority"), ("ultrafast", "ultra
 
 /// Offers the faster versions of a Codex model beside it, under names of their own: they use more
 /// of the plan, so a key limited to certain models gets them only when it names them.
-pub(crate) fn offer_tiers(cfg: &mut crate::config::Config, model: &str) {
+pub(crate) fn offer_tiers(cfg: &mut crate::config::Config, model: &str, reserved: impl Fn(&str) -> bool) {
     if !cfg.is_codex(model) || cfg.codex_tiers.contains_key(model) {
         return;
     }
     let Some(limits) = cfg.model_limits.get(model).copied() else { return };
     let upstream = cfg.upstream_models.get(model).map_or(model, String::as_str).to_owned();
+    let mut before = model.to_owned();
     for (i, (ending, tier)) in TIERS.iter().enumerate() {
         let name = format!("{model}-{ending}");
-        if limits.tiers & (1 << i) == 0 || !valid_model_name(&name) || cfg.models.contains(&name) {
+        if limits.tiers & (1 << i) == 0 || !valid_model_name(&name) || cfg.models.contains(&name) || reserved(&name) {
             continue;
         }
         let limits = crate::openai::ModelLimits { tiers: 0, ..limits };
         crate::discovery::insert(cfg, "Codex", &name, limits);
+        // Model lists show them right after the model they belong to.
+        for list in [&mut cfg.models, &mut cfg.codex_models] {
+            list.retain(|m| *m != name);
+            let at = list.iter().position(|m| *m == before).map_or(list.len(), |i| i + 1);
+            list.insert(at, name.clone());
+        }
+        before.clone_from(&name);
         cfg.upstream_models.insert(name.clone(), upstream.clone());
         cfg.codex_tiers.insert(name, tier);
     }
@@ -123,12 +131,18 @@ pub(crate) async fn load_limits(cfg: &mut crate::config::Config, env: &[(OsStrin
     let Ok(dir) = crate::cli::RunDir::create(&id) else { return };
     let Ok(raw) = crate::run::codex_catalog(path, env, &dir.work).await else { return };
     let Ok(v) = serde_json::from_slice::<Value>(&raw) else { return };
-    for entry in v["models"].as_array().into_iter().flatten() {
+    let Some(entries) = v["models"].as_array() else { return };
+    let slugs: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry["visibility"] != "hide")
+        .filter_map(|entry| entry["slug"].as_str())
+        .collect();
+    for entry in entries {
         let Some(model) = entry["slug"].as_str().filter(|m| cfg.is_codex(m)) else { continue };
         cfg.model_limits.insert(model.to_owned(), catalog_limits(entry));
     }
     for model in cfg.codex_models.clone() {
-        offer_tiers(cfg, &model);
+        offer_tiers(cfg, &model, |name| slugs.contains(name));
     }
 }
 

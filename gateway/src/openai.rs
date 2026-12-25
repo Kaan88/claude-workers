@@ -497,10 +497,10 @@ impl Content {
     }
 
     /// The text with a marker in the place of each image (see `Image::marker`).
-    pub(crate) fn marked_text(&self) -> String {
+    pub(crate) fn marked_text(&self, viewer: &str) -> String {
         let part = |p: &Part| match p {
             Part::Text(t) | Part::Words(t) => t.clone(),
-            Part::Image(i) => i.marker(),
+            Part::Image(i) => i.marker(viewer),
         };
         self.plain().0.iter().map(part).collect()
     }
@@ -753,7 +753,7 @@ impl ChatRequest {
     }
 
     /// All tools of the client, the ones left out for a named one too.
-    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> {
+    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> + Clone {
         self.tools.iter().chain(&self.others)
     }
 
@@ -969,7 +969,7 @@ pub(crate) struct Answered {
 
 /// What a conversation goes on with whose process was ended while it waited for calls: each
 /// call and its result as data, then the user's words.
-pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str) -> String {
+pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
     for Answered { name, arguments, reply } in results {
         let name = attr(name);
@@ -986,7 +986,7 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
     );
     out.push_text("The user now says:\n");
     out.append(words);
-    out.marked_text()
+    out.marked_text(viewer)
 }
 
 /// Whether a text is nothing but `<system-reminder>...</system-reminder>` blocks (at least one).

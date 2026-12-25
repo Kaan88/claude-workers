@@ -869,11 +869,16 @@ the next free number).
 - A replay puts the whole history into one message, long results included, so it needs a history
   within `max_input_bytes`. A session with more can only go on in its kept conversation.
 - Antigravity's input takes no images, and of a tool result it shows the model only pictures up to
-  about 10 KB (measured with AGY 1.6.4). So the gateway cuts a larger picture into at most about 16
-  pieces and scales it down until they fit. One picture in a short tool result goes with the
-  result. Any other picture, also one in a user message, is named in the text, and the model looks
-  at it with the gateway's own tool `gateway_view_picture`, whose calls the client never sees. A
-  piece costs about 1,100 input tokens, so a full screenshot costs up to about 18,000.
+  about 10 KB (measured with AGY 1.6.4). The gateway scales larger pictures to fit in at most 16
+  pieces. For GIF and WebP it uses the first frame. One picture in a short Messages API tool result
+  goes with the result. Other pictures, including those in user messages, have markers the model
+  can follow with `gateway_view_picture`. If the client uses that name, the gateway adds the next
+  free suffix starting with `_2`. The gateway handles these calls internally.
+- The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
+  Resumed conversations use the pictures in the request history. An unavailable or unrenderable
+  picture returns a tool error. Picture calls have their own read allowance, and reaching it
+  leaves the model free to answer. A piece costs about 1,100 input tokens, so a full screenshot
+  costs up to about 18,000.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -1518,6 +1523,9 @@ stream input is text-only, including for Claude IDs served by Antigravity.
 offers it under a name of its own: `gpt-6-luna-fast` (tier `priority`) and, for some models,
 `gpt-6.2-sol-ultrafast`. Such an entry has `base_model` and `service_tier`. They use more of the
 Codex plan, so a key limited to certain models gets them only when its list names them.
+Existing routes and native Codex catalog IDs keep their names. Explicitly naming a faster version
+on the Images API selects that tier. Omitting the model uses the configured image model or the
+first Codex model.
 
 Back up `approved-models.json` before approving qualified routes. A Gateway
 at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
