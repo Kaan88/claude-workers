@@ -3542,9 +3542,8 @@ mod tests {
             reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
         };
         let told: Vec<_> = (0..20).map(told).collect();
-        assert!(
-            openai::results_then_words(&told, &words, "0123456789abcdef", agy::VIEWER).len() > agy::MAX_INPUT_BYTES
-        );
+        let nonce = random_hex(8).unwrap();
+        assert!(openai::results_then_words(&told, &words, &nonce, agy::VIEWER).len() > agy::MAX_INPUT_BYTES);
     }
 
     #[test]
