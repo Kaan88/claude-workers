@@ -234,7 +234,7 @@ pub(crate) const REGIONS: [&str; 9] =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Overview,
-    Region(usize),
+    Region(usize, Option<usize>),
     Full,
 }
 
@@ -246,11 +246,26 @@ impl View {
         if region == "full" {
             return Ok(Self::Full);
         }
+        let index = Self::position(region)?;
+        Ok(Self::Region(index, None))
+    }
+
+    fn position(value: &serde_json::Value) -> Result<usize, &'static str> {
         REGIONS
             .iter()
-            .position(|name| region == *name)
-            .map(Self::Region)
-            .ok_or("Unknown region. Use overview, a position such as top-right, or full.")
+            .position(|name| value == *name)
+            .ok_or("Unknown position. Use a position such as top-right or center.")
+    }
+
+    fn from_arguments(args: &serde_json::Value) -> Result<Self, &'static str> {
+        let view = Self::parse(&args["region"])?;
+        if args["subregion"].is_null() {
+            return Ok(view);
+        }
+        let Self::Region(index, _) = view else {
+            return Err("A subregion needs a named region, not overview or full.");
+        };
+        Ok(Self::Region(index, Some(Self::position(&args["subregion"])?)))
     }
 }
 
@@ -263,12 +278,12 @@ pub(crate) struct PictureView {
 /// MCP content for AGY. Show one overview by default, with detail available from the original.
 pub(crate) async fn pieces(
     image: Arc<Image>,
-    region: &serde_json::Value,
+    arguments: &serde_json::Value,
     viewer: &str,
 ) -> Result<PictureView, &'static str> {
     use serde_json::json;
     const FAILED: &str = "This picture could not be decoded or resized within the gateway's limits. Tell the user.";
-    let view = View::parse(region)?;
+    let view = View::from_arguments(arguments)?;
     let permit = AGY_RENDERER.acquire().await.map_err(|_| FAILED)?;
     let cut = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -304,7 +319,7 @@ fn render_view(image: &Image, view: View) -> Result<(Option<String>, Vec<Image>)
     limits.reserve(decoder.total_bytes()).map_err(Error::decode)?;
     decoder.set_limits(limits).map_err(Error::decode)?;
     let decoded = DynamicImage::from_decoder(decoder).map_err(Error::decode)?;
-    if !matches!(view, View::Region(_))
+    if !matches!(view, View::Region(..))
         && bytes.len() <= MAX_PIECE_BYTES
         && width.max(height) <= LONGEST_SIDE
         && matches!(image.media_type, "image/png" | "image/jpeg")
@@ -316,10 +331,17 @@ fn render_view(image: &Image, view: View) -> Result<(Option<String>, Vec<Image>)
     let (limit, label) = match view {
         View::Overview => (1, "Overview".to_owned()),
         View::Full => (MAX_PIECES, "Full picture".to_owned()),
-        View::Region(index) => {
+        View::Region(index, subregion) => {
             let (x, y, w, h) = region_area(width, height, index);
+            // Work in original pixels, never in the already downscaled first zoom.
+            let (x, y, w, h, name) = if let Some(inner) = subregion {
+                let (dx, dy, sw, sh) = region_area(w, h, inner);
+                (x + dx, y + dy, sw, sh, format!("{} within {}", REGIONS[inner], REGIONS[index]))
+            } else {
+                (x, y, w, h, REGIONS[index].to_owned())
+            };
             pixels = image::imageops::crop_imm(&pixels, x, y, w, h).to_image();
-            (4, format!("{} region at ({x},{y}) of {width}x{height}", REGIONS[index]))
+            (4, format!("{name} region at ({x},{y}) of {width}x{height}"))
         }
     };
     let (width, height) = pixels.dimensions();
@@ -333,7 +355,7 @@ fn render_view(image: &Image, view: View) -> Result<(Option<String>, Vec<Image>)
     }
     let mut longest = side.min(match view {
         View::Overview => 768,
-        View::Region(_) => 1024,
+        View::Region(..) => 1024,
         View::Full => LONGEST_SIDE,
     });
     loop {
@@ -362,6 +384,14 @@ fn render_view(image: &Image, view: View) -> Result<(Option<String>, Vec<Image>)
                     about.push_str(&format!(" ({x},{y},{w},{h})"));
                 }
                 about.push(']');
+                if let View::Region(index, None) = view {
+                    if size != (width, height) {
+                        about.push_str(&format!(
+                            " For finer detail use region={} and add a subregion such as center.",
+                            REGIONS[index]
+                        ));
+                    }
+                }
                 return Ok((Some(about), out.into_iter().map(|(_, image)| image).collect()));
             }
             Err(Error::TooLarge) if longest > 1 => longest = longest * 3 / 4,
@@ -475,7 +505,7 @@ mod tests {
     fn zoom_regions_overlap_and_reach_every_edge() {
         use serde_json::json;
         for (i, name) in REGIONS.iter().enumerate() {
-            assert!(View::parse(&json!(name)) == Ok(View::Region(i)));
+            assert!(View::parse(&json!(name)) == Ok(View::Region(i, None)));
             assert_eq!(region_area(801, 601, i), ((i % 3) as u32 * 200, (i / 3) as u32 * 150, 401, 301));
             assert_eq!(region_area(1, 1, i), (0, 0, 1, 1));
         }
@@ -506,6 +536,32 @@ mod tests {
         assert_eq!(crop.get_pixel(800, 5).0, [255, 0, 0]);
     }
 
+    #[test]
+    fn second_zoom_reads_native_pixels_even_when_the_first_zoom_scales_down() {
+        use serde_json::json;
+        for bad in [
+            json!({"subregion":"top"}),
+            json!({"region":"full","subregion":"top"}),
+            json!({"region":"left","subregion":"unknown"}),
+        ] {
+            assert!(View::from_arguments(&bad).is_err());
+        }
+        // A strip of a 4K display. Preserve single-pixel strokes at the far edge.
+        let image = png(&RgbaImage::from_fn(3840, 65, |x, _| {
+            let v = if x % 2 == 0 { 0 } else { 255 };
+            image::Rgba([v, v, v, 255])
+        }));
+        let (note, _) = render_view(&image, View::Region(8, None)).ok().unwrap();
+        assert!(note.unwrap().contains("shown at 1024x"));
+        let view = View::from_arguments(&json!({"region":"bottom-right","subregion":"bottom-right"})).unwrap();
+        let (note, images) = render_view(&image, view).ok().unwrap();
+        assert!(note.unwrap().contains("at (2880,48) of 3840x65: 960x17 pixels, shown at 960x17"));
+        assert_eq!(images.len(), 1);
+        let crop = image::load_from_memory(&images[0].bytes().unwrap()).unwrap().into_rgb8();
+        assert_eq!(crop.get_pixel(958, 16).0, [0; 3]);
+        assert_eq!(crop.get_pixel(959, 16).0, [255; 3]);
+    }
+
     #[tokio::test]
     async fn many_agy_pictures_at_once_wait_for_each_other() {
         let image = Arc::new(png(&RgbaImage::from_fn(1024, 1024, |x, y| image::Rgba([x as u8, y as u8, 0, 255]))));
@@ -532,7 +588,7 @@ mod tests {
             image::Rgba(random.to_le_bytes())
         });
         let dense = png(&pixels);
-        for (view, limit) in [(View::Overview, 1), (View::Region(4), 4)] {
+        for (view, limit) in [(View::Overview, 1), (View::Region(4, None), 4), (View::Region(4, Some(4)), 4)] {
             let (note, images) = render_view(&dense, view).ok().unwrap();
             assert!(note.is_some());
             assert!((1..=limit).contains(&images.len()));

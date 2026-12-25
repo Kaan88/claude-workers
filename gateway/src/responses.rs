@@ -451,7 +451,9 @@ pub struct Writer {
 /// An image the model generated, as the Responses API's own image tool gives one.
 fn image_item(id: &str, image: Option<&Image>) -> Value {
     match image {
-        Some(image) => json!({"type": "image_generation_call", "id": id, "status": "completed", "result": image.data}),
+        Some(image) => {
+            json!({"type": "image_generation_call", "id": id, "status": "completed", "result": image.data()})
+        }
         None => json!({"type": "image_generation_call", "id": id, "status": "in_progress", "result": null}),
     }
 }

@@ -341,18 +341,18 @@ impl LongResults {
     /// Pictures the model is told of by their markers.
     pub fn add_pictures(&self, images: impl IntoIterator<Item = Image>) {
         for image in images {
-            let bytes = image.data.len();
+            let bytes = image.data().len();
             if bytes > self.most {
                 continue;
             }
-            let id = image.id();
+            let id = image.id().to_owned();
             let mut pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
             if pictures.entries.iter().any(|(old, _)| old == &id) {
                 continue;
             }
             while pictures.bytes > self.most - bytes {
                 let Some((_, old)) = pictures.entries.pop_front() else { break };
-                pictures.bytes -= old.data.len();
+                pictures.bytes -= old.data().len();
             }
             pictures.bytes += bytes;
             pictures.reads += 1;
@@ -387,6 +387,11 @@ impl LongResults {
                         "type": "string",
                         "description": "Omit for overview. Zoom in to verify small text; full is expensive.",
                         "enum": (["overview", "full"].into_iter().chain(crate::image_output::REGIONS).collect::<Vec<_>>())
+                    },
+                    "subregion": {
+                        "type": "string",
+                        "description": "For finer detail, choose a position inside a named region, e.g. region=top and subregion=right. Not for overview or full.",
+                        "enum": crate::image_output::REGIONS
                     }
                 },
                 "required": ["picture"],
@@ -1102,7 +1107,7 @@ mod tests {
     fn picture_retention_is_bounded_and_picture_reads_cannot_spend_text_reads() {
         let a = Image::from_bytes(b"GIF89a first").unwrap();
         let b = Image::from_bytes(b"GIF89a newer").unwrap();
-        let long = LongResults::new(&[], b.data.len());
+        let long = LongResults::new(&[], b.data().len());
         let args = |image: &Image| json!({"picture": image.id()});
         long.add_pictures([a.clone(), a.clone(), b.clone()]);
         assert!(long.picture(&args(&a)).unwrap_err().contains("no longer available"));
@@ -1112,7 +1117,7 @@ mod tests {
         assert!(long.picture(&args(&b)).unwrap_err().contains("read limit"));
         assert!(!long.is_spent());
         assert_eq!(long.part(&json!({})), Err(NO_PART.to_owned()));
-        assert_eq!(long.pictures.lock().unwrap().bytes, b.data.len());
+        assert_eq!(long.pictures.lock().unwrap().bytes, b.data().len());
     }
 
     /// The shapes recorded with AGY 1.6.3, and others the final `response` could have.

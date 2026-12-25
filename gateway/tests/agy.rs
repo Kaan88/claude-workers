@@ -502,6 +502,32 @@ fn picture_only_tools_keep_json_answers_and_report_bad_images() {
 }
 
 #[test]
+fn first_picture_in_a_text_only_session_enables_only_the_viewer_on_resume() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[
+                {"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
+                {"text":"Next answer"}
+            ]},
+            {"when":"Say hello","steps":[{"text":"First answer"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let first = first_body();
+    let reply = session(&g, KEY, "late-picture", &first);
+    let mut next = next_body(&first, &reply);
+    next["messages"][3]["content"] = json!([{"type":"text","text":"Next question"}, image_url(PNG)]);
+    assert_eq!(content(&session(&g, KEY, "late-picture", &next)), "Next answer");
+    let records = g.records();
+    assert_eq!(records.len(), 2);
+    let resumed = records.iter().find(|r| is_resume(r)).unwrap();
+    assert_eq!(resumed["tools"], json!(["gateway_view_picture"]));
+    assert_eq!(resumed["calls"][0]["images"], 1);
+    assert!(resumed["settings"]["permissions"]["deny"].as_array().unwrap().contains(&json!("read_file(*)")));
+}
+
+#[test]
 fn an_older_picture_is_viewable_on_resume_and_a_changed_picture_replays() {
     let g = Gateway::start(
         script(json!([
@@ -1260,6 +1286,32 @@ fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
 }
 
 #[test]
+fn a_broken_screenshot_does_not_change_the_clients_tool_status() {
+    for error in [false, true] {
+        let g = agy_gateway(forecast(json!([kept_call("get_weather", "a"), {"text":"Done"}])), &[]);
+        let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+            "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+        let first = messages(g.addr, None, &body).json();
+        let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+        let result = json!({"type":"tool_result","tool_use_id":call["id"],"is_error":error,"content":[
+            {"type":"text","text":"Client status"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+        ]});
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":first["content"]}),
+            json!({"role":"user","content":[result]}),
+        ]);
+        assert_eq!(messages(g.addr, None, &body).json()["content"][0]["text"], "Done");
+        let records = g.records();
+        let call = &records[0]["calls"][0];
+        assert_eq!(call["is_error"], error);
+        assert_eq!(call["images"], 0);
+        let text = call["text"].as_str().unwrap();
+        assert!(text.contains("Client status") && text.contains("could not be decoded"));
+    }
+}
+
+#[test]
 fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
     // 1601 x 3, wide enough to need scaling even though the PNG compresses well.
     const WIDE: &str =
@@ -1269,6 +1321,7 @@ fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
         forecast(json!([
             kept_call("get_weather", "a"),
             {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right"}}]},
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right","subregion":"left"}}]},
             {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"unknown"}}]},
             {"text":"Done"}
         ])),
@@ -1290,8 +1343,10 @@ fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
     assert_eq!(calls[0]["images"], 1);
     assert_eq!(calls[1]["images"], 1);
     assert!(calls[1]["text"].as_str().unwrap().contains("bottom-right region"));
-    assert_eq!(calls[2]["is_error"], true);
-    assert_eq!(calls[2]["images"], 0);
+    assert_eq!(calls[2]["images"], 1);
+    assert!(calls[2]["text"].as_str().unwrap().contains("left within bottom-right"));
+    assert_eq!(calls[3]["is_error"], true);
+    assert_eq!(calls[3]["images"], 0);
 }
 
 #[test]

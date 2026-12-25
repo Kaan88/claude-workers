@@ -123,12 +123,10 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                 return rpc(
                     id,
                     Ok(match picture {
-                        Ok(image) => {
-                            match crate::image_output::pieces(image, &params["arguments"]["region"], &long.view).await {
-                                Ok(view) => json!({"content": view.content, "isError": false}),
-                                Err(why) => tool_error(why),
-                            }
-                        }
+                        Ok(image) => match crate::image_output::pieces(image, &params["arguments"], &long.view).await {
+                            Ok(view) => json!({"content": view.content, "isError": false}),
+                            Err(why) => tool_error(why),
+                        },
                         Err(why) => tool_error(why),
                     }),
                 );
@@ -189,7 +187,6 @@ async fn held(
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
             let mut content = Vec::new();
-            let mut is_error = reply.is_error;
             if let Some(long) = &run.long_results {
                 for image in reply.images {
                     match crate::image_output::pieces(image.into(), &Value::Null, &long.view).await {
@@ -203,8 +200,8 @@ async fn held(
                             if !reply.text.is_empty() {
                                 reply.text.push_str("\n\n");
                             }
+                            // The action already ran. A missing screenshot must not invite a retry.
                             reply.text.push_str(why);
-                            is_error = true;
                         }
                     }
                 }
@@ -212,7 +209,7 @@ async fn held(
                 content.extend(reply.images.iter().map(Image::mcp_block));
             }
             content.insert(0, json!({"type": "text", "text": reply.text}));
-            rpc(id, Ok(json!({"content": content, "isError": is_error})))
+            rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
         }
         Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
     }

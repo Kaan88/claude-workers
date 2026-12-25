@@ -1739,7 +1739,7 @@ fn attach_result_images(messages: &mut Vec<Message>) {
                 });
                 next += count;
                 *count == 0
-                    || json!(text).to_string().len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
+                    || json!(text).to_string().len() + images.map(|i| i.data().len()).sum::<usize>() <= MAX_IMAGE_RESULT
             });
         if wanted > 0 && fits {
             let mut moved: Vec<Image> = Vec::with_capacity(wanted);
@@ -2954,7 +2954,7 @@ mod tests {
 
         // Too much for one answer to the CLI is left as sent; the same images in two results fit.
         let mut content = Content::default();
-        content.push_image(Image { data: "A".repeat(8 * 1024 * 1024), ..image.clone() });
+        content.push_image(Image::test_png("A".repeat(8 * 1024 * 1024)));
         let large = Message::User(content);
         let sent = vec![tool("a", &format!("{note} {note}"), 0), large.clone(), large.clone()];
         assert_eq!(attached(sent.clone()), sent);
@@ -2963,7 +2963,7 @@ mod tests {
         // JSON writes a control character as six bytes.
         let long = "\u{1b}".repeat(400_000);
         let mut content = Content::default();
-        content.push_image(Image { data: "A".repeat(14 * 1024 * 1024), ..image.clone() });
+        content.push_image(Image::test_png("A".repeat(14 * 1024 * 1024)));
         let sent = vec![tool("a", &format!("{long} {note}"), 0), Message::User(content)];
         assert!(attached(sent.clone()) == sent);
 

@@ -908,12 +908,17 @@ the next free number).
 - Small pictures go through whole. For larger pictures the model first gets a single overview.
   To read small print it can ask the same viewer for a `region` of the original: `top-left`,
   `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`.
-  These overlap so text on an edge can appear in more than one region. Each zoom takes up to
+  These overlap so text on an edge can appear in more than one region. For finer detail,
+  add a `subregion` from the same list, relative to the selected region. For example,
+  `region=top-right, subregion=center` shows the middle of the upper right region, cropped
+  directly from the original before resizing. Each zoom takes up to
   four pieces. An explicit `full` view takes up to 16. Views may be scaled down; for GIF and
   WebP the gateway uses the first frame.
 - The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
   Resumed conversations use the pictures in the request history. An unavailable or unrenderable
-  picture returns a tool error. Picture calls have their own read allowance, and reaching it
+  picture returns an error from the viewer. If a client's tool result includes an unreadable
+  picture, the gateway adds a warning without changing the tool's success or failure status.
+  Picture calls have their own read allowance, and reaching it
   leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
   tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
 

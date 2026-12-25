@@ -561,7 +561,7 @@ impl Translator {
             .map(|part| match part {
                 Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => app_text(t),
                 Part::Image(i) => {
-                    let url = format!("data:{};base64,{}", i.media_type, i.data);
+                    let url = format!("data:{};base64,{}", i.media_type, i.data());
                     serde_json::json!({"type": "image", "url": url})
                 }
             })
@@ -1333,7 +1333,7 @@ mod tests {
 
     #[test]
     fn the_prompt_marks_where_its_images_were() {
-        let png = Image { media_type: "image/png", data: "AAAA".into() };
+        let png = Image::test_png("AAAA".into());
         let mut content = Content::from("Compare ");
         content.push_image(png.clone());
         content.push_text(" with ");
