@@ -212,16 +212,21 @@ pub fn build_run_tool(cfg: &mut Config) -> Value {
 
 pub fn result_tool(cfg: &Config) -> Value {
     let wait = js_num(cfg.wait_limit_secs());
+    let grouping = if cfg.group_ms > 0 {
+        "When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations and lost jobs return at once. "
+    } else {
+        ""
+    };
     json!({
         "name": "result",
         "description": format!(
-            "Waits for jobs started with `run` and returns their answers. Pass one `job`, or several as `jobs`: ONE call waits until any of them ends (up to {wait} s), then returns each finished one's reply and session id, and a one-line progress report for each still running. When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations and lost jobs return at once. Waiting costs nothing; calling again and again does, so make one call and let it wait. With `jobs`, a reply is returned once: call again only while it says jobs are still running; finished ones then show as one line. A timed-out, cancelled or failed job returns a short summary (session, files touched, last text, log path), never the raw log."
+            "Waits for jobs started with `run` and returns their answers. Pass one `job`, or several as `jobs`: ONE call waits until any of them ends (up to {wait} s), then returns each finished one's reply and session id, and a one-line progress report for each still running. {grouping}Waiting costs nothing; calling again and again does, so make one call and let it wait. With `jobs`, a reply is returned once: call again only while it says jobs are still running; finished ones then show as one line. A timed-out, cancelled or failed job returns a short summary (session, files touched, last text, log path), never the raw log."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job": { "type": "string", "description": "A job id `run` returned (e.g. job_k3x_2)." },
-                "jobs": { "type": "array", "items": { "type": "string" }, "description": "Several job ids: wait for whichever finishes first." },
+                "jobs": { "type": "array", "items": { "type": "string" }, "description": "Several job ids: wait until any of them ends." },
                 "wait_seconds": { "type": "number", "description": format!("Leave it out to wait as long as allowed ({wait} s). 0 looks without waiting.") },
             }
         }
@@ -1343,7 +1348,16 @@ async fn handle_result(
         v
     };
 
-    let (ids, state_dir_str, as_task, wait_secs_limit, group_ms, progress_ms, look_again_ms, wait_notify) = {
+    let (
+        ids,
+        state_dir_str,
+        as_task,
+        wait_secs_limit,
+        group_ms,
+        progress_ms,
+        look_again_ms,
+        wait_notify,
+    ) = {
         let st = state.lock().await;
         let mut seen = HashSet::new();
         let mut deduped = Vec::new();
@@ -2509,7 +2523,10 @@ mod tests {
             finish_job(&mut st, "job_t_1", "done", "answer one".into(), true);
         }
         settle().await;
-        assert!(rx.try_recv().is_err(), "routine success must be held while job_t_2 runs");
+        assert!(
+            rx.try_recv().is_err(),
+            "routine success must be held while job_t_2 runs"
+        );
 
         // Still held partway through the 5 s window, and not marked delivered yet.
         tokio::time::advance(Duration::from_millis(1_500)).await;
@@ -2523,7 +2540,9 @@ mod tests {
             finish_job(&mut st, "job_t_2", "done", "answer two".into(), true);
         }
         settle().await;
-        let raw = rx.try_recv().expect("must return immediately once last job ends");
+        let raw = rx
+            .try_recv()
+            .expect("must return immediately once last job ends");
         handle.await.unwrap();
         assert_eq!(base_inst.elapsed(), Duration::from_millis(2_500));
 
@@ -2608,8 +2627,14 @@ mod tests {
         let (text2, _) = parse_reply(&raw2);
         assert!(!text2.contains("## job_t_1"), "{text2}");
         assert!(!text2.contains("## job_t_2"), "{text2}");
-        assert!(text2.contains("job_t_1: done, reply already returned"), "{text2}");
-        assert!(text2.contains("job_t_2: done, reply already returned"), "{text2}");
+        assert!(
+            text2.contains("job_t_1: done, reply already returned"),
+            "{text2}"
+        );
+        assert!(
+            text2.contains("job_t_2: done, reply already returned"),
+            "{text2}"
+        );
         assert!(text2.contains("## job_t_3 · done\nthree"), "{text2}");
         assert!(text2.ends_with("All done."), "{text2}");
     }
@@ -2652,7 +2677,9 @@ mod tests {
             finish_job(&mut st, "job_t_2", "done", "final".into(), true);
         }
         settle().await;
-        let raw2 = rx2.try_recv().expect("no other awaited job runs -> immediate return");
+        let raw2 = rx2
+            .try_recv()
+            .expect("no other awaited job runs -> immediate return");
         handle2.await.unwrap();
         assert_eq!(base_inst.elapsed(), Duration::from_millis(1_500));
         let (text2, _) = parse_reply(&raw2);
@@ -2695,7 +2722,10 @@ mod tests {
                 finish_job(&mut st, "job_t_1", "done", "routine ok".into(), true);
             }
             settle().await;
-            assert!(rx.try_recv().is_err(), "routine report held before urgent event");
+            assert!(
+                rx.try_recv().is_err(),
+                "routine report held before urgent event"
+            );
 
             // Urgent completion arrives at t = 1500 ms while job_t_3 is still running.
             tokio::time::advance(Duration::from_millis(500)).await;
@@ -2810,7 +2840,9 @@ mod tests {
 
         tokio::time::advance(Duration::from_millis(1)).await;
         settle().await;
-        let raw = rx.try_recv().expect("must return at caller's 2 s wait limit");
+        let raw = rx
+            .try_recv()
+            .expect("must return at caller's 2 s wait limit");
         handle.await.unwrap();
         assert_eq!(base_inst.elapsed(), Duration::from_millis(2_000));
         let (text, _) = parse_reply(&raw);
@@ -2951,11 +2983,16 @@ mod tests {
             json!({ "jobs": ["job_t_1", "job_t_2"] }),
         );
         settle().await;
-        let raw_b = rx_b.try_recv().expect("handover target gets held + cancelled at once");
+        let raw_b = rx_b
+            .try_recv()
+            .expect("handover target gets held + cancelled at once");
         handle_b.await.unwrap();
         assert_eq!(base_inst.elapsed(), Duration::from_millis(2_500));
         let (text_b, _) = parse_reply(&raw_b);
-        assert!(text_b.contains("## job_t_1 · done\nfrom bridge A"), "{text_b}");
+        assert!(
+            text_b.contains("## job_t_1 · done\nfrom bridge A"),
+            "{text_b}"
+        );
         assert!(
             text_b.contains("## job_t_2 · cancelled\nsession closed on handover"),
             "{text_b}"
@@ -2989,7 +3026,10 @@ mod tests {
         handle_b2.await.unwrap();
         assert_eq!(base_inst.elapsed(), Duration::from_millis(8_500));
         let (text_b2, _) = parse_reply(&raw_b2);
-        assert!(text_b2.contains("## job_t_3 · done\nearlier routine"), "{text_b2}");
+        assert!(
+            text_b2.contains("## job_t_3 · done\nearlier routine"),
+            "{text_b2}"
+        );
         assert!(text_b2.contains("1 still running."), "{text_b2}");
     }
 

@@ -73,11 +73,23 @@ pub fn env_number(raw: Option<&str>, fallback: f64, min: f64) -> f64 {
     }
 }
 
+/// The longest one `result` call may wait, in seconds: a day. A larger setting would overflow the
+/// clock on some systems.
+const MAX_WAIT_SECS: f64 = 86_400.0;
+
 pub fn wait_limit(env_val: Option<f64>) -> f64 {
     match env_val {
-        Some(v) if v.is_finite() && v > 0.0 => v,
+        Some(v) if v.is_finite() && v > 0.0 => v.min(MAX_WAIT_SECS),
         _ => 50.0,
     }
+}
+
+#[test]
+fn a_huge_wait_setting_is_capped_and_a_usual_one_is_kept() {
+    assert_eq!(wait_limit(Some(1e25)), MAX_WAIT_SECS);
+    assert_eq!(wait_limit(Some(21_600.0)), 21_600.0);
+    assert_eq!(wait_limit(Some(0.0)), 50.0);
+    assert_eq!(wait_limit(None), 50.0);
 }
 
 pub fn group_window_ms(raw: Option<&str>) -> u64 {
