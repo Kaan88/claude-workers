@@ -178,6 +178,13 @@ fn tools_of(body: &Value, limits: &Limits) -> Result<Vec<ToolDef>, Refusal> {
     Ok(tools)
 }
 
+/// Whether the answer may hold `thinking` blocks: only for a client that asked for thinking and did
+/// not have its text left out. Others often take the first block of an answer for its text.
+fn shows_thinking(value: Option<&Value>) -> bool {
+    matches!(openai::thinking_of(value), Some(openai::Thinking::On(_)))
+        && value.is_some_and(|thinking| thinking["display"] != "omitted")
+}
+
 /// Reads and checks a Messages request. `models` is the allow-list. Sampling settings and
 /// `metadata` are accepted and not used: the CLI decides those. `thinking` is read for
 /// `--thinking request` and never refused, whatever it holds.
@@ -263,6 +270,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         others,
         effort,
         thinking: openai::thinking_of(body.get("thinking")),
+        show_thinking: shows_thinking(body.get("thinking")),
         max_tokens,
         stop,
         format,
@@ -415,7 +423,9 @@ fn input_of(call: &OutCall) -> Value {
     serde_json::from_str::<Value>(&call.arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
-/// A whole answer with ordered thinking and text blocks.
+/// A whole answer with ordered thinking and text blocks. The API's `thinking` block always has a
+/// `signature`, which strict clients look for; the gateway's is empty, since the real one is of
+/// use only to the service.
 pub fn message_blocks(
     id: &str,
     model: &str,
@@ -428,7 +438,7 @@ pub fn message_blocks(
     for block in blocks {
         match block {
             AnswerBlock::Thinking(thinking) if !thinking.is_empty() => {
-                content.push(json!({"type": "thinking", "thinking": thinking}));
+                content.push(json!({"type": "thinking", "thinking": thinking, "signature": ""}));
             }
             AnswerBlock::Text(text) if !text.is_empty() => {
                 content.push(json!({"type": "text", "text": text}));
@@ -457,8 +467,7 @@ pub fn message_blocks(
     })
 }
 
-/// A whole answer.
-#[cfg(test)]
+/// A whole answer without thinking.
 pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
     message_blocks(id, model, &[AnswerBlock::Text(text.to_owned())], calls, usage, finish)
 }
@@ -546,14 +555,16 @@ impl Completion {
 pub struct Events {
     pub id: String,
     pub model: String,
+    /// The request asked for thinking (see [`shows_thinking`]).
+    pub show_thinking: bool,
     index: usize,
     thinking_open: bool,
     text_open: bool,
 }
 
 impl Events {
-    pub fn new(id: String, model: String) -> Self {
-        Events { id, model, index: 0, thinking_open: false, text_open: false }
+    pub fn new(id: String, model: String, show_thinking: bool) -> Self {
+        Events { id, model, show_thinking, index: 0, thinking_open: false, text_open: false }
     }
 
     /// `message_start`, with the input usage the CLI's own turn began with.
@@ -568,7 +579,7 @@ impl Events {
     }
 
     pub fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
-        if thinking.is_empty() {
+        if thinking.is_empty() || !self.show_thinking {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -578,7 +589,7 @@ impl Events {
             out.push(event(
                 "content_block_start",
                 json!({"type": "content_block_start", "index": self.index,
-                    "content_block": {"type": "thinking", "thinking": ""}}),
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
             ));
         }
         out.push(event(
@@ -836,7 +847,7 @@ mod tests {
         assert_eq!((&said["stop_details"], &said["container"]), (&Value::Null, &Value::Null));
         assert!(said.as_object().unwrap().contains_key("stop_details"));
 
-        let mut events = Events::new("msg_1".into(), "haiku".into());
+        let mut events = Events::new("msg_1".into(), "haiku".into(), false);
         let mut all: Vec<Bytes> = vec![events.start(&Usage::default())];
         all.extend(events.text("Hel"));
         all.extend(events.text("lo"));
@@ -1021,14 +1032,22 @@ mod tests {
         assert_eq!(
             whole["content"],
             json!([
-                {"type": "thinking", "thinking": "First. "},
-                {"type": "thinking", "thinking": "Second."},
+                {"type": "thinking", "thinking": "First. ", "signature": ""},
+                {"type": "thinking", "thinking": "Second.", "signature": ""},
                 {"type": "text", "text": "Here."},
                 {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {"q": 1}},
             ])
         );
 
-        let mut ev = Events::new("msg_1".into(), "fable".into());
+        let mut hidden = Events::new("msg_1".into(), "fable".into(), false);
+        assert!(hidden.thinking("Step 1. ").is_empty() && hidden.close_thinking().is_empty());
+        let asks = |value: Value| shows_thinking(Some(&value));
+        assert!(asks(json!({"type": "enabled", "budget_tokens": 2048})));
+        assert!(asks(json!({"type": "adaptive", "display": "summarized"})));
+        assert!(!asks(json!({"type": "adaptive", "display": "omitted"})));
+        assert!(!asks(json!({"type": "disabled"})) && !asks(Value::Null) && !shows_thinking(None));
+
+        let mut ev = Events::new("msg_1".into(), "fable".into(), true);
         let mut bytes = vec![ev.start(&usage)];
         bytes.extend(ev.thinking("Step 1. "));
         bytes.extend(ev.thinking("Step 2."));
@@ -1036,13 +1055,10 @@ mod tests {
         bytes.extend(ev.text("42"));
         bytes.extend(ev.done(&usage, &Finish::Stop));
         let stream: String = bytes.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
-        assert!(!stream.contains("signature"));
-        let data: Vec<Value> = stream
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .map(|d| serde_json::from_str(d).unwrap())
-            .collect();
-        assert_eq!(data[1]["content_block"], json!({"type": "thinking", "thinking": ""}));
+        assert!(!stream.contains("signature_delta"));
+        let data: Vec<Value> =
+            stream.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
+        assert_eq!(data[1]["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
         assert_eq!(data[2]["delta"], json!({"type": "thinking_delta", "thinking": "Step 1. "}));
         assert_eq!(data[3]["delta"], json!({"type": "thinking_delta", "thinking": "Step 2."}));
         assert_eq!(data[4], json!({"type": "content_block_stop", "index": 0}));

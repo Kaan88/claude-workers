@@ -20,6 +20,10 @@
 //!                                // resumed turn whose text the gateway must never pass on
 //!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
 //!                                // a signature)
+//!     {"thinking": ["First ", "look."]},
+//!                                // one with its text, as with `--thinking-display summarized`
+//!                                // (CLI 2.1.358); with "open": true it does not end
+//!     {"redacted_thinking": true}, // a block the service encrypted
 //!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
 //!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
 //!                                // the service gave no answer: a message of the CLI's own
@@ -350,6 +354,22 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         } else if let Some(reason) = step["stop_reason"].as_str() {
             final_reason = reason.to_string();
+        } else if let Some(pieces) = step["thinking"].as_array() {
+            line(event(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+            for piece in pieces {
+                line(event(json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": piece}})));
+            }
+            if step["open"] != true {
+                line(event(json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "signature_delta", "signature": "FAKE-SIGNATURE"}})));
+                line(event(json!({"type": "content_block_stop", "index": 0})));
+            }
+        } else if step["redacted_thinking"] == true {
+            line(event(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "redacted_thinking", "data": "FAKE-ENCRYPTED"}})));
+            line(event(json!({"type": "content_block_stop", "index": 0})));
         } else if step["thinking"].as_bool() == Some(true) {
             line(event(json!({"type": "content_block_start", "index": 0,
                 "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));

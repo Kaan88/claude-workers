@@ -579,18 +579,16 @@ mod tests {
                 {"type":"text","text":"ok"}
             ],"stop_reason":"end_turn","usage":{"output_tokens":7}}),
         );
-        assert!(
-            matches!(
-                t.events(&reply).unwrap().as_slice(),
-                [
-                    CliEvent::MessageStart { .. },
-                    CliEvent::Thinking { index: 0, text: thought },
-                    CliEvent::BlockStop { index: 0 },
-                    CliEvent::Text(text),
-                    CliEvent::MessageEnd { usage, .. }
-                ] if thought == "step 1" && text == "ok" && usage.output == 7
-            )
-        );
+        assert!(matches!(
+            t.events(&reply).unwrap().as_slice(),
+            [
+                CliEvent::MessageStart { .. },
+                CliEvent::Thinking { index: 0, text: thought },
+                CliEvent::BlockStop { index: 0 },
+                CliEvent::Text(text),
+                CliEvent::MessageEnd { usage, .. }
+            ] if thought == "step 1" && text == "ok" && usage.output == 7
+        ));
         assert!(matches!(t.events(&done).unwrap().as_slice(), [CliEvent::Result { is_error: false, .. }]));
     }
 

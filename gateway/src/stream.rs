@@ -26,7 +26,7 @@ pub struct Usage {
     /// split them (the CLI chooses the time, not the client).
     pub cache_5m: u64,
     pub cache_1h: u64,
-    /// Of `output`: the tokens of the model's thinking, which the answer does not show.
+    /// Of `output`: the tokens of the model's thinking, whether or not the answer shows its text.
     pub thinking: u64,
     /// The service tier the service said it answered in.
     pub tier: Tier,

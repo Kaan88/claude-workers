@@ -640,6 +640,8 @@ pub struct ChatRequest {
     pub effort: Option<String>,
     /// What the request says about thinking (the Messages API's `thinking`), when it says it.
     pub thinking: Option<Thinking>,
+    /// The Messages API: the answer may hold `thinking` blocks.
+    pub show_thinking: bool,
     /// OpenAI `stream_options.include_usage`: a last chunk with the usage.
     pub include_usage: bool,
     /// The most output tokens of each model turn (the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`); a
@@ -723,6 +725,7 @@ impl ChatRequest {
             others: Vec::new(),
             effort: None,
             thinking: None,
+            show_thinking: false,
             include_usage: false,
             max_tokens: None,
             stop: Vec::new(),
@@ -1811,6 +1814,61 @@ fn call_json(index: usize, call: &OutCall) -> Value {
     })
 }
 
+/// What stands between two blocks of thinking in the one `reasoning_content` of a message.
+const REASONING_GAP: &str = "\n\n";
+
+/// The visible thinking of a streamed answer on its way to `reasoning_content`, the field most
+/// clients of Chat Completions know for it (OpenAI has none). It goes out before the text and
+/// before the tool calls, never between two pieces of the text: a client that cuts its text there
+/// may send it back with a line break in it, and the kept conversation would no longer match.
+#[derive(Debug, Default)]
+pub struct Reasoning {
+    begun: bool,
+    block_ended: bool,
+    /// The answer's text has begun.
+    said: bool,
+    /// Thinking since the last text: for the tool calls, if they come next.
+    held: String,
+}
+
+impl Reasoning {
+    /// The part of `thinking` that goes out now.
+    pub fn push(&mut self, thinking: &str) -> Option<String> {
+        let gap = if self.begun && std::mem::take(&mut self.block_ended) { REASONING_GAP } else { "" };
+        self.begun = true;
+        let piece = format!("{gap}{thinking}");
+        if self.said {
+            self.held.push_str(&piece);
+            return None;
+        }
+        Some(piece)
+    }
+
+    pub fn block_ended(&mut self) {
+        self.block_ended = true;
+    }
+
+    pub fn text(&mut self) {
+        self.said = true;
+        self.held.clear();
+    }
+
+    /// What goes out before the tool calls.
+    pub fn before_calls(&mut self) -> Option<String> {
+        Some(std::mem::take(&mut self.held)).filter(|held| !held.is_empty())
+    }
+}
+
+/// The thinking of a whole answer as its one `reasoning_content`.
+pub fn reasoning_of(blocks: &[crate::run::AnswerBlock]) -> String {
+    use crate::run::AnswerBlock;
+    let thinking = blocks.iter().filter_map(|block| match block {
+        AnswerBlock::Thinking(thinking) if !thinking.is_empty() => Some(thinking.as_str()),
+        _ => None,
+    });
+    thinking.collect::<Vec<_>>().join(REASONING_GAP)
+}
+
 /// Formats the chunks of one streamed answer.
 pub struct Chunks {
     pub id: String,
@@ -1845,6 +1903,10 @@ impl Chunks {
         self.chunk(json!({"content": text}), None)
     }
 
+    pub fn reasoning(&self, thinking: &str) -> Bytes {
+        self.chunk(json!({"reasoning_content": thinking}), None)
+    }
+
     pub fn tool_call(&self, index: usize, call: &OutCall) -> Bytes {
         self.chunk(json!({"tool_calls": [call_json(index, call)]}), None)
     }
@@ -1869,7 +1931,7 @@ impl Chunks {
 }
 
 /// OpenAI's usage object. Cache reads and writes count as prompt tokens, and the model's
-/// thinking, which the answer does not show, is the completion's `reasoning_tokens`.
+/// thinking is the completion's `reasoning_tokens`, whether or not the answer shows its text.
 pub fn usage_json(u: &Usage) -> Value {
     let prompt = u.prompt();
     let mut value = json!({

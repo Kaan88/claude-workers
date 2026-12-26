@@ -288,8 +288,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     match body.get("input") {
         Some(Value::String(text)) => messages.push(Message::User(Content::from(text.as_str()))),
         Some(Value::Array(items)) => {
-            if items.len() > limits.max_messages {
-                return Err(Refusal::TooManyMessages(openai::Over { got: items.len(), max: limits.max_messages }));
+            // The reasoning of earlier turns is skipped below: it takes no message's place.
+            let got = items.iter().filter(|item| item["type"] != "reasoning").count();
+            if got > limits.max_messages {
+                return Err(Refusal::TooManyMessages(openai::Over { got, max: limits.max_messages }));
             }
             for item in items {
                 read_item(item, &mut messages, limits, &mut images)?;
@@ -373,7 +375,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 // ---- answers --------------------------------------------------------------------------------
 
 /// The API's usage object. Cache reads and writes count as input tokens, and the model's
-/// thinking, which the answer does not show, is the output's `reasoning_tokens`.
+/// thinking is the output's `reasoning_tokens`, whether or not the answer shows its text.
 fn usage_json(u: &Usage) -> Value {
     let input = u.prompt();
     let mut usage = json!({
@@ -681,13 +683,7 @@ impl Writer {
     }
 
     /// A whole answer with ordered thinking and text blocks.
-    pub fn whole_blocks(
-        &mut self,
-        blocks: &[AnswerBlock],
-        calls: &[OutCall],
-        usage: &Usage,
-        finish: &Finish,
-    ) -> Value {
+    pub fn whole_blocks(&mut self, blocks: &[AnswerBlock], calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
         let mut output = Vec::new();
         for block in blocks {
             match block {
@@ -953,6 +949,43 @@ mod tests {
         let ended: String =
             w.end(&[], &usage, &Finish::Length).iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
         assert!(ended.contains("event: response.incomplete"));
+    }
+
+    #[test]
+    fn reasoning_sent_back_changes_nothing_of_the_conversation() {
+        let thought = |text: &str| {
+            json!({"type": "reasoning", "id": "rs_1", "status": "completed", "encrypted_content": null,
+                "summary": [{"type": "summary_text", "text": text}]})
+        };
+        let said = |text: &str| json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]});
+        let call = json!({"type": "function_call", "call_id": "c1", "name": "look", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "c1", "output": "found"});
+        let ask = json!({"role": "user", "content": "hi"});
+        let with = json!([
+            ask,
+            thought("one"),
+            said("A"),
+            thought("two"),
+            said("B"),
+            thought("three"),
+            call,
+            result,
+            thought("four"),
+            said("C"),
+            ask
+        ]);
+        // As it was before answers had reasoning: one text in one item.
+        let without = json!([ask, said("AB"), call, result, said("C"), ask]);
+        let models = ["haiku".to_string()];
+        let read = |input: &Value, max_messages: usize| {
+            let limits = Limits { max_messages, ..Limits::default() };
+            parse_request(json!({"model": "haiku", "input": input}).to_string().as_bytes(), &limits, &models)
+                .map(|(req, _)| format!("{:?}", req.messages))
+        };
+        let plain = read(&without, 6).unwrap();
+        assert_eq!(read(&with, 7).unwrap(), plain, "the seven other items are within the limit");
+        assert!(matches!(read(&with, 6), Err(Refusal::TooManyMessages(openai::Over { got: 7, max: 6 }))));
+        assert!(!plain.contains("three"));
     }
 
     #[test]

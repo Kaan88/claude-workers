@@ -1234,16 +1234,18 @@ async fn answer(
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
     let model = client_model;
     let writer = match route {
-        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
+        Route::Messages => {
+            Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model, chat.show_thinking))
+        }
         Route::Complete => {
             Writer::AnthropicCompletion(anthropic::Completion { id: format!("compl_01{}", alnum(22)), model })
         }
-        Route::Responses => Writer::Responses(responses::Writer::new(
+        Route::Responses => Writer::Responses(Box::new(responses::Writer::new(
             format!("resp_{}", random_hex(24).unwrap_or_default()),
             model,
             created,
             echo.unwrap_or_default(),
-        )),
+        ))),
         Route::Completions => Writer::Completions {
             chunks: completions::Chunks { id: format!("cmpl-{}", alnum(29)), model, created },
             usage: chat.include_usage,
@@ -1251,6 +1253,7 @@ async fn answer(
         _ => Writer::OpenAi {
             chunks: Chunks { id: format!("chatcmpl-{}", alnum(29)), model, created, with_usage: chat.include_usage },
             usage: chat.include_usage,
+            reasoning: Default::default(),
         },
     };
     let mut response = if chat.stream {
@@ -1414,9 +1417,9 @@ impl Drop for Meter {
 
 /// Writes one answer in its protocol's form.
 enum Writer {
-    OpenAi { chunks: Chunks, usage: bool },
+    OpenAi { chunks: Chunks, usage: bool, reasoning: openai::Reasoning },
     Completions { chunks: completions::Chunks, usage: bool },
-    Responses(responses::Writer),
+    Responses(Box<responses::Writer>),
     Anthropic(anthropic::Events),
     AnthropicCompletion(anthropic::Completion),
 }
@@ -1448,23 +1451,33 @@ impl Writer {
 
     fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
         match self {
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.push(thinking).iter().map(|piece| chunks.reasoning(piece)).collect()
+            }
             Writer::Responses(w) => w.thinking(thinking),
             Writer::Anthropic(events) => events.thinking(thinking),
-            Writer::OpenAi { .. } | Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
         }
     }
 
     fn close_thinking(&mut self) -> Vec<Bytes> {
         match self {
+            Writer::OpenAi { reasoning, .. } => {
+                reasoning.block_ended();
+                Vec::new()
+            }
             Writer::Responses(w) => w.close_thinking(),
             Writer::Anthropic(events) => events.close_thinking(),
-            Writer::OpenAi { .. } | Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
         }
     }
 
     fn text(&mut self, text: &str) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.text();
+                vec![chunks.text(text)]
+            }
             Writer::Completions { chunks, .. } => vec![chunks.text(text)],
             Writer::Responses(w) => w.text(text),
             Writer::Anthropic(events) => events.text(text),
@@ -1475,8 +1488,12 @@ impl Writer {
     /// The last pieces of a stream: the calls (if any), the end and the usage.
     fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, usage: with_usage } => {
-                let mut out: Vec<Bytes> = calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)).collect();
+            Writer::OpenAi { chunks, usage: with_usage, reasoning } => {
+                let mut out = Vec::new();
+                if !calls.is_empty() {
+                    out.extend(reasoning.before_calls().map(|held| chunks.reasoning(&held)));
+                }
+                out.extend(calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)));
                 out.push(chunks.finish(if calls.is_empty() { finish.openai() } else { "tool_calls" }));
                 if *with_usage {
                     out.push(chunks.usage(usage));
@@ -1529,13 +1546,21 @@ impl Writer {
     ) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
-                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
+                let finish = finish.openai();
+                let mut answer =
+                    openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish);
+                let reasoning = openai::reasoning_of(blocks);
+                if !reasoning.is_empty() {
+                    answer["choices"][0]["message"]["reasoning_content"] = reasoning.into();
+                }
+                answer
             }
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
             Writer::Responses(w) => w.whole_blocks(blocks, calls, usage, finish),
-            Writer::Anthropic(events) => {
+            Writer::Anthropic(events) if events.show_thinking => {
                 anthropic::message_blocks(&events.id, &events.model, blocks, calls, usage, finish)
             }
+            Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
             Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
         };
         http::json(200, value.to_string())
@@ -1718,11 +1743,11 @@ async fn whole(
     let Some(finish) = finish else { return writer.whole(&text, &blocks, &calls, &usage, &Finish::Stop) };
     let mut answer = if json && finish == Finish::Stop {
         let stripped = openai::json_answer(&text);
-        let text_blocks = blocks.iter().filter(|b| matches!(b, AnswerBlock::Text(_))).count();
-        if text_blocks == 1 {
-            if let Some(AnswerBlock::Text(only)) = blocks.iter_mut().find(|b| matches!(b, AnswerBlock::Text(_))) {
-                *only = stripped.clone();
-            }
+        if stripped != text {
+            // One text without the fence, also when thinking came between its pieces: a session
+            // compares what the client sends back with this text.
+            blocks.retain(|block| matches!(block, AnswerBlock::Thinking(_)));
+            blocks.push(AnswerBlock::Text(stripped.clone()));
         }
         stripped
     } else {
@@ -1793,12 +1818,8 @@ fn stream(
             let last = match event {
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
                 Some(Event::Thinking(t)) => {
-                    if any_text {
-                        let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
-                        if !rest.is_empty() {
-                            out.extend(writer.text(&rest));
-                        }
-                    }
+                    // What the fence filter holds back stays there: the text has to be the one the
+                    // session remembers (`conversation::Sent`).
                     out.extend(writer.thinking(&t));
                     false
                 }

@@ -1207,8 +1207,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   `message` items (role `user`, `assistant`, `system` or `developer`; content as a string or
   `input_text`, `input_image`, `output_text` parts), `function_call` items (joined to the
   assistant turn before them) and `function_call_output` items, so a follow-up that sends back
-  the response's `output` items and the outputs works as with OpenAI; `reasoning` items are
-  skipped. A `function_call_output`'s `output` is a string or a list of `input_text` and
+  the response's `output` items and the outputs works as with OpenAI. `reasoning` items are
+  skipped: they never reach the model, change nothing of how a kept conversation is matched and
+  do not count towards `max-messages`. A `function_call_output`'s `output` is a string or a list of `input_text` and
   `input_image` parts (the images go to the model as the tool's images). `instructions` is the
   system prompt. Tools: `{"type": "function"}` tools (the flat form), and `{"type":
   "namespace"}` tools, which hold function tools under one name (Codex sends its sub-agent tools
@@ -1244,6 +1245,13 @@ same way). A conversation of several turns begins with the gateway's own words a
     found. Defaulting to fallback metadata"; that is Codex's own, whatever the server. The
     Vercel AI SDK's Responses client was checked as well, through OpenCode 2.4.3 with
     `@ai-sdk/openai`: two tool rounds and the summary in one run.
+  - **Thinking**: each block of thinking whose text the CLI shows is a `reasoning` item of its own,
+    `"summary": [{"type": "summary_text", "text": "..."}]`, before the text or the call it belongs
+    to, in a whole answer and in a stream (`response.output_item.added`,
+    `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` and `.done`,
+    `response.reasoning_summary_part.done`, `response.output_item.done`). It comes whether or not
+    `reasoning.summary` asks for it, never with a signature or `encrypted_content`; a block with no
+    text and one the service encrypted make no item. See "Where thinking is shown" below.
   - It keeps no state: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the gateway keeps no stored responses,
@@ -1368,11 +1376,25 @@ same way). A conversation of several turns begins with the gateway's own words a
     around the answer is taken off, and the schema is not enforced, where the service would
     hold the model to it. Any other format is a 400. Written from the API's documentation; no
     harness was seen to send it.
-  - **Thinking is not passed on**: the CLI receives the model's thinking with its text left out
-    (an empty `thinking` block with a signature, as checked on CLI 2.1.330), and a signature is
-    useful only to the service that made it, while the next request goes through the gateway
-    again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
-    stream has no `thinking_delta` or `signature_delta` events.
+  - **Where thinking is shown**: the gateway starts the Claude CLI with `--thinking-display
+    summarized`. Without it the CLI asks the service for `"display": "updates"` and gets thinking
+    blocks with their text left out (seen in the requests of CLI 2.1.334 and 2.1.355 to a local
+    test server; older versions were not tried with the option). What comes is the service's
+    summary; a model or an account it gives none for has none here either.
+    - Responses always shows it, as `reasoning` items.
+    - Messages shows it as `thinking` blocks and `thinking_delta` events, only to a client that
+      asked for thinking (`thinking.type` `enabled` or `adaptive`, and not `"display":
+      "omitted"`), since others often take an answer's first block for its text. The `signature`
+      of such a block is always empty and there is no `signature_delta`: the real one is of use
+      only to the service, and the CLI cannot take thinking back.
+    - Chat Completions gives it as `reasoning_content` of the message or the delta, the field
+      DeepSeek brought in and many clients read (OpenAI has none); several blocks are one text
+      with blank lines between them. A chat stream sends it before the text and before the tool
+      calls, and leaves out what was thought between two pieces of the text: a client that cuts
+      its text there can send it back with a line break in it, which would end the kept process.
+      A `reasoning_content` sent back is skipped.
+    - The two older completion routes have no field for it, and Codex and Antigravity runs give
+      none.
   - **Thinking** can consume output tokens and delay the first text even at low effort.
   - **Streaming is coarser than the service's.** The CLI passes text on in pieces of some 30
     characters (four pieces for a sentence of 132 characters, where the service sends a token
@@ -1477,8 +1499,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   - Responses: `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`,
     `output_tokens_details.reasoning_tokens`, `total_tokens`.
   - `reasoning_tokens` is the service's count of the model's thinking (the CLI's
-    `output_tokens_details.thinking_tokens`, checked with CLI 2.1.333), which the answer does
-    not show (see "Thinking is not passed on"); it is part of the output tokens.
+    `output_tokens_details.thinking_tokens`, checked with CLI 2.1.333), whether or not the answer
+    shows its text (see "Where thinking is shown"); it is part of the output tokens.
 - **Tool names** may be 64 characters, as both services allow. The CLI takes at most 63 behind
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.
@@ -3011,7 +3033,8 @@ tokens as CLI 2.1.333 writes them, and with `no_answer` it plays the message the
 when the service gave no answer (as recorded for a conversation the model could not take),
 followed by the error result. It records the value it was given in `MAX_THINKING_TOKENS`, so
 `thinking_follows_the_request_on_every_route` checks for each route when the variable reaches
-the CLI and with what; what the variable then does was measured with the real CLI (see
+the CLI and with what. It can write a thinking block with its text, without it, one that is cut
+off and one that is encrypted; what the variable then does was measured with the real CLI (see
 "Thinking follows the request").
 The migration (`src/migrate.rs`) takes the folders and the service control as arguments, and
 its tests run all of it against temporary folders laid out like the installation it was

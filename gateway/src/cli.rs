@@ -67,29 +67,21 @@ pub fn arguments(
     args
 }
 
-/// Settings passed via `--settings` so the CLI asks the service for prose thinking summaries
-/// (`thinking.display: "summarized"`) rather than highlight titles (`"updates"`) or omitted
-/// thinking text, while still sending `{"type": "disabled"}` when [`THINKING_ENV`] is `0`.
-pub const THINKING_SETTINGS: &str = "{\"showThinkingSummaries\":true}";
-
 pub(crate) fn common_arguments(
     model: &str,
     effort: Option<&str>,
     system: SystemArg<'_>,
     mcp_config: Option<&Path>,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--settings",
-        THINKING_SETTINGS,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+    // Without `--thinking-display` the CLI asks the service for `"display": "updates"`, and the
+    // thinking arrives with its text left out. The `showThinkingSummaries` setting does nothing with
+    // `-p` on CLI 2.1.334, and it also asks for the text of a model that cannot stop thinking when
+    // the client switched thinking off.
+    let mut args: Vec<OsString> =
+        ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--thinking-display", "summarized"]
+            .iter()
+            .map(OsString::from)
+            .collect();
     if let Some(path) = mcp_config {
         args.push("--mcp-config".into());
         args.push(path.as_os_str().to_owned());
@@ -406,7 +398,7 @@ mod tests {
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[pos("--tools") + 1], "");
         assert_eq!(args[pos("--setting-sources") + 1], "");
-        assert_eq!(args[pos("--settings") + 1], THINKING_SETTINGS);
+        assert_eq!(args[pos("--thinking-display") + 1], "summarized");
         assert!(args.contains(&"--strict-mcp-config".into()));
         assert!(args.contains(&"--no-session-persistence".into()));
         assert_eq!(args[pos("--allowedTools") + 1], "mcp__app");
