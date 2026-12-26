@@ -1711,7 +1711,13 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   blocks in `--input-format stream-json`, so requests containing images for `agy` models are
   refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
-  error text is never passed on.
+  error text is never passed on. A used-up plan is the exception: 429 `rate_limit_exceeded`
+  (`rate_limit_error` on the Anthropic routes) with "the usage limit of the gateway's Antigravity
+  login is reached; it resets at <UTC time>", or "; try again later" when `agy` gives no time, and
+  `x-should-retry: false`. In a stream it is the stream's error. `agy` has no code for it, so it is
+  read from the first sentence of the result's `error`: "... usage limit reached" (recorded for the
+  5-hour limit of the third-party models), "individual quota reached" or "third-party quota reached"
+  (from `agy`'s own list; not seen live). An error worded otherwise stays a 502.
 - **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.
   See [retention, cleanup and usage with AGY 1.6.1](#keeping-an-antigravity-conversation-between-turns).
 - **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no

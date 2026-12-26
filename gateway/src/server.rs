@@ -1,5 +1,6 @@
 //! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1355,7 +1356,7 @@ async fn image_answer(
             },
             Err((message, text, report)) => {
                 meter.failed();
-                return Ok(image_run_error(protocol, message, &text, report));
+                return Ok(image_run_error(protocol, &message, &text, report));
             }
         }
         if index + 1 < reply.count {
@@ -1680,7 +1681,7 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
+) -> Result<WholeAnswer, (Cow<'static, str>, String, ImageReport)> {
     let mut text = String::new();
     let mut blocks = Vec::new();
     let mut thinking_open = false;
@@ -1718,7 +1719,7 @@ async fn collect_whole(
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage.take(), None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage.take(), Some(finish)),
             Some(Event::Error(message)) => return Err((message, text, image_report)),
-            None => return Err((ended, text, image_report)),
+            None => return Err((ended.into(), text, image_report)),
         }
     };
     meter.usage(&usage);
@@ -1737,7 +1738,7 @@ async fn whole(
             Ok(answer) => answer,
             Err((message, ..)) => {
                 meter.failed();
-                return whole_error(protocol, message);
+                return whole_error(protocol, &message);
             }
         };
     let Some(finish) = finish else { return writer.whole(&text, &blocks, &calls, &usage, &Finish::Stop) };
@@ -1867,7 +1868,7 @@ fn stream(
                         }
                         Some(Event::Error(message)) => {
                             meter.failed();
-                            writer.error(message)
+                            writer.error(&message)
                         }
                         _ => {
                             meter.failed();

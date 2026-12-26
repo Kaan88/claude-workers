@@ -81,6 +81,8 @@ fn plain() -> Value {
         {"when": "Say hello", "ps_warning": true, "steps": [{"text": "Hello from fake agy."}]},
         {"when": "Result only", "steps": [{"text": "Fallback text.", "no_deltas": true}]},
         {"when": "fail please", "steps": [{"error": "AGY-INTERNAL-ERROR-SECRET"}]},
+        {"when": "used up please", "steps": [{"error": "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h29m17s."}]},
+        {"when": "no time please", "steps": [{"text": "Partly. "}, {"error": "Individual quota reached. Resets in a while."}]},
         {"when": "vanish please", "steps": [{"exit": 3}]},
         {"when": "Ask Claude", "steps": [{"text": "Hello from Claude."}]},
         {"when": "Ask Codex", "steps": [{"text": "Hello from Codex."}]},
@@ -330,6 +332,54 @@ fn agy_errors_and_exits_and_image_refusal() {
     assert_eq!(r.status, 400, "{}", r.body);
     assert_eq!(r.json()["error"]["code"], "unsupported_content");
     assert_eq!(gateway.wait_records(2).len(), 2, "image request did not start agy");
+    gateway.assert_no_cli_left();
+}
+
+/// A used-up Antigravity plan is a usage limit on every route, with the time it ends when `agy` gives
+/// one, and in the gateway's own words.
+#[test]
+fn a_used_up_plan_is_a_usage_limit_with_its_end() {
+    const LIMIT: &str = "the usage limit of the gateway's Antigravity login is reached";
+    let gateway = agy_gateway(plain(), &[]);
+    let ask = |path: &str, text: &str, stream: bool| {
+        let mut body = json!({"model": AGY_MODEL, "max_tokens": 1024, "stream": stream, "messages": [user(text)]});
+        if path == "/v1/responses" {
+            body = json!({"model": AGY_MODEL, "stream": stream, "input": text});
+        }
+        let r = gateway.request("POST", path, None, Some(&body.to_string()));
+        for raw in ["third-party", "Switch to Gemini", "4h29m17s", "Individual quota", "a while"] {
+            assert!(!r.body.contains(raw), "{path}: {}", r.body);
+        }
+        r
+    };
+    for (path, kind) in
+        [("/v1/chat/completions", "requests"), ("/v1/responses", "requests"), ("/v1/messages", "rate_limit_error")]
+    {
+        let from = std::time::SystemTime::now() + std::time::Duration::from_secs(4 * 3600 + 29 * 60 + 16);
+        let r = ask(path, "used up please", false);
+        assert_eq!(r.status, 429, "{path}: {}", r.body);
+        let head = r.head.to_ascii_lowercase();
+        assert!(head.contains("x-should-retry: false") && !head.contains("retry-after"), "{}", r.head);
+        let error = r.json()["error"].clone();
+        assert_eq!(error["type"], kind);
+        if path != "/v1/messages" {
+            assert_eq!(error["code"], "rate_limit_exceeded");
+        }
+        let resets = error["message"].as_str().unwrap().strip_prefix(LIMIT).unwrap().strip_prefix("; it resets at ");
+        // Both are `YYYY-MM-DDTHH:MM:SSZ`, so their order is that of the times.
+        let utc = |t: std::time::SystemTime| {
+            model_gateway::log::utc(t.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs())
+        };
+        let (earliest, latest) = (utc(from), utc(from + std::time::Duration::from_secs(120)));
+        assert!((earliest.as_str()..=latest.as_str()).contains(&resets.unwrap()), "{error}");
+
+        let streamed = ask(path, "no time please", true);
+        assert_eq!(streamed.status, 200);
+        assert!(streamed.body.contains("\"Part\"") && streamed.body.contains("\"ly. \""), "{}", streamed.body);
+        assert!(streamed.body.contains(&format!("{LIMIT}; try again later")), "{path}: {}", streamed.body);
+        let word = if path == "/v1/messages" { "rate_limit_error" } else { "rate_limit_exceeded" };
+        assert!(streamed.body.contains(word), "{}", streamed.body);
+    }
     gateway.assert_no_cli_left();
 }
 

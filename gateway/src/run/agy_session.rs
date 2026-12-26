@@ -358,7 +358,7 @@ impl Actor {
     pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
         let retry = self.agy_retry.take().ok_or(End::CliGone)?;
         let Some(input) = retry.input else {
-            self.emit(Event::Error(agy::INPUT_TOO_LONG)).await;
+            self.emit(Event::Error(agy::INPUT_TOO_LONG.into())).await;
             return Err(End::CliFailed);
         };
         let Process::Pipe { child, pid, .. } = &mut self.process else { return Err(End::Internal) };
@@ -419,7 +419,7 @@ impl Actor {
         self.agy = Some(agy::Translator::default());
         self.agy_id = None;
         let Some(input) = words.replay else {
-            self.emit(Event::Error(agy::INPUT_TOO_LONG)).await;
+            self.emit(Event::Error(agy::INPUT_TOO_LONG.into())).await;
             return Err(End::CliFailed);
         };
         self.spawn_agy(args, input)

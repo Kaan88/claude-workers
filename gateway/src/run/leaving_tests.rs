@@ -676,7 +676,7 @@ async fn the_client_of_a_run_whose_code_fails_gets_an_error() {
     let (sink, mut events) = mpsc::channel(16);
     let run = tokio::spawn(launch_by(&state, &with_lookup(), sink, run_by(script)).await.run());
     cli.say.send(Say::Panic).unwrap();
-    assert!(matches!(soon(events.recv()).await, Some(Event::Error(INTERNAL))));
+    assert!(matches!(soon(events.recv()).await, Some(Event::Error(message)) if message == INTERNAL));
     // It may ask again at once: the request waits for this run's room.
     assert_eq!((state.registry.at_work(KEY_ID), places(&state)), (0, 1));
     cli.may_go.send_replace(true);

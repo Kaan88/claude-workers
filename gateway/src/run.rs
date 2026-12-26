@@ -16,6 +16,7 @@
 //! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
 //! gateway shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::process::Stdio;
@@ -63,8 +64,8 @@ pub enum Event {
     Images(Vec<Image>),
     ImageReport(ImageReport),
     Done(Tokens, Finish),
-    /// A fixed sentence of the gateway's; never the CLI's own text.
-    Error(&'static str),
+    /// A sentence of the gateway's own; never the CLI's text.
+    Error(Cow<'static, str>),
 }
 
 /// The tokens of a response on their way to it. Who takes them counts them; when the event is
@@ -233,6 +234,15 @@ pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longe
 /// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
 pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
 const CODEX_LIMIT: &str = "the gateway's Codex login has reached its usage limit";
+/// How the same begins for Antigravity, whose CLI says when the limit ends (see [`agy_limit`]).
+const AGY_LIMIT: &str = "the usage limit of the gateway's Antigravity login is reached";
+
+fn agy_limit(resets: Option<Duration>) -> String {
+    match resets {
+        Some(wait) => format!("{AGY_LIMIT}; it resets at {}", log::utc(crate::keys::now() + wait.as_secs())),
+        None => format!("{AGY_LIMIT}; try again later"),
+    }
+}
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the gateway, not a limit the answer ran into.
@@ -308,6 +318,7 @@ pub fn failure(message: &str) -> Failure {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
         UPSTREAM_LIMIT | CODEX_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
+        _ if message.starts_with(AGY_LIMIT) => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
         _ => of(502, "api_error", "server_error", "server_error", None),
     }
@@ -2372,7 +2383,7 @@ impl Actor {
                 self.pending_done = None;
                 self.seat.leave();
                 if let Some(sink) = &self.sink {
-                    let _ = sink.try_send(Event::Error(INTERNAL));
+                    let _ = sink.try_send(Event::Error(INTERNAL.into()));
                 }
                 End::Internal
             }
@@ -2391,7 +2402,7 @@ impl Actor {
                         }
                     }
                     Line::TooLong => {
-                        self.emit(Event::Error(INTERNAL)).await;
+                        self.emit(Event::Error(INTERNAL.into())).await;
                         return End::LineTooLong;
                     }
                     Line::End => {
@@ -2458,7 +2469,7 @@ impl Actor {
         if !self.handle.long_results.as_ref().is_some_and(|long| long.is_spent()) {
             return None;
         }
-        self.emit(Event::Error(TOO_MANY_READS)).await;
+        self.emit(Event::Error(TOO_MANY_READS.into())).await;
         Some(End::Limit)
     }
 
@@ -2739,6 +2750,7 @@ impl Actor {
                     }
                     // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
                     let too_long = text.as_deref().is_some_and(stream::too_long);
+                    let used_up = text.as_deref().filter(|_| self.agy.is_some()).and_then(agy::usage_limit);
                     let message = match self.no_answer {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
                         Some(stream::Refused::RateLimit) if self.codex.is_some() => CODEX_LIMIT,
@@ -2747,6 +2759,7 @@ impl Actor {
                         None if too_long => PROMPT_TOO_LONG,
                         _ => self.backend().error(),
                     };
+                    let message = used_up.map_or(Cow::Borrowed(message), |resets| agy_limit(resets).into());
                     self.emit(Event::Error(message)).await;
                     return Some(End::CliFailed);
                 }
@@ -2968,13 +2981,13 @@ impl Actor {
             return Some(End::ClientGone);
         }
         if calls.len() > self.limits.max_calls {
-            self.emit(Event::Error(TOO_MANY_CALLS)).await;
+            self.emit(Event::Error(TOO_MANY_CALLS.into())).await;
             return Some(End::Limit);
         }
         // A call the gateway could not read is not handed on with arguments of the gateway's own
         // making (an empty object would be a valid call the model never made): the answer ends.
         if calls.iter().any(|c| c.arguments.is_none()) {
-            self.emit(Event::Error(BAD_CALL)).await;
+            self.emit(Event::Error(BAD_CALL.into())).await;
             return Some(End::Limit);
         }
         if let Some(end) = self.next_round().await {
@@ -3012,7 +3025,7 @@ impl Actor {
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
             let Ok(gateway_id) = call_id(self.handle.meta.protocol) else {
-                self.emit(Event::Error(INTERNAL)).await;
+                self.emit(Event::Error(INTERNAL.into())).await;
                 return Some(End::Internal);
             };
             let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
@@ -3132,7 +3145,7 @@ impl Actor {
         if self.rounds <= self.limits.max_rounds {
             return None;
         }
-        self.emit(Event::Error(TOO_MANY_ROUNDS)).await;
+        self.emit(Event::Error(TOO_MANY_ROUNDS.into())).await;
         Some(End::Limit)
     }
 
@@ -3206,7 +3219,7 @@ impl Actor {
     /// would go on without the words.
     async fn words_not_taken(&mut self) -> End {
         log::line(format_args!("a run did not take the user's message; its answer fails"));
-        self.emit(Event::Error(self.backend().error())).await;
+        self.emit(Event::Error(self.backend().error().into())).await;
         End::CliFailed
     }
 
@@ -3324,9 +3337,9 @@ impl Actor {
         };
         if let (Some(message), Some(sink)) = (message, &self.sink) {
             if self.image_work.is_some() {
-                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message))).await;
+                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
             } else {
-                let _ = sink.try_send(Event::Error(message));
+                let _ = sink.try_send(Event::Error(message.into()));
             }
         }
         if self.pending_done.is_none() {

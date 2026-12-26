@@ -56,6 +56,35 @@ pub const ALWAYS_DENIED: [&str; 7] = [
     "download_url(*)",
 ];
 
+/// Whether the `error` of an `agy` result says that the plan's usage limit is reached, and then how
+/// long it says that lasts. Recorded on 17 December 2026: `5-hour third-party usage limit
+/// reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h29m17s.` The first
+/// sentence decides; the two about a quota are the others `agy` itself takes for a used-up plan.
+/// Its limits of a moment ("No capacity available") are worded differently and are none.
+pub fn usage_limit(error: &str) -> Option<Option<Duration>> {
+    let error = error.trim();
+    let (limit, rest) = error.split_once('.').unwrap_or((error, ""));
+    let limit = limit.to_ascii_lowercase();
+    let reached = limit.len() <= 80 && limit.ends_with("usage limit reached")
+        || ["individual quota reached", "third-party quota reached"].contains(&limit.as_str());
+    reached.then(|| rest.split_once("Resets in ").and_then(|(_, time)| hours_minutes_seconds(time)))
+}
+
+/// The time at the start of `text`, as Go writes it: `4h29m17s`, `12m0s`, `9s`.
+fn hours_minutes_seconds(text: &str) -> Option<Duration> {
+    let end = text.find(|c: char| !c.is_ascii_digit() && !"hms".contains(c)).unwrap_or(text.len());
+    let mut rest = &text[..end];
+    let mut seconds = 0u64;
+    for (unit, worth) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((number, after)) = rest.split_once(unit) {
+            seconds = seconds.checked_add(number.parse::<u64>().ok()?.checked_mul(worth)?)?;
+            rest = after;
+        }
+    }
+    // A plan's longest limit is a week's: anything far beyond is no time to tell anyone.
+    (rest.is_empty() && (1..=31 * 86_400).contains(&seconds)).then(|| Duration::from_secs(seconds))
+}
+
 /// Resolves `(model, effort)` for `agy --model` and `--effort`.
 ///
 /// `agy` accepts a bare model family with `--effort` (e.g. `gemini-4-neon` + `medium`), and also
@@ -1021,5 +1050,29 @@ mod tests {
         let mut t = Translator::default();
         let events = t.line(r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad model"}}"#);
         assert_eq!(events, [CliEvent::Result { is_error: true, text: Some("bad model".into()) }]);
+    }
+
+    #[test]
+    fn a_used_up_plan_is_told_from_other_errors() {
+        let hms = |h: u64, m: u64, s: u64| Some(Some(Duration::from_secs(h * 3600 + m * 60 + s)));
+        let recorded = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to \
+                        reset. Resets in 4h29m17s.";
+        assert_eq!(usage_limit(recorded), hms(4, 29, 17));
+        assert_eq!(usage_limit("5-hour usage limit reached. Resets in 12m0s."), hms(0, 12, 0));
+        assert_eq!(usage_limit("Individual quota reached. Resets in 100h0m9s."), hms(100, 0, 9));
+        assert_eq!(usage_limit("third-party quota reached"), Some(None));
+        for no_time in ["soon.", "3d4h.", "4h29.", "h.", "9999999h.", "0s.", "99999999999999999999h."] {
+            assert_eq!(usage_limit(&format!("Individual quota reached. Resets in {no_time}")), Some(None), "{no_time}");
+        }
+        for other in [
+            "",
+            "bad model",
+            "No capacity available for model claude-opus-5-5-medium on the server",
+            "the tool said: Usage limit reached for today",
+            "disk quota reached",
+            "Could not read notes.md. 5-hour usage limit reached.",
+        ] {
+            assert_eq!(usage_limit(other), None, "{other}");
+        }
     }
 }
