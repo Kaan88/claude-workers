@@ -93,15 +93,56 @@ pub fn locked_catalog(raw: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&catalog).ok()
 }
 
+/// The faster tiers a model can be offered in: the ending of its name and Codex's tier id
+/// (`service_tiers` in the catalog; seen with codex-cli 0.179.0).
+pub const TIERS: [(&str, &str); 2] = [("fast", "priority"), ("ultrafast", "ultrafast")];
+
+/// Offers the faster versions of a Codex model beside it, under names of their own: they use more
+/// of the plan, so a key limited to certain models gets them only when it names them.
+pub(crate) fn offer_tiers(cfg: &mut crate::config::Config, model: &str, reserved: impl Fn(&str) -> bool) {
+    if !cfg.is_codex(model) || cfg.codex_tiers.contains_key(model) {
+        return;
+    }
+    let Some(limits) = cfg.model_limits.get(model).copied() else { return };
+    let upstream = cfg.upstream_models.get(model).map_or(model, String::as_str).to_owned();
+    let mut before = model.to_owned();
+    for (i, (ending, tier)) in TIERS.iter().enumerate() {
+        let name = format!("{model}-{ending}");
+        if limits.tiers & (1 << i) == 0 || !valid_model_name(&name) || cfg.models.contains(&name) || reserved(&name) {
+            continue;
+        }
+        let limits = crate::openai::ModelLimits { tiers: 0, ..limits };
+        crate::discovery::insert(cfg, "Codex", &name, limits);
+        // Model lists show them right after the model they belong to.
+        for list in [&mut cfg.models, &mut cfg.codex_models] {
+            list.retain(|m| *m != name);
+            let at = list.iter().position(|m| *m == before).map_or(list.len(), |i| i + 1);
+            list.insert(at, name.clone());
+        }
+        before.clone_from(&name);
+        cfg.upstream_models.insert(name.clone(), upstream.clone());
+        cfg.codex_tiers.insert(name, tier);
+    }
+}
+
 pub(crate) async fn load_limits(cfg: &mut crate::config::Config, env: &[(OsString, OsString)]) {
     let Some(path) = &cfg.codex else { return };
     let Ok(id) = crate::secret::random_hex(16) else { return };
     let Ok(dir) = crate::cli::RunDir::create(&id) else { return };
     let Ok(raw) = crate::run::codex_catalog(path, env, &dir.work).await else { return };
     let Ok(v) = serde_json::from_slice::<Value>(&raw) else { return };
-    for entry in v["models"].as_array().into_iter().flatten() {
+    let Some(entries) = v["models"].as_array() else { return };
+    let slugs: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry["visibility"] != "hide")
+        .filter_map(|entry| entry["slug"].as_str())
+        .collect();
+    for entry in entries {
         let Some(model) = entry["slug"].as_str().filter(|m| cfg.is_codex(m)) else { continue };
         cfg.model_limits.insert(model.to_owned(), catalog_limits(entry));
+    }
+    for model in cfg.codex_models.clone() {
+        offer_tiers(cfg, &model, |name| slugs.contains(name));
     }
 }
 
@@ -113,7 +154,10 @@ pub(crate) fn catalog_limits(entry: &Value) -> crate::openai::ModelLimits {
             Some(percent) => percent.as_u64().filter(|p| (1..=100).contains(p)).map(|p| n * p / 100).filter(|n| *n > 0),
         }
     });
+    let offered = |id: &str| entry["service_tiers"].as_array().is_some_and(|all| all.iter().any(|t| t["id"] == id));
+    let tiers = TIERS.iter().enumerate().filter(|(_, (_, id))| offered(id)).fold(0, |bits, (i, _)| bits | 1 << i);
     ModelLimits {
+        tiers,
         context,
         output: ModelLimits::reported(entry, &["max_output_tokens"]),
         effort: crate::effort::Profile::codex(entry),
@@ -136,6 +180,8 @@ pub struct Session<'a> {
     /// `codex app-server` in the place of `codex exec`: it takes the user's words in the middle
     /// of a turn.
     pub app_server: bool,
+    /// The service tier to ask for. None: Codex's default.
+    pub tier: Option<&'a str>,
 }
 
 /// A string as a TOML basic string: the value of a `-c key=value` is read as TOML, and a
@@ -213,6 +259,9 @@ pub fn arguments(
     }
     if let Some(level) = effort.filter(|e| EFFORTS.contains(e)) {
         set(&mut args, "model_reasoning_effort", &toml_string(level));
+    }
+    if let Some(tier) = session.tier {
+        set(&mut args, "service_tier", &toml_string(tier));
     }
     if let Some(path) = system {
         // It takes the place of Codex's own base instructions (seen with 0.170.0).
@@ -861,7 +910,7 @@ mod tests {
         let run = |app_server, home: Option<&Path>| {
             let endpoint = Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815) };
             arguments(
-                Session { work: Path::new("w"), private_home: home, app_server },
+                Session { work: Path::new("w"), private_home: home, app_server, tier: None },
                 "gpt-6.2-sol",
                 Some("high"),
                 Path::new("c.json"),
@@ -959,7 +1008,7 @@ mod tests {
         let images = [PathBuf::from("/tmp/x/cfg/image-1.png"), PathBuf::from("/tmp/x/cfg/image-2.jpeg")];
         let args = strings(
             arguments(
-                Session { work: Path::new("/tmp/x/work"), private_home: None, app_server: false },
+                Session { work: Path::new("/tmp/x/work"), private_home: None, app_server: false, tier: None },
                 "gpt-6.2-sol",
                 Some("high"),
                 Path::new("/tmp/x/cfg/models.json"),
@@ -1047,7 +1096,7 @@ mod tests {
         // an effort or a model that is not what it should be never reaches the command line.
         let plain = strings(
             arguments(
-                Session { work: Path::new("w"), private_home: None, app_server: false },
+                Session { work: Path::new("w"), private_home: None, app_server: false, tier: None },
                 "--oss",
                 Some("--bogus"),
                 Path::new("c.json"),
@@ -1071,7 +1120,7 @@ mod tests {
         let windows = Path::new("C:\\Temp\\model-gateway-0f\\cfg\\system-prompt.txt");
         let args = strings(
             arguments(
-                Session { work: Path::new("w"), private_home: None, app_server: false },
+                Session { work: Path::new("w"), private_home: None, app_server: false, tier: None },
                 "m",
                 None,
                 Path::new("c.json"),

@@ -51,8 +51,6 @@ pub enum Refusal {
     CodexStart,
     /// The same for the Antigravity CLI (`agy`).
     AgyStart,
-    /// Image input is not supported by `agy --input-format stream-json`.
-    AgyImages,
     Internal,
     NotFound,
     MethodNotAllowed,
@@ -193,7 +191,6 @@ impl Refusal {
             Refusal::CliStart => "the Claude CLI could not be started",
             Refusal::CodexStart => "the Codex CLI could not be started",
             Refusal::AgyStart => "the Antigravity CLI could not be started",
-            Refusal::AgyImages => "image input is not supported for Antigravity models",
             Refusal::Internal => "the gateway failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
@@ -266,12 +263,9 @@ impl Refusal {
             Refusal::BadImage | Refusal::ImageType => "invalid_image",
             Refusal::ImageTooLarge => "image_too_large",
             Refusal::TooManyImages => "too_many_images",
-            Refusal::Audio
-            | Refusal::AudioOut
-            | Refusal::File
-            | Refusal::ImageNotHere
-            | Refusal::AgyImages
-            | Refusal::Logprobs => "unsupported_content",
+            Refusal::Audio | Refusal::AudioOut | Refusal::File | Refusal::ImageNotHere | Refusal::Logprobs => {
+                "unsupported_content"
+            }
             Refusal::OneAnswer
             | Refusal::ToolType
             | Refusal::OnePrompt
@@ -302,7 +296,6 @@ impl Refusal {
             | Refusal::ImageTooLarge
             | Refusal::TooManyImages
             | Refusal::ImageNotHere
-            | Refusal::AgyImages
             | Refusal::Audio
             | Refusal::File => Some("messages"),
             Refusal::BadEffort => Some("reasoning_effort"),
@@ -501,6 +494,15 @@ impl Content {
     /// The text, images left out (the whole prompt when there are none).
     pub fn text(&self) -> String {
         self.plain().0.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
+    }
+
+    /// The text with a marker in the place of each image (see `Image::marker`).
+    pub(crate) fn marked_text(&self, viewer: &str) -> String {
+        let part = |p: &Part| match p {
+            Part::Text(t) | Part::Words(t) => t.clone(),
+            Part::Image(i) => i.marker(viewer),
+        };
+        self.plain().0.iter().map(part).collect()
     }
 
     /// The content blocks of the CLI's stream-json input (Anthropic's form).
@@ -754,7 +756,7 @@ impl ChatRequest {
     }
 
     /// All tools of the client, the ones left out for a named one too.
-    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> {
+    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> + Clone {
         self.tools.iter().chain(&self.others)
     }
 
@@ -970,7 +972,7 @@ pub(crate) struct Answered {
 
 /// What a conversation goes on with whose process was ended while it waited for calls: each
 /// call and its result as data, then the user's words.
-pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str) -> String {
+pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
     for Answered { name, arguments, reply } in results {
         let name = attr(name);
@@ -987,7 +989,7 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
     );
     out.push_text("The user now says:\n");
     out.append(words);
-    out.text()
+    out.marked_text(viewer)
 }
 
 /// Whether a text is nothing but `<system-reminder>...</system-reminder>` blocks (at least one).
@@ -2055,6 +2057,10 @@ fn model_json(id: &str, routing: Option<Catalog<'_>>) -> Value {
     entry["default_effort"] = json!(profile.default);
     entry["efforts"] = json!(profile.levels());
     entry["thinking"] = json!(profile.thinking);
+    if let Some(tier) = routing.and_then(|c| c.codex_tiers.get(id)) {
+        entry["service_tier"] = json!(tier);
+        entry["base_model"] = json!(routing.and_then(|c| c.upstream_models.get(id)));
+    }
     if let Some(limits) = routing.and_then(|c| c.model_limits.get(id)) {
         if let Some(n) = limits.context {
             entry["context_window"] = json!(n);
@@ -2071,6 +2077,8 @@ pub struct ModelLimits {
     pub(crate) effort: crate::effort::Profile,
     pub context: Option<u64>,
     pub output: Option<u64>,
+    /// The faster tiers Codex offers for the model: a bit for each of `codex::TIERS`.
+    pub(crate) tiers: u8,
 }
 
 impl ModelLimits {
