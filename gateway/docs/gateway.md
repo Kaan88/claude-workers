@@ -868,8 +868,22 @@ the next free number).
   times". These reads do not count against `--max-rounds`.
 - A replay puts the whole history into one message, long results included, so it needs a history
   within `max_input_bytes`. A session with more can only go on in its kept conversation.
-- Antigravity takes no images. A tool result with one is refused (400), and the run that waits for
-  it ends.
+- Antigravity's input takes no images. In a tool result it shows the model only pictures up to
+  about 10 KB each (measured with AGY 1.6.4). One picture in a short Messages API tool result goes
+  with the result. Other pictures, including those in user messages, have markers the model can
+  follow with `gateway_view_picture`. If the client uses that name, the gateway adds the next
+  free suffix starting with `_2`. The gateway handles these calls internally.
+- Small pictures go through whole. For larger pictures the model first gets a single overview.
+  To read small print it can ask the same viewer for a `region` of the original: `top-left`,
+  `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`.
+  These overlap so text on an edge can appear in more than one region. Each zoom takes up to
+  four pieces. An explicit `full` view takes up to 16. Views may be scaled down; for GIF and
+  WebP the gateway uses the first frame.
+- The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
+  Resumed conversations use the pictures in the request history. An unavailable or unrenderable
+  picture returns a tool error. Picture calls have their own read allowance, and reaching it
+  leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
+  tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -1510,6 +1524,14 @@ Codex or Antigravity) and `capabilities.image_input.supported`. Use these
 fields to label routes and check image input before sending. Antigravity's
 stream input is text-only, including for Claude IDs served by Antigravity.
 
+**Faster GPT versions.** Where Codex's catalog lists a faster service tier for a model, the gateway
+offers it under a name of its own: `gpt-6-luna-fast` (tier `priority`) and, for some models,
+`gpt-6.2-sol-ultrafast`. Such an entry has `base_model` and `service_tier`. They use more of the
+Codex plan, so a key limited to certain models gets them only when its list names them.
+Existing routes and native Codex catalog IDs keep their names. Explicitly naming a faster version
+on the Images API selects that tier. Omitting the model uses the configured image model or the
+first Codex model.
+
 Back up `approved-models.json` before approving qualified routes. A Gateway
 at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
 file if rolling back to that version.
@@ -1686,8 +1708,7 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   (falling back to `result.response` if none were emitted), and Windows PowerShell startup warnings
   on stdout are ignored. Usage comes from `result.usage` (`input_tokens` excludes
   `cache_read_tokens`, `output_tokens` includes `thinking_tokens`). `agy` does not support image
-  blocks in `--input-format stream-json`, so requests containing images for `agy` models are
-  refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
+  blocks in `--input-format stream-json`, so its model gets pictures through MCP (see above). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
   error text is never passed on.
 - **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.

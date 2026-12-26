@@ -2976,7 +2976,7 @@ fn effort_uses_the_routed_provider_and_only_logs_validated_mapping_fields() {
     assert_eq!(get("gemini-4-neon-high")["default_effort"], "high");
     assert_eq!(get("claude-opus-5-5")["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(get("claude-opus-5-5")["gateway_provider"], "Antigravity");
-    assert_eq!(get("claude-opus-5-5")["capabilities"]["image_input"]["supported"], false);
+    assert_eq!(get("claude-opus-5-5")["capabilities"]["image_input"]["supported"], true);
     for id in ["gpt-6.2-sol", "claude-opus-5-6"] {
         let r = gateway.chat(None, &json!({"model":id,"reasoning_effort":"none","messages":[user("Say hello")]}));
         assert_eq!(r.status, 400);

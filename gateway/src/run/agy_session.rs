@@ -248,13 +248,14 @@ pub(crate) async fn reserve(
     meta: &RunMeta,
 ) -> Result<Option<Reserved>, StartError> {
     let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
+    let viewer = agy::viewer_name(req.all_tools());
     // Any nonce of the length `start` uses.
-    if !over(req.prompt(&"0".repeat(16)).1.text()) {
+    if !over(req.prompt(&"0".repeat(16)).1.marked_text(&viewer)) {
         return Ok(None);
     }
     let too_long = StartError::AgyInputTooLong;
     let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
-    if over(user.clone().not_a_command().text()) {
+    if over(user.clone().not_a_command().marked_text(&viewer)) {
         return Err(too_long);
     }
     let (id, key) = session.zip(key).ok_or(too_long)?;
@@ -277,14 +278,17 @@ pub(crate) fn words_fit(handle: &RunHandle, results: &[ToolOut], words: &openai:
     let calls = handle.parked().as_ref().map(|parked| parked.calls.clone()).unwrap_or_default();
     // What does not belong to these calls is refused by `continuation`.
     let Some(replies) = map_results(&calls, results) else { return true };
+    let long = handle.long_results.as_ref();
     let told = |(_, mut reply): (String, ToolReply)| {
-        if let Some(long) = &handle.long_results {
+        if let Some(long) = long {
+            long.append_picture_markers(&mut reply.text, &reply.images);
             reply.text = long.preview(reply.text, reply.is_error, reply.notes);
         }
         openai::Answered { name: "n".repeat(64), arguments: "a".repeat(ARGUMENTS_TOLD + 3), reply }
     };
     let told: Vec<_> = replies.into_iter().map(told).collect();
-    openai::results_then_words(&told, words, &"0".repeat(16)).len() <= agy::MAX_INPUT_BYTES
+    let viewer = long.map_or(agy::VIEWER, |long| &long.view);
+    openai::results_then_words(&told, words, &"0".repeat(16), viewer).len() <= agy::MAX_INPUT_BYTES
 }
 
 /// The kept conversation this request goes on in. One it does not match stays where it is: it is
@@ -398,6 +402,7 @@ impl Actor {
         let mut done = Vec::with_capacity(results.len());
         for (call, mut reply) in results {
             if let Some(long) = &self.handle.long_results {
+                long.mark_pictures(&mut reply);
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
             done.push(openai::Answered {
@@ -406,8 +411,12 @@ impl Actor {
                 reply,
             });
         }
+        if let Some(long) = &self.handle.long_results {
+            long.add_pictures(words.said.image_list());
+        }
         let nonce = random_hex(8).map_err(|_| End::Internal)?;
-        let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce));
+        let viewer = self.handle.long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
+        let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce, viewer));
         let mut args = self.agy_args.clone();
         if let (Some(id), Some(input)) = (id, input) {
             self.agy_retry = Some(Retry { args: args.clone(), input: words.replay });

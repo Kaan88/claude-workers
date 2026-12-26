@@ -528,6 +528,13 @@ fn catalog(home: &Path) -> ExitCode {
         return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
     }
     let text = std::fs::read_to_string(home.join("catalog.json")).unwrap_or_else(|_| {
+        if let Some(catalog) = std::fs::read_to_string(home.join("script.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|script| script.get("codex_catalog").cloned())
+        {
+            return catalog.to_string();
+        }
         json!({"models": [
             {"slug": "gpt-6.2-sol", "context_window": 500000, "effective_context_window_percent":95, "multi_agent_version": "v2",
                 "default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"medium"}],

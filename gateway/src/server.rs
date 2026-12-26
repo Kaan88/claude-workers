@@ -1032,14 +1032,14 @@ async fn answer(
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
         let parsing = request.clone();
-        let config_state = state.clone();
+        let parse_routing = routing.clone();
         let parse_limits = limits.clone();
         let (chat, reply) = image_work::blocking(move || {
             let _reservation = parsing;
             let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
             // Keep the body and its read permits in the worker if the client disconnects.
             let body = body;
-            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.routing())
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &parse_routing)
         })
         .await??;
         image_reply = Some((reply, request));
@@ -1120,22 +1120,6 @@ async fn answer(
             }
         }
     }
-    if !backend.supports_image_input()
-        && (shape.images > 0
-            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
-    {
-        // The run that waits for these results can never get them.
-        let mut results = chat.trailing_results();
-        if results.is_empty() {
-            use openai::AfterResults::{Reminders, UserTurn, Words};
-            if let Some(Reminders(with) | UserTurn(with) | Words(with, _)) = chat.after_results() {
-                results = with;
-            }
-        }
-        results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
-        run::abandon(&state.registry, &results, key.as_ref());
-        return Err(Refusal::AgyImages);
-    }
     // Reserve before possibly abandoning a waiting turn. A competing request
     // must not start another run in the gap between eviction and replacement.
     let reservation = match (session, key.as_ref()) {
@@ -1210,8 +1194,10 @@ async fn answer(
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
             let words = words.map(|said| {
-                let nonce = random_hex(8).ok().filter(|_| backend == run::Backend::Agy);
-                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.text());
+                let whole = handle.long_results.as_ref().and_then(|long| {
+                    let nonce = random_hex(8).ok()?;
+                    Some(chat.prompt(&nonce).1.marked_text(&long.view))
+                });
                 run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
             });
             if !run::resume(&handle, results, words, &chat, payer(), sink).await {

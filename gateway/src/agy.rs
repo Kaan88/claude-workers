@@ -28,13 +28,14 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::valid_model_name;
+use crate::image::Image;
 use crate::openai::{self, AfterResults, Message, ToolDef};
 use crate::secret::Secret;
 use crate::stream::{CliEvent, Usage};
@@ -200,6 +201,27 @@ pub fn user_message_line(text: &str) -> Option<String> {
     (text.len() <= MAX_INPUT_BYTES).then(|| format!("{}\n", json!({"event": "user", "message": {"content": text}})))
 }
 
+/// The gateway's own tool that shows the model a picture: AGY's stream-json input takes only text
+/// (seen with AGY 1.6.4), its MCP results take small pictures.
+pub const VIEWER: &str = "gateway_view_picture";
+
+fn own_tool<'a>(base: &str, tools: impl Iterator<Item = &'a ToolDef> + Clone) -> String {
+    let mut name = base.to_owned();
+    let mut number = 1;
+    while tools.clone().any(|tool| openai::cli_tool_name(&tool.name) == name) {
+        number += 1;
+        name = format!("{base}_{number}");
+    }
+    name
+}
+
+pub(crate) fn viewer_name<'a>(tools: impl Iterator<Item = &'a ToolDef> + Clone) -> String {
+    own_tool(VIEWER, tools)
+}
+
+/// The longest text a picture's pieces go beside. AGY counts all text of a result together.
+const MAX_BESIDE_PICTURE: usize = 8_000;
+
 /// The longest tool result AGY gives the model whole, in UTF-8 bytes of all its text blocks
 /// together (measured with AGY 1.6.3, which has no setting for it). Of a longer one the model
 /// gets the two ends and the name of a file on this machine.
@@ -232,11 +254,20 @@ pub const NO_PART: &str =
 pub(crate) struct LongResults {
     /// The tool's name toward the CLI, unlike any of the client's.
     pub tool: String,
+    pub view: String,
     /// The most text kept, in bytes. The oldest result goes first.
     most: usize,
     kept: Mutex<Kept>,
+    /// The pictures the model may look at.
+    pictures: Mutex<Pictures>,
     /// The model has used up its reads: the run ends, whatever the model does next.
     spent: AtomicBool,
+}
+
+struct Pictures {
+    entries: VecDeque<(String, Arc<Image>)>,
+    bytes: usize,
+    reads: usize,
 }
 
 struct Kept {
@@ -259,23 +290,97 @@ fn is_long(text: &str, is_error: bool) -> bool {
 
 impl LongResults {
     pub fn new(tools: &[ToolDef], most: usize) -> Self {
-        let mut tool = "read_result_part".to_owned();
-        let mut number = 1;
-        while openai::tool_by_cli_name(tools, &tool).is_some() {
-            number += 1;
-            tool = format!("read_result_part_{number}");
-        }
+        let tool = own_tool("read_result_part", tools.iter());
+        let view = viewer_name(tools.iter());
         let kept = Mutex::new(Kept { results: VecDeque::new(), reads: SPARE_READS });
-        Self { tool, most, kept, spent: AtomicBool::new(false) }
+        let pictures = Mutex::new(Pictures { entries: VecDeque::new(), bytes: 0, reads: SPARE_READS });
+        Self { tool, view, most, kept, pictures, spent: AtomicBool::new(false) }
     }
 
     pub fn is_spent(&self) -> bool {
         self.spent.load(Ordering::SeqCst)
     }
 
-    /// Whether there is a result the model may read parts of.
+    /// Pictures the model is told of by their markers.
+    pub fn add_pictures(&self, images: impl IntoIterator<Item = Image>) {
+        for image in images {
+            let bytes = image.data.len();
+            if bytes > self.most {
+                continue;
+            }
+            let id = image.id();
+            let mut pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+            if pictures.entries.iter().any(|(old, _)| old == &id) {
+                continue;
+            }
+            while pictures.bytes > self.most - bytes {
+                let Some((_, old)) = pictures.entries.pop_front() else { break };
+                pictures.bytes -= old.data.len();
+            }
+            pictures.bytes += bytes;
+            pictures.reads += 1;
+            pictures.entries.push_back((id, Arc::new(image)));
+        }
+    }
+
+    /// Picture reads have their own allowance. Running out leaves the model able to answer.
+    pub fn picture(&self, arguments: &Value) -> Result<Arc<Image>, &'static str> {
+        let mut pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(left) = pictures.reads.checked_sub(1) else {
+            return Err("the picture read limit was reached. Tell the user if a picture could not be viewed");
+        };
+        pictures.reads = left;
+        let id = arguments["picture"].as_str().unwrap_or_default().trim();
+        pictures.entries.iter().find(|(known, _)| known == id).map(|(_, image)| image.clone()).ok_or(
+            "this picture is unknown or no longer available. Check the exact ID in the marker and tell the user if it cannot be viewed",
+        )
+    }
+
+    pub fn viewer(&self) -> Value {
+        json!({
+            "name": self.view,
+            "description": "Shows you a picture of this conversation. Where the text says [picture ID: ...] there is \
+                a picture you have not seen: call this with the ID before you say anything about it. It runs in \
+                the gateway and changes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "picture": {"type": "string", "description": "The ID of the picture."},
+                    "region": {
+                        "type": "string",
+                        "description": "Omit for overview. Zoom in to verify small text; full is expensive.",
+                        "enum": (["overview", "full"].into_iter().chain(crate::image_output::REGIONS).collect::<Vec<_>>())
+                    }
+                },
+                "required": ["picture"],
+            },
+        })
+    }
+
+    /// Takes the pictures out of a result that goes to the model as text, and puts markers there.
+    pub fn mark_pictures(&self, reply: &mut crate::run::ToolReply) {
+        self.append_picture_markers(&mut reply.text, &reply.images);
+        self.add_pictures(std::mem::take(&mut reply.images));
+    }
+
+    pub fn append_picture_markers(&self, text: &mut String, images: &[Image]) {
+        for image in images {
+            text.push('\n');
+            text.push_str(&image.marker(&self.view));
+        }
+    }
+
+    /// The same unless its one picture can go beside its text.
+    pub fn mark_most_pictures(&self, reply: &mut crate::run::ToolReply) {
+        if pictures_need_markers(&reply.text, &reply.images) {
+            self.mark_pictures(reply);
+        }
+    }
+
+    /// Whether there is a result the model may read parts of, or a picture it may look at.
     pub fn any(&self) -> bool {
-        !self.kept.lock().unwrap_or_else(PoisonError::into_inner).results.is_empty()
+        !self.pictures.lock().unwrap_or_else(PoisonError::into_inner).entries.is_empty()
+            || !self.kept.lock().unwrap_or_else(PoisonError::into_inner).results.is_empty()
     }
 
     pub fn definition(&self) -> Value {
@@ -296,17 +401,31 @@ impl LongResults {
 
     /// What the system prompt says of the tool. `asked`: the client wants a tool called; `json`: it
     /// wants a JSON answer.
-    pub fn note(&self, asked: bool, json: bool) -> String {
-        let mut note = format!(
-            "The tool {} is the gateway's own: it runs in the gateway, not on the client's machine, and only \
-             reads further parts of a long tool result.",
-            self.tool
-        );
+    pub fn note(&self, client_tools: bool, asked: bool, json: bool) -> String {
+        let mut note = String::new();
+        if client_tools {
+            note = format!(
+                "The tool {} is the gateway's own: it runs in the gateway, not on the client's machine, and only \
+                 reads further parts of a long tool result.",
+                self.tool
+            );
+            if asked {
+                note.push_str(" Calling it is not the tool call you are asked for.");
+            }
+            if json {
+                note.push_str(" Write no text before you call it.");
+            }
+            note.push(' ');
+        }
+        note.push_str(&format!(
+            "The tool {} runs in the gateway. Use it to view pictures named in the conversation before answering.",
+            self.view
+        ));
         if asked {
-            note.push_str(" Calling it is not the tool call you are asked for.");
+            note.push_str(" Its calls do not satisfy a request to call a client tool.");
         }
         if json {
-            note.push_str(" Write no text before you call it.");
+            note.push_str(" Write no text before viewing pictures.");
         }
         note
     }
@@ -376,12 +495,21 @@ impl LongResults {
         for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
             // As `server::results_of` read them when they came.
             let mut results = openai::trailing_results_of(turn);
-            if let (true, Some(AfterResults::Reminders(with) | AfterResults::Words(with, _))) =
-                (results.is_empty(), openai::after_results_of(turn))
-            {
-                results = with;
+            let mut with_words = false;
+            if results.is_empty() {
+                match openai::after_results_of(turn) {
+                    Some(AfterResults::Reminders(with)) => results = with,
+                    Some(AfterResults::Words(with, _)) => {
+                        results = with;
+                        with_words = true;
+                    }
+                    _ => {}
+                }
             }
-            for result in results {
+            for mut result in results {
+                if with_words || pictures_need_markers(&result.text, &result.images) {
+                    self.append_picture_markers(&mut result.text, &result.images);
+                }
                 if is_long(&result.text, result.is_error) && result.text.len() <= self.most {
                     drop(self.keep(Long::new(result.text, result.notes)));
                 }
@@ -418,6 +546,10 @@ impl LongResults {
             })?;
         Ok(format!("[Part {number} of {count} of tool result \"{}\".]\n{part}", long.id))
     }
+}
+
+fn pictures_need_markers(text: &str, images: &[Image]) -> bool {
+    images.len() > 1 || text.len() > MAX_BESIDE_PICTURE
 }
 
 /// Models also write a whole number as `2.0` or `"2"`.
@@ -879,6 +1011,41 @@ mod tests {
         let said = Message::Assistant { text: String::new(), calls: vec![] };
         long.restore(&[result("a"), said.clone(), result("b"), said.clone(), result("a"), said]);
         assert_eq!(long.kept.lock().unwrap().reads, SPARE_READS + 3 + 3);
+    }
+
+    #[test]
+    fn restored_long_results_keep_their_original_picture_markers() {
+        let tool = tool(VIEWER);
+        let original = LongResults::new(std::slice::from_ref(&tool), 100_000);
+        let restored = LongResults::new(&[tool], 100_000);
+        let picture = Image::from_bytes(b"GIF89a picture").unwrap();
+        let text = "a".repeat(MAX_RESULT_BYTES);
+        let mut reply =
+            crate::run::ToolReply { text: text.clone(), is_error: false, images: vec![picture.clone()], notes: None };
+        original.mark_most_pictures(&mut reply);
+        assert!(original.first(reply.text, false, None).contains("Part 1 of 2"));
+        restored.restore(&[Message::Tool { call_id: "c".into(), text, is_error: false, images: vec![picture] }]);
+        let id = original.kept.lock().unwrap().results[0].id.clone();
+        let args = json!({"result": id, "part": 2});
+        assert_eq!(original.part(&args), restored.part(&args));
+        assert!(restored.part(&args).unwrap().contains("with the tool gateway_view_picture_2]"));
+    }
+
+    #[test]
+    fn picture_retention_is_bounded_and_picture_reads_cannot_spend_text_reads() {
+        let a = Image::from_bytes(b"GIF89a first").unwrap();
+        let b = Image::from_bytes(b"GIF89a newer").unwrap();
+        let long = LongResults::new(&[], b.data.len());
+        let args = |image: &Image| json!({"picture": image.id()});
+        long.add_pictures([a.clone(), a.clone(), b.clone()]);
+        assert!(long.picture(&args(&a)).unwrap_err().contains("no longer available"));
+        for _ in 0..SPARE_READS + 1 {
+            assert_eq!(*long.picture(&args(&b)).unwrap(), b);
+        }
+        assert!(long.picture(&args(&b)).unwrap_err().contains("read limit"));
+        assert!(!long.is_spent());
+        assert_eq!(long.part(&json!({})), Err(NO_PART.to_owned()));
+        assert_eq!(long.pictures.lock().unwrap().bytes, b.data.len());
     }
 
     /// The shapes recorded with AGY 1.6.3, and others the final `response` could have.

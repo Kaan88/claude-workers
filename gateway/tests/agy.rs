@@ -1,6 +1,6 @@
 //! The real gateway with fake-agy standing in for Google's Antigravity CLI (`agy`):
 //! model routing, argument building, effort/suffix conflict handling, streaming and non-streaming
-//! answers, errors, MCP tool routing, image refusal, and safety lockdown.
+//! answers, errors, MCP tool routing, pictures, and safety lockdown.
 
 mod support;
 
@@ -10,6 +10,15 @@ use serde_json::{json, Value};
 use support::*;
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+fn picture_id(data: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn image_url(data: &str) -> Value {
+    json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}})
+}
 
 fn script(scenarios: Value) -> Value {
     json!({ "scenarios": scenarios })
@@ -300,7 +309,7 @@ fn streaming_and_result_fallback_and_three_backend_routing() {
 }
 
 #[test]
-fn agy_errors_and_exits_and_image_refusal() {
+fn agy_errors_and_exits_and_an_image() {
     let gateway = agy_gateway(plain(), &[]);
 
     // Error result -> 502 with fixed gateway sentence, never leaking CLI error text.
@@ -315,7 +324,7 @@ fn agy_errors_and_exits_and_image_refusal() {
     assert_eq!(r.status, 502, "{}", r.body);
     assert_eq!(r.json()["error"]["message"], "the Antigravity CLI ended without an answer");
 
-    // Image input refused with 400 before starting agy.
+    // An image starts agy, which gets it through a tool of the gateway's.
     let body = json!({
         "model": AGY_MODEL,
         "messages": [{
@@ -327,10 +336,146 @@ fn agy_errors_and_exits_and_image_refusal() {
         }]
     });
     let r = gateway.chat(None, &body);
-    assert_eq!(r.status, 400, "{}", r.body);
-    assert_eq!(r.json()["error"]["code"], "unsupported_content");
-    assert_eq!(gateway.wait_records(2).len(), 2, "image request did not start agy");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(gateway.wait_records(3).len(), 3);
     gateway.assert_no_cli_left();
+}
+
+#[test]
+fn pictures_use_a_unique_viewer_beside_a_named_client_tool() {
+    let g = agy_gateway(
+        forecast(json!([
+            {"tools":[{"name":"gateway_view_picture_3","input":{"picture":picture_id(PNG)}}]},
+            {"tools":[{"name":"gateway_view_picture","input":{}}]},
+            {"text":"Done"}
+        ])),
+        &[],
+    );
+    let mut body = forecast_body();
+    body["messages"][0]["content"] = json!([{"type":"text","text":"forecast"}, image_url(PNG)]);
+    body["tools"] = json!(["gateway_view_picture", "gateway_view_picture_2"].map(|name| {
+        let mut tool = weather_tool();
+        tool["function"]["name"] = json!(name);
+        tool
+    }));
+    body["tool_choice"] = json!({"type":"function","function":{"name":"gateway_view_picture"}});
+    let call = g.chat(None, &body).json();
+    assert_eq!(call["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "gateway_view_picture");
+    assert_eq!(content(&g.chat(None, &with_result(&body, &call, "client result")).json()), "Done");
+    let record = &g.records()[0];
+    assert!(record["prompt"].as_str().unwrap().contains("with the tool gateway_view_picture_3]"));
+    assert_eq!(record["calls"][0]["images"], 1);
+    assert_eq!(record["calls"][1]["text"], "client result");
+}
+
+#[test]
+fn picture_only_tools_keep_json_answers_and_report_bad_images() {
+    let broken = "iVBORw0KGgo=";
+    let g = agy_gateway(
+        forecast(json!([
+            {"text":"Inspecting."},
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}},
+                      {"name":"gateway_view_picture","input":{"picture":picture_id(broken)}}]},
+            {"text":"{\"ok\":true}"}
+        ])),
+        &[],
+    );
+    let mut body = forecast_body();
+    body["messages"][0]["content"] = json!([{"type":"text","text":"forecast"}, image_url(PNG), image_url(broken)]);
+    body.as_object_mut().unwrap().remove("tools");
+    body["tool_choice"] = json!("none");
+    body["response_format"] = json!({"type":"json_object"});
+    for stream in [false, true] {
+        body["stream"] = json!(stream);
+        let reply = g.chat(None, &body);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let text = if stream { read_sse(&reply.body).text } else { content(&reply.json()).to_owned() };
+        assert_eq!(text, r#"{"ok":true}"#);
+    }
+    for record in g.records() {
+        assert_eq!(record["tools"], json!(["gateway_view_picture"]));
+        assert_eq!(record["calls"][0]["images"], 1);
+        assert_eq!(record["calls"][1]["is_error"], true);
+        assert!(record["calls"][1]["text"].as_str().unwrap().contains("Tell the user"));
+        assert!(record["agent_md"].as_str().unwrap().contains("Write no text before viewing pictures."));
+        assert!(record["settings"]["permissions"]["deny"].as_array().unwrap().contains(&json!("read_file(*)")));
+    }
+    assert!(!g.log().contains(PNG));
+}
+
+#[test]
+fn an_older_picture_is_viewable_on_resume_and_a_changed_picture_replays() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[
+                {"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
+                {"text":"Next answer"}
+            ]},
+            {"when":"forecast","steps":[{"text":"First answer"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let first = json!({"model":AGY_MODEL,"messages":[{"role":"user","content":[
+        {"type":"text","text":"forecast"}, image_url(PNG)
+    ]}]});
+    for changed in [false, true] {
+        let id = if changed { "changed-picture" } else { "same-picture" };
+        let reply = session(&g, KEY, id, &first);
+        let mut next = next_body(&first, &reply);
+        if changed {
+            next["messages"][0]["content"][1] = image_url("iVBORw0KGgo=");
+        }
+        assert_eq!(content(&session(&g, KEY, id, &next)), "Next answer");
+    }
+    let records = g.records();
+    let continued = records.iter().find(|r| is_resume(r)).unwrap();
+    assert_eq!(continued["calls"][0]["images"], 1);
+    let replayed = records.iter().find(|r| !is_resume(r) && !r["calls"].as_array().unwrap().is_empty()).unwrap();
+    assert!(replayed["prompt"].as_str().unwrap().contains(&picture_id("iVBORw0KGgo=")));
+    assert_eq!(replayed["calls"][0]["is_error"], true);
+}
+
+#[test]
+fn pictures_beside_mid_turn_words_are_viewable_on_the_handoff_and_its_retry() {
+    for missing in [false, true] {
+        let g = agy_gateway(
+            json!([
+                {"when":"New directions","missing":missing,"steps":[
+                    {"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
+                    {"text":"Done"}
+                ]},
+                {"when":"forecast","steps":[kept_call("get_weather","a")]}
+            ]),
+            &[],
+        );
+        let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+            "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+        let first = messages(g.addr, None, &body).json();
+        let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}});
+        let follow = json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":call["id"],"content":[{"type":"text","text":"Sunny"},image]},
+            {"type":"text","text":"<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\nNew directions\n</system-reminder>"},
+            image
+        ]});
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"role":"assistant","content":first["content"]}), follow]);
+        let answer = messages(g.addr, None, &body);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.json()["content"][0]["text"], "Done");
+        let records = g.records();
+        let viewed = records.iter().find(|r| r["calls"][0]["name"] == "gateway_view_picture").unwrap();
+        let prompt = viewed["prompt"].as_str().unwrap();
+        let marker = format!("[picture {}", picture_id(PNG));
+        let (result, words) = prompt.split_once("The user now says:").unwrap();
+        assert!(result.contains("Sunny") && result.contains(&marker));
+        assert!(words.contains("New directions") && words.contains(&marker));
+        assert_eq!(viewed["calls"][0]["images"], 1);
+        assert_eq!(is_resume(viewed), !missing);
+    }
 }
 
 #[test]
@@ -384,7 +529,7 @@ fn agy_routes_client_tools_through_the_mcp_endpoint() {
     assert_eq!(r["settings"]["permissions"]["allow"], json!(["mcp(app/*)"]));
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["get_weather"]["eager"], true);
     assert_eq!(r["mcp_config"]["mcpServers"]["app"]["tools"]["read_result_part"]["eager"], true);
-    assert_eq!(r["tools"], json!(["get_weather", "read_result_part"]));
+    assert_eq!(r["tools"], json!(["get_weather", "read_result_part", "gateway_view_picture"]));
     assert_eq!(r["handshake"], json!([200, 200, 202]));
     assert_eq!(r["calls"][0]["name"], "get_weather");
     assert_eq!(r["calls"][0]["text"], "Sunny 22C");
@@ -633,7 +778,7 @@ fn a_clients_tool_with_the_readers_name_is_the_clients() {
     let answer = g.chat(None, &with_result(&body, &call, &text)).json();
     assert!(content(&answer) == format!("a2={};", part(&text, 2)));
     let record = g.records().pop().unwrap();
-    assert_eq!(record["tools"], json!(["read_result_part", "read_result_part_2"]));
+    assert_eq!(record["tools"], json!(["read_result_part", "read_result_part_2", "gateway_view_picture"]));
     assert_eq!(record["parts"][0]["tool"], "read_result_part_2");
     g.assert_no_cli_left();
 }
@@ -859,7 +1004,10 @@ fn a_choice_that_is_no_longer_forced_goes_on_in_the_waiting_run() {
             next["max_tokens"] = json!(2);
             assert_eq!(content(&g.chat(None, &next).json()), "Rain and");
             assert_eq!(g.records().len(), 1);
-            assert_eq!(g.records()[0]["tools"], json!(["get_weather", "other", "read_result_part"]));
+            assert_eq!(
+                g.records()[0]["tools"],
+                json!(["get_weather", "other", "read_result_part", "gateway_view_picture"])
+            );
             g.assert_no_cli_left();
         }
     }
@@ -1014,7 +1162,42 @@ fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
 }
 
 #[test]
-fn a_result_with_an_image_ends_the_run_that_waits_for_it_only_for_its_own_session() {
+fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
+    // 1601 x 3, wide enough to need scaling even though the PNG compresses well.
+    const WIDE: &str =
+        "iVBORw0KGgoAAAANSUhEUgAABkEAAAADAQAAAAAMqZXMAAAAD0lEQVR4nGNgGAWjgFYAAAJeAAEkQ0mrAAAAAElFTkSuQmCC";
+    let id = picture_id(WIDE);
+    let g = agy_gateway(
+        forecast(json!([
+            kept_call("get_weather", "a"),
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right"}}]},
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"unknown"}}]},
+            {"text":"Done"}
+        ])),
+        &[],
+    );
+    let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+        "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+    let first = messages(g.addr, None, &body).json();
+    let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":WIDE}});
+    let result = json!({"type":"tool_result","tool_use_id":call["id"],"content":[image]});
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":first["content"]}), json!({"role":"user","content":[result]})]);
+    let answer = messages(g.addr, None, &body);
+    assert_eq!(answer.json()["content"][0]["text"], "Done");
+    let calls = &g.records()[0]["calls"];
+    assert_eq!(calls[0]["images"], 1);
+    assert_eq!(calls[1]["images"], 1);
+    assert!(calls[1]["text"].as_str().unwrap().contains("bottom-right region"));
+    assert_eq!(calls[2]["is_error"], true);
+    assert_eq!(calls[2]["images"], 0);
+}
+
+#[test]
+fn a_result_with_an_image_goes_to_the_run_that_waits_for_it_only_from_its_own_session() {
     let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
     let tool = json!({"name":"get_weather","input_schema":{"type":"object"}});
     let mut body = json!({"model":AGY_MODEL,"max_tokens":1_000,"tools":[tool],"messages":[user("forecast")]});
@@ -1032,8 +1215,10 @@ fn a_result_with_an_image_ends_the_run_that_waits_for_it_only_for_its_own_sessio
     let refused = send("two", &body);
     assert_eq!(refused.status, 409, "{}", refused.body);
     assert!(pid_alive(pid));
-    let refused = send("one", &body);
-    assert_eq!(refused.status, 400, "{}", refused.body);
+    let answer = send("one", &body);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.json()["stop_reason"], "end_turn");
+    assert_eq!(g.records().len(), 1, "the waiting run took the result");
     assert!(wait_gone(pid, std::time::Duration::from_secs(10)), "the run went on waiting");
 }
 
@@ -1190,7 +1375,7 @@ fn matching_session_uses_only_new_input_and_retries_do_not_append_it_again() {
     assert_eq!(resumed["prompt"], "Next question");
     assert_eq!(resumed["agent_md"], initial["agent_md"]);
     assert_eq!(resumed["settings"], initial["settings"]);
-    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part"]));
+    assert_eq!(resumed["tools"], json!(["get_weather", "read_result_part", "gateway_view_picture"]));
     assert_ne!(resumed["mcp_secret"], initial["mcp_secret"]);
     assert_ne!(resumed["mcp_url"], initial["mcp_url"]);
     assert_ne!(resumed["cwd"], initial["cwd"]);

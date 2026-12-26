@@ -522,6 +522,9 @@ pub struct Config {
     pub claude_aliases: std::collections::BTreeMap<String, String>,
     /// Only generated collision routes translate at the CLI boundary.
     pub upstream_models: std::collections::BTreeMap<String, String>,
+    /// The Codex service tier of the generated faster versions (`gpt-6-sol-fast`: `priority`).
+    /// Their Codex model is in `upstream_models`.
+    pub codex_tiers: std::collections::BTreeMap<String, &'static str>,
     pub claude_accounts: Vec<ClaudeAccount>,
     pub model_limits: std::collections::HashMap<String, crate::openai::ModelLimits>,
     /// The Codex CLI (`--codex`); without it no model is served by Codex.
@@ -1026,6 +1029,7 @@ fn parse_serve(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Res
         claude_catalog,
         claude_aliases: Default::default(),
         upstream_models: Default::default(),
+        codex_tiers: Default::default(),
         claude_accounts,
         model_limits: Default::default(),
         codex,

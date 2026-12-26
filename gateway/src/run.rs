@@ -238,8 +238,9 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// All of them do: AGY gets pictures through a tool of the gateway's (see `agy::VIEWER`).
     pub(crate) fn supports_image_input(self) -> bool {
-        self != Backend::Agy
+        true
     }
 
     /// The CLI that serves `model`: Codex for `--codex-model`, Antigravity for `--agy-model`,
@@ -1627,12 +1628,15 @@ async fn launch(
     // the gateway refuses them until then (see `Actor::on_model_call`).
     let tools: Vec<ToolDef> =
         if backend == Backend::Agy { req.all_tools().cloned().collect() } else { req.tools.clone() };
-    let long_results =
-        (backend == Backend::Agy && !tools.is_empty()).then(|| agy::LongResults::new(&tools, limits.max_body));
+    let long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
+        .then(|| agy::LongResults::new(&tools, limits.max_body));
+    if let Some(long) = &long_results {
+        long.add_pictures(prompt.image_list());
+    }
     let asked = req.choice != openai::Choice::Auto;
     let json = req.format.is_some();
     let told = asked || json || limits.client_note;
-    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(asked, json)));
+    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(!tools.is_empty(), asked, json)));
     for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -1725,11 +1729,12 @@ async fn launch(
                 // Only a run that can wait for tools can be sent words. Without a private home
                 // the app-server would read the user's own configuration.
                 app_server: private_home.is_some() && endpoint.is_some(),
+                tier: routing.codex_tiers.get(&req.model).copied(),
             };
             takes_lines = session.app_server;
             let work = session.work;
             let mut args =
-                codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
+                codex::arguments(session, upstream, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
             if codex_scope.is_some() {
                 codex::session_args(&mut args, saved.map(|s| s.thread.as_str())).ok_or(StartError::Internal)?;
@@ -1742,7 +1747,7 @@ async fn launch(
             };
             let text = if takes_lines {
                 let going_on = saved.map(|s| s.thread.as_str());
-                let (lines, reader) = codex::app_server(&req.model, work, &text, &files, going_on);
+                let (lines, reader) = codex::app_server(upstream, work, &text, &files, going_on);
                 codex_reader = Some(reader);
                 lines
             } else {
@@ -1760,7 +1765,7 @@ async fn launch(
             (command, text, dir, private_home)
         }
         (Backend::Agy, _, Some(agy_path)) => {
-            let has_tools = !req.tools.is_empty();
+            let has_tools = !req.tools.is_empty() || long_results.is_some();
             let agents_dir = dir.work.join(".agents").join("agents");
             std::fs::create_dir_all(&agents_dir).map_err(|_| StartError::Internal)?;
             write_private_at(&agents_dir.join("gateway.md"), agy::agent_markdown(&system).as_bytes())
@@ -1768,8 +1773,13 @@ async fn launch(
             if has_tools {
                 let tool_names: Vec<std::borrow::Cow<'_, str>> =
                     tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
-                let own = long_results.iter().map(|long| long.tool.as_str());
-                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).chain(own).collect();
+                let mut refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).collect();
+                if let Some(long) = &long_results {
+                    if !tools.is_empty() {
+                        refs.push(&long.tool);
+                    }
+                    refs.push(&long.view);
+                }
                 let mcp_json = agy::mcp_config_json(
                     state.mcp_port,
                     &run_id,
@@ -1789,10 +1799,11 @@ async fn launch(
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
             // Check the new message before taking ownership of a saved conversation.
-            let mut input = agy::user_message_line(&prompt.text());
+            let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
+            let mut input = agy::user_message_line(&prompt.marked_text(viewer));
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
-                let next =
-                    agy::user_message_line(&user.clone().not_a_command().text()).ok_or(StartError::AgyInputTooLong)?;
+                let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
+                    .ok_or(StartError::AgyInputTooLong)?;
                 // One reserved earlier is looked at again: making room can take a while.
                 if agy_kept.is_none() {
                     agy_kept = agy_session::claim(state, scope, req, &limits);
@@ -3531,7 +3542,8 @@ mod tests {
             reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
         };
         let told: Vec<_> = (0..20).map(told).collect();
-        assert!(openai::results_then_words(&told, &words, "0123456789abcdef").len() > agy::MAX_INPUT_BYTES);
+        let nonce = random_hex(8).unwrap();
+        assert!(openai::results_then_words(&told, &words, &nonce, agy::VIEWER).len() > agy::MAX_INPUT_BYTES);
     }
 
     #[test]
