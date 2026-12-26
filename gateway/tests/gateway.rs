@@ -1979,6 +1979,182 @@ fn messages_show_thinking_only_to_a_client_that_asked_for_it() {
     }
 }
 
+/// The blocks of a mixed Messages stream are numbered in order, and every event names its own.
+#[test]
+fn a_mixed_messages_stream_numbers_its_blocks() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    let blocks = |messages: Value| {
+        let body = json!({"model": "haiku", "max_tokens": 1024, "stream": true, "messages": messages,
+            "thinking": {"type": "adaptive"}, "tools": anthropic_tools()});
+        let resp = support::messages(gateway.addr, None, &body);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut open = false;
+        let mut call = Value::Null;
+        for (name, v) in read_events(&resp.body) {
+            if !name.starts_with("content_block_") {
+                continue;
+            }
+            let start = name == "content_block_start";
+            assert_ne!(open, start, "one block at a time: {}", resp.body);
+            if start {
+                blocks.push((v["content_block"]["type"].as_str().unwrap().into(), String::new()));
+                call = v["content_block"]["id"].clone();
+            }
+            assert_eq!(v["index"], json!(blocks.len() - 1), "{}", resp.body);
+            open = name != "content_block_stop";
+            for part in ["thinking", "text", "partial_json"] {
+                blocks.last_mut().unwrap().1.push_str(v["delta"][part].as_str().unwrap_or(""));
+            }
+        }
+        assert!(!open);
+        (blocks, call)
+    };
+    let of = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter().map(|(kind, text)| (kind.to_string(), text.to_string())).collect()
+    };
+    let (first, call) = blocks(json!([user("Think aloud")]));
+    assert_eq!(
+        first,
+        of(&[
+            ("thinking", "PLAN-ONE first look."),
+            ("text", "Let me look. "),
+            ("thinking", "PLAN-TWO ask."),
+            ("tool_use", "{\"query\":\"x\"}"),
+        ])
+    );
+    let (second, _) = blocks(json!([user("Think aloud"),
+        {"role": "assistant", "content": [{"type": "text", "text": "Let me look. "},
+            {"type": "tool_use", "id": call, "name": "search_mail", "input": {"query": "x"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": "2"}]}]));
+    assert_eq!(
+        second,
+        of(&[
+            ("thinking", "PLAN-THREE two."),
+            ("text", "You have "),
+            ("thinking", "PLAN-FOUR count."),
+            ("text", "two."),
+        ])
+    );
+    assert_eq!(gateway.records().len(), 1, "the waiting run went on");
+}
+
+/// A client that asked for JSON reads it from one text item or block, also when the model thought
+/// in the middle of it.
+#[test]
+fn thinking_never_splits_a_json_answer() {
+    let look = json!({"tools": [{"name": "search_mail", "input": {"query": "x"}}]});
+    let gateway = Gateway::start(
+        script(json!([
+            {"when": "Plain json", "steps": [{"thinking": ["Plan it."]}, {"text": "{\"a\":"}, {"thinking": ["Count."]},
+                {"text": " 1}"}, {"thinking": ["Done."]}]},
+            {"when": "Fenced json", "steps": [{"thinking": ["Plan it."]}, {"text": "```json\n{\"a\":"},
+                {"thinking": ["Count."]}, {"text": " 1}\n```"}, {"thinking": ["Done."]}]},
+            {"when": "Look first", "steps": [{"thinking": ["Plan it."]}, {"text": "Let me "}, {"thinking": ["Count."]},
+                {"text": "look."}, {"thinking": ["Done."]}, look]},
+        ])),
+        &[],
+        None,
+    );
+    let schema = json!({"type": "object"});
+    for (ask, text) in [("Plain json", "{\"a\": 1}"), ("Fenced json", "{\"a\": 1}"), ("Look first", "Let me look.")] {
+        for stream in [false, true] {
+            let body = json!({"model": "haiku", "stream": stream, "input": ask, "tools": response_tools(),
+                "text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}}});
+            let response = response_of(&responses(&gateway, None, &body), stream);
+            let responses_items: Vec<(&str, String)> = items_of(&response)
+                .into_iter()
+                .map(|(kind, text)| (if kind == "message" { "text" } else { kind }, text.to_string()))
+                .collect();
+
+            let body = json!({"model": "haiku", "max_tokens": 1024, "stream": stream, "messages": [user(ask)],
+                "tools": anthropic_tools(), "thinking": {"type": "adaptive"},
+                "output_config": {"format": {"type": "json_schema", "schema": schema}}});
+            let resp = messages(gateway.addr, None, &body);
+            assert_eq!(resp.status, 200, "{}", resp.body);
+            let mut blocks: Vec<(&str, String)> = Vec::new();
+            let mut add = |block: &Value| {
+                blocks.push(match block["type"].as_str().unwrap() {
+                    "thinking" => ("reasoning", block["thinking"].as_str().unwrap().into()),
+                    "text" => ("text", block["text"].as_str().unwrap().into()),
+                    _ => ("function_call", block["name"].as_str().unwrap().into()),
+                });
+            };
+            if stream {
+                let mut open = Value::Null;
+                for (name, v) in read_events(&resp.body) {
+                    match name.as_str() {
+                        "content_block_start" => open = v["content_block"].clone(),
+                        "content_block_delta" => {
+                            for part in ["thinking", "text"] {
+                                if let Some(more) = v["delta"][part].as_str() {
+                                    open[part] = json!(format!("{}{more}", open[part].as_str().unwrap()));
+                                }
+                            }
+                        }
+                        "content_block_stop" => add(&open),
+                        _ => {}
+                    }
+                }
+            } else {
+                resp.json()["content"].as_array().unwrap().iter().for_each(&mut add);
+            }
+
+            // A stream leaves out what was thought once the text had begun.
+            let thoughts: &[&str] = if stream { &["Plan it."] } else { &["Plan it.", "Count.", "Done."] };
+            let mut expected: Vec<(&str, String)> = thoughts.iter().map(|t| ("reasoning", t.to_string())).collect();
+            expected.push(("text", text.into()));
+            if ask == "Look first" {
+                expected.push(("function_call", "search_mail".into()));
+            }
+            assert_eq!(responses_items, expected, "Responses {ask} stream={stream}");
+            assert_eq!(blocks, expected, "Messages {ask} stream={stream}");
+        }
+    }
+}
+
+/// Some chat clients send the thinking back as a part of the assistant's content.
+#[test]
+fn chat_skips_thinking_parts_of_an_assistant_message_and_the_run_goes_on() {
+    let gateway = Gateway::start(thinking_script(), &[], Some(KEY));
+    let post = |messages: &[Value]| {
+        let body = json!({"model": "haiku", "messages": messages, "tools": tools()});
+        let headers = format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: parts\r\n");
+        request_with(gateway.addr, "POST", "/v1/chat/completions", &headers, Some(&body.to_string()))
+    };
+    let with_parts = |resp: &Resp| {
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let mut kept = resp.json()["choices"][0]["message"].clone();
+        kept["content"] = json!([
+            {"type": "thinking", "thinking": "PLAN-ONE first look.", "signature": ""},
+            {"type": "text", "text": kept["content"]},
+            {"type": "reasoning", "text": "PLAN-TWO ask."},
+        ]);
+        kept.as_object_mut().unwrap().remove("reasoning_content");
+        kept
+    };
+    let mut messages = vec![user("Think aloud")];
+    let kept = with_parts(&post(&messages));
+    let id = kept["tool_calls"][0]["id"].clone();
+    messages.extend([kept, json!({"role": "tool", "tool_call_id": id, "content": "2 invoices"})]);
+    let kept = with_parts(&post(&messages));
+    messages.extend([kept, user("And now?")]);
+    let last = post(&messages);
+    assert_eq!(last.json()["choices"][0]["message"]["content"], "next turn", "{}", last.body);
+    let records = gateway.records();
+    assert_eq!(records.len(), 1, "the kept process went on: {}", gateway.log());
+    assert!(!records[0].to_string().contains("PLAN-"));
+
+    // Only there: such a part of any other message is still refused.
+    for kind in ["thinking", "reasoning"] {
+        let part = json!([{"type": kind, "thinking": "x", "text": "x"}]);
+        for role in ["user", "system"] {
+            let resp = post(&[json!({"role": role, "content": part}), user("Hide it")]);
+            assert_eq!(resp.status, 400, "{role} {kind}: {}", resp.body);
+        }
+    }
+}
+
 #[test]
 fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
     let gateway = Gateway::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);

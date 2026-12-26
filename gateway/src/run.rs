@@ -1857,12 +1857,17 @@ async fn launch(
                 Some(dir.write_private("mcp.json", config.as_bytes()).map_err(|_| StartError::Internal)?)
             };
             let system_arg = system_file.as_deref().map(SystemArg::File).unwrap_or(SystemArg::None);
+            #[cfg(test)]
+            let real = script.is_none();
+            #[cfg(not(test))]
+            let real = true;
+            let shown = real && state.thinking_display.taken(&state.config.claude, &state.child_env).await;
             let mut command = tokio::process::Command::new(&state.config.claude);
             command
                 .args(if interactive {
-                    cli::common_arguments(upstream, effort, system_arg, mcp_config.as_deref())
+                    cli::common_arguments(upstream, effort, system_arg, mcp_config.as_deref(), shown)
                 } else {
-                    cli::arguments(upstream, effort, system_arg, mcp_config.as_deref(), stream_json)
+                    cli::arguments(upstream, effort, system_arg, mcp_config.as_deref(), stream_json, shown)
                 })
                 .env_clear()
                 .envs(state.child_env.iter().cloned());
@@ -3327,6 +3332,9 @@ impl Actor {
             if let Some((_, taken)) = follow.input.take() {
                 let _ = taken.send(Err(self.state.registry.bequeath(&self.handle)));
             }
+        }
+        if end == End::CliGone && self.backend() == Backend::Claude {
+            self.state.thinking_display.doubt();
         }
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),

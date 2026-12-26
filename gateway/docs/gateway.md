@@ -1379,8 +1379,20 @@ same way). A conversation of several turns begins with the gateway's own words a
   - **Where thinking is shown**: the gateway starts the Claude CLI with `--thinking-display
     summarized`. Without it the CLI asks the service for `"display": "updates"` and gets thinking
     blocks with their text left out (seen in the requests of CLI 2.1.334 and 2.1.355 to a local
-    test server; older versions were not tried with the option). What comes is the service's
-    summary; a model or an account it gives none for has none here either.
+    test server). What comes is the service's summary; a model or an account it gives none for has
+    none here either.
+    - **An older CLI** ends at once over an option it does not know (of the versions tried, 2.0.76
+      to 2.1.70 do not know this one and 2.1.100 to 2.1.358 do). So when it starts, and again when
+      the CLI's program file changes, the gateway asks the CLI whether it takes the option: `claude
+      --thinking-display gateway-check --version` is refused by one that does, and says the version
+      of one that does not. That needs no login and asks no model. The runs of an older CLI go
+      without the option: they work as before, clients may see no thinking, and the log says so
+      once (`this Claude CLI does not know --thinking-display`). A run waits for the answer for 5
+      seconds at most and then goes without; a CLI that gives no clear answer is asked again a
+      minute later. Where `--claude` is a script that starts the CLI, the script does not change
+      with the CLI: after an update from an older CLI, restart the gateway to see thinking.
+    - With a JSON answer format the JSON stays in one text item or block: a whole answer has all
+      thinking before it, and a stream leaves out what was thought after the text began.
     - Responses always shows it, as `reasoning` items.
     - Messages shows it as `thinking` blocks and `thinking_delta` events, only to a client that
       asked for thinking (`thinking.type` `enabled` or `adaptive`, and not `"display":
@@ -1392,7 +1404,8 @@ same way). A conversation of several turns begins with the gateway's own words a
       with blank lines between them. A chat stream sends it before the text and before the tool
       calls, and leaves out what was thought between two pieces of the text: a client that cuts
       its text there can send it back with a line break in it, which would end the kept process.
-      A `reasoning_content` sent back is skipped.
+      A `reasoning_content` sent back is skipped, and so is a part of the type `thinking` or
+      `reasoning` in the content of an assistant message.
     - The two older completion routes have no field for it, and Codex and Antigravity runs give
       none.
   - **Thinking** can consume output tokens and delay the first text even at low effort.
@@ -3041,7 +3054,8 @@ followed by the error result. It records the value it was given in `MAX_THINKING
 `thinking_follows_the_request_on_every_route` checks for each route when the variable reaches
 the CLI and with what. It can write a thinking block with its text, without it, one that is cut
 off and one that is encrypted; what the variable then does was measured with the real CLI (see
-"Thinking follows the request").
+"Thinking follows the request"). It can refuse `--thinking-display` as an older CLI does, and
+write the transcript of a terminal run (`tests/thinking_display.rs`).
 The migration (`src/migrate.rs`) takes the folders and the service control as arguments, and
 its tests run all of it against temporary folders laid out like the installation it was
 written for, with a service control that only keeps book: the dry run, the whole move, the

@@ -1170,6 +1170,15 @@ pub fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
     }
 }
 
+/// The text of an assistant message of Chat Completions. Some clients send the thinking they were
+/// shown back as a part of the content: the CLI cannot take it, so it is skipped, as a
+/// `reasoning_content` is.
+fn assistant_text(content: Option<&Value>) -> Result<String, Refusal> {
+    let Some(Value::Array(parts)) = content else { return text_of(content) };
+    let thinking = |part: &&Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    text_of(Some(&parts.iter().filter(|part| !thinking(part)).cloned().collect()))
+}
+
 fn calls_of(message: &Value) -> Result<Vec<CallIn>, Refusal> {
     let Some(list) = message.get("tool_calls") else { return Ok(Vec::new()) };
     let Some(list) = list.as_array() else {
@@ -1354,7 +1363,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         messages.push(match role {
             "system" | "developer" => Message::System(text_of(content)?),
             "user" => Message::User(user_message(content, limits, &mut images)?),
-            "assistant" => Message::Assistant { text: text_of(content)?, calls: calls_of(m)? },
+            "assistant" => Message::Assistant { text: assistant_text(content)?, calls: calls_of(m)? },
             "function" => return Err(Refusal::LegacyFunctions),
             "tool" => Message::Tool {
                 call_id: m.get("tool_call_id").and_then(Value::as_str).ok_or(Refusal::NotChat)?.to_string(),

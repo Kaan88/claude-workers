@@ -612,7 +612,7 @@ mod tests {
             .envs(crate::cli::child_env(&|k| std::env::var_os(k), None, Duration::from_secs(60)))
             .env("ANTHROPIC_API_KEY", "only-a-test-key-for-local-probe")
             .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-            .args(crate::cli::common_arguments("haiku", None, crate::cli::SystemArg::None, None));
+            .args(crate::cli::common_arguments("haiku", None, crate::cli::SystemArg::None, None, true));
         let id = crate::secret::random_hex(16).unwrap();
         let dir = RunDir::create(&id).unwrap();
         assert!(dir.restrict().await);

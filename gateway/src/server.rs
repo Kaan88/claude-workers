@@ -1461,6 +1461,12 @@ impl Writer {
         }
     }
 
+    /// Whether thinking closes the item or block of the text before it. Chat has one text and keeps
+    /// thinking out of it by itself (`openai::Reasoning`).
+    fn thinking_ends_text(&self) -> bool {
+        matches!(self, Writer::Responses(_) | Writer::Anthropic(_))
+    }
+
     fn close_thinking(&mut self) -> Vec<Bytes> {
         match self {
             Writer::OpenAi { reasoning, .. } => {
@@ -1741,19 +1747,14 @@ async fn whole(
                 return whole_error(protocol, &message);
             }
         };
-    let Some(finish) = finish else { return writer.whole(&text, &blocks, &calls, &usage, &Finish::Stop) };
-    let mut answer = if json && finish == Finish::Stop {
-        let stripped = openai::json_answer(&text);
-        if stripped != text {
-            // One text without the fence, also when thinking came between its pieces: a session
-            // compares what the client sends back with this text.
-            blocks.retain(|block| matches!(block, AnswerBlock::Thinking(_)));
-            blocks.push(AnswerBlock::Text(stripped.clone()));
-        }
-        stripped
-    } else {
-        text
-    };
+    let mut answer = if json && finish == Some(Finish::Stop) { openai::json_answer(&text) } else { text };
+    if json {
+        // One text, also when thinking came between its pieces: a client reads the JSON from one
+        // item, and a session compares what the client sends back with this text.
+        blocks.retain(|block| matches!(block, AnswerBlock::Thinking(_)));
+        blocks.push(AnswerBlock::Text(answer.clone()));
+    }
+    let Some(finish) = finish else { return writer.whole(&answer, &blocks, &calls, &usage, &Finish::Stop) };
     let md = images_markdown(!answer.is_empty(), &images);
     if !md.is_empty() {
         answer.push_str(&md);
@@ -1820,8 +1821,11 @@ fn stream(
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
                 Some(Event::Thinking(t)) => {
                     // What the fence filter holds back stays there: the text has to be the one the
-                    // session remembers (`conversation::Sent`).
-                    out.extend(writer.thinking(&t));
+                    // session remembers (`conversation::Sent`). JSON stays in one piece too: what is
+                    // thought after it began is left out.
+                    if !(json && any_text && writer.thinking_ends_text()) {
+                        out.extend(writer.thinking(&t));
+                    }
                     false
                 }
                 Some(Event::ThinkingDone) => {
@@ -2030,6 +2034,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         public: switch,
     };
     let state = Arc::new(State::new(config, parts));
+    state.thinking_display.begin(&state.config.claude, &state.child_env);
     crate::discovery::start(&state, policy, explicit, unconfirmed);
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
