@@ -810,6 +810,58 @@ await test("list names this session's ended jobs whose reply nobody collected", 
 });
 listed.stop();
 
+await test("result groups routine completions together while delivering cancellations immediately", async () => {
+  const grp = new Server("state-group", {
+    WORKERS_ALLOW_ANY: "",
+    WORKERS_FILE: workersFile,
+    WORKERS_WAIT_SECONDS: "30",
+    WORKERS_GROUP_MS: "8000",
+  });
+  await grp.start("claude-code");
+  try {
+    // Two routine jobs finishing ~600 ms apart are returned together in one result call.
+    const a = await grp.run({ prompt: "FAKE:hang:300" });
+    const b = await grp.run({ prompt: "FAKE:hang:900" });
+    const grouped = await grp.call("result", { jobs: [a, b] });
+    assert.match(grouped.text, new RegExp(`## ${a} · done\\nwoke up`), grouped.text);
+    assert.match(grouped.text, new RegExp(`## ${b} · done\\nwoke up`), grouped.text);
+    assert.match(grouped.text, /All done\.$/, grouped.text);
+
+    // While a routine job is held in the 8 s window, cancelling a sibling wakes result immediately
+    // with both the gathered routine report and the cancelled job.
+    const routine = await grp.run({ prompt: "FAKE:hang:300" });
+    const cancelled = await grp.run({ prompt: "FAKE:hang:15000" });
+    const slow = await grp.run({ prompt: "FAKE:hang:15000" });
+    let resolved = false;
+    const waitPromise = grp.call("result", { jobs: [routine, cancelled, slow] }).then((r) => {
+      resolved = true;
+      return r;
+    });
+    const stateFile = join(grp.env.WORKERS_STATE_DIR, `${routine}.json`);
+    await until("routine job finishes on disk", () => {
+      try {
+        return JSON.parse(readFileSync(stateFile, "utf8")).status === "done";
+      } catch {
+        return false;
+      }
+    });
+    await sleep(300);
+    assert.equal(resolved, false, "routine report should still be held while siblings run");
+
+    const cancelAt = Date.now();
+    await grp.call("cancel", { job: cancelled });
+    const urgent = await waitPromise;
+    assert.ok(Date.now() - cancelAt < 4000, "urgent cancellation must not wait out the 8 s group window");
+    assert.match(urgent.text, new RegExp(`## ${routine} · done\\nwoke up`), urgent.text);
+    assert.match(urgent.text, new RegExp(`## ${cancelled} · cancelled`), urgent.text);
+    assert.match(urgent.text, /1 still running\./, urgent.text);
+
+    await grp.call("cancel", { job: slow });
+  } finally {
+    grp.stop();
+  }
+});
+
 // ---- Antigravity stream-json ----
 
 const agyExe = join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
