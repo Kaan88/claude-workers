@@ -811,22 +811,28 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                     return if named {
                         Ok("a tool call came back through the gateway")
                     } else {
-                        Err("another tool was called")
+                        Err("another tool was called".into())
                     };
                 }
                 Some(Event::Done(usage, _)) => {
                     counts.tokens(&usage.take());
                     return if tools {
-                        Err("the model answered without calling the tool")
+                        Err("the model answered without calling the tool".into())
                     } else if text.to_ascii_lowercase().contains("ok") {
                         Ok("the model answered")
                     } else {
-                        Err("the answer was not the word asked for")
+                        Err("the answer was not the word asked for".into())
                     };
                 }
-                Some(Event::Started(_) | Event::Images(_) | Event::ImageReport(_)) => {}
+                Some(
+                    Event::Started(_)
+                    | Event::Thinking(_)
+                    | Event::ThinkingDone
+                    | Event::Images(_)
+                    | Event::ImageReport(_),
+                ) => {}
                 Some(Event::Error(message)) => return Err(message),
-                None => return Err("the run ended without an answer"),
+                None => return Err(std::borrow::Cow::Borrowed("the run ended without an answer")),
             }
         }
     })

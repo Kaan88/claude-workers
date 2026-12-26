@@ -214,6 +214,147 @@ fn cover(source: RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Er
     RgbaImage::from_raw(width, height, target.into_vec()).ok_or(Error::Encode)
 }
 
+/// The most bytes of one picture in a tool result that AGY 1.6.4 shows the model (8,560 were
+/// shown, 15,652 were not). There can be several in one result: 12 were all seen.
+const MAX_PIECE_BYTES: usize = 8_000;
+/// Each costs the model about 1,100 tokens, whatever its size.
+const MAX_PIECES: usize = 16;
+const PIECE_SIDE: u32 = 512;
+const SMALLEST_SIDE: u32 = 96;
+const LONGEST_SIDE: u32 = 1568;
+
+// Its own, so that AGY's pictures do not delay the Images API. The others wait: a model may read
+// many pictures at once, and one that goes with a tool result cannot be asked for again.
+static AGY_RENDERER: Semaphore = Semaphore::const_new(1);
+
+/// A picture as MCP content AGY shows its model: whole if it is small, else in pieces with a list
+/// of where each belongs.
+pub(crate) async fn pieces(image: Arc<Image>) -> Result<Vec<serde_json::Value>, &'static str> {
+    use serde_json::json;
+    const FAILED: &str = "This picture could not be decoded or resized within the gateway's limits. Tell the user.";
+    let permit = AGY_RENDERER.acquire().await.map_err(|_| FAILED)?;
+    let cut = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cut_up(&image)
+    });
+    let Ok(Ok((about, images))) = cut.await else { return Err(FAILED) };
+    let about = about.map(|text| json!({"type": "text", "text": text}));
+    Ok(about.into_iter().chain(images.iter().map(Image::mcp_block)).collect())
+}
+
+fn cut_up(image: &Image) -> Result<(Option<String>, Vec<Image>), Error> {
+    let bytes = image.bytes().ok_or(Error::Decode)?;
+    let mut limits = decode_limits(MAX_DECODE_BYTES);
+    let mut decoder = open_header(&bytes, limits.clone())?;
+    let (width, height) = checked_dimensions(&decoder)?;
+    let side = width.max(height);
+    limits.reserve(decoder.total_bytes()).map_err(Error::decode)?;
+    decoder.set_limits(limits).map_err(Error::decode)?;
+    let decoded = DynamicImage::from_decoder(decoder).map_err(Error::decode)?;
+    if bytes.len() <= MAX_PIECE_BYTES && side <= LONGEST_SIDE && matches!(image.media_type, "image/png" | "image/jpeg")
+    {
+        return Ok((None, vec![image.clone()]));
+    }
+    drop(bytes);
+    let mut pixels = decoded.into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let mut longest = LONGEST_SIDE.min(side);
+    loop {
+        let scaled = |n: u32| (n * longest / side).max(1);
+        let size = (scaled(width), scaled(height));
+        let resized;
+        let shown = if size == (width, height) {
+            &pixels
+        } else {
+            resized = scale_picture(&pixels, size)?;
+            &resized
+        };
+        match tiles(shown) {
+            Ok(out) => {
+                let mut about = format!(
+                    "[A picture of {width}x{height} pixels, shown at {}x{} in {} pieces that join without gaps. \
+                     Take them as one picture. Their places (left, top, width, height), in order:",
+                    size.0,
+                    size.1,
+                    out.len()
+                );
+                for ((x, y, w, h), _) in &out {
+                    about.push_str(&format!(" ({x},{y},{w},{h})"));
+                }
+                about.push(']');
+                return Ok((Some(about), out.into_iter().map(|(_, image)| image).collect()));
+            }
+            Err(Error::TooLarge) if longest > 1 => longest = longest * 3 / 4,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn scale_picture(source: &RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Error> {
+    use fast_image_resize::{
+        images::{Image, ImageRef},
+        PixelType, Resizer,
+    };
+
+    let source =
+        ImageRef::new(source.width(), source.height(), source.as_raw(), PixelType::U8x4).map_err(|_| Error::Encode)?;
+    let mut target = Image::new(width, height, PixelType::U8x4);
+    Resizer::new().resize(&source, &mut target, None).map_err(|_| Error::Encode)?;
+    RgbaImage::from_raw(width, height, target.into_vec()).ok_or(Error::Encode)
+}
+
+type Area = (u32, u32, u32, u32);
+
+fn tiles(pixels: &RgbaImage) -> Result<Vec<(Area, Image)>, Error> {
+    let (width, height) = pixels.dimensions();
+    let mut out = Vec::new();
+    for y in (0..height).step_by(PIECE_SIDE as usize) {
+        for x in (0..width).step_by(PIECE_SIDE as usize) {
+            piece(pixels, (x, y, PIECE_SIDE.min(width - x), PIECE_SIDE.min(height - y)), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// One area as a picture that is small enough, or cut in two until it is.
+fn piece(pixels: &RgbaImage, area: Area, out: &mut Vec<(Area, Image)>) -> Result<(), Error> {
+    if out.len() == MAX_PIECES {
+        return Err(Error::TooLarge);
+    }
+    let (x, y, w, h) = area;
+    let part = image::imageops::crop_imm(pixels, x, y, w, h).to_image();
+    let small = w.max(h) <= SMALLEST_SIDE;
+    let tries = [(Format::Png, 0), (Format::Jpeg, 80), (Format::Jpeg, 60), (Format::Jpeg, 45)];
+    let last = [(Format::Jpeg, 20), (Format::Jpeg, 1)];
+    for &(format, compression) in tries.iter().chain(last.iter().filter(|_| small)) {
+        let settings = Settings { size: None, format, compression };
+        match settings.encode(part.clone(), false, MAX_PIECE_BYTES) {
+            Ok(bytes) => {
+                out.push((area, Image::from_bytes(&bytes).ok_or(Error::Encode)?));
+                return Ok(());
+            }
+            Err(Error::TooLarge) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if small {
+        return Err(Error::TooLarge);
+    }
+    let (first, second) = if w >= h {
+        ((x, y, w / 2, h), (x + w / 2, y, w - w / 2, h))
+    } else {
+        ((x, y, w, h / 2), (x, y + h / 2, w, h - h / 2))
+    };
+    piece(pixels, first, out)?;
+    piece(pixels, second, out)
+}
+
 struct BoundedBytes {
     bytes: Vec<u8>,
     max: usize,
@@ -232,5 +373,86 @@ impl Write for BoundedBytes {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(pixels: &RgbaImage) -> Image {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(pixels.as_raw(), pixels.width(), pixels.height(), ExtendedColorType::Rgba8)
+            .unwrap();
+        Image::from_bytes(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn many_agy_pictures_at_once_wait_for_each_other() {
+        let image = Arc::new(png(&RgbaImage::from_fn(1024, 1024, |x, y| image::Rgba([x as u8, y as u8, 0, 255]))));
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            all.spawn(pieces(image.clone()));
+        }
+        while let Some(shown) = all.join_next().await {
+            assert!(shown.unwrap().is_ok());
+        }
+    }
+
+    #[test]
+    fn agy_pictures_validate_even_small_inputs_and_bound_the_pieces() {
+        let broken = Image::from_bytes(b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(matches!(cut_up(&broken), Err(Error::Decode)));
+        assert!(matches!(cut_up(&png(&RgbaImage::new(8193, 1))), Err(Error::TooLarge)));
+
+        let mut random = 1u32;
+        let pixels = RgbaImage::from_fn(512, 512, |_, _| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            image::Rgba(random.to_le_bytes())
+        });
+        let (about, pieces) = cut_up(&png(&pixels)).ok().unwrap();
+        assert!(about.unwrap().contains("512x512 pixels"));
+        assert!((2..=MAX_PIECES).contains(&pieces.len()));
+        assert!(pieces.iter().all(|piece| piece.bytes().unwrap().len() <= MAX_PIECE_BYTES));
+    }
+
+    #[test]
+    fn agy_pictures_scale_extreme_aspect_ratios_without_cropping() {
+        let pixels =
+            RgbaImage::from_fn(1, 8192, |_, y| image::Rgba(if y < 4096 { [255, 0, 0, 255] } else { [0, 0, 0, 0] }));
+        let (about, pieces) = cut_up(&png(&pixels)).ok().unwrap();
+        assert!(about.unwrap().contains("shown at 1x1568"));
+        let pixels_at = |index: usize| image::load_from_memory(&pieces[index].bytes().unwrap()).unwrap().into_rgb8();
+        assert_eq!(pixels_at(0).get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(pixels_at(pieces.len() - 1).get_pixel(0, 0).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn agy_pictures_decode_gif_webp_and_sixteen_bit_png() {
+        let red = RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder.encode_frame(image::Frame::new(red.clone())).unwrap();
+            encoder.encode_frame(image::Frame::new(RgbaImage::new(2, 2))).unwrap();
+        }
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .write_image(red.as_raw(), 2, 2, ExtendedColorType::Rgba8)
+            .unwrap();
+        for bytes in [gif, webp] {
+            let (_, pieces) = cut_up(&Image::from_bytes(&bytes).unwrap()).ok().unwrap();
+            assert_eq!(pieces.len(), 1);
+            assert_eq!(pieces[0].media_type, "image/png");
+            let pixels = image::load_from_memory(&pieces[0].bytes().unwrap()).unwrap().into_rgba8();
+            assert_eq!(pixels, red);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(&[255; 4], 1, 2, ExtendedColorType::L16).unwrap();
+        let (_, pieces) = cut_up(&Image::from_bytes(&png).unwrap()).ok().unwrap();
+        assert_eq!(pieces[0].bytes().unwrap(), png);
     }
 }

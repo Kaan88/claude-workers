@@ -34,6 +34,8 @@ fn script() -> Value {
         {"when":"slow exit","steps":[{"text":"slow answer"},{"slow_exit":true}]},
         {"when":"new question","steps":[{"text":"new answer"}]},
         {"when":"json in a fence","steps":[{"text":FENCED}]},
+        {"when":"json and thought","steps":[{"thinking":["Plan it."]},{"text":"```json\n{\"a\":"},
+            {"thinking":["One."]},{"text":" 1}\n```"}]},
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
         {"when":"tool then flood","steps":[call,{"big_text":90 * 64 * 1024}]},
         {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
@@ -1129,6 +1131,32 @@ fn a_json_answer_sent_back_as_the_client_got_it_keeps_the_conversation() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Thinking between two pieces of the text changes nothing of what the session compares, whether or
+/// not the client gets to see it.
+#[test]
+fn a_json_answer_with_thinking_inside_keeps_the_conversation() {
+    for (api, shown) in [(Chat, true), (Messages, false), (Messages, true)] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body("json and thought");
+            if shown && api == Messages {
+                body["thinking"] = json!({"type":"adaptive"});
+            }
+            let answer = api.kept(&g, &mut body, stream);
+            let text = match answer["content"].as_array() {
+                Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+                None => answer["content"].as_str().unwrap().to_owned(),
+            };
+            assert_eq!(text, "{\"a\": 1}", "{api:?} shown={shown} stream={stream}");
+            assert_eq!(answer.to_string().contains("Plan it."), shown && !stream, "{answer}");
+            body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+            api.kept(&g, &mut body, stream);
+            assert!(api.went_on(&g), "{api:?} shown={shown} stream={stream}: {}", g.log());
+            finish(&g);
+        }
+    }
 }
 
 /// Each answer of a tool exchange has its own form: a whole one keeps the fence before a call.

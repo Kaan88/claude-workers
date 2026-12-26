@@ -1,5 +1,6 @@
 //! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
-use crate::run::{self, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
+use crate::run::{self, AnswerBlock, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
 use crate::stream::Usage;
@@ -1032,14 +1033,14 @@ async fn answer(
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
         let parsing = request.clone();
-        let config_state = state.clone();
+        let parse_routing = routing.clone();
         let parse_limits = limits.clone();
         let (chat, reply) = image_work::blocking(move || {
             let _reservation = parsing;
             let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
             // Keep the body and its read permits in the worker if the client disconnects.
             let body = body;
-            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.routing())
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &parse_routing)
         })
         .await??;
         image_reply = Some((reply, request));
@@ -1120,22 +1121,6 @@ async fn answer(
             }
         }
     }
-    if !backend.supports_image_input()
-        && (shape.images > 0
-            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
-    {
-        // The run that waits for these results can never get them.
-        let mut results = chat.trailing_results();
-        if results.is_empty() {
-            use openai::AfterResults::{Reminders, UserTurn, Words};
-            if let Some(Reminders(with) | UserTurn(with) | Words(with, _)) = chat.after_results() {
-                results = with;
-            }
-        }
-        results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
-        run::abandon(&state.registry, &results, key.as_ref());
-        return Err(Refusal::AgyImages);
-    }
     // Reserve before possibly abandoning a waiting turn. A competing request
     // must not start another run in the gap between eviction and replacement.
     let reservation = match (session, key.as_ref()) {
@@ -1210,8 +1195,10 @@ async fn answer(
             used.clone_from(&handle.effort_used);
             handle.tool_history(&chat, &limits);
             let words = words.map(|said| {
-                let nonce = random_hex(8).ok().filter(|_| backend == run::Backend::Agy);
-                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.text());
+                let whole = handle.long_results.as_ref().and_then(|long| {
+                    let nonce = random_hex(8).ok()?;
+                    Some(chat.prompt(&nonce).1.marked_text(&long.view))
+                });
                 run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
             });
             if !run::resume(&handle, results, words, &chat, payer(), sink).await {
@@ -1234,16 +1221,18 @@ async fn answer(
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
     let model = client_model;
     let writer = match route {
-        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
+        Route::Messages => {
+            Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model, chat.show_thinking))
+        }
         Route::Complete => {
             Writer::AnthropicCompletion(anthropic::Completion { id: format!("compl_01{}", alnum(22)), model })
         }
-        Route::Responses => Writer::Responses(responses::Writer::new(
+        Route::Responses => Writer::Responses(Box::new(responses::Writer::new(
             format!("resp_{}", random_hex(24).unwrap_or_default()),
             model,
             created,
             echo.unwrap_or_default(),
-        )),
+        ))),
         Route::Completions => Writer::Completions {
             chunks: completions::Chunks { id: format!("cmpl-{}", alnum(29)), model, created },
             usage: chat.include_usage,
@@ -1251,6 +1240,7 @@ async fn answer(
         _ => Writer::OpenAi {
             chunks: Chunks { id: format!("chatcmpl-{}", alnum(29)), model, created, with_usage: chat.include_usage },
             usage: chat.include_usage,
+            reasoning: Default::default(),
         },
     };
     let mut response = if chat.stream {
@@ -1352,7 +1342,7 @@ async fn image_answer(
             },
             Err((message, text, report)) => {
                 meter.failed();
-                return Ok(image_run_error(protocol, message, &text, report));
+                return Ok(image_run_error(protocol, &message, &text, report));
             }
         }
         if index + 1 < reply.count {
@@ -1414,9 +1404,9 @@ impl Drop for Meter {
 
 /// Writes one answer in its protocol's form.
 enum Writer {
-    OpenAi { chunks: Chunks, usage: bool },
+    OpenAi { chunks: Chunks, usage: bool, reasoning: openai::Reasoning },
     Completions { chunks: completions::Chunks, usage: bool },
-    Responses(responses::Writer),
+    Responses(Box<responses::Writer>),
     Anthropic(anthropic::Events),
     AnthropicCompletion(anthropic::Completion),
 }
@@ -1446,9 +1436,41 @@ impl Writer {
         }
     }
 
+    fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.push(thinking).iter().map(|piece| chunks.reasoning(piece)).collect()
+            }
+            Writer::Responses(w) => w.thinking(thinking),
+            Writer::Anthropic(events) => events.thinking(thinking),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
+    /// Whether thinking closes the item or block of the text before it. Chat has one text and keeps
+    /// thinking out of it by itself (`openai::Reasoning`).
+    fn thinking_ends_text(&self) -> bool {
+        matches!(self, Writer::Responses(_) | Writer::Anthropic(_))
+    }
+
+    fn close_thinking(&mut self) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { reasoning, .. } => {
+                reasoning.block_ended();
+                Vec::new()
+            }
+            Writer::Responses(w) => w.close_thinking(),
+            Writer::Anthropic(events) => events.close_thinking(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
     fn text(&mut self, text: &str) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.text();
+                vec![chunks.text(text)]
+            }
             Writer::Completions { chunks, .. } => vec![chunks.text(text)],
             Writer::Responses(w) => w.text(text),
             Writer::Anthropic(events) => events.text(text),
@@ -1459,8 +1481,12 @@ impl Writer {
     /// The last pieces of a stream: the calls (if any), the end and the usage.
     fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, usage: with_usage } => {
-                let mut out: Vec<Bytes> = calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)).collect();
+            Writer::OpenAi { chunks, usage: with_usage, reasoning } => {
+                let mut out = Vec::new();
+                if !calls.is_empty() {
+                    out.extend(reasoning.before_calls().map(|held| chunks.reasoning(&held)));
+                }
+                out.extend(calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)));
                 out.push(chunks.finish(if calls.is_empty() { finish.openai() } else { "tool_calls" }));
                 if *with_usage {
                     out.push(chunks.usage(usage));
@@ -1503,13 +1529,30 @@ impl Writer {
         }
     }
 
-    fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
+    fn whole(
+        &mut self,
+        text: &str,
+        blocks: &[AnswerBlock],
+        calls: &[OutCall],
+        usage: &Usage,
+        finish: &Finish,
+    ) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
-                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
+                let finish = finish.openai();
+                let mut answer =
+                    openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish);
+                let reasoning = openai::reasoning_of(blocks);
+                if !reasoning.is_empty() {
+                    answer["choices"][0]["message"]["reasoning_content"] = reasoning.into();
+                }
+                answer
             }
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
-            Writer::Responses(w) => w.whole(text, calls, usage, finish),
+            Writer::Responses(w) => w.whole_blocks(blocks, calls, usage, finish),
+            Writer::Anthropic(events) if events.show_thinking => {
+                anthropic::message_blocks(&events.id, &events.model, blocks, calls, usage, finish)
+            }
             Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
             Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
         };
@@ -1616,6 +1659,7 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
 
 struct WholeAnswer {
     text: String,
+    blocks: Vec<AnswerBlock>,
     images: Vec<Image>,
     image_report: ImageReport,
     calls: Vec<OutCall>,
@@ -1629,27 +1673,49 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
+) -> Result<WholeAnswer, (Cow<'static, str>, String, ImageReport)> {
     let mut text = String::new();
+    let mut blocks = Vec::new();
+    let mut thinking_open = false;
     let mut images = Vec::new();
     let mut image_report = ImageReport::default();
     let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
+            Some(Event::Thinking(t)) => {
+                if !t.is_empty() {
+                    match (thinking_open, blocks.last_mut()) {
+                        (true, Some(AnswerBlock::Thinking(prev))) => prev.push_str(&t),
+                        _ => {
+                            thinking_open = true;
+                            blocks.push(AnswerBlock::Thinking(t));
+                        }
+                    }
+                }
+            }
+            Some(Event::ThinkingDone) => thinking_open = false,
             Some(Event::Text(t)) => {
+                thinking_open = false;
                 let end = t.floor_char_boundary((max_text - text.len()).min(t.len()));
-                text.push_str(&t[..end]);
+                let piece = &t[..end];
+                text.push_str(piece);
+                if !piece.is_empty() {
+                    match blocks.last_mut() {
+                        Some(AnswerBlock::Text(prev)) => prev.push_str(piece),
+                        _ => blocks.push(AnswerBlock::Text(piece.to_owned())),
+                    }
+                }
             }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
             Some(Event::ToolCalls(calls, usage)) => break (calls, usage.take(), None),
             Some(Event::Done(usage, finish)) => break (Vec::new(), usage.take(), Some(finish)),
             Some(Event::Error(message)) => return Err((message, text, image_report)),
-            None => return Err((ended, text, image_report)),
+            None => return Err((ended.into(), text, image_report)),
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, images, image_report, calls, usage, finish })
+    Ok(WholeAnswer { text, blocks, images, image_report, calls, usage, finish })
 }
 
 async fn whole(
@@ -1659,19 +1725,32 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, images, calls, usage, finish, .. } =
+    let WholeAnswer { text, mut blocks, images, calls, usage, finish, .. } =
         match collect_whole(events, ended, &mut meter, usize::MAX).await {
             Ok(answer) => answer,
             Err((message, ..)) => {
                 meter.failed();
-                return whole_error(protocol, message);
+                return whole_error(protocol, &message);
             }
         };
-    let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
-    let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
-    answer.push_str(&images_markdown(!answer.is_empty(), &images));
+    let mut answer = if json && finish == Some(Finish::Stop) { openai::json_answer(&text) } else { text };
+    if json {
+        // One text, also when thinking came between its pieces: a client reads the JSON from one
+        // item, and a session compares what the client sends back with this text.
+        blocks.retain(|block| matches!(block, AnswerBlock::Thinking(_)));
+        blocks.push(AnswerBlock::Text(answer.clone()));
+    }
+    let Some(finish) = finish else { return writer.whole(&answer, &blocks, &calls, &usage, &Finish::Stop) };
+    let md = images_markdown(!answer.is_empty(), &images);
+    if !md.is_empty() {
+        answer.push_str(&md);
+        match blocks.last_mut() {
+            Some(AnswerBlock::Text(last)) => last.push_str(&md),
+            _ => blocks.push(AnswerBlock::Text(md)),
+        }
+    }
     writer.images(&images);
-    writer.whole(&answer, &calls, &usage, &finish)
+    writer.whole(&answer, &blocks, &calls, &usage, &finish)
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel
@@ -1726,6 +1805,19 @@ fn stream(
             }
             let last = match event {
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
+                Some(Event::Thinking(t)) => {
+                    // What the fence filter holds back stays there: the text has to be the one the
+                    // session remembers (`conversation::Sent`). JSON stays in one piece too: what is
+                    // thought after it began is left out.
+                    if !(json && any_text && writer.thinking_ends_text()) {
+                        out.extend(writer.thinking(&t));
+                    }
+                    false
+                }
+                Some(Event::ThinkingDone) => {
+                    out.extend(writer.close_thinking());
+                    false
+                }
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
                         Some(f) => f.push(&t),
@@ -1766,7 +1858,7 @@ fn stream(
                         }
                         Some(Event::Error(message)) => {
                             meter.failed();
-                            writer.error(message)
+                            writer.error(&message)
                         }
                         _ => {
                             meter.failed();
@@ -1928,6 +2020,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         public: switch,
     };
     let state = Arc::new(State::new(config, parts));
+    state.thinking_display.begin(&state.config.claude, &state.child_env);
     crate::discovery::start(&state, policy, explicit, unconfirmed);
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {

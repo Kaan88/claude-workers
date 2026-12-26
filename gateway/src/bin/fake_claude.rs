@@ -20,6 +20,10 @@
 //!                                // resumed turn whose text the gateway must never pass on
 //!     {"thinking": true},        // a thinking block as CLI 2.1.330 shows it (empty text and
 //!                                // a signature)
+//!     {"thinking": ["First ", "look."]},
+//!                                // one with its text, as with `--thinking-display summarized`
+//!                                // (CLI 2.1.358); with "open": true it does not end
+//!     {"redacted_thinking": true}, // a block the service encrypted
 //!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
 //!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
 //!                                // the service gave no answer: a message of the CLI's own
@@ -52,6 +56,16 @@
 //! `"count_beside": true` in the script, `beside` is how many other fake-claudes were there when it
 //! started: each holds a lock on a file of its own (`live-*`), which goes with its process, on
 //! every system. Only then: Windows does not rename a directory that has an open file in it.
+//!
+//! It takes `--thinking-display` as CLI 2.1.358 does: a value it does not have is refused, before
+//! `--version` is looked at. With `"no_thinking_display": true` in the script it does not know the
+//! option, as CLI 2.1.70. `"count_option_checks": true` adds a line to the file `option-checks`
+//! for each time the gateway asks.
+//!
+//! Without `-p` it plays the interactive CLI, as far as the gateway reads it: it draws nothing and
+//! writes the transcript of one turn, `"terminal": {"prompt": "...", "thinking": "...", "text":
+//! "..."}` in the script. The gateway gives such a run a `CLAUDE_CONFIG_DIR` of its own, so the
+//! script (and the record) is then beside the program, a copy of the test's own.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -63,9 +77,26 @@ use serde_json::{json, Value};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) else {
+    let Some(config_dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) else {
         return ExitCode::from(3);
     };
+    let beside_program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    let dir = [Some(config_dir.clone()), beside_program]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.join("script.json").exists())
+        .unwrap_or(config_dir.clone());
+    let read_script = || -> Value {
+        let text = std::fs::read_to_string(dir.join("script.json")).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    };
+    let script = read_script();
+    if let Some(code) = refused_option(&args, &script, &dir) {
+        return code;
+    }
+    if !args.iter().any(|a| a == "-p") && script["terminal"].is_object() {
+        return terminal(&args, &script["terminal"], &config_dir, &dir);
+    }
     let mut prompt = String::new();
     if std::fs::read_to_string(dir.join("script.json")).is_ok_and(|s| s.contains("\"persistent-test\"")) {
         let pid = std::process::id();
@@ -82,10 +113,6 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let script = std::fs::read_to_string(dir.join("script.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_default();
     let catalog = script["catalog"].clone();
     if catalog == true || catalog == "empty" {
         let mut model = String::new();
@@ -157,10 +184,7 @@ fn main() -> ExitCode {
             stdin_json.push(v);
         }
     }
-    let script: Value = std::fs::read_to_string(dir.join("script.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let script = read_script();
     let scenarios = script["scenarios"].as_array().cloned().unwrap_or_default();
     let scenario = scenarios
         .iter()
@@ -236,6 +260,8 @@ fn main() -> ExitCode {
         }
         listed.iter().find(|l| l.len() <= 63 && name.starts_with(&l[..54])).cloned().unwrap_or(name.to_string())
     };
+    // The index of the next content block in the message that is going on.
+    let mut block = 0usize;
     let mut answer = String::new();
     let mut last_results: Vec<(String, String)> = Vec::new();
     let mut next_id = 2u64;
@@ -243,36 +269,41 @@ fn main() -> ExitCode {
     let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
     for step in steps {
         if let Some(text) = step["text"].as_str() {
-            text_deltas(&mut line, text);
+            text_block(&mut line, &mut block, text);
             answer.push_str(text);
         } else if step["echo"].as_bool() == Some(true) {
             let text: String = last_results.iter().map(|(n, r)| format!("{n}={r};")).collect();
-            text_deltas(&mut line, &text);
+            text_block(&mut line, &mut block, &text);
             answer.push_str(&text);
         } else if step["words"] == true {
             let said: String = heard(&record).iter().map(|w| format!("heard {w};")).collect();
-            text_deltas(&mut line, &said);
+            text_block(&mut line, &mut block, &said);
             answer.push_str(&said);
         } else if let Some(calls) = step["tools"].as_array() {
             let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
             let pid = std::process::id();
             let ids: Vec<String> = (0..calls.len()).map(|i| format!("toolu_fake{pid}x{next_id}x{i}")).collect();
-            line(json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "message_start"}}));
+            // The calls belong to the message that has the text and the thinking before them.
+            if block == 0 {
+                line(event(json!({"type": "message_start"})));
+            }
             for (i, call) in calls.iter().enumerate() {
                 let name = format!("mcp__app__{}", cli_name(call["name"].as_str().unwrap_or("")));
                 let input = call["input"].to_string();
                 let (a, b) = input.split_at(input.len() / 2);
-                line(event(json!({"type": "content_block_start", "index": i,
+                line(event(json!({"type": "content_block_start", "index": block,
                     "content_block": {"type": "tool_use", "id": ids[i], "name": name, "input": {}}})));
                 for part in ["", a, b] {
-                    line(event(json!({"type": "content_block_delta", "index": i,
+                    line(event(json!({"type": "content_block_delta", "index": block,
                         "delta": {"type": "input_json_delta", "partial_json": part}})));
                 }
-                line(event(json!({"type": "content_block_stop", "index": i})));
+                line(event(json!({"type": "content_block_stop", "index": block})));
+                block += 1;
             }
             line(event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                 "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 7}})));
             line(event(json!({"type": "message_stop"})));
+            block = 0;
             // One call at a time, as the CLI does.
             last_results.clear();
             for (i, call) in calls.iter().enumerate() {
@@ -333,7 +364,7 @@ fn main() -> ExitCode {
             line(event(json!({"type": "message_stop"})));
             line(json!({"type": "user", "message": {"role": "user", "content": [{"type": "text",
                 "text": "Output token limit hit. Resume directly."}]}}));
-            text_deltas(&mut line, "AFTER-LIMIT");
+            text_block(&mut line, &mut 0, "AFTER-LIMIT");
             line(event(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
                 "usage": {"input_tokens": 5, "output_tokens": 12}})));
             line(json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error"}));
@@ -350,23 +381,46 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         } else if let Some(reason) = step["stop_reason"].as_str() {
             final_reason = reason.to_string();
-        } else if step["thinking"].as_bool() == Some(true) {
-            line(event(json!({"type": "content_block_start", "index": 0,
+        } else if let Some(pieces) = step["thinking"].as_array() {
+            line(event(json!({"type": "content_block_start", "index": block,
                 "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
-            line(event(json!({"type": "content_block_delta", "index": 0,
+            for piece in pieces {
+                line(event(json!({"type": "content_block_delta", "index": block,
+                    "delta": {"type": "thinking_delta", "thinking": piece}})));
+            }
+            if step["open"] != true {
+                line(event(json!({"type": "content_block_delta", "index": block,
+                    "delta": {"type": "signature_delta", "signature": "FAKE-SIGNATURE"}})));
+                line(event(json!({"type": "content_block_stop", "index": block})));
+            }
+            block += 1;
+        } else if step["redacted_thinking"] == true {
+            line(event(json!({"type": "content_block_start", "index": block,
+                "content_block": {"type": "redacted_thinking", "data": "FAKE-ENCRYPTED"}})));
+            line(event(json!({"type": "content_block_stop", "index": block})));
+            block += 1;
+        } else if step["thinking"].as_bool() == Some(true) {
+            line(event(json!({"type": "content_block_start", "index": block,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+            line(event(json!({"type": "content_block_delta", "index": block,
                 "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 50}})));
-            line(event(json!({"type": "content_block_delta", "index": 0,
+            line(event(json!({"type": "content_block_delta", "index": block,
                 "delta": {"type": "signature_delta", "signature": "FAKE-SIGNATURE"}})));
-            line(event(json!({"type": "content_block_stop", "index": 0})));
+            line(event(json!({"type": "content_block_stop", "index": block})));
+            block += 1;
         } else if let Some(bytes) = step["big_text"].as_u64() {
             let piece = "x".repeat(64 * 1024);
             let mut left = bytes as usize;
+            line(event(json!({"type": "content_block_start", "index": block,
+                "content_block": {"type": "text", "text": ""}})));
             while left > 0 {
                 let n = left.min(piece.len());
-                line(event(json!({"type": "content_block_delta", "index": 0,
+                line(event(json!({"type": "content_block_delta", "index": block,
                     "delta": {"type": "text_delta", "text": &piece[..n]}})));
                 left -= n;
             }
+            line(event(json!({"type": "content_block_stop", "index": block})));
+            block += 1;
         } else if step["spawn_child"].as_bool() == Some(true) {
             // A process the CLI starts and leaves behind, as a shell tool might: it stays in the
             // CLI's process group and keeps the CLI's output open. Recorded so that a test can
@@ -397,7 +451,7 @@ fn main() -> ExitCode {
         lifecycle(&v, "started");
         let text = text_of(&v);
         line(event(json!({"type": "message_start", "message": {"usage": {"input_tokens": 50, "output_tokens": 1}}})));
-        text_deltas(&mut line, &format!("later {text}"));
+        text_block(&mut line, &mut 0, &format!("later {text}"));
         hear(&mut record, &v, text);
         save(&dir, &record);
         line(event(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
@@ -480,15 +534,75 @@ fn event(e: Value) -> Value {
     json!({"type": "stream_event", "parent_tool_use_id": null, "event": e})
 }
 
-fn text_deltas(line: &mut impl FnMut(Value), text: &str) {
+/// Answers for `--thinking-display`: see the top.
+fn refused_option(args: &[String], script: &Value, dir: &Path) -> Option<ExitCode> {
+    let value = arg_after(args, "--thinking-display")?;
+    let version = args.iter().any(|a| a == "--version");
+    if version && script["count_option_checks"] == true {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("option-checks")).unwrap();
+        file.write_all(b"asked\n").unwrap();
+    }
+    if script["no_thinking_display"] == true {
+        if version {
+            println!("2.1.70 (Claude Code)");
+            return Some(ExitCode::SUCCESS);
+        }
+        eprintln!("error: unknown option '--thinking-display'");
+        return Some(ExitCode::FAILURE);
+    }
+    if matches!(value.as_str(), "summarized" | "omitted" | "highlights") {
+        return None;
+    }
+    eprintln!(
+        "error: option '--thinking-display <display>' argument '{value}' is invalid. Allowed choices are \
+         summarized, omitted, highlights."
+    );
+    Some(ExitCode::FAILURE)
+}
+
+/// One turn of the interactive CLI, as its transcript has it: see the top.
+fn terminal(args: &[String], turn: &Value, config_dir: &Path, dir: &Path) -> ExitCode {
+    let Some(sid) = arg_after(args, "--session-id") else { return ExitCode::from(7) };
+    save(dir, &json!({"pid": std::process::id(), "args": args}));
+    let project = config_dir.join("projects").join("fake");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut content = vec![];
+    if !turn["thinking"].is_null() {
+        content.push(json!({"type": "thinking", "thinking": turn["thinking"], "signature": "FAKE-SIGNATURE"}));
+    }
+    content.push(json!({"type": "text", "text": turn["text"]}));
+    let lines = [
+        json!({"type": "user", "message": {"role": "user", "content": turn["prompt"]}}),
+        json!({"type": "assistant", "message": {"id": "msg_fake", "model": "claude-opus-5-6", "role": "assistant",
+            "content": content, "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 9}}}),
+        json!({"type": "system", "subtype": "turn_duration"}),
+    ];
+    let mut text = String::new();
+    for mut line in lines {
+        line["sessionId"] = json!(sid);
+        line["entrypoint"] = json!("cli");
+        text.push_str(&format!("{line}\n"));
+    }
+    std::fs::write(project.join(format!("{sid}.jsonl")), text).unwrap();
+    // It stays open until the gateway ends it.
+    std::thread::sleep(Duration::from_secs(30));
+    ExitCode::SUCCESS
+}
+
+/// One text block, and the index of the one after it.
+fn text_block(line: &mut impl FnMut(Value), block: &mut usize, text: &str) {
+    let index = *block;
+    *block += 1;
+    line(event(json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})));
     let mid = text.char_indices().nth(text.chars().count() / 2).map(|(i, _)| i).unwrap_or(0);
     for part in [&text[..mid], &text[mid..]] {
         if !part.is_empty() {
             line(event(
-                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}}),
+                json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": part}}),
             ));
         }
     }
+    line(event(json!({"type": "content_block_stop", "index": index})));
 }
 
 fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {

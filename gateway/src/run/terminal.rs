@@ -435,7 +435,13 @@ impl Transcript {
                     events.push(CliEvent::ToolInput { index, partial: block["input"].to_string() });
                     events.push(CliEvent::BlockStop { index });
                 }
-                "thinking" | "redacted_thinking" => (),
+                "thinking" => {
+                    if let Some(t) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
+                        events.push(CliEvent::Thinking { index, text: t.into() });
+                        events.push(CliEvent::BlockStop { index });
+                    }
+                }
+                "redacted_thinking" => (),
                 _ => return None,
             }
         }
@@ -567,11 +573,22 @@ mod tests {
         assert!(t.events(&done).is_none());
         let reply = line(
             "assistant",
-            json!({"id":"b","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"output_tokens":7}}),
+            json!({"id":"b","content":[
+                {"type":"thinking","thinking":"step 1","signature":"sig_1"},
+                {"type":"redacted_thinking","data":"ENC"},
+                {"type":"text","text":"ok"}
+            ],"stop_reason":"end_turn","usage":{"output_tokens":7}}),
         );
-        assert!(
-            matches!(t.events(&reply).unwrap().as_slice(),[CliEvent::MessageStart{..},CliEvent::Text(text),CliEvent::MessageEnd{usage,..}] if text=="ok" && usage.output==7)
-        );
+        assert!(matches!(
+            t.events(&reply).unwrap().as_slice(),
+            [
+                CliEvent::MessageStart { .. },
+                CliEvent::Thinking { index: 0, text: thought },
+                CliEvent::BlockStop { index: 0 },
+                CliEvent::Text(text),
+                CliEvent::MessageEnd { usage, .. }
+            ] if thought == "step 1" && text == "ok" && usage.output == 7
+        ));
         assert!(matches!(t.events(&done).unwrap().as_slice(), [CliEvent::Result { is_error: false, .. }]));
     }
 
@@ -595,7 +612,7 @@ mod tests {
             .envs(crate::cli::child_env(&|k| std::env::var_os(k), None, Duration::from_secs(60)))
             .env("ANTHROPIC_API_KEY", "only-a-test-key-for-local-probe")
             .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-            .args(crate::cli::common_arguments("haiku", None, crate::cli::SystemArg::None, None));
+            .args(crate::cli::common_arguments("haiku", None, crate::cli::SystemArg::None, None, true));
         let id = crate::secret::random_hex(16).unwrap();
         let dir = RunDir::create(&id).unwrap();
         assert!(dir.restrict().await);

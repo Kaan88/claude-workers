@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use crate::config::Limits;
 use crate::image::Image;
 use crate::openai::{self, CallIn, ChatRequest, Choice, Content, Message, OutCall, Refusal, ToolDef};
-use crate::run::Finish;
+use crate::run::{AnswerBlock, Finish};
 use crate::stream::Usage;
 
 /// What the response object repeats of the request (as the API does), and what the answer needs
@@ -288,8 +288,10 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     match body.get("input") {
         Some(Value::String(text)) => messages.push(Message::User(Content::from(text.as_str()))),
         Some(Value::Array(items)) => {
-            if items.len() > limits.max_messages {
-                return Err(Refusal::TooManyMessages(openai::Over { got: items.len(), max: limits.max_messages }));
+            // The reasoning of earlier turns is skipped below: it takes no message's place.
+            let got = items.iter().filter(|item| item["type"] != "reasoning").count();
+            if got > limits.max_messages {
+                return Err(Refusal::TooManyMessages(openai::Over { got, max: limits.max_messages }));
             }
             for item in items {
                 read_item(item, &mut messages, limits, &mut images)?;
@@ -373,7 +375,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
 // ---- answers --------------------------------------------------------------------------------
 
 /// The API's usage object. Cache reads and writes count as input tokens, and the model's
-/// thinking, which the answer does not show, is the output's `reasoning_tokens`.
+/// thinking is the output's `reasoning_tokens`, whether or not the answer shows its text.
 fn usage_json(u: &Usage) -> Value {
     let input = u.prompt();
     let mut usage = json!({
@@ -392,6 +394,23 @@ fn usage_json(u: &Usage) -> Value {
 fn text_item(id: &str, text: &str, status: &str) -> Value {
     json!({"type": "message", "id": id, "status": status, "role": "assistant",
         "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn reasoning_item(id: &str, text: Option<&str>) -> Value {
+    match text {
+        Some(text) => json!({
+            "type": "reasoning",
+            "id": id,
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": text}],
+        }),
+        None => json!({
+            "type": "reasoning",
+            "id": id,
+            "status": "in_progress",
+            "summary": [],
+        }),
+    }
 }
 
 /// A function call as an output item. A tool of a namespace is named as the API names it: the
@@ -414,6 +433,8 @@ pub struct Writer {
     echo: Echo,
     seq: u64,
     items: usize,
+    /// The open reasoning item: its id and summary text so far.
+    thinking: Option<(String, String)>,
     /// The open text item: its id and text so far.
     open: Option<(String, String)>,
     output: Vec<Value>,
@@ -431,7 +452,18 @@ fn image_item(id: &str, image: Option<&Image>) -> Value {
 
 impl Writer {
     pub fn new(id: String, model: String, created: u64, echo: Echo) -> Self {
-        Writer { id, model, created, echo, seq: 0, items: 0, open: None, output: Vec::new(), images: Vec::new() }
+        Writer {
+            id,
+            model,
+            created,
+            echo,
+            seq: 0,
+            items: 0,
+            thinking: None,
+            open: None,
+            output: Vec::new(),
+            images: Vec::new(),
+        }
     }
 
     /// Images the model generated: after the text, an `image_generation_call` item for each.
@@ -501,8 +533,61 @@ impl Writer {
         Bytes::from(out)
     }
 
+    pub fn thinking(&mut self, text: &str) -> Vec<Bytes> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.close_text(&mut out);
+        let index = self.output.len();
+        if self.thinking.is_none() {
+            let id = self.item_id("rs");
+            let item = reasoning_item(&id, None);
+            out.push(self.event("response.output_item.added", json!({"output_index": index, "item": item})));
+            let part = json!({"type": "summary_text", "text": ""});
+            out.push(self.event(
+                "response.reasoning_summary_part.added",
+                json!({"item_id": id, "output_index": index, "summary_index": 0, "part": part}),
+            ));
+            self.thinking = Some((id, String::new()));
+        }
+        let id = self.thinking.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+        if let Some((_, all)) = self.thinking.as_mut() {
+            all.push_str(text);
+        }
+        out.push(self.event(
+            "response.reasoning_summary_text.delta",
+            json!({"item_id": id, "output_index": index, "summary_index": 0, "delta": text}),
+        ));
+        out
+    }
+
+    fn finish_thinking(&mut self, out: &mut Vec<Bytes>) {
+        let Some((id, text)) = self.thinking.take() else { return };
+        let index = self.output.len();
+        out.push(self.event(
+            "response.reasoning_summary_text.done",
+            json!({"item_id": id, "output_index": index, "summary_index": 0, "text": text}),
+        ));
+        let part = json!({"type": "summary_text", "text": text});
+        out.push(self.event(
+            "response.reasoning_summary_part.done",
+            json!({"item_id": id, "output_index": index, "summary_index": 0, "part": part}),
+        ));
+        let item = reasoning_item(&id, Some(&text));
+        out.push(self.event("response.output_item.done", json!({"output_index": index, "item": item})));
+        self.output.push(item);
+    }
+
+    pub fn close_thinking(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        self.finish_thinking(&mut out);
+        out
+    }
+
     pub fn text(&mut self, text: &str) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         let index = self.output.len();
         if self.open.is_none() {
             let id = self.item_id("msg");
@@ -547,6 +632,7 @@ impl Writer {
     /// The last events: the calls (if any), then `response.completed` (or `response.incomplete`).
     pub fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         self.close_text(&mut out);
         for image in std::mem::take(&mut self.images) {
             let index = self.output.len();
@@ -587,6 +673,7 @@ impl Writer {
     /// for a terminal response event get one).
     pub fn error(&mut self, message: &str, code: &str) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         self.close_text(&mut out);
         out.push(self.event("error", json!({"code": code, "message": message, "param": null})));
         let mut response = self.object("failed", &self.output, None, None);
@@ -595,12 +682,21 @@ impl Writer {
         out
     }
 
-    /// A whole answer.
-    pub fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
+    /// A whole answer with ordered thinking and text blocks.
+    pub fn whole_blocks(&mut self, blocks: &[AnswerBlock], calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
         let mut output = Vec::new();
-        if !text.is_empty() {
-            let id = self.item_id("msg");
-            output.push(text_item(&id, text, "completed"));
+        for block in blocks {
+            match block {
+                AnswerBlock::Thinking(thinking) if !thinking.is_empty() => {
+                    let id = self.item_id("rs");
+                    output.push(reasoning_item(&id, Some(thinking)));
+                }
+                AnswerBlock::Text(text) if !text.is_empty() => {
+                    let id = self.item_id("msg");
+                    output.push(text_item(&id, text, "completed"));
+                }
+                _ => {}
+            }
         }
         for image in std::mem::take(&mut self.images) {
             let id = self.item_id("ig");
@@ -613,6 +709,12 @@ impl Writer {
         let cut = matches!(finish, Finish::Length | Finish::Refusal) && calls.is_empty();
         let status = if cut { "incomplete" } else { "completed" };
         self.object(status, &output, Some(usage), Some(finish))
+    }
+
+    /// A whole answer.
+    #[cfg(test)]
+    pub fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
+        self.whole_blocks(&[AnswerBlock::Text(text.to_owned())], calls, usage, finish)
     }
 }
 
@@ -847,5 +949,133 @@ mod tests {
         let ended: String =
             w.end(&[], &usage, &Finish::Length).iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
         assert!(ended.contains("event: response.incomplete"));
+    }
+
+    #[test]
+    fn reasoning_sent_back_changes_nothing_of_the_conversation() {
+        let thought = |text: &str| {
+            json!({"type": "reasoning", "id": "rs_1", "status": "completed", "encrypted_content": null,
+                "summary": [{"type": "summary_text", "text": text}]})
+        };
+        let said = |text: &str| json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]});
+        let call = json!({"type": "function_call", "call_id": "c1", "name": "look", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "c1", "output": "found"});
+        let ask = json!({"role": "user", "content": "hi"});
+        let with = json!([
+            ask,
+            thought("one"),
+            said("A"),
+            thought("two"),
+            said("B"),
+            thought("three"),
+            call,
+            result,
+            thought("four"),
+            said("C"),
+            ask
+        ]);
+        // As it was before answers had reasoning: one text in one item.
+        let without = json!([ask, said("AB"), call, result, said("C"), ask]);
+        let models = ["haiku".to_string()];
+        let read = |input: &Value, max_messages: usize| {
+            let limits = Limits { max_messages, ..Limits::default() };
+            parse_request(json!({"model": "haiku", "input": input}).to_string().as_bytes(), &limits, &models)
+                .map(|(req, _)| format!("{:?}", req.messages))
+        };
+        let plain = read(&without, 6).unwrap();
+        assert_eq!(read(&with, 7).unwrap(), plain, "the seven other items are within the limit");
+        assert!(matches!(read(&with, 6), Err(Refusal::TooManyMessages(openai::Over { got: 7, max: 6 }))));
+        assert!(!plain.contains("three"));
+    }
+
+    #[test]
+    fn writes_reasoning_items_in_order_and_closes_cut_streams() {
+        let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: "{}".into() }];
+        let usage = Usage { input: 3, output: 9, thinking: 5, ..Default::default() };
+        let mut w = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, Echo::default());
+        let mut all = vec![w.start()];
+        all.extend(w.thinking("Step 1. "));
+        all.extend(w.thinking("Step 2."));
+        all.extend(w.close_thinking());
+        all.extend(w.thinking("Step 3."));
+        all.extend(w.text("Answer."));
+        all.extend(w.end(&calls, &usage, &Finish::Stop));
+        let text: String = all.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        let kinds: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+        assert_eq!(
+            kinds,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        let data: Vec<Value> =
+            text.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
+        let seqs: Vec<u64> = data.iter().map(|d| d["sequence_number"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, (0..data.len() as u64).collect::<Vec<u64>>());
+        let output = data.last().unwrap()["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 4);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert!(output[0]["id"].as_str().unwrap().starts_with("rs_"));
+        assert_eq!(output[0]["status"], "completed");
+        assert_eq!(output[0]["summary"], json!([{"type": "summary_text", "text": "Step 1. Step 2."}]));
+        assert!(output[0].get("encrypted_content").is_none());
+        assert_eq!(output[1]["summary"], json!([{"type": "summary_text", "text": "Step 3."}]));
+        assert_eq!(output[2]["type"], "message");
+        assert_eq!(output[2]["content"][0]["text"], "Answer.");
+        assert_eq!(output[3]["type"], "function_call");
+
+        // Whole answer preserves exact block order before tool calls.
+        let mut w_whole = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, Echo::default());
+        let whole = w_whole.whole_blocks(
+            &[
+                AnswerBlock::Thinking("Step 1. Step 2.".into()),
+                AnswerBlock::Thinking("Step 3.".into()),
+                AnswerBlock::Text("Answer.".into()),
+            ],
+            &calls,
+            &usage,
+            &Finish::Stop,
+        );
+        assert_eq!(whole["output"], json!(output));
+
+        // Cut-off stream during thinking closes the partial reasoning item before response.failed.
+        let mut cut = Writer::new("resp_cut00".into(), "fable".into(), 1, Echo::default());
+        let mut cut_bytes = vec![cut.start()];
+        cut_bytes.extend(cut.thinking("Half thought"));
+        cut_bytes.extend(cut.error("upstream failed", "server_error"));
+        let cut_text: String = cut_bytes.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        let cut_data: Vec<Value> = cut_text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let failed = &cut_data.last().unwrap()["response"];
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["output"][0]["summary"], json!([{"type": "summary_text", "text": "Half thought"}]));
     }
 }

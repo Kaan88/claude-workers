@@ -49,6 +49,7 @@ pub mod secret;
 pub mod server;
 pub mod state;
 pub mod stream;
+mod thinking_display;
 pub mod unit;
 pub mod usage;
 pub mod web;
