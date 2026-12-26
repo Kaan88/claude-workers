@@ -24,6 +24,8 @@ pub const LOST_KEEP_MS: u64 = 24 * 60 * MIN_MS;
 pub const SLOT_BEAT_MS: u64 = 5000;
 pub const SLOT_STALE_MS: u64 = 30000;
 pub const MESSAGE_RELAY_MS: u64 = 15000;
+pub const DEFAULT_GROUP_MS: u64 = 5000;
+pub const MAX_GROUP_MS: u64 = 30000;
 
 pub const CLAUDE_PROVIDER: &str = "claude-code";
 pub const CODEX_PROVIDER: &str = "codex";
@@ -76,6 +78,12 @@ pub fn wait_limit(env_val: Option<f64>) -> f64 {
         Some(v) if v.is_finite() && v > 0.0 => v,
         _ => 50.0,
     }
+}
+
+pub fn group_window_ms(raw: Option<&str>) -> u64 {
+    env_number(raw, DEFAULT_GROUP_MS as f64, 0.0)
+        .min(MAX_GROUP_MS as f64)
+        .floor() as u64
 }
 
 pub fn is_uuid(s: &str) -> bool {
@@ -963,6 +971,7 @@ pub struct Config {
     pub max_reply: usize,
     pub keep_days: f64,
     pub wait_env: Option<f64>,
+    pub group_ms: u64,
     pub progress_ms: u64,
     #[allow(dead_code)] // Used in Phase 1b graceful shutdown
     pub shutdown_ms: u64,
@@ -1085,6 +1094,7 @@ impl Config {
                 t.parse::<f64>().ok()
             }
         });
+        let group_ms = group_window_ms(env_str("WORKERS_GROUP_MS").as_deref());
         let progress_ms =
             env_number(env_str("WORKERS_PROGRESS_MS").as_deref(), 20000.0, 0.0).max(250.0) as u64;
         let shutdown_ms =
@@ -1135,6 +1145,7 @@ impl Config {
             max_reply,
             keep_days,
             wait_env,
+            group_ms,
             progress_ms,
             shutdown_ms,
             include_free: env_str("WORKERS_OPENCODE_INCLUDE_FREE").as_deref() == Some("1"),
@@ -3736,5 +3747,17 @@ mod tests {
         );
         assert!(!agy.supported);
         assert_eq!(agy.fact, "context cap not supported by agy");
+    }
+
+    #[test]
+    fn group_window_ms_bounds_and_fallbacks() {
+        assert_eq!(group_window_ms(None), DEFAULT_GROUP_MS);
+        assert_eq!(group_window_ms(Some("")), DEFAULT_GROUP_MS);
+        assert_eq!(group_window_ms(Some("-5")), DEFAULT_GROUP_MS);
+        assert_eq!(group_window_ms(Some("abc")), DEFAULT_GROUP_MS);
+        assert_eq!(group_window_ms(Some("0")), 0);
+        assert_eq!(group_window_ms(Some("1200")), 1200);
+        assert_eq!(group_window_ms(Some("999999")), MAX_GROUP_MS);
+        assert_eq!(group_window_ms(Some("1e25")), MAX_GROUP_MS);
     }
 }

@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use workers_core::{identity::ancestors, workers::WorkerRuns};
 
 pub const TASKS_EXT: &str = "io.modelcontextprotocol/tasks";
@@ -215,7 +215,7 @@ pub fn result_tool(cfg: &Config) -> Value {
     json!({
         "name": "result",
         "description": format!(
-            "Waits for jobs started with `run` and returns their answers. Pass one `job`, or several as `jobs`: ONE call waits until any of them ends (up to {wait} s), then returns each finished one's reply and session id, and a one-line progress report for each still running. Waiting costs nothing; calling again and again does, so make one call and let it wait. With `jobs`, a reply is returned once: call again only while it says jobs are still running; finished ones then show as one line. A timed-out, cancelled or failed job returns a short summary (session, files touched, last text, log path), never the raw log."
+            "Waits for jobs started with `run` and returns their answers. Pass one `job`, or several as `jobs`: ONE call waits until any of them ends (up to {wait} s), then returns each finished one's reply and session id, and a one-line progress report for each still running. When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations and lost jobs return at once. Waiting costs nothing; calling again and again does, so make one call and let it wait. With `jobs`, a reply is returned once: call again only while it says jobs are still running; finished ones then show as one line. A timed-out, cancelled or failed job returns a short summary (session, files touched, last text, log path), never the raw log."
         ),
         "inputSchema": {
             "type": "object",
@@ -291,6 +291,9 @@ pub struct ServerState {
     pub client: ClientInfo,
     pub client_ready: bool,
     pub cancelled_calls: HashSet<String>,
+    pub wait_notify: Arc<Notify>,
+    #[cfg(test)]
+    pub clock_anchor: Option<(tokio::time::Instant, u64)>,
     pub worker_above_cache: Option<String>,
     pub catalog_mode: Option<bool>,
     pub catalog_refresh: Option<watch::Receiver<Option<bool>>>,
@@ -315,10 +318,25 @@ impl ServerState {
             client: ClientInfo::default(),
             client_ready: false,
             cancelled_calls: HashSet::new(),
+            wait_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            clock_anchor: None,
             worker_above_cache: None,
             catalog_mode: None,
             catalog_refresh: None,
         }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some((base_inst, base_wall)) = self.clock_anchor {
+            return base_wall.saturating_add(
+                tokio::time::Instant::now()
+                    .saturating_duration_since(base_inst)
+                    .as_millis() as u64,
+            );
+        }
+        now_ms()
     }
 
     pub fn own_states_map(&self) -> HashMap<String, JobState> {
@@ -332,7 +350,7 @@ impl ServerState {
         if let Some(job) = self.jobs.get(id) {
             return (Some(job.state.clone()), true);
         }
-        (self.store.current(id), false)
+        (self.store.shared_state(id, self.now_ms()), false)
     }
 
     pub fn full_id(&self, id: &str) -> String {
@@ -895,6 +913,7 @@ pub async fn handle_message(
             if let Some(req_id) = params.and_then(|p| p.get("requestId")) {
                 let mut st = state.lock().await;
                 st.cancelled_calls.insert(id_key(req_id));
+                st.wait_notify.notify_waiters();
             }
         }
         "tools/list" => {
@@ -1121,213 +1140,107 @@ pub async fn handle_message(
     }
 }
 
-async fn handle_result(
-    state: Arc<Mutex<ServerState>>,
-    tx: &mpsc::UnboundedSender<String>,
-    modern: bool,
-    tasks_offered: bool,
-    req_id: &Value,
-    args: &Map<String, Value>,
-    progress_token: Option<Value>,
-) {
-    let raw_ids: Vec<String> = {
-        let mut v = Vec::new();
-        if let Some(arr) = args.get("jobs").and_then(Value::as_array) {
-            for item in arr {
-                match item {
-                    Value::String(s) => v.push(s.clone()),
-                    other => v.push(other.to_string()),
-                }
-            }
-        }
-        if let Some(j) = args.get("job") {
-            match j {
-                Value::String(s) if !s.is_empty() => v.push(s.clone()),
-                Value::Null | Value::String(_) => {}
-                other => v.push(other.to_string()),
-            }
-        }
-        v
-    };
+/// Routine successes (`done` with `ok: true`) may wait briefly for sibling completions.
+/// Any failure, timeout, cancellation, lost job, or other non-done/non-ok state is urgent.
+pub(crate) fn is_routine_success(s: &JobState) -> bool {
+    s.status == "done" && s.ok
+}
 
-    let (ids, state_dir_str, as_task, wait_secs_limit, progress_ms, look_again_ms) = {
-        let st = state.lock().await;
-        let mut seen = HashSet::new();
-        let mut deduped = Vec::new();
-        for r in raw_ids {
-            let fid = st.full_id(&r);
-            if seen.insert(fid.clone()) {
-                deduped.push(fid);
-            }
-        }
-        (
-            deduped,
-            st.cfg.state_dir.display().to_string(),
-            modern && tasks_offered,
-            st.cfg.wait_limit_secs(),
-            st.cfg.progress_ms,
-            st.cfg.look_again_ms,
-        )
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitAction {
+    Return,
+    WaitUntil(tokio::time::Instant),
+}
 
-    if ids.is_empty() {
-        tool_reply(tx, modern, req_id, "pass `job` or `jobs`".into(), true);
-        return;
-    }
+#[allow(clippy::too_many_arguments)]
+fn decide_wait(
+    ids_len: usize,
+    delivered: &HashSet<String>,
+    found: &[(String, Option<JobState>)],
+    group_ms: u64,
+    until: tokio::time::Instant,
+    group_deadline: &mut Option<tokio::time::Instant>,
+    now_inst: tokio::time::Instant,
+    now_wall: u64,
+) -> WaitAction {
+    let pending = found
+        .iter()
+        .any(|(_, opt)| opt.as_ref().is_some_and(JobState::is_pending));
 
-    let look = |st: &ServerState| -> Vec<(String, Option<JobState>)> {
-        ids.iter()
-            .map(|jid| (jid.clone(), st.current_job_state(jid).0))
-            .collect()
-    };
-
-    let mut found = {
-        let st = state.lock().await;
-        look(&st)
-    };
-
-    if found.iter().all(|(_, s)| s.is_none()) {
-        let plural = if ids.len() > 1 { "s" } else { "" };
-        tool_reply(
-            tx,
-            modern,
-            req_id,
-            format!(
-                "unknown job{plural} {} (no state in {state_dir_str}; any edits made are still on disk)",
-                ids.join(", ")
-            ),
-            true,
-        );
-        return;
-    }
-
-    let is_ready = |st: &ServerState, found: &[(String, Option<JobState>)]| -> bool {
-        found.iter().any(|(jid, opt)| {
-            opt.as_ref().is_some_and(|s| {
-                !s.is_pending() && (ids.len() == 1 || !st.store.delivered.contains(jid))
-            })
-        })
-    };
-    let any_pending = |found: &[(String, Option<JobState>)]| -> bool {
-        found
+    if ids_len == 1 {
+        let ready = found
             .iter()
-            .any(|(_, opt)| opt.as_ref().is_some_and(JobState::is_pending))
-    };
-
-    if as_task {
-        let mut st = state.lock().await;
-        if !is_ready(&st, &found) && any_pending(&found) {
-            let running: Vec<String> = found
-                .iter()
-                .filter(|(_, opt)| opt.as_ref().is_some_and(JobState::is_pending))
-                .map(|(jid, _)| jid.clone())
-                .collect();
-            let now = now_ms();
-            let again = running.iter().all(|jid| {
-                now.saturating_sub(st.store.looked.get(jid).copied().unwrap_or(0)) < look_again_ms
-            });
-            if !again {
-                for jid in &running {
-                    st.store.looked.insert(jid.clone(), now);
-                }
-            } else {
-                tool_reply(
-                    tx,
-                    modern,
-                    req_id,
-                    format!("{} still running. {TASK_WAIT}", running.join(", ")),
-                    false,
-                );
-                return;
-            }
+            .any(|(_, opt)| opt.as_ref().is_some_and(|s| !s.is_pending()));
+        if ready || !pending || now_inst >= until {
+            return WaitAction::Return;
         }
+        return WaitAction::WaitUntil(until);
     }
 
-    let most = if as_task { 0.0 } else { wait_secs_limit };
-    let asked = args.get("wait_seconds").and_then(Value::as_f64);
-    let wait_s = match asked {
-        Some(v) if v.is_finite() => v.clamp(0.0, most),
-        _ => most,
-    };
-    let until = now_ms() + (wait_s * 1000.0) as u64;
+    let mut any_ready = false;
+    let mut has_urgent = false;
+    let mut earliest_deadline: Option<tokio::time::Instant> = None;
 
-    let req_key = id_key(req_id);
-    let mut told = now_ms();
-    let mut beat: u64 = 0;
-
-    loop {
-        let (done_waiting, cancelled) = {
-            let mut st = state.lock().await;
-            if st.cancelled_calls.remove(&req_key) {
-                (true, true)
-            } else if is_ready(&st, &found) || !any_pending(&found) || now_ms() >= until {
-                (true, false)
-            } else {
-                if let Some(ref tok) = progress_token {
-                    let now = now_ms();
-                    if now.saturating_sub(told) >= progress_ms {
-                        told = now;
-                        beat += 1;
-                        let msg: String = found
-                            .iter()
-                            .filter_map(|(_, opt)| opt.as_ref().filter(|s| s.is_pending()))
-                            .map(|s| st.store.progress_short(s, now))
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                            .chars()
-                            .take(300)
-                            .collect();
-                        send_msg(
-                            tx,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/progress",
-                                "params": {
-                                    "progressToken": tok,
-                                    "progress": beat,
-                                    "message": msg,
-                                }
-                            }),
-                        );
-                    }
-                }
-                (false, false)
-            }
+    for (jid, opt) in found {
+        let Some(s) = opt.as_ref() else {
+            continue;
         };
-        if cancelled {
-            return;
+        if s.is_pending() || delivered.contains(jid) {
+            continue;
         }
-        if done_waiting {
+        any_ready = true;
+        if !is_routine_success(s) {
+            has_urgent = true;
             break;
         }
-        let rem = until.saturating_sub(now_ms());
-        let step = rem.min(progress_ms).min(250);
-        let notify = {
-            let st = state.lock().await;
-            found.iter().find_map(|(jid, opt)| {
-                opt.as_ref()
-                    .is_some_and(JobState::is_pending)
-                    .then(|| st.jobs.get(jid).map(|j| j.done_notify.clone()))
-                    .flatten()
-            })
-        };
-        if let Some(n) = notify {
-            tokio::select! {
-                _ = n.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(step)) => {}
-            }
-        } else {
-            tokio::time::sleep(Duration::from_millis(step)).await;
-        }
-        let st = state.lock().await;
-        found = look(&st);
+        let elapsed = s.finished.map_or(0, |f| now_wall.saturating_sub(f));
+        let rem_ms = group_ms.saturating_sub(elapsed);
+        let cand = now_inst + Duration::from_millis(rem_ms);
+        earliest_deadline = Some(match earliest_deadline {
+            Some(prev) => prev.min(cand),
+            None => cand,
+        });
     }
 
-    let mut st = state.lock().await;
-    if st.cancelled_calls.remove(&req_key) {
-        return;
+    if !any_ready {
+        *group_deadline = None;
+        if !pending || now_inst >= until {
+            return WaitAction::Return;
+        }
+        return WaitAction::WaitUntil(until);
     }
-    let now = now_ms();
+
+    if has_urgent || !pending || group_ms == 0 || now_inst >= until {
+        return WaitAction::Return;
+    }
+
+    let cand = earliest_deadline.unwrap_or(now_inst);
+    let latched = match *group_deadline {
+        Some(prev) => prev.min(cand),
+        None => cand,
+    }
+    .min(until);
+    *group_deadline = Some(latched);
+
+    if now_inst >= latched {
+        WaitAction::Return
+    } else {
+        WaitAction::WaitUntil(latched)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_result_reply(
+    st: &mut ServerState,
+    tx: &mpsc::UnboundedSender<String>,
+    modern: bool,
+    as_task: bool,
+    req_id: &Value,
+    ids: &[String],
+    found: &[(String, Option<JobState>)],
+    state_dir_str: &str,
+    now: u64,
+) {
     if ids.len() == 1 {
         let Some(s) = found[0].1.as_ref() else {
             tool_reply(
@@ -1363,7 +1276,7 @@ async fn handle_result(
 
     let mut parts: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
-    for (jid, opt) in &found {
+    for (jid, opt) in found {
         match opt {
             None => lines.push(format!("{jid}: unknown")),
             Some(s) if s.is_pending() => lines.push(st.store.progress(&st.cfg, s, now)),
@@ -1399,6 +1312,217 @@ async fn handle_result(
     }
     parts.push(lines.join("\n"));
     tool_reply(tx, modern, req_id, parts.join("\n\n"), false);
+}
+
+async fn handle_result(
+    state: Arc<Mutex<ServerState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    modern: bool,
+    tasks_offered: bool,
+    req_id: &Value,
+    args: &Map<String, Value>,
+    progress_token: Option<Value>,
+) {
+    let raw_ids: Vec<String> = {
+        let mut v = Vec::new();
+        if let Some(arr) = args.get("jobs").and_then(Value::as_array) {
+            for item in arr {
+                match item {
+                    Value::String(s) => v.push(s.clone()),
+                    other => v.push(other.to_string()),
+                }
+            }
+        }
+        if let Some(j) = args.get("job") {
+            match j {
+                Value::String(s) if !s.is_empty() => v.push(s.clone()),
+                Value::Null | Value::String(_) => {}
+                other => v.push(other.to_string()),
+            }
+        }
+        v
+    };
+
+    let (ids, state_dir_str, as_task, wait_secs_limit, group_ms, progress_ms, look_again_ms, wait_notify) = {
+        let st = state.lock().await;
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::new();
+        for r in raw_ids {
+            let fid = st.full_id(&r);
+            if seen.insert(fid.clone()) {
+                deduped.push(fid);
+            }
+        }
+        (
+            deduped,
+            st.cfg.state_dir.display().to_string(),
+            modern && tasks_offered,
+            st.cfg.wait_limit_secs(),
+            st.cfg.group_ms,
+            st.cfg.progress_ms,
+            st.cfg.look_again_ms,
+            st.wait_notify.clone(),
+        )
+    };
+
+    if ids.is_empty() {
+        tool_reply(tx, modern, req_id, "pass `job` or `jobs`".into(), true);
+        return;
+    }
+
+    let look = |st: &ServerState| -> Vec<(String, Option<JobState>)> {
+        ids.iter()
+            .map(|jid| (jid.clone(), st.current_job_state(jid).0))
+            .collect()
+    };
+
+    let is_ready = |st: &ServerState, found: &[(String, Option<JobState>)]| -> bool {
+        found.iter().any(|(jid, opt)| {
+            opt.as_ref().is_some_and(|s| {
+                !s.is_pending() && (ids.len() == 1 || !st.store.delivered.contains(jid))
+            })
+        })
+    };
+    let any_pending = |found: &[(String, Option<JobState>)]| -> bool {
+        found
+            .iter()
+            .any(|(_, opt)| opt.as_ref().is_some_and(JobState::is_pending))
+    };
+
+    {
+        let mut st = state.lock().await;
+        let found = look(&st);
+        if found.iter().all(|(_, s)| s.is_none()) {
+            let plural = if ids.len() > 1 { "s" } else { "" };
+            tool_reply(
+                tx,
+                modern,
+                req_id,
+                format!(
+                    "unknown job{plural} {} (no state in {state_dir_str}; any edits made are still on disk)",
+                    ids.join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        if as_task && !is_ready(&st, &found) && any_pending(&found) {
+            let running: Vec<String> = found
+                .iter()
+                .filter(|(_, opt)| opt.as_ref().is_some_and(JobState::is_pending))
+                .map(|(jid, _)| jid.clone())
+                .collect();
+            let now = st.now_ms();
+            let again = running.iter().all(|jid| {
+                now.saturating_sub(st.store.looked.get(jid).copied().unwrap_or(0)) < look_again_ms
+            });
+            if !again {
+                for jid in &running {
+                    st.store.looked.insert(jid.clone(), now);
+                }
+            } else {
+                tool_reply(
+                    tx,
+                    modern,
+                    req_id,
+                    format!("{} still running. {TASK_WAIT}", running.join(", ")),
+                    false,
+                );
+                return;
+            }
+        }
+    }
+
+    let most = if as_task { 0.0 } else { wait_secs_limit };
+    let asked = args.get("wait_seconds").and_then(Value::as_f64);
+    let wait_s = match asked {
+        Some(v) if v.is_finite() => v.clamp(0.0, most),
+        _ => most,
+    };
+    let start_inst = tokio::time::Instant::now();
+    let until = start_inst + Duration::from_millis((wait_s * 1000.0) as u64);
+
+    let req_key = id_key(req_id);
+    let mut told = start_inst;
+    let mut beat: u64 = 0;
+    let mut group_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let notified = wait_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let step = {
+            let mut st = state.lock().await;
+            if st.cancelled_calls.remove(&req_key) || tx.is_closed() {
+                return;
+            }
+            let found = look(&st);
+            let now_inst = tokio::time::Instant::now();
+            let now_wall = st.now_ms();
+            match decide_wait(
+                ids.len(),
+                &st.store.delivered,
+                &found,
+                group_ms,
+                until,
+                &mut group_deadline,
+                now_inst,
+                now_wall,
+            ) {
+                WaitAction::Return => {
+                    send_result_reply(
+                        &mut st,
+                        tx,
+                        modern,
+                        as_task,
+                        req_id,
+                        &ids,
+                        &found,
+                        &state_dir_str,
+                        now_wall,
+                    );
+                    return;
+                }
+                WaitAction::WaitUntil(wake_at) => {
+                    if let Some(ref tok) = progress_token {
+                        if now_inst.saturating_duration_since(told)
+                            >= Duration::from_millis(progress_ms)
+                        {
+                            told = now_inst;
+                            beat += 1;
+                            let msg: String = found
+                                .iter()
+                                .filter_map(|(_, opt)| opt.as_ref().filter(|s| s.is_pending()))
+                                .map(|s| st.store.progress_short(s, now_wall))
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                                .chars()
+                                .take(300)
+                                .collect();
+                            send_msg(
+                                tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/progress",
+                                    "params": {
+                                        "progressToken": tok,
+                                        "progress": beat,
+                                        "message": msg,
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    let rem = wake_at.saturating_duration_since(now_inst);
+                    rem.min(Duration::from_millis(progress_ms.min(250)))
+                }
+            }
+        };
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
 }
 
 async fn message_job(state: Arc<Mutex<ServerState>>, id: &str, text: &str) -> (String, bool) {
@@ -2256,5 +2380,696 @@ mod tests {
             line,
             "cx (Codex CLI on gpt-test-unit, not the Claude plan, can generate images, effort high, read-only, can use the network and the user's GitHub sign-in (push, post) in edit jobs: say in the task when it must not): Codex worker"
         );
+    }
+
+    fn test_server(
+        dir: &Path,
+        base_inst: tokio::time::Instant,
+        base_wall: u64,
+        group_ms: u64,
+    ) -> Arc<Mutex<ServerState>> {
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.state_dir = state_dir;
+        cfg.workers_home = dir.to_path_buf();
+        cfg.workers_file = dir.join("workers.json");
+        cfg.quota_file = dir.join("quota.json");
+        cfg.wait_env = Some(50.0);
+        cfg.group_ms = group_ms;
+        cfg.progress_ms = 20_000;
+        let mut st = ServerState::new(cfg);
+        st.clock_anchor = Some((base_inst, base_wall));
+        Arc::new(Mutex::new(st))
+    }
+
+    fn make_job_state(st: &ServerState, id: &str, status: &str) -> JobState {
+        let now = st.now_ms();
+        JobState {
+            id: id.into(),
+            owner: st.store.pid,
+            instance: Some(st.store.instance.clone()),
+            status: status.into(),
+            started: now,
+            running: if status == "running" { Some(now) } else { None },
+            finished: None,
+            last_event: Some(now),
+            directory: st.cfg.state_dir.display().to_string(),
+            session: format!("ses_{id}"),
+            timeout_ms: 60_000,
+            idle_ms: 30_000,
+            tool_idle_ms: Some(30_000),
+            last_tool: String::new(),
+            files: Vec::new(),
+            reply: String::new(),
+            ok: false,
+            log: st.store.log_path(id).to_string_lossy().into_owned(),
+            label: None,
+            worker: Some("w".into()),
+            model: "fake/model".into(),
+            effort: None,
+            effort_default: None,
+            wait_pool: None,
+            wait_memory: None,
+            child_pid: None,
+            child_birth: None,
+            in_flight: None,
+            retry: None,
+            note: None,
+            profile_note: None,
+            service_mode: None,
+            magic_context: None,
+            message_relay: None,
+            messages: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn insert_pending_job(st: &mut ServerState, id: &str, status: &str) {
+        let js = make_job_state(st, id, status);
+        st.store.save_state(&js);
+        st.jobs.insert(
+            id.into(),
+            ActiveJob {
+                state: js,
+                cancelled: false,
+                tree_kill_requested: false,
+                cancel_tx: None,
+                steer_tx: None,
+                done_notify: Arc::new(Notify::new()),
+            },
+        );
+    }
+
+    fn spawn_result_call(
+        state: Arc<Mutex<ServerState>>,
+        req_id: u64,
+        args: Value,
+    ) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let map = args.as_object().cloned().unwrap_or_default();
+        let handle = tokio::spawn(async move {
+            handle_result(state, &tx, false, false, &json!(req_id), &map, None).await;
+        });
+        (handle, rx)
+    }
+
+    fn parse_reply(raw: &str) -> (String, bool) {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let res = &v["result"];
+        let text = res["content"][0]["text"].as_str().unwrap_or("").to_string();
+        let is_err = res["isError"].as_bool().unwrap_or(false);
+        (text, is_err)
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_groups_routine_successes_and_returns_when_last_pending_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+
+        let (handle, mut rx) =
+            spawn_result_call(state.clone(), 1, json!({ "jobs": ["job_t_1", "job_t_2"] }));
+        settle().await;
+
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "answer one".into(), true);
+        }
+        settle().await;
+        assert!(rx.try_recv().is_err(), "routine success must be held while job_t_2 runs");
+
+        // Still held partway through the 5 s window, and not marked delivered yet.
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        settle().await;
+        assert!(rx.try_recv().is_err());
+        assert!(!state.lock().await.store.delivered.contains("job_t_1"));
+
+        // Second job finishes at t = 2500 ms -> no pending jobs left -> return immediately.
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_2", "done", "answer two".into(), true);
+        }
+        settle().await;
+        let raw = rx.try_recv().expect("must return immediately once last job ends");
+        handle.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(2_500));
+
+        let (text, is_err) = parse_reply(&raw);
+        assert!(!is_err);
+        assert!(text.contains("## job_t_1 · done\nanswer one"), "{text}");
+        assert!(text.contains("## job_t_2 · done\nanswer two"), "{text}");
+        assert!(text.ends_with("All done."), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_group_window_is_bounded_and_never_extends_or_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+            insert_pending_job(&mut st, "job_t_3", "running");
+        }
+
+        let (handle, mut rx) = spawn_result_call(
+            state.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+        );
+        settle().await;
+
+        // First routine success at t = 1000 ms sets deadline to t = 6000 ms.
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "one".into(), true);
+        }
+        settle().await;
+        assert!(rx.try_recv().is_err());
+
+        // Second routine success at t = 3500 ms must NOT slide the window to t = 8500 ms.
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_2", "done", "two".into(), true);
+        }
+        settle().await;
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(2_499)).await;
+        settle().await;
+        assert!(rx.try_recv().is_err(), "still 1 ms before group deadline");
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        let raw = rx.try_recv().expect("must return at t = 6000 ms");
+        handle.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(6_000));
+
+        let (text, _) = parse_reply(&raw);
+        assert!(text.contains("## job_t_1 · done\none"), "{text}");
+        assert!(text.contains("## job_t_2 · done\ntwo"), "{text}");
+        assert!(text.contains("1 still running."), "{text}");
+
+        // Next call must not repeat job_t_1 or job_t_2, and must return immediately when job_t_3 ends.
+        let (handle2, mut rx2) = spawn_result_call(
+            state.clone(),
+            2,
+            json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+        );
+        settle().await;
+        assert!(rx2.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(3_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_3", "done", "three".into(), true);
+        }
+        settle().await;
+        let raw2 = rx2.try_recv().expect("last job ends -> immediate return");
+        handle2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(9_000));
+
+        let (text2, _) = parse_reply(&raw2);
+        assert!(!text2.contains("## job_t_1"), "{text2}");
+        assert!(!text2.contains("## job_t_2"), "{text2}");
+        assert!(text2.contains("job_t_1: done, reply already returned"), "{text2}");
+        assert!(text2.contains("job_t_2: done, reply already returned"), "{text2}");
+        assert!(text2.contains("## job_t_3 · done\nthree"), "{text2}");
+        assert!(text2.ends_with("All done."), "{text2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_never_holds_single_job_or_when_no_other_awaited_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+
+        // Single job is never held even though another unrelated job runs.
+        let (handle, mut rx) = spawn_result_call(state.clone(), 1, json!({ "job": "job_t_1" }));
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "solo".into(), true);
+        }
+        settle().await;
+        let raw = rx.try_recv().expect("single job returns immediately");
+        handle.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(1_000));
+        let (text, is_err) = parse_reply(&raw);
+        assert!(!is_err);
+        assert_eq!(text, "solo");
+
+        // Multi-job call with job_t_1 already delivered and only job_t_2 pending returns at once.
+        state.lock().await.store.delivered.insert("job_t_1".into());
+        let (handle2, mut rx2) =
+            spawn_result_call(state.clone(), 2, json!({ "jobs": ["job_t_1", "job_t_2"] }));
+        settle().await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_2", "done", "final".into(), true);
+        }
+        settle().await;
+        let raw2 = rx2.try_recv().expect("no other awaited job runs -> immediate return");
+        handle2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(1_500));
+        let (text2, _) = parse_reply(&raw2);
+        assert!(text2.contains("## job_t_2 · done\nfinal"), "{text2}");
+        assert!(text2.ends_with("All done."), "{text2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_delivers_urgent_states_immediately_with_gathered_routine_reports() {
+        for (idx, (status, ok)) in [
+            ("failed", false),
+            ("timeout", false),
+            ("cancelled", false),
+            ("done", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let base_inst = tokio::time::Instant::now();
+            let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+            {
+                let mut st = state.lock().await;
+                insert_pending_job(&mut st, "job_t_1", "running");
+                insert_pending_job(&mut st, "job_t_2", "running");
+                insert_pending_job(&mut st, "job_t_3", "running");
+            }
+
+            let (handle, mut rx) = spawn_result_call(
+                state.clone(),
+                (idx as u64) + 1,
+                json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+            );
+            settle().await;
+
+            // Gather a routine success first.
+            tokio::time::advance(Duration::from_millis(1_000)).await;
+            {
+                let mut st = state.lock().await;
+                finish_job(&mut st, "job_t_1", "done", "routine ok".into(), true);
+            }
+            settle().await;
+            assert!(rx.try_recv().is_err(), "routine report held before urgent event");
+
+            // Urgent completion arrives at t = 1500 ms while job_t_3 is still running.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            {
+                let mut st = state.lock().await;
+                finish_job(&mut st, "job_t_2", status, format!("urgent {status}"), ok);
+            }
+            settle().await;
+            let raw = rx
+                .try_recv()
+                .unwrap_or_else(|_| panic!("status {status} (ok={ok}) must return immediately"));
+            handle.await.unwrap();
+            assert_eq!(base_inst.elapsed(), Duration::from_millis(1_500));
+
+            let (text, _) = parse_reply(&raw);
+            assert!(text.contains("## job_t_1 · done\nroutine ok"), "{text}");
+            assert!(
+                text.contains(&format!("## job_t_2 · {status}\nurgent {status}")),
+                "{text}"
+            );
+            assert!(text.contains("1 still running."), "{text}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_delivers_lost_job_immediately_with_gathered_routine_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_3", "running");
+            // Foreign running job owned by live PID with matching/empty instance so it stays pending at first.
+            let mut foreign = make_job_state(&st, "job_t_2", "running");
+            foreign.instance = None;
+            st.store.save_state(&foreign);
+        }
+
+        let (handle, mut rx) = spawn_result_call(
+            state.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+        );
+        settle().await;
+
+        // Routine job finishes at t = 1000 ms -> held.
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "gathered".into(), true);
+        }
+        settle().await;
+        assert!(rx.try_recv().is_err());
+
+        // At t = 1500 ms, foreign job's owner instance becomes stale/gone -> reconciled as "lost".
+        tokio::time::advance(Duration::from_millis(500)).await;
+        {
+            let st = state.lock().await;
+            let mut foreign = make_job_state(&st, "job_t_2", "running");
+            foreign.instance = Some("dead-owner-instance".into());
+            st.store.save_state(&foreign);
+        }
+        // Foreign disk state is picked up within one poll tick (<= 250 ms), long before the 5 s window.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        settle().await;
+        let raw = rx
+            .try_recv()
+            .expect("lost job must break grouping window immediately");
+        handle.await.unwrap();
+        assert!(
+            base_inst.elapsed() <= Duration::from_millis(1_750),
+            "elapsed {:?}",
+            base_inst.elapsed()
+        );
+
+        let (text, _) = parse_reply(&raw);
+        assert!(text.contains("## job_t_1 · done\ngathered"), "{text}");
+        assert!(text.contains("## job_t_2 · lost"), "{text}");
+        assert!(text.contains("1 still running."), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_never_delays_past_wait_limit_and_wait_zero_returns_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+
+        // Caller wait_seconds = 2; job_t_1 ends at 1.5 s; group_ms = 5 s -> must still return at 2.0 s.
+        let (handle, mut rx) = spawn_result_call(
+            state.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2"], "wait_seconds": 2 }),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "capped".into(), true);
+        }
+        settle().await;
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(499)).await;
+        settle().await;
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        let raw = rx.try_recv().expect("must return at caller's 2 s wait limit");
+        handle.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(2_000));
+        let (text, _) = parse_reply(&raw);
+        assert!(text.contains("## job_t_1 · done\ncapped"), "{text}");
+        assert!(text.contains("1 still running."), "{text}");
+
+        // wait_seconds: 0 must return a freshly finished routine job at once without holding.
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_3", "running");
+            insert_pending_job(&mut st, "job_t_4", "running");
+            finish_job(&mut st, "job_t_3", "done", "instant peek".into(), true);
+        }
+        let before = base_inst.elapsed();
+        let (handle2, mut rx2) = spawn_result_call(
+            state.clone(),
+            2,
+            json!({ "jobs": ["job_t_3", "job_t_4"], "wait_seconds": 0 }),
+        );
+        settle().await;
+        let raw2 = rx2.try_recv().expect("wait_seconds: 0 must answer at once");
+        handle2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), before);
+        let (text2, _) = parse_reply(&raw2);
+        assert!(text2.contains("## job_t_3 · done\ninstant peek"), "{text2}");
+        assert!(text2.contains("1 still running."), "{text2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_cancelled_while_holding_preserves_report_for_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+
+        let (handle1, mut rx1) =
+            spawn_result_call(state.clone(), 1, json!({ "jobs": ["job_t_1", "job_t_2"] }));
+        settle().await;
+
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "held report".into(), true);
+        }
+        settle().await;
+        assert!(rx1.try_recv().is_err());
+
+        // Caller cancels call 1 while job_t_1 is held.
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            st.cancelled_calls.insert(id_key(&json!(1)));
+            st.wait_notify.notify_waiters();
+        }
+        handle1.await.unwrap();
+        assert!(rx1.try_recv().is_err(), "cancelled call must send no reply");
+        {
+            let st = state.lock().await;
+            assert!(!st.store.delivered.contains("job_t_1"));
+            assert!(!st.store.collected.contains("job_t_1"));
+        }
+
+        // Next call at t = 3000 ms only waits the remaining 3000 ms of job_t_1's window (until t = 6000 ms).
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        let (handle2, mut rx2) =
+            spawn_result_call(state.clone(), 2, json!({ "jobs": ["job_t_1", "job_t_2"] }));
+        settle().await;
+        assert!(rx2.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(2_999)).await;
+        settle().await;
+        assert!(rx2.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        let raw2 = rx2.try_recv().expect("next call receives preserved report");
+        handle2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(6_000));
+        let (text2, _) = parse_reply(&raw2);
+        assert!(text2.contains("## job_t_1 · done\nheld report"), "{text2}");
+        assert!(text2.contains("1 still running."), "{text2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_handover_across_bridges_preserves_held_reports_and_delivers_urgent_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let base_wall = 1_700_000_000_000;
+        let bridge_a = test_server(dir.path(), base_inst, base_wall, 5_000);
+        let bridge_b = test_server(dir.path(), base_inst, base_wall, 5_000);
+
+        // Case 1: bridge_a holds routine job_t_1, then exits/hands over (cancelling job_t_2).
+        // bridge_b calls result and immediately gets BOTH job_t_1 and job_t_2.
+        {
+            let mut st = bridge_a.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+        let (handle_a, mut rx_a) = spawn_result_call(
+            bridge_a.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2"] }),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = bridge_a.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "from bridge A".into(), true);
+        }
+        settle().await;
+        assert!(rx_a.try_recv().is_err());
+
+        // Handover at t = 2000 ms: bridge_a's call is dropped and job_t_2 is cancelled on shutdown.
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = bridge_a.lock().await;
+            st.cancelled_calls.insert(id_key(&json!(1)));
+            finish_job(
+                &mut st,
+                "job_t_2",
+                "cancelled",
+                "session closed on handover".into(),
+                false,
+            );
+        }
+        handle_a.await.unwrap();
+        assert!(rx_a.try_recv().is_err());
+
+        // bridge_b picks up at t = 2500 ms -> immediate delivery of both reports.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let (handle_b, mut rx_b) = spawn_result_call(
+            bridge_b.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2"] }),
+        );
+        settle().await;
+        let raw_b = rx_b.try_recv().expect("handover target gets held + cancelled at once");
+        handle_b.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(2_500));
+        let (text_b, _) = parse_reply(&raw_b);
+        assert!(text_b.contains("## job_t_1 · done\nfrom bridge A"), "{text_b}");
+        assert!(
+            text_b.contains("## job_t_2 · cancelled\nsession closed on handover"),
+            "{text_b}"
+        );
+        assert!(text_b.ends_with("All done."), "{text_b}");
+
+        // Case 2: bridge_b picks up after job_t_3's window already elapsed while job_t_4 still runs ->
+        // must return job_t_3 immediately with zero extra wait.
+        {
+            let st_a = bridge_a.lock().await;
+            let mut j3 = make_job_state(&st_a, "job_t_3", "done");
+            j3.ok = true;
+            j3.reply = "earlier routine".into();
+            j3.finished = Some(st_a.now_ms()); // finished at t = 2500 ms
+            st_a.store.save_state(&j3);
+
+            let mut j4 = make_job_state(&st_a, "job_t_4", "running");
+            j4.instance = None; // live on surviving owner
+            st_a.store.save_state(&j4);
+        }
+        tokio::time::advance(Duration::from_millis(6_000)).await; // t = 8500 ms (> 2500 + 5000)
+        let (handle_b2, mut rx_b2) = spawn_result_call(
+            bridge_b.clone(),
+            2,
+            json!({ "jobs": ["job_t_3", "job_t_4"] }),
+        );
+        settle().await;
+        let raw_b2 = rx_b2
+            .try_recv()
+            .expect("expired grouping window on handover returns immediately");
+        handle_b2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(8_500));
+        let (text_b2, _) = parse_reply(&raw_b2);
+        assert!(text_b2.contains("## job_t_3 · done\nearlier routine"), "{text_b2}");
+        assert!(text_b2.contains("1 still running."), "{text_b2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_previously_delivered_failure_does_not_prevent_grouping_remaining_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+            insert_pending_job(&mut st, "job_t_3", "running");
+            finish_job(&mut st, "job_t_1", "failed", "boom".into(), false);
+        }
+
+        // Call 1 delivers the failure immediately.
+        let (h1, mut rx1) = spawn_result_call(
+            state.clone(),
+            1,
+            json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+        );
+        settle().await;
+        let raw1 = rx1.try_recv().expect("failure returns immediately");
+        h1.await.unwrap();
+        assert!(parse_reply(&raw1).0.contains("## job_t_1 · failed\nboom"));
+
+        // Call 2 waits for job_t_2 and job_t_3; already-delivered job_t_1 must not disable grouping.
+        let (h2, mut rx2) = spawn_result_call(
+            state.clone(),
+            2,
+            json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] }),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_2", "done", "second".into(), true);
+        }
+        settle().await;
+        assert!(rx2.try_recv().is_err(), "job_t_2 must wait for job_t_3");
+
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_3", "done", "third".into(), true);
+        }
+        settle().await;
+        let raw2 = rx2.try_recv().expect("both routine jobs return together");
+        h2.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(2_000));
+        let (text2, _) = parse_reply(&raw2);
+        assert!(text2.contains("## job_t_2 · done\nsecond"), "{text2}");
+        assert!(text2.contains("## job_t_3 · done\nthird"), "{text2}");
+        assert!(text2.ends_with("All done."), "{text2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_group_ms_zero_disables_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_inst = tokio::time::Instant::now();
+        let state = test_server(dir.path(), base_inst, 1_700_000_000_000, 0);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+
+        let (handle, mut rx) =
+            spawn_result_call(state.clone(), 1, json!({ "jobs": ["job_t_1", "job_t_2"] }));
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        {
+            let mut st = state.lock().await;
+            finish_job(&mut st, "job_t_1", "done", "immediate".into(), true);
+        }
+        settle().await;
+        let raw = rx.try_recv().expect("group_ms = 0 must return at once");
+        handle.await.unwrap();
+        assert_eq!(base_inst.elapsed(), Duration::from_millis(1_000));
+        assert!(parse_reply(&raw).0.contains("## job_t_1 · done\nimmediate"));
     }
 }
