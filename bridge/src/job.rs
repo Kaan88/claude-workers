@@ -447,6 +447,7 @@ async fn run_limited(
 /// Ports `server.mjs:finish`.
 pub fn finish_job(st: &mut ServerState, job_id: &str, status: &str, mut reply: String, ok: bool) {
     let max_reply = st.cfg.max_reply;
+    let finished_at = st.now_ms();
     let Some(job) = st.jobs.get_mut(job_id) else {
         return;
     };
@@ -467,7 +468,7 @@ pub fn finish_job(st: &mut ServerState, job_id: &str, status: &str, mut reply: S
         reply = format!("{reply}\n{msgs}");
     }
     job.state.reply = cap(&reply, max_reply, &job.state.log);
-    job.state.finished = Some(now_ms());
+    job.state.finished = Some(finished_at);
     job.cancel_tx = None;
     job.steer_tx = None;
     let snapshot = job.state.clone();
@@ -498,6 +499,7 @@ pub fn finish_job(st: &mut ServerState, job_id: &str, status: &str, mut reply: S
     }
     st.store.release_job_slots(job_id);
     st.store.clear_cancel(job_id);
+    st.wait_notify.notify_waiters();
     notify.notify_waiters();
 }
 
