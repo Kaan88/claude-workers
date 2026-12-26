@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::config::Limits;
 use crate::image::Image;
 use crate::openai::{self, CallIn, ChatRequest, Choice, Content, Message, OutCall, Refusal, ToolDef};
-use crate::run::Finish;
+use crate::run::{AnswerBlock, Finish};
 use crate::stream::Usage;
 
 /// The text of a `system` field or of a `tool_result`'s content: a string or text blocks.
@@ -415,11 +415,29 @@ fn input_of(call: &OutCall) -> Value {
     serde_json::from_str::<Value>(&call.arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
-/// A whole answer.
-pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
+/// A whole answer with ordered thinking and text blocks.
+pub fn message_blocks(
+    id: &str,
+    model: &str,
+    blocks: &[AnswerBlock],
+    calls: &[OutCall],
+    usage: &Usage,
+    finish: &Finish,
+) -> Value {
     let mut content = Vec::new();
-    if !text.is_empty() || calls.is_empty() {
-        content.push(json!({"type": "text", "text": text}));
+    for block in blocks {
+        match block {
+            AnswerBlock::Thinking(thinking) if !thinking.is_empty() => {
+                content.push(json!({"type": "thinking", "thinking": thinking}));
+            }
+            AnswerBlock::Text(text) if !text.is_empty() => {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            _ => {}
+        }
+    }
+    if content.is_empty() && calls.is_empty() {
+        content.push(json!({"type": "text", "text": ""}));
     }
     for call in calls {
         content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": input_of(call)}));
@@ -437,6 +455,12 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
         "container": null,
         "usage": full_usage_json(usage),
     })
+}
+
+/// A whole answer.
+#[cfg(test)]
+pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
+    message_blocks(id, model, &[AnswerBlock::Text(text.to_owned())], calls, usage, finish)
 }
 
 /// An error answer of the Messages API's form, with the request's id as in the `request-id`
@@ -517,18 +541,19 @@ impl Completion {
     }
 }
 
-/// Writes the events of one streamed answer: `message_start`, content blocks (text, then the
-/// tool calls), `message_delta` with the stop reason and usage, `message_stop`.
+/// Writes the events of one streamed answer: `message_start`, content blocks (thinking, text, then
+/// the tool calls), `message_delta` with the stop reason and usage, `message_stop`.
 pub struct Events {
     pub id: String,
     pub model: String,
     index: usize,
+    thinking_open: bool,
     text_open: bool,
 }
 
 impl Events {
     pub fn new(id: String, model: String) -> Self {
-        Events { id, model, index: 0, text_open: false }
+        Events { id, model, index: 0, thinking_open: false, text_open: false }
     }
 
     /// `message_start`, with the input usage the CLI's own turn began with.
@@ -542,8 +567,45 @@ impl Events {
         )
     }
 
+    pub fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
+        if thinking.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.close_text(&mut out);
+        if !self.thinking_open {
+            self.thinking_open = true;
+            out.push(event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                    "content_block": {"type": "thinking", "thinking": ""}}),
+            ));
+        }
+        out.push(event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                "delta": {"type": "thinking_delta", "thinking": thinking}}),
+        ));
+        out
+    }
+
+    fn finish_thinking(&mut self, out: &mut Vec<Bytes>) {
+        if self.thinking_open {
+            self.thinking_open = false;
+            out.push(event("content_block_stop", json!({"type": "content_block_stop", "index": self.index})));
+            self.index += 1;
+        }
+    }
+
+    pub fn close_thinking(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        self.finish_thinking(&mut out);
+        out
+    }
+
     pub fn text(&mut self, text: &str) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         if !self.text_open {
             self.text_open = true;
             out.push(event(
@@ -579,6 +641,7 @@ impl Events {
 
     pub fn tool_calls(&mut self, calls: &[OutCall], usage: &Usage) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         self.close_text(&mut out);
         for call in calls {
             let index = self.index;
@@ -601,6 +664,7 @@ impl Events {
 
     pub fn done(&mut self, usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         let mut out = Vec::new();
+        self.finish_thinking(&mut out);
         self.close_text(&mut out);
         let (reason, sequence) = stop_of(finish);
         self.end(&mut out, reason, sequence, usage);
@@ -936,5 +1000,53 @@ mod tests {
             json!({"type": "error", "error": {"type": "not_found_error", "message": "not found"},
             "request_id": "req_1"})
         );
+    }
+
+    #[test]
+    fn writes_visible_thinking_blocks_without_signatures() {
+        let calls = vec![OutCall { id: "toolu_1".into(), name: "look".into(), arguments: "{\"q\":1}".into() }];
+        let usage = Usage { input: 4, output: 10, thinking: 6, ..Default::default() };
+        let whole = message_blocks(
+            "msg_1",
+            "fable",
+            &[
+                AnswerBlock::Thinking("First. ".into()),
+                AnswerBlock::Thinking("Second.".into()),
+                AnswerBlock::Text("Here.".into()),
+            ],
+            &calls,
+            &usage,
+            &Finish::Stop,
+        );
+        assert_eq!(
+            whole["content"],
+            json!([
+                {"type": "thinking", "thinking": "First. "},
+                {"type": "thinking", "thinking": "Second."},
+                {"type": "text", "text": "Here."},
+                {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {"q": 1}},
+            ])
+        );
+
+        let mut ev = Events::new("msg_1".into(), "fable".into());
+        let mut bytes = vec![ev.start(&usage)];
+        bytes.extend(ev.thinking("Step 1. "));
+        bytes.extend(ev.thinking("Step 2."));
+        bytes.extend(ev.close_thinking());
+        bytes.extend(ev.text("42"));
+        bytes.extend(ev.done(&usage, &Finish::Stop));
+        let stream: String = bytes.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(!stream.contains("signature"));
+        let data: Vec<Value> = stream
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        assert_eq!(data[1]["content_block"], json!({"type": "thinking", "thinking": ""}));
+        assert_eq!(data[2]["delta"], json!({"type": "thinking_delta", "thinking": "Step 1. "}));
+        assert_eq!(data[3]["delta"], json!({"type": "thinking_delta", "thinking": "Step 2."}));
+        assert_eq!(data[4], json!({"type": "content_block_stop", "index": 0}));
+        assert_eq!(data[5]["index"], 1);
+        assert_eq!(data[5]["content_block"], json!({"type": "text", "text": ""}));
     }
 }

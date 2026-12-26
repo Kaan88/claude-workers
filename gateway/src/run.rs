@@ -50,6 +50,10 @@ pub enum Event {
     /// A model turn began; the input usage the service gave at its start (Anthropic's
     /// `message_start` carries it).
     Started(Usage),
+    /// Visible thinking text of the current thinking block (no signature, never redacted).
+    Thinking(String),
+    /// The current thinking block ended.
+    ThinkingDone,
     Text(String),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
@@ -135,6 +139,13 @@ pub enum Finish {
     StopSequence(String),
     /// The model declined to answer (its last turn ended with `refusal`).
     Refusal,
+}
+
+/// One ordered block of a whole answer before tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerBlock {
+    Thinking(String),
+    Text(String),
 }
 
 impl Finish {
@@ -2069,6 +2080,7 @@ async fn launch(
         emit_end: None,
         turn_start: None,
         turn_chars: 0,
+        open_thinking: None,
     };
     Ok(actor)
 }
@@ -2270,6 +2282,8 @@ struct Actor {
     turn_start: Option<Usage>,
     /// The characters of text the turn that is going on has given the response.
     turn_chars: usize,
+    /// Index of the thinking content block currently streaming, if any.
+    open_thinking: Option<u64>,
     /// The client takes one tool call per turn.
     one_call: bool,
     /// The only tool the model may call for the attached response.
@@ -2594,6 +2608,9 @@ impl Actor {
     async fn on_event(&mut self, event: CliEvent) -> Option<End> {
         match event {
             CliEvent::MessageStart { usage } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 self.turn_start = Some(usage);
                 self.turn_chars = 0;
                 if !self.announced {
@@ -2603,7 +2620,22 @@ impl Actor {
                     }
                 }
             }
+            CliEvent::Thinking { index, text } => {
+                if !self.flush_text().await {
+                    return Some(End::ClientGone);
+                }
+                if self.open_thinking.is_some_and(|open| open != index) && !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+                self.open_thinking = Some(index);
+                if !self.emit(Event::Thinking(text)).await {
+                    return Some(End::ClientGone);
+                }
+            }
             CliEvent::Text(text) if self.codex.is_some() => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 // Codex writes whole messages, and may write several in a turn (a few words
                 // before its tool calls, then the answer): a blank line keeps them apart.
                 if self.sink.is_none() {
@@ -2618,6 +2650,9 @@ impl Actor {
                 return self.on_text(&text).await;
             }
             CliEvent::Text(text) if self.agy.is_some() => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 if self.sink.is_none() {
                     self.unsent.push_str(&text);
                     return None;
@@ -2625,13 +2660,29 @@ impl Actor {
                 return self.on_agy_text(&text).await;
             }
             CliEvent::Text(text) => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 self.streamed = true;
                 return self.on_text(&text).await;
             }
-            CliEvent::ToolStart { index, id, name } => self.turn.start(index, id, name),
+            CliEvent::ToolStart { index, id, name } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+                self.turn.start(index, id, name);
+            }
             CliEvent::ToolInput { index, partial } => self.turn.input(index, &partial),
-            CliEvent::BlockStop { index } => self.turn.stop(index),
+            CliEvent::BlockStop { index } => {
+                self.turn.stop(index);
+                if self.open_thinking == Some(index) && !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+            }
             CliEvent::MessageEnd { stop_reason, usage } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 // The turn's own figures replace what was known from its start.
                 let usage = usage.after(self.turn_start.take().as_ref());
                 self.turn_chars = 0;
@@ -2670,7 +2721,7 @@ impl Actor {
                 // The turn ended without another step of the model's: the CLI begins one with the
                 // user's words now, and the answer goes on with it. Past the stop sequences: a gap
                 // of the gateway's own completes none.
-                if !self.flush_text().await {
+                if !self.close_thinking().await || !self.flush_text().await {
                     return Some(End::ClientGone);
                 }
                 let gap = self.streamed && self.visible_left != Some(0);
@@ -2679,6 +2730,9 @@ impl Actor {
                 }
             }
             CliEvent::Result { is_error, text } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 if is_error {
                     if self.image_work.is_some() {
                         self.emit_image_report().await;
@@ -2839,6 +2893,11 @@ impl Actor {
             }
             None => None,
         }
+    }
+
+    /// Closes an open thinking block, if any; false if the response has gone away.
+    async fn close_thinking(&mut self) -> bool {
+        self.open_thinking.take().is_none() || self.emit(Event::ThinkingDone).await
     }
 
     /// Sends what the stop filter held back; false if the response has gone away.
@@ -3102,6 +3161,7 @@ impl Actor {
         self.sent = follow.sent;
         self.payer = follow.payer;
         self.streamed = false;
+        self.open_thinking = None;
         self.usage = Usage::default();
         self.announced = false;
         if self.agy.is_some() {

@@ -29,7 +29,7 @@ use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
-use crate::run::{self, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
+use crate::run::{self, AnswerBlock, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
 use crate::stream::Usage;
@@ -1446,6 +1446,22 @@ impl Writer {
         }
     }
 
+    fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
+        match self {
+            Writer::Responses(w) => w.thinking(thinking),
+            Writer::Anthropic(events) => events.thinking(thinking),
+            Writer::OpenAi { .. } | Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
+    fn close_thinking(&mut self) -> Vec<Bytes> {
+        match self {
+            Writer::Responses(w) => w.close_thinking(),
+            Writer::Anthropic(events) => events.close_thinking(),
+            Writer::OpenAi { .. } | Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
     fn text(&mut self, text: &str) -> Vec<Bytes> {
         match self {
             Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
@@ -1503,14 +1519,23 @@ impl Writer {
         }
     }
 
-    fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
+    fn whole(
+        &mut self,
+        text: &str,
+        blocks: &[AnswerBlock],
+        calls: &[OutCall],
+        usage: &Usage,
+        finish: &Finish,
+    ) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
                 openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
             }
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
-            Writer::Responses(w) => w.whole(text, calls, usage, finish),
-            Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
+            Writer::Responses(w) => w.whole_blocks(blocks, calls, usage, finish),
+            Writer::Anthropic(events) => {
+                anthropic::message_blocks(&events.id, &events.model, blocks, calls, usage, finish)
+            }
             Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
         };
         http::json(200, value.to_string())
@@ -1616,6 +1641,7 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
 
 struct WholeAnswer {
     text: String,
+    blocks: Vec<AnswerBlock>,
     images: Vec<Image>,
     image_report: ImageReport,
     calls: Vec<OutCall>,
@@ -1631,14 +1657,36 @@ async fn collect_whole(
     max_text: usize,
 ) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
     let mut text = String::new();
+    let mut blocks = Vec::new();
+    let mut thinking_open = false;
     let mut images = Vec::new();
     let mut image_report = ImageReport::default();
     let (calls, usage, finish) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
+            Some(Event::Thinking(t)) => {
+                if !t.is_empty() {
+                    match (thinking_open, blocks.last_mut()) {
+                        (true, Some(AnswerBlock::Thinking(prev))) => prev.push_str(&t),
+                        _ => {
+                            thinking_open = true;
+                            blocks.push(AnswerBlock::Thinking(t));
+                        }
+                    }
+                }
+            }
+            Some(Event::ThinkingDone) => thinking_open = false,
             Some(Event::Text(t)) => {
+                thinking_open = false;
                 let end = t.floor_char_boundary((max_text - text.len()).min(t.len()));
-                text.push_str(&t[..end]);
+                let piece = &t[..end];
+                text.push_str(piece);
+                if !piece.is_empty() {
+                    match blocks.last_mut() {
+                        Some(AnswerBlock::Text(prev)) => prev.push_str(piece),
+                        _ => blocks.push(AnswerBlock::Text(piece.to_owned())),
+                    }
+                }
             }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
@@ -1649,7 +1697,7 @@ async fn collect_whole(
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, images, image_report, calls, usage, finish })
+    Ok(WholeAnswer { text, blocks, images, image_report, calls, usage, finish })
 }
 
 async fn whole(
@@ -1659,7 +1707,7 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, images, calls, usage, finish, .. } =
+    let WholeAnswer { text, mut blocks, images, calls, usage, finish, .. } =
         match collect_whole(events, ended, &mut meter, usize::MAX).await {
             Ok(answer) => answer,
             Err((message, ..)) => {
@@ -1667,11 +1715,29 @@ async fn whole(
                 return whole_error(protocol, message);
             }
         };
-    let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
-    let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
-    answer.push_str(&images_markdown(!answer.is_empty(), &images));
+    let Some(finish) = finish else { return writer.whole(&text, &blocks, &calls, &usage, &Finish::Stop) };
+    let mut answer = if json && finish == Finish::Stop {
+        let stripped = openai::json_answer(&text);
+        let text_blocks = blocks.iter().filter(|b| matches!(b, AnswerBlock::Text(_))).count();
+        if text_blocks == 1 {
+            if let Some(AnswerBlock::Text(only)) = blocks.iter_mut().find(|b| matches!(b, AnswerBlock::Text(_))) {
+                *only = stripped.clone();
+            }
+        }
+        stripped
+    } else {
+        text
+    };
+    let md = images_markdown(!answer.is_empty(), &images);
+    if !md.is_empty() {
+        answer.push_str(&md);
+        match blocks.last_mut() {
+            Some(AnswerBlock::Text(last)) => last.push_str(&md),
+            _ => blocks.push(AnswerBlock::Text(md)),
+        }
+    }
     writer.images(&images);
-    writer.whole(&answer, &calls, &usage, &finish)
+    writer.whole(&answer, &blocks, &calls, &usage, &finish)
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel
@@ -1726,6 +1792,20 @@ fn stream(
             }
             let last = match event {
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
+                Some(Event::Thinking(t)) => {
+                    if any_text {
+                        let rest = fence.as_mut().map(FenceFilter::flush).unwrap_or_default();
+                        if !rest.is_empty() {
+                            out.extend(writer.text(&rest));
+                        }
+                    }
+                    out.extend(writer.thinking(&t));
+                    false
+                }
+                Some(Event::ThinkingDone) => {
+                    out.extend(writer.close_thinking());
+                    false
+                }
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
                         Some(f) => f.push(&t),
