@@ -1882,6 +1882,36 @@ fn review_responses_replays_the_whole_partly_read_stream() {
 }
 
 #[test]
+fn structured_responses_replay_keeps_the_same_visible_items() {
+    let call = json!({"tools":[{"name":"search_mail","input":{"query":"invoice"}}]});
+    let gateway = Gateway::start(
+        script(json!([{"when":"Structured replay","steps":[
+            call, {"text":"```json\n"}, {"thinking":["Before the answer."]},
+            {"text":"{\"a\":"}, {"thinking":["After the text began."]}, {"text":"1}\n```"}, call,
+            {"text":"Done."}
+        ]}])),
+        &[],
+        Some(KEY),
+    );
+    let mut body = json!({"model":"haiku","input":[user("Structured replay")],"tools":response_tools(),
+        "reasoning":{"summary":"auto"},
+        "text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}});
+    let first = response_of(&responses(&gateway, Some(KEY), &body), false);
+    body["input"].as_array_mut().unwrap().push(first["output"][0].clone());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":first["output"][0]["call_id"],"output":"found"}));
+    let original = response_of(&responses(&gateway, Some(KEY), &body), false);
+    body["stream"] = json!(true);
+    let replay = response_of(&responses(&gateway, Some(KEY), &body), true);
+    assert_eq!(
+        items_of(&replay),
+        [("reasoning", "Before the answer."), ("message", "{\"a\":1}"), ("function_call", "search_mail")]
+    );
+    assert_eq!(original, replay);
+    assert_eq!(gateway.records().len(), 1, "{}", gateway.log());
+}
+
+#[test]
 fn review_hidden_thinking_keeps_early_refusals_at_http_429() {
     let gateway = Gateway::start(
         script(json!([

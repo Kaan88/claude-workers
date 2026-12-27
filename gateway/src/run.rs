@@ -2952,7 +2952,6 @@ impl Actor {
                     && self.codex.is_none()
                     && !self.refused
                     && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
-                    && self.handle.retries().can_park()
                 {
                     if !self.flush_text().await {
                         return Some(End::ClientGone);
@@ -3140,10 +3139,6 @@ impl Actor {
         // making (an empty object would be a valid call the model never made): the answer ends.
         if calls.iter().any(|c| c.arguments.is_none()) {
             self.emit(Event::Error(BAD_CALL.into())).await;
-            return Some(End::Limit);
-        }
-        if !self.handle.retries().can_park() {
-            self.emit(Event::Error(TOO_MANY_ROUNDS.into())).await;
             return Some(End::Limit);
         }
         if let Some(end) = self.next_round().await {

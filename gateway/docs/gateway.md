@@ -762,20 +762,23 @@ when they matter. A session still starting or generating returns a retryable
 ### Retrying a tool follow-up
 
 On Chat Completions, Messages and Responses, resend the same tool follow-up if its
-answer was lost. Once it has parked another tool round, the gateway returns that
-whole answer again with the original response and call IDs, text, visible thinking
-and usage. Either streaming or JSON works. No tools or model work are repeated, and
-the replay adds no model usage to the totals. This works with or without a session
-header, but the key, session (if any), route, public/private access and account must
-match the accepted request.
+answer was lost. The gateway returns the latest parked answer again with its
+original response ID, call IDs (if any), text, visible thinking and usage. This
+includes a final answer to a tool follow-up while a kept Claude session is idle.
+Either streaming or JSON works; both use the same text for structured output in
+a tool exchange. No tools or model work are repeated, and the replay adds no
+model usage to the totals. The key, session (if any), route, public/private access
+and account must match the accepted request.
 
 If the model is still working on the follow-up, retry after the five-second
 `session_busy` hint. An older response, or one that exceeded the 256 KiB replay
 budget, gets a non-retryable 409 `tool_response_unavailable`. The gateway holds
-only one replayable answer and up to 1,024 follow-up receipts per live run. A run
-at that receipt limit cannot park another tool round. Nothing survives the run
-ending. Edited or rewound history and new user turns still follow the normal
-continuation rules.
+only one replayable answer and the latest 1,024 exact follow-up receipts per
+live run. Older receipts expire without limiting tool rounds. A bounded filter
+still refuses expired retries in the same scope, and can conservatively refuse
+an unknown follow-up with no live call IDs. Nothing survives the run ending.
+A new user turn (even with the same text) follows the normal continuation rules
+and retires the parked answer.
 
 A session can change its model between Claude, Codex and Antigravity, also
 while a tool call waits. The gateway ends the session's waiting or idle run of
@@ -1184,8 +1187,9 @@ same way). A conversation of several turns begins with the gateway's own words a
 - **`response_format`**: `json_object` and `json_schema` add a sentence (and the schema) to the
   system prompt asking for one JSON object; the CLI has no setting for it. A code fence the model
   puts around the answer is taken off, whole or streamed (a streamed answer holds back its first
-  line until it is clear whether it opens a fence). An answer that is not JSON is given as it is,
-  as OpenAI's JSON mode does; the schema itself is not enforced. `text` is the default.
+  line until it is clear whether it opens a fence). In a tool exchange both transports use that
+  same fence removal, without requiring the result to parse as JSON. The schema itself is not
+  enforced. `text` is the default.
 - **`tool_choice`**: `none` offers no tools; `auto` is the default; a named function (Anthropic
   `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
@@ -1360,9 +1364,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   Messages and Responses. Only `session_busy` is retryable.
   - 429 `session_busy`: the session is starting or still answering (retry after
     one second); an accepted tool follow-up still being answered says five seconds.
-  - 409 `tool_response_unavailable`: an exact follow-up was already accepted but
-    its answer is no longer replayable. It is never sent to the model again while
-    that run lives.
+  - 409 `tool_response_unavailable`: the follow-up was already accepted but its
+    answer is no longer replayable, or the expired-receipt filter matched. It
+    is not sent to the model again while that run lives.
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
   - 409 `tool_results_scope_mismatch`: a live result belongs to the wrong account
     or session of the same key, or an exact retry came from outside the accepted

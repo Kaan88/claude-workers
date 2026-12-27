@@ -1360,7 +1360,6 @@ fn idle_claude_replays_the_final_tool_answer_until_the_next_user_turn() {
             let prompt = "repeat this question";
             let mut body = api.json_body(prompt);
             let first = api.kept(&g, &mut body, false);
-            let first_result = api.result(&first, "found");
             api.round(&mut body, first);
 
             let mut original = api.kept(&g, &mut body, stream);
@@ -1378,8 +1377,8 @@ fn idle_claude_replays_the_final_tool_answer_until_the_next_user_turn() {
 
             let old = body.clone();
             body["messages"].as_array_mut().unwrap().extend([original, user(prompt)]);
-            let next = api.kept(&g, &mut body, false);
-            assert_ne!(api.result(&next, "found"), first_result);
+            let mut next = api.kept(&g, &mut body, false);
+            assert_eq!(*api.text_mut(&mut next), "next turn");
             assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
             refusal(&api.post(&g, &old, SESSION), 409, "tool_response_unavailable");
             finish(&g);

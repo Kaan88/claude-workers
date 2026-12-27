@@ -110,11 +110,7 @@ impl Sent {
         if let Some(fence) = &mut self.fence {
             text.push_str(&fence.flush());
         } else if self.whole_json {
-            text = if calls || self.followup {
-                openai::FenceFilter::whole(&text)
-            } else {
-                openai::json_answer(&text)
-            };
+            text = if calls || self.followup { openai::FenceFilter::whole(&text) } else { openai::json_answer(&text) };
         }
         text
     }

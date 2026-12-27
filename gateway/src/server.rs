@@ -942,12 +942,13 @@ struct Follow {
 fn results_of(
     state: &State,
     chat: &openai::ChatRequest,
+    after: Option<openai::AfterResults>,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
     other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<Follow, Refusal> {
-    let (results, words, new_turn) = match chat.after_results() {
+    let (results, words, new_turn) = match after {
         Some(openai::AfterResults::Reminders(with)) => (with, None, false),
         Some(openai::AfterResults::UserTurn(with)) => (with, None, true),
         Some(openai::AfterResults::Words(with, said)) => (with, Some(said), false),
@@ -1101,8 +1102,19 @@ async fn answer(
     let mut started = false;
     let account_name = account.map(|a| a.name.as_str());
     let scope = run::replay::Scope { session, route: route_name, public };
-    let retry = || match fingerprint {
-        Some(id) => state.registry.replay(id, scope, key.as_ref(), account_name),
+    let after = chat.after_results();
+    let new_turn = matches!(after, Some(openai::AfterResults::UserTurn(_)));
+    let retry = |rewinding| match fingerprint {
+        Some(id) => state.registry.replay(id, scope, key.as_ref(), account_name, || {
+            new_turn
+                || rewinding
+                || openai::tool_followup_boundary(&chat.messages).is_some_and(|end| {
+                    chat.messages[end..].iter().any(|message| {
+                        matches!(message, openai::Message::Tool { call_id, .. }
+                        if state.registry.waiting(call_id, key.as_ref()).is_some())
+                    })
+                })
+        }),
         None => Ok(None),
     };
     let alnum = |len: usize| random_alnum(len).unwrap_or_default();
@@ -1117,7 +1129,7 @@ async fn answer(
         },
     };
     let replay = 'attach: {
-        if let Some(replay) = retry()? {
+        if let Some(replay) = retry(false)? {
             break 'attach Some(replay);
         }
         for msg in &chat.messages {
@@ -1137,7 +1149,7 @@ async fn answer(
             (Some(id), Some(key)) => match state.registry.reserve_session(id, key, account_name, &meta) {
                 Some(reservation) => Some(reservation),
                 None => {
-                    if let Some(replay) = retry()? {
+                    if let Some(replay) = retry(false)? {
                         break 'attach Some(replay);
                     }
                     return Err(Refusal::SessionBusy);
@@ -1157,7 +1169,7 @@ async fn answer(
         let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
         let can_start = || run::can_start(state, named, account, (public, too_long));
         let Follow { results, words, room: room_coming } =
-            results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
+            results_of(state, &chat, after, key.as_ref(), history_limits, other_cli, can_start)?;
         // Neither way to give them to the run that waits is open: it goes on waiting.
         if let (run::Backend::Agy, true, Some(said)) = (backend, too_long, &words) {
             let waiting = state.registry.waiting_all(&results, key.as_ref()).into_iter().flatten().next();
@@ -1170,7 +1182,7 @@ async fn answer(
         match run::continue_request(&state.registry, &results, &chat.model, key.as_ref(), receipt) {
             Continuation::Fresh => {
                 // Another request may have claimed the calls since the first lookup.
-                if let Some(replay) = retry()? {
+                if let Some(replay) = retry(room_coming.is_some())? {
                     break 'attach Some(replay);
                 }
                 let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
@@ -1226,7 +1238,7 @@ async fn answer(
                 }
             }
             Continuation::Refuse => {
-                if let Some(replay) = retry()? {
+                if let Some(replay) = retry(false)? {
                     break 'attach Some(replay);
                 }
                 return Err(Refusal::Mismatch);
@@ -1800,9 +1812,19 @@ async fn whole(
         _ => text,
     };
     if json {
-        // One text, also when thinking came between its pieces: a client reads the JSON from one
-        // item, and a session compares what the client sends back with this text.
-        blocks.retain(|block| matches!(block, AnswerBlock::Thinking(_)));
+        // A client reads JSON from one item. On replayable exchanges, use the stream's
+        // thinking boundary too: these writers would otherwise split that item in two.
+        let mut fence = (followup && writer.thinking_ends_text()).then(FenceFilter::default);
+        let mut any_text = false;
+        blocks.retain(|block| match block {
+            AnswerBlock::Thinking(_) => !any_text,
+            AnswerBlock::Text(text) => {
+                if let Some(f) = fence.as_mut().filter(|_| !any_text) {
+                    any_text = !f.push(text).is_empty();
+                }
+                false
+            }
+        });
         blocks.push(AnswerBlock::Text(answer.clone()));
     }
     writer.completed_at(at);
