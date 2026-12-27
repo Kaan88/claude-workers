@@ -157,17 +157,6 @@ fn agy_options(req: &ChatRequest, limits: &Limits, choice: &openai::Choice) -> O
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
 }
 
-/// Match trailing_results, AfterResults::Reminders and AfterResults::Words. The entire block,
-/// client notes and the user's words included, is part of the history on the next round.
-fn tool_boundary(messages: &[Message]) -> Option<usize> {
-    let last = messages.iter().rposition(|m| matches!(m, Message::Tool { .. }))?;
-    let start = messages[..last]
-        .iter()
-        .rposition(|m| !matches!(m, Message::Tool { .. } | Message::System(_)))
-        .map_or(0, |i| i + 1);
-    messages[start..].iter().position(|m| matches!(m, Message::Tool { .. })).map(|i| start + i)
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Option<Hash>,
@@ -313,7 +302,7 @@ impl RunHandle {
         if !same {
             return Some(Restart::Tools);
         }
-        let Some(end) = tool_boundary(&req.messages) else {
+        let Some(end) = openai::tool_followup_boundary(&req.messages) else {
             return Some(Restart::Options);
         };
         if let Some(reason) = c.difference(&req.messages[..end], results) {
@@ -345,7 +334,7 @@ impl RunHandle {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
         }
-        let Some(mut first) = tool_boundary(&req.messages) else {
+        let Some(mut first) = openai::tool_followup_boundary(&req.messages) else {
             c.history = None;
             return;
         };

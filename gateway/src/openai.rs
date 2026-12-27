@@ -810,22 +810,22 @@ impl ChatRequest {
     }
 }
 
+/// Where the results and user messages for the last assistant step begin.
+pub(crate) fn tool_followup_boundary(messages: &[Message]) -> Option<usize> {
+    let tool = |m: &Message| matches!(m, Message::Tool { .. });
+    match messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
+        Some(index) => messages[index + 1..].iter().any(tool).then_some(index + 1),
+        // A follow-up can omit the prior assistant message. Do not include an earlier user prompt.
+        None => messages.iter().position(tool),
+    }
+}
+
 pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
-    // Results and user messages belong to this assistant step, not the earlier conversation.
-    let start = match messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
-        Some(index) => index + 1,
-        // A follow-up can omit the prior assistant message. Treat only text after the first
-        // result as part of this follow-up, not an earlier user prompt.
-        None => messages.iter().position(|m| matches!(m, Message::Tool { .. }))?,
-    };
-    let follow = &messages[start..];
+    let follow = &messages[tool_followup_boundary(messages)?..];
     if !follow.iter().any(|m| matches!(m, Message::User(_))) {
         return None;
     }
     let mut results: Vec<_> = follow.iter().filter_map(tool_result_of).collect();
-    if results.is_empty() {
-        return None;
-    }
     let mut added = String::new();
     let mut words = Content::default();
     for m in follow {

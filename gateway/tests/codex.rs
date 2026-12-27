@@ -411,12 +411,13 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
 
 #[test]
 fn gateway_regression_codex_visible_thinking() {
-    let g = codex_gateway(
-        json!([{"when":"thinking","steps":[
+    let g = Gateway::start(
+        script(json!([{"when":"thinking","steps":[
             {"item":{"type":"reasoning","id":"r1","text":"A visible summary.","content":["NOT-VISIBLE"]}},
             {"text":"Final answer."}
-        ]}]),
-        &[],
+        ]}])),
+        &codex_args(),
+        Some(KEY),
     );
     for session in [false, true] {
         for stream in [false, true] {
@@ -424,7 +425,10 @@ fn gateway_regression_codex_visible_thinking() {
                 g.addr,
                 "POST",
                 "/v1/chat/completions",
-                if session { "model-gateway-session: thoughts\r\n" } else { "" },
+                &format!(
+                    "Authorization: Bearer {KEY}\r\n{}",
+                    if session { "model-gateway-session: thoughts\r\n" } else { "" }
+                ),
                 Some(&json!({"model":CODEX_MODEL,"stream":stream,"messages":[user("thinking")]}).to_string()),
             );
             assert_eq!(reply.status, 200);
@@ -434,6 +438,50 @@ fn gateway_regression_codex_visible_thinking() {
                 reply.body
             );
             assert!(reply.body.contains("Final answer.") && !reply.body.contains("NOT-VISIBLE"), "{}", reply.body);
+        }
+    }
+}
+
+#[test]
+fn gateway_regression_codex_summary_in_messages_and_responses() {
+    let g = codex_gateway(
+        json!([{"when":"thinking","steps":[
+            {"item":{"type":"reasoning","id":"r1","text":"A visible summary.","content":["NOT-VISIBLE"]}},
+            {"item":{"type":"reasoning","id":"r2","content":["HIDDEN-ONLY"]}},
+            {"text":"Final answer."}
+        ]}]),
+        &[],
+    );
+    for stream in [false, true] {
+        for tools in [false, true] {
+            let mut body = json!({"model":CODEX_MODEL,"stream":stream,"input":"thinking"});
+            if tools {
+                body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
+            }
+            let answer = g.request("POST", "/v1/responses", None, Some(&body.to_string()));
+            let kind = if stream { "response.reasoning_summary_text.delta" } else { "summary_text" };
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            assert!(answer.body.contains(kind) && answer.body.contains("A visible summary."), "{}", answer.body);
+            assert!(
+                answer.body.contains("Final answer.")
+                    && !answer.body.contains("NOT-VISIBLE")
+                    && !answer.body.contains("HIDDEN-ONLY")
+            );
+
+            let mut body = json!({"model":CODEX_MODEL,"stream":stream,"max_tokens":1000,"messages":[user("thinking")],
+                "thinking":{"type":"enabled","budget_tokens":1024}});
+            if tools {
+                body["tools"] = json!([{"name":"lookup","input_schema":{"type":"object"}}]);
+            }
+            let answer = g.request("POST", "/v1/messages", None, Some(&body.to_string()));
+            let kind = if stream { "thinking_delta" } else { "\"type\":\"thinking\"" };
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            assert!(answer.body.contains(kind) && answer.body.contains("A visible summary."), "{}", answer.body);
+            assert!(
+                answer.body.contains("Final answer.")
+                    && !answer.body.contains("NOT-VISIBLE")
+                    && !answer.body.contains("HIDDEN-ONLY")
+            );
         }
     }
 }

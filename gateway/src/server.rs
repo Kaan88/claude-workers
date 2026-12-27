@@ -1769,7 +1769,7 @@ async fn stream(
     // The CLI can announce a turn before the provider accepts it. Wait for output,
     // a terminal event or the first heartbeat before choosing the HTTP status.
     let mut initial_usage = None;
-    let mut first = tokio::time::timeout(heartbeat, async {
+    let mut first = match tokio::time::timeout(heartbeat, async {
         loop {
             match events.recv().await {
                 Some(Event::Started(usage)) => initial_usage = Some(usage),
@@ -1779,13 +1779,13 @@ async fn stream(
         }
     })
     .await
-    .ok();
-    if matches!(&first, Some(Some(Event::Error(error))) if error.throttle.is_some()) {
-        if let Some(Some(Event::Error(error))) = first.take() {
+    {
+        Ok(Some(Event::Error(error))) if error.throttle.is_some() => {
             meter.failed();
             return whole_error(protocol, &error);
         }
-    }
+        other => other.ok(),
+    };
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
         let send = |bytes: Bytes| {
