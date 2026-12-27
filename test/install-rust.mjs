@@ -86,6 +86,7 @@ function setupProfile({ withClaudeJson = true, withDesktopDir = true } = {}) {
     ProgramFiles: join(home, "programfiles"),
     PATH: "",
     OPENCODE_EXE: "",
+    OPENCODE_GUI_CONFIG: join(home, "opencode", "opencode.json"),
     CLAUDE_EXE: "",
     WORKERS_HOME: "",
     WORKERS_FILE: "",

@@ -72,6 +72,8 @@ process.env.OPENCODE_CONFIG_DIR = join(root, "no-oc-config");
 process.env.WORKERS_HOME = join(root, "workers");
 delete process.env.OPENCODE_DB;
 delete process.env.WORKERS_OPENCODE_CONFIG_DIR;
+// Test the bridge's default job limit, not the operator's override.
+delete process.env.WORKERS_TIMEOUT_MS;
 // the tests may themselves run inside a worker's job: their servers are not that worker's
 delete process.env.WORKERS_INSIDE_WORKER;
 delete process.env.WORKERS_ALLOW_NESTED;
