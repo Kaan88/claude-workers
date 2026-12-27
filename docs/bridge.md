@@ -247,9 +247,10 @@ with the whole conversation read again. `result` therefore waits as long as it s
   still pending, `result` pauses up to that window from the first undelivered routine completion (never past the caller's
   wait limit, and never extending the window on further routine completions) so nearby completions come back together in
   one wake-up. Nothing is held when no other awaited job is pending, on a single-job call, or with `wait_seconds: 0`.
-  Any non-routine recorded state (`failed`, `timeout`, `cancelled`, `lost`, or any non-done/non-ok state) returns at once
-  together with whatever routine reports were already gathered. The bridge decides strictly by recorded job state; it has
-  no recorded state for a worker asking a question or reporting a blocker in a `done` reply.
+  Failures, timeouts, cancellations, lost jobs, and successful replies with questions or blockers return at once with any
+  routine reports already gathered. If a worker needs a decision or cannot continue, begin that line with `Question:`,
+  `Blocked:`, or `Blocker:` so the bridge can recognize it even without a question mark. The same rule applies to saved
+  replies when the next chat takes over the wait.
 
 While it waits it sends a progress message every 20 seconds to a client that asked for progress. A call the client
 gave up on (the user interrupted it, its own limit ran out, or a handover happened while routine reports were held) is

@@ -1145,10 +1145,32 @@ pub async fn handle_message(
     }
 }
 
-/// Routine successes (`done` with `ok: true`) may wait briefly for sibling completions.
-/// Any failure, timeout, cancellation, lost job, or other non-done/non-ok state is urgent.
+/// Routine successes may wait briefly for sibling completions. A transport can finish
+/// successfully even though the worker needs an answer or cannot finish the requested work.
 pub(crate) fn is_routine_success(s: &JobState) -> bool {
-    s.status == "done" && s.ok
+    s.status == "done" && s.ok && !needs_attention(&s.reply)
+}
+
+fn needs_attention(reply: &str) -> bool {
+    // Prefer an early wake over holding a question, even one quoted in a routine report.
+    // Persisted replies also pass through here when a new bridge takes over the wait.
+    reply.contains(['?', '？', '؟'])
+        || reply.lines().any(|line| {
+            let line = line
+                .trim_start_matches(|c: char| c.is_whitespace() || "#*>-_`+".contains(c))
+                .to_lowercase();
+            let (label, _) = line
+                .split_once([':', '：', '—'])
+                .unwrap_or((&line, ""));
+            let label = label.trim_end_matches(|c: char| c.is_whitespace() || "*_`".contains(c));
+            matches!(
+                label,
+                "question" | "questions" | "blocked" | "blocker" | "blockers" | "needs input"
+                    | "needs approval" | "action required"
+            ) || ["blocked on ", "blocked by ", "i'm blocked", "i’m blocked", "i am blocked"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3031,6 +3053,62 @@ mod tests {
             "{text_b2}"
         );
         assert!(text_b2.contains("1 still running."), "{text_b2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_delivers_questions_and_blockers_immediately_during_handover() {
+        for urgent in ["Which database should I use?", "## Blocked\nThe build needs a license."] {
+            let dir = tempfile::tempdir().unwrap();
+            let start = tokio::time::Instant::now();
+            let first = test_server(dir.path(), start, 1_700_000_000_000, 5_000);
+            let next = test_server(dir.path(), start, 1_700_000_000_000, 5_000);
+            let args = json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] });
+            {
+                let mut st = first.lock().await;
+                for id in ["job_t_1", "job_t_2", "job_t_3"] {
+                    insert_pending_job(&mut st, id, "running");
+                }
+            }
+            let (first_call, mut before) = spawn_result_call(first.clone(), 1, args.clone());
+            settle().await;
+            tokio::time::advance(Duration::from_millis(1_000)).await;
+            {
+                let mut st = first.lock().await;
+                finish_job(&mut st, "job_t_1", "done", "Completed the work. No blockers.".into(), true);
+            }
+            settle().await;
+            assert!(before.try_recv().is_err(), "routine report is held");
+
+            // The original caller leaves while the routine report is held. Save the urgent
+            // report with a successful transport status while no client waits for it.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            {
+                let mut st = first.lock().await;
+                st.cancelled_calls.insert(id_key(&json!(1)));
+                finish_job(&mut st, "job_t_2", "done", urgent.into(), true);
+            }
+            first_call.await.unwrap();
+            assert!(before.try_recv().is_err(), "handover must not consume either report");
+
+            let (next_call, mut after) = spawn_result_call(next, 2, args);
+            settle().await;
+            let (text, _) = parse_reply(&after.try_recv().expect("urgent reply must not wait during handover"));
+            next_call.await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(1_500));
+            assert!(text.contains("Completed the work. No blockers."), "{text}");
+            assert!(text.contains(urgent), "{text}");
+            assert!(text.contains("1 still running."), "{text}");
+        }
+    }
+
+    #[test]
+    fn report_attention_recognizes_labels_without_making_every_outcome_urgent() {
+        for reply in ["**Question:** Choose one.", "- **BLOCKER**: Need a key.", "I am blocked on a decision."] {
+            assert!(needs_attention(reply), "{reply}");
+        }
+        for reply in ["Completed. No blockers.", "Unblocked the test.", "Fixed the question parser."] {
+            assert!(!needs_attention(reply), "{reply}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
