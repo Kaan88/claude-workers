@@ -149,7 +149,8 @@ async fn probe(
     let dir = cli::RunDir::create(&crate::secret::random_hex(16).ok()?).ok()?;
     let mut command = tokio::process::Command::new(&config.claude);
     command
-        .args(cli::arguments("haiku", None, cli::SystemArg::None, None, true))
+        // Without the option for thinking: no model is asked, and an older CLI does not know it.
+        .args(cli::arguments("haiku", None, cli::SystemArg::None, None, true, false))
         .current_dir(&dir.work)
         .env_clear()
         .envs(env.iter().cloned())

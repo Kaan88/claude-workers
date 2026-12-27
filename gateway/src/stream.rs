@@ -1,8 +1,8 @@
 //! Reading the CLI's `--output-format stream-json --include-partial-messages` output.
 //!
-//! Only a few events matter: text deltas, the tool_use blocks of an assistant message (start,
-//! argument fragments, stop), the message's stop reason and token usage, and the final `result`
-//! line.
+//! Only a few events matter: visible thinking and text deltas (never signatures or redacted
+//! thinking), the tool_use blocks of an assistant message (start, argument fragments, stop), the
+//! message's stop reason and token usage, and the final `result` line.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +26,7 @@ pub struct Usage {
     /// split them (the CLI chooses the time, not the client).
     pub cache_5m: u64,
     pub cache_1h: u64,
-    /// Of `output`: the tokens of the model's thinking, which the answer does not show.
+    /// Of `output`: the tokens of the model's thinking, whether or not the answer shows its text.
     pub thinking: u64,
     /// The service tier the service said it answered in.
     pub tier: Tier,
@@ -131,6 +131,10 @@ impl Usage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliEvent {
+    Thinking {
+        index: u64,
+        text: String,
+    },
     Text(String),
     ToolStart {
         index: u64,
@@ -184,10 +188,21 @@ pub enum InputState {
 pub enum Refused {
     /// The conversation is longer than the model's context window.
     TooLong,
-    /// The login the CLI runs with has reached a rate or usage limit.
-    RateLimit,
+    /// The login's plan is exhausted; the raw Unix reset may be in seconds or milliseconds.
+    UsageLimit(Option<u64>),
+    /// The provider temporarily has no model capacity.
+    Capacity,
     /// Codex reported an image content policy refusal in a failed turn.
     ImageContentPolicy,
+}
+
+impl Refused {
+    pub(crate) fn with_reset_from(self, earlier: Option<Self>) -> Self {
+        match (self, earlier) {
+            (Self::UsageLimit(None), Some(Self::UsageLimit(Some(at)))) => Self::UsageLimit(Some(at)),
+            _ => self,
+        }
+    }
 }
 
 /// What the CLI writes, as the answer's text, for a conversation that does not fit the model
@@ -200,7 +215,8 @@ fn refusal_of(v: &Value) -> CliEvent {
     let made_up = v.get("message").and_then(|m| m.get("model")).and_then(Value::as_str) == Some("<synthetic>");
     let text = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.get(0)).and_then(|b| b.get("text"));
     match v.get("error").and_then(Value::as_str) {
-        Some("rate_limit") if made_up => CliEvent::Refused(Refused::RateLimit),
+        Some("rate_limit") if made_up => CliEvent::Refused(Refused::UsageLimit(None)),
+        Some("overloaded" | "overloaded_error") if made_up => CliEvent::Refused(Refused::Capacity),
         Some("invalid_request") if made_up && text.and_then(Value::as_str).is_some_and(too_long) => {
             CliEvent::Refused(Refused::TooLong)
         }
@@ -221,6 +237,9 @@ pub fn parse_line(line: &str) -> CliEvent {
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(true),
             text: v.get("result").and_then(Value::as_str).map(str::to_owned),
         },
+        Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
+            CliEvent::Refused(Refused::UsageLimit(v["rate_limit_info"]["resetsAt"].as_u64()))
+        }
         Some("stream_event") => {
             // Events of a sub-agent carry the id of the tool call that started it; there are none
             // with every built-in tool off, and they are never the answer.
@@ -250,12 +269,16 @@ fn stream_event(e: &Value) -> CliEvent {
     match e.get("type").and_then(Value::as_str) {
         Some("content_block_start") => {
             let block = e.get("content_block");
-            if block.and_then(|b| b.get("type")).and_then(Value::as_str) != Some("tool_use") {
-                return CliEvent::Other;
-            }
-            let field = |k: &str| block.and_then(|b| b.get(k)).and_then(Value::as_str).map(str::to_owned);
-            match (field("id"), field("name")) {
-                (Some(id), Some(name)) => CliEvent::ToolStart { index, id, name },
+            let field = |k: &str| block.and_then(|b| b.get(k)).and_then(Value::as_str);
+            match field("type") {
+                Some("tool_use") => match (field("id"), field("name")) {
+                    (Some(id), Some(name)) => CliEvent::ToolStart { index, id: id.to_owned(), name: name.to_owned() },
+                    _ => CliEvent::Other,
+                },
+                Some("thinking") => match field("thinking") {
+                    Some(t) if !t.is_empty() => CliEvent::Thinking { index, text: t.to_owned() },
+                    _ => CliEvent::Other,
+                },
                 _ => CliEvent::Other,
             }
         }
@@ -265,6 +288,10 @@ fn stream_event(e: &Value) -> CliEvent {
             match field("type") {
                 Some("text_delta") => match field("text") {
                     Some(t) if !t.is_empty() => CliEvent::Text(t.to_owned()),
+                    _ => CliEvent::Other,
+                },
+                Some("thinking_delta") => match field("thinking") {
+                    Some(t) if !t.is_empty() => CliEvent::Thinking { index, text: t.to_owned() },
                     _ => CliEvent::Other,
                 },
                 Some("input_json_delta") => {
@@ -379,7 +406,11 @@ mod tests {
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
                 CliEvent::MessageStart { usage } => start = Some(usage),
-                CliEvent::Refused(_) | CliEvent::Model(_) | CliEvent::Input { .. } | CliEvent::Other => {}
+                CliEvent::Thinking { .. }
+                | CliEvent::Refused(_)
+                | CliEvent::Model(_)
+                | CliEvent::Input { .. }
+                | CliEvent::Other => {}
             }
         }
         assert_eq!(turns.len(), 2);
@@ -462,7 +493,10 @@ mod tests {
             .to_string()
         };
         assert_eq!(parse_line(&made_up("invalid_request", "Prompt is too long")), CliEvent::Refused(Refused::TooLong));
-        assert_eq!(parse_line(&made_up("rate_limit", "You've hit your limit")), CliEvent::Refused(Refused::RateLimit));
+        assert_eq!(
+            parse_line(&made_up("rate_limit", "You've hit your limit")),
+            CliEvent::Refused(Refused::UsageLimit(None))
+        );
         // Another invalid request, another failure, and the model's own messages say nothing.
         assert_eq!(parse_line(&made_up("invalid_request", "Something else")), CliEvent::Other);
         assert_eq!(parse_line(&made_up("authentication_failed", "Prompt is too long")), CliEvent::Other);
@@ -487,5 +521,57 @@ mod tests {
         // Without a split, none is known unless nothing was written.
         let bare = Usage { cache_creation: 3, ..Usage::default() };
         assert!(!bare.cache_split_known() && Usage::default().cache_split_known());
+    }
+
+    #[test]
+    fn reads_visible_thinking_and_drops_signatures_and_redacted_blocks() {
+        let wrap = |event: serde_json::Value| {
+            serde_json::json!({"type": "stream_event", "parent_tool_use_id": null, "event": event}).to_string()
+        };
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""}
+            }))),
+            CliEvent::Other
+        );
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_start", "index": 2,
+                "content_block": {"type": "thinking", "thinking": "Initial "}
+            }))),
+            CliEvent::Thinking { index: 2, text: "Initial ".into() }
+        );
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_delta", "index": 2,
+                "delta": {"type": "thinking_delta", "thinking": "Step 1."}
+            }))),
+            CliEvent::Thinking { index: 2, text: "Step 1.".into() }
+        );
+        // Omitted thinking, signatures, redacted thinking and subagent thinking never pass through.
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 50}
+            }))),
+            CliEvent::Other
+        );
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig_abc"}
+            }))),
+            CliEvent::Other
+        );
+        assert_eq!(
+            parse_line(&wrap(serde_json::json!({
+                "type": "content_block_start", "index": 1,
+                "content_block": {"type": "redacted_thinking", "data": "ENC_BLOB"}
+            }))),
+            CliEvent::Other
+        );
+        let sub = r#"{"type":"stream_event","parent_tool_use_id":"toolu_x","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}}}"#;
+        assert_eq!(parse_line(sub), CliEvent::Other);
     }
 }

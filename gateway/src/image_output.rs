@@ -214,6 +214,226 @@ fn cover(source: RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Er
     RgbaImage::from_raw(width, height, target.into_vec()).ok_or(Error::Encode)
 }
 
+/// The most bytes of one picture in a tool result that AGY 1.6.4 shows the model (8,560 were
+/// shown, 15,652 were not). There can be several in one result: 12 were all seen.
+const MAX_PIECE_BYTES: usize = 8_000;
+/// Each costs the model about 1,100 tokens, whatever its size.
+const MAX_PIECES: usize = 16;
+const PIECE_SIDE: u32 = 512;
+const SMALLEST_SIDE: u32 = 96;
+const LONGEST_SIDE: u32 = 1568;
+
+// Its own, so that AGY's pictures do not delay the Images API. The others wait: a model may read
+// many pictures at once, and one that goes with a tool result cannot be asked for again.
+static AGY_RENDERER: Semaphore = Semaphore::const_new(1);
+
+// A model can point at a part of a blurry preview more reliably by name than in pixels.
+pub(crate) const REGIONS: [&str; 9] =
+    ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Overview,
+    Region(usize),
+    Full,
+}
+
+impl View {
+    fn parse(region: &serde_json::Value) -> Result<Self, &'static str> {
+        if region.is_null() || region == "overview" {
+            return Ok(Self::Overview);
+        }
+        if region == "full" {
+            return Ok(Self::Full);
+        }
+        REGIONS
+            .iter()
+            .position(|name| region == *name)
+            .map(Self::Region)
+            .ok_or("Unknown region. Use overview, a position such as top-right, or full.")
+    }
+}
+
+pub(crate) struct PictureView {
+    pub content: Vec<serde_json::Value>,
+    /// A short tool result must keep this original if the overview offers a zoom.
+    pub zoom_source: Option<Arc<Image>>,
+}
+
+/// MCP content for AGY. Show one overview by default, with detail available from the original.
+pub(crate) async fn pieces(
+    image: Arc<Image>,
+    region: &serde_json::Value,
+    viewer: &str,
+) -> Result<PictureView, &'static str> {
+    use serde_json::json;
+    const FAILED: &str = "This picture could not be decoded or resized within the gateway's limits. Tell the user.";
+    let view = View::parse(region)?;
+    let permit = AGY_RENDERER.acquire().await.map_err(|_| FAILED)?;
+    let cut = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (about, images) = render_view(&image, view)?;
+        let source = (view == View::Overview && about.is_some()).then_some(image);
+        Ok::<_, Error>((about, images, source))
+    });
+    let Ok(Ok((mut about, images, zoom_source))) = cut.await else { return Err(FAILED) };
+    if let (Some(original), Some(note)) = (&zoom_source, &mut about) {
+        let id = original.id();
+        note.push_str(&format!(
+            " Use this overview alone for colors or layout. For small text or numbers, zoom before answering: \
+             call {viewer} with picture={id} and region set to the relevant position. Use full only for detail across the whole picture."
+        ));
+    }
+    let about = about.map(|text| json!({"type": "text", "text": text}));
+    let content = about.into_iter().chain(images.iter().map(Image::mcp_block)).collect();
+    Ok(PictureView { content, zoom_source })
+}
+
+// Each region spans half of each axis, so text near a boundary is visible in both neighbours.
+fn region_area(width: u32, height: u32, index: usize) -> Area {
+    let w = width.div_ceil(2);
+    let h = height.div_ceil(2);
+    ((width - w) * (index % 3) as u32 / 2, (height - h) * (index / 3) as u32 / 2, w, h)
+}
+
+fn render_view(image: &Image, view: View) -> Result<(Option<String>, Vec<Image>), Error> {
+    let bytes = image.bytes().ok_or(Error::Decode)?;
+    let mut limits = decode_limits(MAX_DECODE_BYTES);
+    let mut decoder = open_header(&bytes, limits.clone())?;
+    let (width, height) = checked_dimensions(&decoder)?;
+    limits.reserve(decoder.total_bytes()).map_err(Error::decode)?;
+    decoder.set_limits(limits).map_err(Error::decode)?;
+    let decoded = DynamicImage::from_decoder(decoder).map_err(Error::decode)?;
+    if !matches!(view, View::Region(_))
+        && bytes.len() <= MAX_PIECE_BYTES
+        && width.max(height) <= LONGEST_SIDE
+        && matches!(image.media_type, "image/png" | "image/jpeg")
+    {
+        return Ok((None, vec![image.clone()]));
+    }
+    drop(bytes);
+    let mut pixels = decoded.into_rgba8();
+    let (limit, label) = match view {
+        View::Overview => (1, "Overview".to_owned()),
+        View::Full => (MAX_PIECES, "Full picture".to_owned()),
+        View::Region(index) => {
+            let (x, y, w, h) = region_area(width, height, index);
+            pixels = image::imageops::crop_imm(&pixels, x, y, w, h).to_image();
+            (4, format!("{} region at ({x},{y}) of {width}x{height}", REGIONS[index]))
+        }
+    };
+    let (width, height) = pixels.dimensions();
+    let side = width.max(height);
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let mut longest = side.min(match view {
+        View::Overview => 768,
+        View::Region(_) => 1024,
+        View::Full => LONGEST_SIDE,
+    });
+    loop {
+        let scaled = |n: u32| (n * longest / side).max(1);
+        let size = (scaled(width), scaled(height));
+        let resized;
+        let shown = if size == (width, height) {
+            &pixels
+        } else {
+            resized = scale_picture(&pixels, size)?;
+            &resized
+        };
+        match tiles(shown, limit) {
+            Ok(out) => {
+                if view == View::Overview && size == (width, height) && out[0].1.media_type == "image/png" {
+                    return Ok((None, out.into_iter().map(|(_, image)| image).collect()));
+                }
+                let mut about = format!(
+                    "[{label}: {width}x{height} pixels, shown at {}x{} in {} pieces that join without gaps. \
+                     Take them as one picture. Their places (left, top, width, height), in order:",
+                    size.0,
+                    size.1,
+                    out.len()
+                );
+                for ((x, y, w, h), _) in &out {
+                    about.push_str(&format!(" ({x},{y},{w},{h})"));
+                }
+                about.push(']');
+                return Ok((Some(about), out.into_iter().map(|(_, image)| image).collect()));
+            }
+            Err(Error::TooLarge) if longest > 1 => longest = longest * 3 / 4,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn scale_picture(source: &RgbaImage, (width, height): (u32, u32)) -> Result<RgbaImage, Error> {
+    use fast_image_resize::{
+        images::{Image, ImageRef},
+        PixelType, Resizer,
+    };
+
+    let source =
+        ImageRef::new(source.width(), source.height(), source.as_raw(), PixelType::U8x4).map_err(|_| Error::Encode)?;
+    let mut target = Image::new(width, height, PixelType::U8x4);
+    Resizer::new().resize(&source, &mut target, None).map_err(|_| Error::Encode)?;
+    RgbaImage::from_raw(width, height, target.into_vec()).ok_or(Error::Encode)
+}
+
+type Area = (u32, u32, u32, u32);
+
+fn tiles(pixels: &RgbaImage, limit: usize) -> Result<Vec<(Area, Image)>, Error> {
+    let (width, height) = pixels.dimensions();
+    let mut out = Vec::new();
+    // A sparse preview or crop often fits whole even when wider than PIECE_SIDE.
+    if limit < MAX_PIECES {
+        piece(pixels, (0, 0, width, height), &mut out, limit)?;
+        return Ok(out);
+    }
+    for y in (0..height).step_by(PIECE_SIDE as usize) {
+        for x in (0..width).step_by(PIECE_SIDE as usize) {
+            piece(pixels, (x, y, PIECE_SIDE.min(width - x), PIECE_SIDE.min(height - y)), &mut out, limit)?;
+        }
+    }
+    Ok(out)
+}
+
+/// One area as a picture that is small enough, or cut in two until it is.
+fn piece(pixels: &RgbaImage, area: Area, out: &mut Vec<(Area, Image)>, limit: usize) -> Result<(), Error> {
+    if out.len() == limit {
+        return Err(Error::TooLarge);
+    }
+    let (x, y, w, h) = area;
+    let part = image::imageops::crop_imm(pixels, x, y, w, h).to_image();
+    let small = w.max(h) <= SMALLEST_SIDE;
+    let tries = [(Format::Png, 0), (Format::Jpeg, 80), (Format::Jpeg, 60), (Format::Jpeg, 45)];
+    let last = [(Format::Jpeg, 20), (Format::Jpeg, 1)];
+    for &(format, compression) in tries.iter().chain(last.iter().filter(|_| small)) {
+        let settings = Settings { size: None, format, compression };
+        match settings.encode(part.clone(), false, MAX_PIECE_BYTES) {
+            Ok(bytes) => {
+                out.push((area, Image::from_bytes(&bytes).ok_or(Error::Encode)?));
+                return Ok(());
+            }
+            Err(Error::TooLarge) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if small || out.len() + 1 >= limit {
+        return Err(Error::TooLarge);
+    }
+    let (first, second) = if w >= h {
+        ((x, y, w / 2, h), (x + w / 2, y, w - w / 2, h))
+    } else {
+        ((x, y, w, h / 2), (x, y + h / 2, w, h - h / 2))
+    };
+    piece(pixels, first, out, limit)?;
+    piece(pixels, second, out, limit)
+}
+
 struct BoundedBytes {
     bytes: Vec<u8>,
     max: usize,
@@ -232,5 +452,132 @@ impl Write for BoundedBytes {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(pixels: &RgbaImage) -> Image {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(pixels.as_raw(), pixels.width(), pixels.height(), ExtendedColorType::Rgba8)
+            .unwrap();
+        Image::from_bytes(&bytes).unwrap()
+    }
+
+    fn cut_up(image: &Image) -> Result<(Option<String>, Vec<Image>), Error> {
+        render_view(image, View::Full)
+    }
+
+    #[test]
+    fn zoom_regions_overlap_and_reach_every_edge() {
+        use serde_json::json;
+        for (i, name) in REGIONS.iter().enumerate() {
+            assert!(View::parse(&json!(name)) == Ok(View::Region(i)));
+            assert_eq!(region_area(801, 601, i), ((i % 3) as u32 * 200, (i / 3) as u32 * 150, 401, 301));
+            assert_eq!(region_area(1, 1, i), (0, 0, 1, 1));
+        }
+        assert!(View::parse(&json!("overview")) == Ok(View::Overview));
+        assert!(View::parse(&json!("full")) == Ok(View::Full));
+        assert!(View::parse(&json!("somewhere")).is_err());
+        assert!(View::parse(&json!(2)).is_err());
+    }
+
+    #[tokio::test]
+    async fn overview_identifies_the_original_and_zoom_reads_its_pixels() {
+        use serde_json::json;
+        let pixels = RgbaImage::from_fn(1601, 11, |x, y| {
+            image::Rgba(if x == 1600 && y == 10 { [255, 0, 0, 255] } else { [0, 0, 0, 255] })
+        });
+        let image = Arc::new(png(&pixels));
+        let preview = pieces(image.clone(), &serde_json::Value::Null, "viewer_2").await.unwrap();
+        assert!(Arc::ptr_eq(&image, &preview.zoom_source.unwrap()));
+        let preview = preview.content;
+        assert_eq!(preview.len(), 2);
+        assert!(preview[0]["text"].as_str().unwrap().contains(&format!("viewer_2 with picture={}", image.id())));
+        assert_eq!(preview[1]["type"], "image");
+        let (note, zoom) = render_view(&image, View::parse(&json!("bottom-right")).unwrap()).ok().unwrap();
+        assert!(note.unwrap().contains("bottom-right"));
+        assert_eq!(zoom.len(), 1);
+        let crop = image::load_from_memory(&zoom[0].bytes().unwrap()).unwrap().into_rgb8();
+        assert_eq!(crop.dimensions(), (801, 6));
+        assert_eq!(crop.get_pixel(800, 5).0, [255, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn many_agy_pictures_at_once_wait_for_each_other() {
+        let image = Arc::new(png(&RgbaImage::from_fn(1024, 1024, |x, y| image::Rgba([x as u8, y as u8, 0, 255]))));
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            all.spawn(pieces(image.clone(), &serde_json::Value::Null, "viewer"));
+        }
+        while let Some(shown) = all.join_next().await {
+            assert!(shown.unwrap().is_ok());
+        }
+    }
+
+    #[test]
+    fn agy_pictures_validate_even_small_inputs_and_bound_the_pieces() {
+        let broken = Image::from_bytes(b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(matches!(cut_up(&broken), Err(Error::Decode)));
+        assert!(matches!(cut_up(&png(&RgbaImage::new(8193, 1))), Err(Error::TooLarge)));
+
+        let mut random = 1u32;
+        let pixels = RgbaImage::from_fn(512, 512, |_, _| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            image::Rgba(random.to_le_bytes())
+        });
+        let dense = png(&pixels);
+        for (view, limit) in [(View::Overview, 1), (View::Region(4), 4)] {
+            let (note, images) = render_view(&dense, view).ok().unwrap();
+            assert!(note.is_some());
+            assert!((1..=limit).contains(&images.len()));
+            assert!(images.iter().all(|image| image.bytes().unwrap().len() <= MAX_PIECE_BYTES));
+        }
+        let (about, pieces) = cut_up(&dense).ok().unwrap();
+        assert!(about.unwrap().contains("512x512 pixels"));
+        assert!((2..=MAX_PIECES).contains(&pieces.len()));
+        assert!(pieces.iter().all(|piece| piece.bytes().unwrap().len() <= MAX_PIECE_BYTES));
+    }
+
+    #[test]
+    fn agy_pictures_scale_extreme_aspect_ratios_without_cropping() {
+        let pixels =
+            RgbaImage::from_fn(1, 8192, |_, y| image::Rgba(if y < 4096 { [255, 0, 0, 255] } else { [0, 0, 0, 0] }));
+        let (about, pieces) = cut_up(&png(&pixels)).ok().unwrap();
+        assert!(about.unwrap().contains("shown at 1x1568"));
+        let pixels_at = |index: usize| image::load_from_memory(&pieces[index].bytes().unwrap()).unwrap().into_rgb8();
+        assert_eq!(pixels_at(0).get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(pixels_at(pieces.len() - 1).get_pixel(0, 0).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn agy_pictures_decode_gif_webp_and_sixteen_bit_png() {
+        let red = RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder.encode_frame(image::Frame::new(red.clone())).unwrap();
+            encoder.encode_frame(image::Frame::new(RgbaImage::new(2, 2))).unwrap();
+        }
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .write_image(red.as_raw(), 2, 2, ExtendedColorType::Rgba8)
+            .unwrap();
+        for bytes in [gif, webp] {
+            let (_, pieces) = cut_up(&Image::from_bytes(&bytes).unwrap()).ok().unwrap();
+            assert_eq!(pieces.len(), 1);
+            assert_eq!(pieces[0].media_type, "image/png");
+            let pixels = image::load_from_memory(&pieces[0].bytes().unwrap()).unwrap().into_rgba8();
+            assert_eq!(pixels, red);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(&[255; 4], 1, 2, ExtendedColorType::L16).unwrap();
+        let (_, pieces) = cut_up(&Image::from_bytes(&png).unwrap()).ok().unwrap();
+        assert_eq!(pieces[0].bytes().unwrap(), png);
     }
 }

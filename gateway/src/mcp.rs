@@ -92,7 +92,12 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                         "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}})
                 })
                 .collect();
-            tools.extend(run.long_results.as_ref().map(|long| long.definition()));
+            if let Some(long) = &run.long_results {
+                if !run.tools.is_empty() {
+                    tools.push(long.definition());
+                }
+                tools.push(long.viewer());
+            }
             if let Some(tx) = &run.terminal_tools {
                 let _ = tx.try_send(());
             }
@@ -100,7 +105,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
         }
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            if let Some(long) = run.long_results.as_ref().filter(|long| long.tool == name) {
+            if let Some(long) = run.long_results.as_ref().filter(|long| !run.tools.is_empty() && long.tool == name) {
                 let Some(part) = run.with_pass(pass, || long.part(&params["arguments"])) else {
                     return unauthorized();
                 };
@@ -109,6 +114,23 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
                     Ok(match part {
                         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                         Err(why) => tool_error(&why),
+                    }),
+                );
+            }
+            if let Some(long) = run.long_results.as_ref().filter(|long| name == long.view) {
+                let Some(picture) = run.with_pass(pass, || long.picture(&params["arguments"])) else {
+                    return unauthorized();
+                };
+                return rpc(
+                    id,
+                    Ok(match picture {
+                        Ok(image) => {
+                            match crate::image_output::pieces(image, &params["arguments"]["region"], &long.view).await {
+                                Ok(view) => json!({"content": view.content, "isError": false}),
+                                Err(why) => tool_error(why),
+                            }
+                        }
+                        Err(why) => tool_error(why),
                     }),
                 );
             }
@@ -164,11 +186,34 @@ async fn held(
     match answer.await {
         Ok(mut reply) => {
             if let Some(long) = &run.long_results {
+                long.mark_most_pictures(&mut reply);
                 reply.text = long.first(reply.text, reply.is_error, reply.notes);
             }
-            let mut content = vec![json!({"type": "text", "text": reply.text})];
-            content.extend(reply.images.iter().map(Image::mcp_block));
-            rpc(id, Ok(json!({"content": content, "isError": reply.is_error})))
+            let mut content = Vec::new();
+            let mut is_error = reply.is_error;
+            if let Some(long) = &run.long_results {
+                for image in reply.images {
+                    match crate::image_output::pieces(image.into(), &Value::Null, &long.view).await {
+                        Ok(view) => {
+                            if let Some(original) = view.zoom_source {
+                                long.add_pictures([Arc::unwrap_or_clone(original)]);
+                            }
+                            content.extend(view.content);
+                        }
+                        Err(why) => {
+                            if !reply.text.is_empty() {
+                                reply.text.push_str("\n\n");
+                            }
+                            reply.text.push_str(why);
+                            is_error = true;
+                        }
+                    }
+                }
+            } else {
+                content.extend(reply.images.iter().map(Image::mcp_block));
+            }
+            content.insert(0, json!({"type": "text", "text": reply.text}));
+            rpc(id, Ok(json!({"content": content, "isError": is_error})))
         }
         Err(_) => rpc(id, Ok(tool_error("the run has ended"))),
     }

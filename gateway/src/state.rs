@@ -19,6 +19,7 @@ pub struct State {
     pub config: Config,
     pub(crate) account_names: crate::account_names::Names,
     pub(crate) discovery: crate::discovery::Catalog,
+    pub(crate) thinking_display: crate::thinking_display::ThinkingDisplay,
     /// The address the client-facing listener actually has.
     pub public_addr: SocketAddr,
     /// The port the MCP endpoint actually listens on (loopback only).
@@ -106,6 +107,7 @@ impl State {
             draining: AtomicBool::new(false),
             account_names: crate::account_names::Names::load(&config),
             discovery: crate::discovery::Catalog::new(&config),
+            thinking_display: Default::default(),
             config,
         }
     }

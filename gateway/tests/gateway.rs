@@ -58,6 +58,7 @@ fn plain_answers_stream_and_whole_with_a_safe_cli() {
         let after = |flag: &str| args.iter().position(|a| *a == flag).map(|i| args[i + 1]);
         assert_eq!(after("--tools"), Some(""));
         assert_eq!(after("--setting-sources"), Some(""));
+        assert_eq!(after("--thinking-display"), Some("summarized"));
         assert!(args.contains(&"--strict-mcp-config"));
         assert!(args.contains(&"--no-session-persistence"));
         assert!(!args.contains(&"--mcp-config"), "no MCP server without tools");
@@ -1745,6 +1746,574 @@ fn a_refusal_and_thinking_from_the_cli_come_out_right() {
     gateway.assert_no_cli_left();
 }
 
+fn thinking_script() -> Value {
+    script(json!([
+        // First: a new process gets the earlier turns too, and the first match counts.
+        {"when": "Afresh", "steps": [{"text": "Fresh."}]},
+        {"when": "Think aloud", "steps": [{"thinking": ["PLAN-ONE first ", "look."]}, {"redacted_thinking": true},
+            {"text": "Let me look. "}, {"thinking": ["PLAN-TWO ask."]},
+            {"tools": [{"name": "search_mail", "input": {"query": "x"}}]},
+            {"thinking": ["PLAN-THREE two."]}, {"text": "You have "}, {"thinking": ["PLAN-FOUR count."]},
+            {"text": "two."}]},
+        {"when": "Break off", "steps": [{"thinking": ["Half a "], "open": true}, {"error": "CLI-INTERNAL-ERROR-TEXT"}]},
+        {"when": "Hide it", "steps": [{"thinking": true}, {"text": "391"}]},
+    ]))
+}
+
+/// A Responses answer, whole or from its stream, whose items have to add up to the last event's.
+fn response_of(resp: &Resp, stream: bool) -> Value {
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    for hidden in ["FAKE-SIGNATURE", "FAKE-ENCRYPTED", "encrypted_content", "signature"] {
+        assert!(!resp.body.contains(hidden), "{hidden}: {}", resp.body);
+    }
+    if !stream {
+        return resp.json();
+    }
+    let events = read_events(&resp.body);
+    let named = |name: &str| events.iter().filter(|(n, _)| n == name).map(|(_, v)| v).collect::<Vec<_>>();
+    let last = events.last().unwrap().1["response"].clone();
+    let output = last["output"].as_array().unwrap();
+    let (added, done) = (named("response.output_item.added"), named("response.output_item.done"));
+    assert_eq!((added.len(), done.len()), (output.len(), output.len()));
+    for (i, item) in output.iter().enumerate() {
+        assert_eq!((&added[i]["output_index"], &added[i]["item"]["id"]), (&json!(i), &item["id"]));
+        assert_eq!((&done[i]["output_index"], &done[i]["item"]), (&json!(i), item));
+        if item["type"] == "reasoning" {
+            let own = |v: &&Value| v["item_id"] == item["id"];
+            let deltas: String = named("response.reasoning_summary_text.delta")
+                .into_iter()
+                .filter(own)
+                .map(|v| v["delta"].as_str().unwrap())
+                .collect();
+            assert_eq!(item["summary"], json!([{"type": "summary_text", "text": deltas}]));
+            assert_eq!(item["status"], "completed");
+        }
+    }
+    last
+}
+
+/// The items of an answer as their type and text (or the tool's name).
+fn items_of(response: &Value) -> Vec<(&str, &str)> {
+    let output = response["output"].as_array().unwrap();
+    output
+        .iter()
+        .map(|item| {
+            let text = match item["type"].as_str().unwrap() {
+                "reasoning" => &item["summary"][0]["text"],
+                "message" => &item["content"][0]["text"],
+                _ => &item["name"],
+            };
+            (item["type"].as_str().unwrap(), text.as_str().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn review_responses_replays_the_whole_partly_read_stream() {
+    use std::io::{BufRead, BufReader};
+
+    let call = json!({"tools":[{"name":"search_mail","input":{"query":"invoice"}}]});
+    let gateway = Gateway::start(
+        script(json!([{"when":"Replay the stream","steps":[
+            call, {"thinking":["A visible summary."]}, {"text":"Looking again."},
+            {"wait_for_release":true}, call, {"text":"Done."}
+        ]}])),
+        &[],
+        Some(KEY),
+    );
+    let mut body = json!({"model":"haiku","input":[user("Replay the stream")],"tools":response_tools(),
+        "reasoning":{"summary":"auto"}});
+    let first = responses(&gateway, Some(KEY), &body).json();
+    body["input"].as_array_mut().unwrap().extend(first["output"].as_array().unwrap().iter().cloned());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":first["output"][0]["call_id"],"output":"one invoice"}));
+
+    body["stream"] = json!(true);
+    let mut partial =
+        BufReader::new(send(gateway.addr, "POST", "/v1/responses", Some(KEY), Some(&body.to_string()), true));
+    let original_id = loop {
+        let mut line = String::new();
+        assert_ne!(partial.read_line(&mut line).unwrap(), 0, "{}", gateway.log());
+        if let Some(data) = line.strip_prefix("data: ") {
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(event["type"], "response.created");
+            break event["response"]["id"].clone();
+        }
+    };
+    loop {
+        let mut line = String::new();
+        assert_ne!(partial.read_line(&mut line).unwrap(), 0, "{}", gateway.log());
+        if line.contains("A visible summary.") {
+            break;
+        }
+    }
+    let busy = responses(&gateway, Some(KEY), &body);
+    assert_eq!((busy.status, busy.header("retry-after")), (429, Some("5")), "{}", busy.body);
+    std::fs::write(gateway.dir.join("release"), "ok").unwrap();
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
+    let since = Instant::now();
+    loop {
+        let status = admin.call(json!({"cmd":"status"})).unwrap();
+        if status["runs"].as_array().is_some_and(|runs| runs.iter().any(|r| !r["parked_secs"].is_null())) {
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(15), "{status}: {}", gateway.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(partial); // The second call ID and the end of the response were never read.
+
+    let replay = response_of(&responses(&gateway, Some(KEY), &body), true);
+    assert_eq!(replay["id"], original_id);
+    assert_eq!(
+        items_of(&replay),
+        [("reasoning", "A visible summary."), ("message", "Looking again."), ("function_call", "search_mail")]
+    );
+    body["stream"] = json!(false);
+    let whole = responses(&gateway, Some(KEY), &body);
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    assert_eq!(whole.json(), replay);
+    body["input"].as_array_mut().unwrap().extend(replay["output"].as_array().unwrap().iter().cloned());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":replay["output"][2]["call_id"],"output":"another invoice"}));
+    let done = responses(&gateway, Some(KEY), &body);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert_eq!(items_of(&done.json()), [("message", "Done.")]);
+    assert_eq!(gateway.records().len(), 1, "{}", gateway.log());
+}
+
+#[test]
+fn structured_responses_replay_keeps_the_same_visible_items() {
+    let call = json!({"tools":[{"name":"search_mail","input":{"query":"invoice"}}]});
+    let gateway = Gateway::start(
+        script(json!([{"when":"Structured replay","steps":[
+            call, {"text":"```json\n"}, {"thinking":["Before the answer."]},
+            {"text":"{\"a\":"}, {"thinking":["After the text began."]}, {"text":"1}\n```"}, call,
+            {"text":"Done."}
+        ]}])),
+        &[],
+        Some(KEY),
+    );
+    let mut body = json!({"model":"haiku","input":[user("Structured replay")],"tools":response_tools(),
+        "reasoning":{"summary":"auto"},
+        "text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}});
+    let first = response_of(&responses(&gateway, Some(KEY), &body), false);
+    body["input"].as_array_mut().unwrap().push(first["output"][0].clone());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":first["output"][0]["call_id"],"output":"found"}));
+    let original = response_of(&responses(&gateway, Some(KEY), &body), false);
+    body["stream"] = json!(true);
+    let replay = response_of(&responses(&gateway, Some(KEY), &body), true);
+    assert_eq!(
+        items_of(&replay),
+        [("reasoning", "Before the answer."), ("message", "{\"a\":1}"), ("function_call", "search_mail")]
+    );
+    assert_eq!(original, replay);
+    assert_eq!(gateway.records().len(), 1, "{}", gateway.log());
+}
+
+#[test]
+fn review_hidden_thinking_keeps_early_refusals_at_http_429() {
+    let gateway = Gateway::start(
+        script(json!([
+            {"when":"usage refusal","steps":[{"thinking":["Visible summary."]},{"no_answer":"rate_limit"}]},
+            {"when":"capacity refusal","steps":[{"thinking":["Visible summary."]},{"no_answer":"overloaded"}]}
+        ])),
+        &[],
+        None,
+    );
+    for (prompt, wait) in [("usage refusal", "300"), ("capacity refusal", "5")] {
+        let mut body = json!({"model":"haiku","max_tokens":2048,"stream":true,"messages":[user(prompt)]});
+        let mut omitted = body.clone();
+        omitted["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        for request in [&body, &omitted] {
+            let answer = messages(gateway.addr, None, request);
+            assert_eq!((answer.status, header(&answer, "retry-after")), (429, Some(wait)), "{}", answer.body);
+            assert!(!answer.body.contains("Visible summary."));
+        }
+
+        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
+        let shown = messages(gateway.addr, None, &body);
+        let chat = gateway.chat(None, &json!({"model":"haiku","stream":true,"messages":[user(prompt)]}));
+        let mut body = json!({"model":"haiku","stream":true,"input":prompt});
+        let hidden = responses(&gateway, None, &body);
+        assert_eq!((hidden.status, header(&hidden, "retry-after")), (429, Some(wait)), "{}", hidden.body);
+        assert!(!hidden.body.contains("Visible summary."));
+
+        body["reasoning"] = json!({"summary":"auto"});
+        let responses = responses(&gateway, None, &body);
+        for reply in [shown, chat, responses] {
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert!(reply.body.contains("Visible summary.") && reply.body.contains(&format!("\"retry_after\":{wait}")));
+        }
+    }
+}
+
+#[test]
+fn review_responses_requires_summary_opt_in() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    for stream in [false, true] {
+        let body = json!({"model":"haiku", "input":"Think aloud", "stream":stream, "tools":response_tools()});
+        let answer = responses(&gateway, None, &body);
+        assert!(!answer.body.contains("PLAN-") && !answer.body.contains("reasoning_summary"), "{}", answer.body);
+        let answer = response_of(&answer, stream);
+        assert_eq!(answer["reasoning"]["summary"], Value::Null);
+        assert_eq!(items_of(&answer), [("message", "Let me look. "), ("function_call", "search_mail")]);
+    }
+}
+
+#[test]
+fn responses_carry_the_visible_thinking_and_take_it_back_without_a_trace() {
+    for stream in [false, true] {
+        let gateway = Gateway::start(thinking_script(), &[], Some(KEY));
+        let post = |input: &Value| {
+            let body = json!({"model": "haiku", "stream": stream, "input": input, "tools": response_tools(),
+                "reasoning": {"summary":"auto"}});
+            response_of(&responses(&gateway, Some(KEY), &body), stream)
+        };
+        let mut input = vec![user("Think aloud")];
+        let first = post(&json!(input));
+        assert_eq!(
+            items_of(&first),
+            [
+                ("reasoning", "PLAN-ONE first look."),
+                ("message", "Let me look. "),
+                ("reasoning", "PLAN-TWO ask."),
+                ("function_call", "search_mail"),
+            ]
+        );
+        // Every item goes back, as the SDKs send it: the waiting run goes on.
+        input.extend(first["output"].as_array().unwrap().iter().cloned());
+        let call = &first["output"][3]["call_id"];
+        input.push(json!({"type": "function_call_output", "call_id": call, "output": "2 invoices"}));
+        let second = post(&json!(input));
+        assert_eq!(
+            items_of(&second),
+            [
+                ("reasoning", "PLAN-THREE two."),
+                ("message", "You have "),
+                ("reasoning", "PLAN-FOUR count."),
+                ("message", "two."),
+            ]
+        );
+        assert_eq!(gateway.records().len(), 1, "the waiting run went on: {}", gateway.log());
+
+        // The next turn starts a new process with the whole conversation, without the thinking.
+        input.extend(second["output"].as_array().unwrap().iter().cloned());
+        input.push(user("Afresh"));
+        assert_eq!(items_of(&post(&json!(input))), [("message", "Fresh.")]);
+        let records = gateway.wait_records(2);
+        let fresh = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("Afresh")).unwrap();
+        assert!(fresh["prompt"].as_str().unwrap().contains("You have two."));
+        assert!(!fresh.to_string().contains("PLAN-"), "{fresh}");
+        assert!(!gateway.stop().contains("PLAN-"), "thinking is never logged");
+    }
+}
+
+#[test]
+fn thinking_that_is_cut_off_or_empty_makes_no_wrong_item() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    let ask = |text: &str, stream: bool| {
+        responses(
+            &gateway,
+            None,
+            &json!({"model": "haiku", "input": text, "stream": stream, "reasoning":{"summary":"concise"}}),
+        )
+    };
+    let failed = response_of(&ask("Break off", true), true);
+    assert_eq!((&failed["status"], items_of(&failed)), (&json!("failed"), vec![("reasoning", "Half a ")]));
+    let whole = ask("Break off", false);
+    assert_eq!((whole.status, whole.body.contains("Half")), (502, false));
+    for stream in [false, true] {
+        assert_eq!(items_of(&response_of(&ask("Hide it", stream), stream)), [("message", "391")]);
+    }
+    gateway.assert_no_cli_left();
+}
+
+/// The parts of a chat answer in order, thinking and text, and the message a client keeps of it.
+/// Claude Switch cuts the text where thinking comes and sends the pieces back joined with a line
+/// break; other clients also send the thinking back (`with_thinking`).
+fn chat_parts(resp: &Resp, stream: bool, with_thinking: bool) -> (Vec<(&'static str, String)>, Value) {
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(!resp.body.contains("FAKE-") && !resp.body.contains("signature"), "{}", resp.body);
+    let deltas: Vec<Value> = if stream {
+        let data = resp.body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]");
+        data.map(|d| serde_json::from_str::<Value>(d).unwrap()["choices"][0]["delta"].clone()).collect()
+    } else {
+        vec![resp.json()["choices"][0]["message"].clone()]
+    };
+    let mut parts: Vec<(&'static str, String)> = Vec::new();
+    let mut calls = Vec::new();
+    for delta in &deltas {
+        for kind in ["reasoning_content", "content"] {
+            match (delta[kind].as_str().unwrap_or(""), parts.last_mut()) {
+                ("", _) => {}
+                (text, Some((last, all))) if *last == kind => all.push_str(text),
+                (text, _) => parts.push((kind, text.into())),
+            }
+        }
+        calls.extend(delta["tool_calls"].as_array().into_iter().flatten().cloned());
+    }
+    let of = |kind: &str, gap: &str| {
+        parts.iter().filter(|(k, _)| *k == kind).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(gap)
+    };
+    let mut kept = json!({"role": "assistant", "content": of("content", "\n")});
+    if with_thinking {
+        kept["reasoning_content"] = json!(of("reasoning_content", ""));
+    }
+    if !calls.is_empty() {
+        kept["tool_calls"] = json!(calls);
+    }
+    (parts, kept)
+}
+
+#[test]
+fn chat_gives_thinking_as_reasoning_content_and_the_kept_process_goes_on() {
+    let thought = |text: &str| ("reasoning_content", text.to_string());
+    let said = |text: &str| ("content", text.to_string());
+    for (with_thinking, stream) in [(false, false), (false, true), (true, false), (true, true)] {
+        let gateway = Gateway::start(thinking_script(), &[], Some(KEY));
+        let post = |messages: &[Value]| {
+            let body = json!({"model": "haiku", "stream": stream, "messages": messages, "tools": tools()});
+            let headers = format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: thoughts\r\n");
+            let resp = request_with(gateway.addr, "POST", "/v1/chat/completions", &headers, Some(&body.to_string()));
+            chat_parts(&resp, stream, with_thinking)
+        };
+        let mut messages = vec![user("Think aloud")];
+        let (parts, kept) = post(&messages);
+        if stream {
+            // The second thought comes before the call it belongs to.
+            let expected = [thought("PLAN-ONE first look."), said("Let me look. "), thought("\n\nPLAN-TWO ask.")];
+            assert_eq!(parts, expected);
+        } else {
+            assert_eq!(parts, [thought("PLAN-ONE first look.\n\nPLAN-TWO ask."), said("Let me look. ")]);
+        }
+        let id = kept["tool_calls"][0]["id"].clone();
+        messages.extend([kept, json!({"role": "tool", "tool_call_id": id, "content": "2 invoices"})]);
+        let (parts, kept) = post(&messages);
+        // A stream's text stays in one piece: what was thought in the middle of it is left out.
+        let thinking = if stream { "PLAN-THREE two." } else { "PLAN-THREE two.\n\nPLAN-FOUR count." };
+        assert_eq!(parts, [thought(thinking), said("You have two.")]);
+
+        // The kept process gets the new words and nothing else.
+        messages.extend([kept, user("And now?")]);
+        assert_eq!(post(&messages).0, [said("next turn")]);
+        let records = gateway.records();
+        assert_eq!(records.len(), 1, "with_thinking={with_thinking} stream={stream}: {}", gateway.log());
+        let lines = records[0]["stdin_json"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].to_string().contains("And now?"), "{}", lines[1]);
+        assert!(!records[0].to_string().contains("PLAN-"));
+        assert!(!gateway.stop().contains("PLAN-"), "thinking is never logged");
+    }
+}
+
+#[test]
+fn messages_show_thinking_only_to_a_client_that_asked_for_it() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    let ask = |thinking: Value, stream: bool, messages: Value| {
+        let body = json!({"model": "haiku", "max_tokens": 1024, "stream": stream, "messages": messages,
+            "thinking": thinking, "tools": anthropic_tools()});
+        let resp = support::messages(gateway.addr, None, &body);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert!(!resp.body.contains("FAKE-") && !resp.body.contains("signature_delta"), "{}", resp.body);
+        resp
+    };
+    let first = json!([user("Think aloud")]);
+    let kinds = |v: &Value| -> Vec<String> {
+        v["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect()
+    };
+    let shown = ask(json!({"type": "adaptive"}), false, first.clone()).json();
+    assert_eq!(kinds(&shown), ["thinking", "text", "thinking", "tool_use"]);
+    assert_eq!(shown["content"][0], json!({"type": "thinking", "thinking": "PLAN-ONE first look.", "signature": ""}));
+    let back = json!([user("Think aloud"), {"role": "assistant", "content": shown["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": shown["content"][3]["id"], "content": "2"}]}]);
+    let ended = ask(json!({"type": "adaptive"}), true, back).body;
+    assert_eq!(read_anthropic_sse(&ended).0.text, "You have two.");
+    assert_eq!(ended.matches("\"thinking_delta\"").count(), 2);
+    assert_eq!(gateway.records().len(), 1, "the waiting run went on");
+    for thinking in [Value::Null, json!({"type": "disabled"}), json!({"type": "adaptive", "display": "omitted"})] {
+        assert_eq!(kinds(&ask(thinking.clone(), false, first.clone()).json()), ["text", "tool_use"], "{thinking}");
+        assert!(!ask(thinking, true, first.clone()).body.contains("PLAN-"));
+    }
+}
+
+/// The blocks of a mixed Messages stream are numbered in order, and every event names its own.
+#[test]
+fn a_mixed_messages_stream_numbers_its_blocks() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    let blocks = |messages: Value| {
+        let body = json!({"model": "haiku", "max_tokens": 1024, "stream": true, "messages": messages,
+            "thinking": {"type": "adaptive"}, "tools": anthropic_tools()});
+        let resp = support::messages(gateway.addr, None, &body);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut open = false;
+        let mut call = Value::Null;
+        for (name, v) in read_events(&resp.body) {
+            if !name.starts_with("content_block_") {
+                continue;
+            }
+            let start = name == "content_block_start";
+            assert_ne!(open, start, "one block at a time: {}", resp.body);
+            if start {
+                blocks.push((v["content_block"]["type"].as_str().unwrap().into(), String::new()));
+                call = v["content_block"]["id"].clone();
+            }
+            assert_eq!(v["index"], json!(blocks.len() - 1), "{}", resp.body);
+            open = name != "content_block_stop";
+            for part in ["thinking", "text", "partial_json"] {
+                blocks.last_mut().unwrap().1.push_str(v["delta"][part].as_str().unwrap_or(""));
+            }
+        }
+        assert!(!open);
+        (blocks, call)
+    };
+    let of = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter().map(|(kind, text)| (kind.to_string(), text.to_string())).collect()
+    };
+    let (first, call) = blocks(json!([user("Think aloud")]));
+    assert_eq!(
+        first,
+        of(&[
+            ("thinking", "PLAN-ONE first look."),
+            ("text", "Let me look. "),
+            ("thinking", "PLAN-TWO ask."),
+            ("tool_use", "{\"query\":\"x\"}"),
+        ])
+    );
+    let (second, _) = blocks(json!([user("Think aloud"),
+        {"role": "assistant", "content": [{"type": "text", "text": "Let me look. "},
+            {"type": "tool_use", "id": call, "name": "search_mail", "input": {"query": "x"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": "2"}]}]));
+    assert_eq!(
+        second,
+        of(&[
+            ("thinking", "PLAN-THREE two."),
+            ("text", "You have "),
+            ("thinking", "PLAN-FOUR count."),
+            ("text", "two."),
+        ])
+    );
+    assert_eq!(gateway.records().len(), 1, "the waiting run went on");
+}
+
+/// A client that asked for JSON reads it from one text item or block, also when the model thought
+/// in the middle of it.
+#[test]
+fn thinking_never_splits_a_json_answer() {
+    let look = json!({"tools": [{"name": "search_mail", "input": {"query": "x"}}]});
+    let gateway = Gateway::start(
+        script(json!([
+            {"when": "Plain json", "steps": [{"thinking": ["Plan it."]}, {"text": "{\"a\":"}, {"thinking": ["Count."]},
+                {"text": " 1}"}, {"thinking": ["Done."]}]},
+            {"when": "Fenced json", "steps": [{"thinking": ["Plan it."]}, {"text": "```json\n{\"a\":"},
+                {"thinking": ["Count."]}, {"text": " 1}\n```"}, {"thinking": ["Done."]}]},
+            {"when": "Look first", "steps": [{"thinking": ["Plan it."]}, {"text": "Let me "}, {"thinking": ["Count."]},
+                {"text": "look."}, {"thinking": ["Done."]}, look]},
+        ])),
+        &[],
+        None,
+    );
+    let schema = json!({"type": "object"});
+    for (ask, text) in [("Plain json", "{\"a\": 1}"), ("Fenced json", "{\"a\": 1}"), ("Look first", "Let me look.")] {
+        for stream in [false, true] {
+            let body = json!({"model": "haiku", "stream": stream, "input": ask, "tools": response_tools(),
+                "reasoning": {"summary":"auto"},
+                "text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}}});
+            let response = response_of(&responses(&gateway, None, &body), stream);
+            let responses_items: Vec<(&str, String)> = items_of(&response)
+                .into_iter()
+                .map(|(kind, text)| (if kind == "message" { "text" } else { kind }, text.to_string()))
+                .collect();
+
+            let body = json!({"model": "haiku", "max_tokens": 1024, "stream": stream, "messages": [user(ask)],
+                "tools": anthropic_tools(), "thinking": {"type": "adaptive"},
+                "output_config": {"format": {"type": "json_schema", "schema": schema}}});
+            let resp = messages(gateway.addr, None, &body);
+            assert_eq!(resp.status, 200, "{}", resp.body);
+            let mut blocks: Vec<(&str, String)> = Vec::new();
+            let mut add = |block: &Value| {
+                blocks.push(match block["type"].as_str().unwrap() {
+                    "thinking" => ("reasoning", block["thinking"].as_str().unwrap().into()),
+                    "text" => ("text", block["text"].as_str().unwrap().into()),
+                    _ => ("function_call", block["name"].as_str().unwrap().into()),
+                });
+            };
+            if stream {
+                let mut open = Value::Null;
+                for (name, v) in read_events(&resp.body) {
+                    match name.as_str() {
+                        "content_block_start" => open = v["content_block"].clone(),
+                        "content_block_delta" => {
+                            for part in ["thinking", "text"] {
+                                if let Some(more) = v["delta"][part].as_str() {
+                                    open[part] = json!(format!("{}{more}", open[part].as_str().unwrap()));
+                                }
+                            }
+                        }
+                        "content_block_stop" => add(&open),
+                        _ => {}
+                    }
+                }
+            } else {
+                resp.json()["content"].as_array().unwrap().iter().for_each(&mut add);
+            }
+
+            // A stream leaves out what was thought once the text had begun.
+            let thoughts: &[&str] = if stream { &["Plan it."] } else { &["Plan it.", "Count.", "Done."] };
+            let mut expected: Vec<(&str, String)> = thoughts.iter().map(|t| ("reasoning", t.to_string())).collect();
+            expected.push(("text", text.into()));
+            if ask == "Look first" {
+                expected.push(("function_call", "search_mail".into()));
+            }
+            assert_eq!(responses_items, expected, "Responses {ask} stream={stream}");
+            assert_eq!(blocks, expected, "Messages {ask} stream={stream}");
+        }
+    }
+}
+
+/// Some chat clients send the thinking back as a part of the assistant's content.
+#[test]
+fn chat_skips_thinking_parts_of_an_assistant_message_and_the_run_goes_on() {
+    let gateway = Gateway::start(thinking_script(), &[], Some(KEY));
+    let post = |messages: &[Value]| {
+        let body = json!({"model": "haiku", "messages": messages, "tools": tools()});
+        let headers = format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: parts\r\n");
+        request_with(gateway.addr, "POST", "/v1/chat/completions", &headers, Some(&body.to_string()))
+    };
+    let with_parts = |resp: &Resp| {
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let mut kept = resp.json()["choices"][0]["message"].clone();
+        kept["content"] = json!([
+            {"type": "thinking", "thinking": "PLAN-ONE first look.", "signature": ""},
+            {"type": "text", "text": kept["content"]},
+            {"type": "reasoning", "text": "PLAN-TWO ask."},
+        ]);
+        kept.as_object_mut().unwrap().remove("reasoning_content");
+        kept
+    };
+    let mut messages = vec![user("Think aloud")];
+    let kept = with_parts(&post(&messages));
+    let id = kept["tool_calls"][0]["id"].clone();
+    messages.extend([kept, json!({"role": "tool", "tool_call_id": id, "content": "2 invoices"})]);
+    let kept = with_parts(&post(&messages));
+    messages.extend([kept, user("And now?")]);
+    let last = post(&messages);
+    assert_eq!(last.json()["choices"][0]["message"]["content"], "next turn", "{}", last.body);
+    let records = gateway.records();
+    assert_eq!(records.len(), 1, "the kept process went on: {}", gateway.log());
+    assert!(!records[0].to_string().contains("PLAN-"));
+
+    // Only there: such a part of any other message is still refused.
+    for kind in ["thinking", "reasoning"] {
+        let part = json!([{"type": kind, "thinking": "x", "text": "x"}]);
+        for role in ["user", "system"] {
+            let resp = post(&[json!({"role": role, "content": part}), user("Hide it")]);
+            assert_eq!(resp.status, 400, "{role} {kind}: {}", resp.body);
+        }
+    }
+}
+
 #[test]
 fn system_messages_between_turns_join_the_system_prompt_and_keep_a_follow_up() {
     let gateway = Gateway::start(script(json!([{"when": "Find my invoices", "steps": two_tool_steps()}])), &[], None);
@@ -2148,6 +2717,54 @@ fn busy_and_failed_answers_say_whether_to_retry() {
     gateway.assert_no_cli_left();
 }
 
+#[test]
+fn gateway_regression_claude_usage_reset() {
+    let at = model_gateway::keys::now() + 3_600;
+    let g = Gateway::start(
+        script(json!([{"when":"exhausted","steps":[
+            {"no_answer":"rate_limit","says":"private fake detail","resets_at":at}
+        ]}])),
+        &[],
+        None,
+    );
+    for stream in [false, true] {
+        let reply = messages(
+            g.addr,
+            None,
+            &json!({"model":"haiku","max_tokens":64,
+            "stream":stream,"messages":[user("exhausted")]}),
+        );
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"], at);
+        assert!(reply.body.contains("Claude login") && !reply.body.contains("private fake detail"));
+        assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3_590);
+    }
+}
+
+#[test]
+fn review_claude_usage_reset_milliseconds() {
+    let now = model_gateway::keys::now();
+    let at = now + 7 * 24 * 60 * 60;
+    let gateway = Gateway::start(
+        script(json!([
+            {"when":"weekly reset","steps":[{"no_answer":"rate_limit","resets_at":at * 1000}]},
+            {"when":"implausible reset","steps":[{"no_answer":"rate_limit","resets_at":u64::MAX}]}
+        ])),
+        &[],
+        None,
+    );
+    for (prompt, expected) in [("weekly reset", Some(at)), ("implausible reset", None)] {
+        let reply = messages(gateway.addr, None, &json!({"model":"haiku","max_tokens":64,"messages":[user(prompt)]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"].as_u64(), expected);
+        let wait = reply.header("retry-after").unwrap().parse::<u64>().unwrap();
+        match expected {
+            Some(at) => assert!((at - now - 60..=at - now).contains(&wait), "{wait}"),
+            None => assert_eq!(wait, 300),
+        }
+    }
+}
+
 /// A conversation the model cannot take, and a login at its limit: the services answer these
 /// with a status and a code of their own, which harnesses act on (Claude Code and OpenCode
 /// shorten the conversation when they read "prompt is too long", Codex on
@@ -2163,7 +2780,7 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
         {"when": "something else", "steps": [other]}]);
     let gateway = Gateway::start(script(scenarios), &[], None);
     let too_long = "prompt is too long: the conversation is longer than the model's context window";
-    let at_limit = "the rate or usage limit of the gateway's Claude login is reached; try again later";
+    let at_limit = "the usage limit of the gateway's Claude login is reached; the reset time is unknown";
     let chat = |text: &str, stream: bool| {
         gateway.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(text)]}))
     };
@@ -2186,7 +2803,7 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let whole = anthropic("at the limit", false);
     assert_eq!(
         (whole.status, header(&whole, "x-should-retry"), header(&whole, "retry-after")),
-        (429, Some("false"), None)
+        (429, Some("false"), Some("300"))
     );
     assert_eq!(whole.json()["error"], json!({"type": "rate_limit_error", "message": at_limit}));
     let whole = chat("at the limit", false);
@@ -2211,7 +2828,10 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let failed = &events.last().unwrap().1["response"];
     assert_eq!((&failed["status"], &failed["error"]["code"]), (&json!("failed"), &json!("context_length_exceeded")));
     let streamed = responses(&gateway, None, &json!({"model": "haiku", "input": "at the limit", "stream": true}));
-    assert_eq!(read_events(&streamed.body).last().unwrap().1["response"]["error"]["code"], "rate_limit_exceeded");
+    assert_eq!((streamed.status, header(&streamed, "retry-after")), (429, Some("300")));
+    assert_eq!(streamed.json()["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(streamed.json()["error"]["message"], at_limit);
+    assert!(streamed.json()["error"].get("resets_at").is_none());
     // Any other failure is the CLI's, as before, and may be tried again.
     let other = chat("something else", false);
     assert_eq!((other.status, header(&other, "x-should-retry")), (502, Some("true")));
@@ -2976,7 +3596,7 @@ fn effort_uses_the_routed_provider_and_only_logs_validated_mapping_fields() {
     assert_eq!(get("gemini-4-neon-high")["default_effort"], "high");
     assert_eq!(get("claude-opus-5-5")["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(get("claude-opus-5-5")["gateway_provider"], "Antigravity");
-    assert_eq!(get("claude-opus-5-5")["capabilities"]["image_input"]["supported"], false);
+    assert_eq!(get("claude-opus-5-5")["capabilities"]["image_input"]["supported"], true);
     for id in ["gpt-6.2-sol", "claude-opus-5-6"] {
         let r = gateway.chat(None, &json!({"model":id,"reasoning_effort":"none","messages":[user("Say hello")]}));
         assert_eq!(r.status, 400);

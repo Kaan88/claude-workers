@@ -759,6 +759,27 @@ undo tools the client has already run. Include their results in the history
 when they matter. A session still starting or generating returns a retryable
 429 `session_busy` instead.
 
+### Retrying a tool follow-up
+
+On Chat Completions, Messages and Responses, resend the same tool follow-up if its
+answer was lost. The gateway returns the latest parked answer again with its
+original response ID, call IDs (if any), text, visible thinking and usage. This
+includes a final answer to a tool follow-up while a kept Claude session is idle.
+Either streaming or JSON works; both use the same text for structured output in
+a tool exchange. No tools or model work are repeated, and the replay adds no
+model usage to the totals. The key, session (if any), route, public/private access
+and account must match the accepted request.
+
+If the model is still working on the follow-up, retry after the five-second
+`session_busy` hint. An older response, or one that exceeded the 256 KiB replay
+budget, gets a non-retryable 409 `tool_response_unavailable`. The gateway holds
+only one replayable answer and the latest 1,024 exact follow-up receipts per
+live run. Older receipts expire without limiting tool rounds. A bounded filter
+still refuses expired retries in the same scope, and can conservatively refuse
+an unknown follow-up with no live call IDs. Nothing survives the run ending.
+A new user turn (even with the same text) follows the normal continuation rules
+and retires the parked answer.
+
 A session can change its model between Claude, Codex and Antigravity, also
 while a tool call waits. The gateway ends the session's waiting or idle run of
 the other CLI and starts the new one from the supplied history and results, as
@@ -855,7 +876,8 @@ the next free number).
 - Of an answer in JSON (`response_format`) the client gets only the last step's text, at once, while
   there are long results to read: what the model says before a read would make it invalid. The
   model is also asked to write nothing there.
-- Notes the client sent with the result (`<system-reminder>` blocks) stand at its end. Up to 4,096
+- Notes the client sent with the results (`<system-reminder>` blocks), including between the
+  assistant tool call and the first result, stand at the end of the final result. Up to 4,096
   bytes of them go with the first part too; of longer ones it says in which part they begin.
 - Up to 50 parts (about 480 KB) the model is told to read them all, at once or in batches; of a
   longer result, the parts it needs. Whether it does is up to the model.
@@ -868,8 +890,22 @@ the next free number).
   times". These reads do not count against `--max-rounds`.
 - A replay puts the whole history into one message, long results included, so it needs a history
   within `max_input_bytes`. A session with more can only go on in its kept conversation.
-- Antigravity takes no images. A tool result with one is refused (400), and the run that waits for
-  it ends.
+- Antigravity's input takes no images. In a tool result it shows the model only pictures up to
+  about 10 KB each (measured with AGY 1.6.4). One picture in a short Messages API tool result goes
+  with the result. Other pictures, including those in user messages, have markers the model can
+  follow with `gateway_view_picture`. If the client uses that name, the gateway adds the next
+  free suffix starting with `_2`. The gateway handles these calls internally.
+- Small pictures go through whole. For larger pictures the model first gets a single overview.
+  To read small print it can ask the same viewer for a `region` of the original: `top-left`,
+  `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`.
+  These overlap so text on an edge can appear in more than one region. Each zoom takes up to
+  four pieces. An explicit `full` view takes up to 16. Views may be scaled down; for GIF and
+  WebP the gateway uses the first frame.
+- The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
+  Resumed conversations use the pictures in the request history. An unavailable or unrenderable
+  picture returns a tool error. Picture calls have their own read allowance, and reaching it
+  leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
+  tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -1036,7 +1072,7 @@ same way). A conversation of several turns begins with the gateway's own words a
   | Claude, newer than Opus 4.7 | Writes a user line to the waiting process, and hands over the results once the CLI says it has read the line (`command_lifecycle`). The model gets it as a user message before its next step (CLI 2.1.355). |
   | Claude, Opus 4.7, Sonnet 4.6, Haiku 4.5 and older | Starts a fresh run from the whole conversation: for these models the CLI writes the words into the tool's result. The same for a model whose version the gateway cannot read. |
   | Codex | Sends `turn/steer` to the waiting `codex app-server` (codex-cli 0.179.0), and the results once Codex has confirmed it. `codex exec` takes no input during a turn. |
-  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the calls and results as data and then the words, in one user message, and a new tool secret. It makes the calls of a step one after the other: the model is told to ask again for those that have no result in the conversation, and for no others. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
+  | Antigravity | Ends the waiting process and starts `agy --conversation <id>` with the calls and results fenced as data, then the words in a separate nonce-marked user section, and a new tool secret. It makes the calls of a step one after the other: the model is told to ask again for those that have no result in the conversation, and for no others. The CLI reads a second input line only after the turn (agy 1.6.3). When the conversation cannot go on, the new process gets the whole history. |
 
   A Claude run in interactive mode and a Codex run without a private `CODEX_HOME` cannot take words;
   they too start afresh. The Claude CLI keeps a line that begins with `/` until the turn is over, so
@@ -1044,7 +1080,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   CLI goes on with them by itself, and that is part of the same answer. A CLI that refuses the words, or
   says nothing of them for 10 seconds, gets no results either: the answer fails (502), and sending the
   request again starts a fresh run that has the words. While a run is at work on them, the same request
-  gets 429 (`session_busy`), also without a session ID. Words too long for Antigravity are refused (400)
+  gets 429 (`session_busy`), also without a session ID. Once a new tool round is waiting, the
+  retry can get its parked answer as described above. Words too long for Antigravity are refused (400)
   and the run goes on waiting. In the history of later requests, and in a fresh run, the words are a message
   of the user's, and the client's notes around them are fenced apart from it.
 - **[Effort](../README.md#effort)**: omit the field for the model's default. Read
@@ -1150,8 +1187,9 @@ same way). A conversation of several turns begins with the gateway's own words a
 - **`response_format`**: `json_object` and `json_schema` add a sentence (and the schema) to the
   system prompt asking for one JSON object; the CLI has no setting for it. A code fence the model
   puts around the answer is taken off, whole or streamed (a streamed answer holds back its first
-  line until it is clear whether it opens a fence). An answer that is not JSON is given as it is,
-  as OpenAI's JSON mode does; the schema itself is not enforced. `text` is the default.
+  line until it is clear whether it opens a fence). In a tool exchange both transports use that
+  same fence removal, without requiring the result to parse as JSON. The schema itself is not
+  enforced. `text` is the default.
 - **`tool_choice`**: `none` offers no tools; `auto` is the default; a named function (Anthropic
   `{"type":"tool"}`) is the only tool offered and the system prompt asks for it; `required`
   (Anthropic `any`) asks for a tool call in the system prompt. The CLI cannot force a call, so
@@ -1207,8 +1245,9 @@ same way). A conversation of several turns begins with the gateway's own words a
   `message` items (role `user`, `assistant`, `system` or `developer`; content as a string or
   `input_text`, `input_image`, `output_text` parts), `function_call` items (joined to the
   assistant turn before them) and `function_call_output` items, so a follow-up that sends back
-  the response's `output` items and the outputs works as with OpenAI; `reasoning` items are
-  skipped. A `function_call_output`'s `output` is a string or a list of `input_text` and
+  the response's `output` items and the outputs works as with OpenAI. `reasoning` items are
+  skipped: they never reach the model, change nothing of how a kept conversation is matched and
+  do not count towards `max-messages`. A `function_call_output`'s `output` is a string or a list of `input_text` and
   `input_image` parts (the images go to the model as the tool's images). `instructions` is the
   system prompt. Tools: `{"type": "function"}` tools (the flat form), and `{"type":
   "namespace"}` tools, which hold function tools under one name (Codex sends its sub-agent tools
@@ -1244,11 +1283,22 @@ same way). A conversation of several turns begins with the gateway's own words a
     found. Defaulting to fallback metadata"; that is Codex's own, whatever the server. The
     Vercel AI SDK's Responses client was checked as well, through OpenCode 2.4.3 with
     `@ai-sdk/openai`: two tool rounds and the summary in one run.
-  - It keeps no state: `store` is accepted and the answer says `store: false`;
+  - **Thinking**: opt in with `reasoning.summary` set to `auto`, `concise` or `detailed`.
+    Deprecated `reasoning.generate_summary` also works when `reasoning.summary` is absent;
+    the modern field wins even if it is `null`. The response echoes the recognized value in
+    `reasoning.summary`, or `null` if absent or unrecognized. The gateway relays the visible
+    summary the CLI provides, without changing its length. Each visible block
+    becomes a `reasoning` item with `"summary": [{"type": "summary_text", "text": "..."}]`, before
+    the text or the call it belongs to, in a whole answer and in a stream (`response.output_item.added`,
+    `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` and `.done`,
+    `response.reasoning_summary_part.done`, `response.output_item.done`). A block with no text or
+    encrypted by the service makes no item; signatures and `encrypted_content` are never sent.
+    See "Where thinking is shown" below.
+  - It keeps no stored responses: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the gateway keeps no stored responses,
     conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
-    `metadata`, `service_tier`, `temperature`, `top_p`, `reasoning.summary`, `prompt_cache_key`,
+    `metadata`, `service_tier`, `temperature`, `top_p`, `prompt_cache_key`,
     `prompt_cache_retention`, `safety_identifier`, `user`, `max_tool_calls`, `text.verbosity`,
     `stream_options` and Codex's `client_metadata` are accepted and not used, as are an item's
     `id` and `status`.
@@ -1305,22 +1355,24 @@ same way). A conversation of several turns begins with the gateway's own words a
   cancelled is one of these: its client gets `the run was cancelled by the operator`, as a 502 or
   as the stream's error, and an SDK does not start it again), which the OpenAI
   and Anthropic SDKs follow over their own guess from the status; a retryable 429 also says
-  `retry-after: 1`. The Messages routes have
+  `retry-after: 1` by default. The Messages routes have
   Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's
   error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
   `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
   model the gateway does not offer is a 404, as with both services.
-- **Session and tool refusals** include `error.code` on Chat Completions and
-  Messages. Only the first case below sets `x-should-retry: true` and
-  `retry-after: 1`. The others set `x-should-retry: false` and omit `retry-after`.
-  - 429 `session_busy`: the session is starting or still answering. Wait and retry.
+- **Session and tool refusals** include `error.code` on Chat Completions,
+  Messages and Responses. Only `session_busy` is retryable.
+  - 429 `session_busy`: the session is starting or still answering (retry after
+    one second); an accepted tool follow-up still being answered says five seconds.
+  - 409 `tool_response_unavailable`: the follow-up was already accepted but its
+    answer is no longer replayable, or the expired-receipt filter matched. It
+    is not sent to the model again while that run lives.
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
-  - 409 `tool_results_scope_mismatch`: a live result belongs to another account
-    or session of the same key. Session runs also require the original route
-    and public/private scope. A change of model, also to another CLI, is no
-    such case. Without a session on either request, the route
-    and public/private scope may change. Call IDs from another key are treated
-    exactly like unknown IDs.
+  - 409 `tool_results_scope_mismatch`: a live result belongs to the wrong account
+    or session of the same key, or an exact retry came from outside the accepted
+    follow-up's scope. A live result by itself from a different key is still
+    treated like an unknown ID. Without sessions, ordinary tool continuation may
+    still change the route or public/private scope; replay may not.
   - 400 `invalid_session`: the header is repeated, malformed, sent without
     authentication or used on a generation route other than Chat Completions
     or Messages.
@@ -1334,14 +1386,19 @@ same way). A conversation of several turns begins with the gateway's own words a
     routes `code: "context_length_exceeded"`, `param: "messages"`. Claude Code and OpenCode
     shorten the conversation when an error says "prompt is too long", Codex on that code.
     Seen with CLI 2.1.333 and a conversation of 600000 tokens for a model that takes 200000.
-  - **The login the CLI runs with is at a rate or usage limit**: 429 with `the rate or usage
-    limit of the gateway's Claude login is reached; try again later`; `rate_limit_error`, on
-    the OpenAI routes type `requests` and `code: "rate_limit_exceeded"`; `x-should-retry:
-    false` and no `retry-after`, since such a limit is not over in a second. Written from the
-    Agent SDK's `rate_limit` error kind; not seen live.
-  - In a stream the status is sent before the run begins, so there both arrive as the stream's
-    error (`error` event, `data: {"error": ...}`, or `response.failed`), with the same types
-    and codes.
+  - **The login's plan is exhausted**: 429 with the affected login, `rate_limit_error` (on
+    OpenAI routes, type `requests` and code `rate_limit_exceeded`) and `x-should-retry: false`.
+    Resets in Unix seconds or milliseconds are exposed as Unix seconds in `error.resets_at`.
+    The precise positive wait is rounded up for `Retry-After`; it is 0 if a known reset
+    passes before the response is written. A missing, already expired, or more than
+    366-day reset at detection is unknown: `resets_at` is omitted and `Retry-After: 300`.
+  - **Temporary provider capacity shortage**: 429 with the affected login and
+    `Retry-After: 5`, not a usage limit (OpenAI code `capacity_unavailable`).
+  - These 429s can also be sent for a streaming request before it starts emitting visible output or
+    reaches the first heartbeat deadline. Hidden thinking does not start the stream.
+    After the HTTP headers are sent, the status cannot change: the terminal SSE
+    error carries the same message and code (where the protocol has one), plus `retry_after`
+    and `resets_at` when known. Other failures in streams are still delivered as SSE errors.
 - **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
   `ANTHROPIC_BASE_URL`, Open WebUI, LibreChat and Continue send):
   - A stream's `content-type` is `text/event-stream; charset=utf-8`, on every route, as from
@@ -1368,11 +1425,38 @@ same way). A conversation of several turns begins with the gateway's own words a
     around the answer is taken off, and the schema is not enforced, where the service would
     hold the model to it. Any other format is a 400. Written from the API's documentation; no
     harness was seen to send it.
-  - **Thinking is not passed on**: the CLI receives the model's thinking with its text left out
-    (an empty `thinking` block with a signature, as checked on CLI 2.1.330), and a signature is
-    useful only to the service that made it, while the next request goes through the gateway
-    again and the CLI cannot take thinking back. So answers hold no `thinking` blocks and a
-    stream has no `thinking_delta` or `signature_delta` events.
+  - **Where thinking is shown**: the gateway starts the Claude CLI with `--thinking-display
+    summarized`. Without it the CLI asks the service for `"display": "updates"` and gets thinking
+    blocks with their text left out (seen in the requests of CLI 2.1.334 and 2.1.355 to a local
+    test server). What comes is the service's summary; a model or an account it gives none for has
+    none here either.
+    - **An older CLI** ends at once over an option it does not know (of the versions tried, 2.0.76
+      to 2.1.70 do not know this one and 2.1.100 to 2.1.358 do). So when it starts, and again when
+      the CLI's program file changes, the gateway asks the CLI whether it takes the option: `claude
+      --thinking-display gateway-check --version` is refused by one that does, and says the version
+      of one that does not. That needs no login and asks no model. The runs of an older CLI go
+      without the option: they work as before, clients may see no thinking, and the log says so
+      once (`this Claude CLI does not know --thinking-display`). A run waits for the answer for 5
+      seconds at most and then goes without; a CLI that gives no clear answer is asked again a
+      minute later. Where `--claude` is a script that starts the CLI, the script does not change
+      with the CLI: after an update from an older CLI, restart the gateway to see thinking.
+    - With a JSON answer format the JSON stays in one text item or block: a whole answer has all
+      thinking before it, and a stream leaves out what was thought after the text began.
+    - Responses shows it as `reasoning` items only with a supported `reasoning.summary` opt-in.
+    - Messages shows it as `thinking` blocks and `thinking_delta` events, only to a client that
+      asked for thinking (`thinking.type` `enabled` or `adaptive`, and not `"display":
+      "omitted"`), since others often take an answer's first block for its text. The `signature`
+      of such a block is always empty and there is no `signature_delta`: the real one is of use
+      only to the service, and the CLI cannot take thinking back.
+    - Chat Completions gives it as `reasoning_content` of the message or the delta, the field
+      DeepSeek brought in and many clients read (OpenAI has none); several blocks are one text
+      with blank lines between them. A chat stream sends it before the text and before the tool
+      calls, and leaves out what was thought between two pieces of the text: a client that cuts
+      its text there can send it back with a line break in it, which would end the kept process.
+      A `reasoning_content` sent back is skipped, and so is a part of the type `thinking` or
+      `reasoning` in the content of an assistant message.
+    - The two older completion routes have no field for it, and Codex and Antigravity runs give
+      none.
   - **Thinking** can consume output tokens and delay the first text even at low effort.
   - **Streaming is coarser than the service's.** The CLI passes text on in pieces of some 30
     characters (four pieces for a sentence of 132 characters, where the service sends a token
@@ -1477,8 +1561,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   - Responses: `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`,
     `output_tokens_details.reasoning_tokens`, `total_tokens`.
   - `reasoning_tokens` is the service's count of the model's thinking (the CLI's
-    `output_tokens_details.thinking_tokens`, checked with CLI 2.1.333), which the answer does
-    not show (see "Thinking is not passed on"); it is part of the output tokens.
+    `output_tokens_details.thinking_tokens`, checked with CLI 2.1.333), whether or not the answer
+    shows its text (see "Where thinking is shown"); it is part of the output tokens.
 - **Tool names** may be 64 characters, as both services allow. The CLI takes at most 63 behind
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.
@@ -1509,6 +1593,14 @@ Both model list and detail responses include `gateway_provider` (Claude,
 Codex or Antigravity) and `capabilities.image_input.supported`. Use these
 fields to label routes and check image input before sending. Antigravity's
 stream input is text-only, including for Claude IDs served by Antigravity.
+
+**Faster GPT versions.** Where Codex's catalog lists a faster service tier for a model, the gateway
+offers it under a name of its own: `gpt-6-luna-fast` (tier `priority`) and, for some models,
+`gpt-6.2-sol-ultrafast`. Such an entry has `base_model` and `service_tier`. They use more of the
+Codex plan, so a key limited to certain models gets them only when its list names them.
+Existing routes and native Codex catalog IDs keep their names. Explicitly naming a faster version
+on the Images API selects that tier. Omitting the model uses the configured image model or the
+first Codex model.
 
 Back up `approved-models.json` before approving qualified routes. A Gateway
 at 0.8.3 cannot read the new upstream mapping; restore the prior approvals
@@ -1549,7 +1641,11 @@ visible text, the effort (from the Codex catalog, given as `-c model_reasoning_e
 the client note. What differs:
 
 - **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`.
-  Explicit off requests `none` effort where the Codex catalog supports it.
+  Explicit off requests `none` effort where the Codex catalog supports it. When Codex supplies a
+  public reasoning summary, the gateway returns it in Chat Completions, in Responses with
+  `reasoning.summary` opted in, or in Messages with thinking shown, even without a gateway
+  session. It never reads the separate private reasoning content. The legacy text-only
+  completion formats have no reasoning field.
 
 - **The system prompt** goes into a private file of the run's directory and is named to Codex
   with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
@@ -1686,10 +1782,12 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   (falling back to `result.response` if none were emitted), and Windows PowerShell startup warnings
   on stdout are ignored. Usage comes from `result.usage` (`input_tokens` excludes
   `cache_read_tokens`, `output_tokens` includes `thinking_tokens`). `agy` does not support image
-  blocks in `--input-format stream-json`, so requests containing images for `agy` models are
-  refused with 400 (`unsupported_content`). Errors return 502 with "the Antigravity CLI reported an
+  blocks in `--input-format stream-json`, so its model gets pictures through MCP (see above). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
-  error text is never passed on.
+  error text is never passed on. The gateway translates a used-up plan and "No capacity available
+  for model ..." to the distinct 429s above. The plan limit is read from the first sentence of
+  `agy`'s result error: "... usage limit reached", "individual quota reached" or "third-party quota
+  reached". The duration after "Resets in" supplies the reset when present.
 - **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.
   See [retention, cleanup and usage with AGY 1.6.1](#keeping-an-antigravity-conversation-between-turns).
 - **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no
@@ -3011,8 +3109,10 @@ tokens as CLI 2.1.333 writes them, and with `no_answer` it plays the message the
 when the service gave no answer (as recorded for a conversation the model could not take),
 followed by the error result. It records the value it was given in `MAX_THINKING_TOKENS`, so
 `thinking_follows_the_request_on_every_route` checks for each route when the variable reaches
-the CLI and with what; what the variable then does was measured with the real CLI (see
-"Thinking follows the request").
+the CLI and with what. It can write a thinking block with its text, without it, one that is cut
+off and one that is encrypted; what the variable then does was measured with the real CLI (see
+"Thinking follows the request"). It can refuse `--thinking-display` as an older CLI does, and
+write the transcript of a terminal run (`tests/thinking_display.rs`).
 The migration (`src/migrate.rs`) takes the folders and the service control as arguments, and
 its tests run all of it against temporary folders laid out like the installation it was
 written for, with a service control that only keeps book: the dry run, the whole move, the

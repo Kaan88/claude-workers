@@ -78,6 +78,7 @@ impl Pending {
 #[derive(Debug)]
 pub(super) struct Sent {
     whole_json: bool,
+    followup: bool,
     fence: Option<openai::FenceFilter>,
     text: String,
 }
@@ -87,6 +88,7 @@ impl Sent {
         let json = req.format.is_some();
         Self {
             whole_json: json && !req.stream,
+            followup: openai::tool_followup_boundary(&req.messages).is_some(),
             fence: (json && req.stream).then(Default::default),
             text: String::new(),
         }
@@ -103,14 +105,12 @@ impl Sent {
         }
     }
 
-    /// `calls`: the response ends with tool calls; a whole one then keeps its text as it is.
     pub(super) fn take(&mut self, calls: bool) -> String {
         let mut text = std::mem::take(&mut self.text);
         if let Some(fence) = &mut self.fence {
             text.push_str(&fence.flush());
-        }
-        if self.whole_json && !calls {
-            text = openai::json_answer(&text);
+        } else if self.whole_json {
+            text = if calls || self.followup { openai::FenceFilter::whole(&text) } else { openai::json_answer(&text) };
         }
         text
     }
@@ -157,17 +157,6 @@ fn agy_options(req: &ChatRequest, limits: &Limits, choice: &openai::Choice) -> O
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
 }
 
-/// Match trailing_results, AfterResults::Reminders and AfterResults::Words. The entire block,
-/// client notes and the user's words included, is part of the history on the next round.
-fn tool_boundary(messages: &[Message]) -> Option<usize> {
-    let last = messages.iter().rposition(|m| matches!(m, Message::Tool { .. }))?;
-    let start = messages[..last]
-        .iter()
-        .rposition(|m| !matches!(m, Message::Tool { .. } | Message::System(_)))
-        .map_or(0, |i| i + 1);
-    messages[start..].iter().position(|m| matches!(m, Message::Tool { .. })).map(|i| start + i)
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Option<Hash>,
@@ -181,9 +170,8 @@ pub(super) struct Conversation {
     pub(super) reusable: bool,
 }
 
-fn options(req: &ChatRequest, limits: &Limits) -> Hash {
-    // Only the limits that shape the prompt or the generation: the others end no kept session.
-    let settings = (
+fn request_options(req: &ChatRequest) -> impl std::fmt::Debug + '_ {
+    (
         &req.model,
         &req.effort,
         &req.thinking,
@@ -192,9 +180,36 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
         req.notes(),
         req.parallel_calls,
         &req.assistant_prefill,
-        (limits.output_tokens, limits.ignore_max_tokens_from, limits.client_note, limits.thinking),
+    )
+}
+
+fn options(req: &ChatRequest, limits: &Limits) -> Hash {
+    // Only the limits that shape the prompt or the generation: the others end no kept session.
+    let settings = (
+        request_options(req),
+        limits.output_tokens,
+        limits.ignore_max_tokens_from,
+        limits.client_note,
+        limits.thinking,
     );
     Sha256::digest(format!("{settings:?}")).into()
+}
+
+/// Includes the original tool result IDs and normalized history, but not the stream flag:
+/// the retry can render the same answer in either transport.
+pub(crate) fn followup_id(req: &ChatRequest, model: &str, echo: Option<&crate::responses::Echo>) -> Option<Hash> {
+    openai::tool_followup_boundary(&req.messages)?;
+    // Chat's usage-chunk flag is stream-only, so it is also a presentation choice.
+    let options = (request_options(req), model, req.show_thinking);
+    let tools = serde_json::to_vec(&(&req.tools, &req.others, echo.map(|e| &e.fields))).ok()?;
+    let mut digest =
+        Sha256::new().chain_update(Sha256::digest(format!("{options:?}"))).chain_update(Sha256::digest(tools));
+    for message in &req.messages {
+        let stamp = stamp(message)?;
+        digest.update(Sha256::digest(stamp.role));
+        digest.update(stamp.hash);
+    }
+    Some(digest.finalize().into())
 }
 
 impl Conversation {
@@ -272,7 +287,7 @@ impl Conversation {
 
     pub(super) fn agy_matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
         let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
-        !user.text().trim().is_empty()
+        (!user.text().trim().is_empty() || user.images() > 0)
             && req.assistant_prefill.is_none()
             && self.reusable
             && Some(self.options) == agy_options(req, limits, &req.choice)
@@ -313,7 +328,7 @@ impl RunHandle {
         if !same {
             return Some(Restart::Tools);
         }
-        let Some(end) = tool_boundary(&req.messages) else {
+        let Some(end) = openai::tool_followup_boundary(&req.messages) else {
             return Some(Restart::Options);
         };
         if let Some(reason) = c.difference(&req.messages[..end], results) {
@@ -345,7 +360,7 @@ impl RunHandle {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
         }
-        let Some(mut first) = tool_boundary(&req.messages) else {
+        let Some(mut first) = openai::tool_followup_boundary(&req.messages) else {
             c.history = None;
             return;
         };
@@ -455,6 +470,7 @@ impl Registry {
             }
             let change = c.next_change(req, limits, &h.tools);
             if let (None, Some(last @ Message::User(user))) = (&change, req.messages.last()) {
+                h.retries().clear_answer();
                 *parked = None;
                 c.idle = false;
                 c.append(std::slice::from_ref(last));

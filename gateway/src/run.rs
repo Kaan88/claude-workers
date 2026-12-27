@@ -16,6 +16,7 @@
 //! tool rounds or calls, the client goes away while attached, a follow-up does not match, or the
 //! gateway shuts down. The child is also started with kill-on-drop, so no path can leave it alive.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::process::Stdio;
@@ -30,6 +31,7 @@ use tokio::time::{sleep_until, timeout, Duration, Instant};
 use crate::agy;
 pub(crate) mod agy_session;
 mod conversation;
+pub(crate) mod replay;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -42,7 +44,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, SlotQueue, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
-pub(crate) use conversation::{send_turn, session_id, Next, Restart};
+pub(crate) use conversation::{followup_id, send_turn, session_id, Next, Restart};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -50,6 +52,10 @@ pub enum Event {
     /// A model turn began; the input usage the service gave at its start (Anthropic's
     /// `message_start` carries it).
     Started(Usage),
+    /// Visible thinking text of the current thinking block (no signature, never redacted).
+    Thinking(String),
+    /// The current thinking block ended.
+    ThinkingDone,
     Text(String),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
@@ -59,8 +65,8 @@ pub enum Event {
     Images(Vec<Image>),
     ImageReport(ImageReport),
     Done(Tokens, Finish),
-    /// A fixed sentence of the gateway's; never the CLI's own text.
-    Error(&'static str),
+    /// A sentence of the gateway's own; never the CLI's text.
+    Error(RunError),
 }
 
 /// The tokens of a response on their way to it. Who takes them counts them; when the event is
@@ -68,6 +74,7 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Tokens {
     usage: Usage,
+    pub(crate) at: u64,
     payer: Option<Payer>,
 }
 
@@ -102,7 +109,7 @@ impl Payer {
     }
 
     fn tokens(&self, usage: Usage) -> Tokens {
-        Tokens { usage, payer: Some(self.clone()) }
+        Tokens { usage, at: crate::keys::now(), payer: Some(self.clone()) }
     }
 
     /// Counts tokens into the usage history that no response counts (its client had gone, or
@@ -135,6 +142,13 @@ pub enum Finish {
     StopSequence(String),
     /// The model declined to answer (its last turn ended with `refusal`).
     Refusal,
+}
+
+/// One ordered block of a whole answer before tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerBlock {
+    Thinking(String),
+    Text(String),
 }
 
 impl Finish {
@@ -219,9 +233,126 @@ pub const CANCELLED: &str = "the run was cancelled by the operator";
 /// The conversation does not fit the model. It begins with the words the Messages API uses,
 /// which clients look for to shorten a conversation (Claude Code does).
 pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
-/// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
-pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
-const CODEX_LIMIT: &str = "the gateway's Codex login has reached its usage limit";
+/// A provider refusal, separate from the gateway's own concurrency limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Throttle {
+    Usage { resets_at: Option<Duration> },
+    Capacity,
+}
+
+impl Throttle {
+    fn usage(reset: Option<u64>, now: Duration) -> Self {
+        // Providers report either Unix seconds or milliseconds. Allow even annual plan resets,
+        // but never turn an old timestamp or nonsensical value into a retry hint.
+        const MAX_RESET_WAIT: Duration = Duration::from_secs(366 * 24 * 60 * 60);
+        let resets_at = reset.and_then(|raw| {
+            [Duration::from_secs(raw), Duration::from_millis(raw)]
+                .into_iter()
+                .find(|at| *at > now && *at <= now.saturating_add(MAX_RESET_WAIT))
+        });
+        Self::Usage { resets_at }
+    }
+
+    pub fn resets_at(self) -> Option<u64> {
+        match self {
+            Self::Usage { resets_at } => resets_at.map(|at| at.as_secs()),
+            Self::Capacity => None,
+        }
+    }
+
+    pub fn retry_after(self) -> u64 {
+        self.retry_after_at(crate::keys::unix_time())
+    }
+
+    fn retry_after_at(self, now: Duration) -> u64 {
+        match self {
+            Self::Usage { resets_at: Some(at) } => {
+                let wait = at.saturating_sub(now);
+                wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+            }
+            Self::Usage { resets_at: None } => 300,
+            Self::Capacity => 5,
+        }
+    }
+}
+
+#[test]
+fn review_reset_keeps_milliseconds_until_retry_after_is_written() {
+    let ms = Duration::from_millis;
+    let now = 1_800_000_000_200;
+    let throttle = Throttle::usage(Some(now + 300), ms(now));
+    assert_eq!(throttle.resets_at(), Some(now / 1_000));
+    assert_eq!(throttle.retry_after_at(ms(now)), 1);
+    assert_eq!(throttle.retry_after_at(ms(now + 301)), 0);
+    assert_eq!(Throttle::usage(Some(now - 1), ms(now)).retry_after_at(ms(now)), 300);
+    assert_eq!(Throttle::usage(Some(now + 1_001), ms(now)).retry_after_at(ms(now)), 2);
+}
+
+#[derive(Debug)]
+pub struct RunError {
+    pub message: Cow<'static, str>,
+    pub throttle: Option<Throttle>,
+}
+
+impl From<&'static str> for RunError {
+    fn from(message: &'static str) -> Self {
+        Self { message: message.into(), throttle: None }
+    }
+}
+
+impl RunError {
+    fn throttled(backend: Backend, throttle: Throttle) -> Self {
+        let login = match backend {
+            Backend::Claude => "Claude login",
+            Backend::Codex => "Codex login",
+            Backend::Agy => "Antigravity login",
+        };
+        let message = match throttle {
+            Throttle::Usage { .. } => {
+                let resets_at = throttle.resets_at();
+                let end = resets_at.map_or_else(
+                    || "the reset time is unknown".to_owned(),
+                    |at| format!("it resets at {}", log::utc(at)),
+                );
+                format!("the usage limit of the gateway's {login} is reached; {end}")
+            }
+            Throttle::Capacity => format!("the gateway's {login} is temporarily short of capacity; try again later"),
+        };
+        Self { message: message.into(), throttle: Some(throttle) }
+    }
+
+    pub(crate) fn annotate(&self, detail: &mut serde_json::Value, streamed: bool) {
+        if let Some(throttle) = self.throttle {
+            if let Some(at) = throttle.resets_at() {
+                detail["resets_at"] = at.into();
+            }
+            if streamed {
+                // HTTP headers are already out; keep the retry hint with the SSE error.
+                detail["retry_after"] = throttle.retry_after().into();
+            }
+        }
+    }
+
+    pub fn failure(&self) -> Failure {
+        match self.throttle {
+            Some(Throttle::Usage { .. }) => Failure {
+                status: 429,
+                anthropic: "rate_limit_error",
+                openai: "requests",
+                code: "rate_limit_exceeded",
+                param: None,
+            },
+            Some(Throttle::Capacity) => Failure {
+                status: 429,
+                anthropic: "rate_limit_error",
+                openai: "requests",
+                code: "capacity_unavailable",
+                param: None,
+            },
+            None => failure(&self.message),
+        }
+    }
+}
 
 /// Whether an answer that failed with this message may be asked for again: a failure of the CLI
 /// or the gateway, not a limit the answer ran into.
@@ -238,8 +369,9 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// All of them do: AGY gets pictures through a tool of the gateway's (see `agy::VIEWER`).
     pub(crate) fn supports_image_input(self) -> bool {
-        self != Backend::Agy
+        true
     }
 
     /// The CLI that serves `model`: Codex for `--codex-model`, Antigravity for `--agy-model`,
@@ -296,7 +428,6 @@ pub fn failure(message: &str) -> Failure {
         PROMPT_TOO_LONG | agy::INPUT_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
-        UPSTREAM_LIMIT | CODEX_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
         _ => of(502, "api_error", "server_error", "server_error", None),
     }
@@ -469,7 +600,7 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
-    answered: Mutex<Vec<String>>,
+    retries: Mutex<replay::Retries>,
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
     abort: Notify,
@@ -548,9 +679,8 @@ impl RunHandle {
         self.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The calls a follow-up has taken, until the run waits again (see [`Registry::answering`]).
-    fn answered(&self) -> MutexGuard<'_, Vec<String>> {
-        self.answered.lock().unwrap_or_else(|e| e.into_inner())
+    fn retries(&self) -> MutexGuard<'_, replay::Retries> {
+        self.retries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key_matches(&self, presented: Option<&Secret>) -> bool {
@@ -842,16 +972,6 @@ impl Registry {
         results.iter().map(|t| inner.calls.get(&t.id).filter(|h| h.key_matches(key)).cloned()).collect()
     }
 
-    /// Whether a run of this key is at work on the results of these calls: the same request came
-    /// before, and its run would be there a second time.
-    pub(crate) fn answering(&self, results: &[ToolOut], key: Option<&Secret>) -> bool {
-        let inner = self.inner();
-        let runs: Vec<_> = inner.runs.values().filter(|h| !inner.is_leaving(&h.run_id)).cloned().collect();
-        drop(inner);
-        let has = |h: &RunHandle| results.iter().any(|t| h.answered().contains(&t.id));
-        runs.iter().any(|h| h.key_matches(key) && has(h))
-    }
-
     pub fn len(&self) -> usize {
         self.inner().runs.len()
     }
@@ -1062,8 +1182,8 @@ impl Registry {
         if let Some(c) = conversation.as_mut() {
             c.idle = calls.is_empty();
         }
-        handle.answered().clear();
         *parked = Some(Parked { calls: calls.to_vec(), since: Instant::now() });
+        handle.retries().park();
     }
 
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) -> bool {
@@ -1166,7 +1286,18 @@ pub enum Continuation {
     Refuse,
 }
 
-pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
+#[cfg(test)]
+fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
+    continue_request(registry, trailing, model, key, None)
+}
+
+pub(crate) fn continue_request(
+    registry: &Registry,
+    trailing: &[ToolOut],
+    model: &str,
+    key: Option<&Secret>,
+    receipt: Option<replay::Receipt>,
+) -> Continuation {
     // Only runs of this key are looked at, before anything of a run is taken or ended.
     let handles = registry.waiting_all(trailing, key);
     let Some(handle) = handles.iter().flatten().next().cloned() else {
@@ -1184,8 +1315,17 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
     }
     let taken = {
         let mut parked = handle.parked();
-        if let Some(parked) = parked.as_ref() {
-            *handle.answered() = parked.calls.iter().map(|c| c.gateway_id.clone()).collect();
+        // The registry lookup may be stale: the first request could already have
+        // consumed these IDs and parked its next round. Never take the new calls.
+        if parked
+            .as_ref()
+            .is_some_and(|p| trailing.iter().any(|result| !p.calls.iter().any(|call| call.gateway_id == result.id)))
+        {
+            return Continuation::Refuse;
+        }
+        if let Some(receipt) = receipt.filter(|_| parked.is_some()) {
+            // Publish the receipt before removing the original call IDs or releasing the lock.
+            handle.retries().start(receipt);
         }
         parked.take()
     };
@@ -1219,7 +1359,9 @@ pub(crate) fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Sec
     let mut ended = None;
     for result in results {
         let Some(handle) = registry.waiting(&result.id, key) else { continue };
-        ended = registry.end_waiting(&handle, Some(true), |_| true).or(ended);
+        ended = registry
+            .end_waiting(&handle, Some(true), |p| p.calls.iter().any(|call| call.gateway_id == result.id))
+            .or(ended);
     }
     ended
 }
@@ -1627,12 +1769,15 @@ async fn launch(
     // the gateway refuses them until then (see `Actor::on_model_call`).
     let tools: Vec<ToolDef> =
         if backend == Backend::Agy { req.all_tools().cloned().collect() } else { req.tools.clone() };
-    let long_results =
-        (backend == Backend::Agy && !tools.is_empty()).then(|| agy::LongResults::new(&tools, limits.max_body));
+    let long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
+        .then(|| agy::LongResults::new(&tools, limits.max_body));
+    if let Some(long) = &long_results {
+        long.add_pictures(prompt.image_list());
+    }
     let asked = req.choice != openai::Choice::Auto;
     let json = req.format.is_some();
     let told = asked || json || limits.client_note;
-    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(asked, json)));
+    notes.extend(long_results.iter().filter(|_| told).map(|long| long.note(!tools.is_empty(), asked, json)));
     for note in notes {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -1725,11 +1870,12 @@ async fn launch(
                 // Only a run that can wait for tools can be sent words. Without a private home
                 // the app-server would read the user's own configuration.
                 app_server: private_home.is_some() && endpoint.is_some(),
+                tier: routing.codex_tiers.get(&req.model).copied(),
             };
             takes_lines = session.app_server;
             let work = session.work;
             let mut args =
-                codex::arguments(session, &req.model, effort, &catalog, system_file.as_deref(), endpoint, &files)
+                codex::arguments(session, upstream, effort, &catalog, system_file.as_deref(), endpoint, &files)
                     .ok_or(StartError::Internal)?;
             if codex_scope.is_some() {
                 codex::session_args(&mut args, saved.map(|s| s.thread.as_str())).ok_or(StartError::Internal)?;
@@ -1742,7 +1888,7 @@ async fn launch(
             };
             let text = if takes_lines {
                 let going_on = saved.map(|s| s.thread.as_str());
-                let (lines, reader) = codex::app_server(&req.model, work, &text, &files, going_on);
+                let (lines, reader) = codex::app_server(upstream, work, &text, &files, going_on);
                 codex_reader = Some(reader);
                 lines
             } else {
@@ -1760,7 +1906,7 @@ async fn launch(
             (command, text, dir, private_home)
         }
         (Backend::Agy, _, Some(agy_path)) => {
-            let has_tools = !req.tools.is_empty();
+            let has_tools = !req.tools.is_empty() || long_results.is_some();
             let agents_dir = dir.work.join(".agents").join("agents");
             std::fs::create_dir_all(&agents_dir).map_err(|_| StartError::Internal)?;
             write_private_at(&agents_dir.join("gateway.md"), agy::agent_markdown(&system).as_bytes())
@@ -1768,8 +1914,13 @@ async fn launch(
             if has_tools {
                 let tool_names: Vec<std::borrow::Cow<'_, str>> =
                     tools.iter().map(|t| openai::cli_tool_name(&t.name)).collect();
-                let own = long_results.iter().map(|long| long.tool.as_str());
-                let refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).chain(own).collect();
+                let mut refs: Vec<&str> = tool_names.iter().map(AsRef::as_ref).collect();
+                if let Some(long) = &long_results {
+                    if !tools.is_empty() {
+                        refs.push(&long.tool);
+                    }
+                    refs.push(&long.view);
+                }
                 let mcp_json = agy::mcp_config_json(
                     state.mcp_port,
                     &run_id,
@@ -1789,10 +1940,11 @@ async fn launch(
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
             // Check the new message before taking ownership of a saved conversation.
-            let mut input = agy::user_message_line(&prompt.text());
+            let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
+            let mut input = agy::user_message_line(&prompt.marked_text(viewer));
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
-                let next =
-                    agy::user_message_line(&user.clone().not_a_command().text()).ok_or(StartError::AgyInputTooLong)?;
+                let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
+                    .ok_or(StartError::AgyInputTooLong)?;
                 // One reserved earlier is looked at again: making room can take a while.
                 if agy_kept.is_none() {
                     agy_kept = agy_session::claim(state, scope, req, &limits);
@@ -1835,12 +1987,17 @@ async fn launch(
                 Some(dir.write_private("mcp.json", config.as_bytes()).map_err(|_| StartError::Internal)?)
             };
             let system_arg = system_file.as_deref().map(SystemArg::File).unwrap_or(SystemArg::None);
+            #[cfg(test)]
+            let real = script.is_none();
+            #[cfg(not(test))]
+            let real = true;
+            let shown = real && state.thinking_display.taken(&state.config.claude, &state.child_env).await;
             let mut command = tokio::process::Command::new(&state.config.claude);
             command
                 .args(if interactive {
-                    cli::common_arguments(upstream, effort, system_arg, mcp_config.as_deref())
+                    cli::common_arguments(upstream, effort, system_arg, mcp_config.as_deref(), shown)
                 } else {
-                    cli::arguments(upstream, effort, system_arg, mcp_config.as_deref(), stream_json)
+                    cli::arguments(upstream, effort, system_arg, mcp_config.as_deref(), stream_json, shown)
                 })
                 .env_clear()
                 .envs(state.child_env.iter().cloned());
@@ -1907,7 +2064,7 @@ async fn launch(
         long_results,
         follow_tx,
         parked: Mutex::new(None),
-        answered: Mutex::default(),
+        retries: Mutex::default(),
         // Claude: once the CLI says which model it runs.
         takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
         abort: Notify::new(),
@@ -2069,6 +2226,7 @@ async fn launch(
         emit_end: None,
         turn_start: None,
         turn_chars: 0,
+        open_thinking: None,
     };
     Ok(actor)
 }
@@ -2270,6 +2428,8 @@ struct Actor {
     turn_start: Option<Usage>,
     /// The characters of text the turn that is going on has given the response.
     turn_chars: usize,
+    /// Index of the thinking content block currently streaming, if any.
+    open_thinking: Option<u64>,
     /// The client takes one tool call per turn.
     one_call: bool,
     /// The only tool the model may call for the attached response.
@@ -2358,7 +2518,7 @@ impl Actor {
                 self.pending_done = None;
                 self.seat.leave();
                 if let Some(sink) = &self.sink {
-                    let _ = sink.try_send(Event::Error(INTERNAL));
+                    let _ = sink.try_send(Event::Error(INTERNAL.into()));
                 }
                 End::Internal
             }
@@ -2377,7 +2537,7 @@ impl Actor {
                         }
                     }
                     Line::TooLong => {
-                        self.emit(Event::Error(INTERNAL)).await;
+                        self.emit(Event::Error(INTERNAL.into())).await;
                         return End::LineTooLong;
                     }
                     Line::End => {
@@ -2444,7 +2604,7 @@ impl Actor {
         if !self.handle.long_results.as_ref().is_some_and(|long| long.is_spent()) {
             return None;
         }
-        self.emit(Event::Error(TOO_MANY_READS)).await;
+        self.emit(Event::Error(TOO_MANY_READS.into())).await;
         Some(End::Limit)
     }
 
@@ -2465,6 +2625,7 @@ impl Actor {
             }
         }
         let Some(sink) = self.sink.clone() else { return true };
+        self.handle.retries().record(&event);
         let stall = self.limits.followup_timeout;
         // The client may ask again the moment it has the end of its answer.
         let last = matches!(event, Event::Done(..) | Event::Error(_));
@@ -2594,6 +2755,9 @@ impl Actor {
     async fn on_event(&mut self, event: CliEvent) -> Option<End> {
         match event {
             CliEvent::MessageStart { usage } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 self.turn_start = Some(usage);
                 self.turn_chars = 0;
                 if !self.announced {
@@ -2603,7 +2767,22 @@ impl Actor {
                     }
                 }
             }
+            CliEvent::Thinking { index, text } => {
+                if !self.flush_text().await {
+                    return Some(End::ClientGone);
+                }
+                if self.open_thinking.is_some_and(|open| open != index) && !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+                self.open_thinking = Some(index);
+                if !self.emit(Event::Thinking(text)).await {
+                    return Some(End::ClientGone);
+                }
+            }
             CliEvent::Text(text) if self.codex.is_some() => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 // Codex writes whole messages, and may write several in a turn (a few words
                 // before its tool calls, then the answer): a blank line keeps them apart.
                 if self.sink.is_none() {
@@ -2618,6 +2797,9 @@ impl Actor {
                 return self.on_text(&text).await;
             }
             CliEvent::Text(text) if self.agy.is_some() => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 if self.sink.is_none() {
                     self.unsent.push_str(&text);
                     return None;
@@ -2625,13 +2807,29 @@ impl Actor {
                 return self.on_agy_text(&text).await;
             }
             CliEvent::Text(text) => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 self.streamed = true;
                 return self.on_text(&text).await;
             }
-            CliEvent::ToolStart { index, id, name } => self.turn.start(index, id, name),
+            CliEvent::ToolStart { index, id, name } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+                self.turn.start(index, id, name);
+            }
             CliEvent::ToolInput { index, partial } => self.turn.input(index, &partial),
-            CliEvent::BlockStop { index } => self.turn.stop(index),
+            CliEvent::BlockStop { index } => {
+                self.turn.stop(index);
+                if self.open_thinking == Some(index) && !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
+            }
             CliEvent::MessageEnd { stop_reason, usage } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 // The turn's own figures replace what was known from its start.
                 let usage = usage.after(self.turn_start.take().as_ref());
                 self.turn_chars = 0;
@@ -2648,7 +2846,7 @@ impl Actor {
                     return Some(self.done(Finish::Length).await);
                 }
             }
-            CliEvent::Refused(why) => self.no_answer = Some(why),
+            CliEvent::Refused(why) => self.no_answer = Some(why.with_reset_from(self.no_answer)),
             CliEvent::Model(model) => {
                 let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
                 self.handle.takes_words.store(takes, Ordering::SeqCst);
@@ -2670,7 +2868,7 @@ impl Actor {
                 // The turn ended without another step of the model's: the CLI begins one with the
                 // user's words now, and the answer goes on with it. Past the stop sequences: a gap
                 // of the gateway's own completes none.
-                if !self.flush_text().await {
+                if !self.close_thinking().await || !self.flush_text().await {
                     return Some(End::ClientGone);
                 }
                 let gap = self.streamed && self.visible_left != Some(0);
@@ -2679,23 +2877,43 @@ impl Actor {
                 }
             }
             CliEvent::Result { is_error, text } => {
+                if !self.close_thinking().await {
+                    return Some(End::ClientGone);
+                }
                 if is_error {
                     if self.image_work.is_some() {
                         self.emit_image_report().await;
                     }
                     // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
-                    let too_long = text.as_deref().is_some_and(stream::too_long);
-                    let message = match self.no_answer {
-                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
-                        Some(stream::Refused::RateLimit) if self.codex.is_some() => CODEX_LIMIT,
-                        Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
-                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => IMAGE_CONTENT_POLICY,
-                        None if too_long => PROMPT_TOO_LONG,
-                        _ => self.backend().error(),
+                    let backend = self.backend();
+                    let why = self.no_answer.take().or_else(|| {
+                        let text = text.as_deref()?;
+                        if backend != Backend::Agy {
+                            return None;
+                        }
+                        if let Some(wait) = agy::usage_limit(text) {
+                            return Some(stream::Refused::UsageLimit(
+                                wait.map(|wait| crate::keys::now() + wait.as_secs()),
+                            ));
+                        }
+                        agy::capacity_shortage(text).then_some(stream::Refused::Capacity)
+                    });
+                    let error = match why {
+                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
+                        Some(stream::Refused::UsageLimit(resets_at)) => {
+                            RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::unix_time()))
+                        }
+                        Some(stream::Refused::Capacity) => RunError::throttled(backend, Throttle::Capacity),
+                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {
+                            IMAGE_CONTENT_POLICY.into()
+                        }
+                        None if text.as_deref().is_some_and(stream::too_long) => PROMPT_TOO_LONG.into(),
+                        _ => backend.error().into(),
                     };
-                    self.emit(Event::Error(message)).await;
+                    self.emit(Event::Error(error)).await;
                     return Some(End::CliFailed);
                 }
+                self.no_answer = None;
                 if let Some(agy) = &self.agy {
                     // Its reader gives only what was not streamed.
                     if let Some(text) = text {
@@ -2841,6 +3059,11 @@ impl Actor {
         }
     }
 
+    /// Closes an open thinking block, if any; false if the response has gone away.
+    async fn close_thinking(&mut self) -> bool {
+        self.open_thinking.take().is_none() || self.emit(Event::ThinkingDone).await
+    }
+
     /// Sends what the stop filter held back; false if the response has gone away.
     async fn flush_text(&mut self) -> bool {
         let rest = self.stop.flush();
@@ -2909,13 +3132,13 @@ impl Actor {
             return Some(End::ClientGone);
         }
         if calls.len() > self.limits.max_calls {
-            self.emit(Event::Error(TOO_MANY_CALLS)).await;
+            self.emit(Event::Error(TOO_MANY_CALLS.into())).await;
             return Some(End::Limit);
         }
         // A call the gateway could not read is not handed on with arguments of the gateway's own
         // making (an empty object would be a valid call the model never made): the answer ends.
         if calls.iter().any(|c| c.arguments.is_none()) {
-            self.emit(Event::Error(BAD_CALL)).await;
+            self.emit(Event::Error(BAD_CALL.into())).await;
             return Some(End::Limit);
         }
         if let Some(end) = self.next_round().await {
@@ -2953,7 +3176,7 @@ impl Actor {
         let mut out = Vec::with_capacity(calls.len());
         for call in calls {
             let Ok(gateway_id) = call_id(self.handle.meta.protocol) else {
-                self.emit(Event::Error(INTERNAL)).await;
+                self.emit(Event::Error(INTERNAL.into())).await;
                 return Some(End::Internal);
             };
             let name = self.tool_names.get(&call.name).cloned().unwrap_or_else(|| call.name.clone());
@@ -3073,7 +3296,7 @@ impl Actor {
         if self.rounds <= self.limits.max_rounds {
             return None;
         }
-        self.emit(Event::Error(TOO_MANY_ROUNDS)).await;
+        self.emit(Event::Error(TOO_MANY_ROUNDS.into())).await;
         Some(End::Limit)
     }
 
@@ -3102,6 +3325,7 @@ impl Actor {
         self.sent = follow.sent;
         self.payer = follow.payer;
         self.streamed = false;
+        self.open_thinking = None;
         self.usage = Usage::default();
         self.announced = false;
         if self.agy.is_some() {
@@ -3146,7 +3370,7 @@ impl Actor {
     /// would go on without the words.
     async fn words_not_taken(&mut self) -> End {
         log::line(format_args!("a run did not take the user's message; its answer fails"));
-        self.emit(Event::Error(self.backend().error())).await;
+        self.emit(Event::Error(self.backend().error().into())).await;
         End::CliFailed
     }
 
@@ -3255,6 +3479,9 @@ impl Actor {
                 let _ = taken.send(Err(self.state.registry.bequeath(&self.handle)));
             }
         }
+        if end == End::CliGone && self.backend() == Backend::Claude {
+            self.state.thinking_display.doubt();
+        }
         let message = match end {
             End::RunTimeout => Some(TOO_LONG),
             End::Shutdown => Some(SHUTTING_DOWN),
@@ -3264,9 +3491,9 @@ impl Actor {
         };
         if let (Some(message), Some(sink)) = (message, &self.sink) {
             if self.image_work.is_some() {
-                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message))).await;
+                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
             } else {
-                let _ = sink.try_send(Event::Error(message));
+                let _ = sink.try_send(Event::Error(message.into()));
             }
         }
         if self.pending_done.is_none() {
@@ -3531,7 +3758,8 @@ mod tests {
             reply: if n == 0 { replies(&[("", "Paris: 20", false)]).remove(0).1 } else { ToolReply::error(NO_RESULT) },
         };
         let told: Vec<_> = (0..20).map(told).collect();
-        assert!(openai::results_then_words(&told, &words, "0123456789abcdef").len() > agy::MAX_INPUT_BYTES);
+        let nonce = random_hex(8).unwrap();
+        assert!(openai::results_then_words(&told, &words, &nonce, agy::VIEWER).len() > agy::MAX_INPUT_BYTES);
     }
 
     #[test]
@@ -3563,7 +3791,7 @@ mod tests {
             long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
-            answered: Mutex::default(),
+            retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -3611,7 +3839,7 @@ mod tests {
             registry.insert_run(&h, None);
             let (tx, mut rx) = mpsc::channel(1);
             tx.try_send(Event::Text("full".into())).unwrap();
-            let tokens = Tokens { usage: Usage::default(), payer: None };
+            let tokens = Tokens { usage: Usage::default(), at: 0, payer: None };
             let delivery = h.send_event(&tx, Event::ToolCalls(vec![], tokens), || registry.wait_with(&h, &calls));
             tokio::pin!(delivery);
             tokio::select! {
@@ -3828,6 +4056,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_lookup_cannot_claim_or_abandon_a_later_round() {
+        let registry = Registry::default();
+        let h = handle("haiku", None);
+        registry.insert_run(&h, None);
+        // The caller looked up the old round, but the actor has since parked the next one.
+        let old = parked();
+        let mut new = old.clone();
+        new[0].gateway_id = "call_next".into();
+        let results = results(&[("call_a", "A")]);
+        registry.add_calls(&old, &h);
+        *h.parked() = Some(Parked { calls: new.clone(), since: Instant::now() });
+        assert!(abandon(&registry, &results, None).is_none());
+        assert!(matches!(continuation(&registry, &results, "haiku", None), Continuation::Refuse));
+        assert_eq!(h.parked().as_ref().unwrap().calls, new);
+    }
+
+    #[test]
     fn continuation_rules() {
         let registry = Registry::default();
         let ok = results(&[("call_a", "A"), ("call_b", "B")]);
@@ -3948,7 +4193,7 @@ mod tests {
             long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
-            answered: Mutex::default(),
+            retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -3988,7 +4233,7 @@ mod tests {
                 long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
-                answered: Mutex::default(),
+                retries: Mutex::default(),
                 takes_words: AtomicBool::new(true),
                 abort: Notify::new(),
                 evict: Notify::new(),

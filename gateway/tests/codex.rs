@@ -129,19 +129,126 @@ fn models_report_only_resolved_limits_across_routes_and_pages() {
     assert!(get("/v1/models/claude-sonnet-test").get("max_output_tokens").is_none());
     assert_eq!(get("/v1/models/claude:claude-sonnet-test")["max_output_tokens"], 64000);
     let list = get("/v1/models?limit=1000");
-    for (id, provider, images) in [
-        ("claude-sonnet-test", "Antigravity", false),
-        ("claude:claude-sonnet-test", "Claude", true),
-        ("gpt-6.2-sol", "Codex", true),
-    ] {
+    for (id, provider) in
+        [("claude-sonnet-test", "Antigravity"), ("claude:claude-sonnet-test", "Claude"), ("gpt-6.2-sol", "Codex")]
+    {
         let single = gateway.request("GET", &format!("/v1/models/{id}"), None, None).json();
         assert_eq!(single["gateway_provider"], provider);
-        assert_eq!(single["capabilities"]["image_input"]["supported"], images);
+        assert_eq!(single["capabilities"]["image_input"]["supported"], true);
         assert!(list["data"].as_array().unwrap().contains(&single));
     }
     let codex = get("/v1/models/gpt-6.2-sol");
     assert_eq!(codex["context_window"], 475000);
     assert!(codex.get("max_output_tokens").is_none());
+}
+
+#[test]
+fn faster_codex_versions_keep_the_base_profile_and_have_separate_model_permissions() {
+    let mut fixtures = script(json!([
+        {"when":"Tier third turn","steps":[{"text":"Third"}]},
+        {"when":"Tier second turn","steps":[{"text":"Second"}]},
+        {"when":"Say hello","steps":[{"text":"Hello"}]},
+        {"when":"Draw","steps":[{"image":"png"}]}
+    ]));
+    fixtures["codex_catalog"] = json!({"models":[
+        {"slug":CODEX_MODEL,"default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}],
+         "service_tiers":[{"id":"priority"},{"id":"ultrafast"},{"id":"unknown"}]},
+        {"slug":"gpt-other","service_tiers":[{"id":"priority"},{"id":"ultrafast"}]},
+        {"slug":"gpt-other-fast"}
+    ]});
+    let files = unique_dir();
+    let keys = files.join("keys.json");
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-model", "gpt-other", "--model", "gpt-other-ultrafast", "--keys", keys.to_str().unwrap()]);
+    let gateway = Gateway::start(fixtures, &args, Some(KEY));
+    let admin = AdminGateway::local(gateway.dir.join("state"), None);
+    let fast = format!("{CODEX_MODEL}-fast");
+    let ultrafast = format!("{CODEX_MODEL}-ultrafast");
+    let key = |model: &str| {
+        admin
+            .create_key(&NewKey {
+                label: format!("use {model}"),
+                models: Some(vec![model.into()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .key
+    };
+    let base_key = key(CODEX_MODEL);
+    let fast_key = key(&fast);
+    let get = |model| gateway.request("GET", &format!("/v1/models/{model}"), Some(KEY), None);
+    let chat = |model, key: &str| gateway.chat(Some(key), &json!({"model":model,"messages":[user("Say hello")]}));
+    for (name, tier) in [(&fast, "priority"), (&ultrafast, "ultrafast")] {
+        let entry = get(name.as_str()).json();
+        assert_eq!(entry["base_model"], CODEX_MODEL);
+        assert_eq!(entry["service_tier"], tier);
+        assert_eq!(entry["default_effort"], "low");
+        assert_eq!(entry["efforts"], json!(["low"]));
+        assert_eq!(chat(name, &base_key).status, 403);
+        let reply = chat(name, KEY);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.json()["model"], *name);
+        let settings = format!("service_tier=\"{tier}\"");
+        let records = gateway.records();
+        let record = records.iter().find(|record| args_of(record).contains(&settings)).unwrap();
+        assert_eq!(record["model"], CODEX_MODEL);
+        assert!(args_of(record).contains(&"model_reasoning_effort=\"low\"".to_string()));
+    }
+    assert_eq!(get("gpt-other-fast").status, 404);
+    assert_eq!(get("gpt-other-ultrafast").json()["gateway_provider"], "Claude");
+    let draw = |model, key: &str| {
+        gateway.request("POST", IMAGES, Some(key), Some(&json!({"prompt":"Draw","model":model}).to_string()))
+    };
+    assert_eq!(draw(Some(&fast), &base_key).status, 403);
+    assert_eq!(draw(Some(&fast), &fast_key).status, 200);
+    assert_eq!(draw(None, &base_key).status, 200);
+    let records = gateway.records();
+    let images: Vec<_> = records.iter().filter(|record| record["prompt"] == "Draw").collect();
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|record| record["model"] == CODEX_MODEL));
+    assert_eq!(
+        images.iter().filter(|record| args_of(record).contains(&"service_tier=\"priority\"".to_string())).count(),
+        1
+    );
+    assert_eq!(
+        images.iter().filter(|record| !args_of(record).iter().any(|arg| arg.starts_with("service_tier="))).count(),
+        1
+    );
+
+    let send = |model: &str, messages: &Value| {
+        let response = request_with(
+            gateway.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: tier-check\r\n"),
+            Some(&json!({"model":model,"messages":messages}).to_string()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()["choices"][0]["message"].clone()
+    };
+    let mut history = json!([user("Say hello")]);
+    let base = send(CODEX_MODEL, &history);
+    history.as_array_mut().unwrap().extend([base, user("Tier second turn")]);
+    let second = send(&fast, &history);
+    history.as_array_mut().unwrap().extend([second, user("Tier third turn")]);
+    send(&fast, &history);
+    let records = gateway.records();
+    let switched = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("Tier second turn")).unwrap();
+    assert_eq!(switched["resumed"], false);
+    let continued = records.iter().find(|r| r["prompt"] == "Tier third turn").unwrap();
+    assert_eq!(continued["resumed"], true);
+    assert_eq!(continued["thread"], switched["thread"]);
+    assert!(args_of(continued).contains(&"service_tier=\"priority\"".to_string()));
+
+    let reported = model_gateway::admin::Client::new(&gateway.dir.join("state"))
+        .unwrap()
+        .call(json!({"cmd":"usage","days":1}))
+        .unwrap();
+    let models = reported["usage"]["by_model"].as_array().unwrap();
+    assert!(models.iter().any(|model| model["name"] == fast && model["runs"] == 4));
+    assert!(models.iter().any(|model| model["name"] == ultrafast && model["runs"] == 1));
+    assert!(!gateway.log().contains("Tier third turn"));
+    let _ = std::fs::remove_dir_all(files);
 }
 
 /// Three silent models use up the time startup has. The one after the first is known at once, and
@@ -290,10 +397,134 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
         assert_eq!(response.status,status);
         if status!=502 {
             let headers=response.head.to_ascii_lowercase();
-            assert!(headers.contains("x-should-retry: false") && !headers.contains("retry-after:"));
+            assert!(headers.contains("x-should-retry: false"));
+            assert_eq!(response.header("retry-after"), (status == 429).then_some("300"));
+            assert!(response.json()["error"].get("resets_at").is_none());
+            if status == 429 {
+                assert!(response.body.contains("Codex login") && response.body.contains("reset time is unknown"));
+            }
         }
         assert_eq!(response.json()["error"]["code"],code);
         assert!(!response.body.contains("SECRET") && !response.body.contains("Claude login"));
+    }
+}
+
+#[test]
+fn gateway_regression_codex_visible_thinking() {
+    let g = Gateway::start(
+        script(json!([{"when":"thinking","steps":[
+            {"item":{"type":"reasoning","id":"r1","text":"A visible summary.","content":["NOT-VISIBLE"]}},
+            {"text":"Final answer."}
+        ]}])),
+        &codex_args(),
+        Some(KEY),
+    );
+    for session in [false, true] {
+        for stream in [false, true] {
+            let reply = request_with(
+                g.addr,
+                "POST",
+                "/v1/chat/completions",
+                &format!(
+                    "Authorization: Bearer {KEY}\r\n{}",
+                    if session { "model-gateway-session: thoughts\r\n" } else { "" }
+                ),
+                Some(&json!({"model":CODEX_MODEL,"stream":stream,"messages":[user("thinking")]}).to_string()),
+            );
+            assert_eq!(reply.status, 200);
+            assert!(
+                reply.body.contains("reasoning_content") && reply.body.contains("A visible summary."),
+                "{}",
+                reply.body
+            );
+            assert!(reply.body.contains("Final answer.") && !reply.body.contains("NOT-VISIBLE"), "{}", reply.body);
+        }
+    }
+}
+
+#[test]
+fn gateway_regression_codex_summary_in_messages_and_responses() {
+    let g = codex_gateway(
+        json!([{"when":"thinking","steps":[
+            {"item":{"type":"reasoning","id":"r1","text":"A visible summary.","content":["NOT-VISIBLE"]}},
+            {"item":{"type":"reasoning","id":"r2","content":["HIDDEN-ONLY"]}},
+            {"text":"Final answer."}
+        ]}]),
+        &[],
+    );
+    for stream in [false, true] {
+        for tools in [false, true] {
+            let mut body =
+                json!({"model":CODEX_MODEL,"stream":stream,"input":"thinking","reasoning":{"summary":"auto"}});
+            if tools {
+                body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
+            }
+            let answer = g.request("POST", "/v1/responses", None, Some(&body.to_string()));
+            let kind = if stream { "response.reasoning_summary_text.delta" } else { "summary_text" };
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            assert!(answer.body.contains(kind) && answer.body.contains("A visible summary."), "{}", answer.body);
+            assert!(
+                answer.body.contains("Final answer.")
+                    && !answer.body.contains("NOT-VISIBLE")
+                    && !answer.body.contains("HIDDEN-ONLY")
+            );
+
+            let mut body = json!({"model":CODEX_MODEL,"stream":stream,"max_tokens":1000,"messages":[user("thinking")],
+                "thinking":{"type":"enabled","budget_tokens":1024}});
+            if tools {
+                body["tools"] = json!([{"name":"lookup","input_schema":{"type":"object"}}]);
+            }
+            let answer = g.request("POST", "/v1/messages", None, Some(&body.to_string()));
+            let kind = if stream { "thinking_delta" } else { "\"type\":\"thinking\"" };
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            assert!(answer.body.contains(kind) && answer.body.contains("A visible summary."), "{}", answer.body);
+            assert!(
+                answer.body.contains("Final answer.")
+                    && !answer.body.contains("NOT-VISIBLE")
+                    && !answer.body.contains("HIDDEN-ONLY")
+            );
+        }
+    }
+}
+
+#[test]
+fn review_codex_usage_reset_milliseconds() {
+    let now = model_gateway::keys::now();
+    let at = now + 30 * 24 * 60 * 60;
+    let g = codex_gateway(
+        json!([
+            {"when":"valid reset","steps":[{"error":{"code":"usage_limit_reached","resets_at":at * 1000}}]},
+            {"when":"expired reset","steps":[{"error":{"code":"usage_limit_reached","resets_at":(now - 60) * 1000}}]}
+        ]),
+        &[],
+    );
+    for (prompt, expected) in [("valid reset", Some(at)), ("expired reset", None)] {
+        let reply = g.chat(None, &json!({"model":CODEX_MODEL,"stream":true,"messages":[user(prompt)]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"].as_u64(), expected);
+        let wait = reply.header("retry-after").unwrap().parse::<u64>().unwrap();
+        match expected {
+            Some(at) => assert!((at - now - 60..=at - now).contains(&wait), "{wait}"),
+            None => assert_eq!(wait, 300),
+        }
+    }
+}
+
+#[test]
+fn gateway_regression_codex_usage_reset() {
+    let at = model_gateway::keys::now() + 3_600;
+    let g = codex_gateway(
+        json!([{"when":"exhausted","steps":[{"error":{
+            "code":"usage_limit_reached","resets_at":at,"message":"private fake detail"
+        }}]}]),
+        &[],
+    );
+    for stream in [false, true] {
+        let reply = g.chat(None, &json!({"model":CODEX_MODEL,"stream":stream,"messages":[user("exhausted")]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"], at);
+        assert!(reply.body.contains("Codex login") && !reply.body.contains("private fake detail"));
+        assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3_590);
     }
 }
 

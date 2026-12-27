@@ -470,6 +470,13 @@ fn app_form(thread: &str, v: &Value) -> Vec<Value> {
                 tell("item/completed", json!({"item": {"type": "agentMessage", "id": item["id"], "text": text}})),
             ]
         }
+        ("item.completed", "reasoning") => {
+            vec![tell(
+                "item/completed",
+                json!({"item":{"type":"reasoning","id":item["id"],
+                "summary":[item["text"]],"content":item["content"]}}),
+            )]
+        }
         ("item.started" | "item.completed", "mcp_tool_call") => {
             let method = if v["type"] == "item.started" { "item/started" } else { "item/completed" };
             let shown =
@@ -493,7 +500,8 @@ fn app_form(thread: &str, v: &Value) -> Vec<Value> {
                 Some("usage_limit_reached" | "insufficient_quota") => json!("usageLimitExceeded"),
                 _ => Value::Null,
             };
-            let error = json!({"message": v["error"]["message"], "codexErrorInfo": info});
+            let error =
+                json!({"message": v["error"]["message"], "codexErrorInfo": info, "resets_at":v["error"]["resets_at"]});
             vec![tell("turn/completed", json!({"turn": {"id": TURN, "status": "failed", "error": error}}))]
         }
         _ => Vec::new(),
@@ -528,6 +536,13 @@ fn catalog(home: &Path) -> ExitCode {
         return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
     }
     let text = std::fs::read_to_string(home.join("catalog.json")).unwrap_or_else(|_| {
+        if let Some(catalog) = std::fs::read_to_string(home.join("script.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|script| script.get("codex_catalog").cloned())
+        {
+            return catalog.to_string();
+        }
         json!({"models": [
             {"slug": "gpt-6.2-sol", "context_window": 500000, "effective_context_window_percent":95, "multi_agent_version": "v2",
                 "default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"medium"}],

@@ -34,9 +34,14 @@ fn script() -> Value {
         {"when":"slow exit","steps":[{"text":"slow answer"},{"slow_exit":true}]},
         {"when":"new question","steps":[{"text":"new answer"}]},
         {"when":"json in a fence","steps":[{"text":FENCED}]},
+        {"when":"json and thought","steps":[{"thinking":["Plan it."]},{"text":"```json\n{\"a\":"},
+            {"thinking":["One."]},{"text":" 1}\n```"}]},
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
         {"when":"tool then flood","steps":[call,{"big_text":90 * 64 * 1024}]},
         {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
+        {"when":"repeat this question","steps":[call,{"text":"  {\"a\": 1}"}]},
+        {"when":"json between tools","steps":[call,{"text":"```jso"},{"text":"n\n{\"a\": 1}\n``"},
+            {"text":"`"},call,{"text":"finished"}]},
         {"when":"second summary","steps":[{"text":"second answer"}]},
         {"when":"first summary","steps":[call,{"text":"first answer"}]},
         {"when":"original text","steps":[{"text":"working \n"},call,{"text":"still working \n"},call,
@@ -1131,7 +1136,33 @@ fn a_json_answer_sent_back_as_the_client_got_it_keeps_the_conversation() {
     assert!(lost.is_empty(), "{lost:#?}");
 }
 
-/// Each answer of a tool exchange has its own form: a whole one keeps the fence before a call.
+/// Thinking between two pieces of the text changes nothing of what the session compares, whether or
+/// not the client gets to see it.
+#[test]
+fn a_json_answer_with_thinking_inside_keeps_the_conversation() {
+    for (api, shown) in [(Chat, true), (Messages, false), (Messages, true)] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body("json and thought");
+            if shown && api == Messages {
+                body["thinking"] = json!({"type":"adaptive"});
+            }
+            let answer = api.kept(&g, &mut body, stream);
+            let text = match answer["content"].as_array() {
+                Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+                None => answer["content"].as_str().unwrap().to_owned(),
+            };
+            assert_eq!(text, "{\"a\": 1}", "{api:?} shown={shown} stream={stream}");
+            assert_eq!(answer.to_string().contains("Plan it."), shown && !stream, "{answer}");
+            body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+            api.kept(&g, &mut body, stream);
+            assert!(api.went_on(&g), "{api:?} shown={shown} stream={stream}: {}", g.log());
+            finish(&g);
+        }
+    }
+}
+
+/// Both transports strip the same fence before a call.
 #[test]
 fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
     for api in [Chat, Messages, Codex, Agy] {
@@ -1139,7 +1170,7 @@ fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
             let g = api.gateway(&[]);
             let mut body = api.json_body("json and a tool");
             let mut first = api.kept(&g, &mut body, stream);
-            assert_eq!(*api.text_mut(&mut first), if stream { "{\"a\": 1}" } else { FENCED });
+            assert_eq!(*api.text_mut(&mut first), "{\"a\": 1}");
             api.round(&mut body, first);
             let mut last = api.kept(&g, &mut body, !stream);
             assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
@@ -1147,6 +1178,30 @@ fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
             body["messages"].as_array_mut().unwrap().extend([last, user("new question")]);
             api.kept(&g, &mut body, stream);
             assert!(api.went_on(&g), "{api:?} stream={stream}: {}", g.log());
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn replay_with_stream_flipped_keeps_the_waiting_run() {
+    for api in [Chat, Messages] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body("json between tools");
+            let first = api.kept(&g, &mut body, false);
+            api.round(&mut body, first);
+
+            let mut original = api.kept(&g, &mut body, stream);
+            let mut replay = api.kept(&g, &mut body, !stream);
+            assert_eq!(*api.text_mut(&mut original), "{\"a\": 1}");
+            assert_eq!(*api.text_mut(&mut replay), *api.text_mut(&mut original));
+            assert_eq!(api.result(&replay, "found"), api.result(&original, "found"));
+
+            api.round(&mut body, replay);
+            let mut last = api.kept(&g, &mut body, stream);
+            assert_eq!(*api.text_mut(&mut last), "finished");
+            assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
             finish(&g);
         }
     }
@@ -1213,6 +1268,148 @@ fn only_limits_of_the_conversation_end_a_kept_session() {
             finish(&g);
         }
     }
+}
+
+#[test]
+fn review_stateless_tool_response_replays_on_the_same_key_only() {
+    let dir = unique_dir();
+    let keys_path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (a, _) = keys.generate("a", KeyOptions::default()).unwrap();
+    let (b, _) = keys.generate("b", KeyOptions::default()).unwrap();
+    keys.save(&keys_path).unwrap();
+    for backend in [Chat, Codex, Agy] {
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+            let g = backend.gateway(&["--keys", keys_path.to_str().unwrap()]);
+            let context = format!("{backend:?} {path}");
+            let with_key = |body: &Value, key: &str| g.request("POST", path, Some(key), Some(&body.to_string()));
+            let post = |body: &Value| with_key(body, a.expose());
+            let mut body = backend.body("original text");
+            let wire = if path == "/v1/messages" { Messages } else { Chat };
+            if path == "/v1/responses" {
+                body["input"] = body.as_object_mut().unwrap().remove("messages").unwrap();
+                body["tools"][0] = body["tools"][0]["function"].clone();
+                body["tools"][0]["type"] = json!("function");
+                body["max_output_tokens"] = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
+            } else if wire == Messages {
+                body["tools"] = Messages.body("original text")["tools"].clone();
+            } else {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+
+            let first = post(&body);
+            assert_eq!(first.status, 200, "{context}: {}", first.body);
+            let call_id = |answer: &Resp| {
+                let id = if path == "/v1/responses" {
+                    answer.json()["output"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["type"] == "function_call")
+                        .unwrap()["call_id"]
+                        .clone()
+                } else {
+                    let result = wire.result(&wire.answer(answer), "");
+                    if wire == Messages {
+                        result["content"][0]["tool_use_id"].clone()
+                    } else {
+                        result["tool_call_id"].clone()
+                    }
+                };
+                id.as_str().unwrap().to_owned()
+            };
+            if path == "/v1/responses" {
+                let input = body["input"].as_array_mut().unwrap();
+                input.extend(first.json()["output"].as_array().unwrap().iter().cloned());
+                input.push(json!({"type":"function_call_output","call_id":call_id(&first),"output":"found"}));
+            } else {
+                wire.round(&mut body, wire.answer(&first));
+            }
+            let original = post(&body);
+            assert_eq!(original.status, 200, "{context}: {}", original.body);
+            let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
+            let before = usage();
+
+            let other = with_key(&body, b.expose());
+            assert_eq!(other.status, 409, "{context}: {}", other.body);
+            assert_eq!(other.json()["error"]["code"], "tool_results_scope_mismatch");
+            let repeat = post(&body);
+            assert_eq!(repeat.status, 200, "{context}: {}", repeat.body);
+            assert_eq!(repeat.json(), original.json());
+            body["stream"] = json!(true);
+            let stream = post(&body);
+            assert_eq!(stream.status, 200, "{context}: {}", stream.body);
+            assert!(stream.body.contains(&call_id(&original)), "{context}: {}", stream.body);
+
+            let after = usage();
+            for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
+                assert_eq!(before[field], after[field], "{context} {field}");
+            }
+            assert_eq!(g.records().len(), 1, "{context}: {}", g.log());
+            finish(&g);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn idle_claude_replays_the_final_tool_answer_until_the_next_user_turn() {
+    for api in [Chat, Messages] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let prompt = "repeat this question";
+            let mut body = api.json_body(prompt);
+            let first = api.kept(&g, &mut body, false);
+            api.round(&mut body, first);
+
+            let mut original = api.kept(&g, &mut body, stream);
+            let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
+            let before = usage();
+            assert_eq!(*api.text_mut(&mut original), "  {\"a\": 1}");
+            for mode in [stream, !stream] {
+                let mut replay = api.kept(&g, &mut body, mode);
+                assert_eq!(*api.text_mut(&mut replay), *api.text_mut(&mut original));
+            }
+            let after = usage();
+            for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
+                assert_eq!(before[field], after[field], "{api:?} stream={stream}: {field}");
+            }
+
+            let old = body.clone();
+            body["messages"].as_array_mut().unwrap().extend([original, user(prompt)]);
+            let mut next = api.kept(&g, &mut body, false);
+            assert_eq!(*api.text_mut(&mut next), "next turn");
+            assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
+            refusal(&api.post(&g, &old, SESSION), 409, "tool_response_unavailable");
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn review_oversized_parked_response_is_a_non_retryable_conflict() {
+    let scripted = json!({"scenarios":[{"when":"original text","steps":[
+        {"tools":[{"name":"lookup","input":{"city":"Paris"}}]},
+        {"big_text":400_000},
+        {"tools":[{"name":"lookup","input":{"city":"Oslo"}}]},
+        {"text":"finished"}
+    ]}]});
+    let g = Gateway::start(scripted, &[], Some(KEY));
+    let mut body = Chat.body("original text");
+    body["max_tokens"] = json!(128000);
+    let first = Chat.post(&g, &body, "");
+    Chat.round(&mut body, Chat.answer(&first));
+    let original = Chat.post(&g, &body, "");
+    assert_eq!(original.status, 200, "{}", g.log());
+    assert!(original.body.len() > 400_000);
+    let again = Chat.post(&g, &body, "");
+    assert_eq!(again.status, 409, "{}", again.status);
+    assert_eq!(again.json()["error"]["code"], "tool_response_unavailable");
+    assert_eq!(again.header("x-should-retry"), Some("false"));
+    assert!(again.header("retry-after").is_none());
+    Chat.round(&mut body, Chat.answer(&original));
+    assert!(Chat.post(&g, &body, "").body.contains("finished"));
+    assert_eq!(g.records().len(), 1);
 }
 
 /// A run started on Chat and continued on Messages: what the Messages answer used is counted

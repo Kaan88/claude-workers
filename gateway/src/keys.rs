@@ -183,7 +183,11 @@ pub fn default_key_runs(max_runs: usize) -> usize {
 }
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    unix_time().as_secs()
+}
+
+pub(crate) fn unix_time() -> std::time::Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 fn hash(salt: &str, secret: &str) -> String {

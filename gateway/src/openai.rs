@@ -42,8 +42,11 @@ pub enum Refusal {
     Unauthorized,
     Busy,
     SessionBusy,
+    FollowupBusy,
     InvalidSession,
     ToolScope,
+    ReplayScope,
+    ToolResponseUnavailable,
     Mismatch,
     RunEnded,
     CliStart,
@@ -51,8 +54,6 @@ pub enum Refusal {
     CodexStart,
     /// The same for the Antigravity CLI (`agy`).
     AgyStart,
-    /// Image input is not supported by `agy --input-format stream-json`.
-    AgyImages,
     Internal,
     NotFound,
     MethodNotAllowed,
@@ -112,10 +113,10 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch | Refusal::ToolScope => 409,
+            Refusal::Mismatch | Refusal::ToolScope | Refusal::ReplayScope | Refusal::ToolResponseUnavailable => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
-            Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy => 429,
+            Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 403
             }
@@ -187,13 +188,17 @@ impl Refusal {
             Refusal::Busy => "the gateway is busy; try again shortly",
             Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
             Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
+            Refusal::FollowupBusy => "the gateway is still answering this tool follow-up; wait before retrying",
             Refusal::ToolScope => "the tool results belong to a different account, route or session",
+            Refusal::ReplayScope => "the tool response cannot be replayed outside the original request's scope",
+            Refusal::ToolResponseUnavailable => {
+                "this tool follow-up was already accepted, but its response is no longer available"
+            }
             Refusal::Mismatch => "the tool results do not match the run that is waiting for them",
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
             Refusal::CodexStart => "the Codex CLI could not be started",
             Refusal::AgyStart => "the Antigravity CLI could not be started",
-            Refusal::AgyImages => "image input is not supported for Antigravity models",
             Refusal::Internal => "the gateway failed",
             Refusal::NotFound => "not found",
             Refusal::MethodNotAllowed => "method not allowed",
@@ -250,9 +255,10 @@ impl Refusal {
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
-            Refusal::SessionBusy => "session_busy",
+            Refusal::SessionBusy | Refusal::FollowupBusy => "session_busy",
+            Refusal::ToolResponseUnavailable => "tool_response_unavailable",
             Refusal::InvalidSession => "invalid_session",
-            Refusal::ToolScope => "tool_results_scope_mismatch",
+            Refusal::ToolScope | Refusal::ReplayScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
             Refusal::PublicOff => "public_access_off",
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
@@ -266,12 +272,9 @@ impl Refusal {
             Refusal::BadImage | Refusal::ImageType => "invalid_image",
             Refusal::ImageTooLarge => "image_too_large",
             Refusal::TooManyImages => "too_many_images",
-            Refusal::Audio
-            | Refusal::AudioOut
-            | Refusal::File
-            | Refusal::ImageNotHere
-            | Refusal::AgyImages
-            | Refusal::Logprobs => "unsupported_content",
+            Refusal::Audio | Refusal::AudioOut | Refusal::File | Refusal::ImageNotHere | Refusal::Logprobs => {
+                "unsupported_content"
+            }
             Refusal::OneAnswer
             | Refusal::ToolType
             | Refusal::OnePrompt
@@ -302,7 +305,6 @@ impl Refusal {
             | Refusal::ImageTooLarge
             | Refusal::TooManyImages
             | Refusal::ImageNotHere
-            | Refusal::AgyImages
             | Refusal::Audio
             | Refusal::File => Some("messages"),
             Refusal::BadEffort => Some("reasoning_effort"),
@@ -343,6 +345,7 @@ impl Refusal {
             self,
             Refusal::Busy
                 | Refusal::SessionBusy
+                | Refusal::FollowupBusy
                 | Refusal::KeyBusy
                 | Refusal::Draining
                 | Refusal::CliStart
@@ -503,6 +506,15 @@ impl Content {
         self.plain().0.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect()
     }
 
+    /// The text with a marker in the place of each image (see `Image::marker`).
+    pub(crate) fn marked_text(&self, viewer: &str) -> String {
+        let part = |p: &Part| match p {
+            Part::Text(t) | Part::Words(t) => t.clone(),
+            Part::Image(i) => i.marker(viewer),
+        };
+        self.plain().0.iter().map(part).collect()
+    }
+
     /// The content blocks of the CLI's stream-json input (Anthropic's form).
     pub fn blocks(&self) -> Vec<Value> {
         self.plain()
@@ -640,6 +652,8 @@ pub struct ChatRequest {
     pub effort: Option<String>,
     /// What the request says about thinking (the Messages API's `thinking`), when it says it.
     pub thinking: Option<Thinking>,
+    /// The Messages API: the answer may hold `thinking` blocks.
+    pub show_thinking: bool,
     /// OpenAI `stream_options.include_usage`: a last chunk with the usage.
     pub include_usage: bool,
     /// The most output tokens of each model turn (the CLI's `CLAUDE_CODE_MAX_OUTPUT_TOKENS`); a
@@ -723,6 +737,7 @@ impl ChatRequest {
             others: Vec::new(),
             effort: None,
             thinking: None,
+            show_thinking: false,
             include_usage: false,
             max_tokens: None,
             stop: Vec::new(),
@@ -751,7 +766,7 @@ impl ChatRequest {
     }
 
     /// All tools of the client, the ones left out for a named one too.
-    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> {
+    pub fn all_tools(&self) -> impl Iterator<Item = &ToolDef> + Clone {
         self.tools.iter().chain(&self.others)
     }
 
@@ -795,9 +810,8 @@ impl ChatRequest {
         trailing_results_of(&self.messages)
     }
 
-    /// What follows the tool results a request ends with, when something does: user messages
-    /// (and system messages) at the very end, after at least one tool result. None when the
-    /// request does not end that way.
+    /// User messages and tool results in the same follow-up, even when the user messages
+    /// are interleaved with the results. None for a results-only or user-only follow-up.
     ///
     /// The messages themselves stay as they are; the caller decides by this what the request is
     /// (see [`AfterResults`]).
@@ -806,19 +820,25 @@ impl ChatRequest {
     }
 }
 
-pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
-    let end = messages.len();
-    let mut start = end;
-    while start > 0 && matches!(messages[start - 1], Message::System(_) | Message::User(_)) {
-        start -= 1;
+/// Where the results and user messages for the last assistant step begin.
+pub(crate) fn tool_followup_boundary(messages: &[Message]) -> Option<usize> {
+    let tool = |m: &Message| matches!(m, Message::Tool { .. });
+    match messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
+        Some(index) => messages[index + 1..].iter().any(tool).then_some(index + 1),
+        // A follow-up can omit the prior assistant message. Do not include an earlier user prompt.
+        None => messages.iter().position(tool),
     }
-    if start == end || start == 0 || !matches!(messages[start - 1], Message::Tool { .. }) {
+}
+
+pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
+    let follow = &messages[tool_followup_boundary(messages)?..];
+    if !follow.iter().any(|m| matches!(m, Message::User(_))) {
         return None;
     }
-    let mut results = trailing_results_of(&messages[..start]);
+    let mut results: Vec<_> = follow.iter().filter_map(tool_result_of).collect();
     let mut added = String::new();
     let mut words = Content::default();
-    for m in &messages[start..] {
+    for m in follow {
         let Message::User(c) = m else { continue };
         let said = c.has_words();
         for part in &c.0 {
@@ -967,7 +987,7 @@ pub(crate) struct Answered {
 
 /// What a conversation goes on with whose process was ended while it waited for calls: each
 /// call and its result as data, then the user's words.
-pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str) -> String {
+pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
     for Answered { name, arguments, reply } in results {
         let name = attr(name);
@@ -983,8 +1003,8 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
          result.\n\n",
     );
     out.push_text("The user now says:\n");
-    out.append(words);
-    out.text()
+    user_block(&mut out, nonce, words);
+    out.marked_text(viewer)
 }
 
 /// Whether a text is nothing but `<system-reminder>...</system-reminder>` blocks (at least one).
@@ -1011,16 +1031,15 @@ pub(crate) fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
         // A system message after the results does not hide them (the run that waits for
         // them keeps its system prompt).
         .filter(|m| !matches!(m, Message::System(_)))
-        .map_while(|m| match m {
-            Message::Tool { call_id, text, is_error, images } => {
-                let (text, images) = (text.clone(), images.clone());
-                Some(ToolOut { id: call_id.clone(), text, is_error: *is_error, images, notes: None })
-            }
-            _ => None,
-        })
+        .map_while(tool_result_of)
         .collect();
     out.reverse();
     out
+}
+
+fn tool_result_of(message: &Message) -> Option<ToolOut> {
+    let Message::Tool { call_id, text, is_error, images } = message else { return None };
+    Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error, images: images.clone(), notes: None })
 }
 
 /// Keep off distinct from low until the backend is known.
@@ -1165,6 +1184,15 @@ pub fn text_of(content: Option<&Value>) -> Result<String, Refusal> {
         }
         Some(_) => Err(Refusal::NotChat),
     }
+}
+
+/// The text of an assistant message of Chat Completions. Some clients send the thinking they were
+/// shown back as a part of the content: the CLI cannot take it, so it is skipped, as a
+/// `reasoning_content` is.
+fn assistant_text(content: Option<&Value>) -> Result<String, Refusal> {
+    let Some(Value::Array(parts)) = content else { return text_of(content) };
+    let thinking = |part: &&Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    text_of(Some(&parts.iter().filter(|part| !thinking(part)).cloned().collect()))
 }
 
 fn calls_of(message: &Value) -> Result<Vec<CallIn>, Refusal> {
@@ -1351,7 +1379,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         messages.push(match role {
             "system" | "developer" => Message::System(text_of(content)?),
             "user" => Message::User(user_message(content, limits, &mut images)?),
-            "assistant" => Message::Assistant { text: text_of(content)?, calls: calls_of(m)? },
+            "assistant" => Message::Assistant { text: assistant_text(content)?, calls: calls_of(m)? },
             "function" => return Err(Refusal::LegacyFunctions),
             "tool" => Message::Tool {
                 call_id: m.get("tool_call_id").and_then(Value::as_str).ok_or(Refusal::NotChat)?.to_string(),
@@ -1597,6 +1625,14 @@ enum FenceState {
 const FENCE_LINE_MAX: usize = 32;
 
 impl FenceFilter {
+    /// The same fence removal when the answer was collected rather than streamed.
+    pub(crate) fn whole(text: &str) -> String {
+        let mut filter = Self::default();
+        let mut out = filter.push(text);
+        out.push_str(&filter.flush());
+        out
+    }
+
     pub fn push(&mut self, text: &str) -> String {
         self.held.push_str(text);
         match self.state {
@@ -1605,7 +1641,7 @@ impl FenceFilter {
                 let start = self.held.trim_start();
                 if start.starts_with("```") {
                     match start.find('\n') {
-                        Some(end) => {
+                        Some(end) if end <= FENCE_LINE_MAX => {
                             let line = start[3..end].trim();
                             if line.is_empty() || line.eq_ignore_ascii_case("json") {
                                 self.held = start[end + 1..].to_string();
@@ -1617,7 +1653,7 @@ impl FenceFilter {
                             }
                         }
                         None if start.len() <= FENCE_LINE_MAX => String::new(),
-                        None => {
+                        _ => {
                             self.state = FenceState::Plain;
                             std::mem::take(&mut self.held)
                         }
@@ -1811,6 +1847,61 @@ fn call_json(index: usize, call: &OutCall) -> Value {
     })
 }
 
+/// What stands between two blocks of thinking in the one `reasoning_content` of a message.
+const REASONING_GAP: &str = "\n\n";
+
+/// The visible thinking of a streamed answer on its way to `reasoning_content`, the field most
+/// clients of Chat Completions know for it (OpenAI has none). It goes out before the text and
+/// before the tool calls, never between two pieces of the text: a client that cuts its text there
+/// may send it back with a line break in it, and the kept conversation would no longer match.
+#[derive(Debug, Default)]
+pub struct Reasoning {
+    begun: bool,
+    block_ended: bool,
+    /// The answer's text has begun.
+    said: bool,
+    /// Thinking since the last text: for the tool calls, if they come next.
+    held: String,
+}
+
+impl Reasoning {
+    /// The part of `thinking` that goes out now.
+    pub fn push(&mut self, thinking: &str) -> Option<String> {
+        let gap = if self.begun && std::mem::take(&mut self.block_ended) { REASONING_GAP } else { "" };
+        self.begun = true;
+        let piece = format!("{gap}{thinking}");
+        if self.said {
+            self.held.push_str(&piece);
+            return None;
+        }
+        Some(piece)
+    }
+
+    pub fn block_ended(&mut self) {
+        self.block_ended = true;
+    }
+
+    pub fn text(&mut self) {
+        self.said = true;
+        self.held.clear();
+    }
+
+    /// What goes out before the tool calls.
+    pub fn before_calls(&mut self) -> Option<String> {
+        Some(std::mem::take(&mut self.held)).filter(|held| !held.is_empty())
+    }
+}
+
+/// The thinking of a whole answer as its one `reasoning_content`.
+pub fn reasoning_of(blocks: &[crate::run::AnswerBlock]) -> String {
+    use crate::run::AnswerBlock;
+    let thinking = blocks.iter().filter_map(|block| match block {
+        AnswerBlock::Thinking(thinking) if !thinking.is_empty() => Some(thinking.as_str()),
+        _ => None,
+    });
+    thinking.collect::<Vec<_>>().join(REASONING_GAP)
+}
+
 /// Formats the chunks of one streamed answer.
 pub struct Chunks {
     pub id: String,
@@ -1845,6 +1936,10 @@ impl Chunks {
         self.chunk(json!({"content": text}), None)
     }
 
+    pub fn reasoning(&self, thinking: &str) -> Bytes {
+        self.chunk(json!({"reasoning_content": thinking}), None)
+    }
+
     pub fn tool_call(&self, index: usize, call: &OutCall) -> Bytes {
         self.chunk(json!({"tool_calls": [call_json(index, call)]}), None)
     }
@@ -1869,7 +1964,7 @@ impl Chunks {
 }
 
 /// OpenAI's usage object. Cache reads and writes count as prompt tokens, and the model's
-/// thinking, which the answer does not show, is the completion's `reasoning_tokens`.
+/// thinking is the completion's `reasoning_tokens`, whether or not the answer shows its text.
 pub fn usage_json(u: &Usage) -> Value {
     let prompt = u.prompt();
     let mut value = json!({
@@ -1903,10 +1998,10 @@ pub fn system_fingerprint() -> &'static str {
     })
 }
 
-pub fn error_event(message: &str, failure: &crate::run::Failure) -> Bytes {
-    let error = json!({"error": {"message": message, "type": failure.openai, "param": failure.param,
-        "code": failure.code}});
-    Bytes::from(format!("data: {error}\n\n"))
+pub fn error_event(error: &crate::run::RunError, failure: &crate::run::Failure) -> Bytes {
+    let mut detail = error_detail(&error.message, failure.openai, failure.code, failure.param);
+    error.annotate(&mut detail, true);
+    Bytes::from(format!("data: {}\n\n", json!({"error": detail})))
 }
 
 pub const DONE: &[u8] = b"data: [DONE]\n\n";
@@ -1944,7 +2039,11 @@ pub fn completion(
 
 /// An error answer: `{"error": {"message", "type", "param", "code"}}`.
 pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) -> Bytes {
-    Bytes::from(json!({"error": {"message": message, "type": kind, "param": param, "code": code}}).to_string())
+    Bytes::from(json!({"error": error_detail(message, kind, code, param)}).to_string())
+}
+
+pub(crate) fn error_detail(message: &str, kind: &str, code: &str, param: Option<&str>) -> Value {
+    json!({"message": message, "type": kind, "param": param, "code": code})
 }
 
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the
@@ -1984,6 +2083,10 @@ fn model_json(id: &str, routing: Option<Catalog<'_>>) -> Value {
     entry["default_effort"] = json!(profile.default);
     entry["efforts"] = json!(profile.levels());
     entry["thinking"] = json!(profile.thinking);
+    if let Some(tier) = routing.and_then(|c| c.codex_tiers.get(id)) {
+        entry["service_tier"] = json!(tier);
+        entry["base_model"] = json!(routing.and_then(|c| c.upstream_models.get(id)));
+    }
     if let Some(limits) = routing.and_then(|c| c.model_limits.get(id)) {
         if let Some(n) = limits.context {
             entry["context_window"] = json!(n);
@@ -2000,6 +2103,8 @@ pub struct ModelLimits {
     pub(crate) effort: crate::effort::Profile,
     pub context: Option<u64>,
     pub output: Option<u64>,
+    /// The faster tiers Codex offers for the model: a bit for each of `codex::TIERS`.
+    pub(crate) tiers: u8,
 }
 
 impl ModelLimits {

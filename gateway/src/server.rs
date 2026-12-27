@@ -29,7 +29,7 @@ use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
-use crate::run::{self, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
+use crate::run::{self, AnswerBlock, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
 use crate::stream::Usage;
@@ -254,6 +254,9 @@ fn refuse(protocol: Protocol, refusal: Refusal) -> Response<Body> {
     }
     let mut resp = error_response(protocol, status, &message, kind, refusal.code(), refusal.param(), retry);
     resp.extensions_mut().insert(ErrorKind(refusal.code()));
+    if refusal == Refusal::FollowupBusy {
+        resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    }
     if refusal == Refusal::Unauthorized {
         resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
@@ -939,34 +942,23 @@ struct Follow {
 fn results_of(
     state: &State,
     chat: &openai::ChatRequest,
+    after: Option<openai::AfterResults>,
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
     other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<Follow, Refusal> {
-    let mut results = chat.trailing_results();
-    let mut new_turn = false;
-    let mut words = None;
+    let (results, words, new_turn) = match after {
+        Some(openai::AfterResults::Reminders(with)) => (with, None, false),
+        Some(openai::AfterResults::UserTurn(with)) => (with, None, true),
+        Some(openai::AfterResults::Words(with, said)) => (with, Some(said), false),
+        None => (chat.trailing_results(), None, false),
+    };
     if results.is_empty() {
-        results = match chat.after_results() {
-            Some(openai::AfterResults::Reminders(with)) => with,
-            Some(openai::AfterResults::UserTurn(with)) => {
-                new_turn = true;
-                with
-            }
-            Some(openai::AfterResults::Words(with, said)) => {
-                words = Some(said);
-                with
-            }
-            None => return Ok(Follow::default()),
-        };
+        return Ok(Follow::default());
     }
     let waiting: Vec<_> = state.registry.waiting_all(&results, key).into_iter().flatten().collect();
     let Some(handle) = waiting.first() else {
-        // The user's words are with a run that is at work on them: a second would answer them too.
-        if words.is_some() && state.registry.answering(&results, key) {
-            return Err(Refusal::SessionBusy);
-        }
         // No live calls: start with the request as supplied, notes and user messages included.
         return Ok(Follow::default());
     };
@@ -1032,14 +1024,14 @@ async fn answer(
         let request =
             state.image_budget.begin(body.bytes.len(), openai::max_values(limits.max_body).min(body.bytes.len()))?;
         let parsing = request.clone();
-        let config_state = state.clone();
+        let parse_routing = routing.clone();
         let parse_limits = limits.clone();
         let (chat, reply) = image_work::blocking(move || {
             let _reservation = parsing;
             let content_type = content_type.as_ref().and_then(|v| v.to_str().ok());
             // Keep the body and its read permits in the worker if the client disconnects.
             let body = body;
-            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &config_state.routing())
+            images::parse_request(operation, content_type, &body.bytes, &parse_limits, &parse_routing)
         })
         .await??;
         image_reply = Some((reply, request));
@@ -1099,166 +1091,197 @@ async fn answer(
         response.extensions_mut().insert(shape);
         return Ok(response);
     }
+    let fingerprint = run::followup_id(&chat, &client_model, echo.as_ref());
     if matches!(route, Route::Chat | Route::Messages | Route::Responses) {
         crate::effort::resolve(&routing, &mut chat).map_err(|e| e.on_route(route_name))?;
     } else if chat.effort.is_none() {
         chat.effort.clone_from(&routing.effort);
     }
     let mut used = crate::effort::used(&chat).to_owned();
-    let (sink, events) = mpsc::channel(64);
+    let (sink, mut events) = mpsc::channel(64);
     let mut started = false;
-    // Do this before results_of: even abandoning a parked run requires its account.
     let account_name = account.map(|a| a.name.as_str());
-    for msg in &chat.messages {
-        if let openai::Message::Tool { call_id, .. } = msg {
-            if state
-                .registry
-                .waiting(call_id, key.as_ref())
-                .is_some_and(|h| h.account.as_deref() != account_name || !h.session_matches(session, &meta))
-            {
-                return Err(Refusal::ToolScope);
-            }
-        }
-    }
-    if !backend.supports_image_input()
-        && (shape.images > 0
-            || chat.messages.iter().any(|m| matches!(m, openai::Message::Tool { images, .. } if !images.is_empty())))
-    {
-        // The run that waits for these results can never get them.
-        let mut results = chat.trailing_results();
-        if results.is_empty() {
-            use openai::AfterResults::{Reminders, UserTurn, Words};
-            if let Some(Reminders(with) | UserTurn(with) | Words(with, _)) = chat.after_results() {
-                results = with;
-            }
-        }
-        results.retain(|r| state.registry.waiting(&r.id, key.as_ref()).is_some_and(|h| h.model == chat.model));
-        run::abandon(&state.registry, &results, key.as_ref());
-        return Err(Refusal::AgyImages);
-    }
-    // Reserve before possibly abandoning a waiting turn. A competing request
-    // must not start another run in the gap between eviction and replacement.
-    let reservation = match (session, key.as_ref()) {
-        (Some(id), Some(key)) => {
-            Some(state.registry.reserve_session(id, key, account_name, &meta).ok_or(Refusal::SessionBusy)?)
-        }
-        _ => None,
+    let scope = run::replay::Scope { session, route: route_name, public };
+    let after = chat.after_results();
+    let new_turn = matches!(after, Some(openai::AfterResults::UserTurn(_)));
+    let retry = |rewinding| match fingerprint {
+        Some(id) => state.registry.replay(id, scope, key.as_ref(), account_name, || {
+            new_turn
+                || rewinding
+                || openai::tool_followup_boundary(&chat.messages).is_some_and(|end| {
+                    chat.messages[end..].iter().any(|message| {
+                        matches!(message, openai::Message::Tool { call_id, .. }
+                        if state.registry.waiting(call_id, key.as_ref()).is_some())
+                    })
+                })
+        }),
+        None => Ok(None),
     };
-    let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
-    // Asked before a waiting run is ended for a request that cannot start.
-    let kept = if backend == run::Backend::Agy {
-        run::agy_session::reserve(state, &chat, &limits, session, key.as_ref(), &meta).await
-    } else {
-        Ok(None)
+    let alnum = |len: usize| random_alnum(len).unwrap_or_default();
+    let mut reply = run::replay::ReplyId {
+        created: crate::keys::now(),
+        id: match route {
+            Route::Messages => format!("msg_01{}", alnum(22)),
+            Route::Complete => format!("compl_01{}", alnum(22)),
+            Route::Responses => format!("resp_{}", random_hex(24).unwrap_or_default()),
+            Route::Completions => format!("cmpl-{}", alnum(29)),
+            _ => format!("chatcmpl-{}", alnum(29)),
+        },
     };
-    let too_long = kept.is_err();
-    let named = identity.id.as_deref().zip(key_cap(state, identity));
-    let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
-    let can_start = || run::can_start(state, named, account, (public, too_long));
-    let Follow { results, words, room: room_coming } =
-        results_of(state, &chat, key.as_ref(), history_limits, other_cli, can_start)?;
-    // Neither way to give them to the run that waits is open: it goes on waiting.
-    if let (run::Backend::Agy, true, Some(said)) = (backend, too_long, &words) {
-        let waiting = state.registry.waiting_all(&results, key.as_ref()).into_iter().flatten().next();
-        if waiting.is_some_and(|h| !run::agy_session::words_fit(&h, &results, said)) {
-            return Err(Refusal::AgyInputTooLong);
+    let replay = 'attach: {
+        if let Some(replay) = retry(false)? {
+            break 'attach Some(replay);
         }
-    }
-    let payer = || run::Payer::new(state, &meta, &chat.model);
-    match run::continuation(&state.registry, &results, &chat.model, key.as_ref()) {
-        Continuation::Fresh => {
-            // The same request took the calls since `results_of` saw them waiting.
-            if words.is_some() && state.registry.answering(&results, key.as_ref()) {
-                return Err(Refusal::SessionBusy);
-            }
-            let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
-            let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
-                if state.is_draining() || *state.shutdown.borrow() {
-                    return Err(Refusal::Draining);
-                }
-                state
+        for msg in &chat.messages {
+            if let openai::Message::Tool { call_id, .. } = msg {
+                if state
                     .registry
-                    .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
-                    .map_err(|e| start_refusal(state, &chat, e))?
-            } else {
-                run::Next::New(None)
-            };
-            let fresh = match next {
-                run::Next::Busy => return Err(Refusal::SessionBusy),
-                run::Next::Reuse(handle, input) => {
-                    // Replay only when the actor never accepted the new input. It is ending then.
-                    run::send_turn(&state.registry, &handle, input, &chat, payer(), sink.clone()).await.err().map(Some)
+                    .waiting(call_id, key.as_ref())
+                    .is_some_and(|h| h.account.as_deref() != account_name || !h.session_matches(session, &meta))
+                {
+                    return Err(Refusal::ToolScope);
                 }
-                run::Next::New(replaced) => Some(replaced),
-            };
-            if let Some(replaced) = fresh {
-                let options = run::StartOptions {
-                    claude_mode: identity.claude_mode,
-                    room_coming: replaced.or(room_coming),
-                    response_usage,
-                    account: account.cloned(),
-                    session,
-                    agy_kept,
-                    ..Default::default()
+            }
+        }
+        // Reserve before possibly abandoning a waiting turn. A competing request
+        // must not start another run in the gap between eviction and replacement.
+        let _reservation = match (session, key.as_ref()) {
+            (Some(id), Some(key)) => match state.registry.reserve_session(id, key, account_name, &meta) {
+                Some(reservation) => Some(reservation),
+                None => {
+                    if let Some(replay) = retry(false)? {
+                        break 'attach Some(replay);
+                    }
+                    return Err(Refusal::SessionBusy);
+                }
+            },
+            _ => None,
+        };
+        let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
+        // Asked before a waiting run is ended for a request that cannot start.
+        let kept = if backend == run::Backend::Agy {
+            run::agy_session::reserve(state, &chat, &limits, session, key.as_ref(), &meta).await
+        } else {
+            Ok(None)
+        };
+        let too_long = kept.is_err();
+        let named = identity.id.as_deref().zip(key_cap(state, identity));
+        let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
+        let can_start = || run::can_start(state, named, account, (public, too_long));
+        let Follow { results, words, room: room_coming } =
+            results_of(state, &chat, after, key.as_ref(), history_limits, other_cli, can_start)?;
+        // Neither way to give them to the run that waits is open: it goes on waiting.
+        if let (run::Backend::Agy, true, Some(said)) = (backend, too_long, &words) {
+            let waiting = state.registry.waiting_all(&results, key.as_ref()).into_iter().flatten().next();
+            if waiting.is_some_and(|h| !run::agy_session::words_fit(&h, &results, said)) {
+                return Err(Refusal::AgyInputTooLong);
+            }
+        }
+        let payer = || run::Payer::new(state, &meta, &chat.model);
+        let receipt = fingerprint.map(|fingerprint| run::replay::Receipt { fingerprint, scope, reply: reply.clone() });
+        match run::continue_request(&state.registry, &results, &chat.model, key.as_ref(), receipt) {
+            Continuation::Fresh => {
+                // Another request may have claimed the calls since the first lookup.
+                if let Some(replay) = retry(room_coming.is_some())? {
+                    break 'attach Some(replay);
+                }
+                let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
+                let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
+                    if state.is_draining() || *state.shutdown.borrow() {
+                        return Err(Refusal::Draining);
+                    }
+                    state
+                        .registry
+                        .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
+                        .map_err(|e| start_refusal(state, &chat, e))?
+                } else {
+                    run::Next::New(None)
                 };
-                drop(start_run(state, &chat, key, sink, meta, identity, options).await?);
-                started = true;
+                let fresh = match next {
+                    run::Next::Busy => return Err(Refusal::SessionBusy),
+                    run::Next::Reuse(handle, input) => {
+                        // Replay only when the actor never accepted the new input. It is ending then.
+                        run::send_turn(&state.registry, &handle, input, &chat, payer(), sink.clone())
+                            .await
+                            .err()
+                            .map(Some)
+                    }
+                    run::Next::New(replaced) => Some(replaced),
+                };
+                if let Some(replaced) = fresh {
+                    let options = run::StartOptions {
+                        claude_mode: identity.claude_mode,
+                        room_coming: replaced.or(room_coming),
+                        response_usage,
+                        account: account.cloned(),
+                        session,
+                        agy_kept,
+                        ..Default::default()
+                    };
+                    drop(start_run(state, &chat, key, sink.clone(), meta, identity, options).await?);
+                    started = true;
+                }
+            }
+            Continuation::Continue(handle, results) => {
+                // A parked process keeps the effort it was launched with.
+                used.clone_from(&handle.effort_used);
+                handle.tool_history(&chat, &limits);
+                let words = words.map(|said| {
+                    let whole = handle.long_results.as_ref().and_then(|long| {
+                        let nonce = random_hex(8).ok()?;
+                        Some(chat.prompt(&nonce).1.marked_text(&long.view))
+                    });
+                    run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
+                });
+                if !run::resume(&handle, results, words, &chat, payer(), sink.clone()).await {
+                    return Err(Refusal::RunEnded);
+                }
+            }
+            Continuation::Refuse => {
+                if let Some(replay) = retry(false)? {
+                    break 'attach Some(replay);
+                }
+                return Err(Refusal::Mismatch);
             }
         }
-        Continuation::Continue(handle, results) => {
-            // A parked process keeps the effort it was launched with.
-            used.clone_from(&handle.effort_used);
-            handle.tool_history(&chat, &limits);
-            let words = words.map(|said| {
-                let nonce = random_hex(8).ok().filter(|_| backend == run::Backend::Agy);
-                let whole = nonce.map(|nonce| chat.prompt(&nonce).1.text());
-                run::Words { said, replay: whole.and_then(|text| crate::agy::user_message_line(&text)) }
-            });
-            if !run::resume(&handle, results, words, &chat, payer(), sink).await {
-                return Err(Refusal::RunEnded);
-            }
-        }
-        Continuation::Refuse => return Err(Refusal::Mismatch),
-    }
-    drop(reservation);
-    // From here the answer has its run; the count goes with the answer.
+        None
+    };
     let Some(mut meter) = meter.take() else { return Err(Refusal::Internal) };
     if started {
         meter.counts.runs = 1;
     }
-    let created = crate::keys::now();
-    // What a run that went away without a last word is called: by the CLI that ran it.
-    let ended = run::Backend::of(&state.routing(), &chat.model).ended();
+    if let Some((answer, effort)) = replay {
+        used = effort;
+        reply = answer.reply.clone();
+        meter.count_usage = false;
+        events = answer.receiver();
+    }
+    drop(sink);
+    let ended = backend.ended();
     let json = chat.format.is_some();
-    // The answer's id, as the route's own service writes one.
-    let alnum = |len: usize| random_alnum(len).unwrap_or_default();
     let model = client_model;
+    let run::replay::ReplyId { id, created } = reply;
     let writer = match route {
-        Route::Messages => Writer::Anthropic(anthropic::Events::new(format!("msg_01{}", alnum(22)), model)),
-        Route::Complete => {
-            Writer::AnthropicCompletion(anthropic::Completion { id: format!("compl_01{}", alnum(22)), model })
+        Route::Messages => Writer::Anthropic(anthropic::Events::new(id, model, chat.show_thinking)),
+        Route::Complete => Writer::AnthropicCompletion(anthropic::Completion { id, model }),
+        Route::Responses => {
+            Writer::Responses(Box::new(responses::Writer::new(id, model, created, echo.unwrap_or_default())))
         }
-        Route::Responses => Writer::Responses(responses::Writer::new(
-            format!("resp_{}", random_hex(24).unwrap_or_default()),
-            model,
-            created,
-            echo.unwrap_or_default(),
-        )),
-        Route::Completions => Writer::Completions {
-            chunks: completions::Chunks { id: format!("cmpl-{}", alnum(29)), model, created },
-            usage: chat.include_usage,
-        },
+        Route::Completions => {
+            Writer::Completions { chunks: completions::Chunks { id, model, created }, usage: chat.include_usage }
+        }
         _ => Writer::OpenAi {
-            chunks: Chunks { id: format!("chatcmpl-{}", alnum(29)), model, created, with_usage: chat.include_usage },
+            chunks: Chunks { id, model, created, with_usage: chat.include_usage },
             usage: chat.include_usage,
+            reasoning: Default::default(),
         },
     };
     let mut response = if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
+        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, (protocol, ended), meter).await
     } else {
-        whole(writer, events, json, (protocol, ended), meter).await
+        whole(writer, events, json, fingerprint.is_some(), (protocol, ended), meter).await
     };
     response.headers_mut().insert("x-effort-used", HeaderValue::from_str(&used).map_err(|_| Refusal::Internal)?);
     if backend == run::Backend::Claude {
@@ -1332,7 +1355,7 @@ async fn image_answer(
         match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
             Ok(answer) if answer.finish.is_none() => {
                 meter.failed();
-                return Ok(whole_error(protocol, run::CODEX_ERROR));
+                return Ok(whole_error(protocol, &run::CODEX_ERROR.into()));
             }
             Ok(answer) => match answer.images.into_iter().next() {
                 Some(image) => match reply.output.render(image, lease.clone(), state.limits().max_image_bytes).await {
@@ -1352,7 +1375,7 @@ async fn image_answer(
             },
             Err((message, text, report)) => {
                 meter.failed();
-                return Ok(image_run_error(protocol, message, &text, report));
+                return Ok(image_run_error(protocol, &message, &text, report));
             }
         }
         if index + 1 < reply.count {
@@ -1377,6 +1400,7 @@ struct Meter {
     route: &'static str,
     start: Instant,
     counts: crate::usage::Counts,
+    count_usage: bool,
     /// The request in numbers and flags, once it was read (for the log line of a refusal).
     shape: Option<openai::Shape>,
 }
@@ -1391,12 +1415,15 @@ impl Meter {
             route,
             start: Instant::now(),
             counts,
+            count_usage: true,
             shape: None,
         }
     }
 
     fn usage(&mut self, usage: &Usage) {
-        self.counts.tokens(usage);
+        if self.count_usage {
+            self.counts.tokens(usage);
+        }
     }
 
     fn failed(&mut self) {
@@ -1414,9 +1441,9 @@ impl Drop for Meter {
 
 /// Writes one answer in its protocol's form.
 enum Writer {
-    OpenAi { chunks: Chunks, usage: bool },
+    OpenAi { chunks: Chunks, usage: bool, reasoning: openai::Reasoning },
     Completions { chunks: completions::Chunks, usage: bool },
-    Responses(responses::Writer),
+    Responses(Box<responses::Writer>),
     Anthropic(anthropic::Events),
     AnthropicCompletion(anthropic::Completion),
 }
@@ -1446,9 +1473,57 @@ impl Writer {
         }
     }
 
+    fn completed_at(&mut self, at: u64) {
+        if let Writer::Responses(w) = self {
+            w.completed_at = Some(at);
+        }
+    }
+
+    /// Can a nonempty thinking delta be the first visible output of this response?
+    fn shows_thinking(&self) -> bool {
+        match self {
+            Writer::OpenAi { .. } => true,
+            Writer::Anthropic(events) => events.show_thinking,
+            Writer::Responses(w) => w.shows_thinking(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => false,
+        }
+    }
+
+    fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.push(thinking).iter().map(|piece| chunks.reasoning(piece)).collect()
+            }
+            Writer::Responses(w) => w.thinking(thinking),
+            Writer::Anthropic(events) => events.thinking(thinking),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
+    /// Whether thinking closes the item or block of the text before it. Chat has one text and keeps
+    /// thinking out of it by itself (`openai::Reasoning`).
+    fn thinking_ends_text(&self) -> bool {
+        matches!(self, Writer::Responses(_) | Writer::Anthropic(_))
+    }
+
+    fn close_thinking(&mut self) -> Vec<Bytes> {
+        match self {
+            Writer::OpenAi { reasoning, .. } => {
+                reasoning.block_ended();
+                Vec::new()
+            }
+            Writer::Responses(w) => w.close_thinking(),
+            Writer::Anthropic(events) => events.close_thinking(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => Vec::new(),
+        }
+    }
+
     fn text(&mut self, text: &str) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, .. } => vec![chunks.text(text)],
+            Writer::OpenAi { chunks, reasoning, .. } => {
+                reasoning.text();
+                vec![chunks.text(text)]
+            }
             Writer::Completions { chunks, .. } => vec![chunks.text(text)],
             Writer::Responses(w) => w.text(text),
             Writer::Anthropic(events) => events.text(text),
@@ -1459,8 +1534,12 @@ impl Writer {
     /// The last pieces of a stream: the calls (if any), the end and the usage.
     fn end(&mut self, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Vec<Bytes> {
         match self {
-            Writer::OpenAi { chunks, usage: with_usage } => {
-                let mut out: Vec<Bytes> = calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)).collect();
+            Writer::OpenAi { chunks, usage: with_usage, reasoning } => {
+                let mut out = Vec::new();
+                if !calls.is_empty() {
+                    out.extend(reasoning.before_calls().map(|held| chunks.reasoning(&held)));
+                }
+                out.extend(calls.iter().enumerate().map(|(i, c)| chunks.tool_call(i, c)));
                 out.push(chunks.finish(if calls.is_empty() { finish.openai() } else { "tool_calls" }));
                 if *with_usage {
                     out.push(chunks.usage(usage));
@@ -1490,26 +1569,43 @@ impl Writer {
         }
     }
 
-    fn error(&mut self, message: &str) -> Vec<Bytes> {
-        let failure = run::failure(message);
+    fn error(&mut self, error: &run::RunError) -> Vec<Bytes> {
+        let failure = error.failure();
         match self {
             Writer::OpenAi { .. } | Writer::Completions { .. } => {
-                vec![openai::error_event(message, &failure), Bytes::from_static(openai::DONE)]
+                vec![openai::error_event(error, &failure), Bytes::from_static(openai::DONE)]
             }
-            Writer::Responses(w) => w.error(message, failure.code),
+            Writer::Responses(w) => w.error(error, failure.code),
             Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => {
-                vec![anthropic::error_event(message, failure.anthropic)]
+                vec![anthropic::error_event(error, failure.anthropic)]
             }
         }
     }
 
-    fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Response<Body> {
+    fn whole(
+        &mut self,
+        text: &str,
+        blocks: &[AnswerBlock],
+        calls: &[OutCall],
+        usage: &Usage,
+        finish: &Finish,
+    ) -> Response<Body> {
         let value = match self {
             Writer::OpenAi { chunks, .. } => {
-                openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish.openai())
+                let finish = finish.openai();
+                let mut answer =
+                    openai::completion(&chunks.id, &chunks.model, chunks.created, text, calls, usage, finish);
+                let reasoning = openai::reasoning_of(blocks);
+                if !reasoning.is_empty() {
+                    answer["choices"][0]["message"]["reasoning_content"] = reasoning.into();
+                }
+                answer
             }
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
-            Writer::Responses(w) => w.whole(text, calls, usage, finish),
+            Writer::Responses(w) => w.whole_blocks(text, blocks, calls, usage, finish),
+            Writer::Anthropic(events) if events.show_thinking => {
+                anthropic::message_blocks(&events.id, &events.model, blocks, calls, usage, finish)
+            }
             Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
             Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
         };
@@ -1532,19 +1628,24 @@ fn images_markdown(after_text: bool, images: &[Image]) -> String {
 }
 
 /// The answer to a run that failed after it started (a whole answer).
-fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
-    let failure = run::failure(message);
-    let kind = match protocol {
-        Protocol::OpenAi(_) => failure.openai,
-        Protocol::Anthropic(_) => failure.anthropic,
+fn whole_error(protocol: Protocol, error: &run::RunError) -> Response<Body> {
+    let failure = error.failure();
+    let message = &error.message;
+    let mut detail = match protocol {
+        Protocol::OpenAi(_) => openai::error_detail(message, failure.openai, failure.code, failure.param),
+        Protocol::Anthropic(_) => anthropic::error_detail(message, failure.anthropic, failure.code),
     };
-    let retry = run::retryable(message);
-    let mut resp = error_response(protocol, failure.status, message, kind, failure.code, failure.param, retry);
-    if !retry {
-        // A limit of the login's is not over in a second.
-        resp.headers_mut().remove(RETRY_AFTER);
+    error.annotate(&mut detail, false);
+    let body = match protocol {
+        Protocol::OpenAi(_) => serde_json::json!({"error": detail}),
+        Protocol::Anthropic(id) => anthropic::error_envelope(detail, id.as_str()),
+    };
+    let retry = matches!(error.throttle, Some(run::Throttle::Capacity)) || run::retryable(message);
+    let mut response = json_error(failure.status, body.to_string(), retry);
+    if let Some(throttle) = error.throttle {
+        response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(throttle.retry_after()));
     }
-    resp
+    response
 }
 
 fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Body> {
@@ -1564,13 +1665,18 @@ fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Bod
     response
 }
 
-fn image_run_error(protocol: Protocol, message: &str, text: &str, report: ImageReport) -> Response<Body> {
+fn image_run_error(protocol: Protocol, error: &run::RunError, text: &str, report: ImageReport) -> Response<Body> {
+    if error.throttle.is_some() {
+        return whole_error(protocol, error);
+    }
+    let message = &error.message;
     match report.rollout {
         Rollout::Failed(failure) => image_tool_error(failure),
         Rollout::Unavailable if message == run::IMAGE_CONTENT_POLICY => {
             image_policy_error(text, report.stdout.moderation(text).unwrap_or(ModerationStage::Unknown))
         }
-        _ => whole_error(protocol, if message == run::IMAGE_CONTENT_POLICY { run::CODEX_ERROR } else { message }),
+        _ if message == run::IMAGE_CONTENT_POLICY => whole_error(protocol, &run::CODEX_ERROR.into()),
+        _ => whole_error(protocol, error),
     }
 }
 
@@ -1616,11 +1722,13 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
 
 struct WholeAnswer {
     text: String,
+    blocks: Vec<AnswerBlock>,
     images: Vec<Image>,
     image_report: ImageReport,
     calls: Vec<OutCall>,
     usage: Usage,
     finish: Option<Finish>,
+    at: u64,
 }
 
 /// If the client goes away, hyper drops this future with `events` and the run ends.
@@ -1629,83 +1737,181 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (&'static str, String, ImageReport)> {
+) -> Result<WholeAnswer, (run::RunError, String, ImageReport)> {
     let mut text = String::new();
+    let mut blocks = Vec::new();
+    let mut thinking_open = false;
     let mut images = Vec::new();
     let mut image_report = ImageReport::default();
-    let (calls, usage, finish) = loop {
+    let (calls, usage, finish, at) = loop {
         match events.recv().await {
             Some(Event::Started(_)) => {}
+            Some(Event::Thinking(t)) => {
+                if !t.is_empty() {
+                    match (thinking_open, blocks.last_mut()) {
+                        (true, Some(AnswerBlock::Thinking(prev))) => prev.push_str(&t),
+                        _ => {
+                            thinking_open = true;
+                            blocks.push(AnswerBlock::Thinking(t));
+                        }
+                    }
+                }
+            }
+            Some(Event::ThinkingDone) => thinking_open = false,
             Some(Event::Text(t)) => {
+                thinking_open = false;
                 let end = t.floor_char_boundary((max_text - text.len()).min(t.len()));
-                text.push_str(&t[..end]);
+                let piece = &t[..end];
+                text.push_str(piece);
+                if !piece.is_empty() {
+                    match blocks.last_mut() {
+                        Some(AnswerBlock::Text(prev)) => prev.push_str(piece),
+                        _ => blocks.push(AnswerBlock::Text(piece.to_owned())),
+                    }
+                }
             }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
-            Some(Event::ToolCalls(calls, usage)) => break (calls, usage.take(), None),
-            Some(Event::Done(usage, finish)) => break (Vec::new(), usage.take(), Some(finish)),
+            Some(Event::ToolCalls(calls, usage)) => {
+                let at = usage.at;
+                break (calls, usage.take(), None, at);
+            }
+            Some(Event::Done(usage, finish)) => {
+                let at = usage.at;
+                break (Vec::new(), usage.take(), Some(finish), at);
+            }
             Some(Event::Error(message)) => return Err((message, text, image_report)),
-            None => return Err((ended, text, image_report)),
+            None => return Err((ended.into(), text, image_report)),
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, images, image_report, calls, usage, finish })
+    Ok(WholeAnswer { text, blocks, images, image_report, calls, usage, finish, at })
 }
 
 async fn whole(
     mut writer: Writer,
     events: mpsc::Receiver<Event>,
     json: bool,
+    followup: bool,
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, images, calls, usage, finish, .. } =
+    let WholeAnswer { text, mut blocks, images, calls, usage, finish, at, .. } =
         match collect_whole(events, ended, &mut meter, usize::MAX).await {
             Ok(answer) => answer,
             Err((message, ..)) => {
                 meter.failed();
-                return whole_error(protocol, message);
+                return whole_error(protocol, &message);
             }
         };
-    let Some(finish) = finish else { return writer.whole(&text, &calls, &usage, &Finish::Stop) };
-    let mut answer = if json && finish == Finish::Stop { openai::json_answer(&text) } else { text };
-    answer.push_str(&images_markdown(!answer.is_empty(), &images));
+    let mut answer = match (json, &finish) {
+        (true, None) => FenceFilter::whole(&text),
+        // A parked final answer to a tool follow-up can also be retried in either format.
+        (true, Some(Finish::Stop)) if followup => FenceFilter::whole(&text),
+        (true, Some(Finish::Stop)) => openai::json_answer(&text),
+        _ => text,
+    };
+    if json {
+        // A client reads JSON from one item. On replayable exchanges, use the stream's
+        // thinking boundary too: these writers would otherwise split that item in two.
+        let mut fence = (followup && writer.thinking_ends_text()).then(FenceFilter::default);
+        let mut any_text = false;
+        blocks.retain(|block| match block {
+            AnswerBlock::Thinking(_) => !any_text,
+            AnswerBlock::Text(text) => {
+                if let Some(f) = fence.as_mut().filter(|_| !any_text) {
+                    any_text = !f.push(text).is_empty();
+                }
+                false
+            }
+        });
+        blocks.push(AnswerBlock::Text(answer.clone()));
+    }
+    writer.completed_at(at);
+    let Some(finish) = finish else { return writer.whole(&answer, &blocks, &calls, &usage, &Finish::Stop) };
+    let md = images_markdown(!answer.is_empty(), &images);
+    if !md.is_empty() {
+        answer.push_str(&md);
+        match blocks.last_mut() {
+            Some(AnswerBlock::Text(last)) => last.push_str(&md),
+            _ => blocks.push(AnswerBlock::Text(md)),
+        }
+    }
     writer.images(&images);
-    writer.whole(&answer, &calls, &usage, &finish)
+    writer.whole(&answer, &blocks, &calls, &usage, &finish)
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel
 /// closes, this task ends and drops `events`, and the run sees that and ends too. A client that
 /// stops reading for `stall` is treated as gone (the run must not keep its slot for it). `json`:
 /// a code fence around the answer is taken off as it streams.
-fn stream(
+async fn stream(
     mut writer: Writer,
     mut events: mpsc::Receiver<Event>,
     (heartbeat, stall): (Duration, Duration),
     json: bool,
-    ended: &'static str,
+    (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
+    // The CLI can announce a turn before the provider accepts it. Wait for visible
+    // output, a terminal event or the first heartbeat before choosing the HTTP status.
+    let mut initial_usage = None;
+    let mut fence = json.then(FenceFilter::default);
+    let mut first = match tokio::time::timeout(heartbeat, async {
+        loop {
+            match events.recv().await {
+                Some(Event::Started(usage)) => initial_usage = Some(usage),
+                Some(Event::ImageReport(_) | Event::ThinkingDone) => {}
+                Some(Event::Thinking(t)) if t.is_empty() || !writer.shows_thinking() => {}
+                Some(Event::Images(images)) if images.is_empty() => {}
+                Some(Event::Text(t)) => {
+                    let t = match fence.as_mut() {
+                        Some(f) => f.push(&t),
+                        None => t,
+                    };
+                    if !t.is_empty() {
+                        break Some(Event::Text(t));
+                    }
+                }
+                event => break event,
+            }
+        }
+    })
+    .await
+    {
+        Ok(Some(Event::Error(error))) if error.throttle.is_some() => {
+            meter.failed();
+            return whole_error(protocol, &error);
+        }
+        other => other.ok(),
+    };
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
         let send = |bytes: Bytes| {
             let tx = tx.clone();
             async move { matches!(tokio::time::timeout(stall, tx.send(bytes)).await, Ok(Ok(()))) }
         };
-        let mut started = !writer.waits_for_start();
-        if started && !send(writer.start(None)).await {
+        let mut started = initial_usage.is_some() || !writer.waits_for_start();
+        if started && !send(writer.start(initial_usage.as_ref())).await {
             return;
         }
-        let mut fence = json.then(FenceFilter::default);
+        if !started && first.is_none() && !send(Bytes::from_static(openai::HEARTBEAT)).await {
+            return;
+        }
         // Whether the answer has text so far (generated images follow it after a blank line).
         let mut any_text = false;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
-            let event = tokio::select! {
-                event = events.recv() => Some(event),
-                _ = tick.tick() => None,
-                _ = tx.closed() => return,
+            let prefiltered = first.is_some();
+            let event = if prefiltered {
+                first.take()
+            } else {
+                tokio::select! {
+                    event = events.recv() => Some(event),
+                    _ = tick.tick() => None,
+                    _ = tx.closed() => return,
+                }
             };
             let Some(event) = event else {
                 // Before Anthropic's message_start, a comment line: no event may come first.
@@ -1726,10 +1932,23 @@ fn stream(
             }
             let last = match event {
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
+                Some(Event::Thinking(t)) => {
+                    // What the fence filter holds back stays there: the text has to be the one the
+                    // session remembers (`conversation::Sent`). JSON stays in one piece too: what is
+                    // thought after it began is left out.
+                    if !(json && any_text && writer.thinking_ends_text()) {
+                        out.extend(writer.thinking(&t));
+                    }
+                    false
+                }
+                Some(Event::ThinkingDone) => {
+                    out.extend(writer.close_thinking());
+                    false
+                }
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
-                        Some(f) => f.push(&t),
-                        None => t,
+                        Some(f) if !prefiltered => f.push(&t),
+                        _ => t,
                     };
                     if !t.is_empty() {
                         any_text = true;
@@ -1755,22 +1974,24 @@ fn stream(
                     }
                     out.extend(match end {
                         Some(Event::ToolCalls(calls, usage)) => {
+                            writer.completed_at(usage.at);
                             let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&calls, &usage, &Finish::Stop)
                         }
                         Some(Event::Done(usage, finish)) => {
+                            writer.completed_at(usage.at);
                             let usage = usage.take();
                             meter.usage(&usage);
                             writer.end(&[], &usage, &finish)
                         }
                         Some(Event::Error(message)) => {
                             meter.failed();
-                            writer.error(message)
+                            writer.error(&message)
                         }
                         _ => {
                             meter.failed();
-                            writer.error(ended)
+                            writer.error(&ended.into())
                         }
                     });
                     true
@@ -1928,6 +2149,7 @@ pub async fn run(mut config: Config) -> Result<(), String> {
         public: switch,
     };
     let state = Arc::new(State::new(config, parts));
+    state.thinking_display.begin(&state.config.claude, &state.child_env);
     crate::discovery::start(&state, policy, explicit, unconfirmed);
 
     let key_note = match (state.config.keys.len(), state.keys.path().is_some()) {
@@ -2080,8 +2302,12 @@ mod tests {
     #[tokio::test]
     async fn an_image_run_interrupted_by_shutdown_uses_the_shared_503() {
         let protocol = Protocol::OpenAi(RequestId::new(false));
-        let response =
-            image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.", Default::default());
+        let response = image_run_error(
+            protocol,
+            &run::SHUTTING_DOWN.into(),
+            "The safety filter blocked the image.",
+            Default::default(),
+        );
         assert_eq!(response.status(), 503);
         assert_eq!(response.headers()["x-should-retry"], "true");
         let body = response.into_body().collect().await.unwrap().to_bytes();

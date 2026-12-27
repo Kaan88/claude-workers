@@ -6,6 +6,9 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# This crate is built on its own, even when the checkout is inside another workspace.
+[workspace]
+
 [[bin]]
 name = "model-gateway"
 path = "src/main.rs"

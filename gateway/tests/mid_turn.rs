@@ -133,6 +133,10 @@ impl Talk {
     /// Sends the chat as it is, and adds the answer to it.
     fn send(&mut self) -> String {
         let response = self.post();
+        self.accept(&response)
+    }
+
+    fn accept(&mut self, response: &Resp) -> String {
         assert_eq!(response.status, 200, "{:?}: {}\n{}", self.api, response.body, self.g.log());
         let reply = response.json();
         let message = &reply["choices"][0]["message"];
@@ -183,6 +187,13 @@ impl Talk {
             let list = record["words"].as_array().into_iter().flatten();
             words.extend(list.map(|w| w["text"].as_str().unwrap().to_owned()));
             if let Some((_, said)) = record["prompt"].as_str().unwrap().split_once("\nThe user now says:\n") {
+                let said = if let Some(fence) = said.strip_prefix("<user k=\"") {
+                    let (nonce, text) = fence.split_once("\">\n").expect("user opening fence");
+                    assert_eq!(nonce.len(), 16);
+                    text.strip_suffix(&format!("\n</user k=\"{nonce}\">\n\n")).expect("user closing fence")
+                } else {
+                    said
+                };
                 words.push(said.to_owned());
             }
         }
@@ -449,6 +460,45 @@ fn several_messages_and_the_clients_notes_keep_their_order_and_their_places() {
     }
 }
 
+/// A user message between two parallel results must not make the first result disappear.
+#[test]
+fn interleaved_user_messages_keep_both_parallel_results_and_their_order() {
+    for api in ALL {
+        let mut talk = Talk::begin(api, true, "two calls");
+        let ids = talk.calls();
+        assert_eq!(ids.len(), 2, "{api:?}");
+        let second = "And round to whole numbers.";
+        for (id, result, text) in [(&ids[0], "Paris: 20", WISH), (&ids[1], "Oslo: 25", second)] {
+            if api == Messages {
+                talk.messages.push(json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"content":result},
+                    {"type":"text","text":wrap(text)}
+                ]}));
+            } else {
+                talk.messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+                talk.messages.push(user(&wrap(text)));
+            }
+        }
+        talk.send();
+        assert_eq!(talk.heard(), (vec![format!("{WISH}\n\n{second}")], talk.processes(1)), "{api:?}");
+        let results = talk.results();
+        assert!(results.contains("Paris: 20") && results.contains("Oslo: 25"), "{api:?}: {results}");
+        assert!(!results.contains(WISH) && !results.contains(second), "{api:?}: {results}");
+        if api != Agy {
+            assert_eq!(talk.records()[0]["words"][0]["after"], 2, "{api:?}");
+        } else {
+            let records = talk.records();
+            let prompt = records.iter().find_map(|r| r["prompt"].as_str().filter(|p| p.contains(WISH))).unwrap();
+            let (tools, user) = prompt.split_once("\nThe user now says:\n<user k=\"").expect("separate user fence");
+            let (nonce, _) = user.split_once("\">").unwrap();
+            for result in ["Paris: 20", "Oslo: 25"] {
+                assert!(tools.contains(&format!("\n{result}\n</tool_result k=\"{nonce}\">")), "{tools}");
+            }
+        }
+        talk.end();
+    }
+}
+
 #[test]
 fn parallel_failed_and_long_results_stay_apart_from_the_words() {
     for api in ALL {
@@ -627,6 +677,64 @@ fn two_of_the_same_request_give_the_message_once() {
         assert!(answers.contains(&200) && refused, "{api:?} {session} {answers:?}: {}", talk.g.log());
         assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1), "{api:?} {session}");
         talk.end();
+    }
+}
+
+#[test]
+fn review_late_retry_leaves_the_next_tool_round_alive() {
+    for api in [Chat, Messages] {
+        let scenario = json!({"scenarios": [
+            {"when":"Edited prompt", "steps":[{"text":"Edited history accepted."}]},
+            {"when":"Retry these calls", "steps":[
+                {"tools":[call("Paris"),call("Oslo")], "together":true}, {"words":true},
+                {"tools":[call("Rome")]}, {"tools":[call("Bern")]}, {"text":"all done"}
+            ]}
+        ]});
+        let mut talk = Talk::with(api, true, "Retry these calls", scenario.clone());
+        talk.answer_calls(&["Paris: 20", "Oslo: 25"], &[wrap(WISH)]);
+        let followup = talk.messages.clone();
+        let original = talk.post();
+        talk.accept(&original);
+        assert_eq!(talk.calls().len(), 1);
+
+        let latest = std::mem::replace(&mut talk.messages, followup.clone());
+        let retries = std::thread::scope(|scope| {
+            let one = scope.spawn(|| talk.post());
+            let two = scope.spawn(|| talk.post());
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        for retry in retries {
+            assert_eq!(retry.status, 200, "{api:?}: {}", retry.body);
+            assert_eq!(retry.json(), original.json());
+        }
+        talk.messages = latest;
+        talk.answer_calls(&["Rome: 21"], &[]);
+        talk.send();
+        let latest = std::mem::replace(&mut talk.messages, followup);
+        let old = talk.post();
+        assert_eq!(old.status, 409, "{api:?}: {}", old.body);
+        assert_eq!(old.json()["error"]["code"], "tool_response_unavailable");
+        assert_eq!(old.header("x-should-retry"), Some("false"));
+        assert!(old.header("retry-after").is_none());
+        talk.messages = latest;
+        talk.answer_calls(&["Bern: 22"], &[]);
+        talk.send();
+        assert!(talk.answer.to_string().contains("all done"));
+        assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1));
+        talk.messages.push(user("and now?"));
+        talk.send();
+        assert!(!talk.g.log().contains("run restart"), "{}", talk.g.log());
+        talk.end();
+
+        let mut edited = Talk::with(api, true, "Retry these calls", scenario);
+        edited.answer_calls(&["Paris: 20", "Oslo: 25"], &[wrap(WISH)]);
+        let mut rewind = edited.messages.clone();
+        edited.send(); // Park the next round before rewinding with one edit.
+        rewind[0] = user("Edited prompt");
+        edited.messages = rewind;
+        assert!(edited.send().contains("Edited history accepted."));
+        assert_eq!(edited.records().len(), 2);
+        edited.end();
     }
 }
 

@@ -47,19 +47,21 @@ pub(crate) fn takes_mid_turn_words(model: &str) -> bool {
 /// The CLI's arguments. `mcp_config` is the gateway's own MCP config file, when the run has tools.
 /// `effort` reaches the command line only when it is one of [`EFFORTS`]. `stream_json`: the
 /// prompt comes as one stream-json user message (it holds images), not as plain text.
+/// `show_thinking`: the CLI takes the option for it (see `thinking_display`).
 pub fn arguments(
     model: &str,
     effort: Option<&str>,
     system: SystemArg<'_>,
     mcp_config: Option<&Path>,
     stream_json: bool,
+    show_thinking: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> =
         ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"]
             .iter()
             .map(OsString::from)
             .collect();
-    args.extend(common_arguments(model, effort, system, mcp_config));
+    args.extend(common_arguments(model, effort, system, mcp_config, show_thinking));
     if stream_json {
         args.push("--input-format".into());
         args.push("stream-json".into());
@@ -72,9 +74,18 @@ pub(crate) fn common_arguments(
     effort: Option<&str>,
     system: SystemArg<'_>,
     mcp_config: Option<&Path>,
+    show_thinking: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> =
         ["--tools", "", "--strict-mcp-config", "--setting-sources", ""].iter().map(OsString::from).collect();
+    // Without `--thinking-display` the CLI asks the service for `"display": "updates"`, and the
+    // thinking arrives with its text left out. The `showThinkingSummaries` setting does nothing with
+    // `-p` on CLI 2.1.334, and it also asks for the text of a model that cannot stop thinking when
+    // the client switched thinking off.
+    if show_thinking {
+        args.push(crate::thinking_display::OPTION.into());
+        args.push("summarized".into());
+    }
     if let Some(path) = mcp_config {
         args.push("--mcp-config".into());
         args.push(path.as_os_str().to_owned());
@@ -386,11 +397,13 @@ mod tests {
             SystemArg::File(Path::new("/tmp/x/cfg/system-prompt.txt")),
             Some(Path::new("/tmp/x/cfg/mcp.json")),
             true,
+            true,
         );
         let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[pos("--tools") + 1], "");
         assert_eq!(args[pos("--setting-sources") + 1], "");
+        assert_eq!(args[pos("--thinking-display") + 1], "summarized");
         assert!(args.contains(&"--strict-mcp-config".into()));
         assert!(args.contains(&"--no-session-persistence".into()));
         assert_eq!(args[pos("--allowedTools") + 1], "mcp__app");
@@ -400,8 +413,9 @@ mod tests {
         assert_eq!(args[pos("--effort") + 1], "high");
         assert_eq!(args[pos("--input-format") + 1], "stream-json");
 
-        let plain = arguments("default", Some("--bogus"), SystemArg::File(Path::new("/s")), None, false);
+        let plain = arguments("default", Some("--bogus"), SystemArg::File(Path::new("/s")), None, false, false);
         let plain: Vec<String> = plain.into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert!(!plain.contains(&"--thinking-display".into()));
         assert!(!plain.contains(&"--mcp-config".into()));
         assert!(!plain.contains(&"--allowedTools".into()));
         assert!(!plain.contains(&"--model".into()));
