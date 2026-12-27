@@ -188,7 +188,7 @@ pub enum InputState {
 pub enum Refused {
     /// The conversation is longer than the model's context window.
     TooLong,
-    /// The login's plan is exhausted; the provider may include the Unix reset time.
+    /// The login's plan is exhausted; the raw Unix reset may be in seconds or milliseconds.
     UsageLimit(Option<u64>),
     /// The provider temporarily has no model capacity.
     Capacity,

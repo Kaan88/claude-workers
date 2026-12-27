@@ -239,6 +239,15 @@ pub enum Throttle {
 }
 
 impl Throttle {
+    fn usage(reset: Option<u64>, now: u64) -> Self {
+        // Providers report either Unix seconds or milliseconds. Allow even annual plan resets,
+        // but never turn an old timestamp or nonsensical value into a retry hint.
+        const MAX_RESET_WAIT: u64 = 366 * 24 * 60 * 60;
+        let window = now.saturating_add(1)..=now.saturating_add(MAX_RESET_WAIT);
+        let resets_at = reset.and_then(|raw| [raw, raw / 1_000].into_iter().find(|at| window.contains(at)));
+        Self::Usage { resets_at }
+    }
+
     pub fn resets_at(self) -> Option<u64> {
         match self {
             Self::Usage { resets_at } => resets_at,
@@ -248,8 +257,9 @@ impl Throttle {
 
     pub fn retry_after(self) -> u64 {
         match self {
-            Self::Usage { resets_at: Some(at) } => at.saturating_sub(crate::keys::now()),
-            Self::Usage { resets_at: None } => 300,
+            Self::Usage { resets_at } => {
+                resets_at.and_then(|at| at.checked_sub(crate::keys::now())).filter(|wait| *wait > 0).unwrap_or(300)
+            }
             Self::Capacity => 5,
         }
     }
@@ -2855,8 +2865,7 @@ impl Actor {
                     let error = match why {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
                         Some(stream::Refused::UsageLimit(resets_at)) => {
-                            let resets_at = resets_at.filter(|at| *at >= crate::keys::now());
-                            RunError::throttled(backend, Throttle::Usage { resets_at })
+                            RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::now()))
                         }
                         Some(stream::Refused::Capacity) => RunError::throttled(backend, Throttle::Capacity),
                         Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {

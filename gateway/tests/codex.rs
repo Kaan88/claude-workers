@@ -487,6 +487,29 @@ fn gateway_regression_codex_summary_in_messages_and_responses() {
 }
 
 #[test]
+fn review_codex_usage_reset_milliseconds() {
+    let now = model_gateway::keys::now();
+    let at = now + 30 * 24 * 60 * 60;
+    let g = codex_gateway(
+        json!([
+            {"when":"valid reset","steps":[{"error":{"code":"usage_limit_reached","resets_at":at * 1000}}]},
+            {"when":"expired reset","steps":[{"error":{"code":"usage_limit_reached","resets_at":(now - 60) * 1000}}]}
+        ]),
+        &[],
+    );
+    for (prompt, expected) in [("valid reset", Some(at)), ("expired reset", None)] {
+        let reply = g.chat(None, &json!({"model":CODEX_MODEL,"stream":true,"messages":[user(prompt)]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"].as_u64(), expected);
+        let wait = reply.header("retry-after").unwrap().parse::<u64>().unwrap();
+        match expected {
+            Some(at) => assert!((at - now - 60..=at - now).contains(&wait), "{wait}"),
+            None => assert_eq!(wait, 300),
+        }
+    }
+}
+
+#[test]
 fn gateway_regression_codex_usage_reset() {
     let at = model_gateway::keys::now() + 3_600;
     let g = codex_gateway(

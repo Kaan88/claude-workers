@@ -2582,6 +2582,30 @@ fn gateway_regression_claude_usage_reset() {
     }
 }
 
+#[test]
+fn review_claude_usage_reset_milliseconds() {
+    let now = model_gateway::keys::now();
+    let at = now + 7 * 24 * 60 * 60;
+    let gateway = Gateway::start(
+        script(json!([
+            {"when":"weekly reset","steps":[{"no_answer":"rate_limit","resets_at":at * 1000}]},
+            {"when":"implausible reset","steps":[{"no_answer":"rate_limit","resets_at":u64::MAX}]}
+        ])),
+        &[],
+        None,
+    );
+    for (prompt, expected) in [("weekly reset", Some(at)), ("implausible reset", None)] {
+        let reply = messages(gateway.addr, None, &json!({"model":"haiku","max_tokens":64,"messages":[user(prompt)]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"].as_u64(), expected);
+        let wait = reply.header("retry-after").unwrap().parse::<u64>().unwrap();
+        match expected {
+            Some(at) => assert!((at - now - 60..=at - now).contains(&wait), "{wait}"),
+            None => assert_eq!(wait, 300),
+        }
+    }
+}
+
 /// A conversation the model cannot take, and a login at its limit: the services answer these
 /// with a status and a code of their own, which harnesses act on (Claude Code and OpenCode
 /// shorten the conversation when they read "prompt is too long", Codex on
