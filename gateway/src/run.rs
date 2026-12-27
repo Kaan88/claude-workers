@@ -1183,7 +1183,7 @@ impl Registry {
             c.idle = calls.is_empty();
         }
         *parked = Some(Parked { calls: calls.to_vec(), since: Instant::now() });
-        handle.retries().park(!calls.is_empty());
+        handle.retries().park();
     }
 
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) -> bool {

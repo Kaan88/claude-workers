@@ -78,6 +78,7 @@ impl Pending {
 #[derive(Debug)]
 pub(super) struct Sent {
     whole_json: bool,
+    followup: bool,
     fence: Option<openai::FenceFilter>,
     text: String,
 }
@@ -87,6 +88,7 @@ impl Sent {
         let json = req.format.is_some();
         Self {
             whole_json: json && !req.stream,
+            followup: openai::tool_followup_boundary(&req.messages).is_some(),
             fence: (json && req.stream).then(Default::default),
             text: String::new(),
         }
@@ -108,7 +110,11 @@ impl Sent {
         if let Some(fence) = &mut self.fence {
             text.push_str(&fence.flush());
         } else if self.whole_json {
-            text = if calls { openai::FenceFilter::whole(&text) } else { openai::json_answer(&text) };
+            text = if calls || self.followup {
+                openai::FenceFilter::whole(&text)
+            } else {
+                openai::json_answer(&text)
+            };
         }
         text
     }
@@ -468,6 +474,7 @@ impl Registry {
             }
             let change = c.next_change(req, limits, &h.tools);
             if let (None, Some(last @ Message::User(user))) = (&change, req.messages.last()) {
+                h.retries().clear_answer();
                 *parked = None;
                 c.idle = false;
                 c.append(std::slice::from_ref(last));

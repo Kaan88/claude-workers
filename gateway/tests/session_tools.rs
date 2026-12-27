@@ -39,6 +39,7 @@ fn script() -> Value {
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
         {"when":"tool then flood","steps":[call,{"big_text":90 * 64 * 1024}]},
         {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
+        {"when":"repeat this question","steps":[call,{"text":"  {\"a\": 1}"}]},
         {"when":"json between tools","steps":[call,{"text":"```jso"},{"text":"n\n{\"a\": 1}\n``"},
             {"text":"`"},call,{"text":"finished"}]},
         {"when":"second summary","steps":[{"text":"second answer"}]},
@@ -1349,6 +1350,41 @@ fn review_stateless_tool_response_replays_on_the_same_key_only() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn idle_claude_replays_the_final_tool_answer_until_the_next_user_turn() {
+    for api in [Chat, Messages] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let prompt = "repeat this question";
+            let mut body = api.json_body(prompt);
+            let first = api.kept(&g, &mut body, false);
+            let first_result = api.result(&first, "found");
+            api.round(&mut body, first);
+
+            let mut original = api.kept(&g, &mut body, stream);
+            let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
+            let before = usage();
+            assert_eq!(*api.text_mut(&mut original), "  {\"a\": 1}");
+            for mode in [stream, !stream] {
+                let mut replay = api.kept(&g, &mut body, mode);
+                assert_eq!(*api.text_mut(&mut replay), *api.text_mut(&mut original));
+            }
+            let after = usage();
+            for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
+                assert_eq!(before[field], after[field], "{api:?} stream={stream}: {field}");
+            }
+
+            let old = body.clone();
+            body["messages"].as_array_mut().unwrap().extend([original, user(prompt)]);
+            let next = api.kept(&g, &mut body, false);
+            assert_ne!(api.result(&next, "found"), first_result);
+            assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
+            refusal(&api.post(&g, &old, SESSION), 409, "tool_response_unavailable");
+            finish(&g);
+        }
+    }
 }
 
 #[test]

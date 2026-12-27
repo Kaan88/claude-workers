@@ -1,4 +1,4 @@
-//! Receipts and the last parked answer of a live tool turn. Nothing is persisted.
+//! Receipts and the last parked answer of a live run. Nothing is persisted.
 use super::*;
 use crate::openai::Refusal;
 
@@ -53,6 +53,9 @@ fn copy_event(event: &Event) -> Option<Event> {
         Event::ToolCalls(calls, tokens) => {
             Event::ToolCalls(calls.clone(), Tokens { usage: tokens.usage, at: tokens.at, payer: None })
         }
+        Event::Done(tokens, finish) => {
+            Event::Done(Tokens { usage: tokens.usage, at: tokens.at, payer: None }, finish.clone())
+        }
         _ => return None,
     })
 }
@@ -84,7 +87,7 @@ impl Retries {
     pub(super) fn record(&mut self, event: &Event) {
         let Some(r) = self.active.as_mut().filter(|r| r.events.is_some()) else { return };
         let payload = match event {
-            Event::Started(_) | Event::ThinkingDone => 0,
+            Event::Started(_) | Event::ThinkingDone | Event::Done(_, Finish::Stop) => 0,
             Event::Thinking(t) | Event::Text(t) => t.len(),
             Event::ToolCalls(calls, _) => calls.iter().fold(0usize, |n, call| {
                 n.saturating_add(std::mem::size_of::<OutCall>())
@@ -103,15 +106,15 @@ impl Retries {
     }
 
     /// Under the parked lock, before publishing the last event to the original HTTP response.
-    pub(super) fn park(&mut self, has_calls: bool) {
-        if !has_calls {
-            // Idle Claude sessions have no pending answer, but are still live runs.
-            self.active = None;
-            self.parked = None;
-        } else if let Some(r) = self.active.take() {
-            self.parked =
-                r.events.map(|events| (r.receipt.fingerprint, Arc::new(Replay { reply: r.receipt.reply, events })));
-        }
+    pub(super) fn park(&mut self) {
+        self.parked = self.active.take().and_then(|r| {
+            r.events.map(|events| (r.receipt.fingerprint, Arc::new(Replay { reply: r.receipt.reply, events })))
+        });
+    }
+
+    /// The session has accepted a new user turn. Retire the answer, not its receipt.
+    pub(super) fn clear_answer(&mut self) {
+        self.parked = None;
     }
 }
 

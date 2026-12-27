@@ -1269,7 +1269,7 @@ async fn answer(
         // this is only the backstop.
         stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, (protocol, ended), meter).await
     } else {
-        whole(writer, events, json, (protocol, ended), meter).await
+        whole(writer, events, json, fingerprint.is_some(), (protocol, ended), meter).await
     };
     response.headers_mut().insert("x-effort-used", HeaderValue::from_str(&used).map_err(|_| Refusal::Internal)?);
     if backend == run::Backend::Claude {
@@ -1780,6 +1780,7 @@ async fn whole(
     mut writer: Writer,
     events: mpsc::Receiver<Event>,
     json: bool,
+    followup: bool,
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
@@ -1793,6 +1794,8 @@ async fn whole(
         };
     let mut answer = match (json, &finish) {
         (true, None) => FenceFilter::whole(&text),
+        // A parked final answer to a tool follow-up can also be retried in either format.
+        (true, Some(Finish::Stop)) if followup => FenceFilter::whole(&text),
         (true, Some(Finish::Stop)) => openai::json_answer(&text),
         _ => text,
     };
