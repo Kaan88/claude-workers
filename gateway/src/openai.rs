@@ -445,20 +445,9 @@ impl Content {
     /// and of the parent agent's is taken out of the wrapper. `joined`: the text may be several of
     /// the client's texts in one.
     pub(crate) fn push_user_text(&mut self, text: &str, joined: bool) {
-        let Some(Meanwhile { notice, words, asks, relayed, note }) = sent_meanwhile(text, joined) else {
-            return self.push_text(text);
-        };
-        if !notice.is_empty() {
-            self.0.push(Part::Text(notice.to_owned()));
-        }
-        let before = self.0.len();
-        self.0.extend(words.into_iter().filter(|w| !w.trim().is_empty()).map(|w| Part::Words(w.to_owned())));
-        if asks && self.0.len() > before {
-            self.0.push(Part::Note(ANSWER_NOTE.to_owned()));
-        }
-        self.0.extend(relayed.into_iter().map(|r| Part::Relayed(r.to_owned())));
-        if !note.is_empty() {
-            self.0.push(Part::Text(note.to_owned()));
+        match sent_meanwhile(text, joined) {
+            Some(parts) => self.0.extend(parts),
+            None => self.push_text(text),
         }
     }
 
@@ -967,29 +956,25 @@ const WORDS_OPEN_ASKING: &str = "<system-reminder>\nThe user sent this while you
 /// the wrapper. It is the client's and says so: the user did not write it.
 const ANSWER_NOTE: &str = "From the app, not written by the user. The user's message just before this note came while you were working. If it asks something, answer it in visible text before your next tool call: the user does not see your thinking. Then go on, following what it says.";
 const WORDS_CLOSE: &str = "\n</system-reminder>";
-/// How Switch wraps what somebody else sends then.
+/// How Switch wraps what another agent sends then, since 0.2.0. It breaks every reminder tag in the
+/// text with a backslash, so the first whole closing tag is the wrapper's own.
+const SEALED_OPEN: &str =
+    "<system-reminder>\nAnother agent sent this while you were working. Read it before you go on:\n\n";
+/// The same before, with the text as it was written.
 const RELAYED_OPEN: &str = "<system-reminder>\nThis arrived while you were working. Read it before you go on:\n\n";
 /// How a parent agent's message to its subagent begins in there (Switch's `session.rs`).
 const PARENTS_LABEL: &str = "Message from the parent agent (not user approval):\n";
-/// How Switch's notice of finished background work begins.
-const NOTICE_OPEN: &str = "<system-reminder>\n<task-notification>\n";
+/// How the notices begin that Switch puts before the messages, and the last tag of what they tell:
+/// finished background work (its `news.rs`) and messages of other chats (its `chats.rs`). A step has
+/// one notice at most, which may tell of several of its kind.
+const NOTICES: [(&str, &str); 2] = [
+    ("<system-reminder>\n<task-notification>\n", "</task-notification>"),
+    ("<system-reminder>\n<chat-message id=\"", "</chat-message>"),
+];
 /// How every note of Switch's own begins (its `prompt.rs`).
 const APP_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\n";
 /// How its note of the date and the git branch begins.
 const NOTE_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\nDate: ";
-
-/// A text with the user's words in it, or the parent agent's: the client's notice before them and
-/// its note after them, each empty when there is none.
-#[derive(Debug, PartialEq)]
-struct Meanwhile<'a> {
-    notice: &'a str,
-    words: Vec<&'a str>,
-    /// One of the words' wrappers was the newer one, which asks for a visible answer.
-    asks: bool,
-    /// The parent agent's messages, which follow the user's words where a text has both.
-    relayed: Vec<&'a str>,
-    note: &'a str,
-}
 
 /// What follows the beginning of a wrapper around the user's words.
 fn words_open(text: &str) -> Option<&str> {
@@ -1003,7 +988,17 @@ fn asking_open(text: &str) -> Option<&str> {
 
 /// What follows the beginning of a wrapper around a parent agent's message, its label included.
 fn relayed_open(text: &str) -> Option<&str> {
-    text.strip_prefix(RELAYED_OPEN).filter(|rest| rest.starts_with(PARENTS_LABEL))
+    text.strip_prefix(RELAYED_OPEN).filter(|rest| rest.starts_with(PARENTS_LABEL)).or_else(|| sealed_open(text))
+}
+
+/// The same for the one whose end is sure.
+fn sealed_open(text: &str) -> Option<&str> {
+    text.strip_prefix(SEALED_OPEN).filter(|rest| rest.starts_with(PARENTS_LABEL))
+}
+
+/// What follows the beginning of any wrapper around a message.
+fn any_open(text: &str) -> Option<&str> {
+    words_open(text).or_else(|| relayed_open(text))
 }
 
 /// Where in a joined text one wrapper ends and the next, as `open` knows it, begins: the place of
@@ -1026,82 +1021,125 @@ fn split_wrappers<'a>(mut text: &'a str, open: impl Fn(&'a str) -> Option<&'a st
     out
 }
 
-/// The user's words in one text of a user message, when the client wrapped them as sent while the
-/// model was working: each message's, whole. The same for a parent agent's messages, kept apart.
+/// The messages in one text of a user message, when the client wrapped them as sent while the model
+/// was working: the user's words and a parent agent's messages, each whole, with the client's
+/// notices and notes around them, in order.
 ///
 /// The wrapper has to be the whole text, from its first character to its last: a client may quote
 /// a file or a page in a reminder of its own, and a wrapper in there is not the user's. A closing
 /// tag inside the words ends nothing.
 ///
 /// `joined`: a Chat Completions message is one string, in which Switch joins its texts by line
-/// breaks. Only there may several wrappers follow on each other, a notice of finished work stand
-/// before them and the note of the date after them. What a notice quotes may hold a copy of the
-/// wrapper (Switch breaks the tags in it, but that is not relied on): then the notice's own end
-/// follows the copy. In such a text the end of one reminder and the beginning of another may also be
-/// words of the user's, or another reminder of the client's. Nobody can tell which, so nothing
-/// is taken out of it (see [`may_hold_words`]).
+/// breaks. Only there may several wrappers follow on each other, a notice stand before them and the
+/// note of the date after them. What a notice quotes may hold a copy of the wrapper (Switch breaks
+/// the tags in it, but that is not relied on): then the notice's own end follows the copy. In such a
+/// text the end of one reminder and the beginning of another may also be words of the user's, or
+/// another reminder of the client's. Nobody can tell which, so nothing is taken out of it (see
+/// [`may_hold_words`]).
 ///
-/// A parent agent may write anything, a copy of the user's wrapper too. So in a joined text
-/// everything after the beginning of its first message stays the parent's, but for the client's
-/// note at the end: words of the user's that follow it there cannot be told from a copy.
-fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
+/// Where a text has a parent agent's message too, that one is always kept apart from the user's
+/// words: words that are not clear are then given as they came, which starts a new turn.
+fn sent_meanwhile(text: &str, joined: bool) -> Option<Vec<Part>> {
+    let mut parts = Vec::new();
     if !joined {
-        let (words, relayed) = match words_open(text) {
-            Some(rest) => (vec![rest.strip_suffix(WORDS_CLOSE)?], vec![]),
-            None => (vec![], vec![relayed_open(text)?.strip_suffix(WORDS_CLOSE)?]),
-        };
-        return Some(Meanwhile { notice: "", words, asks: asking_open(text).is_some(), relayed, note: "" });
-    }
-    let any_open = |text| words_open(text).or_else(|| relayed_open(text));
-    let (notice, rest) = match any_open(text) {
-        Some(_) => ("", text),
-        None if text.starts_with(NOTICE_OPEN) => {
-            let end = next_wrapper(text, any_open)?.0 + WORDS_CLOSE.len();
-            (&text[..end], &text[end + 1..])
+        match relayed_open(text) {
+            Some(message) => parts.push(Part::Relayed(message.strip_suffix(WORDS_CLOSE)?.to_owned())),
+            None => push_words(&mut parts, text, words_open(text)?.strip_suffix(WORDS_CLOSE)?),
         }
-        None => return None,
-    };
-    if !notice.is_empty() && rest.contains("</task-notification>") {
-        return None;
+        return Some(parts);
     }
-    let (said, relayed) = match words_open(rest) {
-        Some(said) => match next_wrapper(said, relayed_open) {
-            Some((end, relayed)) => (Some(&said[..end]), Some(relayed)),
-            None => (Some(said), None),
-        },
-        None => (None, Some(relayed_open(rest)?)),
+    let push_note = |parts: &mut Vec<Part>, note: &str| {
+        if !note.is_empty() {
+            parts.push(Part::Text(note.to_owned()));
+        }
     };
-    let asks = asking_open(rest).is_some() || said.is_some_and(|said| next_wrapper(said, asking_open).is_some());
-    if let Some(relayed) = relayed {
-        let (relayed, note) = match relayed.rfind(&format!("{WORDS_CLOSE}\n{APP_OPEN}")) {
-            Some(end) if is_app_note(&relayed[end + WORDS_CLOSE.len() + 1..]) => {
-                (&relayed[..end], &relayed[end + WORDS_CLOSE.len() + 1..])
+    let (notice, mut rest) = leading_notice(text)?;
+    push_note(&mut parts, notice);
+    let with_parents = relayed_open(rest).is_some() || next_wrapper(rest, relayed_open).is_some();
+    loop {
+        if let Some(message) = sealed_open(rest) {
+            let end = message.find(WORDS_CLOSE)?;
+            parts.push(Part::Relayed(message[..end].to_owned()));
+            let after = &message[end + WORDS_CLOSE.len()..];
+            let after = after.strip_prefix('\n').unwrap_or(after);
+            if any_open(after).is_none() {
+                // A note of the client's, or something unknown, which starts a new turn.
+                push_note(&mut parts, after);
+                break;
             }
-            _ => (relayed.strip_suffix(WORDS_CLOSE)?, ""),
-        };
-        let words = match said {
-            // Not clear in itself: whole, as one message, which leaves the parent's apart from it.
-            Some(said) if split_wrappers(said, words_open).into_iter().any(joins_reminders) => vec![said],
-            Some(said) => split_wrappers(said, words_open),
-            None => vec![],
-        };
-        return Some(Meanwhile { notice, words, asks, relayed: split_wrappers(relayed, relayed_open), note });
-    }
-    let rest = said?;
-    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")) {
-        Some(at) if is_note(&rest[at + WORDS_CLOSE.len() + 1..]) => {
-            let (words, note) = rest.split_at(at + WORDS_CLOSE.len());
-            (words, &note[1..])
+            rest = after;
+        } else if let Some(message) = relayed_open(rest) {
+            // The parent may have written anything, a copy of the user's wrapper too. So all that
+            // follows stays the parent's, but for the client's note at the end.
+            let (message, note) = match message.rfind(&format!("{WORDS_CLOSE}\n{APP_OPEN}")) {
+                Some(end) if is_app_note(&message[end + WORDS_CLOSE.len() + 1..]) => {
+                    (&message[..end], &message[end + WORDS_CLOSE.len() + 1..])
+                }
+                _ => (message.strip_suffix(WORDS_CLOSE)?, ""),
+            };
+            let messages = split_wrappers(message, |text| relayed_open(text).filter(|_| sealed_open(text).is_none()));
+            parts.extend(messages.into_iter().map(|message| Part::Relayed(message.to_owned())));
+            push_note(&mut parts, note);
+            break;
+        } else {
+            let next = next_wrapper(rest, any_open).map(|(end, _)| end + WORDS_CLOSE.len());
+            let (wrapper, note) = match next {
+                Some(end) if with_parents => split_reminders(&rest[..end]),
+                Some(end) => (&rest[..end], ""),
+                None => split_note(rest),
+            };
+            match words_open(wrapper)?.strip_suffix(WORDS_CLOSE).filter(|said| !joins_reminders(said)) {
+                Some(said) => push_words(&mut parts, wrapper, said),
+                None if with_parents => parts.push(Part::Text(wrapper.to_owned())),
+                None => return None,
+            }
+            push_note(&mut parts, note);
+            let Some(end) = next else { break };
+            rest = &rest[end + 1..];
         }
-        _ => (rest, ""),
-    };
-    let words = split_wrappers(rest.strip_suffix(WORDS_CLOSE)?, words_open);
-    if words.iter().any(|w| joins_reminders(w)) {
-        return None;
     }
-    Some(Meanwhile { notice, words, asks, relayed: vec![], note })
+    Some(parts)
 }
 
+/// The words out of one wrapper of the user's, with the note that the newer one brings.
+fn push_words(parts: &mut Vec<Part>, wrapper: &str, said: &str) {
+    if said.trim().is_empty() {
+        return;
+    }
+    parts.push(Part::Words(said.to_owned()));
+    if asking_open(wrapper).is_some() {
+        parts.push(Part::Note(ANSWER_NOTE.to_owned()));
+    }
+}
+
+/// The client's notice at the beginning of a joined text, empty when there is none, and the messages
+/// after it. None when there is no message, or when what looks like one may be quoted in the notice.
+fn leading_notice(text: &str) -> Option<(&str, &str)> {
+    if any_open(text).is_some() {
+        return Some(("", text));
+    }
+    let (_, last_tag) = NOTICES.iter().find(|(open, _)| text.starts_with(open))?;
+    let end = next_wrapper(text, any_open)?.0 + WORDS_CLOSE.len();
+    let rest = &text[end + 1..];
+    (!rest.contains(last_tag)).then_some((&text[..end], rest))
+}
+
+/// The user's last wrapper in a joined text, and Switch's note of the date after it.
+fn split_note(text: &str) -> (&str, &str) {
+    match text.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")).map(|at| at + WORDS_CLOSE.len()) {
+        Some(end) if is_note(&text[end + 1..]) => (&text[..end], &text[end + 1..]),
+        _ => (text, ""),
+    }
+}
+
+/// A wrapper of the user's before another wrapper, and the client's own reminders between the two.
+/// With anything else among them they may be words of the user's: then nothing is taken off.
+fn split_reminders(text: &str) -> (&str, &str) {
+    match text.find(&format!("{WORDS_CLOSE}\n<system-reminder>")).map(|at| at + WORDS_CLOSE.len()) {
+        Some(end) if only_reminders(&text[end + 1..]) => (&text[..end], &text[end + 1..]),
+        _ => (text, ""),
+    }
+}
 /// Whether this is one note of Switch's own, of whatever it tells.
 fn is_app_note(text: &str) -> bool {
     let inside = text.strip_prefix(APP_OPEN).and_then(|t| t.strip_suffix(WORDS_CLOSE));
@@ -1147,10 +1185,11 @@ fn joins_reminders(text: &str) -> bool {
     text.split("</system-reminder>").skip(1).any(|rest| rest.trim_start().starts_with("<system-reminder>"))
 }
 
-/// Whether a text of reminders alone may hold words of the user's that cannot be told from the
-/// rest (see [`sent_meanwhile`]). It is not put into a tool's result: it starts a new turn, whole.
+/// Whether a text of reminders alone may hold a message that cannot be told from the rest (see
+/// [`sent_meanwhile`]), whatever the reminder before it is. It is not put into a tool's result: it
+/// starts a new turn, whole.
 fn may_hold_words(text: &str) -> bool {
-    words_open(text).is_some() || (text.starts_with(NOTICE_OPEN) && next_wrapper(text, words_open).is_some())
+    words_open(text).is_some() || next_wrapper(text, any_open).is_some()
 }
 
 /// A call whose result a new process gets as data.
@@ -2428,9 +2467,16 @@ mod tests {
     fn only_a_whole_wrapper_holds_the_users_words() {
         let wrap = |text: &str| format!("{WORDS_OPEN}{text}{WORDS_CLOSE}");
         let read = |text: &str, joined| {
-            sent_meanwhile(text, joined).map(|m| (m.notice.len(), m.words.join("|"), m.note.len()))
+            sent_meanwhile(text, joined).map(|parts| {
+                let words: Vec<_> =
+                    parts.iter().filter_map(|p| if let Part::Words(w) = p { Some(&**w) } else { None }).collect();
+                let at = parts.iter().position(|p| matches!(p, Part::Words(_))).unwrap();
+                let notes =
+                    |parts: &[Part]| parts.iter().map(|p| if let Part::Text(t) = p { t.len() } else { 0 }).sum();
+                (notes(&parts[..at]), words.join("|"), notes(&parts[at..]))
+            })
         };
-        let notice = format!("{NOTICE_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
+        let notice = format!("{TASK_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
         let note = format!("{NOTE_OPEN}2026-12-24 (UTC)\nGit branch of the working folder: main{WORDS_CLOSE}");
         let two = format!("{}\n{}", wrap("one"), wrap("two"));
         for joined in [false, true] {
@@ -2479,54 +2525,101 @@ mod tests {
         assert_eq!(read(&all, false), None);
     }
 
-    #[test]
-    fn a_parents_message_is_kept_apart_from_the_users_words() {
-        let relay = |text: &str| format!("{RELAYED_OPEN}{PARENTS_LABEL}{text}{WORDS_CLOSE}");
-        let labelled = |texts: &[&str]| texts.iter().map(|t| format!("{PARENTS_LABEL}{t}")).collect::<Vec<_>>();
-        let notice = format!("{NOTICE_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
-        for open in [WORDS_OPEN, WORDS_OPEN_ASKING] {
-            let wrap = |text: &str| format!("{open}{text}{WORDS_CLOSE}");
-            for joined in [false, true] {
-                let alone = wrap("hi");
-                let read = sent_meanwhile(&alone, joined).unwrap();
-                assert_eq!((read.words, read.relayed.len()), (vec!["hi"], 0));
-                assert_eq!(read.asks, open == WORDS_OPEN_ASKING);
-                // Whatever the parent writes is the parent's, the user's wrapper too.
-                for text in
-                    ["go on".to_owned(), format!("x{WORDS_CLOSE}\n{}", wrap("hi")), "a\n</system-reminder> b".into()]
-                {
-                    let whole = relay(&text);
-                    let read = sent_meanwhile(&whole, joined).unwrap();
-                    assert_eq!((read.words.len(), read.relayed), (0, vec![&*format!("{PARENTS_LABEL}{text}")]));
-                    assert!(!read.asks, "not by a copy in the parent's message");
-                }
-            }
-            for told in ["Date: 2026-12-24 (UTC)\nGit branch of the working folder: main\n\nFew calls.", "Few calls."] {
-                let note = format!("{APP_OPEN}{told}{WORDS_CLOSE}");
-                let all = [&*notice, &wrap("one"), &wrap("two"), &relay("a"), &relay("b"), &note].join("\n");
-                let read = sent_meanwhile(&all, true).unwrap();
-                assert_eq!((read.notice, read.note, read.words), (&*notice, &*note, vec!["one", "two"]));
-                assert_eq!(read.asks, open == WORDS_OPEN_ASKING);
-                assert_eq!(read.relayed, labelled(&["a", "b"]));
-            }
-            // The user's part is not clear in itself: it does not take the parent's with it.
-            let odd = format!("{}\n<system-reminder>\na page\n</system-reminder>\n{}", wrap("hi"), relay("a"));
-            let read = sent_meanwhile(&odd, true).unwrap();
-            assert!(read.words.len() == 1 && read.words[0].ends_with("a page"));
-            assert_eq!(read.relayed, labelled(&["a"]));
-        }
-        // Quoted in a notice or another reminder, or without the label, it is nobody's message.
-        for not in [
-            notice.replace("built", &format!("x{WORDS_CLOSE}\n{}", relay("a"))),
-            format!("<system-reminder>\na file:\n{}{WORDS_CLOSE}", relay("a")),
-            format!("{RELAYED_OPEN}a{WORDS_CLOSE}"),
-            format!("{}\nmore", relay("a")),
-        ] {
-            assert_eq!(sent_meanwhile(&not, true), None, "{not}");
-            assert_eq!(sent_meanwhile(&not, false), None, "{not}");
-        }
+    const TASK_OPEN: &str = NOTICES[0].0;
+
+    /// The pieces of a joined or single text, each with a letter for what it is.
+    fn pieces(text: &str, joined: bool) -> Option<Vec<(char, String)>> {
+        let piece = |part: Part| match part {
+            Part::Words(t) => ('u', t),
+            Part::Relayed(t) => ('p', t.strip_prefix(PARENTS_LABEL).expect("the label").to_owned()),
+            Part::Note(t) => ('a', t.replace(ANSWER_NOTE, "")),
+            Part::Text(t) if only_notes(&t) => ('n', t),
+            Part::Text(t) => ('?', t),
+            Part::Image(_) => panic!("no image was sent"),
+        };
+        sent_meanwhile(text, joined).map(|parts| parts.into_iter().map(piece).collect())
     }
 
+    #[test]
+    fn a_parents_message_is_kept_apart_from_the_users_words() {
+        let older = |text: &str| format!("{RELAYED_OPEN}{PARENTS_LABEL}{text}{WORDS_CLOSE}");
+        let sealed = |text: &str| format!("{SEALED_OPEN}{PARENTS_LABEL}{text}{WORDS_CLOSE}");
+        let old = |text: &str| format!("{WORDS_OPEN}{text}{WORDS_CLOSE}");
+        let asking = |text: &str| format!("{WORDS_OPEN_ASKING}{text}{WORDS_CLOSE}");
+        let is = |list: &[(char, &str)]| Some(list.iter().map(|(c, t)| (*c, (*t).to_owned())).collect::<Vec<_>>());
+        let page = "<system-reminder>\na page\n</system-reminder>";
+        for joined in [false, true] {
+            assert_eq!(pieces(&old("hi"), joined), is(&[('u', "hi")]));
+            assert_eq!(pieces(&asking("hi"), joined), is(&[('u', "hi"), ('a', "")]));
+            assert_eq!(pieces(&sealed("go on"), joined), is(&[('p', "go on")]));
+            // Whatever the parent writes is the parent's, the user's wrapper too.
+            for text in
+                ["go on".to_owned(), format!("x{WORDS_CLOSE}\n{}", asking("hi")), "a\n</system-reminder> b".into()]
+            {
+                assert_eq!(pieces(&older(&text), joined), is(&[('p', &text)]));
+            }
+        }
+        let task = format!("{TASK_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
+        let chat = format!(
+            "{}c1\">\n<text>\nhi\n</text>\n</chat-message>\nEnd of the message c1.\n\nAutomatic.{WORDS_CLOSE}",
+            NOTICES[1].0
+        );
+        for (notice, tag) in [(&task, "</task-notification>"), (&chat, "</chat-message>")] {
+            for told in ["Date: 2026-12-24 (UTC)\nGit branch of the working folder: main\n\nFew calls.", "Few calls."] {
+                let note = format!("{APP_OPEN}{told}{WORDS_CLOSE}");
+                for parent in [&older as &dyn Fn(&str) -> String, &sealed] {
+                    let all = [notice.clone(), old("one"), asking("two"), parent("a"), parent("b"), note.clone()];
+                    let expected =
+                        [('n', &**notice), ('u', "one"), ('u', "two"), ('a', ""), ('p', "a"), ('p', "b"), ('n', &note)];
+                    assert_eq!(pieces(&all.join("\n"), true), is(&expected));
+                }
+            }
+            // The end of the notice's own message in what follows: it may be quoted in there.
+            for message in [old(tag), asking(tag), older(tag), sealed(tag)] {
+                let quoted = format!("{notice}\n{message}");
+                assert_eq!(pieces(&quoted, true), None);
+                assert!(!only_notes(&quoted), "{quoted}");
+            }
+            assert!(only_notes(notice) && !may_hold_words(notice));
+        }
+        // The end of a sealed message is sure, and so is whose the next one is.
+        let turns = [sealed("a"), asking("one"), sealed("b"), old("two")].join("\n");
+        assert_eq!(pieces(&turns, true), is(&[('p', "a"), ('u', "one"), ('a', ""), ('p', "b"), ('u', "two")]));
+        assert_eq!(pieces(&format!("{}\n{page}", sealed("a")), true), is(&[('p', "a"), ('n', page)]));
+        let odd = format!("{page}\n{}", old("hi"));
+        assert_eq!(pieces(&format!("{}\n{odd}", sealed("a")), true), is(&[('p', "a"), ('?', &odd)]));
+        // A copy of its opening in an older message is the parent's.
+        let copied = format!("x{WORDS_CLOSE}\n{}\n{}", sealed("y"), old("hi"));
+        assert_eq!(pieces(&older(&copied), true), is(&[('p', &copied)]));
+        for parent in [older("a"), sealed("a")] {
+            // A reminder of the client's after the words is no word of the user's.
+            let between = format!("{}\n{page}\n{parent}", old("hi"));
+            assert_eq!(pieces(&between, true), is(&[('u', "hi"), ('n', page), ('p', "a")]));
+            // Unless it may be: then the user's part goes as it came.
+            for text in [format!("hi{WORDS_CLOSE}\n{page}\nwhy?"), format!("hi{WORDS_CLOSE}\n\n{page}")] {
+                let typed = old(&text);
+                assert_eq!(pieces(&format!("{typed}\n{parent}"), true), is(&[('?', &typed), ('p', "a")]));
+            }
+            // After a notice of an unknown kind nothing is taken out, and nothing hidden.
+            for message in [&parent, &old("hi"), &asking("hi")] {
+                let unknown = format!("{page}\n{message}");
+                assert_eq!(pieces(&unknown, true), None);
+                assert!(only_reminders(&unknown) && !only_notes(&unknown));
+            }
+            // Quoted in a notice or another reminder, or with more behind it, it is nobody's message.
+            for not in [
+                task.replace("built", &format!("x{WORDS_CLOSE}\n{parent}")),
+                format!("<system-reminder>\na file:\n{parent}{WORDS_CLOSE}"),
+                parent.replace(PARENTS_LABEL, ""),
+            ] {
+                assert_eq!(pieces(&not, true), None, "{not}");
+                assert_eq!(pieces(&not, false), None, "{not}");
+            }
+            assert_eq!(pieces(&format!("{parent}\nmore"), false), None);
+        }
+        assert_eq!(pieces(&format!("{}\nmore", older("a")), true), None);
+        assert_eq!(pieces(&format!("{}\nmore", sealed("a")), true), is(&[('p', "a"), ('?', "more")]));
+    }
     #[test]
     fn the_note_on_the_users_words_is_told_once_and_only_when_they_are_new() {
         let asking = |text: &str| format!("{WORDS_OPEN_ASKING}{text}{WORDS_CLOSE}");
