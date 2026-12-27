@@ -35,7 +35,7 @@ Claude sees them as `mcp__workers__run`, `mcp__workers__result`, `mcp__workers__
 | Tool | What it does |
 |---|---|
 | `run` | Starts a job on a worker and returns **at once** with a job id (`job_k3x_2`). Inputs: `prompt`, `label` (optional: a short name shown in the task list; it becomes the tail of the job id, `job_k3x_2-card-fixes`, and the job still answers to `job_k3x_2`), `worker` (one of the listed names; the default worker when left out), `directory`, `allow_edits`, `session`, `effort` (one of that worker's model's levels), `files`, `timeout_seconds`, `idle_seconds`, `tool_idle_seconds`. |
-| `result` | `{ job }` or `{ jobs: [...] }`, plus `wait_seconds?`. **One call waits** for the job, or for **any** of the jobs (50 seconds by default, see "Waiting"), then returns each finished reply (ending in `session: ses_…`) and one progress line per job still running (elapsed time, last output, last tool, the tool call in flight, files edited, why it is queued). When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations and lost jobs return at once. With `jobs`, each reply is returned once; call again only while it says jobs are still running. |
+| `result` | `{ job }` or `{ jobs: [...] }`, plus `wait_seconds?`. **One call waits** for the job, or for **any** of the jobs (50 seconds by default, see "Waiting"), then returns each finished reply (ending in `session: ses_…`) and one progress line per job still running (elapsed time, last output, last tool, the tool call in flight, files edited, why it is queued). When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations, lost jobs, and replies with a question or a marked blocker (see "Waiting") return at once. With `jobs`, each reply is returned once; call again only while it says jobs are still running. |
 | `message` | `{ job, text }`. Sends a follow-up user instruction to a running job if its transport supports it. The call reports transport confirmation. Read the agent's reply with `result`. `result` progress and `list` show pending and delivered message counts. |
 | `cancel` | `{ job }`. Stops a queued or running job from **any** session. For a lost job, the bridge can still stop the child process tree if its PID and recorded creation time match. A lost job with a reused PID or missing creation time stays marked lost. Cancellation can also interrupt an OpenCode session that the job left busy. The reply's `resume:` line reports whether the session is idle or still busy. Edits stay on disk and the session can be continued. |
 | `list` | No input. Shows workers, the wait limit, queued and running jobs from all sessions, pool holders, and OpenCode sessions left busy by ended jobs. Each active job shows its id, state, model, owner, timing, last tool and output, in-flight tool call, or queue position as applicable. Jobs whose bridge exited appear under **Lost jobs** and use no queue or pool places. |
@@ -247,9 +247,12 @@ with the whole conversation read again. `result` therefore waits as long as it s
   still pending, `result` pauses up to that window from the first undelivered routine completion (never past the caller's
   wait limit, and never extending the window on further routine completions) so nearby completions come back together in
   one wake-up. Nothing is held when no other awaited job is pending, on a single-job call, or with `wait_seconds: 0`.
-  Any non-routine recorded state (`failed`, `timeout`, `cancelled`, `lost`, or any non-done/non-ok state) returns at once
-  together with whatever routine reports were already gathered. The bridge decides strictly by recorded job state; it has
-  no recorded state for a worker asking a question or reporting a blocker in a `done` reply.
+  Failures, timeouts, cancellations, lost jobs, and successful replies with questions or blockers return at once with any
+  routine reports already gathered. If a worker needs a decision or cannot continue, begin that line with `Question:`,
+  `Blocked:`, or `Blocker:` so the bridge can recognize it even without a question mark. A list number before the marker,
+  `Status: blocked`, and `-`, `–`, `.` or `(` in place of the colon also count. A marker followed by "none", web
+  addresses, Markdown code, and the bridge's own footer do not. A wording the bridge misses only waits for the window; it
+  is never lost. The same rule applies to saved replies when the next chat takes over the wait.
 
 While it waits it sends a progress message every 20 seconds to a client that asked for progress. A call the client
 gave up on (the user interrupted it, its own limit ran out, or a handover happened while routine reports were held) is
