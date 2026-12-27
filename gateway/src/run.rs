@@ -234,35 +234,56 @@ pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longe
 /// A provider refusal, separate from the gateway's own concurrency limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Throttle {
-    Usage { resets_at: Option<u64> },
+    Usage { resets_at: Option<Duration> },
     Capacity,
 }
 
 impl Throttle {
-    fn usage(reset: Option<u64>, now: u64) -> Self {
+    fn usage(reset: Option<u64>, now: Duration) -> Self {
         // Providers report either Unix seconds or milliseconds. Allow even annual plan resets,
         // but never turn an old timestamp or nonsensical value into a retry hint.
-        const MAX_RESET_WAIT: u64 = 366 * 24 * 60 * 60;
-        let window = now.saturating_add(1)..=now.saturating_add(MAX_RESET_WAIT);
-        let resets_at = reset.and_then(|raw| [raw, raw / 1_000].into_iter().find(|at| window.contains(at)));
+        const MAX_RESET_WAIT: Duration = Duration::from_secs(366 * 24 * 60 * 60);
+        let resets_at = reset.and_then(|raw| {
+            [Duration::from_secs(raw), Duration::from_millis(raw)]
+                .into_iter()
+                .find(|at| *at > now && *at <= now.saturating_add(MAX_RESET_WAIT))
+        });
         Self::Usage { resets_at }
     }
 
     pub fn resets_at(self) -> Option<u64> {
         match self {
-            Self::Usage { resets_at } => resets_at,
+            Self::Usage { resets_at } => resets_at.map(|at| at.as_secs()),
             Self::Capacity => None,
         }
     }
 
     pub fn retry_after(self) -> u64 {
+        self.retry_after_at(crate::keys::unix_time())
+    }
+
+    fn retry_after_at(self, now: Duration) -> u64 {
         match self {
-            Self::Usage { resets_at } => {
-                resets_at.and_then(|at| at.checked_sub(crate::keys::now())).filter(|wait| *wait > 0).unwrap_or(300)
+            Self::Usage { resets_at: Some(at) } => {
+                let wait = at.saturating_sub(now);
+                wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
             }
+            Self::Usage { resets_at: None } => 300,
             Self::Capacity => 5,
         }
     }
+}
+
+#[test]
+fn review_reset_keeps_milliseconds_until_retry_after_is_written() {
+    let ms = Duration::from_millis;
+    let now = 1_800_000_000_200;
+    let throttle = Throttle::usage(Some(now + 300), ms(now));
+    assert_eq!(throttle.resets_at(), Some(now / 1_000));
+    assert_eq!(throttle.retry_after_at(ms(now)), 1);
+    assert_eq!(throttle.retry_after_at(ms(now + 301)), 0);
+    assert_eq!(Throttle::usage(Some(now - 1), ms(now)).retry_after_at(ms(now)), 300);
+    assert_eq!(Throttle::usage(Some(now + 1_001), ms(now)).retry_after_at(ms(now)), 2);
 }
 
 #[derive(Debug)]
@@ -285,7 +306,8 @@ impl RunError {
             Backend::Agy => "Antigravity login",
         };
         let message = match throttle {
-            Throttle::Usage { resets_at } => {
+            Throttle::Usage { .. } => {
+                let resets_at = throttle.resets_at();
                 let end = resets_at.map_or_else(
                     || "the reset time is unknown".to_owned(),
                     |at| format!("it resets at {}", log::utc(at)),
@@ -2865,7 +2887,7 @@ impl Actor {
                     let error = match why {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
                         Some(stream::Refused::UsageLimit(resets_at)) => {
-                            RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::now()))
+                            RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::unix_time()))
                         }
                         Some(stream::Refused::Capacity) => RunError::throttled(backend, Throttle::Capacity),
                         Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {
