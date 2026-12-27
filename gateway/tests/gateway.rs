@@ -1763,8 +1763,8 @@ fn thinking_script() -> Value {
 /// A Responses answer, whole or from its stream, whose items have to add up to the last event's.
 fn response_of(resp: &Resp, stream: bool) -> Value {
     assert_eq!(resp.status, 200, "{}", resp.body);
-    for secret in ["FAKE-SIGNATURE", "FAKE-ENCRYPTED", "encrypted_content", "signature"] {
-        assert!(!resp.body.contains(secret), "{secret}: {}", resp.body);
+    for hidden in ["FAKE-SIGNATURE", "FAKE-ENCRYPTED", "encrypted_content", "signature"] {
+        assert!(!resp.body.contains(hidden), "{hidden}: {}", resp.body);
     }
     if !stream {
         return resp.json();
