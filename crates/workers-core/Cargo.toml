@@ -6,6 +6,9 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# This crate is also tested on its own, even inside another workspace.
+[workspace]
+
 [features]
 # Desktop and bridge edit ordered config. The standalone Gateway needs only
 # process identity and relies on serde_json's default sorted serialization.
