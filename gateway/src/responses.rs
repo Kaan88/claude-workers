@@ -275,7 +275,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     };
     let summary = body
         .get("reasoning")
-        .and_then(|r| r.get("summary"))
+        .and_then(|r| r.get("summary").or_else(|| r.get("generate_summary")))
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "auto" | "concise" | "detailed"));
     let max_tokens = openai::max_tokens_of(body.get("max_output_tokens"))?;
@@ -757,6 +757,20 @@ mod tests {
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn review_deprecated_summary_alias_respects_modern_field() {
+        for (reasoning, expected) in [
+            (json!({"generate_summary":"concise"}), json!("concise")),
+            (json!({"generate_summary":"concise","summary":"detailed"}), json!("detailed")),
+            (json!({"generate_summary":"concise","summary":null}), Value::Null),
+        ] {
+            let (_, echo) = parse(json!({"model":"haiku","input":"Ask","reasoning":reasoning})).unwrap();
+            let mut w = Writer::new("resp_test".into(), "haiku".into(), 1, echo);
+            assert_eq!(w.object("in_progress", &[], None, None)["reasoning"]["summary"], expected);
+            assert_eq!(!w.thinking("Summary.").is_empty(), !expected.is_null());
+        }
+    }
 
     #[test]
     fn reads_a_string_input_and_instructions() {
