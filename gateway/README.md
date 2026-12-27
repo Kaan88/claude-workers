@@ -61,6 +61,28 @@ Clone Claude Workers as shown above. From that checkout, run `./gateway/packagin
 
 The Windows app’s setup uses a new managed checkout at `~/.local/share/model-gateway/claude-workers` and leaves the old checkout in place.
 
+### Binary rollback
+
+Before upgrading, copy the working binary to a backup that the installer will not overwrite:
+
+```sh
+cp -p ~/.local/bin/model-gateway ~/.local/bin/model-gateway.before-upgrade
+```
+
+If you need to roll back, stop the service, restore the saved binary to the path the unit runs,
+and start the service again. For the default install:
+
+```sh
+systemctl --user stop model-gateway
+cp -p ~/.local/bin/model-gateway.before-upgrade ~/.local/bin/model-gateway
+systemctl --user start model-gateway
+```
+
+Wait for open turns to finish before stopping if possible. An upgrade or rollback that replaces the
+running gateway ends live streams and parked tool turns and loses its kept-session resume state.
+Clients keep their own history and can resend it, including completed tool results. Binary rollback
+does not revert configuration, keys, or service-unit changes.
+
 ## Try it
 
 ```sh

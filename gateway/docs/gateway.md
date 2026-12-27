@@ -757,7 +757,12 @@ and subagents. A new message without the pending tool results ends the waiting
 run in that session and starts from the supplied history. The gateway cannot
 undo tools the client has already run. Include their results in the history
 when they matter. A session still starting or generating returns a retryable
-429 `session_busy` instead.
+429 `session_busy` instead. While a turn is live, the gateway also remembers its most
+recent 1,024 accepted tool-result follow-ups in that key, session, account and route
+scope. Retrying one with the same normalized history and run settings returns
+`session_busy` without replacing the run, even if the run is now waiting for a later
+round. This does not cache the lost response or prevent an edited history or the next
+user turn from starting normally.
 
 A session can change its model between Claude, Codex and Antigravity, also
 while a tool call waits. The gateway ends the session's waiting or idle run of
@@ -855,7 +860,8 @@ the next free number).
 - Of an answer in JSON (`response_format`) the client gets only the last step's text, at once, while
   there are long results to read: what the model says before a read would make it invalid. The
   model is also asked to write nothing there.
-- Notes the client sent with the result (`<system-reminder>` blocks) stand at its end. Up to 4,096
+- Notes the client sent with the results (`<system-reminder>` blocks), including between the
+  assistant tool call and the first result, stand at the end of the final result. Up to 4,096
   bytes of them go with the first part too; of longer ones it says in which part they begin.
 - Up to 50 parts (about 480 KB) the model is told to read them all, at once or in batches; of a
   longer result, the parts it needs. Whether it does is up to the model.
@@ -1259,18 +1265,20 @@ same way). A conversation of several turns begins with the gateway's own words a
     found. Defaulting to fallback metadata"; that is Codex's own, whatever the server. The
     Vercel AI SDK's Responses client was checked as well, through OpenCode 2.4.3 with
     `@ai-sdk/openai`: two tool rounds and the summary in one run.
-  - **Thinking**: each block of thinking whose text the CLI shows is a `reasoning` item of its own,
-    `"summary": [{"type": "summary_text", "text": "..."}]`, before the text or the call it belongs
-    to, in a whole answer and in a stream (`response.output_item.added`,
+  - **Thinking**: opt in with `reasoning.summary` set to `auto`, `concise` or `detailed`.
+    The response echoes the recognized value, or `null` if absent or unrecognized. The gateway
+    relays the visible summary the CLI provides, without changing its length. Each visible block
+    becomes a `reasoning` item with `"summary": [{"type": "summary_text", "text": "..."}]`, before
+    the text or the call it belongs to, in a whole answer and in a stream (`response.output_item.added`,
     `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` and `.done`,
-    `response.reasoning_summary_part.done`, `response.output_item.done`). It comes whether or not
-    `reasoning.summary` asks for it, never with a signature or `encrypted_content`; a block with no
-    text and one the service encrypted make no item. See "Where thinking is shown" below.
+    `response.reasoning_summary_part.done`, `response.output_item.done`). A block with no text or
+    encrypted by the service makes no item; signatures and `encrypted_content` are never sent.
+    See "Where thinking is shown" below.
   - It keeps no state: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the gateway keeps no stored responses,
     conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
-    `metadata`, `service_tier`, `temperature`, `top_p`, `reasoning.summary`, `prompt_cache_key`,
+    `metadata`, `service_tier`, `temperature`, `top_p`, `prompt_cache_key`,
     `prompt_cache_retention`, `safety_identifier`, `user`, `max_tool_calls`, `text.verbosity`,
     `stream_options` and Codex's `client_metadata` are accepted and not used, as are an item's
     `id` and `status`.
@@ -1335,7 +1343,8 @@ same way). A conversation of several turns begins with the gateway's own words a
 - **Session and tool refusals** include `error.code` on Chat Completions and
   Messages. Only the first case below sets `x-should-retry: true` and
   `retry-after: 1`. The others set `x-should-retry: false` and omit `retry-after`.
-  - 429 `session_busy`: the session is starting or still answering. Wait and retry.
+  - 429 `session_busy`: the session is starting, still answering, or has already accepted this
+    tool follow-up and the turn is still live.
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
   - 409 `tool_results_scope_mismatch`: a live result belongs to another account
     or session of the same key. Session runs also require the original route
@@ -1358,13 +1367,14 @@ same way). A conversation of several turns begins with the gateway's own words a
     Seen with CLI 2.1.333 and a conversation of 600000 tokens for a model that takes 200000.
   - **The login's plan is exhausted**: 429 with the affected login, `rate_limit_error` (on
     OpenAI routes, type `requests` and code `rate_limit_exceeded`) and `x-should-retry: false`.
-    When the CLI supplies a usable reset, `error.resets_at` is a Unix timestamp in seconds and
-    `Retry-After` is the full wait in seconds. Otherwise the message says the reset time is
-    unknown, `resets_at` is omitted, and `Retry-After: 300`.
+    Resets in Unix seconds or milliseconds are normalized to seconds in `error.resets_at`;
+    `Retry-After` is the wait in seconds. With no reset, a past reset, or a reset more than
+    366 days away, the message says it is unknown, `resets_at` is omitted, and `Retry-After: 300`.
   - **Temporary provider capacity shortage**: 429 with the affected login and
     `Retry-After: 5`, not a usage limit (OpenAI code `capacity_unavailable`).
-  - These 429s can also be sent for a streaming request before it starts emitting output or
-    heartbeats. After the HTTP headers are sent, the status cannot change: the terminal SSE
+  - These 429s can also be sent for a streaming request before it starts emitting visible output or
+    reaches the first heartbeat deadline. Hidden thinking does not start the stream.
+    After the HTTP headers are sent, the status cannot change: the terminal SSE
     error carries the same message and code (where the protocol has one), plus `retry_after`
     and `resets_at` when known. Other failures in streams are still delivered as SSE errors.
 - **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
@@ -1410,7 +1420,7 @@ same way). A conversation of several turns begins with the gateway's own words a
       with the CLI: after an update from an older CLI, restart the gateway to see thinking.
     - With a JSON answer format the JSON stays in one text item or block: a whole answer has all
       thinking before it, and a stream leaves out what was thought after the text began.
-    - Responses always shows it, as `reasoning` items.
+    - Responses shows it as `reasoning` items only with a supported `reasoning.summary` opt-in.
     - Messages shows it as `thinking` blocks and `thinking_delta` events, only to a client that
       asked for thinking (`thinking.type` `enabled` or `adaptive`, and not `"display":
       "omitted"`), since others often take an answer's first block for its text. The `signature`
@@ -1610,9 +1620,10 @@ the client note. What differs:
 
 - **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`.
   Explicit off requests `none` effort where the Codex catalog supports it. When Codex supplies a
-  public reasoning summary, the gateway returns it in Chat Completions, Responses, or Messages
-  with thinking enabled, even without a gateway session. It never reads the separate private
-  reasoning content. The legacy text-only completion formats have no reasoning field.
+  public reasoning summary, the gateway returns it in Chat Completions, in Responses with
+  `reasoning.summary` opted in, or in Messages with thinking shown, even without a gateway
+  session. It never reads the separate private reasoning content. The legacy text-only
+  completion formats have no reasoning field.
 
 - **The system prompt** goes into a private file of the run's directory and is named to Codex
   with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
