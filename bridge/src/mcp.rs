@@ -55,11 +55,21 @@ fn tool_tail(cfg: &Config) -> String {
     )
 }
 
+/// The `prompt` parameter's text. The markers matter only while routine reports are grouped.
+fn prompt_text(cfg: &Config) -> String {
+    let markers = if cfg.group_ms > 0 {
+        " Tell the worker to start a line of its reply with `Question:`, `Blocked:` or `Blocker:` when it needs an answer or cannot go on: such a report is not held back to be grouped with others."
+    } else {
+        ""
+    };
+    format!("Full, self-contained task description.{markers}")
+}
+
 fn common_props(cfg: &Config) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert(
         "prompt".into(),
-        json!({ "type": "string", "description": "Full, self-contained task description." }),
+        json!({ "type": "string", "description": prompt_text(cfg) }),
     );
     m.insert(
         "directory".into(),
@@ -184,7 +194,7 @@ pub fn build_open_tool(cfg: &mut Config) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": { "type": "string", "description": "Full, self-contained task description." },
+                "prompt": { "type": "string", "description": prompt_text(cfg) },
                 "directory": { "type": "string", "description": "Working directory for the agent (absolute path). Defaults to this server's cwd." },
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of files to attach to the prompt." },
                 "allow_edits": { "type": "boolean", "description": "Let the agent modify files (also auto-approves permission prompts). Default false: runs the read-only agent, which can still read files and run commands such as tests." },
@@ -213,7 +223,7 @@ pub fn build_run_tool(cfg: &mut Config) -> Value {
 pub fn result_tool(cfg: &Config) -> Value {
     let wait = js_num(cfg.wait_limit_secs());
     let grouping = if cfg.group_ms > 0 {
-        "When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations and lost jobs return at once. "
+        "When a job finishes normally while others in `jobs` are still running, it pauses briefly to return nearby completions together; failures, timeouts, cancellations, lost jobs, and replies that ask a question or have a line starting with `Question:`, `Blocked:` or `Blocker:` return at once. "
     } else {
         ""
     };
@@ -1145,10 +1155,201 @@ pub async fn handle_message(
     }
 }
 
-/// Routine successes (`done` with `ok: true`) may wait briefly for sibling completions.
-/// Any failure, timeout, cancellation, lost job, or other non-done/non-ok state is urgent.
+/// Routine successes may wait briefly for sibling completions. A transport can finish
+/// successfully even though the worker needs an answer or cannot finish the requested work.
 pub(crate) fn is_routine_success(s: &JobState) -> bool {
-    s.status == "done" && s.ok
+    s.status == "done" && s.ok && !needs_attention(&s.reply)
+}
+
+/// Stands in for removed inline code, so that the text around it does not run together.
+const CODE: char = '\u{fffc}';
+
+/// Whether a successful reply asks something or says the worker cannot go on. This only decides
+/// how soon a reply is returned: a wording missed here waits for the grouping window at most.
+/// Persisted replies also pass through here when a new bridge takes over the wait.
+fn needs_attention(reply: &str) -> bool {
+    let text = without_code(without_footer(reply));
+    let lines: Vec<&str> = text.lines().collect();
+    has_question(&text)
+        || lines
+            .iter()
+            .enumerate()
+            .any(|(i, line)| has_marker(line, &lines[i + 1..]))
+}
+
+/// The runners end a reply with their own session and stats lines; the last tool can hold a `?`.
+fn without_footer(reply: &str) -> &str {
+    match reply.rsplit_once("\n\n---\n") {
+        Some((body, footer))
+            if [
+                "session: ",
+                "stats: ",
+                "Refused commands: ",
+                "images generated (",
+            ]
+            .iter()
+            .any(|start| footer.starts_with(start)) =>
+        {
+            body
+        }
+        _ => reply,
+    }
+}
+
+/// Drops fenced blocks and inline code. A fence that is never closed is read as text.
+fn without_code(text: &str) -> String {
+    let fence = |line: &str| {
+        let line = line.trim_start_matches([' ', '\t', '>']);
+        let mark = line.chars().next().filter(|c| "`~".contains(*c))?;
+        let rest = line.trim_start_matches(mark);
+        let len = line.len() - rest.len();
+        (len >= 3 && !rest.contains('`')).then(|| (mark, len, rest.trim().is_empty()))
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let end = fence(lines[i]).and_then(|(mark, len, _)| {
+            lines[i + 1..].iter().position(|line| {
+                fence(line).is_some_and(|(m, l, bare)| m == mark && l >= len && bare)
+            })
+        });
+        if let Some(n) = end {
+            i += n + 2;
+            continue;
+        }
+        push_without_inline_code(lines[i], &mut out);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+fn push_without_inline_code(line: &str, out: &mut String) {
+    let ticks = |s: &str| s.len() - s.trim_start_matches('`').len();
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let n = ticks(&rest[start..]);
+        let (before, after) = (&rest[..start], &rest[start + n..]);
+        out.push_str(before);
+        // Code ends at the next run of as many backticks.
+        let mut at = 0;
+        let mut end = None;
+        while let Some(next) = after[at..].find('`') {
+            let len = ticks(&after[at + next..]);
+            at += next + len;
+            if len == n {
+                end = Some(at);
+                break;
+            }
+        }
+        match end {
+            Some(end) => {
+                out.push(CODE);
+                rest = &after[end..];
+            }
+            None => {
+                out.push_str(&rest[start..start + n]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+}
+
+/// A `?` that goes straight on, as in a web address (`/a?b=1`), asks nothing.
+fn has_question(text: &str) -> bool {
+    text.char_indices().any(|(i, c)| match c {
+        '？' | '؟' => true,
+        '?' => !text[i + 1..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_alphanumeric() || "=&%/#".contains(next)),
+        _ => false,
+    })
+}
+
+/// Whether `line` starts with a marker such as `Blocked:`, and not one that says "none".
+fn has_marker(line: &str, following: &[&str]) -> bool {
+    let emphasis = |c: char| c.is_whitespace() || "*_`".contains(c);
+    let line = without_list_mark(line).to_lowercase();
+    if [
+        "blocked on ",
+        "blocked by ",
+        "i'm blocked",
+        "i’m blocked",
+        "i am blocked",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
+        return true;
+    }
+    let line = match line.strip_prefix("status") {
+        Some(rest) => rest.trim_start_matches(|c: char| emphasis(c) || ":：-–—".contains(c)),
+        None => &line,
+    };
+    [
+        "question",
+        "questions",
+        "blocked",
+        "blocker",
+        "blockers",
+        "needs input",
+        "needs approval",
+        "action required",
+    ]
+    .iter()
+    .filter_map(|label| line.strip_prefix(label))
+    .any(|rest| {
+        let tail = rest.trim_start_matches(emphasis);
+        let Some(separator) = tail.chars().next() else {
+            // A heading: what it says is on the next line with text.
+            return !following
+                .iter()
+                .map(|line| without_list_mark(line))
+                .find(|line| !line.is_empty())
+                .is_some_and(says_none);
+        };
+        let said = &tail[separator.len_utf8()..];
+        let separates = match separator {
+            ':' | '：' | '–' | '—' => true,
+            // Not `question-parser` or `blocked.rs`.
+            '-' | '.' | '(' => tail.len() < rest.len() || !said.starts_with(char::is_alphanumeric),
+            _ => false,
+        };
+        separates && !says_none(said)
+    })
+}
+
+/// The line without its heading, quote, bullet or list number and without leading emphasis.
+fn without_list_mark(line: &str) -> &str {
+    let mark = |c: char| c.is_whitespace() || "#*>-_`+".contains(c);
+    let line = line.trim_start_matches(mark);
+    let text = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    match text.strip_prefix(['.', ')']) {
+        Some(rest) if text.len() < line.len() && rest.starts_with(char::is_whitespace) => {
+            rest.trim_start_matches(mark)
+        }
+        _ => line,
+    }
+}
+
+/// "none", "None.", "no blockers (all done)", but not "none of the tests can run".
+fn says_none(said: &str) -> bool {
+    let first = said.split(['.', ';', '!', '(']).next().unwrap_or("");
+    let first = first.trim_matches(|c: char| c.is_whitespace() || "*_`)".contains(c));
+    [
+        "none",
+        "nothing",
+        "n/a",
+        "no blocker",
+        "no blockers",
+        "no question",
+        "no questions",
+    ]
+    .iter()
+    .any(|none| first.eq_ignore_ascii_case(none))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3031,6 +3232,192 @@ mod tests {
             "{text_b2}"
         );
         assert!(text_b2.contains("1 still running."), "{text_b2}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_delivers_questions_and_blockers_immediately_during_handover() {
+        for urgent in [
+            "Which database should I use?",
+            "## Blocked\nThe build needs a license.",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let start = tokio::time::Instant::now();
+            let first = test_server(dir.path(), start, 1_700_000_000_000, 5_000);
+            let next = test_server(dir.path(), start, 1_700_000_000_000, 5_000);
+            let args = json!({ "jobs": ["job_t_1", "job_t_2", "job_t_3"] });
+            {
+                let mut st = first.lock().await;
+                for id in ["job_t_1", "job_t_2", "job_t_3"] {
+                    insert_pending_job(&mut st, id, "running");
+                }
+                // A third job is genuinely still running on a surviving owner.
+                // Otherwise the next bridge detects a lost job and wakes even without urgency.
+                let mut pending = make_job_state(&st, "job_t_3", "running");
+                pending.instance = None;
+                st.store.save_state(&pending);
+            }
+            let (first_call, mut before) = spawn_result_call(first.clone(), 1, args.clone());
+            settle().await;
+            tokio::time::advance(Duration::from_millis(1_000)).await;
+            {
+                let mut st = first.lock().await;
+                finish_job(
+                    &mut st,
+                    "job_t_1",
+                    "done",
+                    "Completed the work. No blockers.".into(),
+                    true,
+                );
+            }
+            settle().await;
+            assert!(before.try_recv().is_err(), "routine report is held");
+
+            // The original caller leaves while the routine report is held. Save the urgent
+            // report with a successful transport status while no client waits for it.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            {
+                let mut st = first.lock().await;
+                st.cancelled_calls.insert(id_key(&json!(1)));
+                finish_job(&mut st, "job_t_2", "done", urgent.into(), true);
+            }
+            first_call.await.unwrap();
+            assert!(
+                before.try_recv().is_err(),
+                "handover must not consume either report"
+            );
+
+            let (next_call, mut after) = spawn_result_call(next, 2, args);
+            settle().await;
+            let (text, _) = parse_reply(
+                &after
+                    .try_recv()
+                    .expect("urgent reply must not wait during handover"),
+            );
+            next_call.await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(1_500));
+            assert!(text.contains("Completed the work. No blockers."), "{text}");
+            assert!(text.contains(urgent), "{text}");
+            assert!(text.contains("1 still running."), "{text}");
+        }
+    }
+
+    #[test]
+    fn report_attention_recognizes_labels_without_making_every_outcome_urgent() {
+        // What the runners add below every reply, here with a last tool that holds a `?`.
+        const FOOTER: &str = "\n\n---\nsession: 0a1b (pass as `session` to continue this conversation) · 10 tok · reasoning 2 tok\nstats: 3 tool calls · total 5s · peak idle 1s · last tool Bash \"ls a?.rs\"\nmessages: 1 delivered, 0 pending";
+        for reply in [
+            "**Question:** Choose one.",
+            "- **BLOCKER**: Need a key.",
+            "I am blocked on a decision.",
+            "Blocked: need a key",
+            "Blocker: need a key",
+            "Question: pick one",
+            "Blocked - need a key",
+            "Blocked – need a key",
+            "Blocked — need a key",
+            "Blocked. I need a key.",
+            "**Blocked.** I need a key.",
+            "1. Blocker: need a key",
+            "2) Question: pick one",
+            "1. **Blocked:** need a key",
+            "Status: blocked",
+            "**Status:** Blocked (license)",
+            "> [!WARNING]\n> Blocked (license)",
+            "## Blocked\nThe build needs a license.",
+            "## Blocked",
+            "Blocked: `LICENSE_KEY`",
+            "Blocker: none of the tests can run",
+            "Work so far.\n\n---\nBlocked: need a key",
+            "Should I use `parse()`?",
+            "_Which one?_",
+            "Do you mean https://x.test/a?b=1 or the other?",
+            "Hangisini kullanayım?",
+            "用哪个？然后继续",
+            "```\nnever closed\nBlocked: need a key",
+        ] {
+            assert!(needs_attention(reply), "{reply}");
+            assert!(needs_attention(&format!("{reply}{FOOTER}")), "{reply}");
+        }
+        for reply in [
+            "All done.",
+            "Completed. No blockers.",
+            "Unblocked the test.",
+            "Fixed the question parser.",
+            "Fixed it.\nquestion-parser: 3 tests\nblocked.rs is formatted",
+            "Blockers: none",
+            "Questions: none.",
+            "**Blockers:** None",
+            "Blockers (none)",
+            "- Blocker: no blockers",
+            "1. Blockers - none (all tests pass)",
+            "## Blockers\n\n- None.",
+            "Status: done",
+            "Status: not blocked",
+            "Used the `?` operator in parse().",
+            "Used ``a ` ? b`` here.",
+            "The `Blocked:` marker works.\n`Blocked:` is documented.",
+            "Changed:\n```rust\nlet x = parse()? ;\n// Blocked: x\n```\nAll done.",
+            "See https://x.test/a?b=1",
+            "See [the page](https://x.test/a?b=1&c=2).",
+        ] {
+            assert!(!needs_attention(reply), "{reply}");
+            assert!(!needs_attention(&format!("{reply}{FOOTER}")), "{reply}");
+        }
+    }
+
+    #[test]
+    fn the_tools_name_the_markers_only_while_reports_are_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        for (group_ms, named) in [(5_000, true), (0, false)] {
+            let mut cfg = Config::from_env();
+            cfg.state_dir = dir.path().to_path_buf();
+            cfg.workers_file = dir.path().join("workers.json");
+            cfg.quota_file = dir.path().join("quota.json");
+            cfg.group_ms = group_ms;
+            let result = result_tool(&cfg)["description"].to_string();
+            let worker = build_worker_tool(&mut cfg);
+            let open = build_open_tool(&mut cfg);
+            for text in [
+                result,
+                worker["inputSchema"]["properties"]["prompt"]["description"].to_string(),
+                open["inputSchema"]["properties"]["prompt"]["description"].to_string(),
+            ] {
+                for marker in ["`Question:`", "`Blocked:`", "`Blocker:`"] {
+                    assert_eq!(text.contains(marker), named, "{marker} in {text}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocker_in_unknown_words_is_delayed_by_the_window_and_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = tokio::time::Instant::now();
+        let state = test_server(dir.path(), start, 1_700_000_000_000, 5_000);
+        {
+            let mut st = state.lock().await;
+            insert_pending_job(&mut st, "job_t_1", "running");
+            insert_pending_job(&mut st, "job_t_2", "running");
+        }
+        let args = json!({ "jobs": ["job_t_1", "job_t_2"] });
+        let (call, mut rx) = spawn_result_call(state.clone(), 1, args);
+        settle().await;
+        let missed = "I cannot continue without a key.";
+        assert!(!needs_attention(missed));
+        finish_job(
+            &mut *state.lock().await,
+            "job_t_1",
+            "done",
+            missed.into(),
+            true,
+        );
+        settle().await;
+        assert!(rx.try_recv().is_err(), "held like a routine report");
+        call.await.unwrap();
+        let (text, _) = parse_reply(&rx.try_recv().expect("returned when the window ends"));
+        assert!(start.elapsed() <= Duration::from_millis(5_250));
+        assert!(text.contains(missed), "{text}");
+        assert!(text.contains("1 still running."), "{text}");
     }
 
     #[tokio::test(start_paused = true)]
