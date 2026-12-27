@@ -196,7 +196,7 @@ ROUTES
     GET  /, /v1, /api/hello     200 \"ok\", no key needed (connectivity checks)
     The /v1 routes also answer without the /v1 prefix; HEAD works wherever GET does.
     Embeddings, audio, moderations, realtime, files and batches return 501 after the key check.
-    Errors say x-should-retry: true or false; a 429 also retry-after: 1.
+    Errors say x-should-retry: true or false; a 429 says when to retry (retry-after, in seconds).
 
 Images are taken inline (data:image/...;base64, URLs or base64 sources) or as multipart uploads on
 the Images API. PNG, JPEG, GIF and WebP are accepted. The gateway never fetches an image URL.

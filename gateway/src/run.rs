@@ -65,7 +65,7 @@ pub enum Event {
     ImageReport(ImageReport),
     Done(Tokens, Finish),
     /// A sentence of the gateway's own; never the CLI's text.
-    Error(Cow<'static, str>),
+    Error(RunError),
 }
 
 /// The tokens of a response on their way to it. Who takes them counts them; when the event is
@@ -231,16 +231,92 @@ pub const CANCELLED: &str = "the run was cancelled by the operator";
 /// The conversation does not fit the model. It begins with the words the Messages API uses,
 /// which clients look for to shorten a conversation (Claude Code does).
 pub const PROMPT_TOO_LONG: &str = "prompt is too long: the conversation is longer than the model's context window";
-/// The login the CLI runs with has reached a limit of its own; asking again at once does not help.
-pub const UPSTREAM_LIMIT: &str = "the rate or usage limit of the gateway's Claude login is reached; try again later";
-const CODEX_LIMIT: &str = "the gateway's Codex login has reached its usage limit";
-/// How the same begins for Antigravity, whose CLI says when the limit ends (see [`agy_limit`]).
-const AGY_LIMIT: &str = "the usage limit of the gateway's Antigravity login is reached";
+/// A provider refusal, separate from the gateway's own concurrency limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Throttle {
+    Usage { resets_at: Option<u64> },
+    Capacity,
+}
 
-fn agy_limit(resets: Option<Duration>) -> String {
-    match resets {
-        Some(wait) => format!("{AGY_LIMIT}; it resets at {}", log::utc(crate::keys::now() + wait.as_secs())),
-        None => format!("{AGY_LIMIT}; try again later"),
+impl Throttle {
+    pub fn resets_at(self) -> Option<u64> {
+        match self {
+            Self::Usage { resets_at } => resets_at,
+            Self::Capacity => None,
+        }
+    }
+
+    pub fn retry_after(self) -> u64 {
+        match self {
+            Self::Usage { resets_at: Some(at) } => at.saturating_sub(crate::keys::now()),
+            Self::Usage { resets_at: None } => 300,
+            Self::Capacity => 5,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RunError {
+    pub message: Cow<'static, str>,
+    pub throttle: Option<Throttle>,
+}
+
+impl From<&'static str> for RunError {
+    fn from(message: &'static str) -> Self {
+        Self { message: message.into(), throttle: None }
+    }
+}
+
+impl RunError {
+    fn throttled(backend: Backend, throttle: Throttle) -> Self {
+        let login = match backend {
+            Backend::Claude => "Claude login",
+            Backend::Codex => "Codex login",
+            Backend::Agy => "Antigravity login",
+        };
+        let message = match throttle {
+            Throttle::Usage { resets_at } => {
+                let end = resets_at.map_or_else(
+                    || "the reset time is unknown".to_owned(),
+                    |at| format!("it resets at {}", log::utc(at)),
+                );
+                format!("the usage limit of the gateway's {login} is reached; {end}")
+            }
+            Throttle::Capacity => format!("the gateway's {login} is temporarily short of capacity; try again later"),
+        };
+        Self { message: message.into(), throttle: Some(throttle) }
+    }
+
+    pub(crate) fn annotate(&self, detail: &mut serde_json::Value, streamed: bool) {
+        if let Some(throttle) = self.throttle {
+            if let Some(at) = throttle.resets_at() {
+                detail["resets_at"] = at.into();
+            }
+            if streamed {
+                // HTTP headers are already out; keep the retry hint with the SSE error.
+                detail["retry_after"] = throttle.retry_after().into();
+            }
+        }
+    }
+
+    pub fn failure(&self) -> Failure {
+        match self.throttle {
+            Some(Throttle::Usage { .. }) => Failure {
+                status: 429,
+                anthropic: "rate_limit_error",
+                openai: "requests",
+                code: "rate_limit_exceeded",
+                param: None,
+            },
+            Some(Throttle::Capacity) => Failure {
+                status: 429,
+                anthropic: "rate_limit_error",
+                openai: "requests",
+                code: "capacity_unavailable",
+                param: None,
+            },
+            None => failure(&self.message),
+        }
     }
 }
 
@@ -318,8 +394,6 @@ pub fn failure(message: &str) -> Failure {
         PROMPT_TOO_LONG | agy::INPUT_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
-        UPSTREAM_LIMIT | CODEX_LIMIT => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
-        _ if message.starts_with(AGY_LIMIT) => of(429, "rate_limit_error", "requests", "rate_limit_exceeded", None),
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
         _ => of(502, "api_error", "server_error", "server_error", None),
     }
@@ -2726,7 +2800,7 @@ impl Actor {
                     return Some(self.done(Finish::Length).await);
                 }
             }
-            CliEvent::Refused(why) => self.no_answer = Some(why),
+            CliEvent::Refused(why) => self.no_answer = Some(why.with_reset_from(self.no_answer)),
             CliEvent::Model(model) => {
                 let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
                 self.handle.takes_words.store(takes, Ordering::SeqCst);
@@ -2765,20 +2839,36 @@ impl Actor {
                         self.emit_image_report().await;
                     }
                     // The gateway's own sentence for what the CLI said went wrong, never the CLI's.
-                    let too_long = text.as_deref().is_some_and(stream::too_long);
-                    let used_up = text.as_deref().filter(|_| self.agy.is_some()).and_then(agy::usage_limit);
-                    let message = match self.no_answer {
-                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG,
-                        Some(stream::Refused::RateLimit) if self.codex.is_some() => CODEX_LIMIT,
-                        Some(stream::Refused::RateLimit) => UPSTREAM_LIMIT,
-                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => IMAGE_CONTENT_POLICY,
-                        None if too_long => PROMPT_TOO_LONG,
-                        _ => self.backend().error(),
+                    let backend = self.backend();
+                    let why = self.no_answer.take().or_else(|| {
+                        let text = text.as_deref()?;
+                        if backend != Backend::Agy {
+                            return None;
+                        }
+                        if let Some(wait) = agy::usage_limit(text) {
+                            return Some(stream::Refused::UsageLimit(
+                                wait.map(|wait| crate::keys::now() + wait.as_secs()),
+                            ));
+                        }
+                        agy::capacity_shortage(text).then_some(stream::Refused::Capacity)
+                    });
+                    let error = match why {
+                        Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
+                        Some(stream::Refused::UsageLimit(resets_at)) => {
+                            let resets_at = resets_at.filter(|at| *at >= crate::keys::now());
+                            RunError::throttled(backend, Throttle::Usage { resets_at })
+                        }
+                        Some(stream::Refused::Capacity) => RunError::throttled(backend, Throttle::Capacity),
+                        Some(stream::Refused::ImageContentPolicy) if self.image_work.is_some() => {
+                            IMAGE_CONTENT_POLICY.into()
+                        }
+                        None if text.as_deref().is_some_and(stream::too_long) => PROMPT_TOO_LONG.into(),
+                        _ => backend.error().into(),
                     };
-                    let message = used_up.map_or(Cow::Borrowed(message), |resets| agy_limit(resets).into());
-                    self.emit(Event::Error(message)).await;
+                    self.emit(Event::Error(error)).await;
                     return Some(End::CliFailed);
                 }
+                self.no_answer = None;
                 if let Some(agy) = &self.agy {
                     // Its reader gives only what was not streamed.
                     if let Some(text) = text {

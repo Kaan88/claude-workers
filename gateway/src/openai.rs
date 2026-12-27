@@ -1976,10 +1976,10 @@ pub fn system_fingerprint() -> &'static str {
     })
 }
 
-pub fn error_event(message: &str, failure: &crate::run::Failure) -> Bytes {
-    let error = json!({"error": {"message": message, "type": failure.openai, "param": failure.param,
-        "code": failure.code}});
-    Bytes::from(format!("data: {error}\n\n"))
+pub fn error_event(error: &crate::run::RunError, failure: &crate::run::Failure) -> Bytes {
+    let mut detail = error_detail(&error.message, failure.openai, failure.code, failure.param);
+    error.annotate(&mut detail, true);
+    Bytes::from(format!("data: {}\n\n", json!({"error": detail})))
 }
 
 pub const DONE: &[u8] = b"data: [DONE]\n\n";
@@ -2017,7 +2017,11 @@ pub fn completion(
 
 /// An error answer: `{"error": {"message", "type", "param", "code"}}`.
 pub fn error_body(message: &str, kind: &str, code: &str, param: Option<&str>) -> Bytes {
-    Bytes::from(json!({"error": {"message": message, "type": kind, "param": param, "code": code}}).to_string())
+    Bytes::from(json!({"error": error_detail(message, kind, code, param)}).to_string())
+}
+
+pub(crate) fn error_detail(message: &str, kind: &str, code: &str, param: Option<&str>) -> Value {
+    json!({"message": message, "type": kind, "param": param, "code": code})
 }
 
 /// One model as both kinds of client read it: OpenAI's `id`, `object`, `owned_by`, and the

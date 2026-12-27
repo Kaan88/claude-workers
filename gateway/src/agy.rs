@@ -71,6 +71,11 @@ pub fn usage_limit(error: &str) -> Option<Option<Duration>> {
     reached.then(|| rest.split_once("Resets in ").and_then(|(_, time)| hours_minutes_seconds(time)))
 }
 
+/// A short upstream capacity shortage is not exhaustion of the login's plan.
+pub fn capacity_shortage(error: &str) -> bool {
+    error.trim().starts_with("No capacity available for model ")
+}
+
 /// The time at the start of `text`, as Go writes it: `4h29m17s`, `12m0s`, `9s`.
 fn hours_minutes_seconds(text: &str) -> Option<Duration> {
     let end = text.find(|c: char| !c.is_ascii_digit() && !"hms".contains(c)).unwrap_or(text.len());

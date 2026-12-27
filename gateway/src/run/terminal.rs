@@ -699,7 +699,7 @@ mod tests {
                     events = rx;
                 }
                 Event::Text(t) => text.push_str(&t),
-                Event::Error(e) => panic!("{e}"),
+                Event::Error(e) => panic!("{}", e.message),
                 Event::Done(..) => break,
                 _ => (),
             }

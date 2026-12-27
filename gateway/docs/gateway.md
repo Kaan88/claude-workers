@@ -1356,14 +1356,17 @@ same way). A conversation of several turns begins with the gateway's own words a
     routes `code: "context_length_exceeded"`, `param: "messages"`. Claude Code and OpenCode
     shorten the conversation when an error says "prompt is too long", Codex on that code.
     Seen with CLI 2.1.333 and a conversation of 600000 tokens for a model that takes 200000.
-  - **The login the CLI runs with is at a rate or usage limit**: 429 with `the rate or usage
-    limit of the gateway's Claude login is reached; try again later`; `rate_limit_error`, on
-    the OpenAI routes type `requests` and `code: "rate_limit_exceeded"`; `x-should-retry:
-    false` and no `retry-after`, since such a limit is not over in a second. Written from the
-    Agent SDK's `rate_limit` error kind; not seen live.
-  - In a stream the status is sent before the run begins, so there both arrive as the stream's
-    error (`error` event, `data: {"error": ...}`, or `response.failed`), with the same types
-    and codes.
+  - **The login's plan is exhausted**: 429 with the affected login, `rate_limit_error` (on
+    OpenAI routes, type `requests` and code `rate_limit_exceeded`) and `x-should-retry: false`.
+    When the CLI supplies a usable reset, `error.resets_at` is a Unix timestamp in seconds and
+    `Retry-After` is the full wait in seconds. Otherwise the message says the reset time is
+    unknown, `resets_at` is omitted, and `Retry-After: 300`.
+  - **Temporary provider capacity shortage**: 429 with the affected login and
+    `Retry-After: 5`, not a usage limit (OpenAI code `capacity_unavailable`).
+  - These 429s can also be sent for a streaming request before it starts emitting output or
+    heartbeats. After the HTTP headers are sent, the status cannot change: the terminal SSE
+    error carries the same message and code (where the protocol has one), plus `retry_after`
+    and `resets_at` when known. Other failures in streams are still delivered as SSE errors.
 - **The Anthropic side in detail** (what the Anthropic SDKs, Claude Code with
   `ANTHROPIC_BASE_URL`, Open WebUI, LibreChat and Continue send):
   - A stream's `content-type` is `text/event-stream; charset=utf-8`, on every route, as from
@@ -1606,7 +1609,10 @@ visible text, the effort (from the Codex catalog, given as `-c model_reasoning_e
 the client note. What differs:
 
 - **`--thinking` does not reach Codex.** A Codex run never gets `MAX_THINKING_TOKENS`.
-  Explicit off requests `none` effort where the Codex catalog supports it.
+  Explicit off requests `none` effort where the Codex catalog supports it. When Codex supplies a
+  public reasoning summary, the gateway returns it in Chat Completions, Responses, or Messages
+  with thinking enabled, even without a gateway session. It never reads the separate private
+  reasoning content. The legacy text-only completion formats have no reasoning field.
 
 - **The system prompt** goes into a private file of the run's directory and is named to Codex
   with `-c model_instructions_file="<path>"`. There it takes the place of Codex's own base
@@ -1745,13 +1751,10 @@ What was verified (with `agy 1.5.30` on Windows, `gemini-4-neon`):
   `cache_read_tokens`, `output_tokens` includes `thinking_tokens`). `agy` does not support image
   blocks in `--input-format stream-json`, so its model gets pictures through MCP (see above). Errors return 502 with "the Antigravity CLI reported an
   error" or "the Antigravity CLI ended without an answer" (`x-should-retry: true`); `agy`'s own
-  error text is never passed on. A used-up plan is the exception: 429 `rate_limit_exceeded`
-  (`rate_limit_error` on the Anthropic routes) with "the usage limit of the gateway's Antigravity
-  login is reached; it resets at <UTC time>", or "; try again later" when `agy` gives no time, and
-  `x-should-retry: false`. In a stream it is the stream's error. `agy` has no code for it, so it is
-  read from the first sentence of the result's `error`: "... usage limit reached" (recorded for the
-  5-hour limit of the third-party models), "individual quota reached" or "third-party quota reached"
-  (from `agy`'s own list; not seen live). An error worded otherwise stays a 502.
+  error text is never passed on. The gateway translates a used-up plan and "No capacity available
+  for model ..." to the distinct 429s above. The plan limit is read from the first sentence of
+  `agy`'s result error: "... usage limit reached", "individual quota reached" or "third-party quota
+  reached". The duration after "Resets in" supplies the reset when present.
 - **Conversation files.** Headless runs record a conversation under `~/.gemini/antigravity-cli/`.
   See [retention, cleanup and usage with AGY 1.6.1](#keeping-an-antigravity-conversation-between-turns).
 - **Scrubbed environment.** `agy` gets only `PATH`, home/profile, temp, and locale variables — no

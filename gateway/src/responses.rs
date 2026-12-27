@@ -671,13 +671,16 @@ impl Writer {
 
     /// An `error` event, then `response.failed` with the response as it stood (clients that wait
     /// for a terminal response event get one).
-    pub fn error(&mut self, message: &str, code: &str) -> Vec<Bytes> {
+    pub fn error(&mut self, error: &crate::run::RunError, code: &str) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.finish_thinking(&mut out);
         self.close_text(&mut out);
-        out.push(self.event("error", json!({"code": code, "message": message, "param": null})));
+        let mut detail = json!({"code": code, "message": error.message, "param": null});
+        error.annotate(&mut detail, true);
+        out.push(self.event("error", detail.clone()));
         let mut response = self.object("failed", &self.output, None, None);
-        response["error"] = json!({"code": code, "message": message});
+        detail.as_object_mut().unwrap().remove("param");
+        response["error"] = detail;
         out.push(self.event("response.failed", json!({"response": response})));
         out
     }
@@ -1067,7 +1070,7 @@ mod tests {
         let mut cut = Writer::new("resp_cut00".into(), "fable".into(), 1, Echo::default());
         let mut cut_bytes = vec![cut.start()];
         cut_bytes.extend(cut.thinking("Half thought"));
-        cut_bytes.extend(cut.error("upstream failed", "server_error"));
+        cut_bytes.extend(cut.error(&"upstream failed".into(), "server_error"));
         let cut_text: String = cut_bytes.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
         let cut_data: Vec<Value> = cut_text
             .lines()

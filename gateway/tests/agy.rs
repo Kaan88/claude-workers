@@ -90,6 +90,8 @@ fn plain() -> Value {
         {"when": "Say hello", "ps_warning": true, "steps": [{"text": "Hello from fake agy."}]},
         {"when": "Result only", "steps": [{"text": "Fallback text.", "no_deltas": true}]},
         {"when": "fail please", "steps": [{"error": "AGY-INTERNAL-ERROR-SECRET"}]},
+        {"when": "capacity please", "steps": [{"error": "No capacity available for model AGY-INTERNAL-ERROR-SECRET on the server"}]},
+        {"when": "unknown reset please", "steps": [{"error": "Individual quota reached."}]},
         {"when": "used up please", "steps": [{"error": "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h29m17s."}]},
         {"when": "no time please", "steps": [{"text": "Partly. "}, {"error": "Individual quota reached. Resets in a while."}]},
         {"when": "vanish please", "steps": [{"exit": 3}]},
@@ -351,8 +353,14 @@ fn a_used_up_plan_is_a_usage_limit_with_its_end() {
     let gateway = agy_gateway(plain(), &[]);
     let ask = |path: &str, text: &str, stream: bool| {
         let mut body = json!({"model": AGY_MODEL, "max_tokens": 1024, "stream": stream, "messages": [user(text)]});
-        if path == "/v1/responses" {
-            body = json!({"model": AGY_MODEL, "stream": stream, "input": text});
+        match path {
+            "/v1/responses" => body = json!({"model": AGY_MODEL, "stream": stream, "input": text}),
+            "/v1/completions" => body = json!({"model": AGY_MODEL, "stream": stream, "prompt": text}),
+            "/v1/complete" => {
+                body = json!({"model": AGY_MODEL, "stream": stream,
+                "max_tokens_to_sample": 1024, "prompt": format!("\n\nHuman: {text}\n\nAssistant:")})
+            }
+            _ => {}
         }
         let r = gateway.request("POST", path, None, Some(&body.to_string()));
         for raw in ["third-party", "Switch to Gemini", "4h29m17s", "Individual quota", "a while"] {
@@ -360,19 +368,27 @@ fn a_used_up_plan_is_a_usage_limit_with_its_end() {
         }
         r
     };
-    for (path, kind) in
-        [("/v1/chat/completions", "requests"), ("/v1/responses", "requests"), ("/v1/messages", "rate_limit_error")]
-    {
+    for (path, kind) in [
+        ("/v1/chat/completions", "requests"),
+        ("/v1/responses", "requests"),
+        ("/v1/messages", "rate_limit_error"),
+        ("/v1/completions", "requests"),
+        ("/v1/complete", "rate_limit_error"),
+    ] {
         let from = std::time::SystemTime::now() + std::time::Duration::from_secs(4 * 3600 + 29 * 60 + 16);
         let r = ask(path, "used up please", false);
         assert_eq!(r.status, 429, "{path}: {}", r.body);
         let head = r.head.to_ascii_lowercase();
-        assert!(head.contains("x-should-retry: false") && !head.contains("retry-after"), "{}", r.head);
+        assert!(head.contains("x-should-retry: false"), "{}", r.head);
+        let retry = r.header("retry-after").unwrap().parse::<u64>().unwrap();
+        assert!((16_150..=16_157).contains(&retry));
         let error = r.json()["error"].clone();
         assert_eq!(error["type"], kind);
-        if path != "/v1/messages" {
+        if kind == "requests" {
             assert_eq!(error["code"], "rate_limit_exceeded");
         }
+        let at = error["resets_at"].as_u64().unwrap();
+        assert!((model_gateway::keys::now() + retry).abs_diff(at) <= 1);
         let resets = error["message"].as_str().unwrap().strip_prefix(LIMIT).unwrap().strip_prefix("; it resets at ");
         // Both are `YYYY-MM-DDTHH:MM:SSZ`, so their order is that of the times.
         let utc = |t: std::time::SystemTime| {
@@ -381,14 +397,46 @@ fn a_used_up_plan_is_a_usage_limit_with_its_end() {
         let (earliest, latest) = (utc(from), utc(from + std::time::Duration::from_secs(120)));
         assert!((earliest.as_str()..=latest.as_str()).contains(&resets.unwrap()), "{error}");
 
+        let early = ask(path, "unknown reset please", true);
+        assert_eq!((early.status, early.header("retry-after")), (429, Some("300")));
+        assert!(early.json()["error"].get("resets_at").is_none());
+        let busy = ask(path, "capacity please", true);
+        assert_eq!((busy.status, busy.header("retry-after")), (429, Some("5")));
+        assert!(!busy.body.contains("AGY-INTERNAL-ERROR-SECRET") && !busy.body.contains("usage limit"));
+
         let streamed = ask(path, "no time please", true);
         assert_eq!(streamed.status, 200);
         assert!(streamed.body.contains("\"Part\"") && streamed.body.contains("\"ly. \""), "{}", streamed.body);
-        assert!(streamed.body.contains(&format!("{LIMIT}; try again later")), "{path}: {}", streamed.body);
-        let word = if path == "/v1/messages" { "rate_limit_error" } else { "rate_limit_exceeded" };
+        assert!(streamed.body.contains(&format!("{LIMIT}; the reset time is unknown")), "{path}: {}", streamed.body);
+        assert!(streamed.body.contains("\"retry_after\":300") && !streamed.body.contains("resets_at"));
+        let word = if kind == "requests" { "rate_limit_exceeded" } else { kind };
         assert!(streamed.body.contains(word), "{}", streamed.body);
     }
     gateway.assert_no_cli_left();
+}
+
+#[test]
+fn gateway_regression_antigravity_limit_and_capacity() {
+    let g = agy_gateway(plain(), &[]);
+    for stream in [false, true] {
+        let ask = |prompt| g.chat(None, &json!({"model":AGY_MODEL,"stream":stream,"messages":[user(prompt)]}));
+        let now = model_gateway::keys::now();
+        let known = ask("used up please");
+        assert_eq!(known.status, 429, "{}", known.body);
+        let error = &known.json()["error"];
+        let at = error["resets_at"].as_u64().expect("reset timestamp");
+        assert!((now + 16_157..=model_gateway::keys::now() + 16_157).contains(&at));
+        let retry: u64 = known.header("retry-after").unwrap().parse().unwrap();
+        assert!((16_150..=16_157).contains(&retry));
+        let unknown = ask("unknown reset please");
+        assert_eq!(unknown.status, 429);
+        assert_eq!(unknown.header("retry-after"), Some("300"));
+        assert!(unknown.json()["error"].get("resets_at").is_none() && unknown.body.contains("reset time is unknown"));
+    }
+    let busy = g.chat(None, &json!({"model":AGY_MODEL,"messages":[user("capacity please")]}));
+    assert_eq!((busy.status, busy.header("retry-after")), (429, Some("5")));
+    assert!(busy.body.contains("Antigravity") && busy.body.contains("capacity") && !busy.body.contains("usage limit"));
+    assert!(!busy.body.contains("AGY-INTERNAL-ERROR-SECRET"));
 }
 
 #[test]

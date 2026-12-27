@@ -435,14 +435,17 @@ fn app_counts(value: &Value) -> Usage {
 // codex-rs/protocol/src/error.rs (0.177.4). Only a terminal failure counts;
 // retryable rate-limit notices and model text never come through here.
 fn refusal(error: &Value) -> Option<Refused> {
+    let limit = || Refused::UsageLimit(error["resets_at"].as_u64().or_else(|| error["resetsAt"].as_u64()));
     match error["codexErrorInfo"].as_str() {
         Some("contextWindowExceeded") => return Some(Refused::TooLong),
-        Some("usageLimitExceeded") => return Some(Refused::RateLimit),
+        Some("usageLimitExceeded") => return Some(limit()),
+        Some("serverOverloaded") => return Some(Refused::Capacity),
         _ => {}
     }
     match error["code"].as_str() {
         Some("context_length_exceeded") => return Some(Refused::TooLong),
-        Some("usage_limit_reached" | "insufficient_quota") => return Some(Refused::RateLimit),
+        Some("usage_limit_reached" | "insufficient_quota") => return Some(limit()),
+        Some("server_overloaded") => return Some(Refused::Capacity),
         _ => {}
     }
     let message = error["message"].as_str()?.trim();
@@ -454,9 +457,17 @@ fn refusal(error: &Value) -> Option<Refused> {
             .iter()
             .any(|prefix| message.strip_prefix(prefix).is_some_and(|s| s.starts_with('.') || s.starts_with(" for ")))
     {
-        return Some(Refused::RateLimit);
+        return Some(limit());
     }
     None
+}
+
+/// Emit one public summary block. The app-server's separate content field is private.
+fn summary(text: String) -> Vec<CliEvent> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![CliEvent::Thinking { index: 0, text }, CliEvent::BlockStop { index: 0 }]
 }
 
 pub(crate) fn counts(value: &Value) -> Usage {
@@ -558,13 +569,28 @@ impl Translator {
                 Vec::new()
             }
             "error" if params["willRetry"] != true => {
-                app.refused = refusal(&params["error"]);
+                if let Some(why) = refusal(&params["error"]) {
+                    app.refused = Some(why.with_reset_from(app.refused));
+                }
                 Vec::new()
             }
-            "item/completed" => match (params["item"]["type"].as_str(), params["item"]["text"].as_str()) {
-                (Some("agentMessage"), Some(text)) if !text.is_empty() => vec![CliEvent::Text(text.to_owned())],
-                _ => Vec::new(),
-            },
+            "item/completed" => {
+                let item = &params["item"];
+                match (item["type"].as_str(), item["text"].as_str()) {
+                    (Some("agentMessage"), Some(text)) if !text.is_empty() => vec![CliEvent::Text(text.to_owned())],
+                    (Some("reasoning"), _) => summary(
+                        item["summary"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                    ),
+                    _ => Vec::new(),
+                }
+            }
             "turn/completed" => {
                 app.turn = None;
                 let turn = &params["turn"];
@@ -573,7 +599,10 @@ impl Translator {
                 if turn["status"] == "completed" {
                     return usage.into_iter().chain([CliEvent::Result { is_error: false, text: None }]).collect();
                 }
-                let refused = refusal(&turn["error"]).or(app.refused).map(CliEvent::Refused);
+                let refused = refusal(&turn["error"])
+                    .map(|why| why.with_reset_from(app.refused))
+                    .or(app.refused)
+                    .map(CliEvent::Refused);
                 usage.into_iter().chain(refused).chain(failed()).collect()
             }
             _ => Vec::new(),
@@ -621,6 +650,7 @@ impl Translator {
                 }
                 match (field("type"), field("text")) {
                     (Some("agent_message"), Some(text)) if !text.is_empty() => vec![CliEvent::Text(text.to_owned())],
+                    (Some("reasoning"), Some(text)) => summary(text.to_owned()),
                     _ => Vec::new(),
                 }
             }
@@ -986,7 +1016,7 @@ mod tests {
                     r#"{"method":"error","params":{"threadId":"one","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded"}}}"#,
                     r#"{"method":"turn/completed","params":{"threadId":"one","turn":{"id":"t","status":"failed","error":null}}}"#,
                 ],
-                Refused::RateLimit,
+                Refused::UsageLimit(None),
             ),
         ] {
             let (_, mut codex) = app_server("m", Path::new("w"), "hello", &[], Some("one"));

@@ -397,10 +397,62 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
         assert_eq!(response.status,status);
         if status!=502 {
             let headers=response.head.to_ascii_lowercase();
-            assert!(headers.contains("x-should-retry: false") && !headers.contains("retry-after:"));
+            assert!(headers.contains("x-should-retry: false"));
+            assert_eq!(response.header("retry-after"), (status == 429).then_some("300"));
+            assert!(response.json()["error"].get("resets_at").is_none());
+            if status == 429 {
+                assert!(response.body.contains("Codex login") && response.body.contains("reset time is unknown"));
+            }
         }
         assert_eq!(response.json()["error"]["code"],code);
         assert!(!response.body.contains("SECRET") && !response.body.contains("Claude login"));
+    }
+}
+
+#[test]
+fn gateway_regression_codex_visible_thinking() {
+    let g = codex_gateway(
+        json!([{"when":"thinking","steps":[
+            {"item":{"type":"reasoning","id":"r1","text":"A visible summary.","content":["NOT-VISIBLE"]}},
+            {"text":"Final answer."}
+        ]}]),
+        &[],
+    );
+    for session in [false, true] {
+        for stream in [false, true] {
+            let reply = request_with(
+                g.addr,
+                "POST",
+                "/v1/chat/completions",
+                if session { "model-gateway-session: thoughts\r\n" } else { "" },
+                Some(&json!({"model":CODEX_MODEL,"stream":stream,"messages":[user("thinking")]}).to_string()),
+            );
+            assert_eq!(reply.status, 200);
+            assert!(
+                reply.body.contains("reasoning_content") && reply.body.contains("A visible summary."),
+                "{}",
+                reply.body
+            );
+            assert!(reply.body.contains("Final answer.") && !reply.body.contains("NOT-VISIBLE"), "{}", reply.body);
+        }
+    }
+}
+
+#[test]
+fn gateway_regression_codex_usage_reset() {
+    let at = model_gateway::keys::now() + 3_600;
+    let g = codex_gateway(
+        json!([{"when":"exhausted","steps":[{"error":{
+            "code":"usage_limit_reached","resets_at":at,"message":"private fake detail"
+        }}]}]),
+        &[],
+    );
+    for stream in [false, true] {
+        let reply = g.chat(None, &json!({"model":CODEX_MODEL,"stream":stream,"messages":[user("exhausted")]}));
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"], at);
+        assert!(reply.body.contains("Codex login") && !reply.body.contains("private fake detail"));
+        assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3_590);
     }
 }
 

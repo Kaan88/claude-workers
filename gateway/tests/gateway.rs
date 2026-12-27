@@ -2558,6 +2558,30 @@ fn busy_and_failed_answers_say_whether_to_retry() {
     gateway.assert_no_cli_left();
 }
 
+#[test]
+fn gateway_regression_claude_usage_reset() {
+    let at = model_gateway::keys::now() + 3_600;
+    let g = Gateway::start(
+        script(json!([{"when":"exhausted","steps":[
+            {"no_answer":"rate_limit","says":"private fake detail","resets_at":at}
+        ]}])),
+        &[],
+        None,
+    );
+    for stream in [false, true] {
+        let reply = messages(
+            g.addr,
+            None,
+            &json!({"model":"haiku","max_tokens":64,
+            "stream":stream,"messages":[user("exhausted")]}),
+        );
+        assert_eq!(reply.status, 429, "{}", reply.body);
+        assert_eq!(reply.json()["error"]["resets_at"], at);
+        assert!(reply.body.contains("Claude login") && !reply.body.contains("private fake detail"));
+        assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3_590);
+    }
+}
+
 /// A conversation the model cannot take, and a login at its limit: the services answer these
 /// with a status and a code of their own, which harnesses act on (Claude Code and OpenCode
 /// shorten the conversation when they read "prompt is too long", Codex on
@@ -2573,7 +2597,7 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
         {"when": "something else", "steps": [other]}]);
     let gateway = Gateway::start(script(scenarios), &[], None);
     let too_long = "prompt is too long: the conversation is longer than the model's context window";
-    let at_limit = "the rate or usage limit of the gateway's Claude login is reached; try again later";
+    let at_limit = "the usage limit of the gateway's Claude login is reached; the reset time is unknown";
     let chat = |text: &str, stream: bool| {
         gateway.chat(None, &json!({"model": "haiku", "stream": stream, "messages": [user(text)]}))
     };
@@ -2596,7 +2620,7 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let whole = anthropic("at the limit", false);
     assert_eq!(
         (whole.status, header(&whole, "x-should-retry"), header(&whole, "retry-after")),
-        (429, Some("false"), None)
+        (429, Some("false"), Some("300"))
     );
     assert_eq!(whole.json()["error"], json!({"type": "rate_limit_error", "message": at_limit}));
     let whole = chat("at the limit", false);
@@ -2621,7 +2645,10 @@ fn a_conversation_that_is_too_long_and_a_login_at_its_limit_are_told_as_the_serv
     let failed = &events.last().unwrap().1["response"];
     assert_eq!((&failed["status"], &failed["error"]["code"]), (&json!("failed"), &json!("context_length_exceeded")));
     let streamed = responses(&gateway, None, &json!({"model": "haiku", "input": "at the limit", "stream": true}));
-    assert_eq!(read_events(&streamed.body).last().unwrap().1["response"]["error"]["code"], "rate_limit_exceeded");
+    assert_eq!((streamed.status, header(&streamed, "retry-after")), (429, Some("300")));
+    assert_eq!(streamed.json()["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(streamed.json()["error"]["message"], at_limit);
+    assert!(streamed.json()["error"].get("resets_at").is_none());
     // Any other failure is the CLI's, as before, and may be tried again.
     let other = chat("something else", false);
     assert_eq!((other.status, header(&other, "x-should-retry")), (502, Some("true")));

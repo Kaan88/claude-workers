@@ -1,6 +1,5 @@
 //! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
 
-use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1246,7 +1245,7 @@ async fn answer(
     let mut response = if chat.stream {
         // Twice the run's own wait: the run notices a client that stopped reading first, and
         // this is only the backstop.
-        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, ended, meter)
+        stream(writer, events, (limits.heartbeat, limits.followup_timeout * 2), json, (protocol, ended), meter).await
     } else {
         whole(writer, events, json, (protocol, ended), meter).await
     };
@@ -1322,7 +1321,7 @@ async fn image_answer(
         match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
             Ok(answer) if answer.finish.is_none() => {
                 meter.failed();
-                return Ok(whole_error(protocol, run::CODEX_ERROR));
+                return Ok(whole_error(protocol, &run::CODEX_ERROR.into()));
             }
             Ok(answer) => match answer.images.into_iter().next() {
                 Some(image) => match reply.output.render(image, lease.clone(), state.limits().max_image_bytes).await {
@@ -1516,15 +1515,15 @@ impl Writer {
         }
     }
 
-    fn error(&mut self, message: &str) -> Vec<Bytes> {
-        let failure = run::failure(message);
+    fn error(&mut self, error: &run::RunError) -> Vec<Bytes> {
+        let failure = error.failure();
         match self {
             Writer::OpenAi { .. } | Writer::Completions { .. } => {
-                vec![openai::error_event(message, &failure), Bytes::from_static(openai::DONE)]
+                vec![openai::error_event(error, &failure), Bytes::from_static(openai::DONE)]
             }
-            Writer::Responses(w) => w.error(message, failure.code),
+            Writer::Responses(w) => w.error(error, failure.code),
             Writer::Anthropic(_) | Writer::AnthropicCompletion(_) => {
-                vec![anthropic::error_event(message, failure.anthropic)]
+                vec![anthropic::error_event(error, failure.anthropic)]
             }
         }
     }
@@ -1575,19 +1574,24 @@ fn images_markdown(after_text: bool, images: &[Image]) -> String {
 }
 
 /// The answer to a run that failed after it started (a whole answer).
-fn whole_error(protocol: Protocol, message: &str) -> Response<Body> {
-    let failure = run::failure(message);
-    let kind = match protocol {
-        Protocol::OpenAi(_) => failure.openai,
-        Protocol::Anthropic(_) => failure.anthropic,
+fn whole_error(protocol: Protocol, error: &run::RunError) -> Response<Body> {
+    let failure = error.failure();
+    let message = &error.message;
+    let mut detail = match protocol {
+        Protocol::OpenAi(_) => openai::error_detail(message, failure.openai, failure.code, failure.param),
+        Protocol::Anthropic(_) => anthropic::error_detail(message, failure.anthropic, failure.code),
     };
-    let retry = run::retryable(message);
-    let mut resp = error_response(protocol, failure.status, message, kind, failure.code, failure.param, retry);
-    if !retry {
-        // A limit of the login's is not over in a second.
-        resp.headers_mut().remove(RETRY_AFTER);
+    error.annotate(&mut detail, false);
+    let body = match protocol {
+        Protocol::OpenAi(_) => serde_json::json!({"error": detail}),
+        Protocol::Anthropic(id) => anthropic::error_envelope(detail, id.as_str()),
+    };
+    let retry = matches!(error.throttle, Some(run::Throttle::Capacity)) || run::retryable(message);
+    let mut response = json_error(failure.status, body.to_string(), retry);
+    if let Some(throttle) = error.throttle {
+        response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(throttle.retry_after()));
     }
-    resp
+    response
 }
 
 fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Body> {
@@ -1607,13 +1611,18 @@ fn no_image(protocol: Protocol, text: &str, report: ImageReport) -> Response<Bod
     response
 }
 
-fn image_run_error(protocol: Protocol, message: &str, text: &str, report: ImageReport) -> Response<Body> {
+fn image_run_error(protocol: Protocol, error: &run::RunError, text: &str, report: ImageReport) -> Response<Body> {
+    if error.throttle.is_some() {
+        return whole_error(protocol, error);
+    }
+    let message = &error.message;
     match report.rollout {
         Rollout::Failed(failure) => image_tool_error(failure),
         Rollout::Unavailable if message == run::IMAGE_CONTENT_POLICY => {
             image_policy_error(text, report.stdout.moderation(text).unwrap_or(ModerationStage::Unknown))
         }
-        _ => whole_error(protocol, if message == run::IMAGE_CONTENT_POLICY { run::CODEX_ERROR } else { message }),
+        _ if message == run::IMAGE_CONTENT_POLICY => whole_error(protocol, &run::CODEX_ERROR.into()),
+        _ => whole_error(protocol, error),
     }
 }
 
@@ -1673,7 +1682,7 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
-) -> Result<WholeAnswer, (Cow<'static, str>, String, ImageReport)> {
+) -> Result<WholeAnswer, (run::RunError, String, ImageReport)> {
     let mut text = String::new();
     let mut blocks = Vec::new();
     let mut thinking_open = false;
@@ -1757,22 +1766,45 @@ async fn whole(
 /// closes, this task ends and drops `events`, and the run sees that and ends too. A client that
 /// stops reading for `stall` is treated as gone (the run must not keep its slot for it). `json`:
 /// a code fence around the answer is taken off as it streams.
-fn stream(
+async fn stream(
     mut writer: Writer,
     mut events: mpsc::Receiver<Event>,
     (heartbeat, stall): (Duration, Duration),
     json: bool,
-    ended: &'static str,
+    (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
+    // The CLI can announce a turn before the provider accepts it. Wait for output,
+    // a terminal event or the first heartbeat before choosing the HTTP status.
+    let mut initial_usage = None;
+    let mut first = tokio::time::timeout(heartbeat, async {
+        loop {
+            match events.recv().await {
+                Some(Event::Started(usage)) => initial_usage = Some(usage),
+                Some(Event::ImageReport(_) | Event::ThinkingDone) => {}
+                event => break event,
+            }
+        }
+    })
+    .await
+    .ok();
+    if matches!(&first, Some(Some(Event::Error(error))) if error.throttle.is_some()) {
+        if let Some(Some(Event::Error(error))) = first.take() {
+            meter.failed();
+            return whole_error(protocol, &error);
+        }
+    }
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
         let send = |bytes: Bytes| {
             let tx = tx.clone();
             async move { matches!(tokio::time::timeout(stall, tx.send(bytes)).await, Ok(Ok(()))) }
         };
-        let mut started = !writer.waits_for_start();
-        if started && !send(writer.start(None)).await {
+        let mut started = initial_usage.is_some() || !writer.waits_for_start();
+        if started && !send(writer.start(initial_usage.as_ref())).await {
+            return;
+        }
+        if !started && first.is_none() && !send(Bytes::from_static(openai::HEARTBEAT)).await {
             return;
         }
         let mut fence = json.then(FenceFilter::default);
@@ -1781,10 +1813,14 @@ fn stream(
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
-            let event = tokio::select! {
-                event = events.recv() => Some(event),
-                _ = tick.tick() => None,
-                _ = tx.closed() => return,
+            let event = if first.is_some() {
+                first.take()
+            } else {
+                tokio::select! {
+                    event = events.recv() => Some(event),
+                    _ = tick.tick() => None,
+                    _ = tx.closed() => return,
+                }
             };
             let Some(event) = event else {
                 // Before Anthropic's message_start, a comment line: no event may come first.
@@ -1862,7 +1898,7 @@ fn stream(
                         }
                         _ => {
                             meter.failed();
-                            writer.error(ended)
+                            writer.error(&ended.into())
                         }
                     });
                     true
@@ -2173,8 +2209,12 @@ mod tests {
     #[tokio::test]
     async fn an_image_run_interrupted_by_shutdown_uses_the_shared_503() {
         let protocol = Protocol::OpenAi(RequestId::new(false));
-        let response =
-            image_run_error(protocol, run::SHUTTING_DOWN, "The safety filter blocked the image.", Default::default());
+        let response = image_run_error(
+            protocol,
+            &run::SHUTTING_DOWN.into(),
+            "The safety filter blocked the image.",
+            Default::default(),
+        );
         assert_eq!(response.status(), 503);
         assert_eq!(response.headers()["x-should-retry"], "true");
         let body = response.into_body().collect().await.unwrap().to_bytes();

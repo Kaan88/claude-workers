@@ -831,7 +831,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
                     | Event::Images(_)
                     | Event::ImageReport(_),
                 ) => {}
-                Some(Event::Error(message)) => return Err(message),
+                Some(Event::Error(error)) => return Err(error.message),
                 None => return Err(std::borrow::Cow::Borrowed("the run ended without an answer")),
             }
         }

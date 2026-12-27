@@ -475,13 +475,21 @@ pub fn message(id: &str, model: &str, text: &str, calls: &[OutCall], usage: &Usa
 /// An error answer of the Messages API's form, with the request's id as in the `request-id`
 /// header.
 pub fn error_body(message: &str, kind: &str, request_id: &str, code: &str) -> Bytes {
-    let mut body = json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": request_id});
+    Bytes::from(error_envelope(error_detail(message, kind, code), request_id).to_string())
+}
+
+pub(crate) fn error_envelope(detail: Value, request_id: &str) -> Value {
+    json!({"type": "error", "error": detail, "request_id": request_id})
+}
+
+pub(crate) fn error_detail(message: &str, kind: &str, code: &str) -> Value {
+    let mut detail = json!({"type": kind, "message": message});
     // A busy session needs a retry, even though its API type is also used for
     // exhausted accounts. Allow clients to distinguish all session refusals.
     if matches!(code, "session_busy" | "tool_results_mismatch" | "tool_results_scope_mismatch" | "invalid_session") {
-        body["error"]["code"] = json!(code);
+        detail["code"] = json!(code);
     }
-    Bytes::from(body.to_string())
+    detail
 }
 
 /// What one image counts in [`estimate_tokens`]: the API's figure for an image at the largest
@@ -526,8 +534,10 @@ fn event(name: &str, data: Value) -> Bytes {
     Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }
 
-pub fn error_event(message: &str, kind: &str) -> Bytes {
-    event("error", json!({"type": "error", "error": {"type": kind, "message": message}}))
+pub fn error_event(error: &crate::run::RunError, kind: &str) -> Bytes {
+    let mut detail = json!({"type": kind, "message": error.message});
+    error.annotate(&mut detail, true);
+    event("error", json!({"type": "error", "error": detail}))
 }
 
 pub fn ping() -> Bytes {

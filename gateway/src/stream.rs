@@ -188,10 +188,21 @@ pub enum InputState {
 pub enum Refused {
     /// The conversation is longer than the model's context window.
     TooLong,
-    /// The login the CLI runs with has reached a rate or usage limit.
-    RateLimit,
+    /// The login's plan is exhausted; the provider may include the Unix reset time.
+    UsageLimit(Option<u64>),
+    /// The provider temporarily has no model capacity.
+    Capacity,
     /// Codex reported an image content policy refusal in a failed turn.
     ImageContentPolicy,
+}
+
+impl Refused {
+    pub(crate) fn with_reset_from(self, earlier: Option<Self>) -> Self {
+        match (self, earlier) {
+            (Self::UsageLimit(None), Some(Self::UsageLimit(Some(at)))) => Self::UsageLimit(Some(at)),
+            _ => self,
+        }
+    }
 }
 
 /// What the CLI writes, as the answer's text, for a conversation that does not fit the model
@@ -204,7 +215,8 @@ fn refusal_of(v: &Value) -> CliEvent {
     let made_up = v.get("message").and_then(|m| m.get("model")).and_then(Value::as_str) == Some("<synthetic>");
     let text = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.get(0)).and_then(|b| b.get("text"));
     match v.get("error").and_then(Value::as_str) {
-        Some("rate_limit") if made_up => CliEvent::Refused(Refused::RateLimit),
+        Some("rate_limit") if made_up => CliEvent::Refused(Refused::UsageLimit(None)),
+        Some("overloaded" | "overloaded_error") if made_up => CliEvent::Refused(Refused::Capacity),
         Some("invalid_request") if made_up && text.and_then(Value::as_str).is_some_and(too_long) => {
             CliEvent::Refused(Refused::TooLong)
         }
@@ -225,6 +237,9 @@ pub fn parse_line(line: &str) -> CliEvent {
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(true),
             text: v.get("result").and_then(Value::as_str).map(str::to_owned),
         },
+        Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
+            CliEvent::Refused(Refused::UsageLimit(v["rate_limit_info"]["resetsAt"].as_u64()))
+        }
         Some("stream_event") => {
             // Events of a sub-agent carry the id of the tool call that started it; there are none
             // with every built-in tool off, and they are never the answer.
@@ -478,7 +493,10 @@ mod tests {
             .to_string()
         };
         assert_eq!(parse_line(&made_up("invalid_request", "Prompt is too long")), CliEvent::Refused(Refused::TooLong));
-        assert_eq!(parse_line(&made_up("rate_limit", "You've hit your limit")), CliEvent::Refused(Refused::RateLimit));
+        assert_eq!(
+            parse_line(&made_up("rate_limit", "You've hit your limit")),
+            CliEvent::Refused(Refused::UsageLimit(None))
+        );
         // Another invalid request, another failure, and the model's own messages say nothing.
         assert_eq!(parse_line(&made_up("invalid_request", "Something else")), CliEvent::Other);
         assert_eq!(parse_line(&made_up("authentication_failed", "Prompt is too long")), CliEvent::Other);

@@ -470,6 +470,13 @@ fn app_form(thread: &str, v: &Value) -> Vec<Value> {
                 tell("item/completed", json!({"item": {"type": "agentMessage", "id": item["id"], "text": text}})),
             ]
         }
+        ("item.completed", "reasoning") => {
+            vec![tell(
+                "item/completed",
+                json!({"item":{"type":"reasoning","id":item["id"],
+                "summary":[item["text"]],"content":item["content"]}}),
+            )]
+        }
         ("item.started" | "item.completed", "mcp_tool_call") => {
             let method = if v["type"] == "item.started" { "item/started" } else { "item/completed" };
             let shown =
@@ -493,7 +500,8 @@ fn app_form(thread: &str, v: &Value) -> Vec<Value> {
                 Some("usage_limit_reached" | "insufficient_quota") => json!("usageLimitExceeded"),
                 _ => Value::Null,
             };
-            let error = json!({"message": v["error"]["message"], "codexErrorInfo": info});
+            let error =
+                json!({"message": v["error"]["message"], "codexErrorInfo": info, "resets_at":v["error"]["resets_at"]});
             vec![tell("turn/completed", json!({"turn": {"id": TURN, "status": "failed", "error": error}}))]
         }
         _ => Vec::new(),

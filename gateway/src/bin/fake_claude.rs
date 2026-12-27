@@ -372,6 +372,9 @@ fn main() -> ExitCode {
         } else if let Some(kind) = step["no_answer"].as_str() {
             // As CLI 2.1.333 writes it (seen for a conversation the model cannot take).
             let says = step["says"].as_str().unwrap_or("API Error");
+            if let Some(at) = step["resets_at"].as_u64() {
+                line(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":at}}));
+            }
             line(json!({"type": "assistant", "message": {"id": "50c6dc92-1b70", "model": "<synthetic>",
                 "role": "assistant", "type": "message", "stop_reason": "stop_sequence", "stop_sequence": "",
                 "content": [{"type": "text", "text": says}]},
