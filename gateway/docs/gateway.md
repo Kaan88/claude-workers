@@ -868,17 +868,22 @@ the next free number).
   times". These reads do not count against `--max-rounds`.
 - A replay puts the whole history into one message, long results included, so it needs a history
   within `max_input_bytes`. A session with more can only go on in its kept conversation.
-- Antigravity's input takes no images, and of a tool result it shows the model only pictures up to
-  about 10 KB (measured with AGY 1.6.4). The gateway scales larger pictures to fit in at most 16
-  pieces. For GIF and WebP it uses the first frame. One picture in a short Messages API tool result
-  goes with the result. Other pictures, including those in user messages, have markers the model
-  can follow with `gateway_view_picture`. If the client uses that name, the gateway adds the next
+- Antigravity's input takes no images. In a tool result it shows the model only pictures up to
+  about 10 KB each (measured with AGY 1.6.4). One picture in a short Messages API tool result goes
+  with the result. Other pictures, including those in user messages, have markers the model can
+  follow with `gateway_view_picture`. If the client uses that name, the gateway adds the next
   free suffix starting with `_2`. The gateway handles these calls internally.
+- Small pictures go through whole. For larger pictures the model first gets a single overview.
+  To read small print it can ask the same viewer for a `region` of the original: `top-left`,
+  `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`.
+  These overlap so text on an edge can appear in more than one region. Each zoom takes up to
+  four pieces. An explicit `full` view takes up to 16. Views may be scaled down; for GIF and
+  WebP the gateway uses the first frame.
 - The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
   Resumed conversations use the pictures in the request history. An unavailable or unrenderable
   picture returns a tool error. Picture calls have their own read allowance, and reaching it
-  leaves the model free to answer. A piece costs about 1,100 input tokens, so a full screenshot
-  costs up to about 18,000.
+  leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
+  tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
