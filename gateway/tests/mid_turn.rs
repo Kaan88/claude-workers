@@ -677,6 +677,50 @@ fn two_of_the_same_request_give_the_message_once() {
 }
 
 #[test]
+fn review_late_retry_leaves_the_next_tool_round_alive() {
+    for api in [Chat, Messages] {
+        let scenario = json!({"scenarios": [
+            {"when":"Edited prompt", "steps":[{"text":"Edited history accepted."}]},
+            {"when":"Retry these calls", "steps":[
+                {"tools":[call("Paris"),call("Oslo")], "together":true}, {"words":true},
+                {"tools":[call("Rome")]}, {"tools":[call("Bern")]}, {"text":"all done"}
+            ]}
+        ]});
+        let mut talk = Talk::with(api, true, "Retry these calls", scenario.clone());
+        talk.answer_calls(&["Paris: 20", "Oslo: 25"], &[wrap(WISH)]);
+        let followup = talk.messages.clone();
+        talk.send();
+        assert_eq!(talk.calls().len(), 1);
+
+        for result in ["Rome: 21", "Bern: 22"] {
+            let latest = std::mem::replace(&mut talk.messages, followup.clone());
+            let retry = talk.post();
+            assert_eq!(retry.status, 429, "{api:?}: {}", retry.body);
+            assert_eq!(retry.json()["error"]["code"], "session_busy");
+            talk.messages = latest;
+            talk.answer_calls(&[result], &[]);
+            talk.send();
+        }
+        assert!(talk.answer.to_string().contains("all done"));
+        assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1));
+        talk.messages.push(user("and now?"));
+        talk.send();
+        assert!(!talk.g.log().contains("run restart"), "{}", talk.g.log());
+        talk.end();
+
+        let mut edited = Talk::with(api, true, "Retry these calls", scenario);
+        edited.answer_calls(&["Paris: 20", "Oslo: 25"], &[wrap(WISH)]);
+        let mut rewind = edited.messages.clone();
+        edited.send(); // Park the next round before rewinding with one edit.
+        rewind[0] = user("Edited prompt");
+        edited.messages = rewind;
+        assert!(edited.send().contains("Edited history accepted."));
+        assert_eq!(edited.records().len(), 2);
+        edited.end();
+    }
+}
+
+#[test]
 fn a_change_of_model_or_a_summary_keeps_the_message_the_users() {
     for api in [Chat, Messages] {
         let mut talk = Talk::begin(api, true, "start");
