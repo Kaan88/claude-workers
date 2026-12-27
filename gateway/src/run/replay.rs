@@ -31,13 +31,15 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
-    pub(crate) async fn send(&self, sink: mpsc::Sender<Event>) {
-        for event in &self.events {
-            let Some(event) = copy_event(event) else { return };
-            if sink.send(event).await.is_err() {
-                return;
-            }
+    pub(crate) fn receiver(&self) -> mpsc::Receiver<Event> {
+        // A slow HTTP reader must not pin an old round's cache entry after the run moves on.
+        let (tx, rx) = mpsc::channel(self.events.len().max(1));
+        for event in self.events.iter().filter_map(copy_event) {
+            // The channel has room for every event, and rx is not exposed yet.
+            debug_assert!(tx.capacity() > 0);
+            let _ = tx.try_send(event);
         }
+        rx
     }
 }
 

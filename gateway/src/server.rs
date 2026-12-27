@@ -1097,7 +1097,7 @@ async fn answer(
         chat.effort.clone_from(&routing.effort);
     }
     let mut used = crate::effort::used(&chat).to_owned();
-    let (sink, events) = mpsc::channel(64);
+    let (sink, mut events) = mpsc::channel(64);
     let mut started = false;
     let account_name = account.map(|a| a.name.as_str());
     let scope = run::replay::Scope { session, route: route_name, public };
@@ -1242,10 +1242,9 @@ async fn answer(
         used = effort;
         reply = answer.reply.clone();
         meter.count_usage = false;
-        tokio::spawn(async move { answer.send(sink).await });
-    } else {
-        drop(sink);
+        events = answer.receiver();
     }
+    drop(sink);
     let ended = backend.ended();
     let json = chat.format.is_some();
     let model = client_model;

@@ -1315,6 +1315,14 @@ pub(crate) fn continue_request(
     }
     let taken = {
         let mut parked = handle.parked();
+        // The registry lookup may be stale: the first request could already have
+        // consumed these IDs and parked its next round. Never take the new calls.
+        if parked
+            .as_ref()
+            .is_some_and(|p| trailing.iter().any(|result| !p.calls.iter().any(|call| call.gateway_id == result.id)))
+        {
+            return Continuation::Refuse;
+        }
         if let Some(receipt) = receipt.filter(|_| parked.is_some()) {
             // Publish the receipt before removing the original call IDs or releasing the lock.
             handle.retries().start(receipt);
@@ -1351,7 +1359,9 @@ pub(crate) fn abandon(registry: &Registry, results: &[ToolOut], key: Option<&Sec
     let mut ended = None;
     for result in results {
         let Some(handle) = registry.waiting(&result.id, key) else { continue };
-        ended = registry.end_waiting(&handle, Some(true), |_| true).or(ended);
+        ended = registry
+            .end_waiting(&handle, Some(true), |p| p.calls.iter().any(|call| call.gateway_id == result.id))
+            .or(ended);
     }
     ended
 }
@@ -4048,6 +4058,23 @@ mod tests {
         registry.add_calls(&parked(), &twice);
         twice.parked().take();
         assert!(matches!(continuation(&registry, &ok, "haiku", None), Continuation::Refuse));
+    }
+
+    #[test]
+    fn stale_lookup_cannot_claim_or_abandon_a_later_round() {
+        let registry = Registry::default();
+        let h = handle("haiku", None);
+        registry.insert_run(&h, None);
+        // The caller looked up the old round, but the actor has since parked the next one.
+        let old = parked();
+        let mut new = old.clone();
+        new[0].gateway_id = "call_next".into();
+        let results = results(&[("call_a", "A")]);
+        registry.add_calls(&old, &h);
+        *h.parked() = Some(Parked { calls: new.clone(), since: Instant::now() });
+        assert!(abandon(&registry, &results, None).is_none());
+        assert!(matches!(continuation(&registry, &results, "haiku", None), Continuation::Refuse));
+        assert_eq!(h.parked().as_ref().unwrap().calls, new);
     }
 
     #[test]

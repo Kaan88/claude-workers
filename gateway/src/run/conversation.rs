@@ -199,7 +199,8 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
 /// the retry can render the same answer in either transport.
 pub(crate) fn followup_id(req: &ChatRequest, model: &str, echo: Option<&crate::responses::Echo>) -> Option<Hash> {
     openai::tool_followup_boundary(&req.messages)?;
-    let options = (request_options(req), model, req.show_thinking, req.include_usage);
+    // Chat's usage-chunk flag is stream-only, so it is also a presentation choice.
+    let options = (request_options(req), model, req.show_thinking);
     let tools = serde_json::to_vec(&(&req.tools, &req.others, echo.map(|e| &e.fields))).ok()?;
     let mut digest =
         Sha256::new().chain_update(Sha256::digest(format!("{options:?}"))).chain_update(Sha256::digest(tools));

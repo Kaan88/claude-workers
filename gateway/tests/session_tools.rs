@@ -1246,43 +1246,81 @@ fn only_limits_of_the_conversation_end_a_kept_session() {
 #[test]
 fn review_stateless_tool_response_replays_on_the_same_key_only() {
     let dir = unique_dir();
-    let path = dir.join("keys.json");
+    let keys_path = dir.join("keys.json");
     let mut keys = KeyFile::default();
     let (a, _) = keys.generate("a", KeyOptions::default()).unwrap();
     let (b, _) = keys.generate("b", KeyOptions::default()).unwrap();
-    keys.save(&path).unwrap();
-    for api in [Chat, Messages, Codex, Agy] {
-        let g = api.gateway(&["--keys", path.to_str().unwrap()]);
-        let post = |body: &Value| api.with_key(&g, body, "", a.expose());
-        let mut body = api.body("original text");
-        body["stream_options"] = json!({"include_usage": true});
-        let first = post(&body);
-        assert_eq!(first.status, 200, "{api:?}: {}", first.body);
-        api.round(&mut body, api.answer(&first));
-        let original = post(&body);
-        assert_eq!(original.status, 200, "{api:?}: {}", original.body);
-        let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
-        let before = usage();
+    keys.save(&keys_path).unwrap();
+    for backend in [Chat, Codex, Agy] {
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+            let g = backend.gateway(&["--keys", keys_path.to_str().unwrap()]);
+            let context = format!("{backend:?} {path}");
+            let with_key = |body: &Value, key: &str| g.request("POST", path, Some(key), Some(&body.to_string()));
+            let post = |body: &Value| with_key(body, a.expose());
+            let mut body = backend.body("original text");
+            let wire = if path == "/v1/messages" { Messages } else { Chat };
+            if path == "/v1/responses" {
+                body["input"] = body.as_object_mut().unwrap().remove("messages").unwrap();
+                body["tools"][0] = body["tools"][0]["function"].clone();
+                body["tools"][0]["type"] = json!("function");
+                body["max_output_tokens"] = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
+            } else if wire == Messages {
+                body["tools"] = Messages.body("original text")["tools"].clone();
+            } else {
+                body["stream_options"] = json!({"include_usage": true});
+            }
 
-        let other = api.with_key(&g, &body, "", b.expose());
-        assert_eq!(other.status, 409, "{api:?}: {}", other.body);
-        assert_eq!(other.json()["error"]["code"], "tool_results_scope_mismatch");
-        let repeat = post(&body);
-        assert_eq!(repeat.status, 200, "{api:?}: {}", repeat.body);
-        assert_eq!(repeat.json(), original.json());
-        body["stream"] = json!(true);
-        let stream = post(&body);
-        assert_eq!(stream.status, 200, "{api:?}: {}", stream.body);
-        let id = api.result(&api.answer(&original), "result");
-        let id = if api == Messages { &id["content"][0]["tool_use_id"] } else { &id["tool_call_id"] };
-        assert!(stream.body.contains(id.as_str().unwrap()), "{api:?}: {}", stream.body);
+            let first = post(&body);
+            assert_eq!(first.status, 200, "{context}: {}", first.body);
+            let call_id = |answer: &Resp| {
+                let id = if path == "/v1/responses" {
+                    answer.json()["output"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["type"] == "function_call")
+                        .unwrap()["call_id"]
+                        .clone()
+                } else {
+                    let result = wire.result(&wire.answer(answer), "");
+                    if wire == Messages {
+                        result["content"][0]["tool_use_id"].clone()
+                    } else {
+                        result["tool_call_id"].clone()
+                    }
+                };
+                id.as_str().unwrap().to_owned()
+            };
+            if path == "/v1/responses" {
+                let input = body["input"].as_array_mut().unwrap();
+                input.extend(first.json()["output"].as_array().unwrap().iter().cloned());
+                input.push(json!({"type":"function_call_output","call_id":call_id(&first),"output":"found"}));
+            } else {
+                wire.round(&mut body, wire.answer(&first));
+            }
+            let original = post(&body);
+            assert_eq!(original.status, 200, "{context}: {}", original.body);
+            let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
+            let before = usage();
 
-        let after = usage();
-        for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
-            assert_eq!(before[field], after[field], "{api:?} {field}");
+            let other = with_key(&body, b.expose());
+            assert_eq!(other.status, 409, "{context}: {}", other.body);
+            assert_eq!(other.json()["error"]["code"], "tool_results_scope_mismatch");
+            let repeat = post(&body);
+            assert_eq!(repeat.status, 200, "{context}: {}", repeat.body);
+            assert_eq!(repeat.json(), original.json());
+            body["stream"] = json!(true);
+            let stream = post(&body);
+            assert_eq!(stream.status, 200, "{context}: {}", stream.body);
+            assert!(stream.body.contains(&call_id(&original)), "{context}: {}", stream.body);
+
+            let after = usage();
+            for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
+                assert_eq!(before[field], after[field], "{context} {field}");
+            }
+            assert_eq!(g.records().len(), 1, "{context}: {}", g.log());
+            finish(&g);
         }
-        assert_eq!(g.records().len(), 1, "{api:?}: {}", g.log());
-        finish(&g);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
