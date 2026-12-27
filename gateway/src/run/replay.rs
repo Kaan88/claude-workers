@@ -133,7 +133,7 @@ impl Registry {
                 continue;
             }
             if !run.key_matches(key) || run.account.as_deref() != account || *owner != scope {
-                return Err(Refusal::ToolScope);
+                return Err(Refusal::ReplayScope);
             }
             if let Some((_, answer)) = retries.parked.as_ref().filter(|(id, _)| *id == fingerprint) {
                 return Ok(Some((answer.clone(), run.effort_used.clone())));

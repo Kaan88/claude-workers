@@ -45,6 +45,7 @@ pub enum Refusal {
     FollowupBusy,
     InvalidSession,
     ToolScope,
+    ReplayScope,
     ToolResponseUnavailable,
     Mismatch,
     RunEnded,
@@ -112,7 +113,7 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch | Refusal::ToolScope | Refusal::ToolResponseUnavailable => 409,
+            Refusal::Mismatch | Refusal::ToolScope | Refusal::ReplayScope | Refusal::ToolResponseUnavailable => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,
@@ -188,7 +189,8 @@ impl Refusal {
             Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
             Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
             Refusal::FollowupBusy => "the gateway is still answering this tool follow-up; wait before retrying",
-            Refusal::ToolScope => "the tool results belong to a different key, account, route or session",
+            Refusal::ToolScope => "the tool results belong to a different account, route or session",
+            Refusal::ReplayScope => "the tool response cannot be replayed outside the original request's scope",
             Refusal::ToolResponseUnavailable => {
                 "this tool follow-up was already accepted, but its response is no longer available"
             }
@@ -256,7 +258,7 @@ impl Refusal {
             Refusal::SessionBusy | Refusal::FollowupBusy => "session_busy",
             Refusal::ToolResponseUnavailable => "tool_response_unavailable",
             Refusal::InvalidSession => "invalid_session",
-            Refusal::ToolScope => "tool_results_scope_mismatch",
+            Refusal::ToolScope | Refusal::ReplayScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
             Refusal::PublicOff => "public_access_off",
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
