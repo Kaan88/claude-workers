@@ -1055,7 +1055,20 @@ same way). A conversation of several turns begins with the gateway's own words a
 
   Since 2026-12-26 its second line reads "The user sent this while you were working. If it asks something,
   answer it in visible text before your next tool call: the user does not see your thinking. Then go on,
-  following what it says:". The gateway knows both, and the model gets the words alone with either.
+  following what it says:". The gateway knows both and takes the words out of either. What the newer one asks
+  for reaches the model as a note of its own right behind the user's words:
+
+  ```
+  <client_note>
+  From the app, not written by the user. The user's message just before this note came while you were working.
+  If it asks something, answer it in visible text before your next tool call: the user does not see your
+  thinking. Then go on, following what it says.
+  </client_note>
+  ```
+
+  It goes with the words, also into a fresh run, and never into a tool's result. However many messages came,
+  it stands there once, behind the last of the user's and before a parent agent's that follows. It is
+  not repeated where the words are told as history. The older wrapper and a parent agent's message bring none.
 
   The gateway takes the words out of it, whole, also when they hold a closing tag themselves. The
   wrapper is recognised only in a message whose role is `user`, and only as the whole of a text. In

@@ -963,22 +963,83 @@ fn a_parents_message_reaches_the_waiting_run_outside_the_results() {
     }
 }
 
+/// What Switch asks for with the newer wrapper, as the gateway tells it.
+const ANSWER: &str = "<client_note>\nFrom the app, not written by the user. The user's message just before this note \
+    came while you were working. If it asks something, answer it in visible text before your next tool call: the user \
+    does not see your thinking. Then go on, following what it says.\n</client_note>";
+
+/// A prompt without what the model itself said: the fake one repeats all it hears.
+fn without_answers(prompt: &str) -> String {
+    let mut parts = prompt.split("<assistant ");
+    let first = parts.next().unwrap().to_owned();
+    first + &parts.map(|part| part.split_once("</assistant ").unwrap().1).collect::<String>()
+}
+
+/// Two messages, each in a user message of its own, with the client's notes around the first.
 #[test]
-fn the_newer_wording_around_the_users_words_is_known() {
+fn the_newer_wrapper_asks_for_a_visible_answer_once_and_beside_the_words() {
     for api in ALL {
         let mut talk = Talk::begin(api, true, "start");
-        talk.answer_calls(&["Paris: 20"], &[NOTICE.into(), wrap_asking(WISH), wrap("And be brief."), NOTE.into()]);
+        talk.answer_calls(&["Paris: 20"], &[NOTICE.into(), wrap_asking(WISH), NOTE.into()]);
+        talk.messages.push(user(&wrap_asking("And be brief.")));
         talk.send();
-        assert_eq!(talk.heard(), (vec![format!("{WISH}\n\nAnd be brief.")], talk.processes(1)), "{api:?}");
-        assert!(!talk.results().contains(WISH), "{api:?}");
+        let said = talk.said();
+        let words = format!("{WISH}\n\nAnd be brief.");
+        if api == Agy {
+            let (user, rest) = said.split_once("\n</user k=\"").expect("the user's fence");
+            assert!(user.starts_with("\nThe user now says:\n<user k=\"") && user.ends_with(&format!("\">\n{words}")));
+            assert_eq!(rest.split_once("\">\n\n").unwrap().1.trim_end(), ANSWER, "after the user's fence");
+        } else {
+            assert_eq!(said, format!("{words}\n\n{ANSWER}"), "{api:?}");
+        }
+        assert!(!talk.results().contains(WISH) && !talk.results().contains("in visible text"), "{api:?}");
+        assert_eq!(talk.records().len(), talk.processes(1), "{api:?}: {}", talk.g.log());
+        // Neither the next step nor a fresh run is told of it again for a message of the history.
+        talk.answer_calls(&["Rome: 25"], &[]);
+        talk.messages[0] = user("start with a summary of this");
+        talk.send();
+        let records = talk.records();
+        let prompts: Vec<_> = records.iter().map(|r| without_answers(r["prompt"].as_str().unwrap())).collect();
+        let fresh = prompts.iter().find(|p| p.contains("a summary of this")).unwrap();
+        assert!([WISH, "And be brief."].iter().all(|w| fresh.contains(&format!("\">\n{w}\n</user k=\""))), "{fresh}");
+        assert!(!fresh.contains("in visible text"), "{api:?}: {fresh}");
         talk.end();
     }
 }
 
 #[test]
+fn a_fresh_run_is_asked_for_a_visible_answer_too() {
+    let end = format!("\nThe user now says:\n{WISH}\n\n{ANSWER}");
+    for (api, model) in [(Messages, "claude-haiku-4-5-20251001"), (Chat, "claude-sonnet-4-6")] {
+        let mut old = script();
+        old["model"] = json!(model);
+        let mut talk = Talk::with(api, true, "start", old);
+        talk.answer_calls(&["Paris: 20"], &[wrap_asking(WISH), NOTE.into()]);
+        talk.send();
+        assert_eq!((talk.said(), talk.records().len()), (end.clone(), 2), "{api:?}");
+        talk.end();
+    }
+    // An Antigravity conversation that is not there any more, and a Codex run that refused the words.
+    let mut script = script();
+    script["scenarios"][0]["missing"] = json!(true);
+    for (api, start) in [(Agy, "start"), (Codex, "refuses")] {
+        let mut talk = Talk::with(api, true, start, script.clone());
+        talk.answer_calls(&["Paris: 20"], &[wrap_asking(WISH)]);
+        if api == Codex {
+            assert_eq!(talk.post().status, 502);
+            talk.g.wait_log("run ended:");
+        }
+        talk.send();
+        let records = talk.records();
+        let mut prompts = records.iter().map(|r| r["prompt"].as_str().unwrap());
+        let whole = prompts.find(|p| p.starts_with("Earlier in this conversation")).expect("the whole conversation");
+        assert!(whole.ends_with(&end) && whole.matches("in visible text").count() == 1, "{api:?}: {whole}");
+    }
+}
+#[test]
 fn the_user_and_the_parent_together_keep_their_order_and_their_names() {
     for api in ALL {
-        for wrapped in [wrap(WISH), wrap_asking(WISH)] {
+        for (wrapped, asks) in [(wrap(WISH), 0), (wrap_asking(WISH), 1)] {
             let mut talk = Talk::begin(api, true, "start");
             talk.answer_calls(&["Paris: 20"], &[NOTICE.into(), wrapped, relay(ORDER), relay("Two."), LIMITS.into()]);
             talk.send();
@@ -986,6 +1047,9 @@ fn the_user_and_the_parent_together_keep_their_order_and_their_names() {
             let (inside, around) = parents(&said);
             assert_eq!(inside, [format!("{LABEL}{ORDER}"), format!("{LABEL}Two.")], "{api:?}: {said}");
             assert!(around.contains(WISH) && said.find(WISH) < said.find(ORDER), "{api:?}: {said}");
+            // The note on the user's message stands with it, before the parent's.
+            assert_eq!(said.matches("in visible text").count(), asks, "{api:?}: {said}");
+            assert_eq!(said.split(ORDER).next().unwrap().matches(ANSWER).count(), asks, "{api:?}: {said}");
             let results = talk.results();
             assert!(results.contains(&format!("Paris: 20{SENT_WITH_RESULTS}{NOTICE}\n\n{LIMITS}")), "{results}");
             assert_eq!(talk.records().len(), talk.processes(1), "{api:?}: {}", talk.g.log());
@@ -995,7 +1059,7 @@ fn the_user_and_the_parent_together_keep_their_order_and_their_names() {
     // The parent first, each in a text of its own.
     for api in ALL {
         let mut talk = Talk::begin(api, true, "start");
-        let texts = [relay(ORDER), wrap(WISH)];
+        let texts = [relay(ORDER), wrap_asking(WISH)];
         if api == Messages {
             talk.answer_calls(&["Paris: 20"], &texts);
         } else {
@@ -1008,6 +1072,7 @@ fn the_user_and_the_parent_together_keep_their_order_and_their_names() {
         let (inside, around) = parents(&said);
         assert_eq!(inside, [format!("{LABEL}{ORDER}")], "{api:?}: {said}");
         assert!(around.contains(WISH) && said.find(ORDER) < said.find(WISH), "{api:?}: {said}");
+        assert_eq!(said.split_once(WISH).unwrap().1.matches(ANSWER).count(), 1, "{api:?}: {said}");
         if api == Agy {
             let (parent, user) = said.split_once("\nThe user now says:\n").expect("a heading for each");
             assert!(parent.contains(ORDER) && !user.contains(ORDER), "{said}");
