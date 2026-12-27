@@ -103,14 +103,12 @@ impl Sent {
         }
     }
 
-    /// `calls`: the response ends with tool calls; a whole one then keeps its text as it is.
     pub(super) fn take(&mut self, calls: bool) -> String {
         let mut text = std::mem::take(&mut self.text);
         if let Some(fence) = &mut self.fence {
             text.push_str(&fence.flush());
-        }
-        if self.whole_json && !calls {
-            text = openai::json_answer(&text);
+        } else if self.whole_json {
+            text = if calls { openai::FenceFilter::whole(&text) } else { openai::json_answer(&text) };
         }
         text
     }

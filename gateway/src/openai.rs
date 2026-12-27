@@ -1625,6 +1625,14 @@ enum FenceState {
 const FENCE_LINE_MAX: usize = 32;
 
 impl FenceFilter {
+    /// The same fence removal when the answer was collected rather than streamed.
+    pub(crate) fn whole(text: &str) -> String {
+        let mut filter = Self::default();
+        let mut out = filter.push(text);
+        out.push_str(&filter.flush());
+        out
+    }
+
     pub fn push(&mut self, text: &str) -> String {
         self.held.push_str(text);
         match self.state {
@@ -1633,7 +1641,7 @@ impl FenceFilter {
                 let start = self.held.trim_start();
                 if start.starts_with("```") {
                     match start.find('\n') {
-                        Some(end) => {
+                        Some(end) if end <= FENCE_LINE_MAX => {
                             let line = start[3..end].trim();
                             if line.is_empty() || line.eq_ignore_ascii_case("json") {
                                 self.held = start[end + 1..].to_string();
@@ -1645,7 +1653,7 @@ impl FenceFilter {
                             }
                         }
                         None if start.len() <= FENCE_LINE_MAX => String::new(),
-                        None => {
+                        _ => {
                             self.state = FenceState::Plain;
                             std::mem::take(&mut self.held)
                         }

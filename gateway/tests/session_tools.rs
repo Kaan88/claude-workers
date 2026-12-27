@@ -39,6 +39,8 @@ fn script() -> Value {
         {"when":"json after a space","steps":[{"text":" {\"a\": 1}"}]},
         {"when":"tool then flood","steps":[call,{"big_text":90 * 64 * 1024}]},
         {"when":"json and a tool","steps":[{"text":FENCED},call,{"text":FENCED}]},
+        {"when":"json between tools","steps":[call,{"text":"```jso"},{"text":"n\n{\"a\": 1}\n``"},
+            {"text":"`"},call,{"text":"finished"}]},
         {"when":"second summary","steps":[{"text":"second answer"}]},
         {"when":"first summary","steps":[call,{"text":"first answer"}]},
         {"when":"original text","steps":[{"text":"working \n"},call,{"text":"still working \n"},call,
@@ -1159,7 +1161,7 @@ fn a_json_answer_with_thinking_inside_keeps_the_conversation() {
     }
 }
 
-/// Each answer of a tool exchange has its own form: a whole one keeps the fence before a call.
+/// Both transports strip the same fence before a call.
 #[test]
 fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
     for api in [Chat, Messages, Codex, Agy] {
@@ -1167,7 +1169,7 @@ fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
             let g = api.gateway(&[]);
             let mut body = api.json_body("json and a tool");
             let mut first = api.kept(&g, &mut body, stream);
-            assert_eq!(*api.text_mut(&mut first), if stream { "{\"a\": 1}" } else { FENCED });
+            assert_eq!(*api.text_mut(&mut first), "{\"a\": 1}");
             api.round(&mut body, first);
             let mut last = api.kept(&g, &mut body, !stream);
             assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
@@ -1175,6 +1177,30 @@ fn json_text_beside_a_tool_call_keeps_the_waiting_run_and_the_conversation() {
             body["messages"].as_array_mut().unwrap().extend([last, user("new question")]);
             api.kept(&g, &mut body, stream);
             assert!(api.went_on(&g), "{api:?} stream={stream}: {}", g.log());
+            finish(&g);
+        }
+    }
+}
+
+#[test]
+fn replay_with_stream_flipped_keeps_the_waiting_run() {
+    for api in [Chat, Messages] {
+        for stream in [false, true] {
+            let g = api.gateway(&[]);
+            let mut body = api.json_body("json between tools");
+            let first = api.kept(&g, &mut body, false);
+            api.round(&mut body, first);
+
+            let mut original = api.kept(&g, &mut body, stream);
+            let mut replay = api.kept(&g, &mut body, !stream);
+            assert_eq!(*api.text_mut(&mut original), "{\"a\": 1}");
+            assert_eq!(*api.text_mut(&mut replay), *api.text_mut(&mut original));
+            assert_eq!(api.result(&replay, "found"), api.result(&original, "found"));
+
+            api.round(&mut body, replay);
+            let mut last = api.kept(&g, &mut body, stream);
+            assert_eq!(*api.text_mut(&mut last), "finished");
+            assert_eq!(g.records().len(), 1, "{api:?} stream={stream}: {}", g.log());
             finish(&g);
         }
     }

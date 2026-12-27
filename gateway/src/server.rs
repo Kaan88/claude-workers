@@ -1791,7 +1791,11 @@ async fn whole(
                 return whole_error(protocol, &message);
             }
         };
-    let mut answer = if json && finish == Some(Finish::Stop) { openai::json_answer(&text) } else { text };
+    let mut answer = match (json, &finish) {
+        (true, None) => FenceFilter::whole(&text),
+        (true, Some(Finish::Stop)) => openai::json_answer(&text),
+        _ => text,
+    };
     if json {
         // One text, also when thinking came between its pieces: a client reads the JSON from one
         // item, and a session compares what the client sends back with this text.
