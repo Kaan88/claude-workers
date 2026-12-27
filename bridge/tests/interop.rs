@@ -202,6 +202,7 @@ fn mcp_responses_match_legacy_fixtures() {
                     .to_string_lossy()
                     .into_owned(),
             ),
+            ("WORKERS_TIMEOUT_MS", "3600000".into()),
             ("WORKERS_MAX_CONCURRENT", "5".into()),
             ("WORKERS_LOCAL_CONCURRENT", "6".into()),
             ("WORKERS_MIN_FREE_MB", "2048".into()),
