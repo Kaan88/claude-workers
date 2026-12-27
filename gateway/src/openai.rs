@@ -2546,7 +2546,7 @@ mod tests {
         }
         // A picture sent with the words is the user's too.
         let mut pictured = said(&[&asking("look")]);
-        pictured.push_image(Image { media_type: "image/png".into(), data: "aGk=".into() });
+        pictured.push_image(Image { media_type: "image/png", data: "aGk=".into() });
         assert!(matches!(&pictured.plain().0[..], [Part::Text(_), Part::Image(_), Part::Text(note)] if *note == fence));
 
         let tool = || Message::Tool { call_id: "a".into(), text: "1".into(), is_error: false, images: vec![] };
