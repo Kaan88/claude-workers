@@ -757,12 +757,25 @@ and subagents. A new message without the pending tool results ends the waiting
 run in that session and starts from the supplied history. The gateway cannot
 undo tools the client has already run. Include their results in the history
 when they matter. A session still starting or generating returns a retryable
-429 `session_busy` instead. While a turn is live, the gateway also remembers its most
-recent 1,024 accepted tool-result follow-ups in that key, session, account and route
-scope. Retrying one with the same normalized history and run settings returns
-`session_busy` without replacing the run, even if the run is now waiting for a later
-round. This does not cache the lost response or prevent an edited history or the next
-user turn from starting normally.
+429 `session_busy` instead.
+
+### Retrying a tool follow-up
+
+On Chat Completions, Messages and Responses, resend the same tool follow-up if its
+answer was lost. Once it has parked another tool round, the gateway returns that
+whole answer again with the original response and call IDs, text, visible thinking
+and usage. Either streaming or JSON works. No tools or model work are repeated, and
+the replay adds no model usage to the totals. This works with or without a session
+header, but the key, session (if any), route, public/private access and account must
+match the accepted request.
+
+If the model is still working on the follow-up, retry after the five-second
+`session_busy` hint. An older response, or one that exceeded the 256 KiB replay
+budget, gets a non-retryable 409 `tool_response_unavailable`. The gateway holds
+only one replayable answer and up to 1,024 follow-up receipts per live run. A run
+at that receipt limit cannot park another tool round. Nothing survives the run
+ending. Edited or rewound history and new user turns still follow the normal
+continuation rules.
 
 A session can change its model between Claude, Codex and Antigravity, also
 while a tool call waits. The gateway ends the session's waiting or idle run of
@@ -1064,7 +1077,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   CLI goes on with them by itself, and that is part of the same answer. A CLI that refuses the words, or
   says nothing of them for 10 seconds, gets no results either: the answer fails (502), and sending the
   request again starts a fresh run that has the words. While a run is at work on them, the same request
-  gets 429 (`session_busy`), also without a session ID. Words too long for Antigravity are refused (400)
+  gets 429 (`session_busy`), also without a session ID. Once a new tool round is waiting, the
+  retry can get its parked answer as described above. Words too long for Antigravity are refused (400)
   and the run goes on waiting. In the history of later requests, and in a fresh run, the words are a message
   of the user's, and the client's notes around them are fenced apart from it.
 - **[Effort](../README.md#effort)**: omit the field for the model's default. Read
@@ -1266,15 +1280,17 @@ same way). A conversation of several turns begins with the gateway's own words a
     Vercel AI SDK's Responses client was checked as well, through OpenCode 2.4.3 with
     `@ai-sdk/openai`: two tool rounds and the summary in one run.
   - **Thinking**: opt in with `reasoning.summary` set to `auto`, `concise` or `detailed`.
-    The response echoes the recognized value, or `null` if absent or unrecognized. The gateway
-    relays the visible summary the CLI provides, without changing its length. Each visible block
+    Deprecated `reasoning.generate_summary` also works when `reasoning.summary` is absent;
+    the modern field wins even if it is `null`. The response echoes the recognized value in
+    `reasoning.summary`, or `null` if absent or unrecognized. The gateway relays the visible
+    summary the CLI provides, without changing its length. Each visible block
     becomes a `reasoning` item with `"summary": [{"type": "summary_text", "text": "..."}]`, before
     the text or the call it belongs to, in a whole answer and in a stream (`response.output_item.added`,
     `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` and `.done`,
     `response.reasoning_summary_part.done`, `response.output_item.done`). A block with no text or
     encrypted by the service makes no item; signatures and `encrypted_content` are never sent.
     See "Where thinking is shown" below.
-  - It keeps no state: `store` is accepted and the answer says `store: false`;
+  - It keeps no stored responses: `store` is accepted and the answer says `store: false`;
     `previous_response_id`, `conversation`, a stored `prompt`, `item_reference` items and
     `background: true` are refused with a 400 (`the gateway keeps no stored responses,
     conversations or prompts; send the whole conversation in input`). `include`, `truncation`,
@@ -1335,23 +1351,24 @@ same way). A conversation of several turns begins with the gateway's own words a
   cancelled is one of these: its client gets `the run was cancelled by the operator`, as a 502 or
   as the stream's error, and an SDK does not start it again), which the OpenAI
   and Anthropic SDKs follow over their own guess from the status; a retryable 429 also says
-  `retry-after: 1`. The Messages routes have
+  `retry-after: 1` by default. The Messages routes have
   Anthropic's, `{"type": "error", "error": {"type", "message"}, "request_id"}`, with Anthropic's
   error types (`invalid_request_error` 400, 405, 409, 410; `authentication_error` 401;
   `not_found_error` 404; `request_too_large` 413; `rate_limit_error` 429; `api_error` 5xx). A
   model the gateway does not offer is a 404, as with both services.
-- **Session and tool refusals** include `error.code` on Chat Completions and
-  Messages. Only the first case below sets `x-should-retry: true` and
-  `retry-after: 1`. The others set `x-should-retry: false` and omit `retry-after`.
-  - 429 `session_busy`: the session is starting, still answering, or has already accepted this
-    tool follow-up and the turn is still live.
+- **Session and tool refusals** include `error.code` on Chat Completions,
+  Messages and Responses. Only `session_busy` is retryable.
+  - 429 `session_busy`: the session is starting or still answering (retry after
+    one second); an accepted tool follow-up still being answered says five seconds.
+  - 409 `tool_response_unavailable`: an exact follow-up was already accepted but
+    its answer is no longer replayable. It is never sent to the model again while
+    that run lives.
   - 409 `tool_results_mismatch`: the results do not fit the waiting turn.
-  - 409 `tool_results_scope_mismatch`: a live result belongs to another account
-    or session of the same key. Session runs also require the original route
-    and public/private scope. A change of model, also to another CLI, is no
-    such case. Without a session on either request, the route
-    and public/private scope may change. Call IDs from another key are treated
-    exactly like unknown IDs.
+  - 409 `tool_results_scope_mismatch`: a live result belongs to the wrong account
+    or session of the same key, or an exact retry came from outside the accepted
+    follow-up's scope. A live result by itself from a different key is still
+    treated like an unknown ID. Without sessions, ordinary tool continuation may
+    still change the route or public/private scope; replay may not.
   - 400 `invalid_session`: the header is repeated, malformed, sent without
     authentication or used on a generation route other than Chat Completions
     or Messages.
@@ -1367,9 +1384,10 @@ same way). A conversation of several turns begins with the gateway's own words a
     Seen with CLI 2.1.333 and a conversation of 600000 tokens for a model that takes 200000.
   - **The login's plan is exhausted**: 429 with the affected login, `rate_limit_error` (on
     OpenAI routes, type `requests` and code `rate_limit_exceeded`) and `x-should-retry: false`.
-    Resets in Unix seconds or milliseconds are normalized to seconds in `error.resets_at`;
-    `Retry-After` is the wait in seconds. With no reset, a past reset, or a reset more than
-    366 days away, the message says it is unknown, `resets_at` is omitted, and `Retry-After: 300`.
+    Resets in Unix seconds or milliseconds are exposed as Unix seconds in `error.resets_at`.
+    The precise positive wait is rounded up for `Retry-After`; it is 0 if a known reset
+    passes before the response is written. A missing, already expired, or more than
+    366-day reset at detection is unknown: `resets_at` is omitted and `Retry-After: 300`.
   - **Temporary provider capacity shortage**: 429 with the affected login and
     `Retry-After: 5`, not a usage limit (OpenAI code `capacity_unavailable`).
   - These 429s can also be sent for a streaming request before it starts emitting visible output or
