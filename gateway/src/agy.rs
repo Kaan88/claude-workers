@@ -526,7 +526,14 @@ impl LongResults {
     /// history: the ids the model was given come from the text, so they are the same again. Each of
     /// their parts may be read once more.
     pub fn restore(&self, history: &[Message]) {
-        for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
+        let boundaries =
+            history.iter().enumerate().filter_map(|(i, m)| matches!(m, Message::Assistant { .. }).then_some(i));
+        let mut start = 0;
+        for end in boundaries.chain([history.len()]) {
+            // Keep the assistant at the start of each slice. Without it, follow-up detection
+            // assumes a bare result and skips reminders before the first tool result.
+            let turn = &history[start..end];
+            start = end;
             // As `server::results_of` read them when they came.
             let (results, with_words) = match openai::after_results_of(turn) {
                 Some(AfterResults::Reminders(with)) => (with, false),
@@ -1025,6 +1032,35 @@ mod tests {
             let starts = |long: &LongResults| long.kept.lock().unwrap().results[0].starts.clone();
             assert_eq!(starts(&long), starts(&again));
         }
+    }
+
+    #[test]
+    fn review_restore_keeps_the_id_with_a_reminder_before_the_first_result() {
+        let history = [
+            Message::User("Read the file".into()),
+            Message::Assistant {
+                text: String::new(),
+                calls: ["first", "last"]
+                    .map(|id| openai::CallIn { id: id.into(), name: "read".into(), arguments: "{}".into() })
+                    .to_vec(),
+            },
+            Message::User("<system-reminder>Keep the exact result.</system-reminder>".into()),
+            Message::Tool { call_id: "first".into(), text: "short".into(), is_error: false, images: vec![] },
+            Message::Tool { call_id: "last".into(), text: "data\n".repeat(10_000), is_error: false, images: vec![] },
+        ];
+        let Some(AfterResults::Reminders(sent)) = openai::after_results_of(&history) else { panic!() };
+        let result = sent.last().unwrap();
+        let live = LongResults::new(&[], 100_000);
+        let first = live.first(result.text.clone(), result.is_error, result.notes);
+        assert!(first.contains("Keep the exact result."));
+        let args = json!({"result": first.split('"').nth(1).unwrap(), "part": 2});
+        let part = live.part(&args).unwrap();
+
+        let restored = LongResults::new(&[], 100_000);
+        let mut history = history.to_vec();
+        history.push(Message::Assistant { text: "Read it.".into(), calls: vec![] });
+        restored.restore(&history);
+        assert_eq!(restored.part(&args), Ok(part));
     }
 
     #[test]
