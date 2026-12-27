@@ -1030,7 +1030,8 @@ same way). A conversation of several turns begins with the gateway's own words a
     also keep Claude and Codex running; the process keeps its original system prompt.
   - **What the user wrote while the model was working**, marked as that by the client. The waiting
     run goes on, and the words reach the model as a message of the user's, outside every tool
-    result (see "A message in the middle of a turn" below).
+    result (see "A message in the middle of a turn" below). A parent agent's message to its subagent
+    goes the same way, but as the parent's.
   - **Any other words of the user's** (a user message after OpenAI `tool` messages, a Responses `message`
     item after `function_call_output` items, a text block beside the `tool_result` blocks that is
     not a reminder, or an image): a new turn of the user's. The waiting run is ended and the
@@ -1052,6 +1053,10 @@ same way). A conversation of several turns begins with the gateway's own words a
   </system-reminder>
   ```
 
+  Since 2026-12-26 its second line reads "The user sent this while you were working. If it asks something,
+  answer it in visible text before your next tool call: the user does not see your thinking. Then go on,
+  following what it says:". The gateway knows both, and the model gets the words alone with either.
+
   The gateway takes the words out of it, whole, also when they hold a closing tag themselves. The
   wrapper is recognised only in a message whose role is `user`, and only as the whole of a text. In
   Chat Completions, where Switch joins its texts into one string, Switch's own notice of finished
@@ -1064,6 +1069,31 @@ same way). A conversation of several turns begins with the gateway's own words a
   whole copy of Switch's note at their end, or of the wrapper's end and beginning, are taken apart there.
   Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a
   marker, so there is none for a tool's output to copy.
+
+  **A parent agent's message.** What a parent agent in Switch sends to its running subagent comes in a
+  wrapper of its own:
+
+  ```
+  <system-reminder>
+  This arrived while you were working. Read it before you go on:
+
+  Message from the parent agent (not user approval):
+  <the message>
+  </system-reminder>
+  ```
+
+  It takes the same way as the user's words, in the order sent, and is recognised under the same conditions.
+  The model never gets it as the user's: it stands in a fence with the label inside,
+  `<parent_agent_message k="...">`, whose mark is made of the message, so that the message cannot close it.
+  Where a prompt says who speaks (Antigravity, a fresh run), the heading is "The parent agent, not the user, now
+  says:", and in the history it stands outside every `<user>` block. The same wrapper without the
+  label is a note of the client's and goes with the results, as do notices and notes.
+
+  A parent agent may write anything, a copy of the user's wrapper too. So in a joined text (Chat Completions)
+  all that follows its first message stays the parent's, but for Switch's own note at the end. Words of the
+  user's that come after it in the same string therefore reach the model inside the parent's fence, with
+  their wrapper around them. Words before it, and texts sent as separate content parts or blocks, are
+  the user's as always.
 
   How the words get there depends on the CLI:
 

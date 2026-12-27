@@ -924,8 +924,8 @@ struct Follow {
 /// of the client itself (Claude Code's `<system-reminder>` blocks) go with the results into the
 /// run that waits for exactly these results. What the user wrote while the model was working,
 /// marked as that by the client, goes into that run too, but as a message of the user's outside
-/// the results. Other words of the user's are a new turn, and so are those for a run that cannot
-/// take any (`RunHandle::takes_words`): the waiting run is ended and the request starts a fresh
+/// the results; so does a parent agent's message, as the parent's. Other words of the user's are
+/// a new turn, and so are those for a run that cannot take any (`RunHandle::takes_words`): the waiting run is ended and the request starts a fresh
 /// run from the whole conversation, where they are the user's message and not part of a tool's
 /// output. When no run waits, nothing is changed
 /// either way: the request starts a fresh run as it was sent.

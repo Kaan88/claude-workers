@@ -346,7 +346,7 @@ pub fn prompt(content: &Content) -> (String, Vec<Image>) {
     let mut images = Vec::new();
     for part in &content.plain().0 {
         match part {
-            Part::Text(t) | Part::Words(t) => text.push_str(t),
+            Part::Text(t) | Part::Words(t) | Part::Relayed(t) => text.push_str(t),
             Part::Image(image) => {
                 images.push(image.clone());
                 text.push_str(&format!("[image {}]", images.len()));
@@ -505,7 +505,7 @@ impl Translator {
             .0
             .iter()
             .map(|part| match part {
-                Part::Text(t) | Part::Words(t) => app_text(t),
+                Part::Text(t) | Part::Words(t) | Part::Relayed(t) => app_text(t),
                 Part::Image(i) => {
                     let url = format!("data:{};base64,{}", i.media_type, i.data);
                     serde_json::json!({"type": "image", "url": url})
