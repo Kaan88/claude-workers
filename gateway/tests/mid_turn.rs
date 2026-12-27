@@ -1328,3 +1328,25 @@ fn a_reminder_after_the_users_words_is_not_the_users() {
         }
     }
 }
+
+/// A separate text cannot hide a second message, so a file quoted in one stays the client's note,
+/// also when it ends in a copy of the user's wrapper.
+#[test]
+fn a_quoted_wrapper_in_a_separate_text_is_a_note() {
+    for wrapped in [wrap(WISH), wrap_asking(WISH), relay(WISH), relay_sealed(WISH)] {
+        let text = format!("<system-reminder>\na file:\nsome lines\n</system-reminder>\n{wrapped}");
+        for api in ALL {
+            let mut talk = Talk::begin(api, true, "start");
+            if api == Messages {
+                talk.answer_calls(&["Paris: 20"], std::slice::from_ref(&text));
+            } else {
+                talk.answer_calls(&["Paris: 20"], &[]);
+                talk.messages.push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
+            }
+            talk.send();
+            assert_eq!((talk.said().as_str(), talk.records().len()), ("", 1), "{api:?}");
+            assert!(talk.results().contains(&format!("Paris: 20{SENT_WITH_RESULTS}{text}")), "{api:?}");
+            talk.end();
+        }
+    }
+}

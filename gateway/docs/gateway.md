@@ -1081,7 +1081,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   notice that hold its closing tag (`</task-notification>`, `</chat-message>`), or any message after a notice
   of a kind the gateway does not know. One case cannot be seen in a joined text: words that hold a
   whole copy of Switch's note at their end, or of the wrapper's end and beginning, are taken apart there.
-  Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a
+  Separate text blocks (`/v1/messages`, content parts) have no such cases:
+  a reminder that quotes a file with a copy of the wrapper in it goes with the results there. The model is never told of a
   marker, so there is none for a tool's output to copy.
 
   **A parent agent's message.** What a parent agent in Switch sends to its running subagent comes in a
@@ -1116,7 +1117,10 @@ same way). A conversation of several turns begins with the gateway's own words a
 
   Another reminder of the client's between the user's words and a parent agent's message in one string goes with
   the results. If there is anything but whole reminders between the two, it may be what the user typed: the
-  user's part then starts a new turn as it came, with the parent's message still apart from it.
+  user's part then starts a new turn as it came, with the parent's message still apart from it. One limit is
+  accepted: when a user's message in a joined text ends with a quoted reminder that is not closed, right after
+  a closing tag, and a parent's message follows, the wrapper's own end closes the quoted one, and that tail goes
+  with the results as a note.
 
   How the words get there depends on the CLI:
 

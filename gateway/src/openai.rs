@@ -410,6 +410,9 @@ pub enum Part {
     /// The client's note on the user's words before it (see [`ANSWER_NOTE`]). A model reads it once,
     /// behind the last of them, and not again when the words are history.
     Note(String),
+    /// Reminders joined into one text by the client, in which a message may stand that cannot be
+    /// told from the rest (see [`joined_rest`]): it starts a new turn, whole.
+    Unclear(String),
     Image(Image),
 }
 
@@ -447,7 +450,10 @@ impl Content {
     pub(crate) fn push_user_text(&mut self, text: &str, joined: bool) {
         match sent_meanwhile(text, joined) {
             Some(parts) => self.0.extend(parts),
-            None => self.push_text(text),
+            None => match joined_rest(text) {
+                unclear @ Part::Unclear(_) if joined => self.0.push(unclear),
+                _ => self.push_text(text),
+            },
         }
     }
 
@@ -489,7 +495,7 @@ impl Content {
     fn with_one_note(mut self) -> Content {
         if let Some(note) = self.take_note() {
             let users = |p: &Part| match p {
-                Part::Words(_) | Part::Image(_) => true,
+                Part::Words(_) | Part::Unclear(_) | Part::Image(_) => true,
                 Part::Text(text) => !text.trim().is_empty() && !only_notes(text),
                 Part::Relayed(_) | Part::Note(_) => false,
             };
@@ -526,7 +532,7 @@ impl Content {
                 out.push_text("\n\n");
             }
             match part {
-                Part::Text(t) | Part::Words(t) => out.push_text(t),
+                Part::Text(t) | Part::Words(t) | Part::Unclear(t) => out.push_text(t),
                 Part::Relayed(t) => out.push_text(&parents_block(t)),
                 Part::Note(t) => out.push_text(&format!("<client_note>\n{t}\n</client_note>")),
                 Part::Image(i) => out.push_image(i.clone()),
@@ -539,7 +545,9 @@ impl Content {
     pub fn append(&mut self, other: &Content) {
         for part in other.plain().0 {
             match part {
-                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) => self.push_text(&t),
+                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => {
+                    self.push_text(&t)
+                }
                 Part::Image(i) => self.push_image(i),
             }
         }
@@ -567,7 +575,7 @@ impl Content {
     /// The text with a marker in the place of each image (see `Image::marker`).
     pub(crate) fn marked_text(&self, viewer: &str) -> String {
         let part = |p: &Part| match p {
-            Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) => t.clone(),
+            Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => t.clone(),
             Part::Image(i) => i.marker(viewer),
         };
         self.plain().0.iter().map(part).collect()
@@ -579,7 +587,7 @@ impl Content {
             .0
             .iter()
             .map(|p| match p {
-                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) => {
+                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => {
                     json!({"type": "text", "text": t})
                 }
                 Part::Image(i) => i.block(),
@@ -913,7 +921,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
                     }
                     added.push_str(text);
                 }
-                Part::Text(_) | Part::Image(_) => return Some(AfterResults::UserTurn(results)),
+                Part::Text(_) | Part::Unclear(_) | Part::Image(_) => return Some(AfterResults::UserTurn(results)),
             }
         }
     }
@@ -1035,7 +1043,7 @@ fn split_wrappers<'a>(mut text: &'a str, open: impl Fn(&'a str) -> Option<&'a st
 /// the tags in it, but that is not relied on): then the notice's own end follows the copy. In such a
 /// text the end of one reminder and the beginning of another may also be words of the user's, or
 /// another reminder of the client's. Nobody can tell which, so nothing is taken out of it (see
-/// [`may_hold_words`]).
+/// [`may_hold_words`] and [`joined_rest`]).
 ///
 /// Where a text has a parent agent's message too, that one is always kept apart from the user's
 /// words: words that are not clear are then given as they came, which starts a new turn.
@@ -1064,7 +1072,9 @@ fn sent_meanwhile(text: &str, joined: bool) -> Option<Vec<Part>> {
             let after = after.strip_prefix('\n').unwrap_or(after);
             if any_open(after).is_none() {
                 // A note of the client's, or something unknown, which starts a new turn.
-                push_note(&mut parts, after);
+                if !after.is_empty() {
+                    parts.push(joined_rest(after));
+                }
                 break;
             }
             rest = after;
@@ -1185,11 +1195,20 @@ fn joins_reminders(text: &str) -> bool {
     text.split("</system-reminder>").skip(1).any(|rest| rest.trim_start().starts_with("<system-reminder>"))
 }
 
-/// Whether a text of reminders alone may hold a message that cannot be told from the rest (see
-/// [`sent_meanwhile`]), whatever the reminder before it is. It is not put into a tool's result: it
-/// starts a new turn, whole.
+/// Whether a text of reminders alone may hold words of the user's that cannot be told from the
+/// rest (see [`sent_meanwhile`]). It is not put into a tool's result: it starts a new turn, whole.
 fn may_hold_words(text: &str) -> bool {
-    words_open(text).is_some() || next_wrapper(text, any_open).is_some()
+    words_open(text).is_some() || (text.starts_with(NOTICES[0].0) && next_wrapper(text, words_open).is_some())
+}
+
+/// A joined text, or the rest of one, out of which no message was taken. When a message may stand
+/// behind a reminder in it, whatever that reminder is, it is not the client's note alone. A text that
+/// came by itself cannot hide a second one: what looks like it is quoted there.
+fn joined_rest(text: &str) -> Part {
+    if only_reminders(text) && next_wrapper(text, any_open).is_some() {
+        return Part::Unclear(text.to_owned());
+    }
+    Part::Text(text.to_owned())
 }
 
 /// A call whose result a new process gets as data.
@@ -2534,10 +2553,18 @@ mod tests {
             Part::Relayed(t) => ('p', t.strip_prefix(PARENTS_LABEL).expect("the label").to_owned()),
             Part::Note(t) => ('a', t.replace(ANSWER_NOTE, "")),
             Part::Text(t) if only_notes(&t) => ('n', t),
-            Part::Text(t) => ('?', t),
+            Part::Text(t) | Part::Unclear(t) => ('?', t),
             Part::Image(_) => panic!("no image was sent"),
         };
         sent_meanwhile(text, joined).map(|parts| parts.into_iter().map(piece).collect())
+    }
+
+    /// Whether a user message of this one text, joined or by itself, goes with the results as a note.
+    fn goes_with_results(text: &str, joined: bool) -> bool {
+        let mut content = Content::default();
+        content.push_user_text(text, joined);
+        let result = Message::Tool { call_id: "a".into(), text: "1".into(), is_error: false, images: vec![] };
+        matches!(after_results_of(&[result, Message::User(content)]), Some(AfterResults::Reminders(_)))
     }
 
     #[test]
@@ -2578,9 +2605,9 @@ mod tests {
             for message in [old(tag), asking(tag), older(tag), sealed(tag)] {
                 let quoted = format!("{notice}\n{message}");
                 assert_eq!(pieces(&quoted, true), None);
-                assert!(!only_notes(&quoted), "{quoted}");
+                assert!(!goes_with_results(&quoted, true), "{quoted}");
             }
-            assert!(only_notes(notice) && !may_hold_words(notice));
+            assert!(goes_with_results(notice, true) && goes_with_results(notice, false));
         }
         // The end of a sealed message is sure, and so is whose the next one is.
         let turns = [sealed("a"), asking("one"), sealed("b"), old("two")].join("\n");
@@ -2604,7 +2631,9 @@ mod tests {
             for message in [&parent, &old("hi"), &asking("hi")] {
                 let unknown = format!("{page}\n{message}");
                 assert_eq!(pieces(&unknown, true), None);
-                assert!(only_reminders(&unknown) && !only_notes(&unknown));
+                assert!(!goes_with_results(&unknown, true));
+                // By itself it is one text of the client's, which quotes the message.
+                assert!(goes_with_results(&unknown, false));
             }
             // Quoted in a notice or another reminder, or with more behind it, it is nobody's message.
             for not in [
