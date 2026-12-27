@@ -273,6 +273,11 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
         Some(Value::String(word)) => Some(openai::effort_of(word)?),
         Some(_) => return Err(Refusal::BadEffort),
     };
+    let summary = body
+        .get("reasoning")
+        .and_then(|r| r.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "auto" | "concise" | "detailed"));
     let max_tokens = openai::max_tokens_of(body.get("max_output_tokens"))?;
     let format = openai::format_of(format_value(&body).as_ref(), limits)?;
     let parallel_calls = body.get("parallel_tool_calls").and_then(Value::as_bool) != Some(false);
@@ -350,7 +355,7 @@ pub fn parse_request(body: &[u8], limits: &Limits, models: &[String]) -> Result<
     echo.insert("parallel_tool_calls".into(), json!(parallel_calls));
     echo.insert("max_output_tokens".into(), json!(max_tokens));
     echo.insert("text".into(), echo_text(format.as_ref(), &body));
-    echo.insert("reasoning".into(), json!({"effort": effort, "summary": null}));
+    echo.insert("reasoning".into(), json!({"effort": effort, "summary": summary}));
     echo.insert("metadata".into(), echo_metadata(body.get("metadata")));
     echo.insert("previous_response_id".into(), Value::Null);
     echo.insert("store".into(), json!(false));
@@ -533,8 +538,12 @@ impl Writer {
         Bytes::from(out)
     }
 
+    pub fn shows_thinking(&self) -> bool {
+        self.echo.fields.get("reasoning").is_some_and(|reasoning| reasoning["summary"].is_string())
+    }
+
     pub fn thinking(&mut self, text: &str) -> Vec<Bytes> {
-        if text.is_empty() {
+        if text.is_empty() || !self.shows_thinking() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -685,21 +694,34 @@ impl Writer {
         out
     }
 
-    /// A whole answer with ordered thinking and text blocks.
-    pub fn whole_blocks(&mut self, blocks: &[AnswerBlock], calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
+    /// A whole answer, with ordered thinking and text blocks only on opt-in.
+    pub fn whole_blocks(
+        &mut self,
+        text: &str,
+        blocks: &[AnswerBlock],
+        calls: &[OutCall],
+        usage: &Usage,
+        finish: &Finish,
+    ) -> Value {
         let mut output = Vec::new();
-        for block in blocks {
-            match block {
-                AnswerBlock::Thinking(thinking) if !thinking.is_empty() => {
-                    let id = self.item_id("rs");
-                    output.push(reasoning_item(&id, Some(thinking)));
+        if self.shows_thinking() {
+            for block in blocks {
+                match block {
+                    AnswerBlock::Thinking(thinking) if !thinking.is_empty() => {
+                        let id = self.item_id("rs");
+                        output.push(reasoning_item(&id, Some(thinking)));
+                    }
+                    AnswerBlock::Text(text) if !text.is_empty() => {
+                        let id = self.item_id("msg");
+                        output.push(text_item(&id, text, "completed"));
+                    }
+                    _ => {}
                 }
-                AnswerBlock::Text(text) if !text.is_empty() => {
-                    let id = self.item_id("msg");
-                    output.push(text_item(&id, text, "completed"));
-                }
-                _ => {}
             }
+        } else if !text.is_empty() {
+            // Suppressed thinking must not split the answer into separate messages.
+            let id = self.item_id("msg");
+            output.push(text_item(&id, text, "completed"));
         }
         for image in std::mem::take(&mut self.images) {
             let id = self.item_id("ig");
@@ -717,7 +739,7 @@ impl Writer {
     /// A whole answer.
     #[cfg(test)]
     pub fn whole(&mut self, text: &str, calls: &[OutCall], usage: &Usage, finish: &Finish) -> Value {
-        self.whole_blocks(&[AnswerBlock::Text(text.to_owned())], calls, usage, finish)
+        self.whole_blocks(text, &[AnswerBlock::Text(text.to_owned())], calls, usage, finish)
     }
 }
 
@@ -995,7 +1017,8 @@ mod tests {
     fn writes_reasoning_items_in_order_and_closes_cut_streams() {
         let calls = vec![OutCall { id: "call_1".into(), name: "t".into(), arguments: "{}".into() }];
         let usage = Usage { input: 3, output: 9, thinking: 5, ..Default::default() };
-        let mut w = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, Echo::default());
+        let (_, echo) = parse(json!({"model":"haiku", "input":"Ask", "reasoning":{"summary":"detailed"}})).unwrap();
+        let mut w = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, echo.clone());
         let mut all = vec![w.start()];
         all.extend(w.thinking("Step 1. "));
         all.extend(w.thinking("Step 2."));
@@ -1053,8 +1076,9 @@ mod tests {
         assert_eq!(output[3]["type"], "function_call");
 
         // Whole answer preserves exact block order before tool calls.
-        let mut w_whole = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, Echo::default());
+        let mut w_whole = Writer::new("resp_0123456789abcdef".into(), "fable".into(), 1, echo.clone());
         let whole = w_whole.whole_blocks(
+            "Answer.",
             &[
                 AnswerBlock::Thinking("Step 1. Step 2.".into()),
                 AnswerBlock::Thinking("Step 3.".into()),
@@ -1065,9 +1089,13 @@ mod tests {
             &Finish::Stop,
         );
         assert_eq!(whole["output"], json!(output));
+        assert_eq!(whole["reasoning"]["summary"], "detailed");
+        for event in [&data[0], &data[1], data.last().unwrap()] {
+            assert_eq!(event["response"]["reasoning"]["summary"], "detailed");
+        }
 
         // Cut-off stream during thinking closes the partial reasoning item before response.failed.
-        let mut cut = Writer::new("resp_cut00".into(), "fable".into(), 1, Echo::default());
+        let mut cut = Writer::new("resp_cut00".into(), "fable".into(), 1, echo);
         let mut cut_bytes = vec![cut.start()];
         cut_bytes.extend(cut.thinking("Half thought"));
         cut_bytes.extend(cut.error(&"upstream failed".into(), "server_error"));

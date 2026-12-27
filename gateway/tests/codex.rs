@@ -454,7 +454,8 @@ fn gateway_regression_codex_summary_in_messages_and_responses() {
     );
     for stream in [false, true] {
         for tools in [false, true] {
-            let mut body = json!({"model":CODEX_MODEL,"stream":stream,"input":"thinking"});
+            let mut body =
+                json!({"model":CODEX_MODEL,"stream":stream,"input":"thinking","reasoning":{"summary":"auto"}});
             if tools {
                 body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
             }

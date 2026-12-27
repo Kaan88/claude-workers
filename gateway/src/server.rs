@@ -1427,6 +1427,16 @@ impl Writer {
         }
     }
 
+    /// Can a nonempty thinking delta be the first visible output of this response?
+    fn shows_thinking(&self) -> bool {
+        match self {
+            Writer::OpenAi { .. } => true,
+            Writer::Anthropic(events) => events.show_thinking,
+            Writer::Responses(w) => w.shows_thinking(),
+            Writer::Completions { .. } | Writer::AnthropicCompletion(_) => false,
+        }
+    }
+
     fn thinking(&mut self, thinking: &str) -> Vec<Bytes> {
         match self {
             Writer::OpenAi { chunks, reasoning, .. } => {
@@ -1540,7 +1550,7 @@ impl Writer {
                 answer
             }
             Writer::Completions { chunks, .. } => chunks.whole(text, usage, finish),
-            Writer::Responses(w) => w.whole_blocks(blocks, calls, usage, finish),
+            Writer::Responses(w) => w.whole_blocks(text, blocks, calls, usage, finish),
             Writer::Anthropic(events) if events.show_thinking => {
                 anthropic::message_blocks(&events.id, &events.model, blocks, calls, usage, finish)
             }
@@ -1766,14 +1776,26 @@ async fn stream(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    // The CLI can announce a turn before the provider accepts it. Wait for output,
-    // a terminal event or the first heartbeat before choosing the HTTP status.
+    // The CLI can announce a turn before the provider accepts it. Wait for visible
+    // output, a terminal event or the first heartbeat before choosing the HTTP status.
     let mut initial_usage = None;
+    let mut fence = json.then(FenceFilter::default);
     let mut first = match tokio::time::timeout(heartbeat, async {
         loop {
             match events.recv().await {
                 Some(Event::Started(usage)) => initial_usage = Some(usage),
                 Some(Event::ImageReport(_) | Event::ThinkingDone) => {}
+                Some(Event::Thinking(t)) if t.is_empty() || !writer.shows_thinking() => {}
+                Some(Event::Images(images)) if images.is_empty() => {}
+                Some(Event::Text(t)) => {
+                    let t = match fence.as_mut() {
+                        Some(f) => f.push(&t),
+                        None => t,
+                    };
+                    if !t.is_empty() {
+                        break Some(Event::Text(t));
+                    }
+                }
                 event => break event,
             }
         }
@@ -1799,13 +1821,13 @@ async fn stream(
         if !started && first.is_none() && !send(Bytes::from_static(openai::HEARTBEAT)).await {
             return;
         }
-        let mut fence = json.then(FenceFilter::default);
         // Whether the answer has text so far (generated images follow it after a blank line).
         let mut any_text = false;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
-            let event = if first.is_some() {
+            let prefiltered = first.is_some();
+            let event = if prefiltered {
                 first.take()
             } else {
                 tokio::select! {
@@ -1848,8 +1870,8 @@ async fn stream(
                 }
                 Some(Event::Text(t)) => {
                     let t = match fence.as_mut() {
-                        Some(f) => f.push(&t),
-                        None => t,
+                        Some(f) if !prefiltered => f.push(&t),
+                        _ => t,
                     };
                     if !t.is_empty() {
                         any_text = true;

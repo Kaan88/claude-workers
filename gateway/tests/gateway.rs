@@ -1809,11 +1809,62 @@ fn items_of(response: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn review_hidden_thinking_keeps_early_refusals_at_http_429() {
+    let gateway = Gateway::start(
+        script(json!([
+            {"when":"usage refusal","steps":[{"thinking":["Visible summary."]},{"no_answer":"rate_limit"}]},
+            {"when":"capacity refusal","steps":[{"thinking":["Visible summary."]},{"no_answer":"overloaded"}]}
+        ])),
+        &[],
+        None,
+    );
+    for (prompt, wait) in [("usage refusal", "300"), ("capacity refusal", "5")] {
+        let mut body = json!({"model":"haiku","max_tokens":2048,"stream":true,"messages":[user(prompt)]});
+        let mut omitted = body.clone();
+        omitted["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        for request in [&body, &omitted] {
+            let answer = messages(gateway.addr, None, request);
+            assert_eq!((answer.status, header(&answer, "retry-after")), (429, Some(wait)), "{}", answer.body);
+            assert!(!answer.body.contains("Visible summary."));
+        }
+
+        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
+        let shown = messages(gateway.addr, None, &body);
+        let chat = gateway.chat(None, &json!({"model":"haiku","stream":true,"messages":[user(prompt)]}));
+        let mut body = json!({"model":"haiku","stream":true,"input":prompt});
+        let hidden = responses(&gateway, None, &body);
+        assert_eq!((hidden.status, header(&hidden, "retry-after")), (429, Some(wait)), "{}", hidden.body);
+        assert!(!hidden.body.contains("Visible summary."));
+
+        body["reasoning"] = json!({"summary":"auto"});
+        let responses = responses(&gateway, None, &body);
+        for reply in [shown, chat, responses] {
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert!(reply.body.contains("Visible summary.") && reply.body.contains(&format!("\"retry_after\":{wait}")));
+        }
+    }
+}
+
+#[test]
+fn review_responses_requires_summary_opt_in() {
+    let gateway = Gateway::start(thinking_script(), &[], None);
+    for stream in [false, true] {
+        let body = json!({"model":"haiku", "input":"Think aloud", "stream":stream, "tools":response_tools()});
+        let answer = responses(&gateway, None, &body);
+        assert!(!answer.body.contains("PLAN-") && !answer.body.contains("reasoning_summary"), "{}", answer.body);
+        let answer = response_of(&answer, stream);
+        assert_eq!(answer["reasoning"]["summary"], Value::Null);
+        assert_eq!(items_of(&answer), [("message", "Let me look. "), ("function_call", "search_mail")]);
+    }
+}
+
+#[test]
 fn responses_carry_the_visible_thinking_and_take_it_back_without_a_trace() {
     for stream in [false, true] {
         let gateway = Gateway::start(thinking_script(), &[], Some(KEY));
         let post = |input: &Value| {
-            let body = json!({"model": "haiku", "stream": stream, "input": input, "tools": response_tools()});
+            let body = json!({"model": "haiku", "stream": stream, "input": input, "tools": response_tools(),
+                "reasoning": {"summary":"auto"}});
             response_of(&responses(&gateway, Some(KEY), &body), stream)
         };
         let mut input = vec![user("Think aloud")];
@@ -1859,7 +1910,11 @@ fn responses_carry_the_visible_thinking_and_take_it_back_without_a_trace() {
 fn thinking_that_is_cut_off_or_empty_makes_no_wrong_item() {
     let gateway = Gateway::start(thinking_script(), &[], None);
     let ask = |text: &str, stream: bool| {
-        responses(&gateway, None, &json!({"model": "haiku", "input": text, "stream": stream}))
+        responses(
+            &gateway,
+            None,
+            &json!({"model": "haiku", "input": text, "stream": stream, "reasoning":{"summary":"concise"}}),
+        )
     };
     let failed = response_of(&ask("Break off", true), true);
     assert_eq!((&failed["status"], items_of(&failed)), (&json!("failed"), vec![("reasoning", "Half a ")]));
@@ -2060,6 +2115,7 @@ fn thinking_never_splits_a_json_answer() {
     for (ask, text) in [("Plain json", "{\"a\": 1}"), ("Fenced json", "{\"a\": 1}"), ("Look first", "Let me look.")] {
         for stream in [false, true] {
             let body = json!({"model": "haiku", "stream": stream, "input": ask, "tools": response_tools(),
+                "reasoning": {"summary":"auto"},
                 "text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}}});
             let response = response_of(&responses(&gateway, None, &body), stream);
             let responses_items: Vec<(&str, String)> = items_of(&response)
