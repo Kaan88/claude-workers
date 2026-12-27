@@ -31,6 +31,7 @@ use tokio::time::{sleep_until, timeout, Duration, Instant};
 use crate::agy;
 pub(crate) mod agy_session;
 mod conversation;
+pub(crate) mod replay;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -43,7 +44,7 @@ use crate::openai::{self, ChatRequest, OutCall, ToolDef, ToolOut};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Slot, SlotQueue, State};
 use crate::stream::{self, CliEvent, ToolUse, Turn, Usage};
-pub(crate) use conversation::{send_turn, session_id, Next, Restart};
+pub(crate) use conversation::{followup_id, send_turn, session_id, Next, Restart};
 
 /// What a run sends to the HTTP response attached to it.
 #[derive(Debug)]
@@ -73,6 +74,7 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Tokens {
     usage: Usage,
+    pub(crate) at: u64,
     payer: Option<Payer>,
 }
 
@@ -107,7 +109,7 @@ impl Payer {
     }
 
     fn tokens(&self, usage: Usage) -> Tokens {
-        Tokens { usage, payer: Some(self.clone()) }
+        Tokens { usage, at: crate::keys::now(), payer: Some(self.clone()) }
     }
 
     /// Counts tokens into the usage history that no response counts (its client had gone, or
@@ -598,7 +600,7 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
-    answered: Mutex<Vec<String>>,
+    retries: Mutex<replay::Retries>,
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
     abort: Notify,
@@ -677,9 +679,8 @@ impl RunHandle {
         self.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The calls a follow-up has taken, until the run waits again (see [`Registry::answering`]).
-    fn answered(&self) -> MutexGuard<'_, Vec<String>> {
-        self.answered.lock().unwrap_or_else(|e| e.into_inner())
+    fn retries(&self) -> MutexGuard<'_, replay::Retries> {
+        self.retries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key_matches(&self, presented: Option<&Secret>) -> bool {
@@ -971,16 +972,6 @@ impl Registry {
         results.iter().map(|t| inner.calls.get(&t.id).filter(|h| h.key_matches(key)).cloned()).collect()
     }
 
-    /// Whether a run of this key is at work on the results of these calls: the same request came
-    /// before, and its run would be there a second time.
-    pub(crate) fn answering(&self, results: &[ToolOut], key: Option<&Secret>) -> bool {
-        let inner = self.inner();
-        let runs: Vec<_> = inner.runs.values().filter(|h| !inner.is_leaving(&h.run_id)).cloned().collect();
-        drop(inner);
-        let has = |h: &RunHandle| results.iter().any(|t| h.answered().contains(&t.id));
-        runs.iter().any(|h| h.key_matches(key) && has(h))
-    }
-
     pub fn len(&self) -> usize {
         self.inner().runs.len()
     }
@@ -1191,8 +1182,8 @@ impl Registry {
         if let Some(c) = conversation.as_mut() {
             c.idle = calls.is_empty();
         }
-        handle.answered().clear();
         *parked = Some(Parked { calls: calls.to_vec(), since: Instant::now() });
+        handle.retries().park(!calls.is_empty());
     }
 
     fn add_calls(&self, ids: &[CallMap], handle: &Arc<RunHandle>) -> bool {
@@ -1295,7 +1286,18 @@ pub enum Continuation {
     Refuse,
 }
 
-pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
+#[cfg(test)]
+fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key: Option<&Secret>) -> Continuation {
+    continue_request(registry, trailing, model, key, None)
+}
+
+pub(crate) fn continue_request(
+    registry: &Registry,
+    trailing: &[ToolOut],
+    model: &str,
+    key: Option<&Secret>,
+    receipt: Option<replay::Receipt>,
+) -> Continuation {
     // Only runs of this key are looked at, before anything of a run is taken or ended.
     let handles = registry.waiting_all(trailing, key);
     let Some(handle) = handles.iter().flatten().next().cloned() else {
@@ -1313,8 +1315,9 @@ pub fn continuation(registry: &Registry, trailing: &[ToolOut], model: &str, key:
     }
     let taken = {
         let mut parked = handle.parked();
-        if let Some(parked) = parked.as_ref() {
-            *handle.answered() = parked.calls.iter().map(|c| c.gateway_id.clone()).collect();
+        if let Some(receipt) = receipt.filter(|_| parked.is_some()) {
+            // Publish the receipt before removing the original call IDs or releasing the lock.
+            handle.retries().start(receipt);
         }
         parked.take()
     };
@@ -2051,7 +2054,7 @@ async fn launch(
         long_results,
         follow_tx,
         parked: Mutex::new(None),
-        answered: Mutex::default(),
+        retries: Mutex::default(),
         // Claude: once the CLI says which model it runs.
         takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
         abort: Notify::new(),
@@ -2612,6 +2615,7 @@ impl Actor {
             }
         }
         let Some(sink) = self.sink.clone() else { return true };
+        self.handle.retries().record(&event);
         let stall = self.limits.followup_timeout;
         // The client may ask again the moment it has the end of its answer.
         let last = matches!(event, Event::Done(..) | Event::Error(_));
@@ -2938,6 +2942,7 @@ impl Actor {
                     && self.codex.is_none()
                     && !self.refused
                     && self.handle.conversation().as_ref().is_some_and(|c| c.reusable)
+                    && self.handle.retries().can_park()
                 {
                     if !self.flush_text().await {
                         return Some(End::ClientGone);
@@ -3125,6 +3130,10 @@ impl Actor {
         // making (an empty object would be a valid call the model never made): the answer ends.
         if calls.iter().any(|c| c.arguments.is_none()) {
             self.emit(Event::Error(BAD_CALL.into())).await;
+            return Some(End::Limit);
+        }
+        if !self.handle.retries().can_park() {
+            self.emit(Event::Error(TOO_MANY_ROUNDS.into())).await;
             return Some(End::Limit);
         }
         if let Some(end) = self.next_round().await {
@@ -3777,7 +3786,7 @@ mod tests {
             long_results: None,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
-            answered: Mutex::default(),
+            retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -3825,7 +3834,7 @@ mod tests {
             registry.insert_run(&h, None);
             let (tx, mut rx) = mpsc::channel(1);
             tx.try_send(Event::Text("full".into())).unwrap();
-            let tokens = Tokens { usage: Usage::default(), payer: None };
+            let tokens = Tokens { usage: Usage::default(), at: 0, payer: None };
             let delivery = h.send_event(&tx, Event::ToolCalls(vec![], tokens), || registry.wait_with(&h, &calls));
             tokio::pin!(delivery);
             tokio::select! {
@@ -4162,7 +4171,7 @@ mod tests {
             long_results: None,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
-            answered: Mutex::default(),
+            retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
             evict: Notify::new(),
@@ -4202,7 +4211,7 @@ mod tests {
                 long_results: None,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
-                answered: Mutex::default(),
+                retries: Mutex::default(),
                 takes_words: AtomicBool::new(true),
                 abort: Notify::new(),
                 evict: Notify::new(),

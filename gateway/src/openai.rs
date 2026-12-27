@@ -42,8 +42,10 @@ pub enum Refusal {
     Unauthorized,
     Busy,
     SessionBusy,
+    FollowupBusy,
     InvalidSession,
     ToolScope,
+    ToolResponseUnavailable,
     Mismatch,
     RunEnded,
     CliStart,
@@ -110,10 +112,10 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch | Refusal::ToolScope => 409,
+            Refusal::Mismatch | Refusal::ToolScope | Refusal::ToolResponseUnavailable => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
-            Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy => 429,
+            Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,
             Refusal::KeyAccount | Refusal::KeyModel | Refusal::KeyRoute | Refusal::WebOrigin | Refusal::ForeignHost => {
                 403
             }
@@ -185,7 +187,11 @@ impl Refusal {
             Refusal::Busy => "the gateway is busy; try again shortly",
             Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
             Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
-            Refusal::ToolScope => "the tool results belong to a different account, route or session",
+            Refusal::FollowupBusy => "the gateway is still answering this tool follow-up; wait before retrying",
+            Refusal::ToolScope => "the tool results belong to a different key, account, route or session",
+            Refusal::ToolResponseUnavailable => {
+                "this tool follow-up was already accepted, but its response is no longer available"
+            }
             Refusal::Mismatch => "the tool results do not match the run that is waiting for them",
             Refusal::RunEnded => "the run waiting for these tool results has ended",
             Refusal::CliStart => "the Claude CLI could not be started",
@@ -247,7 +253,8 @@ impl Refusal {
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
-            Refusal::SessionBusy => "session_busy",
+            Refusal::SessionBusy | Refusal::FollowupBusy => "session_busy",
+            Refusal::ToolResponseUnavailable => "tool_response_unavailable",
             Refusal::InvalidSession => "invalid_session",
             Refusal::ToolScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
@@ -336,6 +343,7 @@ impl Refusal {
             self,
             Refusal::Busy
                 | Refusal::SessionBusy
+                | Refusal::FollowupBusy
                 | Refusal::KeyBusy
                 | Refusal::Draining
                 | Refusal::CliStart

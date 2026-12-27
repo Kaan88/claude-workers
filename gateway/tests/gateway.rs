@@ -1809,6 +1809,79 @@ fn items_of(response: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn review_responses_replays_the_whole_partly_read_stream() {
+    use std::io::{BufRead, BufReader};
+
+    let call = json!({"tools":[{"name":"search_mail","input":{"query":"invoice"}}]});
+    let gateway = Gateway::start(
+        script(json!([{"when":"Replay the stream","steps":[
+            call, {"thinking":["A visible summary."]}, {"text":"Looking again."},
+            {"wait_for_release":true}, call, {"text":"Done."}
+        ]}])),
+        &[],
+        Some(KEY),
+    );
+    let mut body = json!({"model":"haiku","input":[user("Replay the stream")],"tools":response_tools(),
+        "reasoning":{"summary":"auto"}});
+    let first = responses(&gateway, Some(KEY), &body).json();
+    body["input"].as_array_mut().unwrap().extend(first["output"].as_array().unwrap().iter().cloned());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":first["output"][0]["call_id"],"output":"one invoice"}));
+
+    body["stream"] = json!(true);
+    let mut partial =
+        BufReader::new(send(gateway.addr, "POST", "/v1/responses", Some(KEY), Some(&body.to_string()), true));
+    let original_id = loop {
+        let mut line = String::new();
+        assert_ne!(partial.read_line(&mut line).unwrap(), 0, "{}", gateway.log());
+        if let Some(data) = line.strip_prefix("data: ") {
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(event["type"], "response.created");
+            break event["response"]["id"].clone();
+        }
+    };
+    loop {
+        let mut line = String::new();
+        assert_ne!(partial.read_line(&mut line).unwrap(), 0, "{}", gateway.log());
+        if line.contains("A visible summary.") {
+            break;
+        }
+    }
+    let busy = responses(&gateway, Some(KEY), &body);
+    assert_eq!((busy.status, busy.header("retry-after")), (429, Some("5")), "{}", busy.body);
+    std::fs::write(gateway.dir.join("release"), "ok").unwrap();
+    let admin = model_gateway::admin::Client::new(&gateway.dir.join("state")).unwrap();
+    let since = Instant::now();
+    loop {
+        let status = admin.call(json!({"cmd":"status"})).unwrap();
+        if status["runs"].as_array().is_some_and(|runs| runs.iter().any(|r| !r["parked_secs"].is_null())) {
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(15), "{status}: {}", gateway.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(partial); // The second call ID and the end of the response were never read.
+
+    let replay = response_of(&responses(&gateway, Some(KEY), &body), true);
+    assert_eq!(replay["id"], original_id);
+    assert_eq!(
+        items_of(&replay),
+        [("reasoning", "A visible summary."), ("message", "Looking again."), ("function_call", "search_mail")]
+    );
+    body["stream"] = json!(false);
+    let whole = responses(&gateway, Some(KEY), &body);
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    assert_eq!(whole.json(), replay);
+    body["input"].as_array_mut().unwrap().extend(replay["output"].as_array().unwrap().iter().cloned());
+    body["input"].as_array_mut().unwrap().push(json!({"type":"function_call_output",
+        "call_id":replay["output"][2]["call_id"],"output":"another invoice"}));
+    let done = responses(&gateway, Some(KEY), &body);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert_eq!(items_of(&done.json()), [("message", "Done.")]);
+    assert_eq!(gateway.records().len(), 1, "{}", gateway.log());
+}
+
+#[test]
 fn review_hidden_thinking_keeps_early_refusals_at_http_429() {
     let gateway = Gateway::start(
         script(json!([

@@ -486,7 +486,14 @@ pub(crate) fn error_detail(message: &str, kind: &str, code: &str) -> Value {
     let mut detail = json!({"type": kind, "message": message});
     // A busy session needs a retry, even though its API type is also used for
     // exhausted accounts. Allow clients to distinguish all session refusals.
-    if matches!(code, "session_busy" | "tool_results_mismatch" | "tool_results_scope_mismatch" | "invalid_session") {
+    if matches!(
+        code,
+        "session_busy"
+            | "tool_results_mismatch"
+            | "tool_results_scope_mismatch"
+            | "tool_response_unavailable"
+            | "invalid_session"
+    ) {
         detail["code"] = json!(code);
     }
     detail

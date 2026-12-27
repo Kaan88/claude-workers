@@ -3,12 +3,8 @@
 use super::*;
 use crate::openai::{CallIn, ChatRequest, Message};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
 
 type Hash = [u8; 32];
-
-/// Cover the default tool-round limit without unbounded memory for raised limits.
-const RECENT_FOLLOWUPS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Stamp {
@@ -170,9 +166,6 @@ pub(super) struct Conversation {
     model: String,
     history: Option<Vec<Stamp>>,
     pending: Option<Pending>,
-    // Only populated for an explicit session. A digest includes the result IDs and the full
-    // normalized history, so reusing old IDs in edited history is not mistaken for a retry.
-    consumed: VecDeque<Hash>,
     pub(super) idle: bool,
     pub(super) reusable: bool,
 }
@@ -202,11 +195,14 @@ fn options(req: &ChatRequest, limits: &Limits) -> Hash {
     Sha256::digest(format!("{settings:?}")).into()
 }
 
-fn followup_id(req: &ChatRequest) -> Option<Hash> {
-    let tools = serde_json::to_vec(&(&req.tools, &req.others)).ok()?;
-    let mut digest = Sha256::new()
-        .chain_update(Sha256::digest(format!("{:?}", request_options(req))))
-        .chain_update(Sha256::digest(tools));
+/// Includes the original tool result IDs and normalized history, but not the stream flag:
+/// the retry can render the same answer in either transport.
+pub(crate) fn followup_id(req: &ChatRequest, model: &str, echo: Option<&crate::responses::Echo>) -> Option<Hash> {
+    openai::tool_followup_boundary(&req.messages)?;
+    let options = (request_options(req), model, req.show_thinking, req.include_usage);
+    let tools = serde_json::to_vec(&(&req.tools, &req.others, echo.map(|e| &e.fields))).ok()?;
+    let mut digest =
+        Sha256::new().chain_update(Sha256::digest(format!("{options:?}"))).chain_update(Sha256::digest(tools));
     for message in &req.messages {
         let stamp = stamp(message)?;
         digest.update(Sha256::digest(stamp.role));
@@ -233,7 +229,6 @@ impl Conversation {
             model: req.model.clone(),
             history: history(&req.messages),
             pending: None,
-            consumed: VecDeque::new(),
             idle: false,
             reusable: true,
         })
@@ -376,14 +371,6 @@ impl RunHandle {
             }
         }
         c.append(&req.messages[first..]);
-        // The session reservation is held from before claiming the calls until the actor is
-        // given the results. Record the follow-up before another request can enter this session.
-        if let Some(id) = c.id.and_then(|_| followup_id(req)) {
-            if c.consumed.len() == RECENT_FOLLOWUPS {
-                c.consumed.pop_front();
-            }
-            c.consumed.push_back(id);
-        }
     }
 }
 
@@ -457,14 +444,6 @@ impl Registry {
                 continue;
             }
             if !c.idle {
-                // A late retry no longer names live calls, but must not replace the run
-                // that accepted it, even when that run has parked another tool round.
-                if !c.consumed.is_empty()
-                    && openai::tool_followup_boundary(&req.messages).is_some()
-                    && followup_id(req).is_some_and(|id| c.consumed.contains(&id))
-                {
-                    return Ok(Next::Busy);
-                }
                 // Claim under the same lock as continuation. Once a follow-up has
                 // claimed the results there is no longer a parked turn to evict.
                 if let Some(inherited) = self.end_waiting(&h, Some(true), |p| can_start.is_ok() && !p.calls.is_empty())
@@ -492,7 +471,6 @@ impl Registry {
             if let (None, Some(last @ Message::User(user))) = (&change, req.messages.last()) {
                 *parked = None;
                 c.idle = false;
-                c.consumed.clear();
                 c.append(std::slice::from_ref(last));
                 let input = user.clone().not_a_command().stream_json_line();
                 return Ok(Next::Reuse(h.clone(), input));
@@ -699,7 +677,6 @@ mod tests {
             model: "haiku".into(),
             pending: None,
             history: None,
-            consumed: VecDeque::new(),
             idle: false,
             reusable: true,
         });

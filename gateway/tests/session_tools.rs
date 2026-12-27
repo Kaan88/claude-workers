@@ -1243,6 +1243,76 @@ fn only_limits_of_the_conversation_end_a_kept_session() {
     }
 }
 
+#[test]
+fn review_stateless_tool_response_replays_on_the_same_key_only() {
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (a, _) = keys.generate("a", KeyOptions::default()).unwrap();
+    let (b, _) = keys.generate("b", KeyOptions::default()).unwrap();
+    keys.save(&path).unwrap();
+    for api in [Chat, Messages, Codex, Agy] {
+        let g = api.gateway(&["--keys", path.to_str().unwrap()]);
+        let post = |body: &Value| api.with_key(&g, body, "", a.expose());
+        let mut body = api.body("original text");
+        body["stream_options"] = json!({"include_usage": true});
+        let first = post(&body);
+        assert_eq!(first.status, 200, "{api:?}: {}", first.body);
+        api.round(&mut body, api.answer(&first));
+        let original = post(&body);
+        assert_eq!(original.status, 200, "{api:?}: {}", original.body);
+        let usage = || admin(&g, json!({"cmd":"usage","days":1}))["usage"]["total"].clone();
+        let before = usage();
+
+        let other = api.with_key(&g, &body, "", b.expose());
+        assert_eq!(other.status, 409, "{api:?}: {}", other.body);
+        assert_eq!(other.json()["error"]["code"], "tool_results_scope_mismatch");
+        let repeat = post(&body);
+        assert_eq!(repeat.status, 200, "{api:?}: {}", repeat.body);
+        assert_eq!(repeat.json(), original.json());
+        body["stream"] = json!(true);
+        let stream = post(&body);
+        assert_eq!(stream.status, 200, "{api:?}: {}", stream.body);
+        let id = api.result(&api.answer(&original), "result");
+        let id = if api == Messages { &id["content"][0]["tool_use_id"] } else { &id["tool_call_id"] };
+        assert!(stream.body.contains(id.as_str().unwrap()), "{api:?}: {}", stream.body);
+
+        let after = usage();
+        for field in ["runs", "input", "output", "cache_read", "cache_creation"] {
+            assert_eq!(before[field], after[field], "{api:?} {field}");
+        }
+        assert_eq!(g.records().len(), 1, "{api:?}: {}", g.log());
+        finish(&g);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn review_oversized_parked_response_is_a_non_retryable_conflict() {
+    let scripted = json!({"scenarios":[{"when":"original text","steps":[
+        {"tools":[{"name":"lookup","input":{"city":"Paris"}}]},
+        {"big_text":400_000},
+        {"tools":[{"name":"lookup","input":{"city":"Oslo"}}]},
+        {"text":"finished"}
+    ]}]});
+    let g = Gateway::start(scripted, &[], Some(KEY));
+    let mut body = Chat.body("original text");
+    body["max_tokens"] = json!(128000);
+    let first = Chat.post(&g, &body, "");
+    Chat.round(&mut body, Chat.answer(&first));
+    let original = Chat.post(&g, &body, "");
+    assert_eq!(original.status, 200, "{}", g.log());
+    assert!(original.body.len() > 400_000);
+    let again = Chat.post(&g, &body, "");
+    assert_eq!(again.status, 409, "{}", again.status);
+    assert_eq!(again.json()["error"]["code"], "tool_response_unavailable");
+    assert_eq!(again.header("x-should-retry"), Some("false"));
+    assert!(again.header("retry-after").is_none());
+    Chat.round(&mut body, Chat.answer(&original));
+    assert!(Chat.post(&g, &body, "").body.contains("finished"));
+    assert_eq!(g.records().len(), 1);
+}
+
 /// A run started on Chat and continued on Messages: what the Messages answer used is counted
 /// there, also when its client leaves before it has read the end.
 #[test]

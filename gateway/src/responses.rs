@@ -23,7 +23,7 @@ use crate::stream::Usage;
 /// of the request's tools.
 #[derive(Debug, Clone, Default)]
 pub struct Echo {
-    fields: Map<String, Value>,
+    pub(crate) fields: Map<String, Value>,
     /// The tools that came inside a `namespace` tool, by the name the model knows them by:
     /// the namespace and the tool's own name, as a call of theirs is written.
     spaces: HashMap<String, (String, String)>,
@@ -435,6 +435,7 @@ pub struct Writer {
     pub id: String,
     pub model: String,
     pub created: u64,
+    pub(crate) completed_at: Option<u64>,
     echo: Echo,
     seq: u64,
     items: usize,
@@ -461,6 +462,7 @@ impl Writer {
             id,
             model,
             created,
+            completed_at: None,
             echo,
             seq: 0,
             items: 0,
@@ -513,7 +515,10 @@ impl Writer {
         v.insert("user".into(), Value::Null);
         // When the answer was complete: now, as this is written at its end.
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(self.created);
-        v.insert("completed_at".into(), if status == "completed" { json!(now()) } else { Value::Null });
+        v.insert(
+            "completed_at".into(),
+            if status == "completed" { json!(self.completed_at.unwrap_or_else(now)) } else { Value::Null },
+        );
         // `auto`, as the API says while it has not chosen; then the tier the service named.
         let tier = usage.and_then(|u| u.tier.openai()).unwrap_or("auto");
         v.insert("service_tier".into(), json!(tier));

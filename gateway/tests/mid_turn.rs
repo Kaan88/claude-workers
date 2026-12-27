@@ -133,6 +133,10 @@ impl Talk {
     /// Sends the chat as it is, and adds the answer to it.
     fn send(&mut self) -> String {
         let response = self.post();
+        self.accept(&response)
+    }
+
+    fn accept(&mut self, response: &Resp) -> String {
         assert_eq!(response.status, 200, "{:?}: {}\n{}", self.api, response.body, self.g.log());
         let reply = response.json();
         let message = &reply["choices"][0]["message"];
@@ -689,18 +693,32 @@ fn review_late_retry_leaves_the_next_tool_round_alive() {
         let mut talk = Talk::with(api, true, "Retry these calls", scenario.clone());
         talk.answer_calls(&["Paris: 20", "Oslo: 25"], &[wrap(WISH)]);
         let followup = talk.messages.clone();
-        talk.send();
+        let original = talk.post();
+        talk.accept(&original);
         assert_eq!(talk.calls().len(), 1);
 
-        for result in ["Rome: 21", "Bern: 22"] {
-            let latest = std::mem::replace(&mut talk.messages, followup.clone());
-            let retry = talk.post();
-            assert_eq!(retry.status, 429, "{api:?}: {}", retry.body);
-            assert_eq!(retry.json()["error"]["code"], "session_busy");
-            talk.messages = latest;
-            talk.answer_calls(&[result], &[]);
-            talk.send();
+        let latest = std::mem::replace(&mut talk.messages, followup.clone());
+        let retries = std::thread::scope(|scope| {
+            let one = scope.spawn(|| talk.post());
+            let two = scope.spawn(|| talk.post());
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        for retry in retries {
+            assert_eq!(retry.status, 200, "{api:?}: {}", retry.body);
+            assert_eq!(retry.json(), original.json());
         }
+        talk.messages = latest;
+        talk.answer_calls(&["Rome: 21"], &[]);
+        talk.send();
+        let latest = std::mem::replace(&mut talk.messages, followup);
+        let old = talk.post();
+        assert_eq!(old.status, 409, "{api:?}: {}", old.body);
+        assert_eq!(old.json()["error"]["code"], "tool_response_unavailable");
+        assert_eq!(old.header("x-should-retry"), Some("false"));
+        assert!(old.header("retry-after").is_none());
+        talk.messages = latest;
+        talk.answer_calls(&["Bern: 22"], &[]);
+        talk.send();
         assert!(talk.answer.to_string().contains("all done"));
         assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1));
         talk.messages.push(user("and now?"));
