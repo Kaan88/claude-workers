@@ -487,7 +487,9 @@ fn interleaved_user_messages_keep_both_parallel_results_and_their_order() {
             let prompt = records.iter().find_map(|r| r["prompt"].as_str().filter(|p| p.contains(WISH))).unwrap();
             let (tools, user) = prompt.split_once("\nThe user now says:\n<user k=\"").expect("separate user fence");
             let (nonce, _) = user.split_once("\">").unwrap();
-            assert!(tools.ends_with("\n\n") && tools.contains(&format!("</tool_result k=\"{nonce}\">")));
+            for result in ["Paris: 20", "Oslo: 25"] {
+                assert!(tools.contains(&format!("\n{result}\n</tool_result k=\"{nonce}\">")), "{tools}");
+            }
         }
         talk.end();
     }
