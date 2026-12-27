@@ -3068,6 +3068,11 @@ mod tests {
                 for id in ["job_t_1", "job_t_2", "job_t_3"] {
                     insert_pending_job(&mut st, id, "running");
                 }
+                // A third job is genuinely still running on a surviving owner.
+                // Otherwise the next bridge detects a lost job and wakes even without urgency.
+                let mut pending = make_job_state(&st, "job_t_3", "running");
+                pending.instance = None;
+                st.store.save_state(&pending);
             }
             let (first_call, mut before) = spawn_result_call(first.clone(), 1, args.clone());
             settle().await;
