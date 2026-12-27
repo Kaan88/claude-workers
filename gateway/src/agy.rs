@@ -528,18 +528,12 @@ impl LongResults {
     pub fn restore(&self, history: &[Message]) {
         for turn in history.split(|m| matches!(m, Message::Assistant { .. })) {
             // As `server::results_of` read them when they came.
-            let mut results = openai::trailing_results_of(turn);
-            let mut with_words = false;
-            if results.is_empty() {
-                match openai::after_results_of(turn) {
-                    Some(AfterResults::Reminders(with)) => results = with,
-                    Some(AfterResults::Words(with, _)) => {
-                        results = with;
-                        with_words = true;
-                    }
-                    _ => {}
-                }
-            }
+            let (results, with_words) = match openai::after_results_of(turn) {
+                Some(AfterResults::Reminders(with)) => (with, false),
+                Some(AfterResults::Words(with, _)) => (with, true),
+                Some(AfterResults::UserTurn(_)) => continue,
+                None => (openai::trailing_results_of(turn), false),
+            };
             for mut result in results {
                 if with_words || pictures_need_markers(&result.text, &result.images) {
                     self.append_picture_markers(&mut result.text, &result.images);

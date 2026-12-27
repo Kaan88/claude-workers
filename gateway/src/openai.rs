@@ -800,9 +800,8 @@ impl ChatRequest {
         trailing_results_of(&self.messages)
     }
 
-    /// What follows the tool results a request ends with, when something does: user messages
-    /// (and system messages) at the very end, after at least one tool result. None when the
-    /// request does not end that way.
+    /// User messages and tool results in the same follow-up, even when the user messages
+    /// are interleaved with the results. None for a results-only or user-only follow-up.
     ///
     /// The messages themselves stay as they are; the caller decides by this what the request is
     /// (see [`AfterResults`]).
@@ -812,18 +811,24 @@ impl ChatRequest {
 }
 
 pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
-    let end = messages.len();
-    let mut start = end;
-    while start > 0 && matches!(messages[start - 1], Message::System(_) | Message::User(_)) {
-        start -= 1;
-    }
-    if start == end || start == 0 || !matches!(messages[start - 1], Message::Tool { .. }) {
+    // Results and user messages belong to this assistant step, not the earlier conversation.
+    let start = match messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
+        Some(index) => index + 1,
+        // A follow-up can omit the prior assistant message. Treat only text after the first
+        // result as part of this follow-up, not an earlier user prompt.
+        None => messages.iter().position(|m| matches!(m, Message::Tool { .. }))?,
+    };
+    let follow = &messages[start..];
+    if !follow.iter().any(|m| matches!(m, Message::User(_))) {
         return None;
     }
-    let mut results = trailing_results_of(&messages[..start]);
+    let mut results: Vec<_> = follow.iter().filter_map(tool_result_of).collect();
+    if results.is_empty() {
+        return None;
+    }
     let mut added = String::new();
     let mut words = Content::default();
-    for m in &messages[start..] {
+    for m in follow {
         let Message::User(c) = m else { continue };
         let said = c.has_words();
         for part in &c.0 {
@@ -988,7 +993,7 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
          result.\n\n",
     );
     out.push_text("The user now says:\n");
-    out.append(words);
+    user_block(&mut out, nonce, words);
     out.marked_text(viewer)
 }
 
@@ -1016,16 +1021,15 @@ pub(crate) fn trailing_results_of(messages: &[Message]) -> Vec<ToolOut> {
         // A system message after the results does not hide them (the run that waits for
         // them keeps its system prompt).
         .filter(|m| !matches!(m, Message::System(_)))
-        .map_while(|m| match m {
-            Message::Tool { call_id, text, is_error, images } => {
-                let (text, images) = (text.clone(), images.clone());
-                Some(ToolOut { id: call_id.clone(), text, is_error: *is_error, images, notes: None })
-            }
-            _ => None,
-        })
+        .map_while(tool_result_of)
         .collect();
     out.reverse();
     out
+}
+
+fn tool_result_of(message: &Message) -> Option<ToolOut> {
+    let Message::Tool { call_id, text, is_error, images } = message else { return None };
+    Some(ToolOut { id: call_id.clone(), text: text.clone(), is_error: *is_error, images: images.clone(), notes: None })
 }
 
 /// Keep off distinct from low until the backend is known.

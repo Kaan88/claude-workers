@@ -183,6 +183,13 @@ impl Talk {
             let list = record["words"].as_array().into_iter().flatten();
             words.extend(list.map(|w| w["text"].as_str().unwrap().to_owned()));
             if let Some((_, said)) = record["prompt"].as_str().unwrap().split_once("\nThe user now says:\n") {
+                let said = if let Some(fence) = said.strip_prefix("<user k=\"") {
+                    let (nonce, text) = fence.split_once("\">\n").expect("user opening fence");
+                    assert_eq!(nonce.len(), 16);
+                    text.strip_suffix(&format!("\n</user k=\"{nonce}\">\n\n")).expect("user closing fence")
+                } else {
+                    said
+                };
                 words.push(said.to_owned());
             }
         }
@@ -445,6 +452,43 @@ fn several_messages_and_the_clients_notes_keep_their_order_and_their_places() {
         assert_eq!(words, [format!("{WISH}\n\nAnd be brief.")], "{api:?}");
         let results = talk.results();
         assert!(results.contains(&format!("Paris: 20{SENT_WITH_RESULTS}{NOTICE}\n\n{NOTE}")), "{api:?}: {results}");
+        talk.end();
+    }
+}
+
+/// A user message between two parallel results must not make the first result disappear.
+#[test]
+fn interleaved_user_messages_keep_both_parallel_results_and_their_order() {
+    for api in ALL {
+        let mut talk = Talk::begin(api, true, "two calls");
+        let ids = talk.calls();
+        assert_eq!(ids.len(), 2, "{api:?}");
+        let second = "And round to whole numbers.";
+        for (id, result, text) in [(&ids[0], "Paris: 20", WISH), (&ids[1], "Oslo: 25", second)] {
+            if api == Messages {
+                talk.messages.push(json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"content":result},
+                    {"type":"text","text":wrap(text)}
+                ]}));
+            } else {
+                talk.messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+                talk.messages.push(user(&wrap(text)));
+            }
+        }
+        talk.send();
+        assert_eq!(talk.heard(), (vec![format!("{WISH}\n\n{second}")], talk.processes(1)), "{api:?}");
+        let results = talk.results();
+        assert!(results.contains("Paris: 20") && results.contains("Oslo: 25"), "{api:?}: {results}");
+        assert!(!results.contains(WISH) && !results.contains(second), "{api:?}: {results}");
+        if api != Agy {
+            assert_eq!(talk.records()[0]["words"][0]["after"], 2, "{api:?}");
+        } else {
+            let records = talk.records();
+            let prompt = records.iter().find_map(|r| r["prompt"].as_str().filter(|p| p.contains(WISH))).unwrap();
+            let (tools, user) = prompt.split_once("\nThe user now says:\n<user k=\"").expect("separate user fence");
+            let (nonce, _) = user.split_once("\">").unwrap();
+            assert!(tools.ends_with("\n\n") && tools.contains(&format!("</tool_result k=\"{nonce}\">")));
+        }
         talk.end();
     }
 }

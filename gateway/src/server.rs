@@ -944,22 +944,14 @@ fn results_of(
     other_cli: impl Fn(&run::RunHandle) -> bool,
     can_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<Follow, Refusal> {
-    let mut results = chat.trailing_results();
-    let mut new_turn = false;
-    let mut words = None;
+    let (results, words, new_turn) = match chat.after_results() {
+        Some(openai::AfterResults::Reminders(with)) => (with, None, false),
+        Some(openai::AfterResults::UserTurn(with)) => (with, None, true),
+        Some(openai::AfterResults::Words(with, said)) => (with, Some(said), false),
+        None => (chat.trailing_results(), None, false),
+    };
     if results.is_empty() {
-        results = match chat.after_results() {
-            Some(openai::AfterResults::Reminders(with)) => with,
-            Some(openai::AfterResults::UserTurn(with)) => {
-                new_turn = true;
-                with
-            }
-            Some(openai::AfterResults::Words(with, said)) => {
-                words = Some(said);
-                with
-            }
-            None => return Ok(Follow::default()),
-        };
+        return Ok(Follow::default());
     }
     let waiting: Vec<_> = state.registry.waiting_all(&results, key).into_iter().flatten().collect();
     let Some(handle) = waiting.first() else {
