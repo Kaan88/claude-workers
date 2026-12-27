@@ -693,7 +693,9 @@ impl Writer {
         error.annotate(&mut detail, true);
         out.push(self.event("error", detail.clone()));
         let mut response = self.object("failed", &self.output, None, None);
-        detail.as_object_mut().unwrap().remove("param");
+        if let Some(fields) = detail.as_object_mut() {
+            fields.remove("param");
+        }
         response["error"] = detail;
         out.push(self.event("response.failed", json!({"response": response})));
         out

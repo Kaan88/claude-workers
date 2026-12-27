@@ -82,8 +82,8 @@ impl Expired {
         let mut hasher = DefaultHasher::new();
         scope.hash(&mut hasher);
         let salt = hasher.finish();
-        fingerprint.chunks_exact(8).map(move |chunk| {
-            let index = (u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")) ^ salt) as usize;
+        fingerprint.as_chunks::<8>().0.iter().map(move |chunk| {
+            let index = (u64::from_le_bytes(*chunk) ^ salt) as usize;
             ((index / 64) % EXPIRED_WORDS, 1 << (index % 64))
         })
     }
@@ -114,11 +114,13 @@ impl Retries {
             self.order.push_back(receipt.fingerprint);
         }
         if self.order.len() > MAX_RECEIPTS {
-            let oldest = self.order.pop_front().expect("receipt order not empty");
-            let scope = self.consumed.remove(&oldest).expect("oldest receipt is present");
-            self.expired
-                .get_or_insert_with(|| Expired(vec![0; EXPIRED_WORDS].into_boxed_slice()))
-                .insert(&oldest, scope);
+            // Every receipt in the order is among the consumed ones.
+            let oldest = self.order.pop_front().and_then(|oldest| self.consumed.remove_entry(&oldest));
+            if let Some((oldest, scope)) = oldest {
+                self.expired
+                    .get_or_insert_with(|| Expired(vec![0; EXPIRED_WORDS].into_boxed_slice()))
+                    .insert(&oldest, scope);
+            }
         }
         self.clear_answer();
         self.active = Some(Recording { receipt, events: Some(Vec::new()), bytes: 0 });

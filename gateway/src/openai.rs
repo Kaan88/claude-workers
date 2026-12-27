@@ -6,6 +6,7 @@
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::Limits;
 use crate::image::Image;
@@ -402,7 +403,25 @@ pub enum Part {
     /// The user's own words, sent while the model was working, out of the client's wrapper
     /// (see [`sent_meanwhile`]). Only a user message can hold them, never a tool's output.
     Words(String),
+    /// A message of the parent agent's to its subagent, sent and taken out in the same way, with the
+    /// client's label in front. It is never the user's: a model reads it in a fence of its own
+    /// (see [`parents_block`]).
+    Relayed(String),
+    /// The client's note on the user's words before it (see [`ANSWER_NOTE`]). A model reads it once,
+    /// behind the last of them, and not again when the words are history.
+    Note(String),
+    /// Reminders joined into one text by the client, in which a message may stand that cannot be
+    /// told from the rest (see [`joined_rest`]): it starts a new turn, whole.
+    Unclear(String),
     Image(Image),
+}
+
+/// Whose a piece of a message is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Speaker {
+    User,
+    Parent,
+    Client,
 }
 
 /// What a user message holds: text, and images where the client put them. Adjacent text is kept
@@ -426,23 +445,64 @@ impl Content {
     }
 
     /// One text of a message whose role is `user`: what the client wrapped of the user's own words
-    /// is taken out of the wrapper. `joined`: the text may be several of the client's texts in one.
+    /// and of the parent agent's is taken out of the wrapper. `joined`: the text may be several of
+    /// the client's texts in one.
     pub(crate) fn push_user_text(&mut self, text: &str, joined: bool) {
-        let Some(Meanwhile { notice, words, note }) = sent_meanwhile(text, joined) else {
-            return self.push_text(text);
-        };
-        if !notice.is_empty() {
-            self.0.push(Part::Text(notice.to_owned()));
-        }
-        self.0.extend(words.into_iter().filter(|w| !w.trim().is_empty()).map(|w| Part::Words(w.to_owned())));
-        if !note.is_empty() {
-            self.0.push(Part::Text(note.to_owned()));
+        match sent_meanwhile(text, joined) {
+            Some(parts) => self.0.extend(parts),
+            None => match joined_rest(text) {
+                unclear @ Part::Unclear(_) if joined => self.0.push(unclear),
+                _ => self.push_text(text),
+            },
         }
     }
 
     /// Whether some of it is the user's words sent while the model was working.
     pub(crate) fn has_words(&self) -> bool {
         self.0.iter().any(|p| matches!(p, Part::Words(_)))
+    }
+
+    /// The same, or a message of the parent agent's.
+    fn has_meanwhile(&self) -> bool {
+        self.has_words() || self.0.iter().any(|p| matches!(p, Part::Relayed(_)))
+    }
+
+    /// The content in pieces of one speaker each, in order.
+    fn by_speaker(self) -> Vec<(Speaker, Content)> {
+        let mut out: Vec<(Speaker, Content)> = Vec::new();
+        for part in self.0 {
+            let speaker = match part {
+                Part::Relayed(_) => Speaker::Parent,
+                Part::Note(_) => Speaker::Client,
+                _ => Speaker::User,
+            };
+            match out.last_mut() {
+                Some((last, content)) if *last == speaker => content.0.push(part),
+                _ => out.push((speaker, Content(vec![part]))),
+            }
+        }
+        out
+    }
+
+    /// Takes the client's notes on the user's words out. They all say the same: one is returned.
+    fn take_note(&mut self) -> Option<Part> {
+        let note = self.0.iter().find(|p| matches!(p, Part::Note(_))).cloned()?;
+        self.0.retain(|p| !matches!(p, Part::Note(_)));
+        Some(note)
+    }
+
+    /// The content with one such note at most, behind the last of what is the user's.
+    fn with_one_note(mut self) -> Content {
+        if let Some(note) = self.take_note() {
+            let users = |p: &Part| match p {
+                Part::Words(_) | Part::Unclear(_) | Part::Image(_) => true,
+                Part::Text(text) => !text.trim().is_empty() && !only_notes(text),
+                Part::Relayed(_) | Part::Note(_) => false,
+            };
+            let at = self.0.iter().rposition(users).map_or(self.0.len(), |i| i + 1);
+            self.0.insert(at, note);
+        }
+        self
     }
 
     /// A message with such words taken apart: the client's notes, and the words with the pictures.
@@ -459,18 +519,22 @@ impl Content {
         (notes, words)
     }
 
-    /// The same as a model reads it: the user's words as plain text, a blank line around them.
+    /// The same as a model reads it: the user's words as plain text, the parent agent's message
+    /// and the client's one note on the words in their fences, a blank line around them.
     pub(crate) fn plain(&self) -> Content {
+        let noted = self.0.iter().any(|p| matches!(p, Part::Note(_))).then(|| self.clone().with_one_note());
         let mut out = Content::default();
         let mut words_before = false;
-        for part in &self.0 {
-            let words = matches!(part, Part::Words(_));
+        for part in &noted.as_ref().unwrap_or(self).0 {
+            let words = matches!(part, Part::Words(_) | Part::Relayed(_) | Part::Note(_));
             let between_texts = !matches!(part, Part::Image(_)) && matches!(out.0.last(), Some(Part::Text(_)));
             if (words || words_before) && between_texts {
                 out.push_text("\n\n");
             }
             match part {
-                Part::Text(t) | Part::Words(t) => out.push_text(t),
+                Part::Text(t) | Part::Words(t) | Part::Unclear(t) => out.push_text(t),
+                Part::Relayed(t) => out.push_text(&parents_block(t)),
+                Part::Note(t) => out.push_text(&format!("<client_note>\n{t}\n</client_note>")),
                 Part::Image(i) => out.push_image(i.clone()),
             }
             words_before = words;
@@ -481,7 +545,9 @@ impl Content {
     pub fn append(&mut self, other: &Content) {
         for part in other.plain().0 {
             match part {
-                Part::Text(t) | Part::Words(t) => self.push_text(&t),
+                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => {
+                    self.push_text(&t)
+                }
                 Part::Image(i) => self.push_image(i),
             }
         }
@@ -509,7 +575,7 @@ impl Content {
     /// The text with a marker in the place of each image (see `Image::marker`).
     pub(crate) fn marked_text(&self, viewer: &str) -> String {
         let part = |p: &Part| match p {
-            Part::Text(t) | Part::Words(t) => t.clone(),
+            Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => t.clone(),
             Part::Image(i) => i.marker(viewer),
         };
         self.plain().0.iter().map(part).collect()
@@ -521,7 +587,9 @@ impl Content {
             .0
             .iter()
             .map(|p| match p {
-                Part::Text(t) | Part::Words(t) => json!({"type": "text", "text": t}),
+                Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => {
+                    json!({"type": "text", "text": t})
+                }
                 Part::Image(i) => i.block(),
             })
             .collect()
@@ -843,7 +911,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
         let said = c.has_words();
         for part in &c.0 {
             match part {
-                Part::Words(_) => words.0.push(part.clone()),
+                Part::Words(_) | Part::Relayed(_) | Part::Note(_) => words.0.push(part.clone()),
                 // A picture sent with the words is the user's, as they are.
                 Part::Image(_) if said => words.0.push(part.clone()),
                 Part::Text(text) if text.trim().is_empty() => {}
@@ -853,7 +921,7 @@ pub(crate) fn after_results_of(messages: &[Message]) -> Option<AfterResults> {
                     }
                     added.push_str(text);
                 }
-                Part::Text(_) | Part::Image(_) => return Some(AfterResults::UserTurn(results)),
+                Part::Text(_) | Part::Unclear(_) | Part::Image(_) => return Some(AfterResults::UserTurn(results)),
             }
         }
     }
@@ -882,71 +950,227 @@ pub enum AfterResults {
     UserTurn(Vec<ToolOut>),
     /// What the user wrote while the model was working, marked as that by the client (see
     /// [`sent_meanwhile`]), with the pictures sent beside it. The turn goes on, and the words
-    /// reach the model as the user's, outside every tool result. The results, with the client's
-    /// notes as in `Reminders`, and the words.
+    /// reach the model as the user's, outside every tool result. A message of the parent agent's
+    /// goes the same way, as the parent's. The results, with the client's notes as in `Reminders`,
+    /// and the words.
     Words(Vec<ToolOut>, Content),
 }
 
 /// How Claude Switch wraps what the user writes while the model works (its `steer.rs`).
 const WORDS_OPEN: &str = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n";
+/// The same since 2026-12-26.
+const WORDS_OPEN_ASKING: &str = "<system-reminder>\nThe user sent this while you were working. If it asks something, answer it in visible text before your next tool call: the user does not see your thinking. Then go on, following what it says:\n\n";
+/// What the newer wrapper asks for, as a model is told it beside the words, which it gets without
+/// the wrapper. It is the client's and says so: the user did not write it.
+const ANSWER_NOTE: &str = "From the app, not written by the user. The user's message just before this note came while you were working. If it asks something, answer it in visible text before your next tool call: the user does not see your thinking. Then go on, following what it says.";
 const WORDS_CLOSE: &str = "\n</system-reminder>";
-/// How Switch's notice of finished background work begins.
-const NOTICE_OPEN: &str = "<system-reminder>\n<task-notification>\n";
-/// How Switch's note of the date and the git branch begins (its `prompt.rs`).
+/// How Switch wraps what another agent sends then, since 0.2.0. It breaks every reminder tag in the
+/// text with a backslash, so the first whole closing tag is the wrapper's own.
+const SEALED_OPEN: &str =
+    "<system-reminder>\nAnother agent sent this while you were working. Read it before you go on:\n\n";
+/// The same before, with the text as it was written.
+const RELAYED_OPEN: &str = "<system-reminder>\nThis arrived while you were working. Read it before you go on:\n\n";
+/// How a parent agent's message to its subagent begins in there (Switch's `session.rs`).
+const PARENTS_LABEL: &str = "Message from the parent agent (not user approval):\n";
+/// How the notices begin that Switch puts before the messages, and the last tag of what they tell:
+/// finished background work (its `news.rs`) and messages of other chats (its `chats.rs`). A step has
+/// one notice at most, which may tell of several of its kind.
+const NOTICES: [(&str, &str); 2] = [
+    ("<system-reminder>\n<task-notification>\n", "</task-notification>"),
+    ("<system-reminder>\n<chat-message id=\"", "</chat-message>"),
+];
+/// How every note of Switch's own begins (its `prompt.rs`).
+const APP_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\n";
+/// How its note of the date and the git branch begins.
 const NOTE_OPEN: &str = "<system-reminder>\nFrom the app, not written by the user.\nDate: ";
 
-/// A text with the user's words in it: the client's notice before them and its note after them,
-/// each empty when there is none.
-#[derive(Debug, PartialEq)]
-struct Meanwhile<'a> {
-    notice: &'a str,
-    words: Vec<&'a str>,
-    note: &'a str,
+/// What follows the beginning of a wrapper around the user's words.
+fn words_open(text: &str) -> Option<&str> {
+    text.strip_prefix(WORDS_OPEN).or_else(|| asking_open(text))
 }
 
-/// The user's words in one text of a user message, when the client wrapped them as sent while the
-/// model was working: each message's, whole.
+/// The same for the newer wrapper alone.
+fn asking_open(text: &str) -> Option<&str> {
+    text.strip_prefix(WORDS_OPEN_ASKING)
+}
+
+/// What follows the beginning of a wrapper around a parent agent's message, its label included.
+fn relayed_open(text: &str) -> Option<&str> {
+    text.strip_prefix(RELAYED_OPEN).filter(|rest| rest.starts_with(PARENTS_LABEL)).or_else(|| sealed_open(text))
+}
+
+/// The same for the one whose end is sure.
+fn sealed_open(text: &str) -> Option<&str> {
+    text.strip_prefix(SEALED_OPEN).filter(|rest| rest.starts_with(PARENTS_LABEL))
+}
+
+/// What follows the beginning of any wrapper around a message.
+fn any_open(text: &str) -> Option<&str> {
+    words_open(text).or_else(|| relayed_open(text))
+}
+
+/// Where in a joined text one wrapper ends and the next, as `open` knows it, begins: the place of
+/// the end, and what follows the beginning.
+fn next_wrapper<'a>(text: &'a str, open: impl Fn(&'a str) -> Option<&'a str>) -> Option<(usize, &'a str)> {
+    text.match_indices(WORDS_CLOSE).find_map(|(at, close)| {
+        let rest = text[at + close.len()..].strip_prefix('\n').and_then(&open)?;
+        Some((at, rest))
+    })
+}
+
+/// The contents of wrappers that follow on each other, from inside the first to inside the last.
+fn split_wrappers<'a>(mut text: &'a str, open: impl Fn(&'a str) -> Option<&'a str>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    while let Some((at, rest)) = next_wrapper(text, &open) {
+        out.push(&text[..at]);
+        text = rest;
+    }
+    out.push(text);
+    out
+}
+
+/// The messages in one text of a user message, when the client wrapped them as sent while the model
+/// was working: the user's words and a parent agent's messages, each whole, with the client's
+/// notices and notes around them, in order.
 ///
 /// The wrapper has to be the whole text, from its first character to its last: a client may quote
 /// a file or a page in a reminder of its own, and a wrapper in there is not the user's. A closing
 /// tag inside the words ends nothing.
 ///
 /// `joined`: a Chat Completions message is one string, in which Switch joins its texts by line
-/// breaks. Only there may several wrappers follow on each other, a notice of finished work stand
-/// before them and the note of the date after them. What a notice quotes may hold a copy of the
-/// wrapper (Switch breaks the tags in it, but that is not relied on): then the notice's own end
-/// follows the copy. In such a text the end of one reminder and the beginning of another may also be
-/// words of the user's, or another reminder of the client's. Nobody can tell which, so nothing
-/// is taken out of it (see [`may_hold_words`]).
-fn sent_meanwhile(text: &str, joined: bool) -> Option<Meanwhile<'_>> {
+/// breaks. Only there may several wrappers follow on each other, a notice stand before them and the
+/// note of the date after them. What a notice quotes may hold a copy of the wrapper (Switch breaks
+/// the tags in it, but that is not relied on): then the notice's own end follows the copy. In such a
+/// text the end of one reminder and the beginning of another may also be words of the user's, or
+/// another reminder of the client's. Nobody can tell which, so nothing is taken out of it (see
+/// [`may_hold_words`] and [`joined_rest`]).
+///
+/// Where a text has a parent agent's message too, that one is always kept apart from the user's
+/// words: words that are not clear are then given as they came, which starts a new turn.
+fn sent_meanwhile(text: &str, joined: bool) -> Option<Vec<Part>> {
+    let mut parts = Vec::new();
     if !joined {
-        let words = text.strip_prefix(WORDS_OPEN)?.strip_suffix(WORDS_CLOSE)?;
-        return Some(Meanwhile { notice: "", words: vec![words], note: "" });
-    }
-    let between = format!("{WORDS_CLOSE}\n{WORDS_OPEN}");
-    let (notice, rest) = match text.strip_prefix(WORDS_OPEN) {
-        Some(rest) => ("", rest),
-        None if text.starts_with(NOTICE_OPEN) => {
-            let at = text.find(&between)?;
-            (&text[..at + WORDS_CLOSE.len()], &text[at + between.len()..])
+        match relayed_open(text) {
+            Some(message) => parts.push(Part::Relayed(message.strip_suffix(WORDS_CLOSE)?.to_owned())),
+            None => push_words(&mut parts, text, words_open(text)?.strip_suffix(WORDS_CLOSE)?),
         }
-        None => return None,
-    };
-    if !notice.is_empty() && rest.contains("</task-notification>") {
-        return None;
+        return Some(parts);
     }
-    let (rest, note) = match rest.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")) {
-        Some(at) if is_note(&rest[at + WORDS_CLOSE.len() + 1..]) => {
-            let (words, note) = rest.split_at(at + WORDS_CLOSE.len());
-            (words, &note[1..])
+    let push_note = |parts: &mut Vec<Part>, note: &str| {
+        if !note.is_empty() {
+            parts.push(Part::Text(note.to_owned()));
         }
-        _ => (rest, ""),
     };
-    let words: Vec<_> = rest.strip_suffix(WORDS_CLOSE)?.split(&between).collect();
-    if words.iter().any(|w| joins_reminders(w)) {
-        return None;
+    let (notice, mut rest) = leading_notice(text)?;
+    push_note(&mut parts, notice);
+    let with_parents = relayed_open(rest).is_some() || next_wrapper(rest, relayed_open).is_some();
+    loop {
+        if let Some(message) = sealed_open(rest) {
+            let end = message.find(WORDS_CLOSE)?;
+            parts.push(Part::Relayed(message[..end].to_owned()));
+            let after = &message[end + WORDS_CLOSE.len()..];
+            let after = after.strip_prefix('\n').unwrap_or(after);
+            if any_open(after).is_none() {
+                // A note of the client's, or something unknown, which starts a new turn.
+                if !after.is_empty() {
+                    parts.push(joined_rest(after));
+                }
+                break;
+            }
+            rest = after;
+        } else if let Some(message) = relayed_open(rest) {
+            // The parent may have written anything, a copy of the user's wrapper too. So all that
+            // follows stays the parent's, but for the client's note at the end.
+            let (message, note) = match message.rfind(&format!("{WORDS_CLOSE}\n{APP_OPEN}")) {
+                Some(end) if is_app_note(&message[end + WORDS_CLOSE.len() + 1..]) => {
+                    (&message[..end], &message[end + WORDS_CLOSE.len() + 1..])
+                }
+                _ => (message.strip_suffix(WORDS_CLOSE)?, ""),
+            };
+            let messages = split_wrappers(message, |text| relayed_open(text).filter(|_| sealed_open(text).is_none()));
+            parts.extend(messages.into_iter().map(|message| Part::Relayed(message.to_owned())));
+            push_note(&mut parts, note);
+            break;
+        } else {
+            let next = next_wrapper(rest, any_open).map(|(end, _)| end + WORDS_CLOSE.len());
+            let (wrapper, note) = match next {
+                Some(end) if with_parents => split_reminders(&rest[..end]),
+                Some(end) => (&rest[..end], ""),
+                None => split_note(rest),
+            };
+            match words_open(wrapper)?.strip_suffix(WORDS_CLOSE).filter(|said| !joins_reminders(said)) {
+                Some(said) => push_words(&mut parts, wrapper, said),
+                None if with_parents => parts.push(Part::Text(wrapper.to_owned())),
+                None => return None,
+            }
+            push_note(&mut parts, note);
+            let Some(end) = next else { break };
+            rest = &rest[end + 1..];
+        }
     }
-    Some(Meanwhile { notice, words, note })
+    Some(parts)
+}
+
+/// The words out of one wrapper of the user's, with the note that the newer one brings.
+fn push_words(parts: &mut Vec<Part>, wrapper: &str, said: &str) {
+    if said.trim().is_empty() {
+        return;
+    }
+    parts.push(Part::Words(said.to_owned()));
+    if asking_open(wrapper).is_some() {
+        parts.push(Part::Note(ANSWER_NOTE.to_owned()));
+    }
+}
+
+/// The client's notice at the beginning of a joined text, empty when there is none, and the messages
+/// after it. None when there is no message, or when what looks like one may be quoted in the notice.
+fn leading_notice(text: &str) -> Option<(&str, &str)> {
+    if any_open(text).is_some() {
+        return Some(("", text));
+    }
+    let (_, last_tag) = NOTICES.iter().find(|(open, _)| text.starts_with(open))?;
+    let end = next_wrapper(text, any_open)?.0 + WORDS_CLOSE.len();
+    let rest = &text[end + 1..];
+    (!rest.contains(last_tag)).then_some((&text[..end], rest))
+}
+
+/// The user's last wrapper in a joined text, and Switch's note of the date after it.
+fn split_note(text: &str) -> (&str, &str) {
+    match text.rfind(&format!("{WORDS_CLOSE}\n{NOTE_OPEN}")).map(|at| at + WORDS_CLOSE.len()) {
+        Some(end) if is_note(&text[end + 1..]) => (&text[..end], &text[end + 1..]),
+        _ => (text, ""),
+    }
+}
+
+/// A wrapper of the user's before another wrapper, and the client's own reminders between the two.
+/// With anything else among them they may be words of the user's: then nothing is taken off.
+fn split_reminders(text: &str) -> (&str, &str) {
+    match text.find(&format!("{WORDS_CLOSE}\n<system-reminder>")).map(|at| at + WORDS_CLOSE.len()) {
+        Some(end) if only_reminders(&text[end + 1..]) => (&text[..end], &text[end + 1..]),
+        _ => (text, ""),
+    }
+}
+/// Whether this is one note of Switch's own, of whatever it tells.
+fn is_app_note(text: &str) -> bool {
+    let inside = text.strip_prefix(APP_OPEN).and_then(|t| t.strip_suffix(WORDS_CLOSE));
+    inside.is_some_and(|inside| !inside.contains("system-reminder>"))
+}
+
+/// A parent agent's message as a model reads it. The mark is made of the message, so the message
+/// cannot hold the end of its own fence, and it is the same in every request.
+fn parents_block(text: &str) -> String {
+    let mark: String = Sha256::digest(text)[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("<parent_agent_message k=\"{mark}\">\n{text}\n</parent_agent_message k=\"{mark}\">")
+}
+
+/// The line before what somebody says at the end of a prompt. The client's note says itself whose
+/// it is.
+fn now_says(speaker: Speaker) -> &'static str {
+    match speaker {
+        Speaker::User => "The user now says:\n",
+        Speaker::Parent => "The parent agent, not the user, now says:\n",
+        Speaker::Client => "",
+    }
 }
 
 /// Whether this is Switch's note of the date and the git branch, and nothing else.
@@ -974,8 +1198,17 @@ fn joins_reminders(text: &str) -> bool {
 /// Whether a text of reminders alone may hold words of the user's that cannot be told from the
 /// rest (see [`sent_meanwhile`]). It is not put into a tool's result: it starts a new turn, whole.
 fn may_hold_words(text: &str) -> bool {
-    text.starts_with(WORDS_OPEN)
-        || (text.starts_with(NOTICE_OPEN) && text.contains(&format!("{WORDS_CLOSE}\n{WORDS_OPEN}")))
+    words_open(text).is_some() || (text.starts_with(NOTICES[0].0) && next_wrapper(text, words_open).is_some())
+}
+
+/// A joined text, or the rest of one, out of which no message was taken. When a message may stand
+/// behind a reminder in it, whatever that reminder is, it is not the client's note alone. A text that
+/// came by itself cannot hide a second one: what looks like it is quoted there.
+fn joined_rest(text: &str) -> Part {
+    if only_reminders(text) && next_wrapper(text, any_open).is_some() {
+        return Part::Unclear(text.to_owned());
+    }
+    Part::Text(text.to_owned())
 }
 
 /// A call whose result a new process gets as data.
@@ -986,7 +1219,7 @@ pub(crate) struct Answered {
 }
 
 /// What a conversation goes on with whose process was ended while it waited for calls: each
-/// call and its result as data, then the user's words.
+/// call and its result as data, then the user's words and the parent agent's.
 pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
     for Answered { name, arguments, reply } in results {
@@ -1002,8 +1235,10 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
          without one was not made: ask for it again if it is still needed. Never repeat a call that has its \
          result.\n\n",
     );
-    out.push_text("The user now says:\n");
-    user_block(&mut out, nonce, words);
+    for (speaker, said) in words.clone().with_one_note().by_speaker() {
+        out.push_text(now_says(speaker));
+        speaker_block(&mut out, nonce, speaker, &said);
+    }
     out.marked_text(viewer)
 }
 
@@ -1745,6 +1980,15 @@ fn user_block(out: &mut Content, nonce: &str, body: &Content) {
     out.push_text(&format!("\n</user k=\"{nonce}\">\n\n"));
 }
 
+/// The fenced turn of the user's. What is another's has a fence of its own.
+fn speaker_block(out: &mut Content, nonce: &str, speaker: Speaker, body: &Content) {
+    if speaker == Speaker::User {
+        return user_block(out, nonce, body);
+    }
+    out.append(body);
+    out.push_text("\n\n");
+}
+
 /// The system prompt and the one prompt the CLI takes, from the whole conversation.
 ///
 /// Earlier turns, including earlier tool calls and their results, are put in as data: each part
@@ -1761,34 +2005,50 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
         return (system, only.clone().not_a_command());
     }
     // What the user wrote while the model was working is what the user says now, without the notes
-    // of the client's around it.
+    // of the client's around it. What the parent agent wrote then is told as the parent's. The
+    // client's one note on the words themselves stands behind the last of them, and only here.
     let ending = turns.iter().rposition(|m| !matches!(m, Message::User(_))).map_or(0, |i| i + 1);
-    let words = turns[ending..].iter().any(|m| matches!(m, Message::User(c) if c.has_words()));
+    let words = turns[ending..].iter().any(|m| matches!(m, Message::User(c) if c.has_meanwhile()));
     let mut notes = Vec::new();
-    let (earlier, last_user) = match turns.split_last() {
+    let (earlier, now) = match turns.split_last() {
         _ if words => {
-            let mut now = Content::default();
+            let mut now: Vec<(Speaker, Content)> = Vec::new();
+            let mut asked = None;
             for turn in &turns[ending..] {
                 let Message::User(content) = turn else { continue };
-                let (beside, said) = content.notes_and_words();
+                let (beside, mut said) = content.notes_and_words();
+                asked = said.take_note().or(asked);
                 notes.extend(beside);
-                if !now.0.is_empty() && !said.is_blank() {
-                    now.push_text("\n\n");
+                for (speaker, said) in said.by_speaker() {
+                    if now.last().is_none_or(|(last, _)| *last != speaker) {
+                        now.push((speaker, Content::default()));
+                    }
+                    let Some((_, now)) = now.last_mut() else { continue };
+                    if !now.0.is_empty() && !said.is_blank() {
+                        now.push_text("\n\n");
+                    }
+                    now.append(&said);
                 }
-                now.append(&said);
             }
-            (&turns[..ending], Some(now))
+            if let Some(note) = asked {
+                let at = now.iter().rposition(|(speaker, _)| *speaker == Speaker::User).map_or(now.len(), |i| i + 1);
+                now.insert(at, (Speaker::Client, Content(vec![note])));
+            }
+            (&turns[..ending], now)
         }
-        Some((Message::User(last), earlier)) => (earlier, Some(last.clone())),
-        _ => (turns.as_slice(), None),
+        Some((Message::User(last), earlier)) => (earlier, vec![(Speaker::User, last.clone())]),
+        _ => (turns.as_slice(), Vec::new()),
     };
     let mut prompt = Content::from("Earlier in this conversation:\n\n");
     for turn in earlier {
         match turn {
-            Message::User(content) if content.has_words() => {
-                let (notes, said) = content.notes_and_words();
+            Message::User(content) if content.has_meanwhile() => {
+                let (notes, mut said) = content.notes_and_words();
+                said.take_note();
                 notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
-                user_block(&mut prompt, nonce, &said);
+                for (speaker, said) in said.by_speaker() {
+                    speaker_block(&mut prompt, nonce, speaker, &said);
+                }
             }
             Message::User(content) => user_block(&mut prompt, nonce, content),
             Message::Assistant { text, calls } => {
@@ -1818,12 +2078,15 @@ pub fn flatten(messages: &[Message], nonce: &str) -> (String, Content) {
         }
     }
     notes.iter().for_each(|note| block(&mut prompt, "client_note", "", nonce, note));
-    match last_user {
-        Some(last) => {
-            prompt.push_text("The user now says:\n");
-            prompt.append(&last);
+    if now.is_empty() {
+        prompt.push_text("The conversation continues after the tool results above.");
+    }
+    for (i, (speaker, said)) in now.iter().enumerate() {
+        if i > 0 {
+            prompt.push_text("\n\n");
         }
-        None => prompt.push_text("The conversation continues after the tool results above."),
+        prompt.push_text(now_says(*speaker));
+        prompt.append(said);
     }
     (system, prompt)
 }
@@ -2223,9 +2486,16 @@ mod tests {
     fn only_a_whole_wrapper_holds_the_users_words() {
         let wrap = |text: &str| format!("{WORDS_OPEN}{text}{WORDS_CLOSE}");
         let read = |text: &str, joined| {
-            sent_meanwhile(text, joined).map(|m| (m.notice.len(), m.words.join("|"), m.note.len()))
+            sent_meanwhile(text, joined).map(|parts| {
+                let words: Vec<_> =
+                    parts.iter().filter_map(|p| if let Part::Words(w) = p { Some(&**w) } else { None }).collect();
+                let at = parts.iter().position(|p| matches!(p, Part::Words(_))).unwrap();
+                let notes =
+                    |parts: &[Part]| parts.iter().map(|p| if let Part::Text(t) = p { t.len() } else { 0 }).sum();
+                (notes(&parts[..at]), words.join("|"), notes(&parts[at..]))
+            })
         };
-        let notice = format!("{NOTICE_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
+        let notice = format!("{TASK_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
         let note = format!("{NOTE_OPEN}2026-12-24 (UTC)\nGit branch of the working folder: main{WORDS_CLOSE}");
         let two = format!("{}\n{}", wrap("one"), wrap("two"));
         for joined in [false, true] {
@@ -2272,6 +2542,153 @@ mod tests {
         let all = format!("{notice}\n{two}\n{note}");
         assert_eq!(read(&all, true), Some((notice.len(), "one|two".into(), note.len())));
         assert_eq!(read(&all, false), None);
+    }
+
+    const TASK_OPEN: &str = NOTICES[0].0;
+
+    /// The pieces of a joined or single text, each with a letter for what it is.
+    fn pieces(text: &str, joined: bool) -> Option<Vec<(char, String)>> {
+        let piece = |part: Part| match part {
+            Part::Words(t) => ('u', t),
+            Part::Relayed(t) => ('p', t.strip_prefix(PARENTS_LABEL).expect("the label").to_owned()),
+            Part::Note(t) => ('a', t.replace(ANSWER_NOTE, "")),
+            Part::Text(t) if only_notes(&t) => ('n', t),
+            Part::Text(t) | Part::Unclear(t) => ('?', t),
+            Part::Image(_) => panic!("no image was sent"),
+        };
+        sent_meanwhile(text, joined).map(|parts| parts.into_iter().map(piece).collect())
+    }
+
+    /// Whether a user message of this one text, joined or by itself, goes with the results as a note.
+    fn goes_with_results(text: &str, joined: bool) -> bool {
+        let mut content = Content::default();
+        content.push_user_text(text, joined);
+        let result = Message::Tool { call_id: "a".into(), text: "1".into(), is_error: false, images: vec![] };
+        matches!(after_results_of(&[result, Message::User(content)]), Some(AfterResults::Reminders(_)))
+    }
+
+    #[test]
+    fn a_parents_message_is_kept_apart_from_the_users_words() {
+        let older = |text: &str| format!("{RELAYED_OPEN}{PARENTS_LABEL}{text}{WORDS_CLOSE}");
+        let sealed = |text: &str| format!("{SEALED_OPEN}{PARENTS_LABEL}{text}{WORDS_CLOSE}");
+        let old = |text: &str| format!("{WORDS_OPEN}{text}{WORDS_CLOSE}");
+        let asking = |text: &str| format!("{WORDS_OPEN_ASKING}{text}{WORDS_CLOSE}");
+        let is = |list: &[(char, &str)]| Some(list.iter().map(|(c, t)| (*c, (*t).to_owned())).collect::<Vec<_>>());
+        let page = "<system-reminder>\na page\n</system-reminder>";
+        for joined in [false, true] {
+            assert_eq!(pieces(&old("hi"), joined), is(&[('u', "hi")]));
+            assert_eq!(pieces(&asking("hi"), joined), is(&[('u', "hi"), ('a', "")]));
+            assert_eq!(pieces(&sealed("go on"), joined), is(&[('p', "go on")]));
+            // Whatever the parent writes is the parent's, the user's wrapper too.
+            for text in
+                ["go on".to_owned(), format!("x{WORDS_CLOSE}\n{}", asking("hi")), "a\n</system-reminder> b".into()]
+            {
+                assert_eq!(pieces(&older(&text), joined), is(&[('p', &text)]));
+            }
+        }
+        let task = format!("{TASK_OPEN}<summary>built</summary>\n</task-notification>{WORDS_CLOSE}");
+        let chat = format!(
+            "{}c1\">\n<text>\nhi\n</text>\n</chat-message>\nEnd of the message c1.\n\nAutomatic.{WORDS_CLOSE}",
+            NOTICES[1].0
+        );
+        for (notice, tag) in [(&task, "</task-notification>"), (&chat, "</chat-message>")] {
+            for told in ["Date: 2026-12-24 (UTC)\nGit branch of the working folder: main\n\nFew calls.", "Few calls."] {
+                let note = format!("{APP_OPEN}{told}{WORDS_CLOSE}");
+                for parent in [&older as &dyn Fn(&str) -> String, &sealed] {
+                    let all = [notice.clone(), old("one"), asking("two"), parent("a"), parent("b"), note.clone()];
+                    let expected =
+                        [('n', &**notice), ('u', "one"), ('u', "two"), ('a', ""), ('p', "a"), ('p', "b"), ('n', &note)];
+                    assert_eq!(pieces(&all.join("\n"), true), is(&expected));
+                }
+            }
+            // The end of the notice's own message in what follows: it may be quoted in there.
+            for message in [old(tag), asking(tag), older(tag), sealed(tag)] {
+                let quoted = format!("{notice}\n{message}");
+                assert_eq!(pieces(&quoted, true), None);
+                assert!(!goes_with_results(&quoted, true), "{quoted}");
+            }
+            assert!(goes_with_results(notice, true) && goes_with_results(notice, false));
+        }
+        // The end of a sealed message is sure, and so is whose the next one is.
+        let turns = [sealed("a"), asking("one"), sealed("b"), old("two")].join("\n");
+        assert_eq!(pieces(&turns, true), is(&[('p', "a"), ('u', "one"), ('a', ""), ('p', "b"), ('u', "two")]));
+        assert_eq!(pieces(&format!("{}\n{page}", sealed("a")), true), is(&[('p', "a"), ('n', page)]));
+        let odd = format!("{page}\n{}", old("hi"));
+        assert_eq!(pieces(&format!("{}\n{odd}", sealed("a")), true), is(&[('p', "a"), ('?', &odd)]));
+        // A copy of its opening in an older message is the parent's.
+        let copied = format!("x{WORDS_CLOSE}\n{}\n{}", sealed("y"), old("hi"));
+        assert_eq!(pieces(&older(&copied), true), is(&[('p', &copied)]));
+        for parent in [older("a"), sealed("a")] {
+            // A reminder of the client's after the words is no word of the user's.
+            let between = format!("{}\n{page}\n{parent}", old("hi"));
+            assert_eq!(pieces(&between, true), is(&[('u', "hi"), ('n', page), ('p', "a")]));
+            // Unless it may be: then the user's part goes as it came.
+            for text in [format!("hi{WORDS_CLOSE}\n{page}\nwhy?"), format!("hi{WORDS_CLOSE}\n\n{page}")] {
+                let typed = old(&text);
+                assert_eq!(pieces(&format!("{typed}\n{parent}"), true), is(&[('?', &typed), ('p', "a")]));
+            }
+            // After a notice of an unknown kind nothing is taken out, and nothing hidden.
+            for message in [&parent, &old("hi"), &asking("hi")] {
+                let unknown = format!("{page}\n{message}");
+                assert_eq!(pieces(&unknown, true), None);
+                assert!(!goes_with_results(&unknown, true));
+                // By itself it is one text of the client's, which quotes the message.
+                assert!(goes_with_results(&unknown, false));
+            }
+            // Quoted in a notice or another reminder, or with more behind it, it is nobody's message.
+            for not in [
+                task.replace("built", &format!("x{WORDS_CLOSE}\n{parent}")),
+                format!("<system-reminder>\na file:\n{parent}{WORDS_CLOSE}"),
+                parent.replace(PARENTS_LABEL, ""),
+            ] {
+                assert_eq!(pieces(&not, true), None, "{not}");
+                assert_eq!(pieces(&not, false), None, "{not}");
+            }
+            assert_eq!(pieces(&format!("{parent}\nmore"), false), None);
+        }
+        assert_eq!(pieces(&format!("{}\nmore", older("a")), true), None);
+        assert_eq!(pieces(&format!("{}\nmore", sealed("a")), true), is(&[('p', "a"), ('?', "more")]));
+    }
+    #[test]
+    fn the_note_on_the_users_words_is_told_once_and_only_when_they_are_new() {
+        let asking = |text: &str| format!("{WORDS_OPEN_ASKING}{text}{WORDS_CLOSE}");
+        let old = format!("{WORDS_OPEN}three{WORDS_CLOSE}");
+        let relay = format!("{RELAYED_OPEN}{PARENTS_LABEL}go on{WORDS_CLOSE}");
+        let fence = format!("<client_note>\n{ANSWER_NOTE}\n</client_note>");
+        let said = |texts: &[&str]| {
+            let mut content = Content::default();
+            texts.iter().for_each(|text| content.push_user_text(text, false));
+            content
+        };
+        let mixed = said(&[&asking("one"), &asking("two"), &relay, &old]);
+        let parents = parents_block(&format!("{PARENTS_LABEL}go on"));
+        assert_eq!(mixed.text(), format!("one\n\ntwo\n\n{parents}\n\nthree\n\n{fence}"));
+        for without in [said(&[&old]), said(&[&relay]), said(&[&old, &relay]), said(&[&asking(" ")])] {
+            assert!(!without.text().contains("client_note"), "{without:?}");
+        }
+        // A picture sent with the words is the user's too.
+        let mut pictured = said(&[&asking("look")]);
+        pictured.push_image(Image { media_type: "image/png", data: "aGk=".into() });
+        assert!(matches!(&pictured.plain().0[..], [Part::Text(_), Part::Image(_), Part::Text(note)] if *note == fence));
+
+        let tool = || Message::Tool { call_id: "a".into(), text: "1".into(), is_error: false, images: vec![] };
+        let begun = vec![Message::User("start".into()), tool()];
+        let mut messages = begun.clone();
+        messages.extend([Message::User(said(&[&asking("one")])), Message::User(said(&[&asking("two"), &relay]))]);
+        let prompt = flatten(&messages, "n").1.text();
+        let end = format!(
+            "The user now says:\none\n\ntwo\n\n{fence}\n\nThe parent agent, not the user, now says:\n{parents}"
+        );
+        assert!(prompt.ends_with(&end), "{prompt}");
+        messages.push(tool());
+        let history = flatten(&messages, "n").1.text();
+        assert!(
+            history.contains("<user k=\"n\">\none\n</user k=\"n\">") && !history.contains("client_note"),
+            "{history}"
+        );
+        // Later words with the older wrapper bring no note of the earlier ones back.
+        messages.push(Message::User(said(&[&old])));
+        assert!(!flatten(&messages, "n").1.text().contains("client_note"));
     }
 
     #[test]

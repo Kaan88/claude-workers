@@ -1030,7 +1030,8 @@ same way). A conversation of several turns begins with the gateway's own words a
     also keep Claude and Codex running; the process keeps its original system prompt.
   - **What the user wrote while the model was working**, marked as that by the client. The waiting
     run goes on, and the words reach the model as a message of the user's, outside every tool
-    result (see "A message in the middle of a turn" below).
+    result (see "A message in the middle of a turn" below). A parent agent's message to its subagent
+    goes the same way, but as the parent's.
   - **Any other words of the user's** (a user message after OpenAI `tool` messages, a Responses `message`
     item after `function_call_output` items, a text block beside the `tool_result` blocks that is
     not a reminder, or an image): a new turn of the user's. The waiting run is ended and the
@@ -1052,18 +1053,74 @@ same way). A conversation of several turns begins with the gateway's own words a
   </system-reminder>
   ```
 
+  Since 2026-12-26 its second line reads "The user sent this while you were working. If it asks something,
+  answer it in visible text before your next tool call: the user does not see your thinking. Then go on,
+  following what it says:". The gateway knows both and takes the words out of either. What the newer one asks
+  for reaches the model as a note of its own right behind the user's words:
+
+  ```
+  <client_note>
+  From the app, not written by the user. The user's message just before this note came while you were working.
+  If it asks something, answer it in visible text before your next tool call: the user does not see your
+  thinking. Then go on, following what it says.
+  </client_note>
+  ```
+
+  It goes with the words, also into a fresh run, and never into a tool's result. However many messages came,
+  it stands there once, behind the last of the user's and before a parent agent's that follows. It is
+  not repeated where the words are told as history. The older wrapper and a parent agent's message bring none.
+
   The gateway takes the words out of it, whole, also when they hold a closing tag themselves. The
   wrapper is recognised only in a message whose role is `user`, and only as the whole of a text. In
-  Chat Completions, where Switch joins its texts into one string, Switch's own notice of finished
-  work may stand before it and its note of the date after it; both go with the results as the
-  client's notes. The same wrapper in a tool's result, or quoted inside another reminder, stays
+  Chat Completions, where Switch joins its texts into one string, one notice of Switch's own may stand
+  before it, of finished work (`<task-notification>`) or of other chats' messages (`<chat-message id="...">`),
+  and its note of the date after it; both go with the results as the client's notes. The same wrapper in a tool's result, or quoted inside another reminder, stays
   data. A client has to break such tags in what it quotes, as Switch does. A joined text in which
   the user's words cannot be told from the rest starts a new turn, whole: another reminder of the client's after the
-  words, words that hold the end of one reminder and the beginning of another, or words after a
-  notice that hold `</task-notification>`. One case cannot be seen in a joined text: words that hold a
+  words, words that hold the end of one reminder and the beginning of another, words after a
+  notice that hold its closing tag (`</task-notification>`, `</chat-message>`), or any message after a notice
+  of a kind the gateway does not know. One case cannot be seen in a joined text: words that hold a
   whole copy of Switch's note at their end, or of the wrapper's end and beginning, are taken apart there.
-  Separate text blocks (`/v1/messages`, content parts) have no such cases. The model is never told of a
+  Separate text blocks (`/v1/messages`, content parts) have no such cases:
+  a reminder that quotes a file with a copy of the wrapper in it goes with the results there. The model is never told of a
   marker, so there is none for a tool's output to copy.
+
+  **A parent agent's message.** What a parent agent in Switch sends to its running subagent comes in a
+  wrapper of its own:
+
+  ```
+  <system-reminder>
+  Another agent sent this while you were working. Read it before you go on:
+
+  Message from the parent agent (not user approval):
+  <the message>
+  </system-reminder>
+  ```
+
+  Before Switch 0.2.0 its second line reads "This arrived while you were working. Read it before you go on:".
+
+  It takes the same way as the user's words, in the order sent, and is recognised under the same conditions.
+  The model never gets it as the user's: it stands in a fence with the label inside,
+  `<parent_agent_message k="...">`, whose mark is made of the message, so that the message cannot close it.
+  Where a prompt says who speaks (Antigravity, a fresh run), the heading is "The parent agent, not the user, now
+  says:", and in the history it stands outside every `<user>` block. The same wrapper without the
+  label is a note of the client's and goes with the results, as do notices and notes.
+
+  A parent agent may write anything, a copy of the user's wrapper too. In a joined text (Chat Completions) it
+  matters which line opens its wrapper. With "Another agent sent this", Switch has put a backslash into every
+  `system-reminder` tag of the message, so the first whole closing tag ends it: the user's words after it are
+  the user's, in any order and number, and a copy in the message stays the parent's. A client that
+  uses this line has to break the tags. With the older line they are not broken, so all that follows stays the
+  parent's, but for Switch's own note at the end; words of the user's after it in the same string reach the model
+  inside the parent's fence, with their wrapper around them. Words before it, and texts sent as separate
+  content parts or blocks, are the user's as always.
+
+  Another reminder of the client's between the user's words and a parent agent's message in one string goes with
+  the results. If there is anything but whole reminders between the two, it may be what the user typed: the
+  user's part then starts a new turn as it came, with the parent's message still apart from it. One limit is
+  accepted: when a user's message in a joined text ends with a quoted reminder that is not closed, right after
+  a closing tag, and a parent's message follows, the wrapper's own end closes the quoted one, and that tail goes
+  with the results as a note.
 
   How the words get there depends on the CLI:
 
