@@ -1727,6 +1727,16 @@ the client note. What differs:
   hears nothing of it. Codex's own limit for a tool call is set 15 s later than
   `--followup-timeout` (`tool_timeout_sec`), from the limit in force when the run starts; a
   call held 70 s was answered and used.
+- **The model is not asked again while a client's tool runs.** The models call the client's tools
+  from a script (`exec`), and Codex hands the turn back to the model when the script has run for
+  30 s (its default, seen with codex-cli 0.179.0): for a slower tool the model was asked again
+  with the whole conversation, answered `wait`, and was asked once more each time that wait ran
+  out. A run with tools sets the hand-back 30 s later than Codex's limit for a tool call
+  (`-c features.code_mode.default_exec_yield_time_ms`), so a script that waits for one tool ends
+  with its result or through that limit. Codex ends at once over a setting it does not know, so
+  the gateway asks for the run's catalog with the setting: an older Codex fails there, the
+  catalog is asked for again without, the run goes without the setting, and the log says so
+  once. A model can still name a shorter time itself in a call.
 - **Usage comes once by default, at the end of the turn.** A response that ends with tool calls has a
   usage of zeros, and the response that ends the turn carries the usage of the whole turn, every
   round included. A run that is ended while it waits for tool results is counted with no tokens

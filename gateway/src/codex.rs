@@ -164,6 +164,21 @@ pub(crate) fn catalog_limits(entry: &Value) -> crate::openai::ModelLimits {
     }
 }
 
+/// Codex's setting for how long the model's script (`exec`, from which it calls the client's
+/// tools) runs before Codex hands the turn back to the model while the script goes on. Its
+/// default is 30 s (seen with codex-cli 0.179.0): for a client tool that took longer Codex asked
+/// the model again, with the whole conversation, only to be told to `wait`, and again each time
+/// that wait ran out. The setting does not switch the `code_mode` feature on (`codex features
+/// list` with it says so).
+pub const EXEC_YIELD: &str = "features.code_mode.default_exec_yield_time_ms";
+
+/// [`EXEC_YIELD`] as the value of a `-c`: 30 s later than Codex's own limit for a tool call, so a
+/// script that waits for one of the client's tools ends with the tool's result, or through that
+/// limit, and not by handing the turn back.
+pub fn exec_yield(tool_timeout: Duration) -> String {
+    format!("{EXEC_YIELD}={}", (tool_timeout + Duration::from_secs(30)).as_millis())
+}
+
 /// The gateway's MCP endpoint for one run, as Codex is told of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint<'a> {
@@ -172,6 +187,9 @@ pub struct Endpoint<'a> {
     /// How long Codex waits for a tool's result: later than the gateway gives up on the client's
     /// results (see `cli::mcp_tool_timeout`). Its own default is 60 s.
     pub tool_timeout: Duration,
+    /// Whether the run gets [`EXEC_YIELD`]: only when this Codex took it with the catalog (see
+    /// `run::codex_catalog_with`). Codex ends at once over a setting it does not know.
+    pub late_yield: bool,
 }
 
 pub struct Session<'a> {
@@ -275,6 +293,10 @@ pub fn arguments(
         set(&mut args, "mcp_servers.app.tool_timeout_sec", &endpoint.tool_timeout.as_secs().to_string());
         // Without it every call fails: "requires approval, but approval policy is never".
         set(&mut args, "mcp_servers.app.default_tools_approval_mode", "\"approve\"");
+        if endpoint.late_yield {
+            args.push("-c".into());
+            args.push(exec_yield(endpoint.tool_timeout).into());
+        }
     }
     // `-i` takes every argument that follows it, so the images come last. The app-server gets them
     // with the prompt (see `App`).
@@ -938,7 +960,8 @@ mod tests {
     #[test]
     fn the_app_server_keeps_every_safety_switch() {
         let run = |app_server, home: Option<&Path>| {
-            let endpoint = Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815) };
+            let endpoint =
+                Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815), late_yield: true };
             arguments(
                 Session { work: Path::new("w"), private_home: home, app_server, tier: None },
                 "gpt-6.2-sol",
@@ -1034,20 +1057,30 @@ mod tests {
     /// the disk. Each was seen to matter with codex-cli 0.170.0; none may go missing.
     #[test]
     fn arguments_keep_every_safety_switch() {
-        let endpoint = Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815) };
+        let endpoint =
+            Endpoint { port: 4242, run_id: "abc", tool_timeout: Duration::from_secs(1815), late_yield: true };
         let images = [PathBuf::from("/tmp/x/cfg/image-1.png"), PathBuf::from("/tmp/x/cfg/image-2.jpeg")];
-        let args = strings(
-            arguments(
-                Session { work: Path::new("/tmp/x/work"), private_home: None, app_server: false, tier: None },
-                "gpt-6.2-sol",
-                Some("high"),
-                Path::new("/tmp/x/cfg/models.json"),
-                Some(Path::new("/tmp/x/cfg/system-prompt.txt")),
-                Some(endpoint),
-                &images,
+        let with = |endpoint| {
+            strings(
+                arguments(
+                    Session { work: Path::new("/tmp/x/work"), private_home: None, app_server: false, tier: None },
+                    "gpt-6.2-sol",
+                    Some("high"),
+                    Path::new("/tmp/x/cfg/models.json"),
+                    Some(Path::new("/tmp/x/cfg/system-prompt.txt")),
+                    Some(endpoint),
+                    &images,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        );
+        };
+        let args = with(endpoint);
+        // The script the tools are called from hands the turn back 30 s after the tool's own limit.
+        // A Codex that did not take the setting with the catalog is not given it: only that differs.
+        let late = ["-c", "features.code_mode.default_exec_yield_time_ms=1845000"];
+        let without = with(Endpoint { late_yield: false, ..endpoint });
+        assert_eq!(args.windows(2).filter(|w| *w == late).count(), 1);
+        assert!(!without.iter().any(|a| a.contains("yield")) && without.len() + 2 == args.len());
         // `exec`, the prompt from standard input, JSON lines.
         assert_eq!(args[..3], ["exec", "-", "--json"]);
         for flag in ["--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"] {
