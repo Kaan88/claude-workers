@@ -1414,10 +1414,53 @@ pub(crate) async fn codex_catalog(
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     work: &std::path::Path,
 ) -> Result<Vec<u8>, (StartError, String)> {
-    let failed = |why: String| (StartError::Internal, why);
+    ask_catalog(codex_path, env, work, None).await.map_err(|(error, why, _)| (error, why))
+}
+
+/// The catalog, asked together with a setting the run would like to give Codex (the value of a
+/// `-c`). Codex ends at once over a setting it does not know, when asked for its catalog as in a
+/// run (seen with codex-cli 0.179.0), so a catalog that comes with it says that the run may have
+/// it: true. When Codex fails with it, the catalog is asked for again without, and the run goes
+/// without the setting: false.
+pub(crate) async fn codex_catalog_with(
+    codex_path: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    work: &std::path::Path,
+    setting: Option<&str>,
+) -> Result<(Vec<u8>, bool), (StartError, String)> {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(setting) = setting else {
+        return codex_catalog(codex_path, env, work).await.map(|catalog| (catalog, false));
+    };
+    match ask_catalog(codex_path, env, work, Some(setting)).await {
+        Ok(catalog) => Ok((catalog, true)),
+        Err((_, _, true)) => {
+            let catalog = codex_catalog(codex_path, env, work).await?;
+            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::line(format_args!(
+                    "WARNING: this Codex CLI does not take `-c {setting}`, so its runs go without it: while a tool \
+                     of the client's takes over 30 s, Codex asks the model again and again with the whole \
+                     conversation. Seen to work with codex-cli 0.179.0; update Codex to get it"
+                ));
+            }
+            Ok((catalog, false))
+        }
+        Err((error, why, false)) => Err((error, why)),
+    }
+}
+
+/// What `codex debug models` prints, locked. In the error, true: Codex ran and ended with a failure.
+async fn ask_catalog(
+    codex_path: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    work: &std::path::Path,
+    setting: Option<&str>,
+) -> Result<Vec<u8>, (StartError, String, bool)> {
+    let failed = |why: String| (StartError::Internal, why, false);
     let mut command = tokio::process::Command::new(codex_path);
     command
         .args(codex::CATALOG_ARGS)
+        .args(setting.into_iter().flat_map(|setting| ["-c", setting]))
         .env_clear()
         .envs(env.iter().cloned())
         .current_dir(work)
@@ -1427,11 +1470,11 @@ pub(crate) async fn codex_catalog(
         .kill_on_drop(true);
     let output = match timeout(codex::CATALOG_WAIT, command.output()).await {
         Err(_) => return Err(failed(format!("`codex debug models` took over {} s", codex::CATALOG_WAIT.as_secs()))),
-        Ok(Err(e)) => return Err((StartError::Cli, format!("`codex debug models` could not be started: {e}"))),
+        Ok(Err(e)) => return Err((StartError::Cli, format!("`codex debug models` could not be started: {e}"), false)),
         Ok(Ok(output)) => output,
     };
     if !output.status.success() {
-        return Err(failed(format!("`codex debug models` failed: {}", output.status)));
+        return Err((StartError::Internal, format!("`codex debug models` failed: {}", output.status), true));
     }
     if output.stdout.len() > codex::CATALOG_MAX {
         return Err(failed("`codex debug models` printed too much".into()));
@@ -1838,16 +1881,25 @@ async fn launch(
                 (dir, prompt.text(), Vec::new())
             };
             // The tool's own limit from the gateway's limit as it is now, as for Claude below.
-            let endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
+            let mut endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
                 port: state.mcp_port,
                 run_id: &run_id,
                 tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
+                late_yield: false,
             });
             // No run without the locked catalog: Codex's own gives a model tools no switch takes away.
-            let catalog = codex_catalog(codex_path, &state.codex_env, &dir.work).await.map_err(|(error, why)| {
-                log::line(format_args!("codex: no model catalog ({why}); the run was refused"));
-                error
-            })?;
+            // A run with tools asks with the setting that keeps the model from being asked again
+            // while a tool runs, and has it when Codex took it.
+            let late = endpoint.map(|endpoint| codex::exec_yield(endpoint.tool_timeout));
+            let (catalog, took) = codex_catalog_with(codex_path, &state.codex_env, &dir.work, late.as_deref())
+                .await
+                .map_err(|(error, why)| {
+                    log::line(format_args!("codex: no model catalog ({why}); the run was refused"));
+                    error
+                })?;
+            if let Some(endpoint) = &mut endpoint {
+                endpoint.late_yield = took;
+            }
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
             let saved = thread.as_ref().filter(|_| resumes).and_then(conversation::Reserved::thread);
             let private_home = if let Some(s) = saved {

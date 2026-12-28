@@ -1016,6 +1016,7 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     assert!(records[0]["mcp_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
     assert!(args.contains(&"mcp_servers.app.default_tools_approval_mode=\"approve\"".to_string()));
     assert_eq!(records[0]["tool_timeout_sec"], "23", "15 s later than the gateway gives up");
+    assert_eq!(records[0]["exec_yield_ms"], "53000", "the script hands the turn back 30 s after that");
 
     // The second call arrives when the first is answered: the next response carries it.
     let resp = gateway.chat(None, &for_codex(follow_up(&first, &s.calls, &[(0, "2 invoices")], false)));
@@ -1047,6 +1048,26 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     assert!(calls.iter().all(|c| c["status"] == 200 && c["is_error"] == false));
     gateway.assert_no_cli_left();
     assert!(!gateway.stop().contains("invoice"));
+}
+
+/// A Codex that does not know the setting for a later hand-back ends at once over it. The gateway
+/// hears that with the catalog, so the run goes without the setting and is never refused.
+#[test]
+fn a_codex_that_does_not_know_the_late_hand_back_runs_without_it() {
+    let gateway =
+        codex_gateway(json!([{"when": "Find my invoices", "steps": tool_steps()}]), &["--followup-timeout", "8"]);
+    std::fs::write(gateway.dir.join("no-exec-yield"), "").unwrap();
+    let body = json!({"model": CODEX_MODEL, "messages": [user("Find my invoices")], "tools": tools()});
+    let v = gateway.chat(None, &body).json();
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let records = gateway.wait_records(1);
+    assert_eq!(records[0]["tool_timeout_sec"], "23");
+    assert!(records[0]["exec_yield_ms"].is_null(), "{}", records[0]["exec_yield_ms"]);
+    // Only the catalog was asked with it: no run was started that could end over it.
+    assert_eq!(std::fs::read_to_string(gateway.dir.join("refused.log")).unwrap(), "debug\n");
+    wait_for("the operator is told", || gateway.log().contains("this Codex CLI does not take"));
+    let log = gateway.stop();
+    assert!(log.contains("features.code_mode.default_exec_yield_time_ms=53000") && !log.contains("invoice"));
 }
 
 /// Calls the model makes together reach the client together, on the Messages route too; a

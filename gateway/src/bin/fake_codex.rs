@@ -54,6 +54,10 @@
 //! `apply_patch_tool_type`. With `$CODEX_HOME/catalog-exit` it exits with the code written there
 //! instead, and while there is a `$CODEX_HOME/catalog-hold` it waits. Each time it adds a line
 //! to `$CODEX_HOME/catalogs.log`.
+//!
+//! While there is a `no-exec-yield` beside `script.json` it is a Codex that does not know
+//! `features.code_mode.default_exec_yield_time_ms`: given it, it ends at once with exit code 1,
+//! for a catalog as for a run, and adds a line to `refused.log`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -78,13 +82,16 @@ fn main() -> ExitCode {
     let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) else {
         return ExitCode::from(3);
     };
-    if args == ["debug", "models"] {
-        return catalog(&home);
+    if args.len() >= 2 && args[..2] == ["debug", "models"] {
+        return if refuses_yield(&home, &args) { ExitCode::from(1) } else { catalog(&home) };
     }
     let fixtures = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.join("script.json").is_file())
         .unwrap_or_else(|| home.clone());
+    if refuses_yield(&fixtures, &args) {
+        return ExitCode::from(1);
+    }
     // `exec -`: the prompt is standard input.
     let app = args.first().is_some_and(|a| a == "app-server").then(App::open);
     let mut resume = arg_after(&args, "resume").cloned();
@@ -168,6 +175,7 @@ fn main() -> ExitCode {
         record["mcp_secret_variable"] = json!(variable);
         record["mcp_secret"] = json!(secret);
         record["tool_timeout_sec"] = json!(config_raw(&args, "mcp_servers.app.tool_timeout_sec"));
+        record["exec_yield_ms"] = json!(config_raw(&args, EXEC_YIELD));
         record["handshake"] = json!(handshake(url, &auth));
         let listed = rpc(url, &auth, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
         let names: Vec<Value> = listed.1["result"]["tools"]
@@ -521,6 +529,21 @@ fn write_rollout(home: &Path, thread: &str, records: &[Value]) -> PathBuf {
         writeln!(file, "{record}").unwrap();
     }
     path
+}
+
+const EXEC_YIELD: &str = "features.code_mode.default_exec_yield_time_ms";
+
+/// A Codex that does not know the setting ends at once when it is given it, whatever it was
+/// asked to do: "unknown configuration field" (seen with codex-cli 0.179.0 and a made-up
+/// setting). Each time it adds a line to `refused.log`.
+fn refuses_yield(dir: &Path, args: &[String]) -> bool {
+    let refuses = dir.join("no-exec-yield").exists() && config_raw(args, EXEC_YIELD).is_some();
+    if refuses {
+        let mut log = std::fs::read_to_string(dir.join("refused.log")).unwrap_or_default();
+        log.push_str(&format!("{}\n", args[0]));
+        let _ = std::fs::write(dir.join("refused.log"), log);
+    }
+    refuses
 }
 
 /// `codex debug models`.
