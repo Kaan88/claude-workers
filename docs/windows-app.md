@@ -14,7 +14,7 @@ The app grew out of Workers Studio and the Model Gateway desktop app. Gateway cr
 
 ## Updates
 
-When it starts, the app asks GitHub whether there is a newer release and, if so, shows a bar with its version and an **Update** button. **Update** downloads the setup, checks its size and SHA-256 and opens it; nothing is installed before that. The setup asks for Claude Code and Claude Desktop to be closed, as described below. **Settings → About** has **Check now** and the switch for the check at start. No account or token is involved, and only `github.com` is contacted.
+When it starts, the app asks GitHub whether there is a newer release and, if so, shows a bar with its version and an **Update** button. **Update** downloads the setup, checks its size and SHA-256 and opens it; nothing is installed before that. The setup asks for Claude Code and Claude Desktop to be closed, as described below. **Settings → About** has **Check now** and the switch for the check at start. No account or token is involved. Allow access to GitHub and its release download hosts.
 
 Versions up to 0.8.9 have no update check. Install the next version by hand once.
 

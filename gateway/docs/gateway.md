@@ -1663,8 +1663,9 @@ the original ID do not grant access to the new route.
 
 Both model list and detail responses include `gateway_provider` (Claude,
 Codex or Antigravity) and `capabilities.image_input.supported`. Use these
-fields to label routes and check image input before sending. Antigravity's
-stream input is text-only, including for Claude IDs served by Antigravity.
+fields to label routes and check image input before sending. Antigravity
+routes, including Claude IDs served by Antigravity, support pictures through
+the gateway's picture viewer even though the CLI's input stream takes only text.
 
 **Faster GPT versions.** Where Codex's catalog lists a faster service tier for a model, the gateway
 offers it under a name of its own: `gpt-6-luna-fast` (tier `priority`) and, for some models,

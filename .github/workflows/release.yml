@@ -43,6 +43,13 @@ jobs:
         run: |
           ./packaging/inno/release.ps1 -Tag $env:RELEASE_TAG -OutDir dist/release
           Get-ChildItem -LiteralPath dist/release
+          Get-Content -LiteralPath dist/release/claude-workers-update.txt
+          $env:CLAUDE_WORKERS_RELEASE_DIR = (Resolve-Path dist/release).Path
+          cargo test --manifest-path desktop/Cargo.toml --locked --lib update::tests::packaged_update_matches_the_setup -- --exact --color never |
+            Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0 -or !($result -match 'test result: ok\. 1 passed;')) {
+            throw 'The app did not verify the release files.'
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: claude-workers-release

@@ -16,7 +16,10 @@ to produce `workers-bridge.exe` (no Node.js files are bundled). The **gateway** 
 tests and builds the Linux server separately.
 
 The local script writes `dist/release-<version>/` by default. The dry workflow uploads the same
-files as the `claude-workers-release` artifact.
+files as the `claude-workers-release` artifact. Before uploading, the workflow uses the app's
+update parser to check the manifest against the actual installer (version, filename, URL,
+size and SHA-256). The Windows desktop test suite also runs the manifest writer with a
+stand-in installer using PowerShell 7 (`pwsh`).
 
 - `claude-workers-setup-<version>.exe` contains the per-user Windows x64 app and workers MCP bridge.
 - `release-notes-<version>.md` is the text of the GitHub release. Its first line is also shown in the app's update bar.
