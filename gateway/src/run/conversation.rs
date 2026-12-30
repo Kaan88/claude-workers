@@ -129,6 +129,14 @@ pub(crate) enum Restart {
 
 impl Restart {
     pub(crate) fn log(self) {
+        self.log_with("run restart");
+    }
+
+    pub(crate) fn log_refused(self) {
+        self.log_with("run restart refused");
+    }
+
+    fn log_with(self, action: &'static str) {
         let why = match self {
             Self::Model => "model changed",
             Self::Tools => "tools changed",
@@ -136,11 +144,11 @@ impl Restart {
             Self::NewTurn => "new user turn after tool results",
             Self::MissingResults => "new request without pending results",
             Self::History(index, role) => {
-                log::line(format_args!("run restart: history changed at index {index} ({role})"));
+                log::line(format_args!("{action}: history changed at index {index} ({role})"));
                 return;
             }
         };
-        log::line(format_args!("run restart: {why}"));
+        log::line(format_args!("{action}: {why}"));
     }
 }
 

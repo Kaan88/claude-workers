@@ -992,7 +992,10 @@ fn results_of(
         }
         return Ok(Follow { results, words, room: None });
     };
-    can_start().map_err(|e| start_refusal(state, chat, e))?;
+    if let Err(error) = can_start() {
+        why.log_refused();
+        return Err(start_refusal(state, chat, error));
+    }
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
         why.log();

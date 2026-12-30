@@ -1480,6 +1480,20 @@ fn agy_checks_utf8_bytes_after_flattening_before_starting_the_cli() {
 }
 
 #[test]
+fn agy_refused_restart_logs_why_without_request_content() {
+    let g = agy_gateway(with_lookup(), &[]);
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(None, &first).json());
+    follow["messages"][0]["content"] = json!("private-history-marker");
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+
+    assert_eq!(g.chat(None, &follow).status, 400);
+    assert!(g.wait_log("run restart refused: history changed at index 0 (user)"));
+    assert!(!g.log().contains("private-history-marker"));
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
 fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     let g = agy_gateway(with_lookup(), &[]);
     let first = lookup_body();
