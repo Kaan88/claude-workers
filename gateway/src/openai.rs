@@ -190,7 +190,7 @@ impl Refusal {
             Refusal::TooManyValues(_) => "the request's JSON holds too many values",
             Refusal::Unreadable => "the request could not be read",
             Refusal::Unauthorized => "unauthorized",
-            Refusal::Busy => "the gateway is busy; try again shortly",
+            Refusal::Busy => "the gateway's own capacity limit was reached; try again shortly",
             Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
             Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
             Refusal::FollowupBusy => "the gateway is still answering this tool follow-up; wait before retrying",
@@ -2727,7 +2727,7 @@ mod tests {
         assert_eq!(count_values(b"[[],{}]"), 5, "an empty array or object counts once more than it is");
         assert_eq!(max_values(24 << 20), 196_608);
         assert_eq!(max_values(1000), 65_536, "a small body limit still takes an ordinary request");
-        let limits = Limits::default();
+        let limits = Limits { max_body: 24 << 20, ..Limits::default() };
         // 24 MiB of `0,` was 12.5 million values and 512 MiB as a parsed value.
         let zeros = format!(r#"{{"model":"haiku","x":[{}0]}}"#, "0,".repeat(200_000));
         let refused = json_body(zeros.as_bytes(), &limits).unwrap_err();

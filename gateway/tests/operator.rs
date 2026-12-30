@@ -570,7 +570,7 @@ fn one_key_cannot_hold_every_place_for_a_request_body() {
     std::thread::sleep(Duration::from_millis(300));
     let third = gateway.chat(Some(&slow), &hello());
     assert_eq!(third.status, 429, "{}", third.body);
-    assert_eq!(third.json()["error"]["message"], "the gateway is busy; try again shortly");
+    assert_eq!(third.json()["error"]["message"], "the gateway's own capacity limit was reached; try again shortly");
     let answered = gateway.chat(Some(&other), &hello());
     assert_eq!(answered.status, 200, "{}", answered.body);
     // Its share comes back with its connections.

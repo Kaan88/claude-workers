@@ -51,8 +51,7 @@ async fn dispatch(state: &State, req: Request<Incoming>) -> Response<Body> {
     if req.method() != Method::POST {
         return http::response(405, None, Body::empty());
     }
-    let limit = state.config.limits.max_body + 64 * 1024;
-    let body = match Limited::new(req.into_body(), limit).collect().await {
+    let body = match Limited::new(req.into_body(), run.mcp_body_limit).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => return http::response(413, None, Body::empty()),
     };

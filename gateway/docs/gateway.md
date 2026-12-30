@@ -518,7 +518,7 @@ curl http://<host>:18090/v1/chat/completions \
 ```
 
 **A tool call, there and back.** The first request offers a tool; the answer ends with
-`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 1800 s):
+`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 3600 s):
 
 ```
 curl http://<host>:18090/v1/chat/completions \
@@ -2157,19 +2157,20 @@ Who can reach it:
   permissions removed, full control for your own SID, with `icacls`, one call per run), and a
   warning in the log says so once if that fails.
 
-Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 MiB for images: a
-phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
-20 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
+Limits (resource bounds; all configurable): request body 64 MiB (a phone photo is a few MiB,
+and base64 adds a third; a text-only setup can set `--max-body 2097152`),
+100 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
 (`--output-tokens`; a client `max_tokens` below 32000, `--ignore-max-tokens-from`, is used and
 enforced instead), 8 runs at a time (`--max-runs`; waiting and idle
-runs count; more get 429 unless an idle run or a waiting one of the same key can be ended for them; a named key has
-its own limit, see Named keys), 2048 messages, 128 tools,
+runs count; more get a 429 naming the gateway's own capacity limit unless an idle run or
+a waiting one of the same key can be ended for them; a named key has its own limit, see Named keys),
+2048 messages, 128 tools,
 64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
 request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the
 model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 1 MiB of arguments per tool call (a call of the model's with more, or whose
 arguments are not one JSON object, ends the answer with an error: it is never passed on with
-empty arguments), 1000 tool rounds per run, 30 minutes for the client's tool results (and for a streaming
+empty arguments), 1000 tool rounds per run, one hour for the client's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 6 hours per
 run, 64 connections at once on the client-facing listener, at most 32 of them from one address
 (an IPv6 /64 counts as one address; this machine and a `--trusted-proxy` may have all 64, and
@@ -2177,11 +2178,11 @@ a connection that sends no request is closed after 10 s) (on the tool endpoint a
 run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,
 times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives, and
 in all 30 s and a second for every 32 KiB of the size it declares (of `--max-body` when it
-declares none; 13 minutes for 24 MiB), the bodies being read at once at most one largest body
+declares none; about 35 minutes for 64 MiB), the bodies being read at once at most one largest body
 per run and one more (429 beyond that; a named key's bodies may hold one largest body for each
 run the key may have and one more of these, and never all of them, so one key cannot keep the
-others from sending), and one line of the CLI's output at most twice the body limit (16 MiB at
-least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
+others from sending), and one line of text CLI output at most twice the body limit (16 MiB at
+least) plus 1 MiB. Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
 refused at start, in plain words. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client
 goes away, or that is still alive at shutdown is killed (and the child is started kill-on-drop,
@@ -2194,13 +2195,15 @@ when all are in use, and nothing when none is. A request body is held as it arri
 `--max-body` each, and at most 9 of that size at once at the defaults) and, for the moment it is
 read, in parsed form beside it: its text once more, and what its JSON values take whatever
 they are, 32 bytes each and up. That part is bounded by counting the values before anything is
-parsed: a body may hold one value per 128 bytes of `--max-body` and at least 65536 (196608 at
+parsed: a body may hold one value per 128 bytes of `--max-body` and at least 65536 (524288 at
 the defaults, where 2048 messages and 128 tools come to a few ten thousand); one with more gets
-a 413 that says both numbers and is logged as `refused: ...`. Measured with serde_json and
-24 MiB bodies made to cost as much as the count allows: 87 MiB parsed at the most (it was 512
-MiB for a body of nothing but `0,`). With the bytes themselves and the conversation built from
-them, one body can hold about six times `--max-body` for that moment, so nine such bodies at
-once come to about 1.3 GiB at the defaults. Ordinary requests take a few MiB.
+a 413 that says both numbers and is logged as `refused: ...`. Measured at the former 24 MiB
+limit with serde_json: a body made to cost as much as the count allows took 87 MiB parsed
+(it was 512 MiB for a body of nothing but `0,` before counting). With the original bytes and
+the conversation built from them, a body can briefly take about six times `--max-body`.
+Extrapolating from that measurement, nine at today's 64 MiB limit can take about 3.4 GiB in
+addition to the CLI processes. Ordinary requests take a few MiB. Lower the limit on a host
+without enough memory; saved configuration values take precedence over the defaults.
 
 **What is killed with a run.**
 - **Unix:** the CLI runs as the leader of its own process group, and the whole group is killed
@@ -2759,8 +2762,8 @@ What the channel can do:
 `model-gateway status [--json]` prints the status. Use the same `--state-dir` as the gateway.
 
 Limits that can change while the gateway runs apply to new runs:
-- `max-runs` (the per-key default and the bytes all request bodies may hold at once follow it),
-  `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
+- `max-runs` (the per-key default follows it), `max-body` (the total body budget
+  follows both), `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
 - `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `agy-session-idle-timeout`, `run-timeout`, `heartbeat`;
