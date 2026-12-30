@@ -1,5 +1,21 @@
 use std::io;
 
+/// Resident bytes of this process, not its children or the whole machine.
+#[cfg(windows)]
+pub fn working_set_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the pseudo-handle is for this process, and the output buffer is
+    // writable for exactly the size passed. No handle needs closing.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
 /// Compares two process birth stamps, allowing approximate (`~`) Windows ticks
 /// to match exact ticks when they agree to 10-tick (1 microsecond) precision.
 pub fn same_birth(a: &str, b: &str) -> bool {

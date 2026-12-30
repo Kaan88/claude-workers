@@ -397,10 +397,13 @@ pub async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>)
         resp.headers_mut().insert("openai-version", HeaderValue::from_static("2020-10-01"));
     }
     state.stats.request();
-    if let Some(ErrorKind(kind)) = resp.extensions().get::<ErrorKind>() {
+    if resp.status().is_client_error() || resp.status().is_server_error() {
+        let kind = resp
+            .extensions()
+            .get::<ErrorKind>()
+            .map_or_else(|| if resp.status().is_server_error() { "server_error" } else { "client_error" }, |e| e.0);
         state.stats.error(kind);
-    } else if resp.status().is_server_error() {
-        state.stats.error("server_error");
+        state.stats.http_failure(kind, route.label(), resp.status().as_u16());
     }
     let label = resp.extensions().get::<KeyLabel>().map(|k| k.0.clone());
     if let Some(came) = &came {
@@ -973,13 +976,15 @@ fn results_of(
     {
         return Ok(Follow { results, words, room: None });
     }
-    let restart = if new_turn || (words.is_some() && !handle.takes_words()) {
+    let restart = if new_turn {
         Some(run::Restart::NewTurn)
+    } else if words.is_some() && !handle.takes_words() {
+        Some(run::Restart::CannotSteer)
     } else if let Some(limits) = history_limits {
         handle.tool_change(chat, limits, &results)
     } else {
         // A stateless Claude or Codex client may send just the current tool round.
-        (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
+        (fresh_allowed && !handle.tools_match(chat)).then_some(run::Restart::Tools)
     };
     let Some(why) = restart else {
         // Check exactly the text turn/steer would send, before taking the calls or saving a
@@ -995,7 +1000,7 @@ fn results_of(
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
-        why.log();
+        why.log(&state.registry, &handle.report());
     }
     Ok(Follow { room: ended, ..Follow::default() })
 }
@@ -1479,8 +1484,7 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         self.counts.millis = self.start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.record(crate::keys::now(), &self.label, &self.model, self.route, &self.counts);
+        self.state.record_usage(&self.label, &self.model, self.route, &self.counts);
     }
 }
 

@@ -124,45 +124,66 @@ pub(crate) enum Restart {
     Options,
     History(usize, &'static str),
     NewTurn,
+    CannotSteer,
     MissingResults,
+    NoUserMessage,
+    SavedUnavailable,
+    AgyUnavailable,
 }
 
 impl Restart {
-    pub(crate) fn log(self) {
+    pub(crate) fn log(self, registry: &Registry, report: &str) {
         let why = match self {
             Self::Model => "model changed",
             Self::Tools => "tools changed",
             Self::Options => "settings changed",
             Self::NewTurn => "new user turn after tool results",
             Self::MissingResults => "new request without pending results",
-            Self::History(index, role) => {
-                log::line(format_args!("run restart: history changed at index {index} ({role})"));
-                return;
-            }
+            Self::NoUserMessage => "no new user message for idle session",
+            Self::CannotSteer => "cannot deliver mid-turn user words",
+            Self::SavedUnavailable => "saved thread cannot resume",
+            Self::AgyUnavailable => "saved Antigravity conversation cannot resume",
+            Self::History(..) => "history changed",
         };
-        log::line(format_args!("run restart: {why}"));
+        // Never key counters by a message index or any user-supplied value.
+        *registry.inner().restarts.entry(why.into()).or_default() += 1;
+        if let Self::History(index, role) = self {
+            log::line(format_args!("run restart: {why} at index {index} ({role}) {report}"));
+        } else {
+            log::line(format_args!("run restart: {why} {report}"));
+        }
     }
 }
 
-// Only the tool definitions are a set. Call and message order remain significant.
-fn same_tools(left: &[ToolDef], right: &[&ToolDef]) -> bool {
-    left.len() == right.len() && left.iter().all(|tool| right.contains(&tool))
+// Sort references only for comparison. A stable sort keeps duplicates and the lookup
+// order of distinct names that shorten to the same CLI name.
+fn by_cli_name<'a>(tools: impl IntoIterator<Item = &'a ToolDef>) -> Vec<&'a ToolDef> {
+    let mut tools: Vec<_> = tools.into_iter().collect();
+    tools.sort_by_cached_key(|&t| openai::cli_tool_name(&t.name));
+    tools
+}
+
+fn same_tools(left: &[ToolDef], right: &[ToolDef]) -> bool {
+    left == right || (left.len() == right.len() && by_cli_name(left) == by_cli_name(right))
 }
 
 /// What an AGY process is started with, the choice of tools its system prompt asks for included.
 /// Stop sequences, the token limit and parallel calls are the gateway's own work: each request's
 /// hold for its answer.
 fn agy_options(req: &ChatRequest, limits: &Limits, choice: &openai::Choice) -> Option<Hash> {
-    let mut tools: Vec<_> = req.all_tools().collect();
-    tools.sort_by_key(|t| &t.name);
-    let settings = (&req.model, &req.effort, req.notes_with(choice), limits.client_note, &req.assistant_prefill, tools);
+    let settings = (&req.model, &req.effort, req.notes_with(choice), limits.client_note, &req.assistant_prefill);
     Some(Sha256::digest(serde_json::to_vec(&settings).ok()?).into())
+}
+
+// Keep this separate so a saved conversation can report tool changes without retaining definitions.
+fn agy_tools(req: &ChatRequest) -> Option<Hash> {
+    Some(Sha256::digest(serde_json::to_vec(&by_cli_name(req.all_tools())).ok()?).into())
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct Conversation {
     id: Option<Hash>,
-    agy: bool,
+    agy_tools: Option<Hash>,
     options: Hash,
     choice: openai::Choice,
     model: String,
@@ -216,17 +237,16 @@ pub(crate) fn followup_id(req: &ChatRequest, model: &str, echo: Option<&crate::r
 
 impl Conversation {
     pub(super) fn new(id: Option<Hash>, req: &ChatRequest, limits: &Limits, backend: Backend) -> Option<Self> {
-        let agy = backend == Backend::Agy;
-        let options = if agy {
+        let (options, agy_tools) = if backend == Backend::Agy {
             // Even a one-off run needs a digest while waiting for tool results.
-            agy_options(req, limits, &req.choice)?
+            (agy_options(req, limits, &req.choice)?, Some(agy_tools(req)?))
         } else {
             id?;
-            options(req, limits)
+            (options(req, limits), None)
         };
         Some(Self {
             id,
-            agy,
+            agy_tools,
             options,
             choice: req.choice.clone(),
             model: req.model.clone(),
@@ -278,7 +298,7 @@ impl Conversation {
         };
         if self.model != req.model {
             Some(Restart::Model)
-        } else if tools != req.tools {
+        } else if !same_tools(tools, &req.tools) {
             Some(Restart::Tools)
         } else if let Some(reason) = self.difference(earlier, &[]) {
             Some(reason)
@@ -287,13 +307,26 @@ impl Conversation {
         }
     }
 
-    pub(super) fn agy_matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
-        let Some((Message::User(user), earlier)) = req.messages.split_last() else { return false };
-        (!user.text().trim().is_empty() || user.images() > 0)
-            && req.assistant_prefill.is_none()
-            && self.reusable
-            && Some(self.options) == agy_options(req, limits, &req.choice)
-            && self.difference(earlier, &[]).is_none()
+    pub(super) fn agy_change(&self, req: &ChatRequest, limits: &Limits) -> Option<Restart> {
+        if self.model != req.model {
+            return Some(Restart::Model);
+        }
+        let Some((Message::User(user), earlier)) = req.messages.split_last() else {
+            return Some(Restart::NoUserMessage);
+        };
+        if user.text().trim().is_empty() && user.images() == 0 {
+            return Some(Restart::NoUserMessage);
+        }
+        if self.agy_tools != agy_tools(req) {
+            return Some(Restart::Tools);
+        }
+        if let Some(reason) = self.difference(earlier, &[]) {
+            return Some(reason);
+        }
+        (req.assistant_prefill.is_some()
+            || !self.reusable
+            || Some(self.options) != agy_options(req, limits, &req.choice))
+        .then_some(Restart::Options)
     }
     pub(super) fn assistant(&mut self, text: String, calls: &[OutCall]) {
         let calls: Vec<_> = calls
@@ -319,14 +352,20 @@ impl RunHandle {
         self.conversation().as_ref().and_then(|s| s.id) == id
             && (id.is_none() || (self.meta.public == meta.public && self.meta.route == meta.route))
     }
+    pub(crate) fn tools_match(&self, req: &ChatRequest) -> bool {
+        same_tools(&self.tools, &req.tools)
+    }
     pub(crate) fn tool_change(&self, req: &ChatRequest, limits: &Limits, results: &[ToolOut]) -> Option<Restart> {
         // None for a run of Claude or Codex without a session: `continuation` judges it.
         let c = self.conversation().clone()?;
         if self.model != req.model {
             return Some(Restart::Model);
         }
-        let same = self.tools == req.tools
-            || c.agy && !req.tools.is_empty() && same_tools(&self.tools, &req.all_tools().collect::<Vec<_>>());
+        let same = if c.agy_tools.is_some() && !req.others.is_empty() {
+            !req.tools.is_empty() && by_cli_name(&self.tools) == by_cli_name(req.all_tools())
+        } else {
+            self.tools_match(req)
+        };
         if !same {
             return Some(Restart::Tools);
         }
@@ -336,13 +375,13 @@ impl RunHandle {
         if let Some(reason) = c.difference(&req.messages[..end], results) {
             return Some(reason);
         }
-        if c.agy {
+        if c.agy_tools.is_some() {
             // Only AGY needs a new agent definition for a trailing system message.
             if let Some(i) = req.messages[end..].iter().position(|m| matches!(m, Message::System(_))) {
                 return Some(Restart::History(end + i, "system"));
             }
             // `auto` asks for less than the process was told: it can go on. The next user turn is
-            // compared with what it was told (see `agy_matches`).
+            // compared with what it was told (see `agy_change`).
             let asks_more = req.choice != c.choice && req.choice != openai::Choice::Auto;
             if !c.reusable || asks_more || Some(c.options) != agy_options(req, limits, &c.choice) {
                 return Some(Restart::Options);
@@ -352,13 +391,13 @@ impl RunHandle {
     }
     /// A run of the Antigravity CLI.
     pub(crate) fn is_agy(&self) -> bool {
-        self.conversation().as_ref().is_some_and(|c| c.agy)
+        self.conversation().as_ref().is_some_and(|c| c.agy_tools.is_some())
     }
 
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
-        if !c.agy && options(req, limits) != c.options {
+        if c.agy_tools.is_none() && options(req, limits) != c.options {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
         }
@@ -419,6 +458,10 @@ impl Registry {
         self.inner().session_starts.insert(scope).then(|| Starting(self, scope))
     }
 
+    pub(crate) fn restarts(&self) -> std::collections::BTreeMap<String, u64> {
+        self.inner().restarts.clone()
+    }
+
     pub(crate) fn next_turn(
         &self,
         id: Hash,
@@ -451,7 +494,7 @@ impl Registry {
                 // claimed the results there is no longer a parked turn to evict.
                 if let Some(inherited) = self.end_waiting(&h, Some(true), |p| can_start.is_ok() && !p.calls.is_empty())
                 {
-                    Restart::MissingResults.log();
+                    Restart::MissingResults.log(self, &h.report());
                     return Ok(Next::New(Some(inherited)));
                 }
                 if self.is_over(&h) {
@@ -483,9 +526,7 @@ impl Registry {
             drop(parked);
             // Another request may have ended it for its slot since.
             let Some(inherited) = self.end_waiting(&h, Some(true), |_| true) else { continue };
-            if let Some(why) = change {
-                why.log();
-            }
+            change.unwrap_or(Restart::NoUserMessage).log(self, &h.report());
             return Ok(Next::New(Some(inherited)));
         }
         Ok(Next::New(None))
@@ -495,6 +536,7 @@ impl Registry {
 /// Only a completed, private Codex thread can cross a process boundary.
 /// No CLI, tool endpoint or bearer credential is kept in the registry.
 pub(super) struct Saved {
+    pub(super) report: String,
     pub(super) dir: RunDir,
     pub(super) thread: String,
     pub(super) offset: u64,
@@ -515,20 +557,24 @@ impl fmt::Debug for Saved {
 }
 
 impl Saved {
-    pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
+    fn matches(&self, req: &ChatRequest, limits: &Limits) -> Result<(), Restart> {
         if self.expires <= Instant::now() {
-            return false;
+            return Err(Restart::SavedUnavailable);
         }
         if let Some(why) = self.conversation.next_change(req, limits, &self.tools) {
-            why.log();
-            return false;
+            return Err(why);
         }
-        let Some(Message::User(user)) = req.messages.last() else { return false };
+        let Some(Message::User(user)) = req.messages.last() else { return Err(Restart::SavedUnavailable) };
         // Replay a new turn containing pictures in a fresh private directory. A saved
         // thread keeps its first directory, not a growing collection of later image files.
-        user.images() == 0
+        if user.images() == 0
             && !user.text().trim().is_empty()
             && codex_rollout::intact(&self.dir.cfg.join("codex"), &self.thread, self.offset)
+        {
+            Ok(())
+        } else {
+            Err(Restart::SavedUnavailable)
+        }
     }
 }
 
@@ -554,8 +600,8 @@ impl Reserved {
         self.saved.as_ref()
     }
 
-    pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> bool {
-        self.thread().is_some_and(|saved| saved.matches(req, limits))
+    pub(super) fn matches(&self, req: &ChatRequest, limits: &Limits) -> Result<(), Restart> {
+        self.thread().ok_or(Restart::SavedUnavailable)?.matches(req, limits)
     }
 
     pub(super) fn spent(mut self) -> Option<Saved> {
@@ -672,12 +718,60 @@ mod tests {
         }
     }
 
+    fn tool(name: &str) -> ToolDef {
+        let parameters = serde_json::json!({"enum": ["one", "two"]});
+        ToolDef { name: name.into(), description: String::new(), parameters }
+    }
+
+    #[test]
+    fn only_independent_tool_definitions_can_move() {
+        let a = tool("a");
+        let b = tool("b");
+        let original = [a.clone(), b.clone()];
+        assert!(same_tools(&original, &[b.clone(), a.clone()]));
+        assert!(!same_tools(&[a.clone(), a.clone()], &original));
+        assert!(!same_tools(&original, std::slice::from_ref(&a)));
+        assert!(!same_tools(&original, &[b.clone(), tool("c")]));
+
+        let mut changed = a.clone();
+        changed.parameters["enum"] = serde_json::json!(["two", "one"]);
+        assert!(!same_tools(&original, &[b.clone(), changed]));
+        let mut changed = a.clone();
+        changed.description = "different".into();
+        assert!(!same_tools(&original, &[b, changed]));
+
+        let long = tool(&"x".repeat(64));
+        let alias = tool(&openai::cli_tool_name(&long.name));
+        assert!(!same_tools(&[long.clone(), alias.clone()], &[alias, long]));
+    }
+
+    #[test]
+    fn reordering_tools_does_not_hide_choice_or_history_changes() {
+        let limits = Limits::default();
+        let mut req = ChatRequest::new("haiku", vec![Message::User("first".into())]);
+        req.tools = vec![tool("a"), tool("b")];
+        let saved = Conversation::new(Some([1; 32]), &req, &limits, Backend::Claude).unwrap();
+        let tools = req.tools.clone();
+        req.tools.reverse();
+        req.messages.push(Message::User("next".into()));
+        assert!(saved.next_change(&req, &limits, &tools).is_none());
+        req.choice = openai::Choice::Required;
+        assert!(matches!(saved.next_change(&req, &limits, &tools), Some(Restart::Options)));
+        req.choice = openai::Choice::Auto;
+        req.messages[0] = Message::User("edited".into());
+        assert!(matches!(saved.next_change(&req, &limits, &tools), Some(Restart::History(0, "user"))));
+        req.messages[0] = Message::User("first".into());
+        req.choice = openai::Choice::Named("b".into());
+        req.others.push(req.tools.pop().unwrap());
+        assert!(matches!(saved.next_change(&req, &limits, &tools), Some(Restart::Tools)));
+    }
+
     #[test]
     fn session_tools_require_the_original_route_and_public_scope() {
         let h = super::super::tests::handle("haiku", Some("a"));
         *h.conversation() = Some(Conversation {
             id: Some([1; 32]),
-            agy: false,
+            agy_tools: None,
             options: [0; 32],
             choice: Default::default(),
             model: "haiku".into(),
@@ -715,6 +809,7 @@ mod tests {
             let next = |can_start| registry.next_turn(id, &key, None, &h.meta, (&req, &limits), can_start);
             assert!(matches!(next(Err(StartError::Busy)), Err(StartError::Busy)));
             assert!(h.parked().is_some() && !h.evicted.load(Ordering::SeqCst));
+            assert!(registry.restarts().is_empty());
             if results_first {
                 assert!(matches!(follow(), Continuation::Continue(_, _)));
                 assert!(matches!(next(Ok(())), Ok(Next::Busy)));
@@ -722,6 +817,7 @@ mod tests {
             } else {
                 assert!(matches!(next(Ok(())), Ok(Next::New(Some(_)))));
                 assert!(h.evicted.load(Ordering::SeqCst));
+                assert_eq!(registry.restarts()["new request without pending results"], 1);
                 // An actor publishing its calls late cannot put them back.
                 registry.add_calls(&calls, &h);
                 assert!(matches!(follow(), Continuation::Fresh));

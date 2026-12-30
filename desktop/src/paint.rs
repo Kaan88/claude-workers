@@ -37,6 +37,7 @@ pub fn page_icon(page: Page) -> &'static str {
         Page::Log => glyph::DOC,
         Page::Keys => glyph::KEY,
         Page::Usage => glyph::TABLE,
+        Page::Diagnostics => "M1 8H4L6 2L10 14L12 8H15",
         Page::Limits => glyph::SLIDERS,
         Page::Access => glyph::SHIELD,
         Page::Models => glyph::SYSTEM,
@@ -298,7 +299,10 @@ impl App {
 
     /// The title row's chips: the link's state, then what the gateway reports.
     pub fn title_chips(&self) -> Vec<(String, Level)> {
-        if !matches!(self.page, Page::Overview | Page::Access | Page::Keys | Page::Usage | Page::Limits | Page::Log) {
+        if !matches!(
+            self.page,
+            Page::Overview | Page::Access | Page::Keys | Page::Usage | Page::Diagnostics | Page::Limits | Page::Log
+        ) {
             return Vec::new();
         }
         let mut out = Vec::new();

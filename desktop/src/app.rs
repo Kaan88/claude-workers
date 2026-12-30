@@ -53,10 +53,11 @@ pub enum Page {
     Setup,
     Settings,
     Home,
+    Diagnostics,
 }
 
 impl Page {
-    pub const ALL: [Page; 15] = [
+    pub const ALL: [Page; 16] = [
         Self::Overview,
         Self::Activity,
         Self::Log,
@@ -72,13 +73,26 @@ impl Page {
         Self::Setup,
         Self::Settings,
         Self::Home,
+        Self::Diagnostics,
     ];
 
     pub const GROUPS: [(&str, &[Page]); 5] = [
         ("Workspace", &[Self::Home, Self::Activity]),
         ("Delegation", &[Self::Workers, Self::Bridge]),
         ("OpenCode", &[Self::Models, Self::Agents, Self::Configuration]),
-        ("Gateway", &[Self::Overview, Self::Limits, Self::Keys, Self::Usage, Self::Access, Self::Log, Self::Setup]),
+        (
+            "Gateway",
+            &[
+                Self::Overview,
+                Self::Limits,
+                Self::Keys,
+                Self::Usage,
+                Self::Diagnostics,
+                Self::Access,
+                Self::Log,
+                Self::Setup,
+            ],
+        ),
         ("Application", &[Self::Settings]),
     ];
 
@@ -89,6 +103,7 @@ impl Page {
             Page::Activity => "Activity",
             Page::Keys => "API keys",
             Page::Usage => "Usage",
+            Page::Diagnostics => "Diagnostics",
             Page::Access => "Access",
             Page::Limits => "Mode & limits",
             Page::Log => "Log",
@@ -1484,6 +1499,29 @@ mod tests {
             assert_eq!(Page::ALL[page.index()], page);
             assert_eq!(pages.iter().filter(|&&p| p == page).count(), 1);
         }
+    }
+
+    #[test]
+    fn diagnostics_uses_only_the_shared_status_read() {
+        let (mut app, dir) = app();
+        let initial = app.take_jobs().pop().unwrap();
+        assert_eq!(initial.job, Job::Status);
+        app.choose_find_result(Page::Diagnostics.index() as u32);
+        assert_eq!(app.page, Page::Diagnostics);
+        assert!(app.take_jobs().is_empty());
+        let offline = Status { conn: Conn::Unreachable, problem: Some("Offline".into()), gateway: None };
+        app.done(Done {
+            gen: initial.gen,
+            origin: initial.origin,
+            job: initial.job,
+            result: Ok(Reply::Status(Box::new(offline))),
+        });
+        app.activate(Act::Refresh);
+        let jobs: Vec<_> = app.take_jobs().into_iter().map(|o| o.job).collect();
+        assert_eq!(jobs, [Job::Status]);
+        app.tick();
+        assert!(app.take_jobs().is_empty(), "the same status read is still in flight");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

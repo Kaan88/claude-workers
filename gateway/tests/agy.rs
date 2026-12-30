@@ -1494,7 +1494,7 @@ fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
     assert!(reply.body.contains("no matching Antigravity process") && reply.body.contains("cannot start again"));
     assert!(g.wait_log(
-        "Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"
+        "Antigravity stopped while waiting for tool results: the operator evicted the run waiting for tool results"
     ));
     assert!(
         g.wait_log("Antigravity replay refused: no matching run for tool results and history exceeds the input limit")
@@ -1648,6 +1648,16 @@ fn edited_history_settings_and_other_session_or_key_start_from_their_own_message
         }
         send(key, id, &second);
         assert!(!g.records().iter().any(is_resume), "{case}");
+        let reason = match case {
+            "user" | "answer" | "system" => "history changed",
+            "model" => "model changed",
+            "effort" => "settings changed",
+            "tools" => "tools changed",
+            _ => "",
+        };
+        if !reason.is_empty() {
+            assert!(g.wait_log(&format!("run restart: {reason}")), "{case}: {}", g.log());
+        }
         if case == "key" {
             // The other key could not consume a's state either.
             send(a.expose(), id, &second);
@@ -1673,6 +1683,7 @@ fn missing_or_externally_changed_conversation_is_neither_resumed_nor_cleaned() {
             std::fs::write(db, "operator edit").unwrap()
         }
         session(&g, KEY, "test", &second);
+        assert!(g.wait_log("run restart: saved Antigravity conversation cannot resume run="));
         assert!(!g.records().iter().any(is_resume));
         assert!(g.records().iter().any(|r| r["prompt"].as_str().unwrap().contains("Earlier in this conversation")));
         if !missing {
@@ -1695,6 +1706,9 @@ fn not_found_before_init_retries_from_full_history_once() {
     let second = next_body(&first, &session(&g, KEY, "test", &first));
     let reply = session(&g, KEY, "test", &second);
     assert_eq!(reply["choices"][0]["message"]["content"], "Fresh answer");
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    let status = admin.call(json!({"cmd":"status"})).unwrap();
+    assert_eq!(status["diagnostics"]["restarts"], json!({"saved Antigravity conversation cannot resume":1}));
     let records = g.records();
     assert_eq!(records.len(), 3);
     assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 1);

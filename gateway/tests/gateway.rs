@@ -2657,7 +2657,7 @@ fn the_users_words_after_tool_results_start_a_fresh_run_and_end_the_waiting_one(
     }
     gateway.assert_no_cli_left();
     let log = gateway.stop();
-    assert_eq!(log.matches("it waited for tool results and a new request needed its slot").count(), 3, "{log}");
+    assert_eq!(log.matches("a new request replaced the run waiting for tool results").count(), 3, "{log}");
     assert_eq!(log.matches(" 429 ").count(), 0, "{log}");
 }
 
@@ -3179,7 +3179,7 @@ fn a_follow_up_that_offers_other_tools_starts_a_fresh_run_with_them() {
     assert_eq!(last.json()["content"][0]["text"], "ToolSearch=;", "{}", last.body);
     assert_eq!(gateway.records().len(), 3);
     gateway.assert_no_cli_left();
-    let ended = "run ended: it waited for tool results and a new request needed its slot";
+    let ended = "run ended: a new request replaced the run waiting for tool results";
     assert_eq!(gateway.log().matches(ended).count(), 1);
 }
 

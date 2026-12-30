@@ -120,8 +120,7 @@ impl Payer {
         }
         let mut counts = crate::usage::Counts::default();
         counts.tokens(usage);
-        let mut history = self.state.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.record(crate::keys::now(), &self.label, &self.model, self.route, &counts);
+        self.state.record_usage(&self.label, &self.model, self.route, &counts);
     }
 }
 
@@ -600,6 +599,7 @@ pub struct RunHandle {
     pub(crate) account: Option<String>,
     pub run_id: String,
     pass: Mutex<Pass>,
+    known_model: bool,
     pub model: String,
     key: Option<Secret>,
     pub tools: Vec<ToolDef>,
@@ -615,7 +615,7 @@ pub struct RunHandle {
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
     abort: Notify,
-    /// Ended to make room for a new request.
+    /// Ended while parked, by a request or by the operator.
     evict: Notify,
     /// Set when the operator ends the run (the admin channel's cancel, or the tunnel switch).
     cancelled: AtomicBool,
@@ -731,13 +731,34 @@ impl RunHandle {
         self.abort.notify_one();
     }
 
+    fn short_id(&self) -> String {
+        self.run_id.chars().take(8).collect()
+    }
+
+    fn diagnostic_model(&self) -> &str {
+        if self.known_model {
+            &self.model
+        } else {
+            "unknown"
+        }
+    }
+
+    pub(crate) fn report(&self) -> String {
+        format!(
+            "run={} model={} duration_secs={}",
+            self.short_id(),
+            self.diagnostic_model(),
+            self.started.elapsed().as_secs()
+        )
+    }
+
     pub fn info(&self) -> RunInfo {
         let (parked_secs, idle) = match self.parked().as_ref() {
             Some(p) => (Some(p.since.elapsed().as_secs()), p.calls.is_empty()),
             None => (None, false),
         };
         RunInfo {
-            id: self.run_id.chars().take(8).collect(),
+            id: self.short_id(),
             age_secs: self.started.elapsed().as_secs(),
             parked_secs,
             idle,
@@ -769,6 +790,7 @@ struct Inner {
     saved: std::collections::VecDeque<conversation::Saved>,
     /// How many threads were saved: each gets its number.
     saves: u64,
+    restarts: std::collections::BTreeMap<String, u64>,
     session_starts: std::collections::HashSet<[u8; 32]>,
     runs: HashMap<String, Arc<RunHandle>>,
     calls: HashMap<String, Arc<RunHandle>>,
@@ -842,6 +864,8 @@ struct Held {
     /// Takes the slot for the request the run was ended for.
     heir: Option<oneshot::Sender<Slot>>,
     leaving: bool,
+    /// Recorded before clearing the parked turn and waking the actor.
+    eviction: Option<(Eviction, Wait)>,
     /// Its process is there. Until then the run may still come to nothing.
     started: bool,
 }
@@ -874,6 +898,12 @@ impl Registered {
 
     fn leave(&self) {
         self.state.registry.inner().leave(&self.handle);
+    }
+
+    fn eviction(&self) -> Option<End> {
+        let inner = self.state.registry.inner();
+        let (cause, wait) = inner.held.get(&self.handle.run_id)?.eviction?;
+        Some(End::Evicted(cause, wait))
     }
 
     /// Nobody finds the run any more. It still has its slot and its place.
@@ -931,13 +961,13 @@ impl Inner {
         (self.places_of(key_id) < cap).then(|| self.places.take(key_id))
     }
 
-    /// Says that the run is leaving. False when it is already, or is gone.
-    fn leave(&mut self, handle: &RunHandle) -> bool {
-        let Some(run) = self.held.get_mut(&handle.run_id).filter(|run| !run.leaving) else { return false };
+    /// Says that the run is leaving. None when it is already, or is gone.
+    fn leave(&mut self, handle: &RunHandle) -> Option<&mut Held> {
+        let run = self.held.get_mut(&handle.run_id).filter(|run| !run.leaving)?;
         run.leaving = true;
         // A follow-up for it starts a fresh run.
         self.calls.retain(|_, h| h.run_id != handle.run_id);
-        true
+        Some(run)
     }
 
     /// Makes over what a run that is leaving still has: its slot when it is gone and, with
@@ -1039,7 +1069,8 @@ impl Registry {
         place: Option<bool>,
         eligible: impl FnOnce(&Parked) -> bool,
     ) -> Option<Inherited> {
-        self.end_waiting_if(handle, place, eligible, |_| true)
+        let cause = if place.is_some() { Eviction::Replacement } else { Eviction::Operator };
+        self.end_waiting_if(handle, place, cause, eligible, |_| true)
     }
 
     /// The same, if it is still `needed` in the step that ends the run.
@@ -1047,18 +1078,22 @@ impl Registry {
         &self,
         handle: &RunHandle,
         place: Option<bool>,
+        cause: Eviction,
         eligible: impl FnOnce(&Parked) -> bool,
         needed: impl FnOnce(&Inner) -> bool,
     ) -> Option<Inherited> {
         let mut parked = handle.parked();
-        if !eligible(parked.as_ref()?) {
+        let turn = parked.as_ref()?;
+        if !eligible(turn) {
             return None;
         }
         let inherited = {
             let mut inner = self.inner();
-            if !needed(&inner) || !inner.leave(handle) {
+            if !needed(&inner) {
                 return None;
             }
+            let wait = if turn.calls.is_empty() { Wait::Idle } else { Wait::Tools };
+            inner.leave(handle)?.eviction = Some((cause, wait));
             handle.evicted.store(true, Ordering::SeqCst);
             place.map(|place| inner.make_over(&handle.run_id, place)).unwrap_or_default()
         };
@@ -1259,7 +1294,8 @@ impl Registry {
         parked.sort_by_key(|(pending, since, _)| (*pending, *since));
         parked.into_iter().find_map(|(pending, since, handle)| {
             let same = |p: &Parked| p.since == since && pending != p.calls.is_empty();
-            self.end_waiting_if(&handle, Some(place), same, &mut needed)
+            let cause = if global { Eviction::GlobalCapacity } else { Eviction::KeyCapacity };
+            self.end_waiting_if(&handle, Some(place), cause, same, &mut needed)
         })
     }
 }
@@ -1543,7 +1579,7 @@ pub(crate) fn reserve_codex(
     }
     let scope = Registry::scope(id, key, None, meta);
     let kept = conversation::reserve_thread(state, scope, cap).ok_or(too_long)?;
-    if !kept.matches(req, limits) {
+    if kept.matches(req, limits).is_err() {
         return Err(too_long);
     }
     Ok(Some(kept))
@@ -1808,9 +1844,8 @@ async fn launch(
 ) -> Result<Actor, StartError> {
     #[cfg(test)]
     let script = options.script;
-    let StartOptions {
-        room_coming, image, response_usage, account, session, claude_mode, mut agy_kept, operator, ..
-    } = options;
+    let StartOptions { room_coming, image, response_usage, account, session, claude_mode, agy_kept, operator, .. } =
+        options;
     let admission = Admission {
         state,
         until: Instant::now() + ROOM_WAIT,
@@ -1852,7 +1887,14 @@ async fn launch(
         place = Some(place_for(&admission, named, account.as_ref(), place, None).await?);
     }
     admission.open(&state.registry.inner())?;
-    let mut resumes = backend == Backend::Codex && thread.as_ref().is_some_and(|t| t.matches(req, &limits));
+    let mut restart = thread.as_ref().and_then(|t| {
+        if backend == Backend::Codex {
+            t.matches(req, &limits).err()
+        } else {
+            Some(Restart::Model)
+        }
+    });
+    let mut resumes = thread.is_some() && restart.is_none();
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let (mut system, prompt) = req.prompt(&history_nonce()?);
@@ -1885,6 +1927,9 @@ async fn launch(
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let private = dir.restrict().await;
     if !private {
+        if resumes {
+            restart = Some(Restart::SavedUnavailable);
+        }
         resumes = false;
         codex_scope = None;
     }
@@ -1898,6 +1943,8 @@ async fn launch(
     };
     let mut codex_work = None;
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
+    let agy_kept = agy_kept.or_else(|| scope.and_then(|s| agy_session::claim(state, s)));
+    let mut agy_restart = None;
     let mut agy_id = None;
     let mut agy_retry = None;
     let mut agy_args = Vec::new();
@@ -2047,29 +2094,26 @@ async fn launch(
             let mut command = tokio::process::Command::new(agy_path);
             command.args(&args).env_clear().envs(state.agy_env.iter().cloned());
             // A short continuation can fit even when replaying the history cannot.
-            // Check the new message before taking ownership of a saved conversation.
             let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
             let mut input = agy::user_message_line(&prompt.marked_text(viewer));
-            if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
+            if let (Some(_), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
                 let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
                     .ok_or(StartError::AgyInputTooLong)?;
                 // One reserved earlier is looked at again: making room can take a while.
-                if agy_kept.is_none() {
-                    agy_kept = agy_session::claim(state, scope, req, &limits);
-                }
-                let usable = match &agy_kept {
-                    Some(kept) => kept.usable().await,
-                    None => None,
-                };
-                if let Some((id, total)) = usable {
-                    command.arg("--conversation").arg(&id);
-                    if let Some(long) = &long_results {
-                        long.restore(&req.messages);
+                if let Some(kept) = &agy_kept {
+                    match kept.usable(req, &limits).await {
+                        Ok((id, total, report)) => {
+                            command.arg("--conversation").arg(&id);
+                            if let Some(long) = &long_results {
+                                long.restore(&req.messages);
+                            }
+                            agy_reader = Some(agy::Translator::resumed(total));
+                            agy_retry = Some(agy_session::Retry { args, input, report });
+                            agy_id = Some(id);
+                            input = Some(next);
+                        }
+                        Err(why) => agy_restart = Some(why),
                     }
-                    agy_reader = Some(agy::Translator::resumed(total));
-                    agy_retry = Some(agy_session::Retry { args, input });
-                    agy_id = Some(id);
-                    input = Some(next);
                 }
             }
             (command, input.ok_or(StartError::AgyReplayTooLong)?, dir, None)
@@ -2164,6 +2208,7 @@ async fn launch(
         account: account.map(|a| a.name),
         run_id,
         pass: Pass::first(secret),
+        known_model: crate::config::valid_model_name(&req.model) && routing.models.contains(&req.model),
         model: req.model.clone(),
         key,
         tools,
@@ -2259,17 +2304,32 @@ async fn launch(
     // The process is there: what was kept for the session's next turn is used, or out of date.
     seat.started();
     if let Some(kept) = agy_kept {
-        kept.spent();
+        if agy_id.is_none() && agy_restart.is_none() {
+            // A different backend, a prefill or no new user message bypasses resume.
+            agy_restart = Some(if backend != Backend::Agy {
+                Restart::Model
+            } else if agy_scope.is_none() {
+                Restart::Options
+            } else {
+                Restart::NoUserMessage
+            });
+        }
+        kept.spent(agy_restart);
     }
     if let Some(scope) = scope {
-        // One it goes on in was taken out before: any that is there is an older one.
         state.registry.retire_agy(scope);
     }
-    let saved = thread.take().and_then(conversation::Reserved::spent).filter(|_| resumes);
+    // A failed admission or length check returns the reservation: only count a
+    // replacement once the new process has started and consumed the old thread.
+    let saved = thread.take().and_then(conversation::Reserved::spent);
+    if let (Some(why), Some(old)) = (restart, &saved) {
+        why.log(&state.registry, &old.report);
+    }
+    let saved = saved.filter(|_| resumes);
     if let Some((id, cap)) = named {
         state.registry.trim_saved(id, state.key_runs(id, cap));
     }
-    state.stats.run_started(&req.model);
+    state.stats.run_started(handle.diagnostic_model());
     let visible_limit = visible_limit(req.max_tokens, &limits);
     let cli_names: HashMap<String, String> =
         handle.tools.iter().map(|t| (openai::cli_tool_name(&t.name).into_owned(), t.name.clone())).collect();
@@ -2354,15 +2414,29 @@ fn configure_process(command: &mut tokio::process::Command, work: &std::path::Pa
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Eviction {
+    GlobalCapacity,
+    KeyCapacity,
+    Replacement,
+    Operator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Idle,
+    Tools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Finished,
     CliFailed,
     CliGone,
     ClientGone,
-    FollowUpTimeout,
+    FollowUpTimeout(Wait),
     RunTimeout,
     Refused,
-    Evicted,
+    Evicted(Eviction, Wait),
     Limit,
     /// A stop sequence or the token limit was reached; the answer is complete.
     Cut,
@@ -2377,16 +2451,46 @@ enum End {
 }
 
 impl End {
+    fn is_failure(self) -> bool {
+        matches!(
+            self,
+            End::CliFailed
+                | End::CliGone
+                | End::FollowUpTimeout(Wait::Tools)
+                | End::RunTimeout
+                | End::Limit
+                | End::Internal
+                | End::Stalled
+                | End::LineTooLong
+        )
+    }
+
     fn describe(self) -> &'static str {
         match self {
             End::Finished => "finished",
             End::CliFailed => "the CLI reported an error",
             End::CliGone => "the CLI exited without an answer",
             End::ClientGone => "the client went away",
-            End::FollowUpTimeout => "no tool results in time",
+            End::FollowUpTimeout(Wait::Idle) => "the idle session timed out",
+            End::FollowUpTimeout(Wait::Tools) => "no tool results in time",
             End::RunTimeout => "the run took too long",
             End::Refused => "a follow-up did not match",
-            End::Evicted => "it waited for tool results and a new request needed its slot",
+            End::Evicted(Eviction::GlobalCapacity, Wait::Idle) => "it was idle and a new request needed its slot",
+            End::Evicted(Eviction::GlobalCapacity, Wait::Tools) => {
+                "it waited for tool results and a new request needed its slot"
+            }
+            End::Evicted(Eviction::KeyCapacity, Wait::Idle) => {
+                "it was idle at the key's run limit and a new request needed its slot"
+            }
+            End::Evicted(Eviction::KeyCapacity, Wait::Tools) => {
+                "it waited for tool results at the key's run limit and a new request needed its slot"
+            }
+            End::Evicted(Eviction::Replacement, Wait::Idle) => "a new request replaced the idle session",
+            End::Evicted(Eviction::Replacement, Wait::Tools) => {
+                "a new request replaced the run waiting for tool results"
+            }
+            End::Evicted(Eviction::Operator, Wait::Idle) => "the operator evicted the idle session",
+            End::Evicted(Eviction::Operator, Wait::Tools) => "the operator evicted the run waiting for tool results",
             End::Limit => "a tool limit was exceeded",
             End::Cut => "the answer reached a stop sequence or its token limit",
             End::Shutdown => "the gateway is shutting down",
@@ -2560,7 +2664,8 @@ struct Actor {
     held: HashMap<String, oneshot::Sender<ToolReply>>,
     /// Results that came before their `tools/call`, by CLI id.
     waiting: HashMap<String, ToolReply>,
-    parked_until: Option<Instant>,
+    /// Keep the kind of wait even if a follow-up has already claimed the parked turn.
+    parked_until: Option<(Instant, Wait)>,
     rounds: u32,
     /// Tokens of the model turns since the current response was attached.
     usage: Usage,
@@ -2697,10 +2802,14 @@ impl Actor {
                 }
                 _ = sleep_opt(self.uptake.as_ref().map(|u| u.until)) => return self.words_not_taken().await,
                 _ = closed(&self.sink) => return End::ClientGone,
-                _ = sleep_opt(parked_until) => return End::FollowUpTimeout,
+                _ = sleep_opt(parked_until.map(|(until, _)| until)) => {
+                    if let Some((_, wait)) = parked_until {
+                        return End::FollowUpTimeout(wait);
+                    }
+                }
                 _ = sleep_until(self.deadline) => return End::RunTimeout,
                 _ = self.handle.abort.notified() => return End::Refused,
-                _ = self.handle.evict.notified() => return End::Evicted,
+                _ = self.handle.evict.notified() => return self.seat.eviction().unwrap_or(End::Internal),
                 _ = self.shutdown.changed() => return End::Shutdown,
             }
         }
@@ -3076,7 +3185,7 @@ impl Actor {
                     }
                     self.sink = None;
                     let idle_until = Instant::now() + self.limits.claude_idle_timeout;
-                    self.parked_until = Some(idle_until);
+                    self.parked_until = Some((idle_until, Wait::Idle));
                     self.deadline = idle_until + Duration::from_secs(1);
                     return None;
                 }
@@ -3314,7 +3423,7 @@ impl Actor {
         if !delivered {
             return Some(End::ClientGone);
         }
-        self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
+        self.parked_until = Some((Instant::now() + self.limits.followup_timeout, Wait::Tools));
         None
     }
 
@@ -3523,6 +3632,7 @@ impl Actor {
             None => self.dir.take()?,
         };
         Some(conversation::Saved {
+            report: self.handle.report(),
             dir,
             thread,
             scope,
@@ -3575,13 +3685,16 @@ impl Actor {
             (end, _) => end,
         };
         // An abort is a follow-up that did not match, unless the operator asked for it.
-        let end = match end {
+        let mut end = match end {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
             end => end,
         };
         // A kept conversation is saved before its answer ends: until then the run is at work.
         if self.pending_done.is_none() {
             self.seat.unlist();
+            // A timeout or CLI exit may have won the select despite an eviction. Once we
+            // leave under the registry lock, no later eviction can change the cause.
+            end = self.seat.eviction().unwrap_or(end);
         }
         // A turn that came just now is not lost in here until the process is gone: its request
         // starts a run of its own, with what this one has.
@@ -3682,6 +3795,8 @@ impl Actor {
             };
             self.state.registry.changed.notify_waiters();
             drop(removed);
+            // This path leaves only after saving. Read the cause before settle drops Held.
+            end = self.seat.eviction().unwrap_or(end);
             self.seat.settle();
             self.deliver(Event::Done(self.payer.tokens(usage), Finish::Stop)).await;
             self.sink = None;
@@ -3693,12 +3808,31 @@ impl Actor {
         if let Some(dir) = self.generated_dir().filter(|_| self.private_codex_home.is_none()) {
             codex::remove_generated(&dir);
         }
-        self.state.stats.run_ended(end.describe());
-        let meta = &self.handle.meta;
-        if self.agy.is_some() && self.parked_until.is_some() && self.pending_done.is_none() {
-            log::line(format_args!("Antigravity stopped while waiting for tool results: {}", end.describe()));
+        // During idle the run deadline is just a backstop one second after the idle timer.
+        // Both can be ready if the actor was not polled in time.
+        let end = match (end, self.parked_until) {
+            (End::RunTimeout, Some((_, Wait::Idle))) => End::FollowUpTimeout(Wait::Idle),
+            _ => end,
+        };
+        let reason = end.describe();
+        let short_id = self.handle.short_id();
+        let model = self.handle.diagnostic_model();
+        let duration_secs = self.handle.started.elapsed().as_secs();
+        self.state.stats.run_ended(reason);
+        if end.is_failure() {
+            self.state.stats.run_failure(reason, &short_id, model, duration_secs);
         }
-        log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
+        let meta = &self.handle.meta;
+        if self.agy.is_some() && matches!(self.parked_until, Some((_, Wait::Tools))) && self.pending_done.is_none() {
+            log::line(format_args!(
+                "Antigravity stopped while waiting for tool results: {reason} \
+                 run={short_id} model={model} duration_secs={duration_secs}"
+            ));
+        }
+        log::line(format_args!(
+            "run ended: {reason} (key {}, {}) run={short_id} model={model} duration_secs={duration_secs}",
+            meta.label, meta.route
+        ));
         // One-off runs return slot and place here, long after their answer: a request that finds
         // no room meanwhile waits for them. Saved threads released it before publishing Done.
         self.seat.settle();
@@ -3893,6 +4027,7 @@ mod tests {
         let (mcp_tx, _) = mpsc::channel(1);
         let (follow_tx, _) = mpsc::channel(1);
         Arc::new(RunHandle {
+            known_model: true,
             effort_used: "default".into(),
             conversation: Mutex::new(None),
             account: None,
@@ -4298,6 +4433,7 @@ mod tests {
         let mut meta = theirs.meta.clone();
         meta.key_id = Some("k2".into());
         let theirs = Arc::new(RunHandle {
+            known_model: true,
             effort_used: "default".into(),
             conversation: Mutex::new(None),
             account: None,
@@ -4339,6 +4475,7 @@ mod tests {
             let h = handle("haiku", None);
             let meta = RunMeta { public: true, ..h.meta.clone() };
             let run = Arc::new(RunHandle {
+                known_model: true,
                 effort_used: "default".into(),
                 conversation: Mutex::new(None),
                 account: None,

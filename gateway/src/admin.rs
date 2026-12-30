@@ -697,13 +697,14 @@ pub fn status(state: &State) -> Value {
         "state_dir": config.state_dir.to_string_lossy(),
         "draining": state.is_draining(),
         "public": public_json(state),
-        "slots": {"max": limits.max_runs, "free": state.slots.available_permits(),
+        "slots": {"max": limits.max_runs, "free": state.slots.available_permits(), "in_use": state.stats.occupied(),
             "per_key_default": crate::keys::default_key_runs(limits.max_runs)},
         "runs": runs,
         "parked": parked,
         "idle": idle,
         "locked_addresses": state.lockout.locked_count() + state.proxy_ceiling.locked_count(),
         "stats": state.stats.json(),
+        "diagnostics": state.stats.diagnostics(state.registry.restarts()),
         "limits": limits_json(&limits),
         "live_limits": LIVE_LIMITS,
         "config": {
@@ -841,10 +842,7 @@ async fn self_test(state: &Arc<State>, kind: &str) -> Value {
     let millis = started.elapsed().as_millis() as u64;
     counts.millis = millis;
     counts.errors = u64::from(!matches!(outcome, Ok(Ok(_))));
-    {
-        let mut history = state.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.record(crate::keys::now(), "admin", model, "selftest", &counts);
-    }
+    state.record_usage("admin", model, "selftest", &counts);
     match outcome {
         Ok(Ok(why)) => json!({"pass": true, "why": why, "millis": millis, "model": model}),
         Ok(Err(why)) => json!({"pass": false, "why": why, "millis": millis, "model": model}),
@@ -1004,6 +1002,9 @@ mod tests {
         // 8 slots, 3 held; down to 2: the 5 free ones go at once, one more is owed.
         set(2);
         assert_eq!((state.slots.available_permits(), state.slots_owed()), (0, true));
+        let snapshot = status(&state);
+        assert_eq!(snapshot["slots"]["in_use"], 3);
+        assert_eq!(snapshot["diagnostics"]["peak_slots"], 3);
         // A request that waits for a slot now is first in line: nothing of the change is.
         let waiter = tokio::spawn({
             let slots = state.slots.clone();
@@ -1018,6 +1019,9 @@ mod tests {
         state.slots.add_permits(1);
         runs.pop();
         assert_eq!(state.slots.available_permits(), 2);
+        let snapshot = status(&state);
+        assert_eq!(snapshot["slots"]["in_use"], 0);
+        assert_eq!(snapshot["diagnostics"]["peak_slots"], 3);
         let all = tokio::time::timeout(Duration::from_millis(100), state.slots.acquire_many(2)).await;
         assert!(all.is_ok(), "every slot there is can be taken at once: a shutdown does not wait");
         drop(all);

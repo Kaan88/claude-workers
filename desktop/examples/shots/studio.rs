@@ -596,6 +596,7 @@ fn status() -> Status {
             busy_429: 0,
             errors: BTreeMap::new(),
             run_ends: BTreeMap::new(),
+            diagnostics: None,
             locked_addresses: 0,
             models: MODELS.into_iter().map(str::to_owned).collect(),
             discovery: Some(model_gateway::panel::Discovery {

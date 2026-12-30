@@ -162,6 +162,7 @@ impl Owned {
 #[derive(Debug)]
 struct Saved {
     scope: Hash,
+    report: String,
     conversation: conversation::Conversation,
     total: Usage,
     expires: Instant,
@@ -191,13 +192,25 @@ impl Reserved {
 
     /// The conversation to go on in, if its database is as the gateway left it. A missing or
     /// externally changed file must never be passed to --conversation.
-    pub(super) async fn usable(&self) -> Option<(String, Usage)> {
-        let saved = self.saved.as_ref()?;
-        saved.owned.intact().await.then(|| (saved.owned.id.clone(), saved.total))
+    pub(super) async fn usable(&self, req: &ChatRequest, limits: &Limits) -> Result<(String, Usage, String), Restart> {
+        let saved = self.saved.as_ref().ok_or(Restart::AgyUnavailable)?;
+        if saved.expires <= Instant::now() {
+            return Err(Restart::AgyUnavailable);
+        }
+        if let Some(why) = saved.conversation.agy_change(req, limits) {
+            return Err(why);
+        }
+        if !saved.owned.intact().await {
+            return Err(Restart::AgyUnavailable);
+        }
+        Ok((saved.owned.id.clone(), saved.total, saved.report.clone()))
     }
 
-    pub(super) fn spent(mut self) {
-        self.saved = None;
+    pub(super) fn spent(mut self, restart: Option<Restart>) {
+        if let (Some(saved), Some(why)) = (self.saved.take(), restart) {
+            why.log(&self.state.registry, &saved.report);
+            self.state.registry.inner().agy.retired.push_back(saved.owned);
+        }
     }
 }
 
@@ -259,13 +272,8 @@ pub(crate) async fn reserve(
     }
     let (id, key) = session.zip(key).ok_or(too_long)?;
     let scope = Registry::scope(id, key, None, meta);
-    let saved = state.registry.inner().agy.take(scope).ok_or(too_long)?;
-    let reserved = Reserved::new(state, saved);
-    let goes_on =
-        reserved.saved.as_ref().is_some_and(|s| s.expires > Instant::now() && s.conversation.agy_matches(req, limits));
-    if !goes_on || reserved.usable().await.is_none() {
-        return Err(too_long);
-    }
+    let reserved = claim(state, scope).ok_or(too_long)?;
+    reserved.usable(req, limits).await.map_err(|_| too_long)?;
     Ok(Some(reserved))
 }
 
@@ -290,15 +298,9 @@ pub(crate) fn words_fit(handle: &RunHandle, results: &[ToolOut], words: &openai:
     openai::results_then_words(&told, words, &"0".repeat(16), viewer).len() <= agy::MAX_INPUT_BYTES
 }
 
-/// The kept conversation this request goes on in. One it does not match stays where it is: it is
-/// given up once the request's process has started (see [`Registry::retire_agy`]).
-pub(super) fn claim(state: &Arc<State>, scope: Hash, req: &ChatRequest, limits: &Limits) -> Option<Reserved> {
-    let mut inner = state.registry.inner();
-    let store = &mut inner.agy;
-    let fits = |s: &Saved| s.scope == scope && s.expires > Instant::now() && s.conversation.agy_matches(req, limits);
-    let index = store.saved.iter().position(fits)?;
-    let saved = store.saved.remove(index)?;
-    drop(inner);
+/// Reserve even a mismatch until the replacement actually starts. Do not hash history under the registry lock.
+pub(super) fn claim(state: &Arc<State>, scope: Hash) -> Option<Reserved> {
+    let saved = state.registry.inner().agy.take(scope)?;
     Some(Reserved::new(state, saved))
 }
 
@@ -350,6 +352,7 @@ pub(crate) async fn maintenance(state: Arc<State>, mut done: oneshot::Receiver<(
 }
 
 pub(super) struct Retry {
+    pub report: String,
     pub args: Vec<std::ffi::OsString>,
     /// None when replaying the full history would truncate the question.
     pub input: Option<String>,
@@ -360,7 +363,10 @@ impl Actor {
     /// pre-init, zero-turn "not found" permits sending the full request once.
     pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
         let retry = self.agy_retry.take().ok_or(End::CliGone)?;
-        log::line(format_args!("Antigravity restart: saved conversation not found before accepting input"));
+        log::line(format_args!(
+            "Antigravity restart: saved conversation not found before accepting input {}",
+            retry.report
+        ));
         let Some(input) = retry.input else {
             self.emit(Event::Error(agy::REPLAY_TOO_LONG.into())).await;
             return Err(End::CliFailed);
@@ -371,7 +377,9 @@ impl Actor {
         *pid = None;
         self.agy_id = None;
         self.agy = Some(agy::Translator::default());
-        self.spawn_agy(retry.args, input)
+        self.spawn_agy(retry.args, input)?;
+        Restart::AgyUnavailable.log(&self.state.registry, &retry.report);
+        Ok(())
     }
 
     /// Gives the user's words to a turn that waits for tool results. AGY reads a further line of
@@ -419,7 +427,7 @@ impl Actor {
         let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce, viewer));
         let mut args = self.agy_args.clone();
         if let (Some(id), Some(input)) = (id, input) {
-            self.agy_retry = Some(Retry { args: args.clone(), input: words.replay });
+            self.agy_retry = Some(Retry { report: self.handle.report(), args: args.clone(), input: words.replay });
             args.extend(["--conversation".into(), id.clone().into()]);
             self.agy = Some(ended.continued());
             self.agy_id = Some(id);
@@ -428,13 +436,16 @@ impl Actor {
         self.agy = Some(agy::Translator::default());
         self.agy_id = None;
         log::line(format_args!(
-            "Antigravity restart: the previous process cannot continue with the results and new words"
+            "Antigravity restart: the previous process cannot continue with the results and new words {}",
+            self.handle.report()
         ));
         let Some(input) = words.replay else {
             self.emit(Event::Error(agy::REPLAY_TOO_LONG.into())).await;
             return Err(End::CliFailed);
         };
-        self.spawn_agy(args, input)
+        self.spawn_agy(args, input)?;
+        Restart::AgyUnavailable.log(&self.state.registry, &self.handle.report());
+        Ok(())
     }
 
     /// A new secret for the tool endpoint, in the file the next process reads.
@@ -488,7 +499,7 @@ impl Actor {
             if let Some(old) = store.take(scope) {
                 store.retired.push_back(old.owned);
             }
-            store.save(Saved { scope, total, conversation, owned, expires, number: 0 });
+            store.save(Saved { scope, report: self.handle.report(), total, conversation, owned, expires, number: 0 });
             store.trim(self.limits.max_runs);
         } else {
             store.retired.push_back(owned);
@@ -509,7 +520,15 @@ mod tests {
             let conversation = conversation::Conversation::new(None, &req, &state.limits(), Backend::Agy).unwrap();
             let owned = Owned { id: String::new(), workspace: String::new(), fingerprint: [n; 32] };
             let expires = Instant::now() + Duration::from_secs(idle);
-            let saved = Saved { scope: [n; 32], conversation, total: Usage::default(), expires, owned, number: 0 };
+            let saved = Saved {
+                scope: [n; 32],
+                report: String::new(),
+                conversation,
+                total: Usage::default(),
+                expires,
+                owned,
+                number: 0,
+            };
             state.registry.inner().agy.save(saved);
         }
         let give_back = |n: u8| {

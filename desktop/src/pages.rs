@@ -1,4 +1,4 @@
-//! The pages, as the web panel has them: Overview, Runs, Keys, Usage, Access, Log and Settings.
+//! The gateway pages.
 //! Each draws from `(x, top)` down in a column `w` wide and says where it ended, so the frame
 //! (`paint`) can scroll it; Settings is the toolkit's inline settings form, which scrolls itself.
 
@@ -13,6 +13,8 @@ use crate::paint::PAD;
 use crate::ui::{self, ink, Cell, Col, Level, Ui, TILE_H};
 use crate::work::Job;
 
+mod diagnostics;
+
 const GAP: f32 = 22.0;
 const LOG_LINE: f32 = 18.0;
 
@@ -24,6 +26,7 @@ impl App {
             Page::Activity => self.activity_page(ui, p, x, top, w, focused),
             Page::Keys => self.keys_page(ui, p, x, top, w),
             Page::Usage => self.usage_page(ui, p, x, top, w),
+            Page::Diagnostics => self.diagnostics_page(ui, p, x, top, w),
             Page::Access => self.access_page(ui, p, x, top, w, focused),
             Page::Limits => self.limits_page(ui, p, x, top, w, focused),
             Page::Log => self.log_page(ui, p, x, top, w, focused),
@@ -81,6 +84,18 @@ impl App {
         self.is_busy(job)
     }
 
+    fn tiles(&self, p: &mut Painter, x: f32, y: f32, w: f32, tiles: &[(&str, String, String, Level)]) -> f32 {
+        let cols = if w >= 760.0 { 4 } else { 2 };
+        let gap = 12.0;
+        let tw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+        for (i, (label, value, sub, level)) in tiles.iter().enumerate() {
+            let (c, r) = (i % cols, i / cols);
+            let tr = Rect::new(x + c as f32 * (tw + gap), y + r as f32 * (TILE_H + gap), tw, TILE_H);
+            ui::tile(p, &self.pal, tr, label, value, sub, *level);
+        }
+        tiles.len().div_ceil(cols) as f32 * (TILE_H + gap) + 8.0
+    }
+
     // ---- Overview ----
 
     fn overview(&mut self, ui: &mut Ui, p: &mut Painter, x: f32, top: f32, w: f32) -> f32 {
@@ -110,9 +125,6 @@ impl App {
         if let Some(note) = &g.version_note {
             y += ui::notice(ui, p, x, y, w, Level::Warn, &sentence(note), None) + GAP;
         }
-        let cols = if w >= 760.0 { 4 } else { 2 };
-        let gap = 12.0;
-        let tw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
         let public = if !g.public.configured {
             ("Nothing public".to_string(), "no trusted proxy".to_string(), Level::Plain)
         } else if g.public.on {
@@ -162,12 +174,7 @@ impl App {
             ),
             ("Address", g.listen.clone(), format!("process {}", g.pid), Level::Plain),
         ];
-        for (i, (label, value, sub, level)) in tiles.iter().enumerate() {
-            let (c, r) = (i % cols, i / cols);
-            let tr = Rect::new(x + c as f32 * (tw + gap), y + r as f32 * (TILE_H + gap), tw, TILE_H);
-            ui::tile(p, &pal, tr, label, value, sub, *level);
-        }
-        y += (tiles.len().div_ceil(cols)) as f32 * (TILE_H + gap) + 8.0;
+        y += self.tiles(p, x, y, w, &tiles);
         // What can be done from here.
         let mut bx = x;
         let drain = Job::Drain { on: !g.draining, plan: None };

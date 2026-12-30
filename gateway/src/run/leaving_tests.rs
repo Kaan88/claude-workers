@@ -68,6 +68,7 @@ fn places(state: &State) -> usize {
 /// A Codex thread kept for the next turn of a session.
 fn thread(state: &State, req: &ChatRequest, scope: [u8; 32]) -> Saved {
     Saved {
+        report: String::new(),
         dir: RunDir::create(&random_hex(16).unwrap()).unwrap(),
         thread: "t".into(),
         offset: 0,
@@ -512,6 +513,103 @@ fn with_lookup() -> ChatRequest {
     req
 }
 
+#[tokio::test]
+async fn parked_run_ends_keep_both_the_cause_and_what_the_run_waited_for() {
+    let mut reasons = std::collections::HashSet::new();
+    for wait in [Wait::Idle, Wait::Tools] {
+        for cause in [
+            Some(Eviction::GlobalCapacity),
+            Some(Eviction::KeyCapacity),
+            Some(Eviction::Replacement),
+            Some(Eviction::Operator),
+            None,
+        ] {
+            let state = state(1);
+            let registry = &state.registry;
+            let (cli, script) = Cli::new();
+            let (sink, mut events) = mpsc::channel(16);
+            let mut actor = launch_by(&state, &with_lookup(), sink, run_by(script)).await;
+            match wait {
+                Wait::Idle => cli.says(&[text("one"), result("one")]),
+                Wait::Tools => cli.says(&a_call()),
+            }
+            soon(async {
+                tokio::select! {
+                    end = actor.drive() => panic!("{}", end.describe()),
+                    () = async {
+                        while !matches!(events.recv().await.unwrap(), Event::Done(..) | Event::ToolCalls(..)) {}
+                    } => {}
+                }
+            })
+            .await;
+            assert_eq!(actor.handle.info().idle, wait == Wait::Idle);
+            match cause {
+                Some(Eviction::GlobalCapacity) => drop(registry.evict_longest_parked(Some(&key())).unwrap()),
+                Some(Eviction::KeyCapacity) => drop(registry.evict_longest_parked_of(KEY_ID, false, |_| true).unwrap()),
+                Some(Eviction::Replacement) if wait == Wait::Tools => {
+                    let id = actor.handle.parked().as_ref().unwrap().calls[0].gateway_id.clone();
+                    let result = ToolOut { id, text: "A".into(), is_error: false, images: vec![], notes: None };
+                    drop(abandon(registry, &[result], Some(&key())).unwrap());
+                }
+                Some(Eviction::Replacement) => drop(end_for_a_request(&state, &actor.handle)),
+                Some(Eviction::Operator) => assert_eq!(registry.evict_parked(None), 1),
+                None => actor.parked_until.as_mut().unwrap().0 = Instant::now(),
+            }
+            let end = soon(actor.drive()).await;
+            assert_eq!(end, cause.map_or(End::FollowUpTimeout(wait), |why| End::Evicted(why, wait)));
+            assert_eq!(end.is_failure(), cause.is_none() && wait == Wait::Tools);
+            assert!(reasons.insert(end.describe()), "duplicate: {end:?}");
+            actor.finish(end).await;
+            assert_eq!(state.stats.json()["run_ends"][end.describe()], 1);
+            assert!(all_back(&state));
+        }
+    }
+}
+
+#[tokio::test]
+async fn recorded_eviction_wins_even_when_drive_returns_a_failure() {
+    for end in [End::FollowUpTimeout(Wait::Tools), End::RunTimeout, End::CliGone, End::CliFailed] {
+        let state = state(1);
+        let (_cli, script) = Cli::new();
+        let (sink, _events) = mpsc::channel(16);
+        let mut actor = launch_by(&state, &with_lookup(), sink, run_by(script)).await;
+        for line in a_call() {
+            assert_eq!(actor.on_line(&line.to_string()).await, None);
+        }
+        let tag = format!("run={} ", actor.handle.short_id());
+        assert_eq!(state.registry.evict_parked(None), 1);
+        // Model another ready branch winning select without polling the eviction notification.
+        actor.finish(end).await;
+
+        let reason = End::Evicted(Eviction::Operator, Wait::Tools).describe();
+        assert_eq!(state.stats.json()["run_ends"][reason], 1, "{end:?}");
+        assert!(state.stats.diagnostics(Default::default()).recent.is_empty(), "{end:?}");
+        let (_, line) = log::tail(0, log::KEPT).into_iter().find(|(_, line)| line.contains(&tag)).unwrap();
+        assert!(line.contains(&format!("run ended: {reason}")), "{end:?}: {line}");
+        assert!(all_back(&state));
+    }
+}
+
+#[tokio::test]
+async fn run_diagnostics_use_the_status_id_and_only_a_configured_model() {
+    for (asked, expected) in [("haiku", "haiku"), ("private-model-not-configured", "unknown")] {
+        let state = state(1);
+        let (_cli, script) = Cli::new();
+        let (sink, _events) = mpsc::channel(1);
+        let req = ChatRequest::new(asked, vec![Message::User("private prompt".into())]);
+        let actor = launch_by(&state, &req, sink, run_by(script)).await;
+        let id = actor.handle.info().id;
+        let full = actor.handle.run_id.clone();
+        actor.finish(End::CliFailed).await;
+        let tag = format!("run={id} ");
+        let (_, line) = log::tail(0, log::KEPT).into_iter().find(|(_, line)| line.contains(&tag)).unwrap();
+        assert!(line.contains("run ended: the CLI reported an error (key phone, chat)"));
+        assert!(line.contains(&format!("model={expected} duration_secs=")));
+        assert!(!line.contains(&full) && !line.contains("private"));
+        assert!(!state.stats.json().to_string().contains("private"));
+    }
+}
+
 /// A client that reads slowly has not got the end of its answer yet. Nobody can end the run for
 /// another request then, which would turn a finished answer into an error.
 #[tokio::test]
@@ -599,7 +697,7 @@ async fn a_turn_that_an_idle_run_did_not_take_has_what_the_run_had() {
                 assert!(now(&mut sent).await.is_none(), "{how}: it lies there");
                 if how == "unread" {
                     // Its idle time is over at this moment.
-                    let run = tokio::spawn(actor.finish(End::FollowUpTimeout));
+                    let run = tokio::spawn(actor.finish(End::FollowUpTimeout(Wait::Idle)));
                     (run, soon(sent).await.expect_err(how))
                 } else {
                     let end = soon(actor.drive()).await;

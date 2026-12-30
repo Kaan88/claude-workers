@@ -112,6 +112,14 @@ impl State {
         }
     }
 
+    /// Keep the since-start cache ratio on exactly the same accounting path
+    /// as persisted usage, including responses dropped by their client.
+    pub(crate) fn record_usage(&self, label: &str, model: &str, route: &str, counts: &crate::usage::Counts) {
+        self.stats.add_usage(counts);
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.record(crate::keys::now(), label, model, route, counts);
+    }
+
     pub(crate) fn routing(&self) -> Arc<Config> {
         self.discovery.routing()
     }
@@ -195,6 +203,9 @@ impl std::fmt::Debug for Slot {
 
 impl Slot {
     pub fn new(state: &Arc<State>, permit: OwnedSemaphorePermit) -> Slot {
+        // Count the permit, not the process: a handoff keeps one slot occupied
+        // and an admitted run can still hold its slot after being unlisted.
+        state.stats.acquire_slot();
         Slot { permit: Some(permit), state: state.clone() }
     }
 
@@ -219,6 +230,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.state.stats.release_slot();
         let Some(permit) = self.permit.take() else { return };
         // Under the lock a change of `max-runs` takes, so the two cannot miss each other.
         let mut debt = self.state.slot_debt.lock().unwrap_or_else(|e| e.into_inner());

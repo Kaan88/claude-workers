@@ -470,7 +470,9 @@ pub fn status_text(v: &Value) -> String {
     let draining = if v["draining"] == true { ", DRAINING" } else { "" };
     out += &format!(
         "runs {} of {} slots in use, {} waiting for tool results, {} idle{draining}\n",
-        n("/slots/max").saturating_sub(n("/slots/free")),
+        v.pointer("/slots/in_use")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| n("/slots/max").saturating_sub(n("/slots/free"))),
         n("/slots/max"),
         n("/parked").saturating_sub(n("/idle")),
         n("/idle")
@@ -1504,6 +1506,12 @@ mod tests {
             assert!(none.contains("no trusted proxy configured, nothing is public"), "{none}");
             assert!(none.contains("no effect"));
         }
+    }
+
+    #[test]
+    fn status_text_shows_occupied_slots_even_above_a_lowered_limit() {
+        let v = json!({"slots": {"max": 2, "free": 0, "in_use": 3}});
+        assert!(status_text(&v).contains("3 of 2 slots in use"));
     }
 
     #[test]

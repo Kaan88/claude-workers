@@ -75,6 +75,18 @@ impl Api {
         json!({"model":model,"tools":[tool],"messages":[user(text)],"max_tokens":1000})
     }
 
+    fn two_tools(self, text: &str) -> Value {
+        let mut body = self.body(text);
+        let mut other = body["tools"][0].clone();
+        if self == Messages {
+            other["name"] = json!("another");
+        } else {
+            other["function"]["name"] = json!("another");
+        }
+        body["tools"].as_array_mut().unwrap().push(other);
+        body
+    }
+
     fn post(self, g: &Gateway, body: &Value, headers: &str) -> Resp {
         self.with_key(g, body, headers, KEY)
     }
@@ -396,14 +408,40 @@ fn summary_request_then_replay_of_the_completed_round_logs_the_history_change() 
 }
 
 #[test]
+fn reordered_tools_keep_mid_turn_words_separate_and_the_session_reusable() {
+    let words = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n\
+                 Use metric units.\n</system-reminder>";
+    for api in [Chat, Messages, Codex] {
+        let g = api.gateway(&[]);
+        let mut body = api.two_tools("first summary");
+        let answer = api.send(&g, &body);
+        api.round(&mut body, answer);
+        body["tools"].as_array_mut().unwrap().reverse();
+        body["messages"].as_array_mut().unwrap().push(user(words));
+        let answer = api.send(&g, &body);
+        let records = g.records();
+        assert_eq!(records.len(), 1, "{api:?}: {}", g.log());
+        assert_eq!(records[0]["tools"], json!(["lookup", "another"]));
+        assert_eq!(records[0]["words"][0]["text"], "Use metric units.");
+        assert_eq!(records[0]["calls"][0]["text"], "found");
+
+        body["messages"].as_array_mut().unwrap().extend([answer, user("new question")]);
+        api.send(&g, &body);
+        assert!(api.went_on(&g), "{api:?}: {}", g.log());
+        finish(&g);
+    }
+}
+
+#[test]
 fn user_words_after_results_and_changed_models_or_tools_start_fresh() {
     for api in [Chat, Messages, Codex] {
         for change in ["user", "model", "tools"] {
             let extra: &[&str] = if api == Codex { &["--codex-model", "gpt-alternative"] } else { &[] };
             let g = api.gateway(extra);
-            let mut body = api.body("original text");
+            let mut body = api.two_tools("original text");
             let answer = api.send(&g, &body);
             api.round(&mut body, answer);
+            body["tools"].as_array_mut().unwrap().reverse();
             match change {
                 "user" => body["messages"].as_array_mut().unwrap().push(user("new question")),
                 "model" => body["model"] = json!(if api == Codex { "gpt-alternative" } else { "sonnet" }),
@@ -416,8 +454,12 @@ fn user_words_after_results_and_changed_models_or_tools_start_fresh() {
             let fresh = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("found")).unwrap();
             if change == "user" {
                 assert!(fresh["prompt"].as_str().unwrap().contains("new question"));
+                assert!(g.log().contains("new user turn after tool results"));
             } else {
-                assert!(g.log().contains(&format!("run restart: {change} changed")));
+                let reason = format!("{change} changed");
+                assert!(g.log().contains(&format!("run restart: {reason} run=")));
+                let status = admin(&g, json!({"cmd":"status"}));
+                assert_eq!(status["diagnostics"]["restarts"][&reason], 1);
             }
             finish(&g);
         }
