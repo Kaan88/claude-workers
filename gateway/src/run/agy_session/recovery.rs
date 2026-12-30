@@ -181,7 +181,7 @@ impl PreparedInput {
                 openai::Answered { name: call.name.clone(), arguments: arguments.clone(), reply }
             })
             .collect();
-        let line = agy::user_message_line(&openai::results_then_words(&answered, words, &nonce, &long.view))?;
+        let line = agy::user_message_line(&openai::recovered_results_then_words(&answered, words, &nonce, &long.view))?;
         Some(Self { nonce, line, long, pictures })
     }
 }

@@ -1873,6 +1873,7 @@ fn agy_recovery_accepts_the_users_words_after_results_and_ignores_shm_changes() 
     let resumed = g.records().into_iter().find(is_resume).unwrap();
     let (data, words) = resumed["prompt"].as_str().unwrap().split_once("The user now says:").unwrap();
     assert!(data.contains("sunny") && !data.contains("check tomorrow"));
+    assert!(data.contains("Call it again only if the tool needs to run again."));
     assert!(words.contains("Please check tomorrow too.") && !words.contains("system-reminder"));
 }
 
