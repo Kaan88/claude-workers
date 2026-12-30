@@ -697,6 +697,12 @@ impl Translator {
         usage
     }
 
+    pub(crate) fn checkpoint_usage(&self, unheard: &Usage) -> Usage {
+        let mut total = self.reported;
+        total.add(unheard);
+        total
+    }
+
     pub(crate) fn unreported(&mut self) -> Usage {
         std::mem::take(&mut self.steps)
     }

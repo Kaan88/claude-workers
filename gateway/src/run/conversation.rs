@@ -132,8 +132,8 @@ pub(crate) enum Restart {
 }
 
 impl Restart {
-    pub(crate) fn log(self, registry: &Registry, report: &str) {
-        let why = match self {
+    fn reason(&self) -> &'static str {
+        match self {
             Self::Model => "model changed",
             Self::Tools => "tools changed",
             Self::Options => "settings changed",
@@ -144,14 +144,31 @@ impl Restart {
             Self::SavedUnavailable => "saved thread cannot resume",
             Self::AgyUnavailable => "saved Antigravity conversation cannot resume",
             Self::History(..) => "history changed",
-        };
-        // Never key counters by a message index or any user-supplied value.
-        *registry.inner().restarts.entry(why.into()).or_default() += 1;
-        if let Self::History(index, role) = self {
-            log::line(format_args!("run restart: {why} at index {index} ({role}) {report}"));
-        } else {
-            log::line(format_args!("run restart: {why} {report}"));
         }
+    }
+
+    pub(crate) fn log(self, registry: &Registry, report: &str) {
+        // Never key counters by a message index or any user-supplied value.
+        *registry.inner().restarts.entry(self.reason().into()).or_default() += 1;
+        log::line(format_args!("run restart: {self} {report}"));
+    }
+
+    pub(crate) fn log_refused(self) {
+        log::line(format_args!("run restart refused: {self}"));
+    }
+
+    pub(super) fn log_recovery_refused(self) {
+        log::line(format_args!("Antigravity recovery refused: {self}"));
+    }
+}
+
+impl fmt::Display for Restart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())?;
+        if let Self::History(index, role) = self {
+            write!(f, " at index {index} ({role})")?;
+        }
+        Ok(())
     }
 }
 
@@ -328,6 +345,50 @@ impl Conversation {
             || Some(self.options) != agy_options(req, limits, &req.choice))
         .then_some(Restart::Options)
     }
+
+    pub(super) fn tool_history(&mut self, req: &ChatRequest) {
+        let Some(mut first) = openai::tool_followup_boundary(&req.messages) else {
+            self.history = None;
+            return;
+        };
+        if self.pending.take().is_some() && first > 0 {
+            // The client may have retained only part of the multi-call message.
+            first -= 1;
+            if let Some(history) = &mut self.history {
+                history.truncate(first);
+            }
+        }
+        self.append(&req.messages[first..]);
+    }
+
+    pub(super) fn session(&self) -> Option<Hash> {
+        self.id
+    }
+
+    pub(super) fn agy_tool_change(&self, req: &ChatRequest, limits: &Limits, results: &[ToolOut]) -> Option<Restart> {
+        if self.model != req.model {
+            return Some(Restart::Model);
+        }
+        // Recovery has no live handle to compare definitions, including tools hidden by a named choice.
+        if (req.tools.is_empty() && !req.others.is_empty()) || self.agy_tools != agy_tools(req) {
+            return Some(Restart::Tools);
+        }
+        let Some(end) = openai::tool_followup_boundary(&req.messages) else {
+            return Some(Restart::Options);
+        };
+        if let Some(reason) = self.difference(&req.messages[..end], results) {
+            return Some(reason);
+        }
+        // A trailing system message needs a different agent definition.
+        if let Some(i) = req.messages[end..].iter().position(|m| matches!(m, Message::System(_))) {
+            return Some(Restart::History(end + i, "system"));
+        }
+        // auto can ask for less than the process was told; never let the request ask for more.
+        let asks_more = req.choice != self.choice && req.choice != openai::Choice::Auto;
+        (!self.reusable || asks_more || Some(self.options) != agy_options(req, limits, &self.choice))
+            .then_some(Restart::Options)
+    }
+
     pub(super) fn assistant(&mut self, text: String, calls: &[OutCall]) {
         let calls: Vec<_> = calls
             .iter()
@@ -362,57 +423,37 @@ impl RunHandle {
             return Some(Restart::Model);
         }
         let same = if c.agy_tools.is_some() && !req.others.is_empty() {
-            !req.tools.is_empty() && by_cli_name(&self.tools) == by_cli_name(req.all_tools())
+            by_cli_name(&self.tools) == by_cli_name(req.all_tools())
         } else {
             self.tools_match(req)
         };
         if !same {
             return Some(Restart::Tools);
         }
+        if c.agy_tools.is_some() {
+            return c.agy_tool_change(req, limits, results);
+        }
         let Some(end) = openai::tool_followup_boundary(&req.messages) else {
             return Some(Restart::Options);
         };
-        if let Some(reason) = c.difference(&req.messages[..end], results) {
-            return Some(reason);
-        }
-        if c.agy_tools.is_some() {
-            // Only AGY needs a new agent definition for a trailing system message.
-            if let Some(i) = req.messages[end..].iter().position(|m| matches!(m, Message::System(_))) {
-                return Some(Restart::History(end + i, "system"));
-            }
-            // `auto` asks for less than the process was told: it can go on. The next user turn is
-            // compared with what it was told (see `agy_change`).
-            let asks_more = req.choice != c.choice && req.choice != openai::Choice::Auto;
-            if !c.reusable || asks_more || Some(c.options) != agy_options(req, limits, &c.choice) {
-                return Some(Restart::Options);
-            }
-        }
-        None
+        c.difference(&req.messages[..end], results)
     }
+
     /// A run of the Antigravity CLI.
     pub(crate) fn is_agy(&self) -> bool {
         self.conversation().as_ref().is_some_and(|c| c.agy_tools.is_some())
     }
 
-    pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
+    pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits, agy_replay_too_long: bool) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
-        if c.agy_tools.is_none() && options(req, limits) != c.options {
+        if c.agy_tools.is_some() {
+            self.agy_replay_too_long.store(agy_replay_too_long, Ordering::SeqCst);
+        } else if options(req, limits) != c.options {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
         }
-        let Some(mut first) = openai::tool_followup_boundary(&req.messages) else {
-            c.history = None;
-            return;
-        };
-        if c.pending.take().is_some() && first > 0 {
-            // The client may have retained only part of the multi-call message.
-            first -= 1;
-            if let Some(history) = &mut c.history {
-                history.truncate(first);
-            }
-        }
-        c.append(&req.messages[first..]);
+        c.tool_history(req);
     }
 }
 

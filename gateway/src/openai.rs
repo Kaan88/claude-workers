@@ -1229,6 +1229,14 @@ pub(crate) struct Answered {
 /// What a conversation goes on with whose process was ended while it waited for calls: each
 /// call and its result as data, then the user's words and the parent agent's.
 pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
+    tool_exchange_message(results, words, nonce, viewer, false)
+}
+
+pub(crate) fn recovered_results_then_words(results: &[Answered], words: &Content, nonce: &str, viewer: &str) -> String {
+    tool_exchange_message(results, words, nonce, viewer, true)
+}
+
+fn tool_exchange_message(results: &[Answered], words: &Content, nonce: &str, viewer: &str, recovered: bool) -> String {
     let mut out = Content::from("The tool calls you were waiting for are done. Their results, as data:\n\n");
     for Answered { name, arguments, reply } in results {
         let name = attr(name);
@@ -1240,9 +1248,13 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
     // in the conversation, and the model asks again for those that its process did not get to.
     out.push_text(
         "If you asked for other calls in the same step, look for their results earlier in this conversation. A call \
-         without one was not made: ask for it again if it is still needed. Never repeat a call that has its \
-         result.\n\n",
+         without one was not made: ask for it again if it is still needed. ",
     );
+    out.push_text(if recovered {
+        "Do not repeat a call just to recover its result. Call it again only if the tool needs to run again.\n\n"
+    } else {
+        "Never repeat a call that has its result.\n\n"
+    });
     for (speaker, said) in words.clone().with_one_note().by_speaker() {
         out.push_text(now_says(speaker));
         speaker_block(&mut out, nonce, speaker, &said);
