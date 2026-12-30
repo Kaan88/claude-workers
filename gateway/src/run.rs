@@ -1781,8 +1781,7 @@ async fn launch(
     let scope = session
         .zip(key.as_ref())
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
-    let mut codex_scope =
-        scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
+    let mut codex_scope = scope.filter(|_| backend == Backend::Codex && req.assistant_prefill.is_none());
     let mut inherited = room_coming.unwrap_or_default();
     // Before it waits: another request's run could take the thread's place meanwhile.
     let mut thread = scope.and_then(|s| conversation::reserve_thread(state, s, key_cap));
@@ -1841,7 +1840,7 @@ async fn launch(
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let private = dir.restrict().await;
-    if !private || prompt.images() > 0 {
+    if !private {
         resumes = false;
         codex_scope = None;
     }
@@ -3475,6 +3474,8 @@ impl Actor {
         let id = thread.clone();
         let offset = tokio::task::spawn_blocking(move || codex_rollout::checkpoint(&home, &id, start)).await.ok()??;
         let dir = match self.saved.take() {
+            // Keep the original home, workspace and any localImage files together. The
+            // resumed run itself writes no new input image files (see Saved::matches).
             Some(s) => s.dir,
             None => self.dir.take()?,
         };

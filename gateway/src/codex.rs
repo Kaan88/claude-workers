@@ -313,7 +313,8 @@ pub(crate) fn session_args(args: &mut Vec<OsString>, thread: Option<&str>) -> Op
     if args.iter().any(|arg| arg == "--ephemeral") {
         return None;
     }
-    args.extend(["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
+    let before_images = args.iter().position(|arg| arg == "-i").unwrap_or(args.len());
+    args.splice(before_images..before_images, ["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
     if args.first().is_some_and(|a| a == "app-server") {
         // Its thread is named in a request (see `App`).
         return Some(());
