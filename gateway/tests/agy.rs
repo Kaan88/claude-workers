@@ -1609,6 +1609,32 @@ fn agy_recovery_accepts_reordered_tools_but_rejects_a_changed_schema() {
 }
 
 #[test]
+fn agy_recovery_cleans_the_idle_conversation_it_displaces_in_the_same_session() {
+    let scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
+    let g = Gateway::start(script(scenarios), &agy_args(), Some(KEY));
+    let send = |body: &Value| session(&g, KEY, "owner", body);
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &send(&first));
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    let interrupted = g.records().pop().unwrap();
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    assert!(g.wait_log("run ended: the operator evicted the run waiting for tool results"));
+
+    let other = json!({"model":AGY_MODEL,"messages":[user("newcomer")]});
+    assert_eq!(content(&send(&other)), "New answer");
+    let idle = g.records().into_iter().find(|r| r["conversation"] != interrupted["conversation"]).unwrap();
+    assert!(Path::new(idle["db"].as_str().unwrap()).exists());
+
+    assert_eq!(content(&send(&follow)), "Recovered");
+    let resumed = g.records().into_iter().find(is_resume).unwrap();
+    assert_eq!(resumed["conversation"], interrupted["conversation"]);
+    assert_superseded_db_removed(&idle);
+    assert!(Path::new(interrupted["db"].as_str().unwrap()).exists());
+    assert!(!g.log().contains("run restart:"));
+}
+
+#[test]
 fn agy_recovery_checks_scope_history_ids_and_consumes_a_record_once() {
     use model_gateway::keys::{KeyFile, KeyOptions};
     let dir = unique_dir();
@@ -2447,6 +2473,10 @@ fn a_newer_conversation_of_a_session_replaces_the_kept_one() {
     let resumed = records.iter().find(|r| is_resume(r)).expect("the newer conversation goes on");
     assert_eq!(resumed["conversation"], new["conversation"]);
     // The older one is cleaned up like any other the gateway gives up.
+    assert_superseded_db_removed(&old);
+}
+
+fn assert_superseded_db_removed(old: &Value) {
     let db = Path::new(old["db"].as_str().unwrap());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while db.exists() {

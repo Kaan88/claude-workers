@@ -2380,7 +2380,7 @@ async fn launch(
                 Restart::NoUserMessage
             });
         }
-        kept.spent(agy_restart);
+        kept.spent(agy_id.as_deref(), agy_restart);
     }
     if let Some(scope) = scope {
         state.registry.retire_agy(scope);

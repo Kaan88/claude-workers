@@ -244,11 +244,17 @@ impl Reserved {
         Ok((saved.owned.id.clone(), saved.total, saved.report.clone()))
     }
 
-    pub(super) fn spent(mut self, restart: Option<Restart>) {
-        if let (Some(saved), Some(why)) = (self.saved.take(), restart) {
-            why.log(&self.state.registry, &saved.report);
-            self.state.registry.inner().agy.retired.push_back(saved.owned);
+    pub(super) fn spent(mut self, resumed: Option<&str>, restart: Option<Restart>) {
+        let Some(saved) = self.saved.take() else { return };
+        // Recovering an interrupted exchange can displace a different idle conversation
+        // without starting fresh. Only the database actually resumed passes to the actor.
+        if resumed == Some(saved.owned.id.as_str()) {
+            return;
         }
+        if let Some(why) = restart {
+            why.log(&self.state.registry, &saved.report);
+        }
+        self.state.registry.inner().agy.retired.push_back(saved.owned);
     }
 }
 
