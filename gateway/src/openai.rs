@@ -37,7 +37,6 @@ pub enum Refusal {
     SystemTooLong(Over),
     AgyInputTooLong,
     AgyReplayTooLong,
-    AgyRecoveryLimit,
     CodexInputTooLong,
     NoUserMessage,
     BadEnding,
@@ -120,8 +119,7 @@ impl Refusal {
             Refusal::Mismatch
             | Refusal::ToolScope
             | Refusal::ReplayScope
-            | Refusal::ToolResponseUnavailable
-            | Refusal::AgyRecoveryLimit => 409,
+            | Refusal::ToolResponseUnavailable => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,
@@ -188,7 +186,6 @@ impl Refusal {
             Refusal::SystemTooLong(_) => "the system prompt is too long",
             Refusal::AgyInputTooLong => crate::agy::INPUT_TOO_LONG,
             Refusal::AgyReplayTooLong => crate::agy::REPLAY_TOO_LONG,
-            Refusal::AgyRecoveryLimit => "Antigravity could not recover this tool exchange after two attempts; start a new turn or compact the conversation",
             Refusal::CodexInputTooLong => crate::codex::INPUT_TOO_LONG,
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
@@ -269,7 +266,7 @@ impl Refusal {
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
             Refusal::SessionBusy | Refusal::FollowupBusy => "session_busy",
-            Refusal::ToolResponseUnavailable | Refusal::AgyRecoveryLimit => "tool_response_unavailable",
+            Refusal::ToolResponseUnavailable => "tool_response_unavailable",
             Refusal::InvalidSession => "invalid_session",
             Refusal::ToolScope | Refusal::ReplayScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",
@@ -1246,8 +1243,8 @@ pub(crate) fn results_then_words(results: &[Answered], words: &Content, nonce: &
     // in the conversation, and the model asks again for those that its process did not get to.
     out.push_text(
         "If you asked for other calls in the same step, look for their results earlier in this conversation. A call \
-         without one was not made: ask for it again if it is still needed. Never repeat a call that has its \
-         result.\n\n",
+         without one was not made: ask for it again if it is still needed. Do not repeat a call just to recover \
+         its result. Call it again only if the tool needs to run again.\n\n",
     );
     for (speaker, said) in words.clone().with_one_note().by_speaker() {
         out.push_text(now_says(speaker));

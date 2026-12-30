@@ -2420,6 +2420,7 @@ fn configure_process(command: &mut tokio::process::Command, work: &std::path::Pa
 enum End {
     Finished,
     CliFailed,
+    AgyThrottled,
     CliGone,
     ClientGone,
     FollowUpTimeout,
@@ -2443,7 +2444,7 @@ impl End {
     fn describe(self) -> &'static str {
         match self {
             End::Finished => "finished",
-            End::CliFailed => "the CLI reported an error",
+            End::CliFailed | End::AgyThrottled => "the CLI reported an error",
             End::CliGone => "the CLI exited without an answer",
             End::ClientGone => "the client went away",
             End::FollowUpTimeout => "no tool results in time",
@@ -3086,8 +3087,15 @@ impl Actor {
                         None if text.as_deref().is_some_and(stream::too_long) => PROMPT_TOO_LONG.into(),
                         _ => backend.error().into(),
                     };
+                    let end = if backend == Backend::Agy
+                        && matches!(why, Some(stream::Refused::UsageLimit(_) | stream::Refused::Capacity))
+                    {
+                        End::AgyThrottled
+                    } else {
+                        End::CliFailed
+                    };
                     self.emit(Event::Error(error)).await;
-                    return Some(End::CliFailed);
+                    return Some(end);
                 }
                 self.no_answer = None;
                 if let Some(agy) = &self.agy {
@@ -3294,13 +3302,21 @@ impl Actor {
 
     /// The model asked for tools: hand them to the client and wait for its follow-up.
     async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
-        let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains_key(&c.name)).collect();
+        let mut repeats = Vec::new();
+        let calls: Vec<ToolUse> = calls.into_iter()
+            .filter(|c| self.tool_names.contains_key(&c.name))
+            .filter_map(|call| {
+                if self.agy_exchange.as_mut().is_some_and(|e| e.take_repeat(&call)) {
+                    repeats.push((call.id, ToolReply::error(agy_session::recovery::REPEATED_CALL)));
+                    None
+                } else {
+                    Some(call)
+                }
+            })
+            .collect();
         if calls.is_empty() {
+            self.answer_calls(repeats);
             return None;
-        }
-        if self.agy_exchange.as_ref().is_some_and(|e| calls.iter().any(|call| e.repeats(call))) {
-            self.emit(Event::Error(agy_session::recovery::REPEATED_CALL.into())).await;
-            return Some(End::CliFailed);
         }
         if let Some(end) = self.out_of_reads().await {
             return Some(end);
@@ -3337,6 +3353,7 @@ impl Actor {
             self.asked = calls.iter().map(told).collect();
         }
         self.waiting.clear();
+        self.answer_calls(repeats);
         let mut calls = calls;
         if self.one_call {
             // Only the first goes to the client; the model is told the others wait.

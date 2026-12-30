@@ -544,7 +544,7 @@ impl Actor {
         let Some(mut owned) = owned else { return };
         let total = agy.total;
         if self.can_keep_exchange(end) {
-            match self.keep_exchange(owned, agy.checkpoint_usage(unheard)) {
+            match self.keep_exchange(owned, agy.checkpoint_usage(unheard), end) {
                 Ok(()) => return,
                 Err(ours) => owned = ours,
             }

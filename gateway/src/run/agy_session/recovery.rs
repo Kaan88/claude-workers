@@ -1,10 +1,11 @@
 //! In-memory checkpoints for AGY tool exchanges whose process was lost.
 use super::*;
 use crate::openai::{AfterResults, Refusal};
+use std::collections::HashSet;
 
 const RESUME_LIMIT: u8 = 2;
 pub(in crate::run) const REPEATED_CALL: &str =
-    "Antigravity attempted to repeat a client tool call during recovery; the call was not sent";
+    "This call was already made and its result is in the message above. Call it again if you need it done again.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
@@ -49,6 +50,8 @@ impl Round {
 pub(in crate::run) struct Exchange {
     round: Arc<Round>,
     attempts: u8,
+    resuming: bool,
+    answered: HashSet<(String, Hash)>,
     accepted: Option<Hash>,
     replaying: bool,
 }
@@ -71,18 +74,17 @@ impl Exchange {
             .collect();
         let round = Arc::new(Round { scope, calls: calls.to_vec(), arguments, history });
         actor.state.registry.inner().agy.recovery.active.insert(actor.handle.run_id.clone(), round.clone());
-        Some(Self { round, attempts: 0, accepted: None, replaying: false })
+        Some(Self { round, attempts: 0, resuming: false, answered: HashSet::new(), accepted: None, replaying: false })
     }
 
     pub(in crate::run) fn accept(&mut self, fingerprint: Option<Hash>) {
         self.accepted = fingerprint;
     }
 
-    pub(in crate::run) fn repeats(&self, call: &ToolUse) -> bool {
-        self.attempts > 0
-            && self.round.calls.iter().zip(&self.round.arguments).any(|(earlier, (_, digest))| {
-                earlier.name == call.name && call.arguments.as_ref().is_some_and(|a| arguments_hash(a) == *digest)
-            })
+    pub(in crate::run) fn take_repeat(&mut self, call: &ToolUse) -> bool {
+        !self.replaying
+            && !self.answered.is_empty()
+            && call.arguments.as_ref().is_some_and(|a| self.answered.remove(&(call.name.clone(), arguments_hash(a))))
     }
 
     pub(in crate::run) fn replay(&mut self) {
@@ -137,6 +139,7 @@ impl Recovery {
 pub(crate) struct Claim {
     state: Arc<State>,
     lost: Option<Lost>,
+    answered: HashSet<(String, Hash)>,
     discard: bool,
 }
 
@@ -177,7 +180,8 @@ impl Claim {
         recovery.unclaim(&lost);
         recovery.active.insert(run.to_owned(), lost.exchange.round.clone());
         drop(inner);
-        lost.exchange.attempts += 1;
+        lost.exchange.resuming = true;
+        lost.exchange.answered = std::mem::take(&mut self.answered);
         lost.exchange.accept(fingerprint);
         drop(lost.dir);
         Some((lost.exchange, lost.owned))
@@ -254,6 +258,10 @@ pub(crate) async fn reserve(
     {
         return Ok(None);
     }
+    let answered = candidate.calls.iter().zip(&candidate.arguments)
+        .filter(|(call, _)| results.iter().any(|result| result.id == call.gateway_id))
+        .map(|(call, (_, hash))| (call.name.clone(), *hash))
+        .collect();
     let mut claim = {
         let mut inner = registry.inner();
         let r = &mut inner.agy.recovery;
@@ -265,11 +273,11 @@ pub(crate) async fn reserve(
             return Ok(None);
         }
         if saved.exchange.attempts >= RESUME_LIMIT {
-            return Err(Refusal::AgyRecoveryLimit);
+            return Ok(None);
         }
         let lost = r.saved.remove(index);
         r.claimed.push(candidate);
-        Claim { state: state.clone(), lost, discard: false }
+        Claim { state: state.clone(), lost, answered, discard: false }
     };
     if claim.usable().await.is_none() {
         log::line(format_args!("Antigravity recovery unavailable: saved database missing or changed"));
@@ -282,14 +290,21 @@ pub(crate) async fn reserve(
 impl Actor {
     /// Whether this end lost a tool exchange rather than completing or explicitly cancelling it.
     pub(in crate::run) fn can_keep_exchange(&self, end: End) -> bool {
-        matches!(end, End::Evicted | End::FollowUpTimeout | End::CliGone | End::CliFailed | End::ClientGone)
+        matches!(end, End::Evicted | End::FollowUpTimeout | End::CliGone | End::CliFailed | End::AgyThrottled | End::ClientGone)
             && !self.handle.cancelled.load(Ordering::SeqCst)
             && !*self.shutdown.borrow()
             && self.agy_exchange.as_ref().is_some_and(|e| !e.replaying)
     }
 
-    pub(in crate::run) fn keep_exchange(&mut self, owned: Owned, total: Usage) -> Result<(), Owned> {
-        let Some(exchange) = self.agy_exchange.take() else { return Err(owned) };
+    pub(in crate::run) fn keep_exchange(&mut self, owned: Owned, total: Usage, end: End) -> Result<(), Owned> {
+        let Some(mut exchange) = self.agy_exchange.take() else { return Err(owned) };
+        // Each new attempt still needs a client request. Transient shortages and disconnects
+        // leave the prior budget intact; other failures spend one attempt without a new round.
+        if exchange.resuming && !matches!(end, End::AgyThrottled | End::ClientGone) {
+            exchange.attempts += 1;
+        }
+        exchange.resuming = false;
+        exchange.answered.clear();
         let Some(dir) = self.dir.take() else { return Err(owned) };
         let most = self.state.limits().max_runs;
         let mut inner = self.state.registry.inner();
