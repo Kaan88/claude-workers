@@ -189,15 +189,19 @@ fn main() -> ExitCode {
     };
     let early_exit = scenario["resume_exit_once"].as_str().filter(|_| {
         resume.is_some()
-            && std::fs::OpenOptions::new().write(true).create_new(true)
-                .open(fixtures.join(format!("early-{conv_id}"))).is_ok()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(fixtures.join(format!("early-{conv_id}")))
+                .is_ok()
     });
     if early_exit.is_none() {
         checkpoint(steps_so_far, &usage, &kept);
     }
     let wal = db_dir.join(format!("{conv_id}.db-wal"));
     let shm = db_dir.join(format!("{conv_id}.db-shm"));
-    std::fs::write(&wal, if early_exit.is_some() { "changed before user_input" } else { "fake uncheckpointed pages" }).unwrap();
+    std::fs::write(&wal, if early_exit.is_some() { "changed before user_input" } else { "fake uncheckpointed pages" })
+        .unwrap();
     std::fs::write(&shm, "fake shared-memory index").unwrap();
     // The usage of the steps this process has made.
     let mut spent = usage.clone();

@@ -1691,6 +1691,28 @@ fn agy_recovery_throttles_do_not_spend_attempts_or_retry_by_themselves() {
 }
 
 #[test]
+fn agy_recovery_disconnects_do_not_spend_attempts() {
+    let g = agy_gateway(
+        recover_scenarios(json!([{"delay_ms":3000},{"text":"Recovered"}]), json!({"text":"Unexpected"})),
+        &[],
+    );
+    let mut follow = recovery_follow(&g, None);
+    evict_lookups(&g);
+    follow["stream"] = json!(true);
+    for n in 2..=3 {
+        let stream = send(g.addr, "POST", "/v1/chat/completions", None, Some(&follow.to_string()), true);
+        g.wait_records(n);
+        drop(stream);
+        g.assert_no_cli_left();
+    }
+    follow["stream"] = json!(false);
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(content(&reply.json()), "Recovered");
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 3);
+}
+
+#[test]
 fn agy_recovery_expires_and_cleans_files() {
     let scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
     let g = agy_gateway(scenarios, &["--agy-session-idle-timeout", "1"]);
@@ -1757,21 +1779,26 @@ fn agy_recovery_keeps_parts_and_pictures_and_allows_polling_again() {
 fn agy_recovery_forwards_the_unanswered_call_beside_a_duplicate() {
     let call = |day| json!({"name":"get_weather","input":{"city":"Paris","day":day}});
     let both = json!({"tools":[call(1),call(2)],"together":true});
-    let g = agy_gateway(json!([
-        {"when":RECOVER,"steps":[both.clone(),{"echo":true}]},
-        {"when":"forecast","steps":[both,{"text":"Unexpected"}]}
-    ]), &[]);
+    let g = agy_gateway(
+        json!([
+            {"when":RECOVER,"steps":[both.clone(),{"echo":true}]},
+            {"when":"forecast","steps":[both,{"text":"Unexpected"}]}
+        ]),
+        &[],
+    );
     let first = lookup_body();
     let first_reply = g.chat(None, &first).json();
     let assistant = &first_reply["choices"][0]["message"];
     let calls = assistant["tool_calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
-    let day = |c: &Value| serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).unwrap()["day"].clone();
+    let day =
+        |c: &Value| serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).unwrap()["day"].clone();
     let answered = calls.iter().find(|c| day(c) == 1).unwrap();
     let mut follow = first;
-    follow["messages"].as_array_mut().unwrap().extend([
-        assistant.clone(), json!({"role":"tool","tool_call_id":answered["id"],"content":"sunny"})
-    ]);
+    follow["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([assistant.clone(), json!({"role":"tool","tool_call_id":answered["id"],"content":"sunny"})]);
     evict_lookups(&g);
     let reply = g.chat(None, &follow);
     assert_eq!(reply.status, 200, "{}", reply.body);
@@ -1780,9 +1807,10 @@ fn agy_recovery_forwards_the_unanswered_call_beside_a_duplicate() {
     let calls = assistant["tool_calls"].as_array().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(day(&calls[0]), 2);
-    follow["messages"].as_array_mut().unwrap().extend([
-        assistant.clone(), json!({"role":"tool","tool_call_id":calls[0]["id"],"content":"cloudy"})
-    ]);
+    follow["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([assistant.clone(), json!({"role":"tool","tool_call_id":calls[0]["id"],"content":"cloudy"})]);
     let done = g.chat(None, &follow);
     assert_eq!(done.status, 200, "{}", done.body);
     assert!(content(&done.json()).contains("get_weather=cloudy;"));
@@ -1790,10 +1818,13 @@ fn agy_recovery_forwards_the_unanswered_call_beside_a_duplicate() {
 
 #[test]
 fn agy_recovery_does_not_suppress_calls_after_full_replay() {
-    let g = agy_gateway(json!([
-        {"when":RECOVER,"missing":true},
-        {"when":"forecast","steps":[{"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}]}
-    ]), &[]);
+    let g = agy_gateway(
+        json!([
+            {"when":RECOVER,"missing":true},
+            {"when":"forecast","steps":[{"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}]}
+        ]),
+        &[],
+    );
     let first = lookup_body();
     let follow = lookup_result(&first, &g.chat(None, &first).json());
     evict_lookups(&g);

@@ -121,8 +121,8 @@ impl std::fmt::Debug for Lost {
 impl Recovery {
     fn trim(&mut self, most: usize) {
         while self.saved.len() + self.claimed.len() > most {
-            // Within each group, retire the oldest first. Only the last accepted request
-            // is known; results that haven't arrived yet can still make a replay too long.
+            // Only the last accepted request is known; results that haven't arrived
+            // yet can still make a replay too long.
             let index = self.saved.iter().position(|lost| lost.replay_fits).unwrap_or(0);
             let Some(old) = self.saved.remove(index) else { break };
             self.retired.push_back((old.owned, old.dir));
@@ -297,7 +297,10 @@ pub(crate) async fn reserve(
         why.log_recovery_refused();
         return Ok(None);
     }
-    let answered = candidate.calls.iter().zip(&candidate.arguments)
+    let answered = candidate
+        .calls
+        .iter()
+        .zip(&candidate.arguments)
         .filter(|(call, _)| results.iter().any(|result| result.id == call.gateway_id))
         .map(|(call, (_, hash))| (call.name.clone(), *hash))
         .collect();
@@ -312,7 +315,9 @@ pub(crate) async fn reserve(
             return Ok(None);
         }
         if saved.exchange.attempts >= RESUME_LIMIT {
-            return Ok(None);
+            // At the attempt limit, the only fallback is replay. Do not report a
+            // new-message error just because an unreplayable request ends in words.
+            return if replay_fits { Ok(None) } else { Err(Refusal::AgyReplayTooLong) };
         }
         let lost = r.saved.remove(index);
         r.claimed.push(candidate.clone());
@@ -335,8 +340,10 @@ pub(crate) async fn reserve(
 impl Actor {
     /// Whether this end lost a tool exchange rather than completing or explicitly cancelling it.
     pub(in crate::run) fn can_keep_exchange(&self, end: End) -> bool {
-        matches!(end, End::Evicted | End::FollowUpTimeout | End::CliGone | End::CliFailed | End::AgyThrottled | End::ClientGone)
-            && !self.handle.cancelled.load(Ordering::SeqCst)
+        matches!(
+            end,
+            End::Evicted | End::FollowUpTimeout | End::CliGone | End::CliFailed | End::AgyThrottled | End::ClientGone
+        ) && !self.handle.cancelled.load(Ordering::SeqCst)
             && !*self.shutdown.borrow()
             && self.agy_exchange.as_ref().is_some_and(|e| !e.replaying)
     }
@@ -356,7 +363,14 @@ impl Actor {
         let r = &mut inner.agy.recovery;
         r.active.remove(&self.handle.run_id);
         let replay_fits = !self.handle.agy_replay_too_long.load(Ordering::SeqCst);
-        r.saved.push_back(Lost { exchange, total, owned, dir, replay_fits, expires: Instant::now() + self.limits.agy_idle_timeout });
+        r.saved.push_back(Lost {
+            exchange,
+            total,
+            owned,
+            dir,
+            replay_fits,
+            expires: Instant::now() + self.limits.agy_idle_timeout,
+        });
         r.trim(most);
         drop(inner);
         self.state.registry.changed.notify_waiters();

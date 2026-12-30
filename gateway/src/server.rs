@@ -1216,8 +1216,15 @@ async fn answer(
                 let codex_kept = checked.unwrap_or_else(reserve_codex).map_err(|e| start_refusal(state, &chat, e))?;
                 let agy_recovery = if backend == run::Backend::Agy && room_coming.is_none() {
                     run::agy_session::recovery::reserve(
-                        state, &chat, &limits, key.as_ref(), scope, fingerprint, !agy_replay_too_long,
-                    ).await?
+                        state,
+                        &chat,
+                        &limits,
+                        key.as_ref(),
+                        scope,
+                        fingerprint,
+                        !agy_replay_too_long,
+                    )
+                    .await?
                 } else {
                     None
                 };

@@ -116,10 +116,7 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch
-            | Refusal::ToolScope
-            | Refusal::ReplayScope
-            | Refusal::ToolResponseUnavailable => 409,
+            Refusal::Mismatch | Refusal::ToolScope | Refusal::ReplayScope | Refusal::ToolResponseUnavailable => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,

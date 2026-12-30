@@ -3099,7 +3099,9 @@ impl Actor {
                     } else {
                         End::CliFailed
                     };
-                    self.emit(Event::Error(error)).await;
+                    if !self.emit(Event::Error(error)).await && backend == Backend::Agy {
+                        return Some(End::ClientGone);
+                    }
                     return Some(end);
                 }
                 self.no_answer = None;
@@ -3308,7 +3310,8 @@ impl Actor {
     /// The model asked for tools: hand them to the client and wait for its follow-up.
     async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
         let mut repeats = Vec::new();
-        let calls: Vec<ToolUse> = calls.into_iter()
+        let calls: Vec<ToolUse> = calls
+            .into_iter()
             .filter(|c| self.tool_names.contains_key(&c.name))
             .filter_map(|call| {
                 if self.agy_exchange.as_mut().is_some_and(|e| e.take_repeat(&call)) {
