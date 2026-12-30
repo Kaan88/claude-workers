@@ -852,7 +852,10 @@ role labels and fences; a matching resume sends only the new message. The
 system prompt is separate. The byte limit is independent of token context.
 Each stream-JSON user message starts another model turn, so the gateway refuses
 oversized input with “prompt is too long” (OpenAI `context_length_exceeded`).
-Compact the conversation before retrying.
+If a follow-up has no matching waiting process, or AGY reports a saved
+conversation missing, the refusal explains that the full history is too long
+to start again. Compact the conversation before retrying. The log identifies
+why a waiting Antigravity process ended without logging conversation text.
 
 During a tool exchange the process stays open, even without a session header.
 If the client replaces earlier messages with a summary, the gateway ends the

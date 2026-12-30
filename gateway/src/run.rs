@@ -434,7 +434,7 @@ pub struct Failure {
 pub fn failure(message: &str) -> Failure {
     let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
     match message {
-        PROMPT_TOO_LONG | agy::INPUT_TOO_LONG => {
+        PROMPT_TOO_LONG | agy::INPUT_TOO_LONG | agy::REPLAY_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
@@ -3652,6 +3652,9 @@ impl Actor {
         }
         self.state.stats.run_ended(end.describe());
         let meta = &self.handle.meta;
+        if self.agy.is_some() && self.parked_until.is_some() && self.pending_done.is_none() {
+            log::line(format_args!("Antigravity stopped while waiting for tool results: {}", end.describe()));
+        }
         log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
         // One-off runs return slot and place here, long after their answer: a request that finds
         // no room meanwhile waits for them. Saved threads released it before publishing Done.

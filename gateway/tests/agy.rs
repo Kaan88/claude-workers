@@ -1424,6 +1424,27 @@ fn agy_checks_utf8_bytes_after_flattening_before_starting_the_cli() {
 }
 
 #[test]
+fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
+    let g = agy_gateway(with_lookup(), &[]);
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(None, &first).json());
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    assert_eq!(admin.call(json!({"cmd":"evict"})).unwrap()["evicted"], 1);
+    g.assert_no_cli_left();
+
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+    assert!(reply.body.contains("no matching Antigravity process") && reply.body.contains("cannot start again"));
+    assert!(g.log().contains("Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"));
+    assert!(g
+        .log()
+        .contains("Antigravity replay refused: no matching run for tool results and history exceeds the input limit"));
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
 fn large_history_can_resume_but_never_replays_a_truncated_fallback() {
     let g = Gateway::start(
         script(json!([
@@ -1450,6 +1471,10 @@ fn large_history_can_resume_but_never_replays_a_truncated_fallback() {
         } else {
             assert_eq!(resp.status, 400, "{id}");
             assert_eq!(resp.json()["error"]["code"], "context_length_exceeded");
+            if id == "missing" {
+                assert!(resp.body.contains("saved conversation") && resp.body.contains("cannot start again"));
+                assert!(g.log().contains("Antigravity restart: saved conversation not found before accepting input"));
+            }
         }
     }
     let records = g.records();

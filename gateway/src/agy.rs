@@ -230,6 +230,9 @@ pub const MAX_INPUT_BYTES: usize = 191_985;
 pub const INPUT_TOO_LONG: &str =
     "prompt is too long: Antigravity accepts at most 191985 UTF-8 bytes per user message; compact the conversation and try again";
 
+pub(crate) const REPLAY_TOO_LONG: &str =
+    "prompt is too long: no matching Antigravity process or saved conversation can continue, and the history exceeds 191985 UTF-8 bytes; it cannot start again. Compact the conversation and try again";
+
 /// Check the decoded text, including history fences, before JSON escaping.
 pub fn user_message_line(text: &str) -> Option<String> {
     (text.len() <= MAX_INPUT_BYTES).then(|| format!("{}\n", json!({"event": "user", "message": {"content": text}})))

@@ -1195,7 +1195,16 @@ async fn answer(
                 if let Some(replay) = retry(room_coming.is_some())? {
                     break 'attach Some(replay);
                 }
-                let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
+                let agy_kept = kept.map_err(|_| {
+                    if openai::tool_followup_boundary(&chat.messages).is_some() {
+                        log::line(format_args!(
+                            "Antigravity replay refused: no matching run for tool results and history exceeds the input limit"
+                        ));
+                        Refusal::AgyReplayTooLong
+                    } else {
+                        Refusal::AgyInputTooLong
+                    }
+                })?;
                 let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                     if state.is_draining() || *state.shutdown.borrow() {
                         return Err(Refusal::Draining);
