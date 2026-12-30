@@ -789,10 +789,13 @@ Antigravity models, which take no account.
 
 ### Keeping a Codex thread between turns
 
-Send `model-gateway-session` on authenticated Codex text requests, including
-tool replies. Use a random ID per conversation and resend the complete history.
-**This opts into temporary storage of the transcript on the gateway machine.**
-The gateway retains a private Codex home and work directory between turns.
+Send `model-gateway-session` on authenticated Codex Chat Completions or Messages
+requests, including tool replies. Use a random ID per conversation and resend
+the complete history.
+**This opts into temporary storage of the transcript and input pictures on the gateway machine.**
+The gateway retains a private Codex home, work directory and the files of any
+pictures sent with the starting prompt. Picture sizes and counts are still
+subject to the request limits.
 It discards them on expiry (`--codex-session-idle-timeout`, default 1800 seconds,
 cleanup every two seconds), eviction or graceful shutdown. Crash leftovers
 are covered by the run-directory sweep. Stored threads count toward named-key
@@ -804,10 +807,14 @@ settings and history followed by one new user message, `codex exec resume`
 (with tools `thread/resume` of `codex app-server`) gets only that message. Each process gets the locked catalog and a
 new tool endpoint and secret when tools are enabled. Reported usage excludes
 prior turns, including with `model-gateway-usage: response`.
-Changed history, missing or compacted state, image inputs, assistant prefills
-and unavailable private storage use a fresh turn. Without the header, the
-gateway retains no Codex thread between requests. A thread that the next request
-does not use is given up once that request's own process has started.
+Pictures in earlier user messages and tool results are part of that match:
+changed, added or removed pictures force a fresh turn. A new user message
+containing pictures also starts fresh, so the gateway needs only one private
+directory of input files per kept thread. Changed history, missing or compacted
+state, assistant prefills and unavailable private storage use a fresh turn.
+Without the header, the gateway retains no Codex thread between requests.
+A thread that the next request does not use is given up once that request's
+own process has started.
 
 During a tool exchange, matching results continue the same process. With a
 session ID, replacing earlier messages with a summary or changing the model
@@ -1783,6 +1790,16 @@ the client note. What differs:
   Recognized terminal context and login-limit failures return 400 `context_length_exceeded`
   and 429 `rate_limit_exceeded` respectively, with `x-should-retry: false` for whole
   responses. An already open stream carries the error in-band. Transient notices are ignored.
+- **Input text limit**: Codex 0.179.0 accepts at most 1,048,576 Unicode scalar
+  values (characters, not bytes) in one turn's input text. For both `codex exec`
+  and `codex app-server`, the gateway checks what it will send before launching
+  Codex: the flattened prompt for a fresh thread, or just the new message for
+  a matching kept thread. It checks words sent with `turn/steer` before
+  forwarding them as well. Separate system instructions and picture bytes are
+  not counted; text markers inserted in the prompt are. Over-limit input
+  returns 400 (`context_length_exceeded` on OpenAI routes) and asks the client
+  to compact the conversation. An equivalent refusal from Codex is reported
+  the same way, or in-band once streaming has begun.
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`,
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic

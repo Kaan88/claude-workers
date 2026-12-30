@@ -424,19 +424,35 @@ fn codex_long_history_is_refused_before_any_cli_on_every_route() {
             ("/v1/messages", json!({"messages":history,"max_tokens":64})),
             ("/v1/responses", json!({"input":history})),
             ("/v1/completions", json!({"prompt":format!("{long}!") })),
+            (
+                "/v1/complete",
+                json!({
+                    "prompt":format!("\n\nHuman: {long}\n\nAssistant: ok\n\nHuman: Say hello\n\nAssistant:"),
+                    "max_tokens_to_sample":64
+                }),
+            ),
         ] {
             let mut body = for_codex(body);
             body["stream"] = json!(stream);
             let reply = g.request("POST", path, None, Some(&body.to_string()));
             assert_eq!(reply.status, 400, "{path}, stream={stream}: {}", reply.body);
             let error = &reply.json()["error"];
-            if path == "/v1/messages" {
+            if matches!(path, "/v1/messages" | "/v1/complete") {
                 assert_eq!(error["type"], "invalid_request_error");
             } else {
                 assert_eq!(error["code"], "context_length_exceeded");
             }
             assert!(reply.body.contains("1048576") && reply.body.contains("compact"), "{}", reply.body);
         }
+    }
+    // The Images API has no streaming variant, but also sends prompt text to Codex.
+    for (path, body) in [
+        (IMAGES, json!({"prompt":format!("{long}!") })),
+        ("/v1/images/edits", json!({"prompt":long,"images":[{"image_url":format!("data:image/png;base64,{PNG}")}]})),
+    ] {
+        let reply = g.request("POST", path, None, Some(&body.to_string()));
+        assert_eq!(reply.status, 400, "{path}: {}", reply.body);
+        assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
     }
     assert_eq!(catalogs(), original, "no Codex process, not even catalog discovery");
     assert!(g.records().is_empty());
