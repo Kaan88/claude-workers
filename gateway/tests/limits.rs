@@ -39,7 +39,7 @@ fn ctl(args: &[&str], state: &Path, input: &str) -> (bool, String, String) {
 fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     let files = unique_dir();
     let (conf, state) = (files.join("gateway.conf"), files.join("state"));
-    std::fs::write(&conf, "# the owner's own\nmax-runs = 4\nmodel = extra-1\n").unwrap();
+    std::fs::write(&conf, "# the owner's own\nmax-runs = 4\nmodel = extra-1\nmax-body = 16777216\n").unwrap();
     let args = ["--config", conf.to_str().unwrap(), "--state-dir", state.to_str().unwrap(), "--run-timeout", "600"];
     let gateway = support::Gateway::start(script(), &args, None);
     let g = Gateway::local(state.clone(), None);
@@ -56,11 +56,15 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     g.set_limit_planned("session-idle-timeout", "900", true, ask.plan.as_deref()).unwrap();
     let status = g.status().gateway.unwrap();
     assert_eq!(status.limits["session-idle-timeout"], 900);
-    assert_eq!(status.limits["followup-timeout"], 1800);
+    assert_eq!(status.limits["followup-timeout"], 3600);
     let runs = get("max-runs");
     assert!(runs.live && !runs.on_command_line && runs.value == "4" && runs.unit == "runs", "{runs:?}");
     assert!(get("run-timeout").on_command_line);
-    assert!(!get("max-body").live, "max-body changes only at a restart");
+    let body = get("max-body");
+    assert!(body.live && body.value == "16777216", "an explicit saved max-body wins over the default");
+    let ask = g.set_limit_planned("max-body", "33554432", true, None).unwrap_err();
+    g.set_limit_planned("max-body", "33554432", true, ask.plan.as_deref()).unwrap();
+    assert_eq!(g.status().gateway.unwrap().limits["max-body"], 32 << 20);
     assert_eq!(get("thinking").options, ["request", "always"]);
     assert_eq!(get("claude-mode").options, ["json", "cli"]);
     assert_eq!(get("claude-mode").value, "json");
@@ -97,8 +101,8 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
         "{:?}",
         asked.warnings
     );
-    // Not live, out of bounds, not a limit, unchanged: refused before anything is asked.
-    for (name, value) in [("max-body", "10"), ("max-runs", "0"), ("port", "1"), ("max-runs", "6")] {
+    // Out of bounds, not a limit, unchanged: refused before anything is asked.
+    for (name, value) in [("max-body", "0"), ("max-runs", "0"), ("port", "1"), ("max-runs", "6")] {
         let e = g.set_limit_planned(name, value, false, None).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{name} {value}: {}", e.message);
     }
@@ -121,6 +125,7 @@ fn a_live_limit_is_changed_asked_first_and_saved_to_last_a_restart() {
     assert_eq!(running.slots.max, 6);
     assert_eq!(running.limits["heartbeat"], 20);
     assert_eq!(running.limits["claude-mode"], "cli");
+    assert_eq!(running.limits["max-body"], 32 << 20);
     let _ = std::fs::remove_dir_all(files);
 }
 

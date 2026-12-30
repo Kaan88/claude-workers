@@ -269,7 +269,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     // Live limits change through the channel and are checked as on the command line.
     let client = model_gateway::admin::Client::new(&state).unwrap();
     assert!(client.call(json!({"cmd": "set", "name": "max-runs", "value": "3"})).is_ok());
-    assert!(client.call(json!({"cmd": "set", "name": "max-body", "value": "3"})).is_err());
+    assert!(client.call(json!({"cmd": "set", "name": "max-body", "value": "0"})).is_err());
     assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["slots"]["max"], 3);
     assert!(client.call(json!({"cmd": "drain", "on": true})).is_ok());
     assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");

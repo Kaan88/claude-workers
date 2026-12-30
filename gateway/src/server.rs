@@ -2341,9 +2341,10 @@ mod tests {
         assert_eq!(body_time(0), Duration::from_secs(30));
         assert_eq!(body_time(1 << 20), Duration::from_secs(30 + 32));
         assert_eq!(body_time(24 << 20), Duration::from_secs(30 + 768));
+        assert_eq!(body_time(64 << 20), Duration::from_secs(30 + 2048));
         // A named key: a body for each run it may have and one more, and never every body.
         let limits = crate::config::Limits::default();
-        let per_body = (24 << 20) / 1024;
+        let per_body = limits.max_body.div_ceil(1024);
         let mut key = Identity { id: Some("abc".into()), ..Identity::anonymous("phone") };
         assert_eq!(key_share_kib(&key, &limits), 5 * per_body, "half of 8 runs, and one more");
         key.max_runs = Some(1);
