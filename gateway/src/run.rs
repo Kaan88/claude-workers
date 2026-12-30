@@ -579,6 +579,9 @@ fn visible_limit(max_tokens: Option<u32>, limits: &Limits) -> Option<usize> {
     max_tokens.filter(|n| *n < limits.ignore_max_tokens_from).map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN))
 }
 
+/// Give a long AGY tool exchange time to get its results before reclaiming its slot.
+const LONG_AGY_GRACE: Duration = Duration::from_secs(5 * 60);
+
 /// A turn waiting for the client's results.
 struct Parked {
     calls: Vec<CallMap>,
@@ -611,6 +614,8 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
+    /// An AGY replay of the last accepted request exceeds one CLI input message.
+    agy_replay_too_long: AtomicBool,
     retries: Mutex<replay::Retries>,
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
@@ -886,6 +891,7 @@ impl Registered {
     fn settle(&mut self) {
         let Some(slot) = self.slot.take() else { return };
         self.unlist();
+        self.state.registry.inner().agy.recovery.forget(&self.handle.run_id);
         self.state.registry.release(&self.handle.run_id, slot);
     }
 }
@@ -1258,7 +1264,13 @@ impl Registry {
             .collect();
         parked.sort_by_key(|(pending, since, _)| (*pending, *since));
         parked.into_iter().find_map(|(pending, since, handle)| {
-            let same = |p: &Parked| p.since == since && pending != p.calls.is_empty();
+            let same = |p: &Parked| {
+                p.since == since
+                    && pending != p.calls.is_empty()
+                    && !(pending
+                        && handle.agy_replay_too_long.load(Ordering::SeqCst)
+                        && p.since.elapsed() < LONG_AGY_GRACE)
+            };
             self.end_waiting_if(&handle, Some(place), same, &mut needed)
         })
     }
@@ -1642,6 +1654,7 @@ pub(crate) struct StartOptions {
     pub image: Option<Arc<image_work::Lease>>,
     pub agy_kept: Option<agy_session::Reserved>,
     pub codex_kept: Option<conversation::Reserved>,
+    pub agy_recovery: Option<(agy_session::recovery::Claim, Option<replay::Receipt>)>,
     /// The operator's own test.
     pub operator: bool,
     /// In place of a CLI's process.
@@ -1767,10 +1780,10 @@ async fn slot_for(
 
 /// Starts a run for `req`, attached to `sink`.
 ///
-/// A request that ends with tool results also comes here when no live run waits for them (the
-/// gateway restarted, or the run timed out and was killed): a CLI process cannot be rebuilt from
-/// the outside, so the whole conversation, earlier tool calls and results included, is flattened
-/// into the new run's prompt as fenced data and the model carries on from there.
+/// A request that ends with tool results also comes here when no live run waits for them.
+/// Antigravity can go on in a verified conversation from an interrupted tool exchange. Otherwise
+/// the whole conversation, earlier tool calls and results included, is flattened into the new
+/// run's prompt as fenced data and the model carries on from there.
 ///
 /// `key_cap`: the most runs the named key of `meta` may have at once, as the request came (see
 /// [`State::key_runs`]). At that number the key's own longest-waiting run is ended to make room
@@ -1809,7 +1822,16 @@ async fn launch(
     #[cfg(test)]
     let script = options.script;
     let StartOptions {
-        room_coming, image, response_usage, account, session, claude_mode, mut agy_kept, operator, ..
+        room_coming,
+        image,
+        response_usage,
+        account,
+        session,
+        claude_mode,
+        mut agy_kept,
+        mut agy_recovery,
+        operator,
+        ..
     } = options;
     let admission = Admission {
         state,
@@ -1855,7 +1877,11 @@ async fn launch(
     let mut resumes = backend == Backend::Codex && thread.as_ref().is_some_and(|t| t.matches(req, &limits));
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
-    let (mut system, prompt) = req.prompt(&history_nonce()?);
+    let nonce = match agy_recovery.as_ref().and_then(|(claim, _)| claim.nonce()) {
+        Some(nonce) => nonce.to_owned(),
+        None => history_nonce()?,
+    };
+    let (mut system, prompt) = req.prompt(&nonce);
     let mut notes = req.notes();
     // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
     if limits.client_note && !req.tools.is_empty() {
@@ -1865,7 +1891,7 @@ async fn launch(
     // the gateway refuses them until then (see `Actor::on_model_call`).
     let tools: Vec<ToolDef> =
         if backend == Backend::Agy { req.all_tools().cloned().collect() } else { req.tools.clone() };
-    let long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
+    let mut long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
         .then(|| agy::LongResults::new(&tools, limits.max_body));
     if let Some(long) = &long_results {
         long.add_pictures(prompt.image_list());
@@ -1898,7 +1924,9 @@ async fn launch(
     };
     let mut codex_work = None;
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
+    let mut agy_replay_too_long = false;
     let mut agy_id = None;
+    let mut agy_recovered = false;
     let mut agy_retry = None;
     let mut agy_args = Vec::new();
     let mut codex_reader = (backend == Backend::Codex).then(codex::Translator::default);
@@ -2050,7 +2078,25 @@ async fn launch(
             // Check the new message before taking ownership of a saved conversation.
             let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
             let mut input = agy::user_message_line(&prompt.marked_text(viewer));
-            if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
+            agy_replay_too_long = input.is_none();
+            let recovery = agy_recovery.as_mut().filter(|_| private);
+            let usable = match recovery {
+                Some((claim, _)) => claim.usable().await.and_then(|(id, total)| {
+                    let (line, long) = claim.take_input(&prompt)?;
+                    Some((id, total, line, long))
+                }),
+                None => None,
+            };
+            if let Some((id, total, line, long)) = usable {
+                long_results = Some(long);
+                command.arg("--conversation").arg(&id);
+                agy_reader = Some(agy::Translator::resumed(total));
+                let history = conversation::Conversation::new(session, req, &limits, backend);
+                agy_retry = Some(agy_session::Retry { args, input, history });
+                agy_id = Some(id);
+                agy_recovered = true;
+                input = Some(line);
+            } else if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
                 let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
                     .ok_or(StartError::AgyInputTooLong)?;
                 // One reserved earlier is looked at again: making room can take a while.
@@ -2067,7 +2113,7 @@ async fn launch(
                         long.restore(&req.messages);
                     }
                     agy_reader = Some(agy::Translator::resumed(total));
-                    agy_retry = Some(agy_session::Retry { args, input });
+                    agy_retry = Some(agy_session::Retry { args, input, history: None });
                     agy_id = Some(id);
                     input = Some(next);
                 }
@@ -2158,9 +2204,14 @@ async fn launch(
         (None, None)
     };
     let (follow_tx, follow_rx) = mpsc::channel(1);
+    let history = agy_recovery
+        .as_ref()
+        .filter(|_| agy_recovered)
+        .and_then(|(claim, _)| claim.conversation(req))
+        .or_else(|| conversation::Conversation::new(session, req, &limits, backend));
     let handle = Arc::new(RunHandle {
         effort_used: crate::effort::used(req).to_owned(),
-        conversation: Mutex::new(conversation::Conversation::new(session, req, &limits, backend)),
+        conversation: Mutex::new(history),
         account: account.map(|a| a.name),
         run_id,
         pass: Pass::first(secret),
@@ -2173,6 +2224,7 @@ async fn launch(
         mcp_body_limit: limits.max_body + 64 * 1024,
         follow_tx,
         parked: Mutex::new(None),
+        agy_replay_too_long: AtomicBool::new(agy_replay_too_long),
         retries: Mutex::default(),
         // Claude: once the CLI says which model it runs.
         takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
@@ -2257,6 +2309,19 @@ async fn launch(
         }
     };
     // The process is there: what was kept for the session's next turn is used, or out of date.
+    let mut agy_exchange = None;
+    let mut agy_previous = None;
+    if let Some((claim, receipt)) = agy_recovery.filter(|_| agy_recovered) {
+        let fingerprint = receipt.as_ref().map(|r| r.fingerprint);
+        if let Some(receipt) = receipt {
+            handle.retries().start(receipt);
+        }
+        if let Some((exchange, owned)) = claim.spent(&handle.run_id, fingerprint) {
+            agy_exchange = Some(exchange);
+            agy_previous = Some(owned);
+            log::line(format_args!("Antigravity recovery: resumed the interrupted tool exchange"));
+        }
+    }
     seat.started();
     if let Some(kept) = agy_kept {
         kept.spent();
@@ -2315,6 +2380,9 @@ async fn launch(
         agy_id,
         agy_scope,
         agy_retry,
+        agy_exchange,
+        agy_previous,
+        agy_recoverable: backend == Backend::Agy && private,
         private_codex_home,
         codex_usage: saved.as_ref().map(|s| codex_rollout::Progress::resumed(s.offset, s.total)).unwrap_or_default(),
         codex_scope,
@@ -2357,6 +2425,7 @@ fn configure_process(command: &mut tokio::process::Command, work: &std::path::Pa
 enum End {
     Finished,
     CliFailed,
+    AgyThrottled,
     CliGone,
     ClientGone,
     FollowUpTimeout,
@@ -2380,7 +2449,7 @@ impl End {
     fn describe(self) -> &'static str {
         match self {
             End::Finished => "finished",
-            End::CliFailed => "the CLI reported an error",
+            End::CliFailed | End::AgyThrottled => "the CLI reported an error",
             End::CliGone => "the CLI exited without an answer",
             End::ClientGone => "the client went away",
             End::FollowUpTimeout => "no tool results in time",
@@ -2577,6 +2646,9 @@ struct Actor {
     agy_id: Option<String>,
     agy_scope: Option<[u8; 32]>,
     agy_retry: Option<agy_session::Retry>,
+    agy_exchange: Option<agy_session::recovery::Exchange>,
+    agy_previous: Option<agy_session::Owned>,
+    agy_recoverable: bool,
     private_codex_home: Option<std::path::PathBuf>,
     codex_usage: codex_rollout::Progress,
     response_usage: bool,
@@ -3020,8 +3092,17 @@ impl Actor {
                         None if text.as_deref().is_some_and(stream::too_long) => PROMPT_TOO_LONG.into(),
                         _ => backend.error().into(),
                     };
-                    self.emit(Event::Error(error)).await;
-                    return Some(End::CliFailed);
+                    let end = if backend == Backend::Agy
+                        && matches!(why, Some(stream::Refused::UsageLimit(_) | stream::Refused::Capacity))
+                    {
+                        End::AgyThrottled
+                    } else {
+                        End::CliFailed
+                    };
+                    if !self.emit(Event::Error(error)).await && backend == Backend::Agy {
+                        return Some(End::ClientGone);
+                    }
+                    return Some(end);
                 }
                 self.no_answer = None;
                 if let Some(agy) = &self.agy {
@@ -3228,8 +3309,21 @@ impl Actor {
 
     /// The model asked for tools: hand them to the client and wait for its follow-up.
     async fn park(&mut self, calls: Vec<ToolUse>) -> Option<End> {
-        let calls: Vec<ToolUse> = calls.into_iter().filter(|c| self.tool_names.contains_key(&c.name)).collect();
+        let mut repeats = Vec::new();
+        let calls: Vec<ToolUse> = calls
+            .into_iter()
+            .filter(|c| self.tool_names.contains_key(&c.name))
+            .filter_map(|call| {
+                if self.agy_exchange.as_mut().is_some_and(|e| e.take_repeat(&call)) {
+                    repeats.push((call.id, ToolReply::error(agy_session::recovery::REPEATED_CALL)));
+                    None
+                } else {
+                    Some(call)
+                }
+            })
+            .collect();
         if calls.is_empty() {
+            self.answer_calls(repeats);
             return None;
         }
         if let Some(end) = self.out_of_reads().await {
@@ -3267,6 +3361,7 @@ impl Actor {
             self.asked = calls.iter().map(told).collect();
         }
         self.waiting.clear();
+        self.answer_calls(repeats);
         let mut calls = calls;
         if self.one_call {
             // Only the first goes to the client; the model is told the others wait.
@@ -3307,12 +3402,24 @@ impl Actor {
             self.take_usage()
         };
         self.turn_chars = 0;
+        // Keep the digests from before accepting any results, including if the next
+        // answer fails and the client retries the results it already sent.
+        let exchange = self.agy_recoverable.then(|| agy_session::recovery::Exchange::new(self, &map, &out)).flatten();
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         self.waits_with = Some(map);
         let delivered = self.deliver(Event::ToolCalls(out, self.payer.tokens(usage))).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
+        }
+        // If delivery failed, keep the preceding round: that's what the client can retry.
+        if self.agy_recoverable {
+            if let Some(exchange) = &exchange {
+                exchange.publish(self);
+            } else {
+                self.state.registry.inner().agy.recovery.forget(&self.handle.run_id);
+            }
+            self.agy_exchange = exchange;
         }
         self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
         None
@@ -3430,6 +3537,9 @@ impl Actor {
     }
 
     fn on_follow(&mut self, follow: FollowUp) {
+        if let Some(exchange) = self.agy_exchange.as_mut() {
+            exchange.accept(self.handle.retries().active_fingerprint());
+        }
         self.parked_until = None;
         self.sink = Some(follow.sink);
         self.sent = follow.sent;
@@ -3614,9 +3724,12 @@ impl Actor {
         // What the run used and no response carried (the client had gone, the run was ended).
         let unheard = self.take_usage();
         self.payer.count(&unheard);
-        // Held MCP calls get an error answer as their senders drop.
-        self.held.clear();
+        // Do not wake an interrupted AGY tool call before ending its process.
+        if self.agy.is_none() {
+            self.held.clear();
+        }
         let mut clean_exit = false;
+        let mut process_gone = false;
         match &mut self.process {
             Process::Terminal(session) => session.stop().await,
             #[cfg(test)]
@@ -3656,12 +3769,15 @@ impl Actor {
                     }
                 }
                 let _ = child.start_kill();
-                clean_exit =
-                    matches!(timeout(Duration::from_secs(10), child.wait()).await,Ok(Ok(status)) if status.success());
+                if let Ok(Ok(status)) = timeout(Duration::from_secs(10), child.wait()).await {
+                    process_gone = true;
+                    clean_exit = status.success();
+                }
             }
         }
-        if self.agy.is_some() {
-            self.finish_agy(clean_exit && self.pending_done.is_some()).await;
+        self.held.clear();
+        if self.agy.is_some() && process_gone {
+            self.finish_agy(clean_exit && self.pending_done.is_some(), end, &unheard).await;
         }
         if let Some(usage) = self.pending_done.take() {
             let saved = if clean_exit { self.save_thread().await } else { None };
@@ -3907,6 +4023,7 @@ mod tests {
             mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            agy_replay_too_long: AtomicBool::new(false),
             retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
@@ -4312,6 +4429,7 @@ mod tests {
             mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            agy_replay_too_long: AtomicBool::new(false),
             retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
@@ -4353,6 +4471,7 @@ mod tests {
                 mcp_body_limit: Limits::default().max_body + 64 * 1024,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
+                agy_replay_too_long: AtomicBool::new(false),
                 retries: Mutex::default(),
                 takes_words: AtomicBool::new(true),
                 abort: Notify::new(),

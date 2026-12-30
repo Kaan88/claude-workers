@@ -53,7 +53,12 @@ fn clean(dir: &Path, args: &[String]) -> ExitCode {
     }
     match flag.as_str() {
         "--dry-run" => println!("Matched 1 conversation(s) to delete (1 KB on disk):\n ID SIZE\n  {id} 1 KB"),
-        "--yes" => std::fs::remove_file(db).unwrap(),
+        "--yes" => {
+            std::fs::remove_file(db).unwrap();
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(dir.join(format!("{id}.db{suffix}")));
+            }
+        }
         _ => return ExitCode::from(2),
     }
     ExitCode::SUCCESS
@@ -182,11 +187,22 @@ fn main() -> ExitCode {
             "system":system});
         std::fs::write(&db, value.to_string()).unwrap();
     };
-    checkpoint(steps_so_far, &usage, &kept);
+    let early_exit = scenario["resume_exit_once"].as_str().filter(|_| {
+        resume.is_some()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(fixtures.join(format!("early-{conv_id}")))
+                .is_ok()
+    });
+    if early_exit.is_none() {
+        checkpoint(steps_so_far, &usage, &kept);
+    }
     let wal = db_dir.join(format!("{conv_id}.db-wal"));
     let shm = db_dir.join(format!("{conv_id}.db-shm"));
-    std::fs::write(&wal, "").unwrap();
-    std::fs::write(&shm, "").unwrap();
+    std::fs::write(&wal, if early_exit.is_some() { "changed before user_input" } else { "fake uncheckpointed pages" })
+        .unwrap();
+    std::fs::write(&shm, "fake shared-memory index").unwrap();
     // The usage of the steps this process has made.
     let mut spent = usage.clone();
     let mcp = mcp_config.as_ref().and_then(|cfg| {
@@ -238,6 +254,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if early_exit == Some("before_init") {
+        return ExitCode::from(1);
+    }
     line(json!({
         "event": "init",
         "conversation_id": conv_id,
@@ -248,6 +267,9 @@ fn main() -> ExitCode {
             "permission_mode": record["settings"]["toolPermission"].as_str().unwrap_or("request-review"),
         }
     }));
+    if early_exit == Some("after_init") {
+        return ExitCode::from(1);
+    }
     line(json!({
         "event": "step_update",
         "step_update": {"conversation_id": conv_id, "step_index": steps_so_far, "state": "DONE", "step_type": "user_input"}
@@ -427,6 +449,23 @@ fn main() -> ExitCode {
                 let name = &made[n].0;
                 let failed = replies[n].1["result"]["isError"] == true;
                 last_results.push((if failed { format!("{name}!") } else { name.clone() }, text));
+            }
+        } else if let Some(ms) = step["delay_ms"].as_u64() {
+            std::thread::sleep(Duration::from_millis(ms));
+        } else if step["read_input"] == true {
+            let Some((url, auth)) = &mcp else { return ExitCode::from(5) };
+            if let Some(parts) = prompt.lines().find_map(asks_for_parts) {
+                line(silent_step(&conv_id, &mut step_index));
+                let (_, text) = read_part(
+                    (url, auth, allowed(parts["tool"].as_str().unwrap_or_default())),
+                    &conv_id,
+                    &mut next_id,
+                    &mut step_index,
+                    (&parts, 2),
+                    &mut line,
+                );
+                push(&mut record["parts"], json!({"tool":parts["tool"],"text":text}));
+                save(&fixtures, &record);
             }
         } else if let Some(reads) = step["read"].as_array() {
             let Some((url, auth)) = &mcp else { return ExitCode::from(5) };

@@ -109,6 +109,10 @@ pub(super) struct Retries {
 }
 
 impl Retries {
+    pub(super) fn active_fingerprint(&self) -> Option<[u8; 32]> {
+        self.active.as_ref().map(|r| r.receipt.fingerprint)
+    }
+
     pub(super) fn start(&mut self, receipt: Receipt) {
         if self.consumed.insert(receipt.fingerprint, receipt.scope).is_none() {
             self.order.push_back(receipt.fingerprint);

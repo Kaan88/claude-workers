@@ -838,10 +838,10 @@ private access. The model, effort, system prompt, tools, `tool_choice`, `respons
 and complete earlier exchange must match: AGY keeps the system prompt a conversation was begun
 with. `max_tokens`, stop sequences and `parallel_tool_calls` may change with every request. The gateway ignores trailing whitespace
 in assistant text when comparing AGY history, including text before tool calls.
-User, system and tool-result text must match exactly. Edits, retries, missing or expired
-state, or a request without the header start from the supplied messages. If
-AGY reports the conversation missing before accepting any input, the gateway
-retries once with the full history. A conversation that the session's next request
+User, system and tool-result text must match exactly. For a new user turn, edits,
+missing or expired state, or a request without the header start from the supplied messages.
+If AGY reports the conversation missing before accepting any input, the gateway
+retries once with the full history if it fits. A conversation that the session's next request
 does not use is given up once that request's process has started. Each such process gets a new workspace, the
 same tool restrictions and fresh MCP credentials when tools are offered.
 
@@ -852,12 +852,41 @@ role labels and fences; a matching resume sends only the new message. The
 system prompt is separate. The byte limit is independent of token context.
 Each stream-JSON user message starts another model turn, so the gateway refuses
 oversized input with “prompt is too long” (OpenAI `context_length_exceeded`).
-If a follow-up has no matching waiting process, or AGY reports a saved
-conversation missing, the refusal explains that the full history is too long
-to start again. Compact the conversation before retrying. The log identifies
-why a waiting Antigravity process ended without logging conversation text.
+If neither a waiting process nor recovery can continue a tool follow-up and
+the full history is too long to replay, compact the conversation before retrying.
+The log identifies why a waiting Antigravity process ended or why the new
+request needed a restart, without logging conversation text.
 
 During a tool exchange the process stays open, even without a session header.
+At the key's or gateway's capacity limit, an AGY process whose last request is
+too long to replay is not evicted in its first five minutes of waiting for
+tools. The gateway uses other eligible runs first, or returns 429 with a retry
+hint. This does not change explicit cancellation, eviction by the operator,
+shutdown or timeouts.
+
+After a waiting AGY process is evicted, times out waiting for results, loses its
+client, or exits or fails during a tool exchange, the gateway can recover that
+exchange. A matching follow-up must use the same key, session (or no session),
+route, access scope, call IDs and history. The gateway takes the conversation
+ID from AGY, checks the database, write-ahead log and any rollback journal
+after the old process is gone (not SQLite's shared-memory index), and gives
+the results as data to a new process, followed by any marked mid-turn words
+from the user. Long results remain readable in parts, and pictures are available.
+The first repeat of a call whose result was supplied gets a tool error pointing
+to that result. If the model asks for the call again, it goes to the client.
+Calls with no result, other calls in the same round, and calls after a full
+replay are not blocked by this check.
+
+After two failed recovery attempts without a new tool round, the gateway
+replays the whole request if it fits; otherwise it returns 400
+(`context_length_exceeded`). Capacity and usage limits and client disconnects
+do not spend an attempt. Each recovery needs a new request from the client.
+The gateway keeps up to `--max-runs` records for `--agy-session-idle-timeout`
+and drops records whose last request can be replayed first when space is
+needed. On expiry it cleans the workspace and any unmodified, verified database.
+Records do not survive a gateway restart. If no recovery is available, the
+gateway replays the full request only if it fits.
+
 If the client replaces earlier messages with a summary, the gateway ends the
 waiting process and sends the supplied history and tool results to a fresh one.
 Splitting adjacent text blocks, reordering tool definitions or reformatting
@@ -899,7 +928,8 @@ the next free number).
   part of those from earlier turns. Wrong and repeated reads count. After that it ends with "the model read parts of long tool results too many
   times". These reads do not count against `--max-rounds`.
 - A replay puts the whole history into one message, long results included, so it needs a history
-  within `max_input_bytes`. A session with more can only go on in its kept conversation.
+  within `max_input_bytes`. A longer history can go on in a waiting process,
+  a kept session, or a matching recovery if its new input fits.
 - Antigravity's input takes no images. In a tool result it shows the model only pictures up to
   about 10 KB each (measured with AGY 1.6.4). One picture in a short Messages API tool result goes
   with the result. Other pictures, including those in user messages, have markers the model can
@@ -925,14 +955,14 @@ the next free number).
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
 They use no idle CLI process or run slot. The provider controls cache hits.
-The gateway checks for expired sessions every two seconds and also retires
-one-off runs, superseded sessions and sessions evicted for capacity or on
-graceful shutdown. It asks `agy conversations clean` to remove only a verified
-database from one of its own runs, after checking the full ID in a dry run.
-If the file changes externally, ownership is uncertain, the gateway crashes or a process is
-killed in the middle of a turn that does not go on, the file can remain. A turn that goes on after a
-message of the user's leaves none when it ends normally: the new process tidies up (agy 1.6.3). The gateway never scans the operator's chat history to
-recover sessions after a restart.
+The gateway checks for expired sessions and exchanges every two seconds. It
+also cleans conversations of completed one-off runs, superseded sessions
+and saved conversations on graceful shutdown. It asks `agy conversations clean`
+to remove only a verified database from one of its own runs, after checking the
+full ID in a dry run. If a file changes externally, ownership is uncertain or
+the gateway crashes, a file can remain. A resumed process that exits normally
+tidies up its SQLite sidecars. The gateway never scans the operator's chat
+history to recover sessions after a restart.
 
 With `agy 1.6.1`, completed agent steps carry usage before a tool call.
 Each response reports its share. The last response subtracts previously
@@ -1024,11 +1054,11 @@ same way). A conversation of several turns begins with the gateway's own words a
   Codex model without a session, also to or from Antigravity, is refused (409)
   and the waiting run is ended. A change to or from Antigravity is refused too when the
   follow-up also offers other tools or adds the user's own words.
-  Results whose ids name no waiting run of the request's key (the gateway restarted, the
-  run timed out or was ended to make room, or the ids are those of another key's run) start a
-  fresh run with the whole conversation, earlier tool calls and results included, put into the
-  prompt as fenced data. A run is continued, refused or ended only by its own key: with another
-  key its call ids are ids the gateway does not know, and the run goes on waiting.
+  When the request's key has no matching waiting run, Antigravity can recover a
+  matching interrupted exchange as described above. Otherwise the gateway tries
+  a fresh run with the whole conversation, earlier tool calls and results included,
+  as fenced data. A run is continued, refused or ended only by its own key: with
+  another key its call ids are unknown, and the run goes on waiting.
 - **A follow-up that offers other tools** than the waiting run was started with (another
   name, description or schema, a tool more or fewer, a `tool_choice` that leaves others; for Antigravity see `tool_choice`) does
   not continue that run: a CLI process keeps the tools it began with, and with the services
@@ -1055,8 +1085,9 @@ same way). A conversation of several turns begins with the gateway's own words a
     instruction found there is reported as suspicious and not followed (checked with CLI
     2.1.330 and haiku). While the gateway is draining it starts no fresh run: such a request
     gets its 503 and the waiting run is left as it is, for its results to continue.
-  - When no run waits for the results (it timed out, the gateway restarted), nothing is moved
-    either way: the request starts a fresh run as it was sent.
+  - When no run waits for the results, Antigravity can recover a matching
+    exchange, with the marked words after the results. Otherwise the gateway
+    tries a fresh run from the supplied history.
 - **A message in the middle of a turn.** Claude Switch sends what the user writes while the model
   works after the tool results, in this wrapper, one for each message:
 
@@ -1151,7 +1182,8 @@ same way). A conversation of several turns begins with the gateway's own words a
   such words get "The user's message: " in front. If the turn ends before Claude has taken them, the
   CLI goes on with them by itself, and that is part of the same answer. A CLI that refuses the words, or
   says nothing of them for 10 seconds, gets no results either: the answer fails (502), and sending the
-  request again starts a fresh run that has the words. While a run is at work on them, the same request
+  request again starts a new process that has the words. Antigravity can recover its original
+  conversation as described above. While a run is at work on them, the same request
   gets 429 (`session_busy`), also without a session ID. Once a new tool round is waiting, the
   retry can get its parked answer as described above. Words too long for Antigravity are refused (400)
   and the run goes on waiting. In the history of later requests, and in a fresh run, the words are a message
@@ -1182,9 +1214,12 @@ same way). A conversation of several turns begins with the gateway's own words a
   its process is killed (a whole, non-streamed request is treated the same). A client stops
   between tool calls by not sending the results; such a run waits up to `--followup-timeout`,
   but when all `--max-runs` slots are taken, or a named key has as many runs as it may have, a
-  new request with the same key ends that key's run that has waited longest, and takes its
-  place. For global capacity, completed idle sessions of any key are reclaimed first.
-  A pending tool exchange can only be displaced by a request from its own key.
+  new request with the same key ends that key's longest-waiting eligible run
+  and takes its place. An Antigravity exchange whose last request cannot be
+  replayed is protected for its first five minutes of waiting: if there is no
+  eligible run to displace, the new request gets 429. For global capacity,
+  completed idle sessions of any key are reclaimed first. A pending tool
+  exchange can only be displaced by a request from its own key.
 - **A run that is leaving**: a run leaves from the moment its answer is out or somebody ends it: a
   new request, results that do not fit (409), or the operator with `cancel`, `evict` or the public
   switch. It keeps its slot and its place among its key's runs until its process is gone (normally
@@ -2435,11 +2470,13 @@ model-gateway --keys ~/.config/model-gateway/keys.json --host 192.168.1.3
   key **without** one may have half of the gateway's `--max-runs` (at least 1; 4 at the default
   of 8, and it follows a live change of `max-runs`), so one client cannot take every slot and a
   second one always finds room.
-  - At its limit, a new request ends that key's own run that has waited longest for tool
-    results and takes its place (a client stops a chat by never sending the results, so its next
-    question must not be refused for that). If the client comes back for the ended run after
-    all, its conversation goes on in a fresh run. The place goes from the ended run to the new one
-    directly: a third request at that moment gets 429. The new run may start while the ended one's
+  - At its limit, a new request takes the place of that key's longest-waiting
+    eligible run. An Antigravity run whose last request cannot be replayed is
+    skipped for its first five minutes of waiting; the new request gets 429 if
+    there is no eligible run. If the client comes back for an ended run,
+    Antigravity can recover a matching tool exchange; otherwise the gateway
+    tries a fresh replay. The place goes directly from the ended run to the new
+    one: a third request at that moment gets 429. The new run may start while the ended one's
     process is still ending (see "A run ended for a request"). While runs from before a lowered `max-runs`
     still hold more slots than there are now, the request gets 429 instead and the run stays.
   - A key whose runs are all at work gets 429 (`retry-after: 1`). A run whose answer is out is

@@ -992,7 +992,10 @@ fn results_of(
         }
         return Ok(Follow { results, words, room: None });
     };
-    can_start().map_err(|e| start_refusal(state, chat, e))?;
+    if let Err(error) = can_start() {
+        why.log_refused();
+        return Err(start_refusal(state, chat, error));
+    }
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
         why.log();
@@ -1175,6 +1178,7 @@ async fn answer(
         } else {
             Ok(None)
         };
+        let agy_replay_too_long = !matches!(kept, Ok(None));
         // Do not flatten the whole Codex history on every live tool result. Check
         // it only when replacing a waiting run or starting a fresh one.
         let reserve_codex = || {
@@ -1210,7 +1214,21 @@ async fn answer(
                     break 'attach Some(replay);
                 }
                 let codex_kept = checked.unwrap_or_else(reserve_codex).map_err(|e| start_refusal(state, &chat, e))?;
-                let agy_kept = kept.map_err(|e| {
+                let agy_recovery = if backend == run::Backend::Agy && room_coming.is_none() {
+                    run::agy_session::recovery::reserve(
+                        state,
+                        &chat,
+                        &limits,
+                        key.as_ref(),
+                        scope,
+                        fingerprint,
+                        !agy_replay_too_long,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                let agy_kept = if agy_recovery.is_some() { Ok(None) } else { kept }.map_err(|e| {
                     if e == StartError::AgyReplayTooLong && openai::tool_followup_boundary(&chat.messages).is_some() {
                         log::line(format_args!(
                             "Antigravity replay refused: no matching run for tool results and history exceeds the input limit"
@@ -1256,6 +1274,14 @@ async fn answer(
                         session,
                         agy_kept,
                         codex_kept,
+                        agy_recovery: agy_recovery.map(|claim| {
+                            let receipt = fingerprint.map(|fingerprint| run::replay::Receipt {
+                                fingerprint,
+                                scope,
+                                reply: reply.clone(),
+                            });
+                            (claim, receipt)
+                        }),
                         ..Default::default()
                     };
                     drop(start_run(state, &chat, key, sink.clone(), meta, identity, options).await?);
@@ -1265,7 +1291,7 @@ async fn answer(
             Continuation::Continue(handle, results) => {
                 // A parked process keeps the effort it was launched with.
                 used.clone_from(&handle.effort_used);
-                handle.tool_history(&chat, &limits);
+                handle.tool_history(&chat, &limits, agy_replay_too_long);
                 let words = words.map(|said| {
                     let whole = handle.long_results.as_ref().and_then(|long| {
                         let nonce = random_hex(8).ok()?;
