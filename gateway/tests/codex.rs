@@ -695,9 +695,12 @@ fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
 #[test]
 fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     let mut args = codex_args().to_vec();
-    args.extend(["--max-runs", "1", "--codex-session-idle-timeout", "8"]);
+    args.extend(["--max-runs", "1"]);
     let mut scenarios = plain();
-    scenarios.as_array_mut().unwrap().push(json!({"when":"hold slot","steps":[{"sleep_ms":1500},{"text":"done"}]}));
+    scenarios
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"when":"hold slot","steps":[{"wait_for_release":true},{"text":"done"}]}));
     let g = Gateway::start(script(scenarios), &args, Some(KEY));
     let send = |messages: Value, session: &str| {
         let body = json!({"model":CODEX_MODEL,"messages":messages});
@@ -731,6 +734,7 @@ fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
             &format!("Authorization: Bearer {KEY}\r\n{header}"),
             Some(&body.to_string()),
         );
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
         assert_eq!(busy.status, 429, "{}", busy.body);
         assert!(home.exists());
     });
@@ -757,6 +761,27 @@ fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     assert_eq!(records.iter().filter(|r| args_of(r).contains(&"resume".into())).count(), 1);
     let last = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("edited")).unwrap();
     let home = Path::new(last["codex_home"].as_str().unwrap());
+    assert!(home.exists());
+}
+
+/// An idle session thread's private home goes away after the idle timeout.
+#[test]
+fn an_idle_codex_thread_is_removed_after_its_timeout() {
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-session-idle-timeout", "8"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let body = json!({"model":CODEX_MODEL,"messages":[user("Say hello")]});
+    let resp = request_with(
+        g.addr,
+        "POST",
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: idle-1\r\n"),
+        Some(&body.to_string()),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let record = g.records().pop().unwrap();
+    let home = Path::new(record["codex_home"].as_str().unwrap());
+    assert_ne!(home, g.dir);
     assert!(home.exists());
     wait_for("idle thread removed", || !home.exists());
 }
