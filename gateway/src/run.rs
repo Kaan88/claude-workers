@@ -1508,6 +1508,11 @@ pub enum StartError {
     Internal,
 }
 
+// Preflight and launch need fences of the same length, not the same value.
+fn history_nonce() -> Result<String, StartError> {
+    random_hex(8).map_err(|_| StartError::Internal)
+}
+
 fn codex_fits(text: &str, app_server: bool) -> bool {
     // Exec strips an initial UTF-8 BOM on stdin. JSON-RPC strings have no such handling.
     codex::text_fits(if app_server { text } else { text.strip_prefix('\u{feff}').unwrap_or(text) })
@@ -1524,8 +1529,7 @@ pub(crate) fn reserve_codex(
     meta: &RunMeta,
     cap: Option<usize>,
 ) -> Result<Option<conversation::Reserved>, StartError> {
-    // The history fences use a nonce of the same length in launch.
-    let prompt = req.prompt("0000000000000000").1;
+    let prompt = req.prompt(&history_nonce()?).1;
     let text = if prompt.images() > 0 { codex::prompt(&prompt).0 } else { prompt.text() };
     let app_server = !req.tools.is_empty();
     if codex_fits(&text, app_server) {
@@ -1851,8 +1855,7 @@ async fn launch(
     let mut resumes = backend == Backend::Codex && thread.as_ref().is_some_and(|t| t.matches(req, &limits));
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
-    let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
-    let (mut system, prompt) = req.prompt(&nonce);
+    let (mut system, prompt) = req.prompt(&history_nonce()?);
     let mut notes = req.notes();
     // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
     if limits.client_note && !req.tools.is_empty() {

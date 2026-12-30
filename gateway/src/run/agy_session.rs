@@ -249,8 +249,7 @@ pub(crate) async fn reserve(
 ) -> Result<Option<Reserved>, StartError> {
     let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
     let viewer = agy::viewer_name(req.all_tools());
-    // Any nonce of the length `start` uses.
-    if !over(req.prompt(&"0".repeat(16)).1.marked_text(&viewer)) {
+    if !over(req.prompt(&super::history_nonce()?).1.marked_text(&viewer)) {
         return Ok(None);
     }
     let too_long = StartError::AgyReplayTooLong;
