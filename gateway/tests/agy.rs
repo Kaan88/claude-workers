@@ -1641,22 +1641,51 @@ fn agy_recovery_checks_scope_history_ids_and_consumes_a_record_once() {
 }
 
 #[test]
-fn agy_recovery_stops_after_two_attempts() {
-    let scenarios = recover_scenarios(json!([{"error":"fake CLI failure"}]), json!({"text":"Unexpected"}));
-    let g = agy_gateway(scenarios.clone(), &[]);
-    let follow = recovery_follow(&g, None);
-    evict_lookups(&g);
-    g.assert_no_cli_left();
-    let statuses: Vec<_> = (0..3)
-        .map(|_| {
+fn agy_recovery_replays_at_the_limit_only_if_history_fits() {
+    for long in [false, true] {
+        let mut scenarios = recover_scenarios(json!([{"error":"fake CLI failure"}]), json!({"text":"Unexpected"}));
+        scenarios.as_array_mut().unwrap().insert(1, json!({"when":"sunny","steps":[{"text":"Replayed"}]}));
+        let g = agy_gateway(scenarios, &[]);
+        let mut follow = recovery_follow(&g, None);
+        if !long {
+            follow["messages"][2]["content"] = json!("sunny");
+        }
+        evict_lookups(&g);
+        g.assert_no_cli_left();
+        for _ in 0..2 {
             let reply = g.chat(None, &follow);
+            assert_eq!(reply.status, 502, "{}", reply.body);
             g.assert_no_cli_left();
-            reply
-        })
-        .collect();
-    assert_eq!(statuses.iter().map(|r| r.status).collect::<Vec<_>>(), [502, 502, 409]);
-    assert!(statuses[2].body.contains("two"));
-    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 2);
+        }
+        let reply = g.chat(None, &follow);
+        assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 2);
+        if long {
+            assert_eq!(reply.status, 400, "{}", reply.body);
+            assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+        } else {
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert_eq!(content(&reply.json()), "Replayed");
+        }
+    }
+}
+
+#[test]
+fn agy_recovery_throttles_do_not_spend_attempts_or_retry_by_themselves() {
+    for error in [
+        "No capacity available for model test on the server",
+        "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h29m17s.",
+    ] {
+        let g = agy_gateway(recover_scenarios(json!([{"error":error}]), json!({"text":"Unexpected"})), &[]);
+        let follow = recovery_follow(&g, None);
+        evict_lookups(&g);
+        for n in 1..=3 {
+            let reply = g.chat(None, &follow);
+            assert_eq!(reply.status, 429, "{}", reply.body);
+            assert!(reply.header("retry-after").is_some());
+            g.assert_no_cli_left();
+            assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), n);
+        }
+    }
 }
 
 #[test]
@@ -1678,11 +1707,13 @@ fn agy_recovery_expires_and_cleans_files() {
 }
 
 #[test]
-fn agy_recovery_keeps_parts_and_pictures_and_refuses_repeated_client_calls() {
+fn agy_recovery_keeps_parts_and_pictures_and_allows_polling_again() {
     let g = agy_gateway(
         recover_scenarios(
             json!([{"read_input":true},{"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
-                {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}]),
+                {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]},
+                {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]},
+                {"echo":true}]),
             json!({"text":"Unexpected"}),
         ),
         &[],
@@ -1702,11 +1733,73 @@ fn agy_recovery_keeps_parts_and_pictures_and_refuses_repeated_client_calls() {
     evict_lookups(&g);
     g.assert_no_cli_left();
     let reply = messages(g.addr, None, &body);
-    assert_eq!(reply.status, 502, "{}", reply.body);
-    assert!(reply.body.contains("repeat"));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = reply.json();
+    let call = reply["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    body["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":reply["content"]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call["id"],"content":"polled again"}]}),
+    ]);
+    let done = messages(g.addr, None, &body);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert!(done.body.contains("get_weather=polled again;"));
     let resumed = g.records().into_iter().find(is_resume).unwrap();
     assert!(resumed["parts"][0]["text"].as_str().unwrap().contains(&"xyz".repeat(100)));
     assert_eq!(resumed["calls"][0]["images"], 1);
+    assert_eq!(resumed["calls"][1]["is_error"], true);
+    assert!(resumed["calls"][1]["text"].as_str().unwrap().contains("result is in the message above"));
+    assert_eq!(resumed["calls"][2]["is_error"], false);
+}
+
+#[test]
+fn agy_recovery_forwards_the_unanswered_call_beside_a_duplicate() {
+    let call = |day| json!({"name":"get_weather","input":{"city":"Paris","day":day}});
+    let both = json!({"tools":[call(1),call(2)],"together":true});
+    let g = agy_gateway(json!([
+        {"when":RECOVER,"steps":[both.clone(),{"echo":true}]},
+        {"when":"forecast","steps":[both,{"text":"Unexpected"}]}
+    ]), &[]);
+    let first = lookup_body();
+    let first_reply = g.chat(None, &first).json();
+    let assistant = &first_reply["choices"][0]["message"];
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    let day = |c: &Value| serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).unwrap()["day"].clone();
+    let answered = calls.iter().find(|c| day(c) == 1).unwrap();
+    let mut follow = first;
+    follow["messages"].as_array_mut().unwrap().extend([
+        assistant.clone(), json!({"role":"tool","tool_call_id":answered["id"],"content":"sunny"})
+    ]);
+    evict_lookups(&g);
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = reply.json();
+    let assistant = &reply["choices"][0]["message"];
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(day(&calls[0]), 2);
+    follow["messages"].as_array_mut().unwrap().extend([
+        assistant.clone(), json!({"role":"tool","tool_call_id":calls[0]["id"],"content":"cloudy"})
+    ]);
+    let done = g.chat(None, &follow);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert!(content(&done.json()).contains("get_weather=cloudy;"));
+}
+
+#[test]
+fn agy_recovery_does_not_suppress_calls_after_full_replay() {
+    let g = agy_gateway(json!([
+        {"when":RECOVER,"missing":true},
+        {"when":"forecast","steps":[{"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}]}
+    ]), &[]);
+    let first = lookup_body();
+    let follow = lookup_result(&first, &g.chat(None, &first).json());
+    evict_lookups(&g);
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json()["choices"][0]["message"]["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+    assert_eq!(g.records().len(), 3);
 }
 
 #[test]
