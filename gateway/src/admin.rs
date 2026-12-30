@@ -1033,7 +1033,7 @@ mod tests {
         assert_eq!((state.slots.available_permits(), state.slots_owed()), (2, false));
         drop(runs);
         assert_eq!(state.slots.available_permits(), 4);
-        assert_eq!(status(&state)["slots"], json!({"max": 4, "free": 4, "per_key_default": 2}));
+        assert_eq!(status(&state)["slots"], json!({"max": 4, "free": 4, "in_use": 0, "per_key_default": 2}));
     }
 
     #[tokio::test]
