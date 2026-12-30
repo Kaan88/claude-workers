@@ -36,6 +36,7 @@ pub enum Refusal {
     SchemaTooLarge(Over),
     SystemTooLong(Over),
     AgyInputTooLong,
+    CodexInputTooLong,
     NoUserMessage,
     BadEnding,
     TooLarge,
@@ -180,6 +181,7 @@ impl Refusal {
             Refusal::SchemaTooLarge(_) => "a tool's description and parameters are too large",
             Refusal::SystemTooLong(_) => "the system prompt is too long",
             Refusal::AgyInputTooLong => crate::agy::INPUT_TOO_LONG,
+            Refusal::CodexInputTooLong => crate::codex::INPUT_TOO_LONG,
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
             Refusal::TooLarge => "the request is too large",
@@ -250,7 +252,7 @@ impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
             Refusal::BadJson => "invalid_json",
-            Refusal::AgyInputTooLong => "context_length_exceeded",
+            Refusal::AgyInputTooLong | Refusal::CodexInputTooLong => "context_length_exceeded",
             Refusal::UnknownModel | Refusal::ImageModel => "model_not_found",
             Refusal::ImagesNeedCodex => "images_require_codex",
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
@@ -297,6 +299,7 @@ impl Refusal {
             }
             Refusal::TooManyMessages(_)
             | Refusal::AgyInputTooLong
+            | Refusal::CodexInputTooLong
             | Refusal::SystemTooLong(_)
             | Refusal::NoUserMessage
             | Refusal::BadEnding

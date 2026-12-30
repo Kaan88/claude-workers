@@ -409,6 +409,77 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
     }
 }
 
+const CODEX_CHARS: usize = 1_048_576;
+
+#[test]
+fn codex_long_history_is_refused_before_any_cli_on_every_route() {
+    let g = codex_gateway(plain(), &[]);
+    let catalogs = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default();
+    let original = catalogs();
+    let long = "x".repeat(CODEX_CHARS);
+    let history = json!([user(&long), {"role":"assistant","content":"ok"}, user("Say hello")]);
+    for stream in [false, true] {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages":history})),
+            ("/v1/messages", json!({"messages":history,"max_tokens":64})),
+            ("/v1/responses", json!({"input":history})),
+            ("/v1/completions", json!({"prompt":format!("{long}!") })),
+        ] {
+            let mut body = for_codex(body);
+            body["stream"] = json!(stream);
+            let reply = g.request("POST", path, None, Some(&body.to_string()));
+            assert_eq!(reply.status, 400, "{path}, stream={stream}: {}", reply.body);
+            let error = &reply.json()["error"];
+            if path == "/v1/messages" {
+                assert_eq!(error["type"], "invalid_request_error");
+            } else {
+                assert_eq!(error["code"], "context_length_exceeded");
+            }
+            assert!(reply.body.contains("1048576") && reply.body.contains("compact"), "{}", reply.body);
+        }
+    }
+    assert_eq!(catalogs(), original, "no Codex process, not even catalog discovery");
+    assert!(g.records().is_empty());
+    let exact = format!("{}Say hello", "é".repeat(CODEX_CHARS - 9));
+    let reply = g.chat(None, &for_codex(json!({"messages":[user(&exact)]})));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(g.records()[0]["prompt"], exact);
+}
+
+#[test]
+fn codex_long_history_refusal_from_app_server_is_a_context_error() {
+    let g = codex_gateway(
+        json!([
+            {"when":"structured","turn_start_error":{
+                "code":-32602,"message":"Input exceeds the maximum length of 1048576 characters.",
+                "data":{"input_error_code":"input_too_large","max_chars":1048576,"actual_chars":1048577}
+            }},
+            {"when":"message only","turn_start_error":{
+                "code":-32602,"message":"Input exceeds the maximum length of 999999 characters."
+            }}
+        ]),
+        &[],
+    );
+    for (prompt, max) in [("structured", "1048576"), ("message only", "999999")] {
+        for stream in [false, true] {
+            let reply = g.chat(None, &for_codex(json!({"messages":[user(prompt)],"tools":tools(),"stream":stream})));
+            assert_eq!(reply.status, if stream { 200 } else { 400 }, "{}", reply.body);
+            let error = if stream {
+                reply
+                    .body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .find_map(|data| serde_json::from_str::<Value>(data).ok()?.get("error").cloned())
+                    .expect("the open stream carries the error in-band")
+            } else {
+                reply.json()["error"].clone()
+            };
+            assert_eq!(error["code"], "context_length_exceeded");
+            assert!(reply.body.contains(max) && reply.body.contains("compact"), "{}", reply.body);
+        }
+    }
+}
+
 #[test]
 fn gateway_regression_codex_visible_thinking() {
     let g = Gateway::start(

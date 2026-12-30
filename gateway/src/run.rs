@@ -292,11 +292,12 @@ fn review_reset_keeps_milliseconds_until_retry_after_is_written() {
 pub struct RunError {
     pub message: Cow<'static, str>,
     pub throttle: Option<Throttle>,
+    context_length: bool,
 }
 
 impl From<&'static str> for RunError {
     fn from(message: &'static str) -> Self {
-        Self { message: message.into(), throttle: None }
+        Self { message: message.into(), throttle: None, context_length: false }
     }
 }
 
@@ -318,7 +319,14 @@ impl RunError {
             }
             Throttle::Capacity => format!("the gateway's {login} is temporarily short of capacity; try again later"),
         };
-        Self { message: message.into(), throttle: Some(throttle) }
+        Self { message: message.into(), throttle: Some(throttle), context_length: false }
+    }
+
+    fn codex_input_too_long(max: u64) -> Self {
+        let message = format!(
+            "prompt is too long: Codex accepts at most {max} characters of input text; compact the conversation and try again"
+        );
+        Self { message: message.into(), throttle: None, context_length: true }
     }
 
     pub(crate) fn annotate(&self, detail: &mut serde_json::Value, streamed: bool) {
@@ -349,6 +357,7 @@ impl RunError {
                 code: "capacity_unavailable",
                 param: None,
             },
+            None if self.context_length => failure(PROMPT_TOO_LONG),
             None => failure(&self.message),
         }
     }
@@ -1485,6 +1494,7 @@ async fn ask_catalog(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     AgyInputTooLong,
+    CodexInputTooLong,
     Draining,
     /// A public request, and public access was switched off.
     PublicOff,
@@ -1856,18 +1866,49 @@ async fn launch(
         (Backend::Codex, Some(codex_path), _) => {
             // Codex takes images as files: each goes into the run's private directory, and only
             // its path, which says nothing of the request, is an argument.
-            let (dir, text, files) = if prompt.images() > 0 {
+            let saved = thread.as_ref().filter(|_| resumes).and_then(conversation::Reserved::thread);
+            let has_tools = !req.tools.is_empty();
+            let private_home = if let Some(s) = saved {
+                codex_work = Some(s.dir.work.clone());
+                Some(s.dir.cfg.join("codex"))
+            } else if image.is_some() || codex_scope.is_some() || (private && has_tools) {
+                let path = dir.cfg.join("codex");
+                codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+            } else {
+                None
+            };
+            if private_home.is_none() {
+                codex_scope = None;
+            }
+            // Without a private home the app-server would read the user's own configuration.
+            takes_lines = private_home.is_some() && has_tools;
+            let (text, images) = if saved.is_some() {
+                let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
+                (user.clone().not_a_command().text(), Vec::new())
+            } else if prompt.images() > 0 {
+                codex::prompt(&prompt)
+            } else {
+                (prompt.text(), Vec::new())
+            };
+            // Exec interprets an initial UTF-8 BOM when it reads stdin. JSON-RPC
+            // strings have no such prefix handling.
+            let counted = if takes_lines { &text } else { text.strip_prefix('\u{feff}').unwrap_or(&text) };
+            if !codex::text_fits(counted) {
+                return Err(StartError::CodexInputTooLong);
+            }
+            let (dir, files) = if images.is_empty() {
+                (dir, Vec::new())
+            } else {
                 let lease = image.clone();
                 image_work::blocking(move || {
                     let _lease = lease;
-                    let (text, images) = codex::prompt(&prompt);
                     let mut files = Vec::with_capacity(images.len());
                     for (n, image) in images.iter().enumerate() {
                         let bytes = image.bytes().ok_or(StartError::Internal)?;
                         let name = format!("image-{}.{}", n + 1, image.extension());
                         files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
                     }
-                    Ok::<_, StartError>((dir, text, files))
+                    Ok::<_, StartError>((dir, files))
                 })
                 .await
                 .map_err(|refusal| {
@@ -1877,11 +1918,9 @@ async fn launch(
                         StartError::Internal
                     }
                 })??
-            } else {
-                (dir, prompt.text(), Vec::new())
             };
             // The tool's own limit from the gateway's limit as it is now, as for Claude below.
-            let mut endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
+            let mut endpoint = has_tools.then(|| codex::Endpoint {
                 port: state.mcp_port,
                 run_id: &run_id,
                 tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
@@ -1901,30 +1940,12 @@ async fn launch(
                 endpoint.late_yield = took;
             }
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
-            let saved = thread.as_ref().filter(|_| resumes).and_then(conversation::Reserved::thread);
-            let private_home = if let Some(s) = saved {
-                codex_work = Some(s.dir.work.clone());
-                Some(s.dir.cfg.join("codex"))
-            } else {
-                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some())).then_some(()).and_then(
-                    |_| {
-                        let path = dir.cfg.join("codex");
-                        codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-                    },
-                )
-            };
-            if private_home.is_none() {
-                codex_scope = None;
-            }
             let session = codex::Session {
                 work: codex_work.as_ref().unwrap_or(&dir.work),
                 private_home: private_home.as_deref(),
-                // Only a run that can wait for tools can be sent words. Without a private home
-                // the app-server would read the user's own configuration.
-                app_server: private_home.is_some() && endpoint.is_some(),
+                app_server: takes_lines,
                 tier: routing.codex_tiers.get(&req.model).copied(),
             };
-            takes_lines = session.app_server;
             let work = session.work;
             let mut args =
                 codex::arguments(session, upstream, effort, &catalog, system_file.as_deref(), endpoint, &files)
@@ -1932,12 +1953,6 @@ async fn launch(
             if codex_scope.is_some() {
                 codex::session_args(&mut args, saved.map(|s| s.thread.as_str())).ok_or(StartError::Internal)?;
             }
-            let text = if saved.is_some() {
-                let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
-                user.clone().not_a_command().text()
-            } else {
-                text
-            };
             let text = if takes_lines {
                 let going_on = saved.map(|s| s.thread.as_str());
                 let (lines, reader) = codex::app_server(upstream, work, &text, &files, going_on);
@@ -2952,6 +2967,7 @@ impl Actor {
                     });
                     let error = match why {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
+                        Some(stream::Refused::CodexInputTooLong(max)) => RunError::codex_input_too_long(max),
                         Some(stream::Refused::UsageLimit(resets_at)) => {
                             RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::unix_time()))
                         }

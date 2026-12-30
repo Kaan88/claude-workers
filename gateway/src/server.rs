@@ -981,7 +981,17 @@ fn results_of(
         // A stateless Claude or Codex client may send just the current tool round.
         (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
-    let Some(why) = restart else { return Ok(Follow { results, words, room: None }) };
+    let Some(why) = restart else {
+        // Check exactly the text turn/steer would send, before taking the calls or saving a
+        // receipt. The client can still supply these results with a shorter message.
+        if handle.model == chat.model
+            && state.routing().is_codex(&handle.model)
+            && words.as_ref().is_some_and(|said| !crate::codex::text_fits(&said.text()))
+        {
+            return Err(Refusal::CodexInputTooLong);
+        }
+        return Ok(Follow { results, words, room: None });
+    };
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
@@ -1322,6 +1332,7 @@ fn start_refusal(state: &State, chat: &openai::ChatRequest, error: StartError) -
         StartError::Draining => Refusal::Draining,
         StartError::PublicOff => Refusal::PublicOff,
         StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
+        StartError::CodexInputTooLong => Refusal::CodexInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
             run::Backend::Claude => Refusal::CliStart,

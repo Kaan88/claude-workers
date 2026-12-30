@@ -92,8 +92,13 @@ fn main() -> ExitCode {
     if refuses_yield(&fixtures, &args) {
         return ExitCode::from(1);
     }
+    let script: Value = std::fs::read_to_string(fixtures.join("script.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let scenarios = script["scenarios"].as_array().map_or(&[][..], Vec::as_slice);
     // `exec -`: the prompt is standard input.
-    let app = args.first().is_some_and(|a| a == "app-server").then(App::open);
+    let app = args.first().is_some_and(|a| a == "app-server").then(|| App::open(scenarios));
     let mut resume = arg_after(&args, "resume").cloned();
     if let Some(app) = &app {
         resume.clone_from(&app.resume);
@@ -106,16 +111,8 @@ fn main() -> ExitCode {
     if app.is_none() && std::io::stdin().read_to_string(&mut prompt).is_err() {
         return ExitCode::from(4);
     }
-    let script: Value = std::fs::read_to_string(fixtures.join("script.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
-    let scenarios = script["scenarios"].as_array().cloned().unwrap_or_default();
-    let scenario = scenarios
-        .iter()
-        .find(|s| s["when"].as_str().is_some_and(|w| prompt.contains(w)))
-        .cloned()
-        .unwrap_or(json!({"steps": [{"text": "no scenario matched"}]}));
+    let scenario =
+        scenario_for(scenarios, &prompt).cloned().unwrap_or(json!({"steps": [{"text": "no scenario matched"}]}));
 
     let mut env: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
     env.sort();
@@ -394,6 +391,10 @@ fn say(v: Value) {
     let _ = out.flush();
 }
 
+fn scenario_for<'a>(scenarios: &'a [Value], prompt: &str) -> Option<&'a Value> {
+    scenarios.iter().find(|s| s["when"].as_str().is_some_and(|w| prompt.contains(w)))
+}
+
 /// What `codex app-server` was asked for before its turn began.
 struct App {
     start: Value,
@@ -404,7 +405,7 @@ struct App {
 
 impl App {
     /// The requests up to `turn/start`, answered in turn.
-    fn open() -> App {
+    fn open(scenarios: &[Value]) -> App {
         let mut app = App { start: Value::Null, resume: None, prompt: String::new(), images: Vec::new() };
         let mut text = String::new();
         while std::io::stdin().read_line(&mut text).is_ok_and(|n| n > 0) {
@@ -424,6 +425,10 @@ impl App {
                     for part in params["input"].as_array().into_iter().flatten() {
                         app.prompt.push_str(part["text"].as_str().unwrap_or_default());
                         app.images.extend(part["path"].as_str().map(str::to_owned));
+                    }
+                    if let Some(error) = scenario_for(scenarios, &app.prompt).and_then(|s| s.get("turn_start_error")) {
+                        say(json!({"id": id, "error": error}));
+                        continue;
                     }
                     say(json!({"id": id, "result": {"turn": {"id": TURN}}}));
                     return app;

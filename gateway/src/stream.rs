@@ -188,6 +188,8 @@ pub enum InputState {
 pub enum Refused {
     /// The conversation is longer than the model's context window.
     TooLong,
+    /// Codex refused its input text before calling the model.
+    CodexInputTooLong(u64),
     /// The login's plan is exhausted; the raw Unix reset may be in seconds or milliseconds.
     UsageLimit(Option<u64>),
     /// The provider temporarily has no model capacity.

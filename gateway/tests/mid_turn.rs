@@ -239,6 +239,26 @@ impl Talk {
 }
 
 #[test]
+fn codex_long_history_rejects_overlong_steer_and_keeps_the_waiting_turn() {
+    let mut talk = Talk::begin(Codex, true, "start");
+    let before_results = talk.messages.len();
+    talk.answer_calls(&["Paris: 20"], &[wrap(&"é".repeat(1_048_577))]);
+    let reply = talk.post();
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+    assert!(reply.body.contains("1048576") && reply.body.contains("compact"));
+    let record = &talk.records()[0];
+    assert!(record["calls"].as_array().unwrap().is_empty());
+    assert!(record["words"].is_null());
+
+    talk.messages.truncate(before_results);
+    talk.answer_calls(&["Paris: 20"], &[wrap(WISH)]);
+    talk.send();
+    assert_eq!(talk.heard(), (vec![WISH.to_owned()], 1));
+    talk.end();
+}
+
+#[test]
 fn one_message_reaches_the_waiting_run_as_the_users() {
     for api in ALL {
         for session in [true, false] {
