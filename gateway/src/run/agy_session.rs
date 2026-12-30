@@ -1,4 +1,4 @@
-//! A saved AGY session owns no process, credentials, or prompt text. AGY stores its
+//! A completed AGY session owns no process, credentials, or prompt text. AGY stores its
 //! databases alongside the operator's chats. Never enumerate them or accept an ID from
 //! a client. A fresh CLI must attest to step zero in our random workspace, and the DB
 //! must contain that workspace and conversation ID. Recheck it before reuse or cleanup.
@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+pub(crate) mod recovery;
 
 type Hash = [u8; 32];
 
@@ -35,29 +37,20 @@ fn database(id: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    for suffix in ["-wal", "-journal", "-shm"] {
-        if dir.join(format!("{id}.db{suffix}")).try_exists().ok()? {
-            return None;
-        }
-    }
     Some(dir.join(format!("{id}.db")))
 }
 
-fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
-    let path = database(id)?;
-    let meta = path.symlink_metadata().ok()?;
+fn scan_file(path: &Path, meta: &fs::Metadata, id: &str, workspace: &str, digest: &mut Sha256) -> Option<bool> {
     if !meta.is_file() {
         return None;
     }
     #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
         return None;
     }
-    // Only examine the one file named by AGY. Scan in bounded chunks, carrying enough
-    // bytes to recognize a workspace name across a chunk boundary.
-    let file = fs::File::open(&path).ok()?;
+    let file = fs::File::open(path).ok()?;
     let mut reader = (&file).take(meta.len());
-    let mut digest = Sha256::new();
+    digest.update(meta.len().to_le_bytes());
     let mut buf = vec![0; 64 * 1024];
     let mut carry = 0;
     let mut found_workspace = false;
@@ -75,12 +68,38 @@ fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
         buf.copy_within(end - carry..end, 0);
     }
     let after = file.metadata().ok()?;
-    (found_workspace
-        && found_id
-        && reader.limit() == 0
-        && meta.len() == after.len()
-        && meta.modified().ok()? == after.modified().ok()?)
-    .then(|| digest.finalize().into())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (after.dev(), after.ino()) || after.nlink() != 1 {
+            return None;
+        }
+    }
+    (reader.limit() == 0 && meta.len() == after.len() && meta.modified().ok()? == after.modified().ok()?)
+        .then_some(found_workspace && found_id)
+}
+
+fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
+    let db = database(id)?;
+    let mut digest = Sha256::new();
+    let mut own = false;
+    for (index, suffix) in ["", "-wal", "-shm", "-journal"].into_iter().enumerate() {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                digest.update([1]);
+                let names_run = scan_file(&path, &meta, id, workspace, &mut digest)?;
+                // An uncheckpointed SQLite page may live only in the WAL. Scratch files
+                // and rollback journals are never evidence that the conversation is ours.
+                own |= index <= 1 && names_run;
+            }
+            Err(e) if index != 0 && e.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
+            Err(_) => return None,
+        }
+    }
+    own.then(|| digest.finalize().into())
 }
 
 fn exact_preview(text: &str, id: &str) -> bool {
@@ -89,7 +108,7 @@ fn exact_preview(text: &str, id: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct Owned {
+pub(super) struct Owned {
     id: String,
     workspace: String,
     fingerprint: Hash,
@@ -111,15 +130,23 @@ fn attested(init: &agy::Init, run_id: &str, resumed: Option<&str>) -> bool {
 }
 
 impl Owned {
-    async fn checkpoint(init: &agy::Init, run_id: &str, resumed: Option<&str>) -> Option<Self> {
+    async fn checkpoint(init: &agy::Init, run_id: &str, resumed: Option<&str>, prior: Option<&Self>) -> Option<Self> {
         if !attested(init, run_id, resumed) {
             return None;
         }
         let workspace = workspace_of(run_id);
         let id = init.id.clone();
-        tokio::task::spawn_blocking(move || Some(Self { fingerprint: fingerprint(&id, &workspace)?, id, workspace }))
-            .await
-            .ok()?
+        let previous = prior.filter(|p| p.id == id).map(|p| p.workspace.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Some(fingerprint) = fingerprint(&id, &workspace) {
+                return Some(Self { fingerprint, id, workspace });
+            }
+            // Some resumed databases still name their original workspace.
+            let workspace = previous?;
+            Some(Self { fingerprint: fingerprint(&id, &workspace)?, id, workspace })
+        })
+        .await
+        .ok()?
     }
 
     async fn intact(&self) -> bool {
@@ -172,6 +199,7 @@ struct Saved {
 
 #[derive(Debug, Default)]
 pub(super) struct Store {
+    pub(super) recovery: recovery::Recovery,
     saved: VecDeque<Saved>,
     retired: VecDeque<Owned>,
     saves: u64,
@@ -319,23 +347,29 @@ impl Registry {
 
     async fn expire_agy(&self, state: &State, all: bool) {
         loop {
-            let expired = {
+            let most = state.limits().max_runs;
+            let (expired, dir) = {
                 let mut inner = self.inner();
                 let store = &mut inner.agy;
-                if let Some(item) = store.retired.pop_front() {
-                    item
+                if let Some((owned, dir)) = store.recovery.expired(all, most) {
+                    (owned, Some(dir))
+                } else if let Some(item) = store.retired.pop_front() {
+                    (item, None)
                 } else if let Some(saved) = store
                     .saved
                     .iter()
                     .position(|s| all || s.expires <= Instant::now())
                     .and_then(|i| store.saved.remove(i))
                 {
-                    saved.owned
+                    (saved.owned, None)
                 } else {
                     return;
                 }
             };
             expired.clean(state).await;
+            if let Some(dir) = dir {
+                dir.remove().await;
+            }
         }
     }
 }
@@ -359,6 +393,7 @@ pub(super) struct Retry {
     pub args: Vec<std::ffi::OsString>,
     /// None when replaying the full history would truncate the question.
     pub input: Option<String>,
+    pub history: Option<conversation::Conversation>,
 }
 
 impl Actor {
@@ -366,6 +401,9 @@ impl Actor {
     /// pre-init, zero-turn "not found" permits sending the full request once.
     pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
         let retry = self.agy_retry.take().ok_or(End::CliGone)?;
+        if let Some(exchange) = self.agy_exchange.as_mut() {
+            exchange.replay();
+        }
         log::line(format_args!("Antigravity restart: saved conversation not found before accepting input"));
         let Some(input) = retry.input else {
             self.emit(Event::Error(agy::REPLAY_TOO_LONG.into())).await;
@@ -375,8 +413,14 @@ impl Actor {
         // Once waited, the old process group ID must not be signalled again.
         timeout(Duration::from_secs(2), child.wait()).await.map_err(|_| End::CliGone)?.map_err(|_| End::CliGone)?;
         *pid = None;
+        if let Some(owned) = self.agy_previous.take() {
+            self.state.registry.inner().agy.retired.push_back(owned);
+        }
         self.agy_id = None;
         self.agy = Some(agy::Translator::default());
+        if let Some(history) = retry.history {
+            *self.handle.conversation() = Some(history);
+        }
         self.spawn_agy(retry.args, input)
     }
 
@@ -396,8 +440,13 @@ impl Actor {
         }
         let ended = self.agy.take().ok_or(End::Internal)?;
         let run_id = self.handle.run_id.clone();
-        let own = ended.init.as_ref().filter(|init| attested(init, &run_id, self.agy_id.as_deref()));
-        let id = own.map(|init| init.id.clone());
+        let init = ended.init.as_ref().filter(|init| attested(init, &run_id, self.agy_id.as_deref()));
+        let id = init.map(|init| init.id.clone());
+        if let Some(init) = init {
+            // Keep a checkpoint in case the next process never gets as far as init.
+            self.agy_previous =
+                Owned::checkpoint(init, &run_id, self.agy_id.as_deref(), self.agy_previous.as_ref()).await;
+        }
         // No call of the old process is anybody's any more, also none that comes only now.
         self.renew_pass().ok_or(End::Internal)?;
         self.held.clear();
@@ -425,7 +474,7 @@ impl Actor {
         let input = agy::user_message_line(&openai::results_then_words(&done, &words.said, &nonce, viewer));
         let mut args = self.agy_args.clone();
         if let (Some(id), Some(input)) = (id, input) {
-            self.agy_retry = Some(Retry { args: args.clone(), input: words.replay });
+            self.agy_retry = Some(Retry { args: args.clone(), input: words.replay, history: None });
             args.extend(["--conversation".into(), id.clone().into()]);
             self.agy = Some(ended.continued());
             self.agy_id = Some(id);
@@ -433,6 +482,12 @@ impl Actor {
         }
         self.agy = Some(agy::Translator::default());
         self.agy_id = None;
+        if let Some(exchange) = self.agy_exchange.as_mut() {
+            exchange.replay();
+        }
+        if let Some(owned) = self.agy_previous.take() {
+            self.state.registry.inner().agy.retired.push_back(owned);
+        }
         log::line(format_args!(
             "Antigravity restart: the previous process cannot continue with the results and new words"
         ));
@@ -475,17 +530,32 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn finish_agy(&mut self, completed: bool) {
+    pub(super) async fn finish_agy(&mut self, completed: bool, end: End, unheard: &Usage) {
         let Some(agy) = &self.agy else { return };
-        let Some(init) = &agy.init else { return };
-        let Some(owned) = Owned::checkpoint(init, &self.handle.run_id, self.agy_id.as_deref()).await else { return };
+        let previous = self.agy_previous.take();
+        let owned = if let Some(init) = &agy.init {
+            Owned::checkpoint(init, &self.handle.run_id, self.agy_id.as_deref(), previous.as_ref()).await
+        } else if let Some(prior) = previous {
+            // A failed launch may not have sent init or opened the database at all.
+            prior.intact().await.then_some(prior)
+        } else {
+            None
+        };
+        let Some(mut owned) = owned else { return };
+        let total = agy.total;
+        if self.can_keep_exchange(end) {
+            match self.keep_exchange(owned, agy.checkpoint_usage(unheard)) {
+                Ok(()) => return,
+                Err(ours) => owned = ours,
+            }
+        }
         let conversation = self.handle.conversation().clone();
         let mut inner = self.state.registry.inner();
         let store = &mut inner.agy;
         if let (true, Some(scope), Some(total), Some(mut conversation)) = (
             completed && !self.handle.cancelled.load(Ordering::SeqCst),
             self.agy_scope,
-            agy.total,
+            total,
             conversation.filter(|c| c.reusable),
         ) {
             conversation.assistant(self.sent.take(false), &[]);

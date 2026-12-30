@@ -37,6 +37,7 @@ pub enum Refusal {
     SystemTooLong(Over),
     AgyInputTooLong,
     AgyReplayTooLong,
+    AgyRecoveryLimit,
     CodexInputTooLong,
     NoUserMessage,
     BadEnding,
@@ -116,7 +117,11 @@ impl Refusal {
             Refusal::Unauthorized => 401,
             Refusal::NotFound | Refusal::UnknownModel | Refusal::ImagesNeedCodex => 404,
             Refusal::MethodNotAllowed => 405,
-            Refusal::Mismatch | Refusal::ToolScope | Refusal::ReplayScope | Refusal::ToolResponseUnavailable => 409,
+            Refusal::Mismatch
+            | Refusal::ToolScope
+            | Refusal::ReplayScope
+            | Refusal::ToolResponseUnavailable
+            | Refusal::AgyRecoveryLimit => 409,
             Refusal::RunEnded => 410,
             Refusal::TooLarge | Refusal::TooManyValues(_) => 413,
             Refusal::Busy | Refusal::KeyBusy | Refusal::SessionBusy | Refusal::FollowupBusy => 429,
@@ -183,6 +188,7 @@ impl Refusal {
             Refusal::SystemTooLong(_) => "the system prompt is too long",
             Refusal::AgyInputTooLong => crate::agy::INPUT_TOO_LONG,
             Refusal::AgyReplayTooLong => crate::agy::REPLAY_TOO_LONG,
+            Refusal::AgyRecoveryLimit => "Antigravity could not recover this tool exchange after two attempts; start a new turn or compact the conversation",
             Refusal::CodexInputTooLong => crate::codex::INPUT_TOO_LONG,
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
@@ -263,7 +269,7 @@ impl Refusal {
             Refusal::Unauthorized => "invalid_api_key",
             Refusal::Busy | Refusal::KeyBusy => "rate_limit_exceeded",
             Refusal::SessionBusy | Refusal::FollowupBusy => "session_busy",
-            Refusal::ToolResponseUnavailable => "tool_response_unavailable",
+            Refusal::ToolResponseUnavailable | Refusal::AgyRecoveryLimit => "tool_response_unavailable",
             Refusal::InvalidSession => "invalid_session",
             Refusal::ToolScope | Refusal::ReplayScope => "tool_results_scope_mismatch",
             Refusal::Draining => "draining",

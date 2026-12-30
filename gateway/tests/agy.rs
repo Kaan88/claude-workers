@@ -975,10 +975,10 @@ fn an_answer_only_in_the_final_result_is_given_after_a_read_too() {
 fn a_client_that_leaves_while_parts_are_read_ends_the_run() {
     let steps = json!([kept_call("get_weather", "a"), {"read":[["a",2]],"times":100,"pause_ms":300}]);
     let mut scenarios = forecast(steps);
-    scenarios.as_array_mut().unwrap().insert(0, json!({"when":"Once more","steps":[{"text":"Here."}]}));
+    scenarios.as_array_mut().unwrap().insert(0, json!({"when":RECOVER,"steps":[{"text":"Recovered"}]}));
     let g = agy_gateway(scenarios, &[]);
     let body = forecast_body();
-    let mut follow = with_result(&body, &g.chat(None, &body).json(), &numbered(12_000));
+    let mut follow = with_result(&body, &g.chat(None, &body).json(), &numbered(AGY_BYTES));
     follow["stream"] = json!(true);
     let stream = send(g.addr, "POST", "/v1/chat/completions", None, Some(&follow.to_string()), true);
     let reads = || g.records()[0]["parts"].as_array().unwrap().len();
@@ -990,10 +990,10 @@ fn a_client_that_leaves_while_parts_are_read_ends_the_run() {
     drop(stream);
     g.assert_no_cli_left();
     assert!(reads() < 40, "{}", reads());
-    // The client asks again: its history starts another run.
+    // An identical follow-up resumes natively even though full history doesn't fit.
     follow["stream"] = json!(false);
-    follow["messages"][0] = user("Once more");
-    assert_eq!(content(&g.chat(None, &follow).json()), "Here.");
+    assert_eq!(content(&g.chat(None, &follow).json()), "Recovered");
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
     assert!(g.wait_log("run ended: the client went away"), "{}", g.log());
 }
 
@@ -1493,6 +1493,222 @@ fn agy_refused_restart_logs_why_without_request_content() {
     assert_eq!(g.records().len(), 1);
 }
 
+const RECOVER: &str = "The tool calls you were waiting for are done";
+
+fn recover_scenarios(resume: Value, final_step: Value) -> Value {
+    json!([
+        {"when":RECOVER,"steps":resume},
+        {"when":"newcomer","steps":[{"text":"New answer"}]},
+        {"when":"forecast","steps":[
+            {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]},
+            final_step
+        ]}
+    ])
+}
+
+fn recovery_follow(g: &Gateway, key: Option<&str>) -> Value {
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(key, &first).json());
+    follow["messages"][2]["content"] = json!(format!("sunny {}", "x".repeat(AGY_BYTES)));
+    follow
+}
+
+fn evict_lookups(g: &Gateway) {
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    assert_eq!(admin.call(json!({"cmd":"evict"})).unwrap()["evicted"], 1);
+}
+
+#[test]
+fn agy_recovery_survives_lost_processes_with_wal_and_no_repeated_tool() {
+    let mut answers = Vec::new();
+    for loss in ["evicted", "capacity", "timeout", "killed", "failed"] {
+        let g = agy_gateway(
+            recover_scenarios(json!([{"text":"Recovered"}]), json!({"error":"fake CLI failure"})),
+            &["--max-runs", "1", "--followup-timeout", if loss == "timeout" { "1" } else { "30" }],
+        );
+        let follow = recovery_follow(&g, None);
+        let first = g.records().pop().unwrap();
+        let db = first["db"].as_str().unwrap();
+        match loss {
+            "failed" => assert_eq!(g.chat(None, &follow).status, 502),
+            "evicted" => evict_lookups(&g),
+            "capacity" => {
+                assert_eq!(g.chat(None, &json!({"model":AGY_MODEL,"messages":[user("newcomer")]})).status, 200)
+            }
+            "killed" => {
+                let pid = first["pid"].as_u64().unwrap().to_string();
+                let status = if cfg!(windows) {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/PID", &pid, "/FI", "IMAGENAME eq fake-agy.exe"])
+                        .output()
+                        .unwrap()
+                        .status
+                } else {
+                    std::process::Command::new("kill").args(["-KILL", &pid]).status().unwrap()
+                };
+                assert!(status.success());
+            }
+            "timeout" => {}
+            _ => unreachable!(),
+        }
+        g.assert_no_cli_left();
+        let leftovers = Path::new(&format!("{db}-wal")).exists() && Path::new(&format!("{db}-shm")).exists();
+        let response = g.chat(None, &follow);
+        let recovery = g.records().into_iter().find(is_resume);
+        answers.push((
+            loss,
+            response.status,
+            response.json()["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned(),
+            leftovers,
+            recovery.is_some(),
+        ));
+        if let Some(recovery) = recovery {
+            assert_eq!(first["conversation"], recovery["conversation"]);
+            assert_eq!(recovery["calls"], json!([]));
+            assert!(recovery["prompt"].as_str().unwrap().contains("sunny"));
+            assert!(!Path::new(&format!("{db}-wal")).exists());
+            assert!(!Path::new(&format!("{db}-shm")).exists());
+        }
+    }
+    assert!(
+        answers
+            .iter()
+            .all(|(_, status, answer, wal, resumed)| *status == 200 && answer == "Recovered" && *wal && *resumed),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn agy_recovery_checks_scope_history_ids_and_consumes_a_record_once() {
+    use model_gateway::keys::{KeyFile, KeyOptions};
+    let dir = unique_dir();
+    let path = dir.join("keys.json");
+    let mut keys = KeyFile::default();
+    let (key, _) = keys.generate("one", KeyOptions::default()).unwrap();
+    let (other, _) = keys.generate("two", KeyOptions::default()).unwrap();
+    keys.save(&path).unwrap();
+    let g = agy_gateway(
+        recover_scenarios(json!([{"delay_ms":400},{"text":"Recovered"}]), json!({"text":"Unexpected"})),
+        &["--keys", path.to_str().unwrap()],
+    );
+    let send = |key: &str, id: &str, body: &Value| {
+        request_with(
+            g.addr,
+            "POST",
+            "/v1/chat/completions",
+            &format!("Authorization: Bearer {key}\r\nmodel-gateway-session: {id}\r\n"),
+            Some(&body.to_string()),
+        )
+    };
+    let first = lookup_body();
+    let reply = session(&g, key.expose(), "owner", &first);
+    let mut follow = lookup_result(&first, &reply);
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    let mut changed = follow.clone();
+    changed["messages"][0]["content"] = json!("changed");
+    let mut unknown = follow.clone();
+    unknown["messages"][2]["tool_call_id"] = json!("call_unknown");
+    for denied in [
+        send(other.expose(), "owner", &follow),
+        send(key.expose(), "other", &follow),
+        send(key.expose(), "owner", &changed),
+        send(key.expose(), "owner", &unknown),
+    ] {
+        assert_eq!(denied.status, 400, "{}", denied.body);
+    }
+
+    // Stateless follow-ups do not share the session-start lock. Test the record claim itself below.
+    assert_eq!(send(key.expose(), "owner", &follow).status, 200);
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let g = agy_gateway(
+        recover_scenarios(json!([{"delay_ms":400},{"text":"Recovered"}]), json!({"text":"Unexpected"})),
+        &[],
+    );
+    let follow = recovery_follow(&g, None);
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    let (one, two) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| g.chat(None, &follow));
+        let b = g.chat(None, &follow);
+        (a.join().unwrap(), b)
+    });
+    assert_eq!([one.status, two.status].into_iter().filter(|&s| s == 200).count(), 1);
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
+}
+
+#[test]
+fn agy_recovery_stops_after_two_attempts() {
+    let scenarios = recover_scenarios(json!([{"error":"fake CLI failure"}]), json!({"text":"Unexpected"}));
+    let g = agy_gateway(scenarios.clone(), &[]);
+    let follow = recovery_follow(&g, None);
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    let statuses: Vec<_> = (0..3)
+        .map(|_| {
+            let reply = g.chat(None, &follow);
+            g.assert_no_cli_left();
+            reply
+        })
+        .collect();
+    assert_eq!(statuses.iter().map(|r| r.status).collect::<Vec<_>>(), [502, 502, 409]);
+    assert!(statuses[2].body.contains("two"));
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 2);
+}
+
+#[test]
+fn agy_recovery_expires_and_cleans_files() {
+    let scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
+    let g = agy_gateway(scenarios, &["--agy-session-idle-timeout", "1"]);
+    let follow = recovery_follow(&g, None);
+    let record = g.records().pop().unwrap();
+    let db = Path::new(record["db"].as_str().unwrap());
+    let work = Path::new(record["cwd"].as_str().unwrap());
+    evict_lookups(&g);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while db.exists() || work.exists() {
+        assert!(std::time::Instant::now() < until, "expired files still exist");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert_eq!(g.chat(None, &follow).status, 400);
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
+fn agy_recovery_keeps_parts_and_pictures_and_refuses_repeated_client_calls() {
+    let g = agy_gateway(
+        recover_scenarios(
+            json!([{"read_input":true},{"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
+                {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}]),
+            json!({"text":"Unexpected"}),
+        ),
+        &[],
+    );
+    let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+        "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+    let first = messages(g.addr, None, &body).json();
+    let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    let result = "xyz".repeat(AGY_BYTES / 3);
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}});
+    let results = json!([{"type":"tool_result","tool_use_id":call["id"],
+        "content":[{"type":"text","text":result}, image]}]);
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":first["content"]}), json!({"role":"user","content":results})]);
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    let reply = messages(g.addr, None, &body);
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert!(reply.body.contains("repeat"));
+    let resumed = g.records().into_iter().find(is_resume).unwrap();
+    assert!(resumed["parts"][0]["text"].as_str().unwrap().contains(&"xyz".repeat(100)));
+    assert_eq!(resumed["calls"][0]["images"], 1);
+}
+
 #[test]
 fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     let g = agy_gateway(with_lookup(), &[]);
@@ -1502,6 +1718,8 @@ fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
     assert_eq!(admin.call(json!({"cmd":"evict"})).unwrap()["evicted"], 1);
     g.assert_no_cli_left();
+    let first = g.records().pop().unwrap();
+    std::fs::remove_file(first["db"].as_str().unwrap()).unwrap();
 
     let reply = g.chat(None, &follow);
     assert_eq!(reply.status, 400, "{}", reply.body);
@@ -2011,7 +2229,7 @@ fn agy_long_wait_is_protected_at_gateway_and_key_limits() {
         drop(g);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    assert_eq!(results, vec![(429, Some("5".into()), 200); 2]);
+    assert_eq!(results, vec![(429, Some("1".into()), 200); 2]);
 }
 
 /// A history over the input limit that goes on only in the conversation kept for its session.

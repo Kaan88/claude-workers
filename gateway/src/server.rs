@@ -1213,7 +1213,12 @@ async fn answer(
                     break 'attach Some(replay);
                 }
                 let codex_kept = checked.unwrap_or_else(reserve_codex).map_err(|e| start_refusal(state, &chat, e))?;
-                let agy_kept = kept.map_err(|e| {
+                let agy_recovery = if backend == run::Backend::Agy && room_coming.is_none() {
+                    run::agy_session::recovery::reserve(state, &chat, &limits, key.as_ref(), scope, fingerprint).await?
+                } else {
+                    None
+                };
+                let agy_kept = if agy_recovery.is_some() { Ok(None) } else { kept }.map_err(|e| {
                     if e == StartError::AgyReplayTooLong && openai::tool_followup_boundary(&chat.messages).is_some() {
                         log::line(format_args!(
                             "Antigravity replay refused: no matching run for tool results and history exceeds the input limit"
@@ -1259,6 +1264,14 @@ async fn answer(
                         session,
                         agy_kept,
                         codex_kept,
+                        agy_recovery: agy_recovery.map(|claim| {
+                            let receipt = fingerprint.map(|fingerprint| run::replay::Receipt {
+                                fingerprint,
+                                scope,
+                                reply: reply.clone(),
+                            });
+                            (claim, receipt)
+                        }),
                         ..Default::default()
                     };
                     drop(start_run(state, &chat, key, sink.clone(), meta, identity, options).await?);
