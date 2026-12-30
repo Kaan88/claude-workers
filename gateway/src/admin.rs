@@ -515,8 +515,9 @@ async fn keys_command(state: &Arc<State>, cmd: &str, request: &Value) -> Value {
 }
 
 /// The limits that can be changed while the gateway runs.
-pub const LIVE_LIMITS: [&str; 19] = [
+pub const LIVE_LIMITS: [&str; 20] = [
     "max-runs",
+    "max-body",
     "max-messages",
     "max-tools",
     "max-schema",
@@ -548,14 +549,14 @@ pub fn set_limit(state: &State, name: &str, value: &str) -> Result<(), String> {
     let _one = state.changing_limits();
     let mut limits: Limits = (*state.limits()).clone();
     let old_runs = limits.max_runs;
+    let old_budget = crate::server::body_budget_kib(limits.max_body, old_runs);
     crate::config::apply_limit(&mut limits, &format!("--{name}"), value.into())?;
     let new_runs = limits.max_runs;
-    let max_body = limits.max_body;
+    let new_budget = crate::server::body_budget_kib(limits.max_body, new_runs);
     state.set_limits(limits);
     state.resize_slots(old_runs, new_runs);
-    // The bytes all request bodies may hold at once follow the number of runs.
-    let budget = |runs| crate::server::body_budget_kib(max_body, runs);
-    resize(&state.body_budget, budget(old_runs), budget(new_runs));
+    // The body budget follows both the individual body limit and the number of runs.
+    resize(&state.body_budget, old_budget, new_budget);
     // A key without a limit of its own may have as many runs as `max-runs` gives it.
     state.registry.recheck();
     Ok(())
@@ -901,6 +902,35 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[test]
+    fn picture_client_limits_defaults_allow_larger_histories_without_more_runs() {
+        let limits = Limits::default();
+        assert_eq!(limits.max_images, 100);
+        assert_eq!(limits.max_body, 64 << 20);
+        assert_eq!(limits.followup_timeout, Duration::from_secs(3600));
+        assert_eq!(limits.max_runs, 8);
+    }
+
+    #[tokio::test]
+    async fn picture_client_limits_body_can_be_edited_and_saved() {
+        let state = Arc::new(crate::state::tests::state());
+        let before = state.limits();
+        let limits = limits_view(&state);
+        let setting = limits["limits"].as_array().unwrap().iter().find(|l| l["name"] == "max-body").unwrap();
+        assert_eq!(setting["live"], true, "the panel needs an input field");
+        let size = before.max_body + 1024;
+        let change = handle(&state, &json!({"cmd":"set","name":"max-body","value":size.to_string()})).await;
+        assert_eq!(change["ok"], true, "{change}");
+        assert_eq!(state.limits().max_body, size);
+        assert_eq!(state.body_budget.available_permits(), crate::server::body_budget_kib(size, before.max_runs));
+        assert!(crate::limits::live_pairs(&state.limits()).contains(&("max-body".into(), size.to_string())));
+    }
+
+    #[test]
+    fn picture_client_limits_busy_names_gateway_capacity() {
+        assert!(crate::openai::Refusal::Busy.text().contains("gateway's own capacity limit"));
+    }
+
     #[tokio::test]
     async fn status_and_controls_hold_no_secret() {
         let state = Arc::new(crate::state::tests::state());
@@ -944,7 +974,7 @@ mod tests {
         assert!(huge["error"].as_str().unwrap().contains("at most"), "{huge}");
         assert_eq!(handle(&state, &json!({"cmd": "set", "name": "max-system", "value": "0"})).await["ok"], false);
         assert_eq!(state.limits().max_system, 2 << 20, "a refused value changes nothing");
-        let refused = handle(&state, &json!({"cmd": "set", "name": "max-body", "value": "5"})).await;
+        let refused = handle(&state, &json!({"cmd": "set", "name": "max-body", "value": "0"})).await;
         assert_eq!(refused["ok"], false);
         let bad = handle(&state, &json!({"cmd": "set", "name": "run-timeout", "value": "0"})).await;
         assert_eq!(bad["ok"], false);

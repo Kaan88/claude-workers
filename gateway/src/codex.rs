@@ -313,7 +313,8 @@ pub(crate) fn session_args(args: &mut Vec<OsString>, thread: Option<&str>) -> Op
     if args.iter().any(|arg| arg == "--ephemeral") {
         return None;
     }
-    args.extend(["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
+    let before_images = args.iter().position(|arg| arg == "-i").unwrap_or(args.len());
+    args.splice(before_images..before_images, ["-c".into(), "model_auto_compact_token_limit=10000000".into()]);
     if args.first().is_some_and(|a| a == "app-server") {
         // Its thread is named in a request (see `App`).
         return Some(());
@@ -359,6 +360,16 @@ pub(crate) fn prepare_private_home(path: &Path, env: &[(OsString, OsString)]) ->
         link_file(auth, path.join("auth.json"))?;
     }
     Ok(())
+}
+
+/// Codex 0.179.0: protocol::user_input::MAX_USER_INPUT_TEXT_CHARS. Exec uses an
+/// in-process app-server and sends it a turn/start too.
+pub(crate) const MAX_INPUT_CHARS: usize = 1 << 20;
+pub(crate) const INPUT_TOO_LONG: &str =
+    "prompt is too long: Codex accepts at most 1048576 characters of input text; compact the conversation and try again";
+
+pub(crate) fn text_fits(text: &str) -> bool {
+    text.len() <= MAX_INPUT_CHARS || text.chars().take(MAX_INPUT_CHARS + 1).count() <= MAX_INPUT_CHARS
 }
 
 /// The text of the prompt and its images, in order. Codex takes images as files beside the
@@ -457,6 +468,9 @@ fn app_counts(value: &Value) -> Usage {
 // codex-rs/protocol/src/error.rs (0.177.4). Only a terminal failure counts;
 // retryable rate-limit notices and model text never come through here.
 fn refusal(error: &Value) -> Option<Refused> {
+    if let Some(max) = input_limit(error) {
+        return Some(Refused::CodexInputTooLong(max));
+    }
     let limit = || Refused::UsageLimit(error["resets_at"].as_u64().or_else(|| error["resetsAt"].as_u64()));
     match error["codexErrorInfo"].as_str() {
         Some("contextWindowExceeded") => return Some(Refused::TooLong),
@@ -482,6 +496,24 @@ fn refusal(error: &Value) -> Option<Refused> {
         return Some(limit());
     }
     None
+}
+
+// Prefer the structured error. A CLI that only exposes the message (as exec can)
+// must match the entire sentence, with a numeric limit, not arbitrary error text.
+fn input_limit(error: &Value) -> Option<u64> {
+    let data = &error["data"];
+    if data["input_error_code"] == "input_too_large" {
+        return Some(data["max_chars"].as_u64().filter(|n| *n > 0).unwrap_or(MAX_INPUT_CHARS as u64));
+    }
+    if error["code"].as_i64().is_some_and(|code| code != -32602) {
+        return None;
+    }
+    let chars = error["message"]
+        .as_str()?
+        .trim()
+        .strip_prefix("Input exceeds the maximum length of ")?
+        .strip_suffix(" characters.")?;
+    chars.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// Emit one public summary block. The app-server's separate content field is private.
@@ -529,7 +561,7 @@ impl Translator {
             .map(|part| match part {
                 Part::Text(t) | Part::Words(t) | Part::Relayed(t) | Part::Note(t) | Part::Unclear(t) => app_text(t),
                 Part::Image(i) => {
-                    let url = format!("data:{};base64,{}", i.media_type, i.data);
+                    let url = format!("data:{};base64,{}", i.media_type, i.data());
                     serde_json::json!({"type": "image", "url": url})
                 }
             })
@@ -1301,7 +1333,7 @@ mod tests {
 
     #[test]
     fn the_prompt_marks_where_its_images_were() {
-        let png = Image { media_type: "image/png", data: "AAAA".into() };
+        let png = Image::test_png("AAAA".into());
         let mut content = Content::from("Compare ");
         content.push_image(png.clone());
         content.push_text(" with ");

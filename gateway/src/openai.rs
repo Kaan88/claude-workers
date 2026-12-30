@@ -36,6 +36,8 @@ pub enum Refusal {
     SchemaTooLarge(Over),
     SystemTooLong(Over),
     AgyInputTooLong,
+    AgyReplayTooLong,
+    CodexInputTooLong,
     NoUserMessage,
     BadEnding,
     TooLarge,
@@ -180,13 +182,15 @@ impl Refusal {
             Refusal::SchemaTooLarge(_) => "a tool's description and parameters are too large",
             Refusal::SystemTooLong(_) => "the system prompt is too long",
             Refusal::AgyInputTooLong => crate::agy::INPUT_TOO_LONG,
+            Refusal::AgyReplayTooLong => crate::agy::REPLAY_TOO_LONG,
+            Refusal::CodexInputTooLong => crate::codex::INPUT_TOO_LONG,
             Refusal::NoUserMessage => "there is no user message",
             Refusal::BadEnding => "the conversation must end with a user message or tool results",
             Refusal::TooLarge => "the request is too large",
             Refusal::TooManyValues(_) => "the request's JSON holds too many values",
             Refusal::Unreadable => "the request could not be read",
             Refusal::Unauthorized => "unauthorized",
-            Refusal::Busy => "the gateway is busy; try again shortly",
+            Refusal::Busy => "the gateway's own capacity limit was reached; try again shortly",
             Refusal::SessionBusy => "this session is still answering an earlier request; try again shortly",
             Refusal::InvalidSession => "the model-gateway-session header is invalid, repeated or not allowed here",
             Refusal::FollowupBusy => "the gateway is still answering this tool follow-up; wait before retrying",
@@ -250,7 +254,9 @@ impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
             Refusal::BadJson => "invalid_json",
-            Refusal::AgyInputTooLong => "context_length_exceeded",
+            Refusal::AgyInputTooLong | Refusal::AgyReplayTooLong | Refusal::CodexInputTooLong => {
+                "context_length_exceeded"
+            }
             Refusal::UnknownModel | Refusal::ImageModel => "model_not_found",
             Refusal::ImagesNeedCodex => "images_require_codex",
             Refusal::TooLarge | Refusal::TooManyValues(_) => "request_too_large",
@@ -297,6 +303,8 @@ impl Refusal {
             }
             Refusal::TooManyMessages(_)
             | Refusal::AgyInputTooLong
+            | Refusal::AgyReplayTooLong
+            | Refusal::CodexInputTooLong
             | Refusal::SystemTooLong(_)
             | Refusal::NoUserMessage
             | Refusal::BadEnding
@@ -1731,7 +1739,7 @@ fn attach_result_images(messages: &mut Vec<Message>) {
                 });
                 next += count;
                 *count == 0
-                    || json!(text).to_string().len() + images.map(|i| i.data.len()).sum::<usize>() <= MAX_IMAGE_RESULT
+                    || json!(text).to_string().len() + images.map(|i| i.data().len()).sum::<usize>() <= MAX_IMAGE_RESULT
             });
         if wanted > 0 && fits {
             let mut moved: Vec<Image> = Vec::with_capacity(wanted);
@@ -2668,7 +2676,7 @@ mod tests {
         }
         // A picture sent with the words is the user's too.
         let mut pictured = said(&[&asking("look")]);
-        pictured.push_image(Image { media_type: "image/png", data: "aGk=".into() });
+        pictured.push_image(Image::test_png("aGk=".into()));
         assert!(matches!(&pictured.plain().0[..], [Part::Text(_), Part::Image(_), Part::Text(note)] if *note == fence));
 
         let tool = || Message::Tool { call_id: "a".into(), text: "1".into(), is_error: false, images: vec![] };
@@ -2719,7 +2727,7 @@ mod tests {
         assert_eq!(count_values(b"[[],{}]"), 5, "an empty array or object counts once more than it is");
         assert_eq!(max_values(24 << 20), 196_608);
         assert_eq!(max_values(1000), 65_536, "a small body limit still takes an ordinary request");
-        let limits = Limits::default();
+        let limits = Limits { max_body: 24 << 20, ..Limits::default() };
         // 24 MiB of `0,` was 12.5 million values and 512 MiB as a parsed value.
         let zeros = format!(r#"{{"model":"haiku","x":[{}0]}}"#, "0,".repeat(200_000));
         let refused = json_body(zeros.as_bytes(), &limits).unwrap_err();
@@ -2946,7 +2954,7 @@ mod tests {
 
         // Too much for one answer to the CLI is left as sent; the same images in two results fit.
         let mut content = Content::default();
-        content.push_image(Image { data: "A".repeat(8 * 1024 * 1024), ..image.clone() });
+        content.push_image(Image::test_png("A".repeat(8 * 1024 * 1024)));
         let large = Message::User(content);
         let sent = vec![tool("a", &format!("{note} {note}"), 0), large.clone(), large.clone()];
         assert_eq!(attached(sent.clone()), sent);
@@ -2955,7 +2963,7 @@ mod tests {
         // JSON writes a control character as six bytes.
         let long = "\u{1b}".repeat(400_000);
         let mut content = Content::default();
-        content.push_image(Image { data: "A".repeat(14 * 1024 * 1024), ..image.clone() });
+        content.push_image(Image::test_png("A".repeat(14 * 1024 * 1024)));
         let sent = vec![tool("a", &format!("{long} {note}"), 0), Message::User(content)];
         assert!(attached(sent.clone()) == sent);
 

@@ -249,14 +249,13 @@ pub(crate) async fn reserve(
 ) -> Result<Option<Reserved>, StartError> {
     let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
     let viewer = agy::viewer_name(req.all_tools());
-    // Any nonce of the length `start` uses.
-    if !over(req.prompt(&"0".repeat(16)).1.marked_text(&viewer)) {
+    if !over(req.prompt(&super::history_nonce()?).1.marked_text(&viewer)) {
         return Ok(None);
     }
-    let too_long = StartError::AgyInputTooLong;
+    let too_long = StartError::AgyReplayTooLong;
     let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
     if over(user.clone().not_a_command().marked_text(&viewer)) {
-        return Err(too_long);
+        return Err(StartError::AgyInputTooLong);
     }
     let (id, key) = session.zip(key).ok_or(too_long)?;
     let scope = Registry::scope(id, key, None, meta);
@@ -361,8 +360,9 @@ impl Actor {
     /// pre-init, zero-turn "not found" permits sending the full request once.
     pub(super) async fn retry_missing_agy(&mut self) -> Result<(), End> {
         let retry = self.agy_retry.take().ok_or(End::CliGone)?;
+        log::line(format_args!("Antigravity restart: saved conversation not found before accepting input"));
         let Some(input) = retry.input else {
-            self.emit(Event::Error(agy::INPUT_TOO_LONG.into())).await;
+            self.emit(Event::Error(agy::REPLAY_TOO_LONG.into())).await;
             return Err(End::CliFailed);
         };
         let Process::Pipe { child, pid, .. } = &mut self.process else { return Err(End::Internal) };
@@ -427,8 +427,11 @@ impl Actor {
         }
         self.agy = Some(agy::Translator::default());
         self.agy_id = None;
+        log::line(format_args!(
+            "Antigravity restart: the previous process cannot continue with the results and new words"
+        ));
         let Some(input) = words.replay else {
-            self.emit(Event::Error(agy::INPUT_TOO_LONG.into())).await;
+            self.emit(Event::Error(agy::REPLAY_TOO_LONG.into())).await;
             return Err(End::CliFailed);
         };
         self.spawn_agy(args, input)

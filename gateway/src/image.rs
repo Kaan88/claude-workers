@@ -8,6 +8,7 @@
 //! data never appears in a log, an error or `Debug` output.
 
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -26,30 +27,66 @@ const FORMATS: [(&str, Sniff); 4] = [
 ];
 
 /// One checked image.
-#[derive(Clone, PartialEq, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Image {
     pub media_type: &'static str,
-    /// Standard, padded base64, exactly as the client sent it.
-    pub data: String,
+    #[serde(serialize_with = "serialize_data")]
+    data: Arc<ImageData>,
+}
+
+// Clones used for history, handoff and the viewer share both the immutable bytes
+// and the lazy ID. Neither equality nor the serialized history depends on the cache.
+struct ImageData {
+    base64: String,
+    id: OnceLock<String>,
+}
+
+fn serialize_data<S: serde::Serializer>(data: &ImageData, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&data.base64)
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.media_type == other.media_type && (Arc::ptr_eq(&self.data, &other.data) || self.data() == other.data())
+    }
 }
 
 impl fmt::Debug for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Image").field("media_type", &self.media_type).field("base64_len", &self.data.len()).finish()
+        f.debug_struct("Image").field("media_type", &self.media_type).field("base64_len", &self.data().len()).finish()
     }
 }
 
 impl Image {
-    /// The image as a content block of the CLI's stream-json input (an Anthropic image block).
+    fn new(media_type: &'static str, base64: String) -> Self {
+        Self { media_type, data: Arc::new(ImageData { base64, id: OnceLock::new() }) }
+    }
+
+    /// Standard, padded base64, exactly as the client sent it.
+    pub fn data(&self) -> &str {
+        &self.data.base64
+    }
+
+    pub(crate) fn into_data(self) -> String {
+        Arc::try_unwrap(self.data).map_or_else(|data| data.base64.clone(), |data| data.base64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_png(data: String) -> Self {
+        Self::new("image/png", data)
+    }
+
     /// The image as MCP tool result content (`{"type": "image", "data", "mimeType"}`).
     pub fn mcp_block(&self) -> Value {
-        serde_json::json!({"type": "image", "data": self.data, "mimeType": self.media_type})
+        serde_json::json!({"type": "image", "data": self.data(), "mimeType": self.media_type})
     }
 
     /// A short name for the image, the same whenever the client sends it again.
-    pub(crate) fn id(&self) -> String {
+    pub(crate) fn id(&self) -> &str {
         use sha2::{Digest, Sha256};
-        Sha256::digest(&self.data)[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+        self.data.id.get_or_init(|| {
+            Sha256::digest(self.data().as_bytes())[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+        })
     }
 
     /// What stands in a text for an image that AGY's model has to ask for.
@@ -57,8 +94,9 @@ impl Image {
         format!("[picture {}: look at it with the tool {viewer}]", self.id())
     }
 
+    /// The image as a content block of the CLI's stream-json input (an Anthropic image block).
     pub fn block(&self) -> Value {
-        json!({"type": "image", "source": {"type": "base64", "media_type": self.media_type, "data": self.data}})
+        json!({"type": "image", "source": {"type": "base64", "media_type": self.media_type, "data": self.data()}})
     }
 
     /// An OpenAI image URL: only `data:image/<type>[;...];base64,<data>`.
@@ -89,21 +127,21 @@ impl Image {
         if !sniff(&head) {
             return Err(Refusal::ImageType);
         }
-        Ok(Image { media_type: name, data: data.to_string() })
+        Ok(Image::new(name, data.to_string()))
     }
 
     /// An image file's bytes (one the Codex CLI's model generated): taken when they begin with
     /// the signature of a format the gateway knows, whatever the file is called.
     pub fn from_bytes(bytes: &[u8]) -> Option<Image> {
         let (name, _) = FORMATS.iter().find(|(_, sniff)| sniff(bytes))?;
-        Some(Image { media_type: name, data: encode(bytes) })
+        Some(Image::new(name, encode(bytes)))
     }
 
     /// The image's bytes. None for data that is not the base64 [`Image::from_base64`] lets in.
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        let size = decoded_len(&self.data)?;
+        let size = decoded_len(self.data())?;
         let mut out = Vec::with_capacity(size + 2);
-        for quad in self.data.as_bytes().chunks(4) {
+        for quad in self.data().as_bytes().chunks(4) {
             let bits = quad.iter().fold(0u32, |acc, &c| (acc << 6) | u32::from(value(c).unwrap_or(0)));
             out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
         }
@@ -119,7 +157,7 @@ impl Image {
     /// The image as markdown with a `data:` URL: how an answer carries it where the protocol
     /// has no image output.
     pub fn markdown(&self) -> String {
-        format!("![image](data:{};base64,{})", self.media_type, self.data)
+        format!("![image](data:{};base64,{})", self.media_type, self.data())
     }
 }
 
@@ -204,7 +242,7 @@ mod tests {
         let limits = Limits::default();
         let img = Image::from_url(&format!("data:image/png;base64,{PNG}"), &limits).unwrap();
         assert_eq!(img.media_type, "image/png");
-        assert_eq!(img.data, PNG);
+        assert_eq!(img.data(), PNG);
         assert_eq!(img.block()["source"]["media_type"], "image/png");
         assert!(Image::from_url(&format!("DATA:image/PNG;name=x.png;base64,{PNG}"), &limits).is_ok());
         assert!(Image::from_base64("image/png", PNG, &limits).is_ok());
@@ -251,22 +289,34 @@ mod tests {
             assert_eq!(encode(bytes), text);
         }
         let all: Vec<u8> = (0..=255u8).chain(0..7).collect();
-        let image = Image { media_type: "image/png", data: encode(&all) };
+        let image = Image::test_png(encode(&all));
         assert_eq!(image.bytes().as_deref(), Some(&all[..]));
         // A file's bytes are taken by their signature; what is no image is not taken.
         let png = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
         let read = Image::from_bytes(&png.bytes().unwrap()).unwrap();
-        assert_eq!((read.media_type, read.data.as_str(), read.extension()), ("image/png", PNG, "png"));
+        assert_eq!((read.media_type, read.data(), read.extension()), ("image/png", PNG, "png"));
         assert_eq!(read.markdown(), format!("![image](data:image/png;base64,{PNG})"));
         const JPEG_HEAD: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00];
         assert_eq!(Image::from_bytes(JPEG_HEAD).map(|i| i.media_type), Some("image/jpeg"));
         assert!(Image::from_bytes(b"<svg/>").is_none() && Image::from_bytes(b"").is_none());
-        assert!(Image { media_type: "image/png", data: "not base64".into() }.bytes().is_none());
+        assert!(Image::test_png("not base64".into()).bytes().is_none());
+    }
+
+    #[test]
+    fn clones_share_one_lazy_id_without_changing_history() {
+        let image = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
+        let copy = image.clone();
+        let other = Image::from_base64("image/png", PNG, &Limits::default()).unwrap();
+        assert!(image.data.id.get().is_none());
+        assert!(std::ptr::eq(image.id(), copy.id()));
+        assert!(other.data.id.get().is_none());
+        assert_eq!(image, other);
+        assert_eq!(json!(image), json!({"media_type":"image/png", "data":PNG}));
     }
 
     #[test]
     fn debug_shows_no_data() {
-        let img = Image { media_type: "image/png", data: "SECRETPIXELS".into() };
+        let img = Image::test_png("SECRETPIXELS".into());
         assert!(!format!("{img:?}").contains("SECRETPIXELS"));
     }
 }

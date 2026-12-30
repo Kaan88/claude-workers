@@ -946,7 +946,7 @@ fn results_of(
     key: Option<&Secret>,
     history_limits: Option<&crate::config::Limits>,
     other_cli: impl Fn(&run::RunHandle) -> bool,
-    can_start: impl Fn() -> Result<(), StartError>,
+    can_start: impl FnOnce() -> Result<(), StartError>,
 ) -> Result<Follow, Refusal> {
     let (results, words, new_turn) = match after {
         Some(openai::AfterResults::Reminders(with)) => (with, None, false),
@@ -981,7 +981,17 @@ fn results_of(
         // A stateless Claude or Codex client may send just the current tool round.
         (fresh_allowed && handle.tools != chat.tools).then_some(run::Restart::Tools)
     };
-    let Some(why) = restart else { return Ok(Follow { results, words, room: None }) };
+    let Some(why) = restart else {
+        // Check exactly the text turn/steer would send, before taking the calls or saving a
+        // receipt. The client can still supply these results with a shorter message.
+        if handle.model == chat.model
+            && state.routing().is_codex(&handle.model)
+            && words.as_ref().is_some_and(|said| !crate::codex::text_fits(&said.text()))
+        {
+            return Err(Refusal::CodexInputTooLong);
+        }
+        return Ok(Follow { results, words, room: None });
+    };
     can_start().map_err(|e| start_refusal(state, chat, e))?;
     let ended = run::abandon(&state.registry, &results, key);
     if ended.is_some() {
@@ -1159,19 +1169,33 @@ async fn answer(
         };
         let history_limits = (session.is_some() || backend == run::Backend::Agy).then_some(limits.as_ref());
         // Asked before a waiting run is ended for a request that cannot start.
+        let cap = key_cap(state, identity);
         let kept = if backend == run::Backend::Agy {
             run::agy_session::reserve(state, &chat, &limits, session, key.as_ref(), &meta).await
         } else {
             Ok(None)
         };
-        let too_long = kept.is_err();
-        let named = identity.id.as_deref().zip(key_cap(state, identity));
+        // Do not flatten the whole Codex history on every live tool result. Check
+        // it only when replacing a waiting run or starting a fresh one.
+        let reserve_codex = || {
+            if backend == run::Backend::Codex {
+                run::reserve_codex(state, &chat, &limits, session, key.as_ref(), &meta, cap)
+            } else {
+                Ok(None)
+            }
+        };
+        let mut checked = None;
+        let named = identity.id.as_deref().zip(cap);
         let other_cli = |h: &run::RunHandle| session.is_none() && h.is_agy() != (backend == run::Backend::Agy);
-        let can_start = || run::can_start(state, named, account, (public, too_long));
+        let can_start = || {
+            let codex = checked.get_or_insert_with(reserve_codex);
+            let error = kept.as_ref().err().or_else(|| codex.as_ref().err()).copied();
+            run::can_start(state, named, account, (public, error))
+        };
         let Follow { results, words, room: room_coming } =
             results_of(state, &chat, after, key.as_ref(), history_limits, other_cli, can_start)?;
         // Neither way to give them to the run that waits is open: it goes on waiting.
-        if let (run::Backend::Agy, true, Some(said)) = (backend, too_long, &words) {
+        if let (run::Backend::Agy, true, Some(said)) = (backend, kept.is_err(), &words) {
             let waiting = state.registry.waiting_all(&results, key.as_ref()).into_iter().flatten().next();
             if waiting.is_some_and(|h| !run::agy_session::words_fit(&h, &results, said)) {
                 return Err(Refusal::AgyInputTooLong);
@@ -1185,14 +1209,29 @@ async fn answer(
                 if let Some(replay) = retry(room_coming.is_some())? {
                     break 'attach Some(replay);
                 }
-                let agy_kept = kept.map_err(|_| Refusal::AgyInputTooLong)?;
+                let codex_kept = checked.unwrap_or_else(reserve_codex).map_err(|e| start_refusal(state, &chat, e))?;
+                let agy_kept = kept.map_err(|e| {
+                    if e == StartError::AgyReplayTooLong && openai::tool_followup_boundary(&chat.messages).is_some() {
+                        log::line(format_args!(
+                            "Antigravity replay refused: no matching run for tool results and history exceeds the input limit"
+                        ));
+                    }
+                    start_refusal(state, &chat, e)
+                })?;
                 let next = if let (Some(id), Some(key)) = (session, key.as_ref()) {
                     if state.is_draining() || *state.shutdown.borrow() {
                         return Err(Refusal::Draining);
                     }
                     state
                         .registry
-                        .next_turn(id, key, account_name, &meta, (&chat, &limits), can_start())
+                        .next_turn(
+                            id,
+                            key,
+                            account_name,
+                            &meta,
+                            (&chat, &limits),
+                            run::can_start(state, named, account, (public, None)),
+                        )
                         .map_err(|e| start_refusal(state, &chat, e))?
                 } else {
                     run::Next::New(None)
@@ -1216,6 +1255,7 @@ async fn answer(
                         account: account.cloned(),
                         session,
                         agy_kept,
+                        codex_kept,
                         ..Default::default()
                     };
                     drop(start_run(state, &chat, key, sink.clone(), meta, identity, options).await?);
@@ -1322,6 +1362,8 @@ fn start_refusal(state: &State, chat: &openai::ChatRequest, error: StartError) -
         StartError::Draining => Refusal::Draining,
         StartError::PublicOff => Refusal::PublicOff,
         StartError::AgyInputTooLong => Refusal::AgyInputTooLong,
+        StartError::AgyReplayTooLong => Refusal::AgyReplayTooLong,
+        StartError::CodexInputTooLong => Refusal::CodexInputTooLong,
         StartError::KeyBusy => Refusal::KeyBusy,
         StartError::Cli => match run::Backend::of(&state.routing(), &chat.model) {
             run::Backend::Claude => Refusal::CliStart,
@@ -1342,6 +1384,9 @@ async fn image_answer(
     (reply, lease): (images::Reply, Arc<image_work::Lease>),
 ) -> Result<Response<Body>, Refusal> {
     let created = crate::keys::now();
+    // Image requests bypass the normal chat preflight and have no saved thread.
+    run::reserve_codex(state, chat, &state.limits(), None, None, meta, None)
+        .map_err(|e| start_refusal(state, chat, e))?;
     let mut images = Vec::with_capacity(reply.count);
     for index in 0..reply.count {
         if meta.public && !state.public.is_on() {
@@ -2321,9 +2366,10 @@ mod tests {
         assert_eq!(body_time(0), Duration::from_secs(30));
         assert_eq!(body_time(1 << 20), Duration::from_secs(30 + 32));
         assert_eq!(body_time(24 << 20), Duration::from_secs(30 + 768));
+        assert_eq!(body_time(64 << 20), Duration::from_secs(30 + 2048));
         // A named key: a body for each run it may have and one more, and never every body.
         let limits = crate::config::Limits::default();
-        let per_body = (24 << 20) / 1024;
+        let per_body = limits.max_body.div_ceil(1024);
         let mut key = Identity { id: Some("abc".into()), ..Identity::anonymous("phone") };
         assert_eq!(key_share_kib(&key, &limits), 5 * per_body, "half of 8 runs, and one more");
         key.max_runs = Some(1);

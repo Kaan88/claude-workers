@@ -266,12 +266,12 @@ Limits     Gateway-wide
 Config /etc/model-gateway.conf    ☑ Save each change to config
 [Save all live limits] [Refresh]
 max-runs   [live]         Current 8 runs       New “8”          [Apply D]
-max-body   [at restart]   Current 25165824 B   Changes at restart
+max-body   [live]         Current 67108864 B   New “67108864”   [Apply D]
 ```
 
 - **Save each change to config** and **Save all live limits** require a reported config file. Display a command-line override beside the affected row. Each live row has a labelled editor and **Apply**, D until valid and changed. Confirm the affected scope. In-progress runs retain their captured limits.
-- Numeric live rows in the sample are `max-runs 8`, `max-messages 2048`, `max-tools 128`, `max-schema 65536 B`, `max-system 1048576 B`, `max-calls 64`, `max-rounds 1000`, `max-images 20`, `output-tokens 128000`, `ignore-max-tokens-from 32000`, `followup-timeout 1800 s`, `run-timeout 10800 s`, `heartbeat 15 s`. **client-note** is an On switch. **thinking** is `‹request | always›`, selected `request`.
-- Read-only restart rows are `max-body 25165824 B`, `max-image-bytes 5242880 B`, `auth-failures 5`, `lockout 300 s`. Render actual reported descriptors, units, bounds, and live flags, including unfamiliar future rows.
+- Numeric live rows in the sample are `max-runs 8`, `max-messages 2048`, `max-tools 128`, `max-schema 65536 B`, `max-system 1048576 B`, `max-calls 64`, `max-rounds 1000`, `max-body 67108864 B`, `max-images 100`, `output-tokens 128000`, `ignore-max-tokens-from 32000`, `followup-timeout 3600 s`, `run-timeout 10800 s`, `heartbeat 15 s`. **client-note** is an On switch. **thinking** is `‹request | always›`, selected `request`.
+- Read-only restart rows are `max-image-bytes 5242880 B`, `auth-failures 5`, `lockout 300 s`. Render actual reported descriptors, units, bounds, and live flags, including unfamiliar future rows.
 - **Empty:** “No limits reported by this gateway version.” **Error:** “max-runs is outside the allowed range. Enter {min}–{max}.” Sources: `gateway-desktop/src/{admin,config,limits}.rs`, `gateway-desktop/desktop/src/pages.rs`.
 
 **Access**

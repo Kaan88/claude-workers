@@ -53,9 +53,9 @@ impl Reply {
         let data = images
             .into_iter()
             .map(|result| match self.format {
-                ResponseFormat::Base64 => Item::B64Json(result.image.data),
+                ResponseFormat::Base64 => Item::B64Json(result.image.into_data()),
                 ResponseFormat::Url => {
-                    Item::Url(format!("data:{};base64,{}", result.image.media_type, result.image.data))
+                    Item::Url(format!("data:{};base64,{}", result.image.media_type, result.image.data()))
                 }
             })
             .collect();

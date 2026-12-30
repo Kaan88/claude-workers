@@ -41,6 +41,8 @@ fn stamp(message: &Message) -> Option<Stamp> {
         }
         digest.finalize().into()
     } else {
+        // User content and tool results include image media types, data and order in their
+        // serialized forms. The idle thread stores only this digest of the message.
         Sha256::digest(serde_json::to_vec(message).ok()?).into()
     };
     Some(Stamp { role: role(message), hash })
@@ -522,7 +524,9 @@ impl Saved {
             return false;
         }
         let Some(Message::User(user)) = req.messages.last() else { return false };
-        req.images() == 0
+        // Replay a new turn containing pictures in a fresh private directory. A saved
+        // thread keeps its first directory, not a growing collection of later image files.
+        user.images() == 0
             && !user.text().trim().is_empty()
             && codex_rollout::intact(&self.dir.cfg.join("codex"), &self.thread, self.offset)
     }
@@ -530,7 +534,7 @@ impl Saved {
 
 /// A saved thread taken out for a request of its session. Unless the request's process starts
 /// (`spent`), it goes back when this is dropped.
-pub(super) struct Reserved {
+pub(crate) struct Reserved {
     state: Arc<State>,
     saved: Option<Saved>,
     /// The key's limit as the request came (see `State::key_runs`).

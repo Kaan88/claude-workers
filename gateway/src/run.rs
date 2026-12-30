@@ -292,11 +292,12 @@ fn review_reset_keeps_milliseconds_until_retry_after_is_written() {
 pub struct RunError {
     pub message: Cow<'static, str>,
     pub throttle: Option<Throttle>,
+    context_length: bool,
 }
 
 impl From<&'static str> for RunError {
     fn from(message: &'static str) -> Self {
-        Self { message: message.into(), throttle: None }
+        Self { message: message.into(), throttle: None, context_length: false }
     }
 }
 
@@ -318,7 +319,14 @@ impl RunError {
             }
             Throttle::Capacity => format!("the gateway's {login} is temporarily short of capacity; try again later"),
         };
-        Self { message: message.into(), throttle: Some(throttle) }
+        Self { message: message.into(), throttle: Some(throttle), context_length: false }
+    }
+
+    fn codex_input_too_long(max: u64) -> Self {
+        let message = format!(
+            "prompt is too long: Codex accepts at most {max} characters of input text; compact the conversation and try again"
+        );
+        Self { message: message.into(), throttle: None, context_length: true }
     }
 
     pub(crate) fn annotate(&self, detail: &mut serde_json::Value, streamed: bool) {
@@ -349,6 +357,7 @@ impl RunError {
                 code: "capacity_unavailable",
                 param: None,
             },
+            None if self.context_length => failure(PROMPT_TOO_LONG),
             None => failure(&self.message),
         }
     }
@@ -425,7 +434,7 @@ pub struct Failure {
 pub fn failure(message: &str) -> Failure {
     let of = |status, anthropic, openai, code, param| Failure { status, anthropic, openai, code, param };
     match message {
-        PROMPT_TOO_LONG | agy::INPUT_TOO_LONG => {
+        PROMPT_TOO_LONG | agy::INPUT_TOO_LONG | agy::REPLAY_TOO_LONG => {
             of(400, "invalid_request_error", "invalid_request_error", "context_length_exceeded", Some("messages"))
         }
         SHUTTING_DOWN => of(503, "api_error", "server_error", "server_error", None),
@@ -595,6 +604,8 @@ pub struct RunHandle {
     key: Option<Secret>,
     pub tools: Vec<ToolDef>,
     mcp_tx: mpsc::Sender<McpCall>,
+    /// Keep the MCP request limit the run started with when max-body is changed live.
+    pub(crate) mcp_body_limit: usize,
     pub(crate) terminal_tools: Option<std::sync::mpsc::SyncSender<()>>,
     /// Antigravity with tools: the results it cannot take at once.
     pub(crate) long_results: Option<agy::LongResults>,
@@ -1485,6 +1496,8 @@ async fn ask_catalog(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     AgyInputTooLong,
+    AgyReplayTooLong,
+    CodexInputTooLong,
     Draining,
     /// A public request, and public access was switched off.
     PublicOff,
@@ -1495,6 +1508,47 @@ pub enum StartError {
     Internal,
 }
 
+// Preflight and launch need fences of the same length, not the same value.
+fn history_nonce() -> Result<String, StartError> {
+    random_hex(8).map_err(|_| StartError::Internal)
+}
+
+fn codex_fits(text: &str, app_server: bool) -> bool {
+    // Exec strips an initial UTF-8 BOM on stdin. JSON-RPC strings have no such handling.
+    codex::text_fits(if app_server { text } else { text.strip_prefix('\u{feff}').unwrap_or(text) })
+}
+
+/// Reserve the exact thread when it is the only way the request can fit. As for
+/// AGY, a refusal here prevents a restart, not delivery of results to a live run.
+pub(crate) fn reserve_codex(
+    state: &Arc<State>,
+    req: &ChatRequest,
+    limits: &Limits,
+    session: Option<[u8; 32]>,
+    key: Option<&Secret>,
+    meta: &RunMeta,
+    cap: Option<usize>,
+) -> Result<Option<conversation::Reserved>, StartError> {
+    let prompt = req.prompt(&history_nonce()?).1;
+    let text = if prompt.images() > 0 { codex::prompt(&prompt).0 } else { prompt.text() };
+    let app_server = !req.tools.is_empty();
+    if codex_fits(&text, app_server) {
+        return Ok(None);
+    }
+    let too_long = StartError::CodexInputTooLong;
+    let (id, key) = session.zip(key).ok_or(too_long)?;
+    let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
+    if !codex_fits(&user.clone().not_a_command().text(), app_server) {
+        return Err(too_long);
+    }
+    let scope = Registry::scope(id, key, None, meta);
+    let kept = conversation::reserve_thread(state, scope, cap).ok_or(too_long)?;
+    if !kept.matches(req, limits) {
+        return Err(too_long);
+    }
+    Ok(Some(kept))
+}
+
 /// Whether a fresh run can start once a waiting run is ended for it, as far as that can be known.
 /// Every request asks this before it ends one: a run must not be lost to a request that is then
 /// refused. `key` is the named key's id with the most runs it may have; `public` a request that
@@ -1503,7 +1557,7 @@ pub(crate) fn can_start(
     state: &State,
     key: Option<(&str, usize)>,
     account: Option<&crate::config::ClaudeAccount>,
-    (public, too_long): (bool, bool),
+    (public, too_long): (bool, Option<StartError>),
 ) -> Result<(), StartError> {
     if state.is_draining() || *state.shutdown.borrow() {
         return Err(StartError::Draining);
@@ -1511,8 +1565,8 @@ pub(crate) fn can_start(
     if public && !state.public.is_on() {
         return Err(StartError::PublicOff);
     }
-    if too_long {
-        return Err(StartError::AgyInputTooLong);
+    if let Some(error) = too_long {
+        return Err(error);
     }
     room_for(state, key, account)
 }
@@ -1587,6 +1641,7 @@ pub(crate) struct StartOptions {
     pub room_coming: Option<Inherited>,
     pub image: Option<Arc<image_work::Lease>>,
     pub agy_kept: Option<agy_session::Reserved>,
+    pub codex_kept: Option<conversation::Reserved>,
     /// The operator's own test.
     pub operator: bool,
     /// In place of a CLI's process.
@@ -1771,11 +1826,10 @@ async fn launch(
     let scope = session
         .zip(key.as_ref())
         .map(|(id, k)| Registry::scope(id, k, account.as_ref().map(|a| a.name.as_str()), &meta));
-    let mut codex_scope =
-        scope.filter(|_| backend == Backend::Codex && req.images() == 0 && req.assistant_prefill.is_none());
+    let mut codex_scope = scope.filter(|_| backend == Backend::Codex && req.assistant_prefill.is_none());
     let mut inherited = room_coming.unwrap_or_default();
     // Before it waits: another request's run could take the thread's place meanwhile.
-    let mut thread = scope.and_then(|s| conversation::reserve_thread(state, s, key_cap));
+    let mut thread = options.codex_kept.or_else(|| scope.and_then(|s| conversation::reserve_thread(state, s, key_cap)));
     // Asked before (see `can_start`), but things can have changed. A run of the key may still be
     // on its way out here, so the key's limit is looked at below.
     match room_for(state, None, account.as_ref()) {
@@ -1801,8 +1855,7 @@ async fn launch(
     let mut resumes = backend == Backend::Codex && thread.as_ref().is_some_and(|t| t.matches(req, &limits));
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
-    let nonce = random_hex(8).map_err(|_| StartError::Internal)?;
-    let (mut system, prompt) = req.prompt(&nonce);
+    let (mut system, prompt) = req.prompt(&history_nonce()?);
     let mut notes = req.notes();
     // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
     if limits.client_note && !req.tools.is_empty() {
@@ -1831,7 +1884,7 @@ async fn launch(
 
     let dir = RunDir::create(&run_id).map_err(|_| StartError::Internal)?;
     let private = dir.restrict().await;
-    if !private || prompt.images() > 0 {
+    if !private {
         resumes = false;
         codex_scope = None;
     }
@@ -1856,18 +1909,47 @@ async fn launch(
         (Backend::Codex, Some(codex_path), _) => {
             // Codex takes images as files: each goes into the run's private directory, and only
             // its path, which says nothing of the request, is an argument.
-            let (dir, text, files) = if prompt.images() > 0 {
+            let saved = thread.as_ref().filter(|_| resumes).and_then(conversation::Reserved::thread);
+            let has_tools = !req.tools.is_empty();
+            let private_home = if let Some(s) = saved {
+                codex_work = Some(s.dir.work.clone());
+                Some(s.dir.cfg.join("codex"))
+            } else if image.is_some() || codex_scope.is_some() || (private && has_tools) {
+                let path = dir.cfg.join("codex");
+                codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
+            } else {
+                None
+            };
+            if private_home.is_none() {
+                codex_scope = None;
+            }
+            // Without a private home the app-server would read the user's own configuration.
+            takes_lines = private_home.is_some() && has_tools;
+            let (text, images) = if saved.is_some() {
+                let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
+                (user.clone().not_a_command().text(), Vec::new())
+            } else if prompt.images() > 0 {
+                codex::prompt(&prompt)
+            } else {
+                (prompt.text(), Vec::new())
+            };
+            // Check again: a saved thread can expire while waiting for a slot.
+            if !codex_fits(&text, takes_lines) {
+                return Err(StartError::CodexInputTooLong);
+            }
+            let (dir, files) = if images.is_empty() {
+                (dir, Vec::new())
+            } else {
                 let lease = image.clone();
                 image_work::blocking(move || {
                     let _lease = lease;
-                    let (text, images) = codex::prompt(&prompt);
                     let mut files = Vec::with_capacity(images.len());
                     for (n, image) in images.iter().enumerate() {
                         let bytes = image.bytes().ok_or(StartError::Internal)?;
                         let name = format!("image-{}.{}", n + 1, image.extension());
                         files.push(dir.write_private(&name, &bytes).map_err(|_| StartError::Internal)?);
                     }
-                    Ok::<_, StartError>((dir, text, files))
+                    Ok::<_, StartError>((dir, files))
                 })
                 .await
                 .map_err(|refusal| {
@@ -1877,11 +1959,9 @@ async fn launch(
                         StartError::Internal
                     }
                 })??
-            } else {
-                (dir, prompt.text(), Vec::new())
             };
             // The tool's own limit from the gateway's limit as it is now, as for Claude below.
-            let mut endpoint = (!req.tools.is_empty()).then(|| codex::Endpoint {
+            let mut endpoint = has_tools.then(|| codex::Endpoint {
                 port: state.mcp_port,
                 run_id: &run_id,
                 tool_timeout: cli::mcp_tool_timeout(limits.followup_timeout),
@@ -1901,30 +1981,12 @@ async fn launch(
                 endpoint.late_yield = took;
             }
             let catalog = dir.write_private("models.json", &catalog).map_err(|_| StartError::Internal)?;
-            let saved = thread.as_ref().filter(|_| resumes).and_then(conversation::Reserved::thread);
-            let private_home = if let Some(s) = saved {
-                codex_work = Some(s.dir.work.clone());
-                Some(s.dir.cfg.join("codex"))
-            } else {
-                (image.is_some() || codex_scope.is_some() || (private && endpoint.is_some())).then_some(()).and_then(
-                    |_| {
-                        let path = dir.cfg.join("codex");
-                        codex::prepare_private_home(&path, &state.codex_env).ok().map(|()| path)
-                    },
-                )
-            };
-            if private_home.is_none() {
-                codex_scope = None;
-            }
             let session = codex::Session {
                 work: codex_work.as_ref().unwrap_or(&dir.work),
                 private_home: private_home.as_deref(),
-                // Only a run that can wait for tools can be sent words. Without a private home
-                // the app-server would read the user's own configuration.
-                app_server: private_home.is_some() && endpoint.is_some(),
+                app_server: takes_lines,
                 tier: routing.codex_tiers.get(&req.model).copied(),
             };
-            takes_lines = session.app_server;
             let work = session.work;
             let mut args =
                 codex::arguments(session, upstream, effort, &catalog, system_file.as_deref(), endpoint, &files)
@@ -1932,12 +1994,6 @@ async fn launch(
             if codex_scope.is_some() {
                 codex::session_args(&mut args, saved.map(|s| s.thread.as_str())).ok_or(StartError::Internal)?;
             }
-            let text = if saved.is_some() {
-                let Some(openai::Message::User(user)) = req.messages.last() else { return Err(StartError::Internal) };
-                user.clone().not_a_command().text()
-            } else {
-                text
-            };
             let text = if takes_lines {
                 let going_on = saved.map(|s| s.thread.as_str());
                 let (lines, reader) = codex::app_server(upstream, work, &text, &files, going_on);
@@ -2016,7 +2072,7 @@ async fn launch(
                     input = Some(next);
                 }
             }
-            (command, input.ok_or(StartError::AgyInputTooLong)?, dir, None)
+            (command, input.ok_or(StartError::AgyReplayTooLong)?, dir, None)
         }
         _ => {
             // Images need the CLI's stream-json input, and so does a run that can be told more: a
@@ -2114,6 +2170,7 @@ async fn launch(
         mcp_tx,
         terminal_tools,
         long_results,
+        mcp_body_limit: limits.max_body + 64 * 1024,
         follow_tx,
         parked: Mutex::new(None),
         retries: Mutex::default(),
@@ -2952,6 +3009,7 @@ impl Actor {
                     });
                     let error = match why {
                         Some(stream::Refused::TooLong) => PROMPT_TOO_LONG.into(),
+                        Some(stream::Refused::CodexInputTooLong(max)) => RunError::codex_input_too_long(max),
                         Some(stream::Refused::UsageLimit(resets_at)) => {
                             RunError::throttled(backend, Throttle::usage(resets_at, crate::keys::unix_time()))
                         }
@@ -3459,6 +3517,8 @@ impl Actor {
         let id = thread.clone();
         let offset = tokio::task::spawn_blocking(move || codex_rollout::checkpoint(&home, &id, start)).await.ok()??;
         let dir = match self.saved.take() {
+            // Keep the original home, workspace and any localImage files together. The
+            // resumed run itself writes no new input image files (see Saved::matches).
             Some(s) => s.dir,
             None => self.dir.take()?,
         };
@@ -3635,6 +3695,9 @@ impl Actor {
         }
         self.state.stats.run_ended(end.describe());
         let meta = &self.handle.meta;
+        if self.agy.is_some() && self.parked_until.is_some() && self.pending_done.is_none() {
+            log::line(format_args!("Antigravity stopped while waiting for tool results: {}", end.describe()));
+        }
         log::line(format_args!("run ended: {} (key {}, {})", end.describe(), meta.label, meta.route));
         // One-off runs return slot and place here, long after their answer: a request that finds
         // no room meanwhile waits for them. Saved threads released it before publishing Done.
@@ -3841,6 +3904,7 @@ mod tests {
             mcp_tx,
             terminal_tools: None,
             long_results: None,
+            mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
             retries: Mutex::default(),
@@ -3946,9 +4010,11 @@ mod tests {
         let state = Arc::new(crate::state::tests::state());
         let max = state.limits().max_runs;
         let check =
-            |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, (false, false));
+            |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, (false, None));
         assert_eq!(check(None, None), Ok(()));
-        assert_eq!(can_start(&state, None, None, (false, true)), Err(StartError::AgyInputTooLong));
+        for error in [StartError::AgyInputTooLong, StartError::AgyReplayTooLong, StartError::CodexInputTooLong] {
+            assert_eq!(can_start(&state, None, None, (false, Some(error))), Err(error));
+        }
 
         let mut account = crate::config::ClaudeAccount { name: "work".into(), keys: vec![], dir: std::env::temp_dir() };
         assert_eq!(check(None, Some(&account)), Ok(()));
@@ -3974,7 +4040,7 @@ mod tests {
         assert_eq!(check(None, None), Ok(()), "there is a free one");
 
         state.public.set(false).unwrap();
-        assert_eq!(can_start(&state, None, None, (true, false)), Err(StartError::PublicOff));
+        assert_eq!(can_start(&state, None, None, (true, None)), Err(StartError::PublicOff));
         assert_eq!(check(None, None), Ok(()), "a direct request is not touched");
         state.draining.store(true, Ordering::SeqCst);
         assert_eq!(check(None, None), Err(StartError::Draining));
@@ -4243,6 +4309,7 @@ mod tests {
             mcp_tx: mpsc::channel(1).0,
             terminal_tools: None,
             long_results: None,
+            mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
             retries: Mutex::default(),
@@ -4283,6 +4350,7 @@ mod tests {
                 mcp_tx: mpsc::channel(1).0,
                 terminal_tools: None,
                 long_results: None,
+                mcp_body_limit: Limits::default().max_body + 64 * 1024,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
                 retries: Mutex::default(),

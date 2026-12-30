@@ -518,7 +518,7 @@ curl http://<host>:18090/v1/chat/completions \
 ```
 
 **A tool call, there and back.** The first request offers a tool; the answer ends with
-`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 1800 s):
+`finish_reason: "tool_calls"` and the run waits (up to `--followup-timeout`, 3600 s):
 
 ```
 curl http://<host>:18090/v1/chat/completions \
@@ -789,10 +789,13 @@ Antigravity models, which take no account.
 
 ### Keeping a Codex thread between turns
 
-Send `model-gateway-session` on authenticated Codex text requests, including
-tool replies. Use a random ID per conversation and resend the complete history.
-**This opts into temporary storage of the transcript on the gateway machine.**
-The gateway retains a private Codex home and work directory between turns.
+Send `model-gateway-session` on authenticated Codex Chat Completions or Messages
+requests, including tool replies. Use a random ID per conversation and resend
+the complete history.
+**This opts into temporary storage of the transcript and input pictures on the gateway machine.**
+The gateway retains a private Codex home, work directory and the files of any
+pictures sent with the starting prompt. Picture sizes and counts are still
+subject to the request limits.
 It discards them on expiry (`--codex-session-idle-timeout`, default 1800 seconds,
 cleanup every two seconds), eviction or graceful shutdown. Crash leftovers
 are covered by the run-directory sweep. Stored threads count toward named-key
@@ -804,10 +807,14 @@ settings and history followed by one new user message, `codex exec resume`
 (with tools `thread/resume` of `codex app-server`) gets only that message. Each process gets the locked catalog and a
 new tool endpoint and secret when tools are enabled. Reported usage excludes
 prior turns, including with `model-gateway-usage: response`.
-Changed history, missing or compacted state, image inputs, assistant prefills
-and unavailable private storage use a fresh turn. Without the header, the
-gateway retains no Codex thread between requests. A thread that the next request
-does not use is given up once that request's own process has started.
+Pictures in earlier user messages and tool results are part of that match:
+changed, added or removed pictures force a fresh turn. A new user message
+containing pictures also starts fresh, so the gateway needs only one private
+directory of input files per kept thread. Changed history, missing or compacted
+state, assistant prefills and unavailable private storage use a fresh turn.
+Without the header, the gateway retains no Codex thread between requests.
+A thread that the next request does not use is given up once that request's
+own process has started.
 
 During a tool exchange, matching results continue the same process. With a
 session ID, replacing earlier messages with a summary or changing the model
@@ -845,7 +852,10 @@ role labels and fences; a matching resume sends only the new message. The
 system prompt is separate. The byte limit is independent of token context.
 Each stream-JSON user message starts another model turn, so the gateway refuses
 oversized input with “prompt is too long” (OpenAI `context_length_exceeded`).
-Compact the conversation before retrying.
+If a follow-up has no matching waiting process, or AGY reports a saved
+conversation missing, the refusal explains that the full history is too long
+to start again. Compact the conversation before retrying. The log identifies
+why a waiting Antigravity process ended without logging conversation text.
 
 During a tool exchange the process stays open, even without a session header.
 If the client replaces earlier messages with a summary, the gateway ends the
@@ -898,14 +908,19 @@ the next free number).
 - Small pictures go through whole. For larger pictures the model first gets a single overview.
   To read small print it can ask the same viewer for a `region` of the original: `top-left`,
   `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`.
-  These overlap so text on an edge can appear in more than one region. Each zoom takes up to
+  These overlap so text on an edge can appear in more than one region. For finer detail,
+  add a `subregion` from the same list, relative to the selected region. For example,
+  `region=top-right, subregion=center` shows the middle of the upper right region, cropped
+  directly from the original before resizing. Each zoom takes up to
   four pieces. An explicit `full` view takes up to 16. Views may be scaled down; for GIF and
   WebP the gateway uses the first frame.
 - The gateway keeps up to `--max-body` of picture data per run and discards the oldest first.
   Resumed conversations use the pictures in the request history. An unavailable or unrenderable
-  picture returns a tool error. Picture calls have their own read allowance, and reaching it
+  picture returns an error from the viewer. If a client's tool result includes an unreadable
+  picture, the gateway adds a warning without changing the tool's success or failure status.
+  Picture calls have their own read allowance, and reaching it
   leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
-  tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
+  tool calls. Repeated zooms or a full view can cost more than a single overview.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -1648,8 +1663,9 @@ the original ID do not grant access to the new route.
 
 Both model list and detail responses include `gateway_provider` (Claude,
 Codex or Antigravity) and `capabilities.image_input.supported`. Use these
-fields to label routes and check image input before sending. Antigravity's
-stream input is text-only, including for Claude IDs served by Antigravity.
+fields to label routes and check image input before sending. Antigravity
+routes, including Claude IDs served by Antigravity, support pictures through
+the gateway's picture viewer even though the CLI's input stream takes only text.
 
 **Faster GPT versions.** Where Codex's catalog lists a faster service tier for a model, the gateway
 offers it under a name of its own: `gpt-6-luna-fast` (tier `priority`) and, for some models,
@@ -1783,6 +1799,16 @@ the client note. What differs:
   Recognized terminal context and login-limit failures return 400 `context_length_exceeded`
   and 429 `rate_limit_exceeded` respectively, with `x-should-retry: false` for whole
   responses. An already open stream carries the error in-band. Transient notices are ignored.
+- **Input text limit**: Codex 0.179.0 accepts at most 1,048,576 Unicode scalar
+  values (characters, not bytes) in one turn's input text. For both `codex exec`
+  and `codex app-server`, the gateway checks what it will send before launching
+  Codex: the flattened prompt for a fresh thread, or just the new message for
+  a matching kept thread. It checks words sent with `turn/steer` before
+  forwarding them as well. Separate system instructions and picture bytes are
+  not counted; text markers inserted in the prompt are. Over-limit input
+  returns 400 (`context_length_exceeded` on OpenAI routes) and asks the client
+  to compact the conversation. An equivalent refusal from Codex is reported
+  the same way, or in-band once streaming has begun.
 - **Not given to Codex**: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`--output-tokens` has no effect on a
   Codex run), `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`,
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, and the Anthropic
@@ -2137,19 +2163,20 @@ Who can reach it:
   permissions removed, full control for your own SID, with `icacls`, one call per run), and a
   warning in the log says so once if that fails.
 
-Limits (resource bounds; all configurable): request body 24 MiB (raised from 2 MiB for images: a
-phone photo is a few MiB, and base64 adds a third; a text-only setup can set `--max-body 2097152`),
-20 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
+Limits (resource bounds; all configurable): request body 64 MiB (a phone photo is a few MiB,
+and base64 adds a third; a text-only setup can set `--max-body 2097152`),
+100 images per request and 5 MiB per image (decoded), 128000 output tokens per model turn
 (`--output-tokens`; a client `max_tokens` below 32000, `--ignore-max-tokens-from`, is used and
 enforced instead), 8 runs at a time (`--max-runs`; waiting and idle
-runs count; more get 429 unless an idle run or a waiting one of the same key can be ended for them; a named key has
-its own limit, see Named keys), 2048 messages, 128 tools,
+runs count; more get a 429 naming the gateway's own capacity limit unless an idle run or
+a waiting one of the same key can be ended for them; a named key has its own limit, see Named keys),
+2048 messages, 128 tools,
 64 KiB per tool schema, 1 MiB of system prompt (`--max-system`: every system message of the
 request, wherever it stands, joined as the CLI gets them; it goes to the CLI in a file, so the
 model's own context window is the real limit), tool names `[A-Za-z0-9_-]{1,64}`, 64 tool calls
 per model turn, 1 MiB of arguments per tool call (a call of the model's with more, or whose
 arguments are not one JSON object, ends the answer with an error: it is never passed on with
-empty arguments), 1000 tool rounds per run, 30 minutes for the client's tool results (and for a streaming
+empty arguments), 1000 tool rounds per run, one hour for the client's tool results (and for a streaming
 client that has stopped reading: such a client cannot keep a run and its slot), 6 hours per
 run, 64 connections at once on the client-facing listener, at most 32 of them from one address
 (an IPv6 /64 counts as one address; this machine and a `--trusted-proxy` may have all 64, and
@@ -2157,11 +2184,11 @@ a connection that sends no request is closed after 10 s) (on the tool endpoint a
 run's held calls need: per run twice `--max-calls`, at least 32, and 4 for the CLI's start,
 times `--max-runs`, and 64 more; 1120 at the defaults), 30 s without a byte while a request body arrives, and
 in all 30 s and a second for every 32 KiB of the size it declares (of `--max-body` when it
-declares none; 13 minutes for 24 MiB), the bodies being read at once at most one largest body
+declares none; about 35 minutes for 64 MiB), the bodies being read at once at most one largest body
 per run and one more (429 beyond that; a named key's bodies may hold one largest body for each
 run the key may have and one more of these, and never all of them, so one key cannot keep the
-others from sending), and one line of the CLI's output at most twice the body limit (16 MiB at
-least). Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
+others from sending), and one line of text CLI output at most twice the body limit (16 MiB at
+least) plus 1 MiB. Numbers above a sane maximum (for example `--max-runs` 1024, a time of a year) are
 refused at start, in plain words. Models: `default`, `haiku`, `sonnet`, `opus`, `fable` and any added with
 `--model`; other names are refused and never reach the CLI. A run that hits a limit, whose client
 goes away, or that is still alive at shutdown is killed (and the child is started kill-on-drop,
@@ -2174,13 +2201,20 @@ when all are in use, and nothing when none is. A request body is held as it arri
 `--max-body` each, and at most 9 of that size at once at the defaults) and, for the moment it is
 read, in parsed form beside it: its text once more, and what its JSON values take whatever
 they are, 32 bytes each and up. That part is bounded by counting the values before anything is
-parsed: a body may hold one value per 128 bytes of `--max-body` and at least 65536 (196608 at
+parsed: a body may hold one value per 128 bytes of `--max-body` and at least 65536 (524288 at
 the defaults, where 2048 messages and 128 tools come to a few ten thousand); one with more gets
-a 413 that says both numbers and is logged as `refused: ...`. Measured with serde_json and
-24 MiB bodies made to cost as much as the count allows: 87 MiB parsed at the most (it was 512
-MiB for a body of nothing but `0,`). With the bytes themselves and the conversation built from
-them, one body can hold about six times `--max-body` for that moment, so nine such bodies at
-once come to about 1.3 GiB at the defaults. Ordinary requests take a few MiB.
+a 413 that says both numbers and is logged as `refused: ...`. Measured at the former 24 MiB
+limit with serde_json: a body made to cost as much as the count allows took 87 MiB parsed
+(it was 512 MiB for a body of nothing but `0,` before counting). With the original bytes and
+the conversation built from them, a body can briefly take about six times `--max-body`.
+Extrapolating from that measurement, nine at today's 64 MiB limit can take about 3.4 GiB in
+addition to the CLI processes. Ordinary requests take a few MiB. Lower the limit on a host
+without enough memory; saved configuration values take precedence over the defaults.
+
+Saving any live limit writes **all** live limits to the config file. If you saved limits
+before upgrading to 0.8.10, you may still have `max-images = 20` and `followup-timeout = 1800`.
+Raise them to 100 and 3600 respectively to use the new defaults. Saving limits now also
+saves `max-body`.
 
 **What is killed with a run.**
 - **Unix:** the CLI runs as the leader of its own process group, and the whole group is killed
@@ -2739,8 +2773,8 @@ What the channel can do:
 `model-gateway status [--json]` prints the status. Use the same `--state-dir` as the gateway.
 
 Limits that can change while the gateway runs apply to new runs:
-- `max-runs` (the per-key default and the bytes all request bodies may hold at once follow it),
-  `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
+- `max-runs` (the per-key default follows it), `max-body` (the total body budget
+  follows both), `max-messages`, `max-tools`, `max-schema`, `max-system`, `max-calls`, `max-rounds`,
   `max-images`;
 - `output-tokens`, `ignore-max-tokens-from`;
 - `followup-timeout`, `session-idle-timeout`, `codex-session-idle-timeout`, `agy-session-idle-timeout`, `run-timeout`, `heartbeat`;
@@ -2751,7 +2785,7 @@ A kept Claude session is one run, however many turns it takes, and keeps the lim
 with. A change to `output-tokens`, `ignore-max-tokens-from`, `client-note` or `thinking` starts
 a new run at the session's next user message.
 
-The rest (sizes, addresses, keys, lockout) need a restart.
+Only `max-image-bytes`, `auth-failures` and `lockout` in the limits list require a restart.
 
 ```
 model-gateway limits                             # every limit, its value, live or at restart

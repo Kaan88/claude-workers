@@ -359,7 +359,7 @@ fn the_run_cap_gives_429() {
     }
     let resp = gateway.chat(None, &json!({"model": "haiku", "messages": [user("quick")]}));
     assert_eq!(resp.status, 429);
-    assert_eq!(resp.json()["error"]["message"], "the gateway is busy; try again shortly");
+    assert_eq!(resp.json()["error"]["message"], "the gateway's own capacity limit was reached; try again shortly");
     drop(first);
     gateway.assert_no_cli_left();
     // The slot comes back.
@@ -3786,7 +3786,7 @@ fn held_connections_on_the_tool_endpoint_do_not_shut_out_a_run() {
 /// with its numbers before anything is built from it.
 #[test]
 fn a_body_of_many_short_values_gets_413() {
-    let gateway = Gateway::start(plain_script(), &[], None);
+    let gateway = Gateway::start(plain_script(), &["--max-body", "25165824"], None);
     let body = format!(
         r#"{{"model":"haiku","messages":[{{"role":"user","content":"Say hello"}}],"x":[{}0]}}"#,
         "0,".repeat(250_000)

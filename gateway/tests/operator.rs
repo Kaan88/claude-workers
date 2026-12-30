@@ -269,7 +269,7 @@ fn named_keys_admin_channel_and_operator_commands() {
     // Live limits change through the channel and are checked as on the command line.
     let client = model_gateway::admin::Client::new(&state).unwrap();
     assert!(client.call(json!({"cmd": "set", "name": "max-runs", "value": "3"})).is_ok());
-    assert!(client.call(json!({"cmd": "set", "name": "max-body", "value": "3"})).is_err());
+    assert!(client.call(json!({"cmd": "set", "name": "max-body", "value": "0"})).is_err());
     assert_eq!(client.call(json!({"cmd": "status"})).unwrap()["slots"]["max"], 3);
     assert!(client.call(json!({"cmd": "drain", "on": true})).is_ok());
     assert_eq!(gateway.chat(Some(&tablet), &hello()).status, 503, "draining refuses new runs");
@@ -570,7 +570,7 @@ fn one_key_cannot_hold_every_place_for_a_request_body() {
     std::thread::sleep(Duration::from_millis(300));
     let third = gateway.chat(Some(&slow), &hello());
     assert_eq!(third.status, 429, "{}", third.body);
-    assert_eq!(third.json()["error"]["message"], "the gateway is busy; try again shortly");
+    assert_eq!(third.json()["error"]["message"], "the gateway's own capacity limit was reached; try again shortly");
     let answered = gateway.chat(Some(&other), &hello());
     assert_eq!(answered.status, 200, "{}", answered.body);
     // Its share comes back with its connections.

@@ -343,6 +343,49 @@ mod tests {
         (app, dir)
     }
 
+    /// In release CI read the actual assets before upload. In ordinary Windows tests
+    /// run the same writer against a small stand-in, without downloading or launching anything.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn packaged_update_matches_the_setup() {
+        let fixture = tempfile::tempdir().unwrap();
+        let name = setup_name(&APP.current_version());
+        let file = "claude-workers-update.txt";
+        let dir = match std::env::var_os("CLAUDE_WORKERS_RELEASE_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                let dir = fixture.path();
+                std::fs::write(dir.join(&name), BODY).unwrap();
+                let writer = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../packaging/inno/write-update-manifest.ps1");
+                let status = Command::new("pwsh")
+                    .args(["-NoProfile", "-NonInteractive", "-File"])
+                    .arg(writer)
+                    .args(["-Version", APP.version, "-Setup"])
+                    .arg(dir.join(&name))
+                    .args(["-Notes", "Faster.", "-Out"])
+                    .arg(dir.join(file))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                dir.to_owned()
+            }
+        };
+        let manifest = std::fs::read(dir.join(file)).unwrap();
+        // Ask as an older app: the current build would ignore its own version.
+        let older = Version::parse("0.0.1").unwrap();
+        let offer = updater::offer(&APP, &manifest, &older)
+            .unwrap()
+            .expect("no Windows update offered");
+        assert_eq!(offer.version, APP.current_version());
+        use mdshared_app::update::{Platform, UpdateManifest};
+        let parsed = UpdateManifest::parse(&manifest).unwrap();
+        assert_eq!(parsed.asset(Platform::WindowsX64).unwrap().name, name);
+        let setup = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(setup_size(&offer).unwrap(), setup.len() as u64);
+        assert!(verify_sha256(&setup, &offer.app.sha256));
+    }
+
     #[test]
     fn only_the_setup_of_a_newer_release_is_offered() {
         assert_eq!(offer().version.to_string(), "99.0.0");
@@ -396,7 +439,8 @@ mod tests {
     fn a_held_program_starts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("where.exe");
-        std::fs::copy(r"C:\Windows\System32\where.exe", &path).unwrap();
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        std::fs::copy(windows.join(r"System32\where.exe"), &path).unwrap();
         let setup = Setup {
             _held: hold(&path).unwrap(),
             path,

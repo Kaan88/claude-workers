@@ -409,6 +409,93 @@ fn codex_terminal_errors_distinguish_context_and_login_from_transient_failures()
     }
 }
 
+const CODEX_CHARS: usize = 1_048_576;
+
+#[test]
+fn codex_long_history_is_refused_before_any_cli_on_every_route() {
+    let g = codex_gateway(plain(), &[]);
+    let catalogs = || std::fs::read_to_string(g.dir.join("catalogs.log")).unwrap_or_default();
+    let original = catalogs();
+    let long = "x".repeat(CODEX_CHARS);
+    let history = json!([user(&long), {"role":"assistant","content":"ok"}, user("Say hello")]);
+    for stream in [false, true] {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages":history})),
+            ("/v1/messages", json!({"messages":history,"max_tokens":64})),
+            ("/v1/responses", json!({"input":history})),
+            ("/v1/completions", json!({"prompt":format!("{long}!") })),
+            (
+                "/v1/complete",
+                json!({
+                    "prompt":format!("\n\nHuman: {long}\n\nAssistant: ok\n\nHuman: Say hello\n\nAssistant:"),
+                    "max_tokens_to_sample":64
+                }),
+            ),
+        ] {
+            let mut body = for_codex(body);
+            body["stream"] = json!(stream);
+            let reply = g.request("POST", path, None, Some(&body.to_string()));
+            assert_eq!(reply.status, 400, "{path}, stream={stream}: {}", reply.body);
+            let error = &reply.json()["error"];
+            if matches!(path, "/v1/messages" | "/v1/complete") {
+                assert_eq!(error["type"], "invalid_request_error");
+            } else {
+                assert_eq!(error["code"], "context_length_exceeded");
+            }
+            assert!(reply.body.contains("1048576") && reply.body.contains("compact"), "{}", reply.body);
+        }
+    }
+    // The Images API has no streaming variant, but also sends prompt text to Codex.
+    for (path, body) in [
+        (IMAGES, json!({"prompt":format!("{long}!") })),
+        ("/v1/images/edits", json!({"prompt":long,"images":[{"image_url":format!("data:image/png;base64,{PNG}")}]})),
+    ] {
+        let reply = g.request("POST", path, None, Some(&body.to_string()));
+        assert_eq!(reply.status, 400, "{path}: {}", reply.body);
+        assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+    }
+    assert_eq!(catalogs(), original, "no Codex process, not even catalog discovery");
+    assert!(g.records().is_empty());
+    let exact = format!("{}Say hello", "é".repeat(CODEX_CHARS - 9));
+    let reply = g.chat(None, &for_codex(json!({"messages":[user(&exact)]})));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(g.records()[0]["prompt"], exact);
+}
+
+#[test]
+fn codex_long_history_refusal_from_app_server_is_a_context_error() {
+    let g = codex_gateway(
+        json!([
+            {"when":"structured","turn_start_error":{
+                "code":-32602,"message":"Input exceeds the maximum length of 1048576 characters.",
+                "data":{"input_error_code":"input_too_large","max_chars":1048576,"actual_chars":1048577}
+            }},
+            {"when":"message only","turn_start_error":{
+                "code":-32602,"message":"Input exceeds the maximum length of 999999 characters."
+            }}
+        ]),
+        &[],
+    );
+    for (prompt, max) in [("structured", "1048576"), ("message only", "999999")] {
+        for stream in [false, true] {
+            let reply = g.chat(None, &for_codex(json!({"messages":[user(prompt)],"tools":tools(),"stream":stream})));
+            assert_eq!(reply.status, if stream { 200 } else { 400 }, "{}", reply.body);
+            let error = if stream {
+                reply
+                    .body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .find_map(|data| serde_json::from_str::<Value>(data).ok()?.get("error").cloned())
+                    .expect("the open stream carries the error in-band")
+            } else {
+                reply.json()["error"].clone()
+            };
+            assert_eq!(error["code"], "context_length_exceeded");
+            assert!(reply.body.contains(max) && reply.body.contains("compact"), "{}", reply.body);
+        }
+    }
+}
+
 #[test]
 fn gateway_regression_codex_visible_thinking() {
     let g = Gateway::start(
@@ -608,9 +695,12 @@ fn response_usage_reports_each_increment_once_and_reconciles_the_last_answer() {
 #[test]
 fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     let mut args = codex_args().to_vec();
-    args.extend(["--max-runs", "1", "--codex-session-idle-timeout", "8"]);
+    args.extend(["--max-runs", "1"]);
     let mut scenarios = plain();
-    scenarios.as_array_mut().unwrap().push(json!({"when":"hold slot","steps":[{"sleep_ms":1500},{"text":"done"}]}));
+    scenarios
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"when":"hold slot","steps":[{"wait_for_release":true},{"text":"done"}]}));
     let g = Gateway::start(script(scenarios), &args, Some(KEY));
     let send = |messages: Value, session: &str| {
         let body = json!({"model":CODEX_MODEL,"messages":messages});
@@ -644,6 +734,7 @@ fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
             &format!("Authorization: Bearer {KEY}\r\n{header}"),
             Some(&body.to_string()),
         );
+        std::fs::write(g.dir.join("release"), "ok").unwrap();
         assert_eq!(busy.status, 429, "{}", busy.body);
         assert!(home.exists());
     });
@@ -671,7 +762,256 @@ fn session_resumes_only_an_exact_history_and_subtracts_prior_usage() {
     let last = records.iter().find(|r| r["prompt"].as_str().unwrap().contains("edited")).unwrap();
     let home = Path::new(last["codex_home"].as_str().unwrap());
     assert!(home.exists());
+}
+
+/// An idle session thread's private home goes away after the idle timeout.
+#[test]
+fn an_idle_codex_thread_is_removed_after_its_timeout() {
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-session-idle-timeout", "8"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let body = json!({"model":CODEX_MODEL,"messages":[user("Say hello")]});
+    let resp = request_with(
+        g.addr,
+        "POST",
+        "/v1/chat/completions",
+        &format!("Authorization: Bearer {KEY}\r\nmodel-gateway-session: idle-1\r\n"),
+        Some(&body.to_string()),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let record = g.records().pop().unwrap();
+    let home = Path::new(record["codex_home"].as_str().unwrap());
+    assert_ne!(home, g.dir);
+    assert!(home.exists());
     wait_for("idle thread removed", || !home.exists());
+}
+
+fn picture_session(g: &Gateway, id: Option<&str>, body: &Value) -> Resp {
+    let session = id.map_or_else(String::new, |id| format!("model-gateway-session: {id}\r\n"));
+    request_with(
+        g.addr,
+        "POST",
+        "/v1/messages",
+        &format!("Authorization: Bearer {KEY}\r\n{session}"),
+        Some(&body.to_string()),
+    )
+}
+
+fn picture_block(media: &str, data: &str) -> Value {
+    json!({"type":"image","source":{"type":"base64","media_type":media,"data":data}})
+}
+
+fn add_user_turn(body: &mut Value, reply: &Resp, next: Value) {
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"role":"assistant","content":reply.json()["content"]}), next]);
+}
+
+fn picture_tool_gateway() -> Gateway {
+    let mut args = codex_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[{"text":"Next answer"}]},
+            {"when":"lookup","steps":[{"tools":[{"name":"lookup","input":{}}]},{"text":"First answer"}]},
+        ])),
+        &args,
+        Some(KEY),
+    )
+}
+
+fn picture_tool_history(g: &Gateway, id: &str, padding: usize) -> Value {
+    let mut body = json!({
+        "model":CODEX_MODEL,"max_tokens":64,
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+        "messages":[user(&format!("lookup{}", "x".repeat(padding)))]
+    });
+    let first = picture_session(g, Some(id), &body);
+    assert_eq!(first.status, 200, "{}", first.body);
+    add_user_turn(
+        &mut body,
+        &first,
+        json!({"role":"user","content":[{
+            "type":"tool_result","tool_use_id":first.json()["content"][0]["id"],"content":[
+                {"type":"text","text":"y".repeat(300)}, picture_block("image/png", PNG)
+            ]
+        }]}),
+    );
+    let answered = picture_session(g, Some(id), &body);
+    assert_eq!(answered.json()["content"][0]["text"], "First answer", "{}", answered.body);
+    add_user_turn(&mut body, &answered, user("Next question"));
+    body
+}
+
+#[test]
+fn codex_picture_history_matches_tool_results_and_sends_only_the_new_turn() {
+    let g = picture_tool_gateway();
+    for (i, case) in ["same", "changed", "added", "removed", "no-session"].into_iter().enumerate() {
+        let previous = g.records();
+        let mut body = picture_tool_history(&g, case, 0);
+        let before = g.wait_records(2 * i + 1);
+        assert_eq!(before.len(), 2 * i + 1, "{case}: the tool round must stay in its original process");
+        let original = before.iter().find(|r| !previous.iter().any(|b| b["record_id"] == r["record_id"])).unwrap();
+        assert_eq!(original["calls"][0]["content_types"], json!(["text", "image"]));
+        let parts = body["messages"][2]["content"][0]["content"].as_array_mut().unwrap();
+        match case {
+            "changed" => parts[1] = picture_block("image/jpeg", JPEG),
+            "added" => parts.push(picture_block("image/jpeg", JPEG)),
+            "removed" => {
+                parts.pop();
+            }
+            _ => {}
+        }
+        let reply = picture_session(&g, (case != "no-session").then_some(case), &body);
+        assert_eq!(reply.status, 200, "{case}: {}", reply.body);
+        assert_eq!(reply.json()["content"][0]["text"], "Next answer");
+        let records = g.wait_records(2 * i + 2);
+        let next = records.iter().find(|r| !before.iter().any(|b| b["record_id"] == r["record_id"])).unwrap();
+        assert_eq!(next["resumed"], case == "same", "{case}");
+        if case == "same" {
+            assert_eq!(next["thread"], original["thread"]);
+            assert_eq!(next["prompt"], "Next question");
+            assert_eq!(next["images"], json!([]));
+        } else {
+            assert!(next["prompt"].as_str().unwrap().contains("<tool_result"), "{case}");
+        }
+        if case == "no-session" {
+            g.assert_no_cli_left();
+            assert!(
+                !Path::new(next["images"][0]["path"].as_str().unwrap()).exists(),
+                "a one-off keeps no picture file"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_oversized_restarts_leave_the_waiting_tool_call_intact() {
+    let g = picture_tool_gateway();
+    let mut follow = json!({
+        "model":CODEX_MODEL,"max_tokens":64,
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+        "messages":[user(&format!("lookup{}", "x".repeat(CODEX_CHARS - 100)))]
+    });
+    let first = picture_session(&g, Some("one"), &follow);
+    let result = json!({"role":"user","content":[{
+        "type":"tool_result","tool_use_id":first.json()["content"][0]["id"],"content":"y".repeat(300)
+    }]});
+    add_user_turn(&mut follow, &first, result);
+
+    // The gateway has one slot. Neither eviction, a replacement turn, nor a
+    // change of tools may take the waiting run for an impossible replay.
+    let long = json!({"model":CODEX_MODEL,"max_tokens":64,"messages":[user(&"x".repeat(CODEX_CHARS + 1))]});
+    let mut changed = follow.clone();
+    changed["tools"][0]["description"] = json!("different");
+    for (id, body) in [("other", &long), ("one", &long), ("one", &changed)] {
+        let refused = picture_session(&g, Some(id), body);
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains("1048576"), "{}", refused.body);
+    }
+    let answer = picture_session(&g, Some("one"), &follow);
+    assert_eq!(answer.json()["content"][0]["text"], "First answer", "{}", answer.body);
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
+fn codex_picture_history_over_the_input_limit_can_resume() {
+    let g = picture_tool_gateway();
+    let body = picture_tool_history(&g, "long-picture", CODEX_CHARS - 100);
+    let original = &g.wait_records(1)[0];
+    assert_eq!(original["calls"][0]["content_types"], json!(["text", "image"]));
+    let without = picture_session(&g, None, &body);
+    assert_eq!(without.status, 400, "{}", without.body);
+    assert_eq!(g.records().len(), 1);
+    let mut over = body.clone();
+    over["messages"][4] = user(&"é".repeat(CODEX_CHARS + 1));
+    let reply = picture_session(&g, Some("long-picture"), &over);
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(g.records().len(), 1);
+    let reply = picture_session(&g, Some("long-picture"), &body);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json()["content"][0]["text"], "Next answer");
+    let records = g.wait_records(2);
+    let next = records.iter().find(|r| r["resumed"] == true).unwrap();
+    assert_eq!(next["prompt"], "Next question");
+    assert_eq!(next["thread"], original["thread"]);
+    assert_eq!(next["images"], json!([]));
+}
+
+fn start_picture_files(g: &Gateway) -> (Value, std::path::PathBuf) {
+    let mut body = json!({"model":CODEX_MODEL,"max_tokens":64,"messages":[
+        {"role":"user","content":[{"type":"text","text":"Say hello"},picture_block("image/png",PNG)]}
+    ]});
+    let first = picture_session(g, Some("files"), &body);
+    add_user_turn(&mut body, &first, user("Say two things"));
+    let records = g.wait_records(1);
+    let file = std::path::PathBuf::from(records[0]["images"][0]["path"].as_str().unwrap());
+    g.assert_no_cli_left();
+    assert!(file.is_file(), "the idle thread must retain its input picture");
+    (body, file)
+}
+
+#[test]
+fn codex_picture_files_follow_the_saved_thread_through_resume_and_eviction() {
+    let mut args = codex_args().to_vec();
+    args.extend(["--max-runs", "1"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let (mut body, file) = start_picture_files(&g);
+    let next = picture_session(&g, Some("files"), &body);
+    assert_eq!(next.status, 200, "{}", next.body);
+    let records = g.wait_records(2);
+    assert!(records.iter().any(|r| r["resumed"] == true && r["prompt"] == "Say two things"));
+    assert!(file.is_file(), "resuming must not remove the picture file");
+
+    add_user_turn(
+        &mut body,
+        &next,
+        json!({"role":"user","content":[
+            {"type":"text","text":"Say hello"},picture_block("image/jpeg",JPEG)
+        ]}),
+    );
+    let fresh = picture_session(&g, Some("files"), &body);
+    assert_eq!(fresh.status, 200, "{}", fresh.body);
+    let records = g.wait_records(3);
+    assert!(!file.exists(), "a new picture starts a new thread");
+    let fresh = records.iter().find(|r| r["images"].as_array().unwrap().len() == 2).unwrap();
+    assert_eq!(fresh["resumed"], false);
+    let files = fresh["images"].as_array().unwrap().iter().map(|i| Path::new(i["path"].as_str().unwrap()));
+    assert!(files.clone().all(Path::is_file));
+    let end = picture_session(
+        &g,
+        Some("evictor"),
+        &json!({
+            "model":CODEX_MODEL,"max_tokens":64,"messages":[user("Say hello")]
+        }),
+    );
+    assert_eq!(end.status, 200, "{}", end.body);
+    assert!(files.into_iter().all(|path| !path.exists()), "eviction must remove the pictures");
+}
+
+#[test]
+fn codex_picture_files_are_removed_on_expiry() {
+    let mut args = codex_args().to_vec();
+    args.extend(["--codex-session-idle-timeout", "2"]);
+    let g = Gateway::start(script(plain()), &args, Some(KEY));
+    let (body, file) = start_picture_files(&g);
+    wait_for("expired picture file removed", || !file.exists());
+    let reply = picture_session(&g, Some("files"), &body);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(g.wait_records(2).iter().all(|r| r["resumed"] != true));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_picture_files_are_removed_on_shutdown() {
+    let g = Gateway::start(script(plain()), &codex_args(), Some(KEY));
+    let (_, file) = start_picture_files(&g);
+    let status = std::process::Command::new("kill").args(["-TERM", &g.pid().to_string()]).status().unwrap();
+    assert!(status.success());
+    g.wait_exit(Duration::from_secs(20)).expect("the gateway must shut down");
+    assert!(!file.exists());
 }
 
 #[test]

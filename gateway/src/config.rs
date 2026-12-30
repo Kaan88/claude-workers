@@ -274,8 +274,8 @@ OPTIONS
                                 may have its own --max-runs at once, or half of this number (at
                                 least 1) when it has none, and at that number the same holds
                                 among its own runs. No request ends another key's run.
-    --max-body <bytes>          largest request body [default: 25165824 = 24 MiB, room for a
-                                few full-size images; 2097152 is plenty for text only]
+    --max-body <bytes>          largest request body [default: 67108864 = 64 MiB, room for
+                                image histories; 2097152 is plenty for text only]
     --max-messages <n>          most messages in one request [default: 2048]
     --max-tools <n>             most tools in one request [default: 128]
     --max-schema <bytes>        largest description + parameters of one tool [default: 65536]
@@ -284,7 +284,7 @@ OPTIONS
     --max-calls <n>             most tool calls in one model turn [default: 64]
     --max-rounds <n>            most tool rounds in one run [default: 1000]
     --max-images <n>            most images in one request, earlier messages included
-                                [default: 20; 0 refuses every image]
+                                [default: 100; 0 refuses every image]
     --max-image-bytes <bytes>   largest image, decoded [default: 5242880 = 5 MiB]
     --output-tokens <n>         most output tokens of one model turn when the client sets no real
                                 limit; the CLI lowers it to the model's own cap [default: 128000]
@@ -305,7 +305,7 @@ OPTIONS
                                 off where supported [default: request]
     --followup-timeout <secs>   how long a run waits for the client's tool results, and how long
                                 it waits for a streaming client that has stopped reading
-                                [default: 1800]
+                                [default: 3600]
     --session-idle-timeout <secs>
                                 keep an idle Claude conversation between user turns [default: 3540]
     --codex-session-idle-timeout <secs>
@@ -443,22 +443,22 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_runs: 8,
-            // Room for a few full-size images; a text-only setup can lower it.
-            max_body: 24 * 1024 * 1024,
+            // Room for accumulated images; a text-only setup can lower it.
+            max_body: 64 * 1024 * 1024,
             max_messages: 2048,
             max_tools: 128,
             max_schema: 64 * 1024,
             max_system: 1024 * 1024,
             max_calls: 64,
             max_rounds: 1000,
-            max_images: 20,
+            max_images: 100,
             max_image_bytes: 5 * 1024 * 1024,
             output_tokens: 128_000,
             ignore_max_tokens_from: 32_000,
             client_note: true,
             thinking: ThinkingMode::Request,
             claude_mode: ClaudeMode::Json,
-            followup_timeout: Duration::from_secs(1800),
+            followup_timeout: Duration::from_secs(3600),
             claude_idle_timeout: Duration::from_secs(3540),
             codex_idle_timeout: Duration::from_secs(1800),
             agy_idle_timeout: Duration::from_secs(1800),

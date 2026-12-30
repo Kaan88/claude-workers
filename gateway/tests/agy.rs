@@ -502,6 +502,32 @@ fn picture_only_tools_keep_json_answers_and_report_bad_images() {
 }
 
 #[test]
+fn first_picture_in_a_text_only_session_enables_only_the_viewer_on_resume() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"Next question","steps":[
+                {"tools":[{"name":"gateway_view_picture","input":{"picture":picture_id(PNG)}}]},
+                {"text":"Next answer"}
+            ]},
+            {"when":"Say hello","steps":[{"text":"First answer"}]}
+        ])),
+        &agy_args(),
+        Some(KEY),
+    );
+    let first = first_body();
+    let reply = session(&g, KEY, "late-picture", &first);
+    let mut next = next_body(&first, &reply);
+    next["messages"][3]["content"] = json!([{"type":"text","text":"Next question"}, image_url(PNG)]);
+    assert_eq!(content(&session(&g, KEY, "late-picture", &next)), "Next answer");
+    let records = g.records();
+    assert_eq!(records.len(), 2);
+    let resumed = records.iter().find(|r| is_resume(r)).unwrap();
+    assert_eq!(resumed["tools"], json!(["gateway_view_picture"]));
+    assert_eq!(resumed["calls"][0]["images"], 1);
+    assert!(resumed["settings"]["permissions"]["deny"].as_array().unwrap().contains(&json!("read_file(*)")));
+}
+
+#[test]
 fn an_older_picture_is_viewable_on_resume_and_a_changed_picture_replays() {
     let g = Gateway::start(
         script(json!([
@@ -968,7 +994,7 @@ fn a_client_that_leaves_while_parts_are_read_ends_the_run() {
     follow["stream"] = json!(false);
     follow["messages"][0] = user("Once more");
     assert_eq!(content(&g.chat(None, &follow).json()), "Here.");
-    assert!(g.log().contains("run ended: the client went away"), "{}", g.log());
+    assert!(g.wait_log("run ended: the client went away"), "{}", g.log());
 }
 
 /// AGY gives in the end the texts of all steps, those of answers the client has already too.
@@ -1260,6 +1286,32 @@ fn several_long_results_can_be_read_after_a_resume_and_over_responses() {
 }
 
 #[test]
+fn a_broken_screenshot_does_not_change_the_clients_tool_status() {
+    for error in [false, true] {
+        let g = agy_gateway(forecast(json!([kept_call("get_weather", "a"), {"text":"Done"}])), &[]);
+        let mut body = json!({"model":AGY_MODEL,"max_tokens":1024,"messages":[user("forecast")],
+            "tools":[{"name":"get_weather","input_schema":{"type":"object"}}]});
+        let first = messages(g.addr, None, &body).json();
+        let call = first["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+        let result = json!({"type":"tool_result","tool_use_id":call["id"],"is_error":error,"content":[
+            {"type":"text","text":"Client status"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+        ]});
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":first["content"]}),
+            json!({"role":"user","content":[result]}),
+        ]);
+        assert_eq!(messages(g.addr, None, &body).json()["content"][0]["text"], "Done");
+        let records = g.records();
+        let call = &records[0]["calls"][0];
+        assert_eq!(call["is_error"], error);
+        assert_eq!(call["images"], 0);
+        let text = call["text"].as_str().unwrap();
+        assert!(text.contains("Client status") && text.contains("could not be decoded"));
+    }
+}
+
+#[test]
 fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
     // 1601 x 3, wide enough to need scaling even though the PNG compresses well.
     const WIDE: &str =
@@ -1269,6 +1321,7 @@ fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
         forecast(json!([
             kept_call("get_weather", "a"),
             {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right"}}]},
+            {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"bottom-right","subregion":"left"}}]},
             {"tools":[{"name":"gateway_view_picture","input":{"picture":id,"region":"unknown"}}]},
             {"text":"Done"}
         ])),
@@ -1290,8 +1343,10 @@ fn a_short_tool_result_shows_one_overview_and_keeps_the_original_for_zoom() {
     assert_eq!(calls[0]["images"], 1);
     assert_eq!(calls[1]["images"], 1);
     assert!(calls[1]["text"].as_str().unwrap().contains("bottom-right region"));
-    assert_eq!(calls[2]["is_error"], true);
-    assert_eq!(calls[2]["images"], 0);
+    assert_eq!(calls[2]["images"], 1);
+    assert!(calls[2]["text"].as_str().unwrap().contains("left within bottom-right"));
+    assert_eq!(calls[3]["is_error"], true);
+    assert_eq!(calls[3]["images"], 0);
 }
 
 #[test]
@@ -1413,13 +1468,37 @@ fn agy_checks_utf8_bytes_after_flattening_before_starting_the_cli() {
     assert_eq!(over.status, 400);
     assert_eq!(over.json()["error"]["code"], "context_length_exceeded");
     assert!(over.body.contains("191985") && over.body.contains("compact"));
+    assert!(over.body.contains("per user message"));
     body["messages"] =
         json!([user(&"x".repeat(AGY_BYTES - 50)), {"role":"assistant","content":"ok"},user("Final question?")]);
     body["stream"] = json!(true);
     assert_eq!(g.chat(None, &body).status, 400);
     let refused = messages(g.addr, None, &body);
     assert_eq!(refused.status, 400);
-    assert!(refused.body.contains("prompt is too long"));
+    assert!(refused.body.contains("prompt is too long") && refused.body.contains("cannot start again"));
+    assert_eq!(g.records().len(), 1);
+}
+
+#[test]
+fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
+    let g = agy_gateway(with_lookup(), &[]);
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(None, &first).json());
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    assert_eq!(admin.call(json!({"cmd":"evict"})).unwrap()["evicted"], 1);
+    g.assert_no_cli_left();
+
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+    assert!(reply.body.contains("no matching Antigravity process") && reply.body.contains("cannot start again"));
+    assert!(g.wait_log(
+        "Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"
+    ));
+    assert!(
+        g.wait_log("Antigravity replay refused: no matching run for tool results and history exceeds the input limit")
+    );
     assert_eq!(g.records().len(), 1);
 }
 
@@ -1450,6 +1529,10 @@ fn large_history_can_resume_but_never_replays_a_truncated_fallback() {
         } else {
             assert_eq!(resp.status, 400, "{id}");
             assert_eq!(resp.json()["error"]["code"], "context_length_exceeded");
+            if id == "missing" {
+                assert!(resp.body.contains("saved conversation") && resp.body.contains("cannot start again"));
+                assert!(g.wait_log("Antigravity restart: saved conversation not found before accepting input"));
+            }
         }
     }
     let records = g.records();
@@ -1857,6 +1940,9 @@ fn a_request_over_the_input_limit_does_not_end_a_waiting_run() {
         );
         assert_eq!(refused.status, 400, "{case}: {}", refused.body);
         assert_eq!(refused.json()["error"]["code"], "context_length_exceeded");
+        if case == "history" {
+            assert!(refused.body.contains("cannot start again"), "{}", refused.body);
+        }
         let answer = session(&g, KEY, "one", &follow);
         if answer["choices"][0]["message"]["content"] != "get_weather=sunny;" || g.records().len() != 1 {
             ended.push(case);
