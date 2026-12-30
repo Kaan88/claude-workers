@@ -73,8 +73,11 @@ impl Exchange {
             })
             .collect();
         let round = Arc::new(Round { scope, calls: calls.to_vec(), arguments, history });
-        actor.state.registry.inner().agy.recovery.active.insert(actor.handle.run_id.clone(), round.clone());
         Some(Self { round, attempts: 0, resuming: false, answered: HashSet::new(), accepted: None, replaying: false })
+    }
+
+    pub(in crate::run) fn publish(&self, actor: &Actor) {
+        actor.state.registry.inner().agy.recovery.active.insert(actor.handle.run_id.clone(), self.round.clone());
     }
 
     pub(in crate::run) fn accept(&mut self, fingerprint: Option<Hash>) {
@@ -96,6 +99,7 @@ struct Lost {
     exchange: Exchange,
     total: Usage,
     expires: Instant,
+    replay_fits: bool,
     owned: Owned,
     dir: RunDir,
 }
@@ -117,7 +121,10 @@ impl std::fmt::Debug for Lost {
 impl Recovery {
     fn trim(&mut self, most: usize) {
         while self.saved.len() + self.claimed.len() > most {
-            let Some(old) = self.saved.pop_front() else { break };
+            // Within each group, retire the oldest first. Only the last accepted request
+            // is known; results that haven't arrived yet can still make a replay too long.
+            let index = self.saved.iter().position(|lost| lost.replay_fits).unwrap_or(0);
+            let Some(old) = self.saved.remove(index) else { break };
             self.retired.push_back((old.owned, old.dir));
         }
     }
@@ -140,7 +147,43 @@ pub(crate) struct Claim {
     state: Arc<State>,
     lost: Option<Lost>,
     answered: HashSet<(String, Hash)>,
+    prepared: Option<PreparedInput>,
     discard: bool,
+}
+
+struct PreparedInput {
+    nonce: String,
+    line: String,
+    long: agy::LongResults,
+    pictures: Vec<Image>,
+}
+
+impl PreparedInput {
+    fn new(
+        req: &ChatRequest,
+        limits: &Limits,
+        round: &Round,
+        mapped: Vec<(String, ToolReply)>,
+        words: &openai::Content,
+        nonce: String,
+    ) -> Option<Self> {
+        let tools: Vec<_> = req.all_tools().cloned().collect();
+        let long = agy::LongResults::new(&tools, limits.max_body);
+        long.restore(&req.messages[..openai::tool_followup_boundary(&req.messages)?]);
+        let mut pictures = Vec::new();
+        let answered: Vec<_> = mapped
+            .into_iter()
+            .zip(round.calls.iter().zip(&round.arguments))
+            .map(|((_, mut reply), (call, (arguments, _)))| {
+                long.append_picture_markers(&mut reply.text, &reply.images);
+                pictures.append(&mut reply.images);
+                reply.text = long.first(reply.text, reply.is_error, reply.notes);
+                openai::Answered { name: call.name.clone(), arguments: arguments.clone(), reply }
+            })
+            .collect();
+        let line = agy::user_message_line(&openai::results_then_words(&answered, words, &nonce, &long.view))?;
+        Some(Self { nonce, line, long, pictures })
+    }
 }
 
 impl Claim {
@@ -155,22 +198,17 @@ impl Claim {
         lost.owned.intact().await.then(|| (lost.owned.id.clone(), lost.total))
     }
 
-    pub(in crate::run) fn input(&self, req: &ChatRequest, long: &agy::LongResults, nonce: &str) -> Option<String> {
-        let lost = self.lost.as_ref()?;
-        let (results, words) = follow(req)?;
-        let round = &lost.exchange.round;
-        let mapped = map_results(&round.calls, &results)?;
-        long.restore(&req.messages[..openai::tool_followup_boundary(&req.messages)?]);
-        let answered: Vec<_> = mapped
-            .into_iter()
-            .zip(round.calls.iter().zip(&round.arguments))
-            .map(|((_, mut reply), (call, (arguments, _)))| {
-                long.mark_pictures(&mut reply);
-                reply.text = long.first(reply.text, reply.is_error, reply.notes);
-                openai::Answered { name: call.name.clone(), arguments: arguments.clone(), reply }
-            })
-            .collect();
-        agy::user_message_line(&openai::results_then_words(&answered, &words, nonce, &long.view))
+    pub(in crate::run) fn nonce(&self) -> Option<&str> {
+        self.prepared.as_ref().map(|input| input.nonce.as_str())
+    }
+
+    pub(in crate::run) fn take_input(&mut self, prompt: &openai::Content) -> Option<(String, agy::LongResults)> {
+        let PreparedInput { line, long, pictures, .. } = self.prepared.take()?;
+        // Keep the same picture insertion order as an ordinary AGY launch: history first,
+        // then the current results rendered into the resumed input.
+        long.add_pictures(prompt.image_list());
+        long.add_pictures(pictures);
+        Some((line, long))
     }
 
     pub(in crate::run) fn spent(mut self, run: &str, fingerprint: Option<Hash>) -> Option<(Exchange, Owned)> {
@@ -226,8 +264,9 @@ pub(crate) async fn reserve(
     key: Option<&Secret>,
     request: replay::Scope,
     fingerprint: Option<Hash>,
+    replay_fits: bool,
 ) -> Result<Option<Claim>, Refusal> {
-    let Some((results, _)) = follow(req) else { return Ok(None) };
+    let Some((results, words)) = follow(req) else { return Ok(None) };
     let Some(first) = results.first() else { return Ok(None) };
     let scope = Scope::new(key, request);
     let registry = &state.registry;
@@ -253,9 +292,9 @@ pub(crate) async fn reserve(
         }
         tokio::time::timeout_at(until, changed).await.map_err(|_| Refusal::FollowupBusy)?;
     };
-    if map_results(&candidate.calls, &results).is_none()
-        || candidate.history.agy_tool_change(req, limits, &results).is_some()
-    {
+    let Some(mapped) = map_results(&candidate.calls, &results) else { return Ok(None) };
+    if let Some(why) = candidate.history.agy_tool_change(req, limits, &results) {
+        why.log_recovery_refused();
         return Ok(None);
     }
     let answered = candidate.calls.iter().zip(&candidate.arguments)
@@ -276,13 +315,19 @@ pub(crate) async fn reserve(
             return Ok(None);
         }
         let lost = r.saved.remove(index);
-        r.claimed.push(candidate);
-        Claim { state: state.clone(), lost, answered, discard: false }
+        r.claimed.push(candidate.clone());
+        Claim { state: state.clone(), lost, answered, prepared: None, discard: false }
     };
     if claim.usable().await.is_none() {
         log::line(format_args!("Antigravity recovery unavailable: saved database missing or changed"));
         claim.discard = true;
         return Ok(None);
+    }
+    let nonce = history_nonce().map_err(|_| Refusal::Internal)?;
+    claim.prepared = PreparedInput::new(req, limits, &candidate, mapped, &words, nonce);
+    if claim.prepared.is_none() {
+        // The size of the recovery message is known before admission can end a waiting run.
+        return if replay_fits { Ok(None) } else { Err(Refusal::AgyInputTooLong) };
     }
     Ok(Some(claim))
 }
@@ -310,7 +355,8 @@ impl Actor {
         let mut inner = self.state.registry.inner();
         let r = &mut inner.agy.recovery;
         r.active.remove(&self.handle.run_id);
-        r.saved.push_back(Lost { exchange, total, owned, dir, expires: Instant::now() + self.limits.agy_idle_timeout });
+        let replay_fits = !self.handle.agy_replay_too_long.load(Ordering::SeqCst);
+        r.saved.push_back(Lost { exchange, total, owned, dir, replay_fits, expires: Instant::now() + self.limits.agy_idle_timeout });
         r.trim(most);
         drop(inner);
         self.state.registry.changed.notify_waiters();

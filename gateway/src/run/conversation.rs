@@ -136,6 +136,10 @@ impl Restart {
         self.log_with("run restart refused");
     }
 
+    pub(super) fn log_recovery_refused(self) {
+        self.log_with("Antigravity recovery refused");
+    }
+
     fn log_with(self, action: &'static str) {
         let why = match self {
             Self::Model => "model changed",
@@ -392,11 +396,11 @@ impl RunHandle {
         self.conversation().as_ref().is_some_and(|c| c.agy)
     }
 
-    pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
+    pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits, agy_replay_too_long: bool) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
         if c.agy {
-            self.agy_replay_too_long.store(!agy_session::replay_fits(req), Ordering::SeqCst);
+            self.agy_replay_too_long.store(agy_replay_too_long, Ordering::SeqCst);
         } else if options(req, limits) != c.options {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;

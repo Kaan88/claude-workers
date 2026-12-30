@@ -83,7 +83,8 @@ fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
     let db = database(id)?;
     let mut digest = Sha256::new();
     let mut own = false;
-    for (index, suffix) in ["", "-wal", "-shm", "-journal"].into_iter().enumerate() {
+    // SQLite's -shm is a scratch index that can change even when only readers open the DB.
+    for (index, suffix) in ["", "-wal", "-journal"].into_iter().enumerate() {
         let mut path = db.as_os_str().to_owned();
         path.push(suffix);
         let path = PathBuf::from(path);
@@ -91,8 +92,8 @@ fn fingerprint(id: &str, workspace: &str) -> Option<Hash> {
             Ok(meta) => {
                 digest.update([1]);
                 let names_run = scan_file(&path, &meta, id, workspace, &mut digest)?;
-                // An uncheckpointed SQLite page may live only in the WAL. Scratch files
-                // and rollback journals are never evidence that the conversation is ours.
+                // An uncheckpointed SQLite page may live only in the WAL. The rollback
+                // journal is checked but is not evidence that the conversation is ours.
                 own |= index <= 1 && names_run;
             }
             Err(e) if index != 0 && e.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
@@ -144,6 +145,15 @@ impl Owned {
             // Some resumed databases still name their original workspace.
             let workspace = previous?;
             Some(Self { fingerprint: fingerprint(&id, &workspace)?, id, workspace })
+        })
+        .await
+        .ok()?
+    }
+
+    async fn refresh(mut self) -> Option<Self> {
+        tokio::task::spawn_blocking(move || {
+            self.fingerprint = fingerprint(&self.id, &self.workspace)?;
+            Some(self)
         })
         .await
         .ok()?
@@ -533,13 +543,29 @@ impl Actor {
     pub(super) async fn finish_agy(&mut self, completed: bool, end: End, unheard: &Usage) {
         let Some(agy) = &self.agy else { return };
         let previous = self.agy_previous.take();
-        let owned = if let Some(init) = &agy.init {
-            Owned::checkpoint(init, &self.handle.run_id, self.agy_id.as_deref(), previous.as_ref()).await
-        } else if let Some(prior) = previous {
-            // A failed launch may not have sent init or opened the database at all.
-            prior.intact().await.then_some(prior)
-        } else {
-            None
+        let run_id = &self.handle.run_id;
+        let resumed = self.agy_id.as_deref();
+        let owned = match &agy.init {
+            Some(init) if attested(init, run_id, resumed) => {
+                Owned::checkpoint(init, run_id, resumed, previous.as_ref()).await
+            }
+            init => {
+                // The process is gone. It may have changed the database before its first
+                // user_input or even before init. Recheck the already verified identity and
+                // workspace, not the previous bytes or an ID newly supplied by the CLI.
+                let prior = previous.filter(|p| {
+                    resumed == Some(p.id.as_str())
+                        && init.as_ref().is_none_or(|i| {
+                            i.first_step.is_none()
+                                && i.id == p.id
+                                && Path::new(&i.cwd).ends_with(Path::new(&workspace_of(run_id)).join("work"))
+                        })
+                });
+                match prior {
+                    Some(prior) => prior.refresh().await,
+                    None => None,
+                }
+            }
         };
         let Some(mut owned) = owned else { return };
         let total = agy.total;

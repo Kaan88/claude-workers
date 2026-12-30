@@ -187,10 +187,17 @@ fn main() -> ExitCode {
             "system":system});
         std::fs::write(&db, value.to_string()).unwrap();
     };
-    checkpoint(steps_so_far, &usage, &kept);
+    let early_exit = scenario["resume_exit_once"].as_str().filter(|_| {
+        resume.is_some()
+            && std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(fixtures.join(format!("early-{conv_id}"))).is_ok()
+    });
+    if early_exit.is_none() {
+        checkpoint(steps_so_far, &usage, &kept);
+    }
     let wal = db_dir.join(format!("{conv_id}.db-wal"));
     let shm = db_dir.join(format!("{conv_id}.db-shm"));
-    std::fs::write(&wal, "fake uncheckpointed pages").unwrap();
+    std::fs::write(&wal, if early_exit.is_some() { "changed before user_input" } else { "fake uncheckpointed pages" }).unwrap();
     std::fs::write(&shm, "fake shared-memory index").unwrap();
     // The usage of the steps this process has made.
     let mut spent = usage.clone();
@@ -243,6 +250,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if early_exit == Some("before_init") {
+        return ExitCode::from(1);
+    }
     line(json!({
         "event": "init",
         "conversation_id": conv_id,
@@ -253,6 +263,9 @@ fn main() -> ExitCode {
             "permission_mode": record["settings"]["toolPermission"].as_str().unwrap_or("request-review"),
         }
     }));
+    if early_exit == Some("after_init") {
+        return ExitCode::from(1);
+    }
     line(json!({
         "event": "step_update",
         "step_update": {"conversation_id": conv_id, "step_index": steps_so_far, "state": "DONE", "step_type": "user_input"}

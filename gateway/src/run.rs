@@ -1829,7 +1829,7 @@ async fn launch(
         session,
         claude_mode,
         mut agy_kept,
-        agy_recovery,
+        mut agy_recovery,
         operator,
         ..
     } = options;
@@ -1877,7 +1877,10 @@ async fn launch(
     let mut resumes = backend == Backend::Codex && thread.as_ref().is_some_and(|t| t.matches(req, &limits));
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
-    let nonce = history_nonce()?;
+    let nonce = match agy_recovery.as_ref().and_then(|(claim, _)| claim.nonce()) {
+        Some(nonce) => nonce.to_owned(),
+        None => history_nonce()?,
+    };
     let (mut system, prompt) = req.prompt(&nonce);
     let mut notes = req.notes();
     // Only where there are tools to run on the client's machine (see `openai::CLIENT_NOTE`).
@@ -1888,7 +1891,7 @@ async fn launch(
     // the gateway refuses them until then (see `Actor::on_model_call`).
     let tools: Vec<ToolDef> =
         if backend == Backend::Agy { req.all_tools().cloned().collect() } else { req.tools.clone() };
-    let long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
+    let mut long_results = (backend == Backend::Agy && (!tools.is_empty() || prompt.images() > 0))
         .then(|| agy::LongResults::new(&tools, limits.max_body));
     if let Some(long) = &long_results {
         long.add_pictures(prompt.image_list());
@@ -2076,15 +2079,16 @@ async fn launch(
             let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
             let mut input = agy::user_message_line(&prompt.marked_text(viewer));
             agy_replay_too_long = input.is_none();
-            let recovery = agy_recovery.as_ref().filter(|_| private);
+            let recovery = agy_recovery.as_mut().filter(|_| private);
             let usable = match recovery {
                 Some((claim, _)) => claim.usable().await.and_then(|(id, total)| {
-                    let line = claim.input(req, long_results.as_ref()?, &nonce)?;
-                    Some((id, total, line))
+                    let (line, long) = claim.take_input(&prompt)?;
+                    Some((id, total, line, long))
                 }),
                 None => None,
             };
-            if let Some((id, total, line)) = usable {
+            if let Some((id, total, line, long)) = usable {
+                long_results = Some(long);
                 command.arg("--conversation").arg(&id);
                 agy_reader = Some(agy::Translator::resumed(total));
                 let history = conversation::Conversation::new(session, req, &limits, backend);
@@ -2315,6 +2319,7 @@ async fn launch(
         if let Some((exchange, owned)) = claim.spent(&handle.run_id, fingerprint) {
             agy_exchange = Some(exchange);
             agy_previous = Some(owned);
+            log::line(format_args!("Antigravity recovery: resumed the interrupted tool exchange"));
         }
     }
     seat.started();
@@ -3396,15 +3401,22 @@ impl Actor {
         self.turn_chars = 0;
         // Keep the digests from before accepting any results, including if the next
         // answer fails and the client retries the results it already sent.
-        if self.agy_recoverable {
-            self.agy_exchange = agy_session::recovery::Exchange::new(self, &map, &out);
-        }
+        let exchange = self.agy_recoverable.then(|| agy_session::recovery::Exchange::new(self, &map, &out)).flatten();
         // Registered before the client hears of the ids, so an immediate follow-up finds them.
         self.waits_with = Some(map);
         let delivered = self.deliver(Event::ToolCalls(out, self.payer.tokens(usage))).await;
         self.sink = None;
         if !delivered {
             return Some(End::ClientGone);
+        }
+        // If delivery failed, keep the preceding round: that's what the client can retry.
+        if self.agy_recoverable {
+            if let Some(exchange) = &exchange {
+                exchange.publish(self);
+            } else {
+                self.state.registry.inner().agy.recovery.forget(&self.handle.run_id);
+            }
+            self.agy_exchange = exchange;
         }
         self.parked_until = Some(Instant::now() + self.limits.followup_timeout);
         None

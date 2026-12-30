@@ -1178,6 +1178,7 @@ async fn answer(
         } else {
             Ok(None)
         };
+        let agy_replay_too_long = !matches!(kept, Ok(None));
         // Do not flatten the whole Codex history on every live tool result. Check
         // it only when replacing a waiting run or starting a fresh one.
         let reserve_codex = || {
@@ -1214,7 +1215,9 @@ async fn answer(
                 }
                 let codex_kept = checked.unwrap_or_else(reserve_codex).map_err(|e| start_refusal(state, &chat, e))?;
                 let agy_recovery = if backend == run::Backend::Agy && room_coming.is_none() {
-                    run::agy_session::recovery::reserve(state, &chat, &limits, key.as_ref(), scope, fingerprint).await?
+                    run::agy_session::recovery::reserve(
+                        state, &chat, &limits, key.as_ref(), scope, fingerprint, !agy_replay_too_long,
+                    ).await?
                 } else {
                     None
                 };
@@ -1281,7 +1284,7 @@ async fn answer(
             Continuation::Continue(handle, results) => {
                 // A parked process keeps the effort it was launched with.
                 used.clone_from(&handle.effort_used);
-                handle.tool_history(&chat, &limits);
+                handle.tool_history(&chat, &limits, agy_replay_too_long);
                 let words = words.map(|said| {
                     let whole = handle.long_results.as_ref().and_then(|long| {
                         let nonce = random_hex(8).ok()?;

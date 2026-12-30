@@ -1619,8 +1619,10 @@ fn agy_recovery_checks_scope_history_ids_and_consumes_a_record_once() {
         assert_eq!(denied.status, 400, "{}", denied.body);
     }
 
+    assert!(g.wait_log("Antigravity recovery refused: history changed at index 0 (user)"));
     // Stateless follow-ups do not share the session-start lock. Test the record claim itself below.
     assert_eq!(send(key.expose(), "owner", &follow).status, 200);
+    assert!(g.wait_log("Antigravity recovery: resumed the interrupted tool exchange"));
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 
@@ -1800,6 +1802,143 @@ fn agy_recovery_does_not_suppress_calls_after_full_replay() {
     assert_eq!(reply.json()["choices"][0]["message"]["tool_calls"].as_array().unwrap().len(), 1);
     assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 1);
     assert_eq!(g.records().len(), 3);
+}
+
+#[test]
+fn agy_recovery_rechecks_the_prior_database_if_it_loses_a_process_before_user_input() {
+    for when in ["before_init", "after_init"] {
+        let mut scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
+        scenarios[0]["resume_exit_once"] = json!(when);
+        let g = agy_gateway(scenarios, &[]);
+        let follow = recovery_follow(&g, None);
+        evict_lookups(&g);
+        let failed = g.chat(None, &follow);
+        assert_eq!(failed.status, 502, "{when}: {}", failed.body);
+        g.assert_no_cli_left();
+
+        let reply = g.chat(None, &follow);
+        assert_eq!(reply.status, 200, "{when}: {}", reply.body);
+        assert_eq!(content(&reply.json()), "Recovered");
+        let records = g.records();
+        assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 2);
+        assert!(records.iter().all(|r| r["conversation"] == records[0]["conversation"]));
+    }
+}
+
+#[test]
+fn agy_recovery_accepts_the_users_words_after_results_and_ignores_shm_changes() {
+    let g = agy_gateway(recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"})), &[]);
+    let mut follow = recovery_follow(&g, None);
+    follow["messages"].as_array_mut().unwrap().push(while_working("Please check tomorrow too."));
+    let record = g.records().pop().unwrap();
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    assert!(g.wait_log("run ended: it waited for tool results and a new request needed its slot"));
+    std::fs::write(format!("{}-shm", record["db"].as_str().unwrap()), "changed by a reader").unwrap();
+
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(content(&reply.json()), "Recovered");
+    let resumed = g.records().into_iter().find(is_resume).unwrap();
+    let (data, words) = resumed["prompt"].as_str().unwrap().split_once("The user now says:").unwrap();
+    assert!(data.contains("sunny") && !data.contains("check tomorrow"));
+    assert!(words.contains("Please check tomorrow too.") && !words.contains("system-reminder"));
+}
+
+fn while_working(text: &str) -> Value {
+    user(&format!("<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n{text}\n</system-reminder>"))
+}
+
+#[test]
+fn agy_recovery_cannot_cross_routes_or_public_and_direct_access() {
+    let mut args = agy_args().to_vec();
+    args.extend(["--trusted-proxy", "127.0.0.2", "--client-ip-header", "cf-connecting-ip"]);
+    let g = Gateway::start(
+        script(recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}))),
+        &args,
+        Some(KEY),
+    );
+    let chat = "/v1/chat/completions";
+    let headers = format!("Authorization: Bearer {KEY}\r\n");
+    let tunnel = format!("CF-Connecting-IP: 203.0.113.9\r\n{headers}");
+    let send = |public, route, body: &Value| {
+        let (source, headers) = if public { ("127.0.0.2", &tunnel) } else { ("127.0.0.1", &headers) };
+        from(source, g.addr, "POST", route, headers, Some(&body.to_string()))
+    };
+    for public in [false, true] {
+        let first = lookup_body();
+        let reply = send(public, chat, &first);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let mut follow = lookup_result(&first, &reply.json());
+        follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+        evict_lookups(&g);
+        g.assert_no_cli_left();
+        let crossed = send(!public, chat, &follow);
+        assert_eq!(crossed.status, 400, "{}", crossed.body);
+        assert_eq!(crossed.json()["error"]["code"], "context_length_exceeded");
+
+        let call = &follow["messages"][1]["tool_calls"][0];
+        let mut tool = weather_tool()["function"].clone();
+        tool["type"] = json!("function");
+        let alternate = json!({"model":AGY_MODEL,"tools":[tool],"input":[
+            first["messages"][0],
+            {"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]},
+            {"type":"function_call_output","call_id":call["id"],"output":follow["messages"][2]["content"]}
+        ]});
+        let wrong_route = send(public, "/v1/responses", &alternate);
+        assert_eq!(wrong_route.status, 400, "{}", wrong_route.body);
+        assert_eq!(wrong_route.json()["error"]["code"], "context_length_exceeded");
+        let reply = send(public, chat, &follow);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(content(&reply.json()), "Recovered");
+    }
+    assert_eq!(g.records().iter().filter(|r| is_resume(r)).count(), 2);
+    assert_eq!(g.records().len(), 4);
+}
+
+#[test]
+fn agy_recovery_preflights_oversized_words_before_displacing_a_waiting_run() {
+    let mut scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
+    scenarios[1]["steps"] = json!([
+        {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]}, {"echo":true}
+    ]);
+    let g = agy_gateway(scenarios, &["--max-runs", "1"]);
+    let follow = recovery_follow(&g, None);
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    let mut other = lookup_body();
+    other["messages"][0] = user("newcomer");
+    let other = lookup_result(&other, &g.chat(None, &other).json());
+    let mut oversized = follow.clone();
+    oversized["messages"].as_array_mut().unwrap().push(while_working(&"x".repeat(AGY_BYTES)));
+    let refused = g.chat(None, &oversized);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"]["code"], "context_length_exceeded");
+    let answer = g.chat(None, &other);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(content(&answer.json()), "get_weather=sunny;");
+    assert_eq!(g.records().len(), 2, "the other process took its results and no replacement was launched");
+    assert_eq!(content(&g.chat(None, &follow).json()), "Recovered");
+}
+
+#[test]
+fn agy_recovery_retires_replayable_records_first() {
+    let g = agy_gateway(
+        recover_scenarios(json!([{"text":"Recovered"}]), json!({"error":"fake CLI failure"})),
+        &["--max-runs", "1"],
+    );
+    let long = recovery_follow(&g, None);
+    assert_eq!(g.chat(None, &long).status, 502);
+    g.assert_no_cli_left();
+    assert!(g.wait_log("run ended: the CLI reported an error"));
+    let short = lookup_body();
+    assert_eq!(g.chat(None, &short).status, 200);
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    assert!(g.wait_log("run ended: it waited for tool results and a new request needed its slot"));
+    let answer = g.chat(None, &long);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(content(&answer.json()), "Recovered");
 }
 
 #[test]

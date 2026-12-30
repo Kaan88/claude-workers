@@ -42,7 +42,7 @@ async fn a_long_agy_wait_can_be_evicted_after_five_minutes() {
     let run = waiting(&state);
     let req = ChatRequest::new("haiku", vec![Message::User("x".repeat(agy::MAX_INPUT_BYTES + 1).into())]);
     *run.conversation() = Conversation::new(None, &req, &state.limits(), Backend::Agy);
-    run.tool_history(&req, &state.limits());
+    run.tool_history(&req, &state.limits(), !agy_session::replay_fits(&req));
     assert!(state.registry.evict_longest_parked(Some(&key())).is_none());
     tokio::time::advance(Duration::from_secs(300)).await;
     assert!(state.registry.evict_longest_parked(Some(&key())).is_some());
