@@ -828,7 +828,7 @@ fn codex_picture_history_matches_tool_results_and_sends_only_the_new_turn() {
         let mut body = picture_tool_history(&g, case, 0);
         let before = g.wait_records(2 * i + 1);
         assert_eq!(before.len(), 2 * i + 1, "{case}: the tool round must stay in its original process");
-        let original = before.iter().find(|r| !previous.iter().any(|b| b["pid"] == r["pid"])).unwrap();
+        let original = before.iter().find(|r| !previous.iter().any(|b| b["record_id"] == r["record_id"])).unwrap();
         assert_eq!(original["calls"][0]["content_types"], json!(["text", "image"]));
         let parts = body["messages"][2]["content"][0]["content"].as_array_mut().unwrap();
         match case {
@@ -843,7 +843,7 @@ fn codex_picture_history_matches_tool_results_and_sends_only_the_new_turn() {
         assert_eq!(reply.status, 200, "{case}: {}", reply.body);
         assert_eq!(reply.json()["content"][0]["text"], "Next answer");
         let records = g.wait_records(2 * i + 2);
-        let next = records.iter().find(|r| !before.iter().any(|b| b["pid"] == r["pid"])).unwrap();
+        let next = records.iter().find(|r| !before.iter().any(|b| b["record_id"] == r["record_id"])).unwrap();
         assert_eq!(next["resumed"], case == "same", "{case}");
         if case == "same" {
             assert_eq!(next["thread"], original["thread"]);
@@ -860,6 +860,35 @@ fn codex_picture_history_matches_tool_results_and_sends_only_the_new_turn() {
             );
         }
     }
+}
+
+#[test]
+fn codex_oversized_restarts_leave_the_waiting_tool_call_intact() {
+    let g = picture_tool_gateway();
+    let mut follow = json!({
+        "model":CODEX_MODEL,"max_tokens":64,
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+        "messages":[user(&format!("lookup{}", "x".repeat(CODEX_CHARS - 100)))]
+    });
+    let first = picture_session(&g, Some("one"), &follow);
+    let result = json!({"role":"user","content":[{
+        "type":"tool_result","tool_use_id":first.json()["content"][0]["id"],"content":"y".repeat(300)
+    }]});
+    add_user_turn(&mut follow, &first, result);
+
+    // The gateway has one slot. Neither eviction, a replacement turn, nor a
+    // change of tools may take the waiting run for an impossible replay.
+    let long = json!({"model":CODEX_MODEL,"max_tokens":64,"messages":[user(&"x".repeat(CODEX_CHARS + 1))]});
+    let mut changed = follow.clone();
+    changed["tools"][0]["description"] = json!("different");
+    for (id, body) in [("other", &long), ("one", &long), ("one", &changed)] {
+        let refused = picture_session(&g, Some(id), body);
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains("1048576"), "{}", refused.body);
+    }
+    let answer = picture_session(&g, Some("one"), &follow);
+    assert_eq!(answer.json()["content"][0]["text"], "First answer", "{}", answer.body);
+    assert_eq!(g.records().len(), 1);
 }
 
 #[test]

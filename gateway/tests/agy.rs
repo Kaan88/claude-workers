@@ -994,7 +994,7 @@ fn a_client_that_leaves_while_parts_are_read_ends_the_run() {
     follow["stream"] = json!(false);
     follow["messages"][0] = user("Once more");
     assert_eq!(content(&g.chat(None, &follow).json()), "Here.");
-    assert!(g.log().contains("run ended: the client went away"), "{}", g.log());
+    assert!(g.wait_log("run ended: the client went away"), "{}", g.log());
 }
 
 /// AGY gives in the end the texts of all steps, those of answers the client has already too.
@@ -1468,13 +1468,14 @@ fn agy_checks_utf8_bytes_after_flattening_before_starting_the_cli() {
     assert_eq!(over.status, 400);
     assert_eq!(over.json()["error"]["code"], "context_length_exceeded");
     assert!(over.body.contains("191985") && over.body.contains("compact"));
+    assert!(over.body.contains("per user message"));
     body["messages"] =
         json!([user(&"x".repeat(AGY_BYTES - 50)), {"role":"assistant","content":"ok"},user("Final question?")]);
     body["stream"] = json!(true);
     assert_eq!(g.chat(None, &body).status, 400);
     let refused = messages(g.addr, None, &body);
     assert_eq!(refused.status, 400);
-    assert!(refused.body.contains("prompt is too long"));
+    assert!(refused.body.contains("prompt is too long") && refused.body.contains("cannot start again"));
     assert_eq!(g.records().len(), 1);
 }
 
@@ -1492,10 +1493,12 @@ fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     assert_eq!(reply.status, 400, "{}", reply.body);
     assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
     assert!(reply.body.contains("no matching Antigravity process") && reply.body.contains("cannot start again"));
-    assert!(g.log().contains("Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"));
-    assert!(g
-        .log()
-        .contains("Antigravity replay refused: no matching run for tool results and history exceeds the input limit"));
+    assert!(g.wait_log(
+        "Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"
+    ));
+    assert!(
+        g.wait_log("Antigravity replay refused: no matching run for tool results and history exceeds the input limit")
+    );
     assert_eq!(g.records().len(), 1);
 }
 
@@ -1528,7 +1531,7 @@ fn large_history_can_resume_but_never_replays_a_truncated_fallback() {
             assert_eq!(resp.json()["error"]["code"], "context_length_exceeded");
             if id == "missing" {
                 assert!(resp.body.contains("saved conversation") && resp.body.contains("cannot start again"));
-                assert!(g.log().contains("Antigravity restart: saved conversation not found before accepting input"));
+                assert!(g.wait_log("Antigravity restart: saved conversation not found before accepting input"));
             }
         }
     }
@@ -1937,6 +1940,9 @@ fn a_request_over_the_input_limit_does_not_end_a_waiting_run() {
         );
         assert_eq!(refused.status, 400, "{case}: {}", refused.body);
         assert_eq!(refused.json()["error"]["code"], "context_length_exceeded");
+        if case == "history" {
+            assert!(refused.body.contains("cannot start again"), "{}", refused.body);
+        }
         let answer = session(&g, KEY, "one", &follow);
         if answer["choices"][0]["message"]["content"] != "get_weather=sunny;" || g.records().len() != 1 {
             ended.push(case);

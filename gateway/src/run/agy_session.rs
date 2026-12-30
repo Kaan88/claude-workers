@@ -253,10 +253,10 @@ pub(crate) async fn reserve(
     if !over(req.prompt(&"0".repeat(16)).1.marked_text(&viewer)) {
         return Ok(None);
     }
-    let too_long = StartError::AgyInputTooLong;
+    let too_long = StartError::AgyReplayTooLong;
     let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
     if over(user.clone().not_a_command().marked_text(&viewer)) {
-        return Err(too_long);
+        return Err(StartError::AgyInputTooLong);
     }
     let (id, key) = session.zip(key).ok_or(too_long)?;
     let scope = Registry::scope(id, key, None, meta);

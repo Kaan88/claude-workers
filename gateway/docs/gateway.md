@@ -920,7 +920,7 @@ the next free number).
   picture, the gateway adds a warning without changing the tool's success or failure status.
   Picture calls have their own read allowance, and reaching it
   leaves the model free to answer. Each piece costs about 1,100 input tokens, plus the text and
-  tool calls. Repeated zooms or a full view can cost more than the old 16-piece delivery.
+  tool calls. Repeated zooms or a full view can cost more than a single overview.
 
 AGY writes local conversation databases. The gateway keeps up to `max-runs`
 idle AGY sessions for `--agy-session-idle-timeout` (default 1800 seconds).
@@ -2211,6 +2211,11 @@ Extrapolating from that measurement, nine at today's 64 MiB limit can take about
 addition to the CLI processes. Ordinary requests take a few MiB. Lower the limit on a host
 without enough memory; saved configuration values take precedence over the defaults.
 
+Saving any live limit writes **all** live limits to the config file. If you saved limits
+before upgrading to 0.8.10, you may still have `max-images = 20` and `followup-timeout = 1800`.
+Raise them to 100 and 3600 respectively to use the new defaults. Saving limits now also
+saves `max-body`.
+
 **What is killed with a run.**
 - **Unix:** the CLI runs as the leader of its own process group, and the whole group is killed
   (`kill(2)` on the group, through the `rustix` crate; no `kill` program is looked up), so
@@ -2780,7 +2785,7 @@ A kept Claude session is one run, however many turns it takes, and keeps the lim
 with. A change to `output-tokens`, `ignore-max-tokens-from`, `client-note` or `thinking` starts
 a new run at the session's next user message.
 
-The rest (sizes, addresses, keys, lockout) need a restart.
+Only `max-image-bytes`, `auth-failures` and `lockout` in the limits list require a restart.
 
 ```
 model-gateway limits                             # every limit, its value, live or at restart

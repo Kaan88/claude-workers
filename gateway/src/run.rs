@@ -1496,6 +1496,7 @@ async fn ask_catalog(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
     AgyInputTooLong,
+    AgyReplayTooLong,
     CodexInputTooLong,
     Draining,
     /// A public request, and public access was switched off.
@@ -1507,6 +1508,43 @@ pub enum StartError {
     Internal,
 }
 
+fn codex_fits(text: &str, app_server: bool) -> bool {
+    // Exec strips an initial UTF-8 BOM on stdin. JSON-RPC strings have no such handling.
+    codex::text_fits(if app_server { text } else { text.strip_prefix('\u{feff}').unwrap_or(text) })
+}
+
+/// Reserve the exact thread when it is the only way the request can fit. As for
+/// AGY, a refusal here prevents a restart, not delivery of results to a live run.
+pub(crate) fn reserve_codex(
+    state: &Arc<State>,
+    req: &ChatRequest,
+    limits: &Limits,
+    session: Option<[u8; 32]>,
+    key: Option<&Secret>,
+    meta: &RunMeta,
+    cap: Option<usize>,
+) -> Result<Option<conversation::Reserved>, StartError> {
+    // The history fences use a nonce of the same length in launch.
+    let prompt = req.prompt("0000000000000000").1;
+    let text = if prompt.images() > 0 { codex::prompt(&prompt).0 } else { prompt.text() };
+    let app_server = !req.tools.is_empty();
+    if codex_fits(&text, app_server) {
+        return Ok(None);
+    }
+    let too_long = StartError::CodexInputTooLong;
+    let (id, key) = session.zip(key).ok_or(too_long)?;
+    let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
+    if !codex_fits(&user.clone().not_a_command().text(), app_server) {
+        return Err(too_long);
+    }
+    let scope = Registry::scope(id, key, None, meta);
+    let kept = conversation::reserve_thread(state, scope, cap).ok_or(too_long)?;
+    if !kept.matches(req, limits) {
+        return Err(too_long);
+    }
+    Ok(Some(kept))
+}
+
 /// Whether a fresh run can start once a waiting run is ended for it, as far as that can be known.
 /// Every request asks this before it ends one: a run must not be lost to a request that is then
 /// refused. `key` is the named key's id with the most runs it may have; `public` a request that
@@ -1515,7 +1553,7 @@ pub(crate) fn can_start(
     state: &State,
     key: Option<(&str, usize)>,
     account: Option<&crate::config::ClaudeAccount>,
-    (public, too_long): (bool, bool),
+    (public, too_long): (bool, Option<StartError>),
 ) -> Result<(), StartError> {
     if state.is_draining() || *state.shutdown.borrow() {
         return Err(StartError::Draining);
@@ -1523,8 +1561,8 @@ pub(crate) fn can_start(
     if public && !state.public.is_on() {
         return Err(StartError::PublicOff);
     }
-    if too_long {
-        return Err(StartError::AgyInputTooLong);
+    if let Some(error) = too_long {
+        return Err(error);
     }
     room_for(state, key, account)
 }
@@ -1599,6 +1637,7 @@ pub(crate) struct StartOptions {
     pub room_coming: Option<Inherited>,
     pub image: Option<Arc<image_work::Lease>>,
     pub agy_kept: Option<agy_session::Reserved>,
+    pub codex_kept: Option<conversation::Reserved>,
     /// The operator's own test.
     pub operator: bool,
     /// In place of a CLI's process.
@@ -1786,7 +1825,7 @@ async fn launch(
     let mut codex_scope = scope.filter(|_| backend == Backend::Codex && req.assistant_prefill.is_none());
     let mut inherited = room_coming.unwrap_or_default();
     // Before it waits: another request's run could take the thread's place meanwhile.
-    let mut thread = scope.and_then(|s| conversation::reserve_thread(state, s, key_cap));
+    let mut thread = options.codex_kept.or_else(|| scope.and_then(|s| conversation::reserve_thread(state, s, key_cap)));
     // Asked before (see `can_start`), but things can have changed. A run of the key may still be
     // on its way out here, so the key's limit is looked at below.
     match room_for(state, None, account.as_ref()) {
@@ -1891,10 +1930,8 @@ async fn launch(
             } else {
                 (prompt.text(), Vec::new())
             };
-            // Exec interprets an initial UTF-8 BOM when it reads stdin. JSON-RPC
-            // strings have no such prefix handling.
-            let counted = if takes_lines { &text } else { text.strip_prefix('\u{feff}').unwrap_or(&text) };
-            if !codex::text_fits(counted) {
+            // Check again: a saved thread can expire while waiting for a slot.
+            if !codex_fits(&text, takes_lines) {
                 return Err(StartError::CodexInputTooLong);
             }
             let (dir, files) = if images.is_empty() {
@@ -2032,7 +2069,7 @@ async fn launch(
                     input = Some(next);
                 }
             }
-            (command, input.ok_or(StartError::AgyInputTooLong)?, dir, None)
+            (command, input.ok_or(StartError::AgyReplayTooLong)?, dir, None)
         }
         _ => {
             // Images need the CLI's stream-json input, and so does a run that can be told more: a
@@ -3970,9 +4007,11 @@ mod tests {
         let state = Arc::new(crate::state::tests::state());
         let max = state.limits().max_runs;
         let check =
-            |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, (false, false));
+            |key, account: Option<&crate::config::ClaudeAccount>| can_start(&state, key, account, (false, None));
         assert_eq!(check(None, None), Ok(()));
-        assert_eq!(can_start(&state, None, None, (false, true)), Err(StartError::AgyInputTooLong));
+        for error in [StartError::AgyInputTooLong, StartError::AgyReplayTooLong, StartError::CodexInputTooLong] {
+            assert_eq!(can_start(&state, None, None, (false, Some(error))), Err(error));
+        }
 
         let mut account = crate::config::ClaudeAccount { name: "work".into(), keys: vec![], dir: std::env::temp_dir() };
         assert_eq!(check(None, Some(&account)), Ok(()));
@@ -3998,7 +4037,7 @@ mod tests {
         assert_eq!(check(None, None), Ok(()), "there is a free one");
 
         state.public.set(false).unwrap();
-        assert_eq!(can_start(&state, None, None, (true, false)), Err(StartError::PublicOff));
+        assert_eq!(can_start(&state, None, None, (true, None)), Err(StartError::PublicOff));
         assert_eq!(check(None, None), Ok(()), "a direct request is not touched");
         state.draining.store(true, Ordering::SeqCst);
         assert_eq!(check(None, None), Err(StartError::Draining));

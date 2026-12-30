@@ -137,6 +137,7 @@ fn main() -> ExitCode {
         .collect();
     let thread = resume.clone().unwrap_or_else(new_thread);
     let mut record = json!({
+        "record_id": *RECORD_ID,
         "pid": std::process::id(),
         "cli": "codex",
         "args": args,
@@ -619,10 +620,11 @@ fn config(args: &[String], key: &str) -> Option<String> {
     Some(out)
 }
 
+// A resumed CLI may get the PID of the previous invocation on Windows.
+static RECORD_ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| getrandom::u64().expect("run record id"));
+
 fn save(dir: &Path, record: &Value) {
-    // A resumed CLI may get the PID of the previous invocation on Windows.
-    static ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| getrandom::u64().expect("run record id"));
-    let path = dir.join(format!("run-codex-{}.json", *ID));
+    let path = dir.join(format!("run-codex-{}.json", *RECORD_ID));
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, record.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);

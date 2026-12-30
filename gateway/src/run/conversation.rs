@@ -534,7 +534,7 @@ impl Saved {
 
 /// A saved thread taken out for a request of its session. Unless the request's process starts
 /// (`spent`), it goes back when this is dropped.
-pub(super) struct Reserved {
+pub(crate) struct Reserved {
     state: Arc<State>,
     saved: Option<Saved>,
     /// The key's limit as the request came (see `State::key_runs`).
