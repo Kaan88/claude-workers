@@ -858,6 +858,11 @@ to start again. Compact the conversation before retrying. The log identifies
 why a waiting Antigravity process ended without logging conversation text.
 
 During a tool exchange the process stays open, even without a session header.
+At the key's or gateway's capacity limit, an AGY process whose last request is
+too long to replay is not evicted in its first five minutes of waiting for
+tools. The gateway uses other eligible runs first, or returns 429 with a retry
+hint. This does not change explicit cancellation, eviction by the operator,
+shutdown or timeouts.
 If the client replaces earlier messages with a summary, the gateway ends the
 waiting process and sends the supplied history and tool results to a fresh one.
 Splitting adjacent text blocks, reordering tool definitions or reformatting

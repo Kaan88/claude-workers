@@ -36,6 +36,18 @@ fn waiting(state: &State) -> Arc<RunHandle> {
     run
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_long_agy_wait_can_be_evicted_after_five_minutes() {
+    let state = state(1);
+    let run = waiting(&state);
+    let req = ChatRequest::new("haiku", vec![Message::User("x".repeat(agy::MAX_INPUT_BYTES + 1).into())]);
+    *run.conversation() = Conversation::new(None, &req, &state.limits(), Backend::Agy);
+    run.tool_history(&req, &state.limits());
+    assert!(state.registry.evict_longest_parked(Some(&key())).is_none());
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(state.registry.evict_longest_parked(Some(&key())).is_some());
+}
+
 fn at_work(state: &State) -> Arc<RunHandle> {
     let run = waiting(state);
     *run.parked() = None;

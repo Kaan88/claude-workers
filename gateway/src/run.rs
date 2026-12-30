@@ -579,6 +579,9 @@ fn visible_limit(max_tokens: Option<u32>, limits: &Limits) -> Option<usize> {
     max_tokens.filter(|n| *n < limits.ignore_max_tokens_from).map(|n| (n as usize).saturating_mul(CHARS_PER_TOKEN))
 }
 
+/// Give a long AGY tool exchange time to get its results before reclaiming its slot.
+const LONG_AGY_GRACE: Duration = Duration::from_secs(5 * 60);
+
 /// A turn waiting for the client's results.
 struct Parked {
     calls: Vec<CallMap>,
@@ -611,6 +614,8 @@ pub struct RunHandle {
     pub(crate) long_results: Option<agy::LongResults>,
     follow_tx: mpsc::Sender<FollowUp>,
     parked: Mutex<Option<Parked>>,
+    /// An AGY replay of the last accepted request exceeds one CLI input message.
+    agy_replay_too_long: AtomicBool,
     retries: Mutex<replay::Retries>,
     /// The run can be given words of the user's while it waits (see [`Words`]).
     takes_words: AtomicBool,
@@ -1258,7 +1263,13 @@ impl Registry {
             .collect();
         parked.sort_by_key(|(pending, since, _)| (*pending, *since));
         parked.into_iter().find_map(|(pending, since, handle)| {
-            let same = |p: &Parked| p.since == since && pending != p.calls.is_empty();
+            let same = |p: &Parked| {
+                p.since == since
+                    && pending != p.calls.is_empty()
+                    && !(pending
+                        && handle.agy_replay_too_long.load(Ordering::SeqCst)
+                        && p.since.elapsed() < LONG_AGY_GRACE)
+            };
             self.end_waiting_if(&handle, Some(place), same, &mut needed)
         })
     }
@@ -1898,6 +1909,7 @@ async fn launch(
     };
     let mut codex_work = None;
     let agy_scope = scope.filter(|_| backend == Backend::Agy && private && req.assistant_prefill.is_none());
+    let mut agy_replay_too_long = false;
     let mut agy_id = None;
     let mut agy_retry = None;
     let mut agy_args = Vec::new();
@@ -2050,6 +2062,7 @@ async fn launch(
             // Check the new message before taking ownership of a saved conversation.
             let viewer = long_results.as_ref().map_or(agy::VIEWER, |long| &long.view);
             let mut input = agy::user_message_line(&prompt.marked_text(viewer));
+            agy_replay_too_long = input.is_none();
             if let (Some(scope), Some(openai::Message::User(user))) = (agy_scope, req.messages.last()) {
                 let next = agy::user_message_line(&user.clone().not_a_command().marked_text(viewer))
                     .ok_or(StartError::AgyInputTooLong)?;
@@ -2173,6 +2186,7 @@ async fn launch(
         mcp_body_limit: limits.max_body + 64 * 1024,
         follow_tx,
         parked: Mutex::new(None),
+        agy_replay_too_long: AtomicBool::new(agy_replay_too_long),
         retries: Mutex::default(),
         // Claude: once the CLI says which model it runs.
         takes_words: AtomicBool::new(backend == Backend::Agy || (backend == Backend::Codex && takes_lines)),
@@ -3907,6 +3921,7 @@ mod tests {
             mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx,
             parked: Mutex::new(Some(Parked { calls: parked(), since: Instant::now() })),
+            agy_replay_too_long: AtomicBool::new(false),
             retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
@@ -4312,6 +4327,7 @@ mod tests {
             mcp_body_limit: Limits::default().max_body + 64 * 1024,
             follow_tx: mpsc::channel(1).0,
             parked: Mutex::new(Some(Parked { calls: vec![], since: Instant::now() })),
+            agy_replay_too_long: AtomicBool::new(false),
             retries: Mutex::default(),
             takes_words: AtomicBool::new(true),
             abort: Notify::new(),
@@ -4353,6 +4369,7 @@ mod tests {
                 mcp_body_limit: Limits::default().max_body + 64 * 1024,
                 follow_tx: mpsc::channel(1).0,
                 parked: Mutex::new(None),
+                agy_replay_too_long: AtomicBool::new(false),
                 retries: Mutex::default(),
                 takes_words: AtomicBool::new(true),
                 abort: Notify::new(),

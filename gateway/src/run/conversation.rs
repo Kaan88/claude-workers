@@ -366,7 +366,9 @@ impl RunHandle {
     pub(crate) fn tool_history(&self, req: &ChatRequest, limits: &Limits) {
         let mut guard = self.conversation();
         let Some(c) = guard.as_mut() else { return };
-        if !c.agy && options(req, limits) != c.options {
+        if c.agy {
+            self.agy_replay_too_long.store(!agy_session::replay_fits(req), Ordering::SeqCst);
+        } else if options(req, limits) != c.options {
             // Keep comparing later tool rounds even though a new user turn must start fresh.
             c.reusable = false;
         }

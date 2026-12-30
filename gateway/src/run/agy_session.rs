@@ -237,6 +237,12 @@ impl Store {
     }
 }
 
+pub(super) fn replay_fits(req: &ChatRequest) -> bool {
+    let viewer = agy::viewer_name(req.all_tools());
+    // Any nonce of the length `start` uses.
+    req.prompt(&"0".repeat(16)).1.marked_text(&viewer).len() <= agy::MAX_INPUT_BYTES
+}
+
 /// Before any run is ended for a fresh AGY request: refuses one that is too long, and takes
 /// the kept conversation for one that fits only by going on in it.
 pub(crate) async fn reserve(
@@ -248,10 +254,10 @@ pub(crate) async fn reserve(
     meta: &RunMeta,
 ) -> Result<Option<Reserved>, StartError> {
     let over = |text: String| text.len() > agy::MAX_INPUT_BYTES;
-    let viewer = agy::viewer_name(req.all_tools());
-    if !over(req.prompt(&super::history_nonce()?).1.marked_text(&viewer)) {
+    if replay_fits(req) {
         return Ok(None);
     }
+    let viewer = agy::viewer_name(req.all_tools());
     let too_long = StartError::AgyReplayTooLong;
     let Some(openai::Message::User(user)) = req.messages.last() else { return Err(too_long) };
     if over(user.clone().not_a_command().marked_text(&viewer)) {

@@ -1965,6 +1965,55 @@ fn a_request_over_the_input_limit_does_not_end_a_waiting_run() {
     assert!(ended.is_empty(), "{ended:?}");
 }
 
+fn second_lookup() -> Value {
+    json!([{"when":"forecast","steps":[
+        {"tools":[{"name":"get_weather","input":{"city":"Paris","day":1}}]},
+        {"tools":[{"name":"get_weather","input":{"city":"Paris","day":2}}]},
+        {"echo":true}
+    ]},{"when":"newcomer","steps":[{"text":"New answer"}]}])
+}
+
+fn long_wait(g: &Gateway, key: Option<&str>) -> Value {
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(key, &first).json());
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    let next = g.chat(key, &follow);
+    assert_eq!(next.status, 200, "{}", next.body);
+    let next_call = &next.json()["choices"][0]["message"];
+    let id = next_call["tool_calls"][0]["id"].as_str().expect("second tool call");
+    follow["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([next_call.clone(), json!({"role":"tool","tool_call_id":id,"content":"sunny"})]);
+    follow
+}
+
+#[test]
+fn agy_long_wait_is_protected_at_gateway_and_key_limits() {
+    use model_gateway::keys::{KeyFile, KeyOptions};
+    let mut results = Vec::new();
+    for named in [false, true] {
+        let dir = unique_dir();
+        let path = dir.join("keys.json");
+        let mut keys = KeyFile::default();
+        let (key, _) = keys.generate("test", KeyOptions { max_runs: Some(1), ..Default::default() }).unwrap();
+        keys.save(&path).unwrap();
+        let mut args = vec!["--max-runs", if named { "2" } else { "1" }];
+        if named {
+            args.extend(["--keys", path.to_str().unwrap()]);
+        }
+        let g = agy_gateway(second_lookup(), &args);
+        let key = named.then(|| key.expose());
+        let follow = long_wait(&g, key);
+        let newcomer = g.chat(key, &json!({"model":AGY_MODEL,"messages":[user("newcomer")]}));
+        let continued = g.chat(key, &follow);
+        results.push((newcomer.status, newcomer.header("retry-after").map(str::to_owned), continued.status));
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert_eq!(results, vec![(429, Some("5".into()), 200); 2]);
+}
+
 /// A history over the input limit that goes on only in the conversation kept for its session.
 fn over_long_history(g: &Gateway) -> Value {
     let first =
