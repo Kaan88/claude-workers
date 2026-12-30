@@ -24,12 +24,13 @@
 //! `--conversation` goes on from there (as agy 1.6.3 does). With `"count_beside": true` in the
 //! script, `beside` says whether another process was in the conversation when this one started.
 //!
-//! Scripted via `$XDG_DATA_HOME/script.json`, writing `$XDG_DATA_HOME/run-<pid>.json` for tests.
+//! Scripted via `$XDG_DATA_HOME/script.json`, writing a `run-<pid>-<nonce>.json` record for each process.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -589,8 +590,13 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
 }
 
 fn save(dir: &Path, record: &Value) {
-    let path = dir.join(format!("run-{}.json", std::process::id()));
-    let tmp = dir.join(format!("run-{}.tmp", std::process::id()));
+    // The OS can reuse a PID between short CLI runs. Keep both records, and keep updating
+    // the same one while a process is still running.
+    static STEM: OnceLock<String> = OnceLock::new();
+    let stem =
+        STEM.get_or_init(|| format!("run-{}-{}", std::process::id(), model_gateway::secret::random_hex(8).unwrap()));
+    let path = dir.join(format!("{stem}.json"));
+    let tmp = dir.join(format!("{stem}.tmp"));
     if std::fs::write(&tmp, record.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
