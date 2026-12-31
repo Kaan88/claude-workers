@@ -364,6 +364,7 @@ struct Transcript {
     message: String,
     index: u64,
     finished: bool,
+    refused: bool,
 }
 
 // Claude 2.1.346 wraps a collapsed paste in a single pair of matching tags.
@@ -419,10 +420,15 @@ impl Transcript {
             self.message = id.into();
             self.index = 0;
             self.finished = false;
+            self.refused = false;
             events.push(CliEvent::MessageStart {
                 usage,
                 model: msg["model"].as_str().and_then(crate::stream::safety_word),
             });
+        } else if self.refused {
+            // The transcript can repeat the refusal on more blocks of this same message.
+            // They do not start another attempt or supply any more calls to run.
+            return Some(events);
         }
         for block in msg["content"].as_array()? {
             let index = self.index;
@@ -449,7 +455,8 @@ impl Transcript {
             }
         }
         if let Some(reason) = msg["stop_reason"].as_str() {
-            self.finished = matches!(reason, "end_turn" | "refusal" | "stop_sequence");
+            self.refused = reason == "refusal";
+            self.finished = self.refused || matches!(reason, "end_turn" | "stop_sequence");
             events.push(CliEvent::MessageEnd { stop_reason: reason.into(), usage, safety_category: None });
         }
         Some(events)
@@ -593,6 +600,29 @@ mod tests {
             ] if thought == "step 1" && text == "ok" && usage.output == 7
         ));
         assert!(matches!(t.events(&done).unwrap().as_slice(), [CliEvent::Result { is_error: false, .. }]));
+    }
+
+    #[test]
+    fn repeated_refusal_records_do_not_start_another_attempt() {
+        let mut transcript = Transcript { sid: "id".into(), ..Default::default() };
+        let line = |id: &str, reason: &str| {
+            json!({"sessionId":"id","entrypoint":"cli","type":"assistant","message":{
+                "id":id,"content":[{"type":"text","text":"partial"}],"stop_reason":reason
+            }})
+            .to_string()
+        };
+        let refused = line("msg_a", "refusal");
+        assert!(matches!(
+            transcript.events(&refused).unwrap().as_slice(),
+            [CliEvent::MessageStart { .. }, CliEvent::Text(_), CliEvent::MessageEnd { stop_reason, .. }]
+                if stop_reason == "refusal"
+        ));
+        assert!(transcript.events(&refused).unwrap().is_empty());
+        assert!(matches!(
+            transcript.events(&line("msg_b", "end_turn")).unwrap().as_slice(),
+            [CliEvent::MessageStart { .. }, CliEvent::Text(_), CliEvent::MessageEnd { stop_reason, .. }]
+                if stop_reason == "end_turn"
+        ));
     }
 
     #[tokio::test]

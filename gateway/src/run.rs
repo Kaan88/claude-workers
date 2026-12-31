@@ -1921,6 +1921,12 @@ async fn launch(
     });
     let mut resumes = thread.is_some() && restart.is_none();
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
+    let safety = if backend == Backend::Claude {
+        // Public correlation id, deliberately separate from the internal MCP run id.
+        safety::SafetyStops::new(format!("r_{}", random_hex(16).map_err(|_| StartError::Internal)?))
+    } else {
+        safety::SafetyStops::default()
+    };
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = match agy_recovery.as_ref().and_then(|(claim, _)| claim.nonce()) {
         Some(nonce) => nonce.to_owned(),
@@ -2434,7 +2440,7 @@ async fn launch(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
-        safety: safety::SafetyStops::default(),
+        safety,
         no_answer: None,
         codex: codex_reader,
         uptake: None,
@@ -2863,6 +2869,11 @@ impl Actor {
                     }
                     let (results, words) = (std::mem::take(&mut follow.results), follow.words.take());
                     self.on_follow(follow);
+                    for stop in std::mem::take(&mut self.safety.deferred).into_values() {
+                        if !self.emit_safety(stop).await {
+                            return End::ClientGone;
+                        }
+                    }
                     if let Some(end) = self.hand_over(results, words).await {
                         return end;
                     }
@@ -2904,11 +2915,31 @@ impl Actor {
         Some(End::Limit)
     }
 
+    async fn emit_safety(&mut self, stop: safety::SafetyStop) -> bool {
+        if self.sink.is_some() {
+            self.emit_one(Event::SafetyStop(Box::new(stop))).await
+        } else {
+            self.safety.deferred.insert(stop.id, stop);
+            true
+        }
+    }
+
+    async fn emit(&mut self, event: Event) -> bool {
+        if matches!(event, Event::Error(_)) {
+            if let Some(stop) = self.safety.finish() {
+                if !self.emit_safety(stop).await {
+                    return false;
+                }
+            }
+        }
+        self.emit_one(event).await
+    }
+
     /// Sends to the attached response; false if it has gone away, or has read nothing for
     /// `--followup-timeout` (a streaming client that stopped reading), or the run must end
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
-    async fn emit(&mut self, event: Event) -> bool {
+    async fn emit_one(&mut self, event: Event) -> bool {
         if let Event::Text(t) = &event {
             // Even a Codex session that cannot save a thread (e.g. an image)
             // needs the outgoing text while waiting for tools.
@@ -3059,14 +3090,14 @@ impl Actor {
                 _ => None,
             };
             if let Some(stop) = next {
-                if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+                if !self.emit_safety(stop).await {
                     return Some(End::ClientGone);
                 }
             }
         }
         if matches!(event, CliEvent::Result { .. }) {
-            if let Some(stop) = self.safety.finish(&self.state.stats) {
-                if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+            if let Some(stop) = self.safety.finish() {
+                if !self.emit_safety(stop).await {
                     return Some(End::ClientGone);
                 }
             }
@@ -3166,7 +3197,7 @@ impl Actor {
                 self.usage.add(&self.codex_usage.remaining(usage));
                 self.refused = stop_reason == "refusal";
                 if self.refused && self.backend() == Backend::Claude {
-                    self.safety.stop(safety_category, &self.handle.model);
+                    self.safety.stop(safety_category, &self.handle.model, &self.state.stats);
                     for id in self.turn.discard() {
                         self.safety.discarded.insert(id.clone());
                         self.waiting.remove(&id);
@@ -3189,7 +3220,7 @@ impl Actor {
             CliEvent::ClaudeRequest(id) => self.safety.request(id),
             CliEvent::SafetyNotice(details) => {
                 if let Some(stop) = self.safety.details(details) {
-                    if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+                    if !self.emit_safety(stop).await {
                         return Some(End::ClientGone);
                     }
                 }
@@ -3857,7 +3888,7 @@ impl Actor {
             (End::ClientGone, Some(why)) => why,
             (end, _) => end,
         };
-        let _ = self.safety.finish(&self.state.stats);
+        let safety_stop = self.safety.finish();
         // An abort is a follow-up that did not match, unless the operator asked for it.
         let mut end = match end {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
@@ -3888,11 +3919,23 @@ impl Actor {
             End::Cancelled => Some(CANCELLED),
             _ => None,
         };
-        if let (Some(message), Some(sink)) = (message, &self.sink) {
-            if self.image_work.is_some() {
-                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
-            } else {
-                let _ = sink.try_send(Event::Error(message.into()));
+        if let Some(sink) = &self.sink {
+            if let Some(stop) = safety_stop {
+                // The regular emitter races the run deadline, which may already have expired.
+                let _ = timeout(Duration::from_secs(1), async {
+                    sink.send(Event::SafetyStop(Box::new(stop))).await.ok()?;
+                    if let Some(message) = message {
+                        sink.send(Event::Error(message.into())).await.ok()?;
+                    }
+                    Some(())
+                })
+                .await;
+            } else if let Some(message) = message {
+                if self.image_work.is_some() {
+                    let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
+                } else {
+                    let _ = sink.try_send(Event::Error(message.into()));
+                }
             }
         }
         if self.pending_done.is_none() {

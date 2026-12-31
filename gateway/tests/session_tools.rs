@@ -1114,9 +1114,13 @@ impl Api {
     fn kept(self, g: &Gateway, body: &mut Value, stream: bool) -> Value {
         body["stream"] = json!(stream);
         let response = self.post(g, body, SESSION);
+        self.kept_answer(&response, stream)
+    }
+
+    fn kept_answer(self, response: &Resp, stream: bool) -> Value {
         assert_eq!(response.status, 200, "{self:?}: {}", response.body);
         if !stream {
-            return self.answer(&response);
+            return self.answer(response);
         }
         if self == Messages {
             let s = read_anthropic_sse(&response.body).0;
@@ -1425,6 +1429,120 @@ fn idle_claude_replays_the_final_tool_answer_until_the_next_user_turn() {
             refusal(&api.post(&g, &old, SESSION), 409, "tool_response_unavailable");
             finish(&g);
         }
+    }
+}
+
+#[test]
+fn safety_stop_without_a_tool_call_keeps_the_next_session_turn_in_the_same_process() {
+    let script = json!({"scenarios":[{"when":"safety then text","steps":[
+        {"text":"First"},{"refuse":{}},{"message_start":"claude-sonnet-5-6"},{"text":"Second"}
+    ]}]});
+    let g = Gateway::start(script, &[], Some(KEY));
+    let mut body = Chat.body("safety then text");
+    let answer = Chat.post(&g, &body, SESSION);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.json()["gateway_safety_stops"][0]["continued"], true);
+    let mut assistant = Chat.answer(&answer);
+    assert_eq!(*Chat.text_mut(&mut assistant), "First\n\nSecond");
+    let first_pid = pid(&g.records()[0]);
+
+    body["messages"].as_array_mut().unwrap().extend([assistant, user("just the new turn")]);
+    assert_eq!(*Chat.text_mut(&mut Chat.kept(&g, &mut body, true)), "next turn");
+    let records = g.records();
+    assert_eq!(records.len(), 1, "the gateway restarted the kept session: {}", g.log());
+    assert_eq!(pid(&records[0]), first_pid);
+    let inputs = records[0]["stdin_json"].as_array().unwrap();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[1]["message"]["content"], json!([{"type":"text","text":"just the new turn"}]));
+    finish(&g);
+}
+
+#[test]
+fn safety_stop_survives_tool_calls_retries_and_the_next_turn_without_restarting_claude() {
+    const STOPS: &str = "gateway_safety_stops";
+    let lookup = json!({"name":"lookup","input":{"city":"Paris","day":1}});
+    let script = json!({"scenarios":[{"when":"safety tool round","steps":[
+        {"tools":[lookup]},
+        {"text":"First"}, {"refuse":{"request_id":"req_stop"}},
+        {"message_start":"claude-sonnet-5-6"}, {"thinking":["Recovered plan."]}, {"text":"Second"},
+        {"tools":[lookup],"parked_notice":{"type":"system","subtype":"model_refusal_fallback",
+            "request_id":"req_stop","original_model":"claude-opus-5-6","fallback_model":"claude-sonnet-5-6",
+            "api_refusal_category":"future_category"}},
+        {"echo":true}
+    ]}]});
+    let notices = |resp: &Resp, stream: bool| -> Vec<Value> {
+        if !stream {
+            return resp.json()[STOPS].as_array().unwrap().clone();
+        }
+        resp.body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .filter_map(|v| v[STOPS].as_array().cloned())
+            .flatten()
+            .collect()
+    };
+    let visible = |answer: &Value| -> String {
+        match answer["content"].as_array() {
+            Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+            None => answer["content"].as_str().unwrap().to_owned(),
+        }
+    };
+    for (api, stream) in [(Chat, true), (Messages, false)] {
+        let g = Gateway::start(script.clone(), &[], Some(KEY));
+        let mut body = api.body("safety tool round");
+        if api == Messages {
+            body["thinking"] = json!({"type":"adaptive"});
+        }
+        let first_tool = api.kept(&g, &mut body, false);
+        let first_pid = pid(&g.records()[0]);
+        api.round(&mut body, first_tool);
+
+        body["stream"] = json!(stream);
+        let second = api.post(&g, &body, SESSION);
+        let second_tool = api.kept_answer(&second, stream);
+        assert_eq!(visible(&second_tool), "First\n\nSecond");
+        // Chat streams already omit thinking between text deltas; Messages can show it.
+        assert_eq!(second.body.contains("Recovered plan."), api == Messages, "{api:?}: {}", second.body);
+        let first = notices(&second, stream);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["id"], 1);
+        assert_eq!(first[0]["continued"], true);
+        assert_eq!(first[0]["continued_model"], "claude-sonnet-5-6");
+        assert!(first[0]["category"].is_null(), "CLI notice is after the tool boundary");
+        let run = first[0]["run"].as_str().unwrap();
+
+        // The prior tool result is submitted again in the other wire mode. It must replay
+        // the parked answer (including its stop and call id), not run the tool twice.
+        body["stream"] = json!(!stream);
+        let replay = api.post(&g, &body, SESSION);
+        let replayed_tool = api.kept_answer(&replay, !stream);
+        assert_eq!(notices(&replay, !stream), first);
+        assert_eq!(api.result(&replayed_tool, "found"), api.result(&second_tool, "found"));
+        assert_eq!(visible(&replayed_tool), "First\n\nSecond");
+
+        api.round(&mut body, second_tool);
+        let done = api.post(&g, &body, SESSION);
+        let assistant = api.kept_answer(&done, !stream);
+        assert_eq!(visible(&assistant), "lookup=found;");
+        let update = notices(&done, !stream);
+        assert_eq!(update.len(), 1);
+        assert_eq!(update[0]["run"], run);
+        assert_eq!(update[0]["id"], 1);
+        assert_eq!(update[0]["category"], "future_category");
+
+        body["messages"].as_array_mut().unwrap().extend([assistant, user("new words only")]);
+        let next = api.kept(&g, &mut body, stream);
+        assert_eq!(visible(&next), "next turn");
+        let records = g.records();
+        assert_eq!(records.len(), 1, "the gateway restarted the kept session: {}", g.log());
+        assert_eq!(pid(&records[0]), first_pid);
+        assert_eq!(records[0]["calls"].as_array().unwrap().len(), 2);
+        let inputs = records[0]["stdin_json"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[1]["message"]["content"], json!([{"type":"text","text":"new words only"}]));
+        assert!(!records[0]["stdin_json"].to_string().contains(STOPS));
+        finish(&g);
     }
 }
 

@@ -1423,8 +1423,9 @@ fn check_claude_safety_stops(route: &str) {
     let gateway = Gateway::start(
         script(json!([
             old_cli,
-            scenario("late fallback", Some(""), false, vec![fallback]),
+            scenario("late fallback", Some(""), false, vec![fallback.clone()]),
             scenario("terminal stop", None, false, vec![terminal]),
+            scenario("fallback never starts", None, false, vec![fallback]),
             scenario("cancel tools", Some(OPUS), true, vec![]),
             scenario("unsafe metadata", Some(OPUS), false, vec![unsafe_notice]),
             two,
@@ -1446,11 +1447,29 @@ fn check_claude_safety_stops(route: &str) {
     let mut second_enriched = second.clone();
     second_enriched["category"] = json!("other_category");
 
+    let mut no_retry = stop(1, OPUS, false);
+    no_retry["category"] = json!("cyber");
+    let mut seen_runs = std::collections::HashSet::new();
+    let mut check_stops = |mut found: Vec<Value>, expected: &[Value]| {
+        let mut run = None;
+        for notice in &mut found {
+            let id = notice.as_object_mut().unwrap().remove("run").unwrap();
+            let id = id.as_str().unwrap();
+            assert_eq!(id.len(), 34);
+            assert!(id.starts_with("r_") && id[2..].bytes().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(run.get_or_insert(id.to_owned()).as_str(), id);
+        }
+        if let Some(id) = run {
+            assert!(seen_runs.insert(id), "independent requests must have fresh run ids");
+        }
+        assert_eq!(found, expected);
+    };
     let mut total_stops = 0;
     for (name, text, updates, final_stops) in [
         ("old cli", "First\n\nSecond", vec![first.clone()], vec![first.clone()]),
         ("late fallback", "First\n\nSecond", vec![first.clone(), enriched.clone()], vec![enriched.clone()]),
         ("terminal stop", "First", vec![ended.clone()], vec![ended]),
+        ("fallback never starts", "First", vec![no_retry.clone()], vec![no_retry]),
         ("cancel tools", "First\n\nSecond", vec![first.clone()], vec![first.clone()]),
         ("unsafe metadata", "First\n\nSecond", vec![first.clone()], vec![first]),
         (
@@ -1480,7 +1499,7 @@ fn check_claude_safety_stops(route: &str) {
             for tool_field in ["tool_calls", "tool_use", "function_call"] {
                 assert!(!resp.body.contains(&format!("\"{tool_field}\"")), "{route} {name}: a stopped tool escaped");
             }
-            let refused = name == "terminal stop";
+            let refused = matches!(name, "terminal stop" | "fallback never starts");
             let openai_finish = if refused { "content_filter" } else { "stop" };
             let messages_finish = if refused { "refusal" } else { "end_turn" };
             let responses_status = if refused { "incomplete" } else { "completed" };
@@ -1498,7 +1517,7 @@ fn check_claude_safety_stops(route: &str) {
                         found.extend(items.iter().cloned());
                     }
                 }
-                assert_eq!(found, updates, "{route} {name}");
+                check_stops(found, &updates);
                 let joined: String = frames
                     .iter()
                     .filter_map(|v| match route {
@@ -1538,7 +1557,7 @@ fn check_claude_safety_stops(route: &str) {
                 if final_stops.is_empty() {
                     assert!(v.get(KEY).is_none());
                 } else {
-                    assert_eq!(v[KEY], json!(final_stops), "{route} {name}");
+                    check_stops(v[KEY].as_array().unwrap().clone(), &final_stops);
                 }
                 match route {
                     "chat/completions" => {
@@ -1574,8 +1593,76 @@ fn check_claude_safety_stops(route: &str) {
     }
     let log = gateway.log();
     assert_eq!(log.matches("Anthropic safety check stopped a reply:").count(), total_stops);
-    assert!(log.contains("category=cyber model=claude-opus-5-6 continued_model=claude-sonnet-5-6 continued=true"));
+    assert!(log.contains("category=bio model=claude-sonnet-5-6"));
+    assert!(!log.contains("category=other_category"));
     assert!(!log.contains("DO NOT ECHO") && !log.contains("bad category"));
+}
+
+#[test]
+fn a_refusal_before_visible_output_does_not_hide_the_retryable_429() {
+    let at = model_gateway::keys::now() + 3600;
+    let g = Gateway::start(
+        script(json!([{"when":"retry ran out","steps":[
+            {"refuse":{"category":"bio"}},
+            {"message_start":"claude-sonnet-5-6"},
+            {"no_answer":"rate_limit","says":"private fake detail","resets_at":at}
+        ]}])),
+        &[],
+        None,
+    );
+    for stream in [false, true] {
+        let messages = json!([user("retry ran out")]);
+        for reply in [
+            g.chat(None, &json!({"model":"haiku","messages":messages,"stream":stream})),
+            responses(&g, None, &json!({"model":"haiku","input":"retry ran out","stream":stream})),
+            messages_request(&g, &json!({"model":"haiku","messages":messages,"max_tokens":64,"stream":stream})),
+        ] {
+            assert_eq!(reply.status, 429, "{}", reply.body);
+            assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3590);
+            assert!(!reply.body.contains("private fake detail"));
+            let error = reply.json();
+            let stop = &error["gateway_safety_stops"][0];
+            assert_eq!(stop["continued"], true);
+            assert_eq!(stop["category"], "bio");
+            assert_eq!(stop["continued_model"], "claude-sonnet-5-6");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_is_reported_even_when_the_cli_exits_or_times_out() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"exit after stop","steps":[{"text":"Partial"},{"refuse":{"category":"bio"}},{"exit":1}]},
+            {"when":"wait after stop","steps":[{"text":"Partial"},{"refuse":{"category":"bio"}},{"hang_ms":10000}]}
+        ])),
+        &["--run-timeout", "2"],
+        None,
+    );
+    for (prompt, message) in
+        [("exit after stop", "the Claude CLI ended without an answer"), ("wait after stop", "the run took too long")]
+    {
+        for stream in [false, true] {
+            let res = g.chat(None, &json!({"model":"haiku","messages":[user(prompt)],"stream":stream}));
+            let error = if stream {
+                assert_eq!(res.status, 200, "{}", res.body);
+                res.body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|v| v["error"].is_object())
+                    .unwrap()
+            } else {
+                assert!(res.status >= 400, "{}", res.body);
+                res.json()
+            };
+            assert_eq!(error["error"]["message"], message);
+            let stop = &error["gateway_safety_stops"][0];
+            assert_eq!(stop["continued"], false);
+            assert_eq!(stop["category"], "bio");
+            assert!(stop["continued_model"].is_null());
+        }
+    }
 }
 
 /// What Codex sends with every request: function tools, a `namespace` of function tools and the

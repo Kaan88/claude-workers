@@ -28,6 +28,7 @@
 //!     {"refuse": {"request_id": "req_a"}}, // ends the message now; optional stopped_tools
 //!     {"message_start": "claude-sonnet-5-6"}, // starts another message in the same run
 //!                                // scenario-level safety_notices are written before result
+//!                                // a tools step's parked_notice is sent after tool_use
 //!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
 //!                                // the service gave no answer: a message of the CLI's own
 //!                                // making that names the failure, then an error result
@@ -307,6 +308,9 @@ fn main() -> ExitCode {
             line(event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                 "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 7}})));
             line(event(json!({"type": "message_stop"})));
+            if step["parked_notice"].is_object() {
+                line(step["parked_notice"].clone());
+            }
             block = 0;
             // One call at a time, as the CLI does.
             last_results.clear();

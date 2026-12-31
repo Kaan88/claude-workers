@@ -579,6 +579,30 @@ async fn parked_run_ends_keep_both_the_cause_and_what_the_run_waited_for() {
 }
 
 #[tokio::test]
+async fn a_safety_notice_while_parked_is_kept_without_counting_again() {
+    use serde_json::json;
+    let state = state(1);
+    let (_cli, script) = Cli::new();
+    let (sink, mut events) = mpsc::channel(16);
+    let mut actor = launch_by(&state, &with_lookup(), sink, run_by(script)).await;
+    let refused = event(json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}));
+    assert_eq!(actor.on_line(&refused.to_string()).await, None);
+    assert_eq!(state.stats.diagnostics(Default::default()).claude_safety_stops, 1);
+    for line in a_call() {
+        assert_eq!(actor.on_line(&line.to_string()).await, None);
+    }
+    assert!(actor.sink.is_none());
+    let Event::SafetyStop(first) = events.try_recv().unwrap() else { panic!("missing stop") };
+    assert!(matches!(events.try_recv(), Ok(Event::ToolCalls(..))));
+    let notice = json!({"type":"system","subtype":"model_refusal_fallback","api_refusal_category":"cyber"});
+    assert_eq!(actor.on_line(&notice.to_string()).await, None);
+    let update = &actor.safety.deferred[&first.id];
+    assert_eq!(serde_json::to_value(update).unwrap()["category"], "cyber");
+    assert_eq!(state.stats.diagnostics(Default::default()).claude_safety_stops, 1);
+    actor.finish(End::CliFailed).await;
+}
+
+#[tokio::test]
 async fn recorded_eviction_wins_even_when_drive_returns_a_failure() {
     for end in [End::FollowUpTimeout(Wait::Tools), End::RunTimeout, End::CliGone, End::CliFailed] {
         let state = state(1);

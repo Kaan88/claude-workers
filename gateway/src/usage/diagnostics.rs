@@ -38,8 +38,8 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Stats {
-    pub(crate) fn claude_safety_stops(&self, n: u64) {
-        self.inner().claude_safety_stops += n;
+    pub(crate) fn claude_safety_stop(&self) {
+        self.inner().claude_safety_stops += 1;
     }
 
     pub(crate) fn acquire_slot(&self) {

@@ -1430,7 +1430,15 @@ async fn image_answer(
         let options = run::StartOptions { image: Some(lease.clone()), ..Default::default() };
         let run = start_run(state, chat, key.clone(), sink, meta.clone(), identity, options).await?;
         meter.counts.runs += 1;
-        match collect_whole(events, run::Backend::Codex.ended(), meter, image_work::MAX_DIAGNOSTIC).await {
+        match collect_whole(
+            events,
+            run::Backend::Codex.ended(),
+            meter,
+            image_work::MAX_DIAGNOSTIC,
+            &mut SafetyStops::new(),
+        )
+        .await
+        {
             Ok(answer) if answer.finish.is_none() => {
                 meter.failed();
                 return Ok(whole_error(protocol, &run::CODEX_ERROR.into()));
@@ -1709,6 +1717,10 @@ fn images_markdown(after_text: bool, images: &[Image]) -> String {
 
 /// The answer to a run that failed after it started (a whole answer).
 fn whole_error(protocol: Protocol, error: &run::RunError) -> Response<Body> {
+    whole_error_with_stops(protocol, error, SafetyStops::new())
+}
+
+fn whole_error_with_stops(protocol: Protocol, error: &run::RunError, stops: SafetyStops) -> Response<Body> {
     let failure = error.failure();
     let message = &error.message;
     let mut detail = match protocol {
@@ -1716,10 +1728,11 @@ fn whole_error(protocol: Protocol, error: &run::RunError) -> Response<Body> {
         Protocol::Anthropic(_) => anthropic::error_detail(message, failure.anthropic, failure.code),
     };
     error.annotate(&mut detail, false);
-    let body = match protocol {
+    let mut body = match protocol {
         Protocol::OpenAi(_) => serde_json::json!({"error": detail}),
         Protocol::Anthropic(id) => anthropic::error_envelope(detail, id.as_str()),
     };
+    add_safety_stops(&mut body, stops);
     let retry = matches!(error.throttle, Some(run::Throttle::Capacity)) || run::retryable(message);
     let mut response = json_error(failure.status, body.to_string(), retry);
     if let Some(throttle) = error.throttle {
@@ -1802,9 +1815,14 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
 
 type SafetyStops = BTreeMap<u64, SafetyStop>;
 
+fn add_safety_stops(value: &mut serde_json::Value, stops: SafetyStops) {
+    if !stops.is_empty() {
+        value[SAFETY_STOPS] = serde_json::json!(stops.into_values().collect::<Vec<_>>());
+    }
+}
+
 struct WholeAnswer {
     text: String,
-    safety_stops: SafetyStops,
     blocks: Vec<AnswerBlock>,
     images: Vec<Image>,
     image_report: ImageReport,
@@ -1820,10 +1838,10 @@ async fn collect_whole(
     ended: &'static str,
     meter: &mut Meter,
     max_text: usize,
+    safety_stops: &mut SafetyStops,
 ) -> Result<WholeAnswer, (run::RunError, String, ImageReport)> {
     let mut text = String::new();
     let mut blocks = Vec::new();
-    let mut safety_stops = SafetyStops::new();
     let mut thinking_open = false;
     let mut images = Vec::new();
     let mut image_report = ImageReport::default();
@@ -1872,7 +1890,7 @@ async fn collect_whole(
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, safety_stops, blocks, images, image_report, calls, usage, finish, at })
+    Ok(WholeAnswer { text, blocks, images, image_report, calls, usage, finish, at })
 }
 
 async fn whole(
@@ -1883,12 +1901,16 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, safety_stops, mut blocks, images, calls, usage, finish, at, .. } =
-        match collect_whole(events, ended, &mut meter, usize::MAX).await {
+    let mut safety_stops = SafetyStops::new();
+    let WholeAnswer { text, mut blocks, images, calls, usage, finish, at, .. } =
+        match collect_whole(events, ended, &mut meter, usize::MAX, &mut safety_stops).await {
             Ok(answer) => answer,
             Err((message, ..)) => {
                 meter.failed();
-                return whole_error(protocol, &message);
+                if !writer.carries_safety_stops() {
+                    safety_stops.clear();
+                }
+                return whole_error_with_stops(protocol, &message, safety_stops);
             }
         };
     let mut answer = match (json, &finish) {
@@ -1927,8 +1949,8 @@ async fn whole(
         writer.images(&images);
     }
     let mut value = writer.whole_value(&answer, &blocks, &calls, &usage, &finish.unwrap_or(Finish::Stop));
-    if writer.carries_safety_stops() && !safety_stops.is_empty() {
-        value[SAFETY_STOPS] = serde_json::json!(safety_stops.into_values().collect::<Vec<_>>());
+    if writer.carries_safety_stops() {
+        add_safety_stops(&mut value, safety_stops);
     }
     http::json(200, value.to_string())
 }
@@ -1962,11 +1984,17 @@ async fn stream(
     // output, a terminal event or the first heartbeat before choosing the HTTP status.
     let mut initial_usage = None;
     let mut fence = json.then(FenceFilter::default);
+    let mut safety_stops = SafetyStops::new();
     let mut first = match tokio::time::timeout(heartbeat, async {
         loop {
             match events.recv().await {
                 Some(Event::Started(usage)) => initial_usage = Some(usage),
                 Some(Event::ImageReport(_) | Event::ThinkingDone) => {}
+                Some(Event::SafetyStop(stop)) => {
+                    if writer.carries_safety_stops() {
+                        safety_stops.insert(stop.id, *stop);
+                    }
+                }
                 Some(Event::Thinking(t)) if t.is_empty() || !writer.shows_thinking() => {}
                 Some(Event::Images(images)) if images.is_empty() => {}
                 Some(Event::Text(t)) => {
@@ -1986,7 +2014,7 @@ async fn stream(
     {
         Ok(Some(Event::Error(error))) if error.throttle.is_some() => {
             meter.failed();
-            return whole_error(protocol, &error);
+            return whole_error_with_stops(protocol, &error, safety_stops);
         }
         other => other.ok(),
     };
@@ -2005,7 +2033,6 @@ async fn stream(
         }
         // Whether the answer has text so far (generated images follow it after a blank line).
         let mut any_text = false;
-        let mut safety_stops = SafetyStops::new();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
