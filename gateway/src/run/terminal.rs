@@ -419,7 +419,10 @@ impl Transcript {
             self.message = id.into();
             self.index = 0;
             self.finished = false;
-            events.push(CliEvent::MessageStart { usage });
+            events.push(CliEvent::MessageStart {
+                usage,
+                model: msg["model"].as_str().and_then(crate::stream::safety_word),
+            });
         }
         for block in msg["content"].as_array()? {
             let index = self.index;
@@ -447,7 +450,7 @@ impl Transcript {
         }
         if let Some(reason) = msg["stop_reason"].as_str() {
             self.finished = matches!(reason, "end_turn" | "refusal" | "stop_sequence");
-            events.push(CliEvent::MessageEnd { stop_reason: reason.into(), usage });
+            events.push(CliEvent::MessageEnd { stop_reason: reason.into(), usage, safety_category: None });
         }
         Some(events)
     }

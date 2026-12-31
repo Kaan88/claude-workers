@@ -56,6 +56,7 @@ fn copy_event(event: &Event) -> Option<Event> {
         Event::Thinking(text) => Event::Thinking(text.clone()),
         Event::ThinkingDone => Event::ThinkingDone,
         Event::Text(text) => Event::Text(text.clone()),
+        Event::SafetyStop(stop) => Event::SafetyStop(stop.clone()),
         Event::ToolCalls(calls, tokens) => {
             Event::ToolCalls(calls.clone(), Tokens { usage: tokens.usage, at: tokens.at, payer: None })
         }
@@ -135,6 +136,7 @@ impl Retries {
         let payload = match event {
             Event::Started(_) | Event::ThinkingDone | Event::Done(_, Finish::Stop) => 0,
             Event::Thinking(t) | Event::Text(t) => t.len(),
+            Event::SafetyStop(_) => 3 * 96,
             Event::ToolCalls(calls, _) => calls.iter().fold(0usize, |n, call| {
                 n.saturating_add(std::mem::size_of::<OutCall>())
                     .saturating_add(call.id.len())

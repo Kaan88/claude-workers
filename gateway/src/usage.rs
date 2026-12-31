@@ -244,6 +244,7 @@ struct StatsInner {
     models: HashMap<String, u64>,
     occupied: u64,
     peak_slots: u64,
+    claude_safety_stops: u64,
     totals: Counts,
     recent: std::collections::VecDeque<DiagnosticEvent>,
 }

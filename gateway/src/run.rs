@@ -32,6 +32,7 @@ use crate::agy;
 pub(crate) mod agy_session;
 mod conversation;
 pub(crate) mod replay;
+pub(crate) mod safety;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -57,6 +58,7 @@ pub enum Event {
     /// The current thinking block ended.
     ThinkingDone,
     Text(String),
+    SafetyStop(Box<safety::SafetyStop>),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
     ToolCalls(Vec<OutCall>, Tokens),
@@ -2432,6 +2434,7 @@ async fn launch(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
+        safety: safety::SafetyStops::default(),
         no_answer: None,
         codex: codex_reader,
         uptake: None,
@@ -2742,6 +2745,7 @@ struct Actor {
     usage: Usage,
     /// The last model turn ended with `refusal`.
     refused: bool,
+    safety: safety::SafetyStops,
     /// Why the service gave the CLI no answer, when the CLI said so.
     no_answer: Option<stream::Refused>,
     /// A run of the Codex CLI: the reader of its output.
@@ -3045,8 +3049,30 @@ impl Actor {
     }
 
     async fn on_event(&mut self, event: CliEvent) -> Option<End> {
+        // A new top-level message proves the CLI went on. Some producers omit message_start.
+        if self.backend() == Backend::Claude {
+            let next = match &event {
+                CliEvent::MessageStart { model, .. } => self.safety.start(model.clone()),
+                CliEvent::Text(_) | CliEvent::Thinking { .. } | CliEvent::ToolStart { .. } if self.safety.pending() => {
+                    self.safety.start(None)
+                }
+                _ => None,
+            };
+            if let Some(stop) = next {
+                if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+                    return Some(End::ClientGone);
+                }
+            }
+        }
+        if matches!(event, CliEvent::Result { .. }) {
+            if let Some(stop) = self.safety.finish(&self.state.stats) {
+                if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+                    return Some(End::ClientGone);
+                }
+            }
+        }
         match event {
-            CliEvent::MessageStart { usage } => {
+            CliEvent::MessageStart { usage, .. } => {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
@@ -3102,6 +3128,15 @@ impl Actor {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
+                if std::mem::take(&mut self.safety.gap) {
+                    // Never let a stop sequence span this gateway-inserted paragraph break.
+                    if !self.flush_text().await
+                        || (self.visible_left != Some(0) && !self.emit(Event::Text("\n\n".into())).await)
+                    {
+                        return Some(End::ClientGone);
+                    }
+                }
+                self.safety.saw_text = true;
                 self.streamed = true;
                 return self.on_text(&text).await;
             }
@@ -3118,7 +3153,7 @@ impl Actor {
                     return Some(End::ClientGone);
                 }
             }
-            CliEvent::MessageEnd { stop_reason, usage } => {
+            CliEvent::MessageEnd { stop_reason, usage, safety_category } => {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
@@ -3130,6 +3165,18 @@ impl Actor {
                 }
                 self.usage.add(&self.codex_usage.remaining(usage));
                 self.refused = stop_reason == "refusal";
+                if self.refused && self.backend() == Backend::Claude {
+                    self.safety.stop(safety_category, &self.handle.model);
+                    for id in self.turn.discard() {
+                        self.safety.discarded.insert(id.clone());
+                        self.waiting.remove(&id);
+                        if let Some(reply) = self.held.remove(&id) {
+                            let _ = reply.send(ToolReply::error(safety::NOT_RUN));
+                        }
+                    }
+                    return None;
+                }
+                self.safety.saw_text = false;
                 let calls = self.turn.take();
                 if stop_reason == "tool_use" {
                     return self.park(calls).await;
@@ -3139,7 +3186,16 @@ impl Actor {
                 }
             }
             CliEvent::Refused(why) => self.no_answer = Some(why.with_reset_from(self.no_answer)),
+            CliEvent::ClaudeRequest(id) => self.safety.request(id),
+            CliEvent::SafetyNotice(details) => {
+                if let Some(stop) = self.safety.details(details) {
+                    if !self.emit(Event::SafetyStop(Box::new(stop))).await {
+                        return Some(End::ClientGone);
+                    }
+                }
+            }
             CliEvent::Model(model) => {
+                self.safety.model(&model);
                 let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
                 self.handle.takes_words.store(takes, Ordering::SeqCst);
             }
@@ -3423,7 +3479,7 @@ impl Actor {
         let mut repeats = Vec::new();
         let calls: Vec<ToolUse> = calls
             .into_iter()
-            .filter(|c| self.tool_names.contains_key(&c.name))
+            .filter(|c| self.tool_names.contains_key(&c.name) && !self.safety.discarded.contains(&c.id))
             .filter_map(|call| {
                 if self.agy_exchange.as_mut().is_some_and(|e| e.take_repeat(&call)) {
                     repeats.push((call.id, ToolReply::error(agy_session::recovery::REPEATED_CALL)));
@@ -3567,6 +3623,10 @@ impl Actor {
     }
 
     fn on_result_call(&mut self, call: McpCall) {
+        if self.safety.discarded.contains(&call.tool_use_id) {
+            let _ = call.reply.send(ToolReply::error(safety::NOT_RUN));
+            return;
+        }
         if let Some(name) = self.expected.get(&call.tool_use_id) {
             if *name != call.name {
                 let _ = call.reply.send(ToolReply::error(NO_MATCH));
@@ -3656,6 +3716,7 @@ impl Actor {
         self.sent = follow.sent;
         self.payer = follow.payer;
         self.streamed = false;
+        self.safety.gap = false;
         self.open_thinking = None;
         self.usage = Usage::default();
         self.announced = false;
@@ -3796,6 +3857,7 @@ impl Actor {
             (End::ClientGone, Some(why)) => why,
             (end, _) => end,
         };
+        let _ = self.safety.finish(&self.state.stats);
         // An abort is a follow-up that did not match, unless the operator asked for it.
         let mut end = match end {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,

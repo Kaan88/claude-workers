@@ -1,5 +1,6 @@
 //! The client-facing API and health routes, CORS, starting both listeners, and shutting down.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use crate::keys::{Auth, Identity, KeyStore};
 use crate::log;
 use crate::openai::{self, Chunks, FenceFilter, OutCall, Refusal};
 use crate::responses;
+use crate::run::safety::{SafetyStop, KEY as SAFETY_STOPS};
 use crate::run::{self, AnswerBlock, Continuation, Event, Finish, ImageReport, RunMeta, StartError};
 use crate::secret::{random_alnum, random_hex, Secret};
 use crate::state::{Parts, State};
@@ -1657,15 +1659,19 @@ impl Writer {
         }
     }
 
-    fn whole(
+    fn carries_safety_stops(&self) -> bool {
+        matches!(self, Writer::OpenAi { .. } | Writer::Responses(_) | Writer::Anthropic(_))
+    }
+
+    fn whole_value(
         &mut self,
         text: &str,
         blocks: &[AnswerBlock],
         calls: &[OutCall],
         usage: &Usage,
         finish: &Finish,
-    ) -> Response<Body> {
-        let value = match self {
+    ) -> serde_json::Value {
+        match self {
             Writer::OpenAi { chunks, .. } => {
                 let finish = finish.openai();
                 let mut answer =
@@ -1683,8 +1689,7 @@ impl Writer {
             }
             Writer::Anthropic(events) => anthropic::message(&events.id, &events.model, text, calls, usage, finish),
             Writer::AnthropicCompletion(completion) => completion.body(text, Some(finish)),
-        };
-        http::json(200, value.to_string())
+        }
     }
 }
 
@@ -1795,8 +1800,11 @@ fn image_policy_error(text: &str, stage: ModerationStage) -> Response<Body> {
     response
 }
 
+type SafetyStops = BTreeMap<u64, SafetyStop>;
+
 struct WholeAnswer {
     text: String,
+    safety_stops: SafetyStops,
     blocks: Vec<AnswerBlock>,
     images: Vec<Image>,
     image_report: ImageReport,
@@ -1815,6 +1823,7 @@ async fn collect_whole(
 ) -> Result<WholeAnswer, (run::RunError, String, ImageReport)> {
     let mut text = String::new();
     let mut blocks = Vec::new();
+    let mut safety_stops = SafetyStops::new();
     let mut thinking_open = false;
     let mut images = Vec::new();
     let mut image_report = ImageReport::default();
@@ -1845,6 +1854,9 @@ async fn collect_whole(
                     }
                 }
             }
+            Some(Event::SafetyStop(stop)) => {
+                safety_stops.insert(stop.id, *stop);
+            }
             Some(Event::Images(list)) => images = list,
             Some(Event::ImageReport(report)) => image_report = report,
             Some(Event::ToolCalls(calls, usage)) => {
@@ -1860,7 +1872,7 @@ async fn collect_whole(
         }
     };
     meter.usage(&usage);
-    Ok(WholeAnswer { text, blocks, images, image_report, calls, usage, finish, at })
+    Ok(WholeAnswer { text, safety_stops, blocks, images, image_report, calls, usage, finish, at })
 }
 
 async fn whole(
@@ -1871,7 +1883,7 @@ async fn whole(
     (protocol, ended): (Protocol, &'static str),
     mut meter: Meter,
 ) -> Response<Body> {
-    let WholeAnswer { text, mut blocks, images, calls, usage, finish, at, .. } =
+    let WholeAnswer { text, safety_stops, mut blocks, images, calls, usage, finish, at, .. } =
         match collect_whole(events, ended, &mut meter, usize::MAX).await {
             Ok(answer) => answer,
             Err((message, ..)) => {
@@ -1903,17 +1915,35 @@ async fn whole(
         blocks.push(AnswerBlock::Text(answer.clone()));
     }
     writer.completed_at(at);
-    let Some(finish) = finish else { return writer.whole(&answer, &blocks, &calls, &usage, &Finish::Stop) };
-    let md = images_markdown(!answer.is_empty(), &images);
-    if !md.is_empty() {
-        answer.push_str(&md);
-        match blocks.last_mut() {
-            Some(AnswerBlock::Text(last)) => last.push_str(&md),
-            _ => blocks.push(AnswerBlock::Text(md)),
+    if finish.is_some() {
+        let md = images_markdown(!answer.is_empty(), &images);
+        if !md.is_empty() {
+            answer.push_str(&md);
+            match blocks.last_mut() {
+                Some(AnswerBlock::Text(last)) => last.push_str(&md),
+                _ => blocks.push(AnswerBlock::Text(md)),
+            }
         }
+        writer.images(&images);
     }
-    writer.images(&images);
-    writer.whole(&answer, &blocks, &calls, &usage, &finish)
+    let mut value = writer.whole_value(&answer, &blocks, &calls, &usage, &finish.unwrap_or(Finish::Stop));
+    if writer.carries_safety_stops() && !safety_stops.is_empty() {
+        value[SAFETY_STOPS] = serde_json::json!(safety_stops.into_values().collect::<Vec<_>>());
+    }
+    http::json(200, value.to_string())
+}
+
+/// Add metadata to the next existing JSON event, not a new event that a typed client
+/// may have to decode. All three writers use one compact JSON object on the data line.
+fn put_safety_stops(bytes: Bytes, pending: &mut SafetyStops) -> Bytes {
+    if pending.is_empty() {
+        return bytes;
+    }
+    let Ok(frame) = std::str::from_utf8(&bytes) else { return bytes };
+    let Some((head, rest)) = frame.split_once("data: {") else { return bytes };
+    let stops = std::mem::take(pending).into_values().collect::<Vec<_>>();
+    let stops = serde_json::json!(stops);
+    Bytes::from(format!("{head}data: {{\"{SAFETY_STOPS}\":{stops},{rest}"))
 }
 
 /// Streams a run's events as server-sent events. When the client goes away, the body's channel
@@ -1975,6 +2005,7 @@ async fn stream(
         }
         // Whether the answer has text so far (generated images follow it after a blank line).
         let mut any_text = false;
+        let mut safety_stops = SafetyStops::new();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
         loop {
             let mut out = Vec::new();
@@ -2007,6 +2038,12 @@ async fn stream(
             }
             let last = match event {
                 Some(Event::Started(_) | Event::ImageReport(_)) => false,
+                Some(Event::SafetyStop(stop)) => {
+                    if writer.carries_safety_stops() {
+                        safety_stops.insert(stop.id, *stop);
+                    }
+                    false
+                }
                 Some(Event::Thinking(t)) => {
                     // What the fence filter holds back stays there: the text has to be the one the
                     // session remembers (`conversation::Sent`). JSON stays in one piece too: what is
@@ -2073,7 +2110,7 @@ async fn stream(
                 }
             };
             for bytes in out {
-                if !send(bytes).await {
+                if !send(put_safety_stops(bytes, &mut safety_stops)).await {
                     return;
                 }
             }

@@ -773,7 +773,7 @@ impl Translator {
                     }
                 }
                 self.started = true;
-                vec![CliEvent::MessageStart { usage: Usage::default() }]
+                vec![CliEvent::MessageStart { usage: Usage::default(), model: None }]
             }
             Some("step_update") => {
                 self.saw_step = true;
@@ -809,7 +809,7 @@ impl Translator {
                 let mut events = Vec::new();
                 if !self.started {
                     self.started = true;
-                    events.push(CliEvent::MessageStart { usage: Usage::default() });
+                    events.push(CliEvent::MessageStart { usage: Usage::default(), model: None });
                 }
                 events.push(CliEvent::Text(delta.to_owned()));
                 events
@@ -847,9 +847,9 @@ impl Translator {
                 let mut events = Vec::new();
                 if !self.started {
                     self.started = true;
-                    events.push(CliEvent::MessageStart { usage: Usage::default() });
+                    events.push(CliEvent::MessageStart { usage: Usage::default(), model: None });
                 }
-                events.push(CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage });
+                events.push(CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage, safety_category: None });
                 events.push(CliEvent::Result { is_error: false, text: response });
                 events
             }
@@ -1232,10 +1232,10 @@ mod tests {
         assert_eq!(
             events,
             [
-                CliEvent::MessageStart { usage: Usage::default() },
+                CliEvent::MessageStart { usage: Usage::default(), model: None },
                 CliEvent::Text("Hel".into()),
                 CliEvent::Text("lo!".into()),
-                CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
+                CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage, safety_category: None },
                 // All of it was given as text already.
                 CliEvent::Result { is_error: false, text: None },
             ]
