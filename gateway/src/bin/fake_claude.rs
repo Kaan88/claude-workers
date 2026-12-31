@@ -25,6 +25,10 @@
 //!                                // (CLI 2.1.358); with "open": true it does not end
 //!     {"redacted_thinking": true}, // a block the service encrypted
 //!     {"stop_reason": "refusal"}, // the stop reason of the last turn [default: end_turn]
+//!     {"refuse": {"request_id": "req_a"}}, // ends the message now; optional stopped_tools
+//!     {"message_start": "claude-sonnet-5-6"}, // starts another message in the same run
+//!                                // scenario-level safety_notices are written before result
+//!                                // a tools step's parked_notice is sent after tool_use
 //!     {"no_answer": "invalid_request", "says": "Prompt is too long"},
 //!                                // the service gave no answer: a message of the CLI's own
 //!                                // making that names the failure, then an error result
@@ -266,6 +270,7 @@ fn main() -> ExitCode {
     let mut last_results: Vec<(String, String)> = Vec::new();
     let mut next_id = 2u64;
     let mut final_reason = "end_turn".to_string();
+    let mut ended = false;
     let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
     for step in steps {
         if let Some(text) = step["text"].as_str() {
@@ -303,6 +308,9 @@ fn main() -> ExitCode {
             line(event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                 "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 7}})));
             line(event(json!({"type": "message_stop"})));
+            if step["parked_notice"].is_object() {
+                line(step["parked_notice"].clone());
+            }
             block = 0;
             // One call at a time, as the CLI does.
             last_results.clear();
@@ -382,6 +390,51 @@ fn main() -> ExitCode {
             line(json!({"type": "result", "subtype": "success", "is_error": true, "result": says,
                 "terminal_reason": "blocking_limit"}));
             return ExitCode::from(1);
+        } else if let Some(model) = step["message_start"].as_str() {
+            line(event(json!({"type":"message_start","message":{"model":model}})));
+            block = 0;
+            ended = false;
+        } else if let Some(refused) = step["refuse"].as_object() {
+            let stopped_tools = refused.get("stopped_tools") == Some(&Value::Bool(true));
+            let make_call = |id: &str| {
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"search_mail","arguments":{},"_meta":{"claudecode/toolUseId":id}
+                }})
+            };
+            let held = if stopped_tools {
+                let Some((url, auth)) = mcp.clone() else { return ExitCode::FAILURE };
+                for (i, id) in ["toolu_complete", "toolu_partial"].into_iter().enumerate() {
+                    line(event(json!({"type":"content_block_start","index":block+i,"content_block":{
+                        "type":"tool_use","name":"mcp__app__search_mail","id":id,"input":{}
+                    }})));
+                    line(event(json!({"type":"content_block_delta","index":block+i,"delta":{
+                        "type":"input_json_delta","partial_json":if i == 0 { "{}" } else { "{" }
+                    }})));
+                    if i == 0 {
+                        line(event(json!({"type":"content_block_stop","index":block})));
+                    }
+                }
+                // Exercise an MCP callback in flight as well as one made after the refusal.
+                let request = make_call("toolu_complete");
+                Some(std::thread::spawn(move || rpc(&url, &auth, request).1))
+            } else {
+                None
+            };
+            if let Some(id) = refused.get("request_id") {
+                line(json!({"type":"assistant","request_id":id,"parent_tool_use_id":null,
+                    "message":{"stop_reason":null,"content":[]}}));
+            }
+            line(event(json!({"type":"message_delta","delta":{
+                "stop_reason":"refusal","stop_details":{"category":refused.get("category")}
+            }})));
+            line(event(json!({"type":"message_stop"})));
+            ended = true;
+            if let (Some(held), Some((url, auth))) = (held, &mcp) {
+                let late = rpc(url, auth, make_call("toolu_partial")).1;
+                let early = held.join().unwrap();
+                record["stopped_calls"] = json!([early["result"], late["result"]]);
+                save(&dir, &record);
+            }
         } else if let Some(reason) = step["stop_reason"].as_str() {
             final_reason = reason.to_string();
         } else if let Some(pieces) = step["thinking"].as_array() {
@@ -439,12 +492,17 @@ fn main() -> ExitCode {
     }
     // A turn's end as CLI 2.1.333 writes it: the thinking's tokens, and the split of the cache
     // writes under the turn's one API call.
-    line(event(json!({"type": "message_delta", "delta": {"stop_reason": final_reason},
+    if !ended {
+        line(event(json!({"type": "message_delta", "delta": {"stop_reason": final_reason},
         "usage": {"input_tokens": 20, "cache_creation_input_tokens": 3, "output_tokens": 9,
             "output_tokens_details": {"thinking_tokens": 4},
             "iterations": [{"input_tokens": 20, "output_tokens": 9, "cache_creation_input_tokens": 3,
                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 3},
                 "type": "message"}]}})));
+    }
+    for notice in scenario["safety_notices"].as_array().into_iter().flatten() {
+        line(notice.clone());
+    }
     line(json!({"type": "result", "subtype": "success", "is_error": false, "result": answer}));
     if scenario["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["slow_exit"] == true)) {
         std::fs::write(dir.join("turn-over"), "").unwrap();

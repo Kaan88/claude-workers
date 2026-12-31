@@ -11,6 +11,8 @@ const RECENT: usize = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diagnostics {
     pub peak_slots: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claude_safety_stops: u64,
     pub cache_reuse_percent: Option<f64>,
     pub rss_bytes: Option<u64>,
     pub service_bytes: Option<u64>,
@@ -31,7 +33,15 @@ pub struct DiagnosticEvent {
     pub duration_secs: Option<u64>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Stats {
+    pub(crate) fn claude_safety_stop(&self) {
+        self.inner().claude_safety_stops += 1;
+    }
+
     pub(crate) fn acquire_slot(&self) {
         let mut inner = self.inner();
         inner.occupied += 1;
@@ -88,6 +98,7 @@ impl Stats {
         let t = inner.totals;
         Diagnostics {
             peak_slots: inner.peak_slots,
+            claude_safety_stops: inner.claude_safety_stops,
             cache_reuse_percent: cache_reuse_percent(t.input, t.cache_read, t.cache_creation),
             rss_bytes,
             service_bytes,

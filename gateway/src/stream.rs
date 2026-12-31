@@ -151,12 +151,17 @@ pub enum CliEvent {
     /// The start of one model turn, with the input usage the service gave at once.
     MessageStart {
         usage: Usage,
+        model: Option<String>,
     },
     /// The end of one model turn, with its usage (the `message_delta` of each API call).
     MessageEnd {
         stop_reason: String,
         usage: Usage,
+        safety_category: Option<String>,
     },
+    /// Request id on a top-level Claude assistant frame, for matching late refusal notices.
+    ClaudeRequest(String),
+    SafetyNotice(SafetyNotice),
     Result {
         is_error: bool,
         text: Option<String>,
@@ -171,6 +176,42 @@ pub enum CliEvent {
         state: InputState,
     },
     Other,
+}
+
+/// Structured details from Claude Code's top-level refusal notice. No prose or transcript data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyNotice {
+    pub(crate) continued: bool,
+    pub(crate) category: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) fallback_model: Option<String>,
+    pub(crate) request_id: Option<String>,
+}
+
+/// Only short ASCII identifiers may reach the wire or the log from classifier metadata.
+pub(crate) fn safety_word(s: &str) -> Option<String> {
+    (!s.is_empty()
+        && s.len() <= 96
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    .then(|| s.to_owned())
+}
+
+fn safety_notice(v: &Value, continued: bool) -> CliEvent {
+    if v["scope"] == "local"
+        || !v["parent_tool_use_id"].is_null()
+        || (continued && !v["direction"].is_null() && v["direction"] != "retry")
+    {
+        return CliEvent::Other;
+    }
+    let word = |key: &str| v[key].as_str().and_then(safety_word);
+    CliEvent::SafetyNotice(SafetyNotice {
+        continued,
+        category: word("api_refusal_category"),
+        model: word("original_model"),
+        fallback_model: continued.then(|| word("fallback_model")).flatten(),
+        request_id: word("request_id"),
+    })
 }
 
 /// What the Claude CLI says of a line of its input (`command_lifecycle`, CLI 2.1.355).
@@ -250,7 +291,14 @@ pub fn parse_line(line: &str) -> CliEvent {
             }
             v.get("event").map(stream_event).unwrap_or(CliEvent::Other)
         }
-        Some("assistant") if v.get("parent_tool_use_id").is_none_or(Value::is_null) => refusal_of(&v),
+        Some("assistant") if v["parent_tool_use_id"].is_null() => match refusal_of(&v) {
+            CliEvent::Other => {
+                v["request_id"].as_str().and_then(safety_word).map_or(CliEvent::Other, CliEvent::ClaudeRequest)
+            }
+            failure => failure,
+        },
+        Some("system") if v["subtype"] == "model_refusal_fallback" => safety_notice(&v, true),
+        Some("system") if v["subtype"] == "model_refusal_no_fallback" => safety_notice(&v, false),
         Some("system") if v["subtype"] == "init" => {
             v["model"].as_str().map_or(CliEvent::Other, |model| CliEvent::Model(model.to_owned()))
         }
@@ -303,11 +351,20 @@ fn stream_event(e: &Value) -> CliEvent {
             }
         }
         Some("content_block_stop") => CliEvent::BlockStop { index },
-        Some("message_start") => {
-            CliEvent::MessageStart { usage: Usage::of(e.get("message").and_then(|m| m.get("usage"))) }
-        }
-        Some("message_delta") => match e.get("delta").and_then(|d| d.get("stop_reason")).and_then(Value::as_str) {
-            Some(reason) => CliEvent::MessageEnd { stop_reason: reason.to_owned(), usage: Usage::of(e.get("usage")) },
+        Some("message_start") => CliEvent::MessageStart {
+            usage: Usage::of(e["message"].get("usage")),
+            model: e["message"]["model"].as_str().and_then(safety_word),
+        },
+        Some("message_delta") => match e["delta"]["stop_reason"].as_str() {
+            Some(reason) => CliEvent::MessageEnd {
+                stop_reason: reason.to_owned(),
+                usage: Usage::of(e.get("usage")),
+                safety_category: if reason == "refusal" {
+                    e["delta"]["stop_details"]["category"].as_str().and_then(safety_word)
+                } else {
+                    None
+                },
+            },
             None => CliEvent::Other,
         },
         _ => CliEvent::Other,
@@ -375,6 +432,13 @@ impl Turn {
         self.done.push(ToolUse { id: p.id, name: name.to_owned(), arguments });
     }
 
+    /// Both complete and interrupted tool calls of a stopped message, never to be run.
+    pub fn discard(&mut self) -> impl Iterator<Item = String> {
+        let open = std::mem::take(&mut self.open);
+        let done = std::mem::take(&mut self.done);
+        open.into_values().map(|p| p.id).chain(done.into_iter().map(|call| call.id))
+    }
+
     /// The calls of the message, in order; the turn starts empty again.
     pub fn take(&mut self) -> Vec<ToolUse> {
         self.open.clear();
@@ -402,15 +466,17 @@ mod tests {
                 CliEvent::ToolStart { index, id, name } => turn.start(index, id, name),
                 CliEvent::ToolInput { index, partial } => turn.input(index, &partial),
                 CliEvent::BlockStop { index } => turn.stop(index),
-                CliEvent::MessageEnd { stop_reason, usage } => {
+                CliEvent::MessageEnd { stop_reason, usage, .. } => {
                     total.add(&usage.after(start.as_ref()));
                     turns.push((stop_reason, turn.take()))
                 }
                 CliEvent::Result { is_error, text } => result = Some((is_error, text)),
-                CliEvent::MessageStart { usage } => start = Some(usage),
+                CliEvent::MessageStart { usage, .. } => start = Some(usage),
                 CliEvent::Thinking { .. }
                 | CliEvent::Refused(_)
                 | CliEvent::Model(_)
+                | CliEvent::ClaudeRequest(_)
+                | CliEvent::SafetyNotice(_)
                 | CliEvent::Input { .. }
                 | CliEvent::Other => {}
             }

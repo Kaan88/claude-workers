@@ -1371,6 +1371,300 @@ fn the_responses_api_streams_calls_and_continues_the_run() {
     gateway.assert_no_cli_left();
 }
 
+// ---- Claude safety stops: the same extension on every modern route -------------------------
+
+#[test]
+fn chat_reports_claude_safety_stops() {
+    check_claude_safety_stops("chat/completions");
+}
+
+#[test]
+fn responses_reports_claude_safety_stops() {
+    check_claude_safety_stops("responses");
+}
+
+#[test]
+fn messages_reports_claude_safety_stops() {
+    check_claude_safety_stops("messages");
+}
+
+fn check_claude_safety_stops(route: &str) {
+    const KEY: &str = "gateway_safety_stops";
+    const OPUS: &str = "claude-opus-5-6";
+    const SONNET: &str = "claude-sonnet-5-6";
+    let notice = |subtype: &str, id: &str, model: &str, next: Value, category: Value| {
+        json!({"type":"system","subtype":subtype,"request_id":id,"original_model":model,
+            "fallback_model":next,"api_refusal_category":category,"content":"DO NOT ECHO NOTICE PROSE",
+            "api_refusal_explanation":"DO NOT ECHO EXPLANATION","retracted_message_uuids":["internal-id"]})
+    };
+    let fallback = notice("model_refusal_fallback", "req_a", OPUS, json!(SONNET), json!("cyber"));
+    let terminal = notice("model_refusal_no_fallback", "req_a", OPUS, Value::Null, json!("future_category"));
+    let unsafe_notice =
+        notice("model_refusal_fallback", "req_a", "bad\nmodel", json!("x".repeat(97)), json!("bad category"));
+    let scenario = |name: &str, continued_on: Option<&str>, stopped_tools: bool, notices: Vec<Value>| {
+        let mut steps =
+            vec![json!({"text":"First"}), json!({"refuse":{"request_id":"req_a","stopped_tools":stopped_tools}})];
+        if let Some(model) = continued_on {
+            steps.extend([json!({"message_start":model}), json!({"text":"Second"})]);
+        }
+        json!({"when":name,"steps":steps,"safety_notices":notices})
+    };
+    let old_cli = json!({"when":"old cli","steps":[
+        {"text":"First"}, {"refuse":{}}, {"message_start":OPUS}, {"text":"Second"}
+    ]});
+    let two = json!({"when":"double stop","steps":[
+        {"text":"First"}, {"refuse":{"request_id":"req_a"}}, {"message_start":SONNET},
+        {"text":"Second"}, {"refuse":{"request_id":"req_b","category":"bio"}}, {"message_start":SONNET},
+        {"text":"Third"}
+    ],"safety_notices":[
+        notice("model_refusal_fallback","req_b",SONNET,json!(SONNET),json!("other_category")),
+        fallback
+    ]});
+    let gateway = Gateway::start(
+        script(json!([
+            old_cli,
+            scenario("late fallback", Some(""), false, vec![fallback.clone()]),
+            scenario("terminal stop", None, false, vec![terminal]),
+            scenario("fallback never starts", None, false, vec![fallback]),
+            scenario("cancel tools", Some(OPUS), true, vec![]),
+            scenario("unsafe metadata", Some(OPUS), false, vec![unsafe_notice]),
+            two,
+            {"when":"plain control","steps":[{"text":"First\n\nSecond"}]}
+        ])),
+        &["--run-timeout", "15"],
+        None,
+    );
+    let stop = |id: u64, model: &str, continued: bool| json!({"id":id,"reason":"anthropic_safety","model":model,"continued":continued});
+    let first = stop(1, OPUS, true);
+    let mut first_on_sonnet = first.clone();
+    first_on_sonnet["continued_model"] = json!(SONNET);
+    let mut enriched = first_on_sonnet.clone();
+    enriched["category"] = json!("cyber");
+    let mut ended = stop(1, OPUS, false);
+    ended["category"] = json!("future_category");
+    let mut second = stop(2, SONNET, true);
+    second["category"] = json!("bio");
+    let mut second_enriched = second.clone();
+    second_enriched["category"] = json!("other_category");
+
+    let mut no_retry = stop(1, OPUS, false);
+    no_retry["category"] = json!("cyber");
+    let mut seen_runs = std::collections::HashSet::new();
+    let mut check_stops = |mut found: Vec<Value>, expected: &[Value]| {
+        let mut run = None;
+        for notice in &mut found {
+            let id = notice.as_object_mut().unwrap().remove("run").unwrap();
+            let id = id.as_str().unwrap();
+            assert_eq!(id.len(), 34);
+            assert!(id.starts_with("r_") && id[2..].bytes().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(run.get_or_insert(id.to_owned()).as_str(), id);
+        }
+        if let Some(id) = run {
+            assert!(seen_runs.insert(id), "independent requests must have fresh run ids");
+        }
+        assert_eq!(found, expected);
+    };
+    let mut total_stops = 0;
+    for (name, text, updates, final_stops) in [
+        ("old cli", "First\n\nSecond", vec![first.clone()], vec![first.clone()]),
+        ("late fallback", "First\n\nSecond", vec![first.clone(), enriched.clone()], vec![enriched.clone()]),
+        ("terminal stop", "First", vec![ended.clone()], vec![ended]),
+        ("fallback never starts", "First", vec![no_retry.clone()], vec![no_retry]),
+        ("cancel tools", "First\n\nSecond", vec![first.clone()], vec![first.clone()]),
+        ("unsafe metadata", "First\n\nSecond", vec![first.clone()], vec![first]),
+        (
+            "double stop",
+            "First\n\nSecond\n\nThird",
+            vec![first_on_sonnet, second, enriched.clone(), second_enriched.clone()],
+            vec![enriched, second_enriched],
+        ),
+        ("plain control", "First\n\nSecond", vec![], vec![]),
+    ] {
+        for stream in [false, true] {
+            let mut body = match route {
+                "chat/completions" => json!({"messages":[user(name)],"tools":tools()}),
+                "responses" => json!({"input":name,"tools":response_tools()}),
+                "messages" => json!({"messages":[user(name)],"max_tokens":1024,"tools":anthropic_tools()}),
+                _ => unreachable!(),
+            };
+            body["model"] = json!("haiku");
+            body["stream"] = json!(stream);
+            let resp = if route == "messages" {
+                messages_request(&gateway, &body)
+            } else {
+                gateway.request("POST", &format!("/v1/{route}"), None, Some(&body.to_string()))
+            };
+            assert_eq!(resp.status, 200, "{route} {name} {stream}: {}", resp.body);
+            assert!(!resp.body.contains("DO NOT ECHO") && !resp.body.contains("internal-id"));
+            for tool_field in ["tool_calls", "tool_use", "function_call"] {
+                assert!(!resp.body.contains(&format!("\"{tool_field}\"")), "{route} {name}: a stopped tool escaped");
+            }
+            let refused = matches!(name, "terminal stop" | "fallback never starts");
+            let openai_finish = if refused { "content_filter" } else { "stop" };
+            let messages_finish = if refused { "refusal" } else { "end_turn" };
+            let responses_status = if refused { "incomplete" } else { "completed" };
+            if stream {
+                let frames: Vec<Value> = resp
+                    .body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let mut found = Vec::new();
+                for frame in &frames {
+                    if let Some(items) = frame[KEY].as_array() {
+                        found.extend(items.iter().cloned());
+                    }
+                }
+                check_stops(found, &updates);
+                let joined: String = frames
+                    .iter()
+                    .filter_map(|v| match route {
+                        "chat/completions" => v["choices"][0]["delta"]["content"].as_str(),
+                        "responses" if v["type"] == "response.output_text.delta" => v["delta"].as_str(),
+                        "messages" => v["delta"]["text"].as_str(),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(joined, text, "{route} {name}");
+                match route {
+                    "chat/completions" => {
+                        assert_eq!(frames.last().unwrap()["choices"][0]["finish_reason"], openai_finish);
+                        assert!(resp.body.ends_with("data: [DONE]\n\n"));
+                    }
+                    "responses" => {
+                        let last = frames.last().unwrap();
+                        assert_eq!(last["type"], format!("response.{responses_status}"));
+                        assert_eq!(last["response"]["status"], responses_status);
+                        if refused {
+                            assert_eq!(last["response"]["incomplete_details"]["reason"], openai_finish);
+                        }
+                        for (i, frame) in frames.iter().enumerate() {
+                            assert_eq!(frame["sequence_number"], i);
+                        }
+                    }
+                    "messages" => {
+                        assert_eq!(frames[0]["type"], "message_start");
+                        let delta = frames.iter().find(|v| v["type"] == "message_delta").unwrap();
+                        assert_eq!(delta["delta"]["stop_reason"], messages_finish);
+                        assert_eq!(frames.last().unwrap()["type"], "message_stop");
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                let v = resp.json();
+                if final_stops.is_empty() {
+                    assert!(v.get(KEY).is_none());
+                } else {
+                    check_stops(v[KEY].as_array().unwrap().clone(), &final_stops);
+                }
+                match route {
+                    "chat/completions" => {
+                        assert_eq!(v["choices"][0]["message"]["content"], text);
+                        assert_eq!(v["choices"][0]["finish_reason"], openai_finish);
+                    }
+                    "responses" => {
+                        assert_eq!(v["output"][0]["content"][0]["text"], text);
+                        assert_eq!(v["status"], responses_status);
+                        if refused {
+                            assert_eq!(v["incomplete_details"]["reason"], openai_finish);
+                        }
+                    }
+                    "messages" => {
+                        assert_eq!(v["content"][0]["text"], text);
+                        assert_eq!(v["stop_reason"], messages_finish);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            total_stops += final_stops.len();
+        }
+    }
+    let records = gateway.records();
+    let canceled: Vec<_> = records.iter().filter_map(|r| r["stopped_calls"].as_array()).collect();
+    assert_eq!(canceled.len(), 2);
+    for calls in canceled {
+        assert_eq!(calls.len(), 2);
+        for reply in calls {
+            assert_eq!(reply["isError"], true);
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("stopped by a safety classifier"));
+        }
+    }
+    let log = gateway.log();
+    assert_eq!(log.matches("Anthropic safety check stopped a reply:").count(), total_stops);
+    assert!(log.contains("category=bio model=claude-sonnet-5-6"));
+    assert!(!log.contains("category=other_category"));
+    assert!(!log.contains("DO NOT ECHO") && !log.contains("bad category"));
+}
+
+#[test]
+fn a_refusal_before_visible_output_does_not_hide_the_retryable_429() {
+    let at = model_gateway::keys::now() + 3600;
+    let g = Gateway::start(
+        script(json!([{"when":"retry ran out","steps":[
+            {"refuse":{"category":"bio"}},
+            {"message_start":"claude-sonnet-5-6"},
+            {"no_answer":"rate_limit","says":"private fake detail","resets_at":at}
+        ]}])),
+        &[],
+        None,
+    );
+    for stream in [false, true] {
+        let messages = json!([user("retry ran out")]);
+        for reply in [
+            g.chat(None, &json!({"model":"haiku","messages":messages,"stream":stream})),
+            responses(&g, None, &json!({"model":"haiku","input":"retry ran out","stream":stream})),
+            messages_request(&g, &json!({"model":"haiku","messages":messages,"max_tokens":64,"stream":stream})),
+        ] {
+            assert_eq!(reply.status, 429, "{}", reply.body);
+            assert!(reply.header("retry-after").unwrap().parse::<u64>().unwrap() >= 3590);
+            assert!(!reply.body.contains("private fake detail"));
+            let error = reply.json();
+            let stop = &error["gateway_safety_stops"][0];
+            assert_eq!(stop["continued"], true);
+            assert_eq!(stop["category"], "bio");
+            assert_eq!(stop["continued_model"], "claude-sonnet-5-6");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_is_reported_even_when_the_cli_exits_or_times_out() {
+    let g = Gateway::start(
+        script(json!([
+            {"when":"exit after stop","steps":[{"text":"Partial"},{"refuse":{"category":"bio"}},{"exit":1}]},
+            {"when":"wait after stop","steps":[{"text":"Partial"},{"refuse":{"category":"bio"}},{"hang_ms":10000}]}
+        ])),
+        &["--run-timeout", "2"],
+        None,
+    );
+    for (prompt, message) in
+        [("exit after stop", "the Claude CLI ended without an answer"), ("wait after stop", "the run took too long")]
+    {
+        for stream in [false, true] {
+            let res = g.chat(None, &json!({"model":"haiku","messages":[user(prompt)],"stream":stream}));
+            let error = if stream {
+                assert_eq!(res.status, 200, "{}", res.body);
+                res.body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|v| v["error"].is_object())
+                    .unwrap()
+            } else {
+                assert!(res.status >= 400, "{}", res.body);
+                res.json()
+            };
+            assert_eq!(error["error"]["message"], message);
+            let stop = &error["gateway_safety_stops"][0];
+            assert_eq!(stop["continued"], false);
+            assert_eq!(stop["category"], "bio");
+            assert!(stop["continued_model"].is_null());
+        }
+    }
+}
+
 /// What Codex sends with every request: function tools, a `namespace` of function tools and the
 /// service's own `web_search`. The namespace's tools are offered under the namespace's name and
 /// a call of one goes back with namespace and name apart; the hosted tool is not offered.

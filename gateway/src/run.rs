@@ -32,6 +32,7 @@ use crate::agy;
 pub(crate) mod agy_session;
 mod conversation;
 pub(crate) mod replay;
+pub(crate) mod safety;
 mod terminal;
 use crate::cli::{self, RunDir, SystemArg};
 use crate::codex;
@@ -57,6 +58,7 @@ pub enum Event {
     /// The current thinking block ended.
     ThinkingDone,
     Text(String),
+    SafetyStop(Box<safety::SafetyStop>),
     /// The model wants these tools run; the response ends after them. With the usage of the
     /// model turns this response saw.
     ToolCalls(Vec<OutCall>, Tokens),
@@ -1919,6 +1921,12 @@ async fn launch(
     });
     let mut resumes = thread.is_some() && restart.is_none();
     let run_id = random_hex(16).map_err(|_| StartError::Internal)?;
+    let safety = if backend == Backend::Claude {
+        // Public correlation id, deliberately separate from the internal MCP run id.
+        safety::SafetyStops::new(format!("r_{}", random_hex(16).map_err(|_| StartError::Internal)?))
+    } else {
+        safety::SafetyStops::default()
+    };
     let secret = Secret::random(32).map_err(|_| StartError::Internal)?;
     let nonce = match agy_recovery.as_ref().and_then(|(claim, _)| claim.nonce()) {
         Some(nonce) => nonce.to_owned(),
@@ -2432,6 +2440,7 @@ async fn launch(
         rounds: 0,
         usage: Usage::default(),
         refused: false,
+        safety,
         no_answer: None,
         codex: codex_reader,
         uptake: None,
@@ -2742,6 +2751,7 @@ struct Actor {
     usage: Usage,
     /// The last model turn ended with `refusal`.
     refused: bool,
+    safety: safety::SafetyStops,
     /// Why the service gave the CLI no answer, when the CLI said so.
     no_answer: Option<stream::Refused>,
     /// A run of the Codex CLI: the reader of its output.
@@ -2859,6 +2869,11 @@ impl Actor {
                     }
                     let (results, words) = (std::mem::take(&mut follow.results), follow.words.take());
                     self.on_follow(follow);
+                    for stop in std::mem::take(&mut self.safety.deferred).into_values() {
+                        if !self.emit_safety(stop).await {
+                            return End::ClientGone;
+                        }
+                    }
                     if let Some(end) = self.hand_over(results, words).await {
                         return end;
                     }
@@ -2900,11 +2915,31 @@ impl Actor {
         Some(End::Limit)
     }
 
+    async fn emit_safety(&mut self, stop: safety::SafetyStop) -> bool {
+        if self.sink.is_some() {
+            self.emit_one(Event::SafetyStop(Box::new(stop))).await
+        } else {
+            self.safety.deferred.insert(stop.id, stop);
+            true
+        }
+    }
+
+    async fn emit(&mut self, event: Event) -> bool {
+        if matches!(event, Event::Error(_)) {
+            if let Some(stop) = self.safety.finish() {
+                if !self.emit_safety(stop).await {
+                    return false;
+                }
+            }
+        }
+        self.emit_one(event).await
+    }
+
     /// Sends to the attached response; false if it has gone away, or has read nothing for
     /// `--followup-timeout` (a streaming client that stopped reading), or the run must end
     /// meanwhile (its time is up, the gateway shuts down, it was refused). The send is raced
     /// against all of these, so a client that does not read cannot keep the run and its slot.
-    async fn emit(&mut self, event: Event) -> bool {
+    async fn emit_one(&mut self, event: Event) -> bool {
         if let Event::Text(t) = &event {
             // Even a Codex session that cannot save a thread (e.g. an image)
             // needs the outgoing text while waiting for tools.
@@ -3045,8 +3080,30 @@ impl Actor {
     }
 
     async fn on_event(&mut self, event: CliEvent) -> Option<End> {
+        // A new top-level message proves the CLI went on. Some producers omit message_start.
+        if self.backend() == Backend::Claude {
+            let next = match &event {
+                CliEvent::MessageStart { model, .. } => self.safety.start(model.clone()),
+                CliEvent::Text(_) | CliEvent::Thinking { .. } | CliEvent::ToolStart { .. } if self.safety.pending() => {
+                    self.safety.start(None)
+                }
+                _ => None,
+            };
+            if let Some(stop) = next {
+                if !self.emit_safety(stop).await {
+                    return Some(End::ClientGone);
+                }
+            }
+        }
+        if matches!(event, CliEvent::Result { .. }) {
+            if let Some(stop) = self.safety.finish() {
+                if !self.emit_safety(stop).await {
+                    return Some(End::ClientGone);
+                }
+            }
+        }
         match event {
-            CliEvent::MessageStart { usage } => {
+            CliEvent::MessageStart { usage, .. } => {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
@@ -3102,6 +3159,15 @@ impl Actor {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
+                if std::mem::take(&mut self.safety.gap) {
+                    // Never let a stop sequence span this gateway-inserted paragraph break.
+                    if !self.flush_text().await
+                        || (self.visible_left != Some(0) && !self.emit(Event::Text("\n\n".into())).await)
+                    {
+                        return Some(End::ClientGone);
+                    }
+                }
+                self.safety.saw_text = true;
                 self.streamed = true;
                 return self.on_text(&text).await;
             }
@@ -3118,7 +3184,7 @@ impl Actor {
                     return Some(End::ClientGone);
                 }
             }
-            CliEvent::MessageEnd { stop_reason, usage } => {
+            CliEvent::MessageEnd { stop_reason, usage, safety_category } => {
                 if !self.close_thinking().await {
                     return Some(End::ClientGone);
                 }
@@ -3130,6 +3196,18 @@ impl Actor {
                 }
                 self.usage.add(&self.codex_usage.remaining(usage));
                 self.refused = stop_reason == "refusal";
+                if self.refused && self.backend() == Backend::Claude {
+                    self.safety.stop(safety_category, &self.handle.model, &self.state.stats);
+                    for id in self.turn.discard() {
+                        self.safety.discarded.insert(id.clone());
+                        self.waiting.remove(&id);
+                        if let Some(reply) = self.held.remove(&id) {
+                            let _ = reply.send(ToolReply::error(safety::NOT_RUN));
+                        }
+                    }
+                    return None;
+                }
+                self.safety.saw_text = false;
                 let calls = self.turn.take();
                 if stop_reason == "tool_use" {
                     return self.park(calls).await;
@@ -3139,7 +3217,16 @@ impl Actor {
                 }
             }
             CliEvent::Refused(why) => self.no_answer = Some(why.with_reset_from(self.no_answer)),
+            CliEvent::ClaudeRequest(id) => self.safety.request(id),
+            CliEvent::SafetyNotice(details) => {
+                if let Some(stop) = self.safety.details(details) {
+                    if !self.emit_safety(stop).await {
+                        return Some(End::ClientGone);
+                    }
+                }
+            }
             CliEvent::Model(model) => {
+                self.safety.model(&model);
                 let takes = self.writer.is_some() && cli::takes_mid_turn_words(&model);
                 self.handle.takes_words.store(takes, Ordering::SeqCst);
             }
@@ -3423,7 +3510,7 @@ impl Actor {
         let mut repeats = Vec::new();
         let calls: Vec<ToolUse> = calls
             .into_iter()
-            .filter(|c| self.tool_names.contains_key(&c.name))
+            .filter(|c| self.tool_names.contains_key(&c.name) && !self.safety.discarded.contains(&c.id))
             .filter_map(|call| {
                 if self.agy_exchange.as_mut().is_some_and(|e| e.take_repeat(&call)) {
                     repeats.push((call.id, ToolReply::error(agy_session::recovery::REPEATED_CALL)));
@@ -3567,6 +3654,10 @@ impl Actor {
     }
 
     fn on_result_call(&mut self, call: McpCall) {
+        if self.safety.discarded.contains(&call.tool_use_id) {
+            let _ = call.reply.send(ToolReply::error(safety::NOT_RUN));
+            return;
+        }
         if let Some(name) = self.expected.get(&call.tool_use_id) {
             if *name != call.name {
                 let _ = call.reply.send(ToolReply::error(NO_MATCH));
@@ -3656,6 +3747,7 @@ impl Actor {
         self.sent = follow.sent;
         self.payer = follow.payer;
         self.streamed = false;
+        self.safety.gap = false;
         self.open_thinking = None;
         self.usage = Usage::default();
         self.announced = false;
@@ -3796,6 +3888,7 @@ impl Actor {
             (End::ClientGone, Some(why)) => why,
             (end, _) => end,
         };
+        let safety_stop = self.safety.finish();
         // An abort is a follow-up that did not match, unless the operator asked for it.
         let mut end = match end {
             End::Refused if self.handle.cancelled.load(Ordering::SeqCst) => End::Cancelled,
@@ -3826,11 +3919,23 @@ impl Actor {
             End::Cancelled => Some(CANCELLED),
             _ => None,
         };
-        if let (Some(message), Some(sink)) = (message, &self.sink) {
-            if self.image_work.is_some() {
-                let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
-            } else {
-                let _ = sink.try_send(Event::Error(message.into()));
+        if let Some(sink) = &self.sink {
+            if let Some(stop) = safety_stop {
+                // The regular emitter races the run deadline, which may already have expired.
+                let _ = timeout(Duration::from_secs(1), async {
+                    sink.send(Event::SafetyStop(Box::new(stop))).await.ok()?;
+                    if let Some(message) = message {
+                        sink.send(Event::Error(message.into())).await.ok()?;
+                    }
+                    Some(())
+                })
+                .await;
+            } else if let Some(message) = message {
+                if self.image_work.is_some() {
+                    let _ = timeout(Duration::from_secs(1), sink.send(Event::Error(message.into()))).await;
+                } else {
+                    let _ = sink.try_send(Event::Error(message.into()));
+                }
             }
         }
         if self.pending_done.is_none() {

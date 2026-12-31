@@ -616,7 +616,7 @@ impl Translator {
         match method {
             "turn/started" => {
                 app.turn = app.turn.take().or_else(|| turn.map(str::to_owned));
-                vec![CliEvent::MessageStart { usage: Usage::default() }]
+                vec![CliEvent::MessageStart { usage: Usage::default(), model: None }]
             }
             "thread/tokenUsage/updated" => {
                 app.total = Some(app_counts(&params["tokenUsage"]["total"]));
@@ -649,7 +649,11 @@ impl Translator {
                 app.turn = None;
                 let turn = &params["turn"];
                 // Without a total the thread is not kept: its next turn would pay for this one too.
-                let usage = app.total.map(|usage| CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage });
+                let usage = app.total.map(|usage| CliEvent::MessageEnd {
+                    stop_reason: "end_turn".into(),
+                    usage,
+                    safety_category: None,
+                });
                 if turn["status"] == "completed" {
                     return usage.into_iter().chain([CliEvent::Result { is_error: false, text: None }]).collect();
                 }
@@ -684,7 +688,7 @@ impl Translator {
             }
             Some("turn.started") => {
                 self.image_tool = ImageTool::default();
-                vec![CliEvent::MessageStart { usage: Usage::default() }]
+                vec![CliEvent::MessageStart { usage: Usage::default(), model: None }]
             }
             Some("item.completed") => {
                 let item = &v["item"];
@@ -711,7 +715,7 @@ impl Translator {
             Some("turn.completed") => {
                 let usage = counts(&v["usage"]);
                 vec![
-                    CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
+                    CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage, safety_category: None },
                     CliEvent::Result { is_error: false, text: None },
                 ]
             }
@@ -1309,10 +1313,10 @@ mod tests {
         assert_eq!(
             events,
             [
-                CliEvent::MessageStart { usage: Usage::default() },
+                CliEvent::MessageStart { usage: Usage::default(), model: None },
                 CliEvent::Text("Let me look.".into()),
                 CliEvent::Text("Sunny.".into()),
-                CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage },
+                CliEvent::MessageEnd { stop_reason: "end_turn".into(), usage, safety_category: None },
                 CliEvent::Result { is_error: false, text: None },
             ]
         );

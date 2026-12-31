@@ -122,6 +122,7 @@ mod tests {
 
         let mut data = Diagnostics {
             peak_slots: 4,
+            claude_safety_stops: 0,
             cache_reuse_percent: None,
             rss_bytes: Some(10 * 1024 * 1024),
             service_bytes: None,

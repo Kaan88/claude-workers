@@ -1694,6 +1694,41 @@ same way). A conversation of several turns begins with the gateway's own words a
   its `mcp__app__` prefix, so a name longer than that goes to the CLI as its first 54 characters,
   `_` and 8 hex digits of its hash, and the client always sees its own name.
 
+### Claude safety stops
+
+On Chat Completions, Responses and Messages, a top-level `gateway_safety_stops` array
+reports that Anthropic's safety check stopped a Claude reply. Example (one entry):
+
+```json
+{"gateway_safety_stops":[{"id":1,"run":"r_5f0c9a1f08a6f962a8d143e6d0f62978","reason":"anthropic_safety","continued":true,"model":"claude-opus-5-6","continued_model":"claude-sonnet-5-6","category":"cyber"}]}
+```
+
+- **Whole answers and errors:** the array is at the top level of the completion, response,
+  message or error envelope (not inside the `error` member). HTTP status and retry headers
+  are unchanged.
+- **Streams:** the array is on the outer JSON object of an existing SSE `data:` frame:
+  a chat chunk, a Responses event (not inside its `response` member), or a Messages
+  event (not inside its `delta` member). Event names and sequence numbers don't change.
+- Replace entries by `(run, id)` anywhere in the conversation. `run` is an opaque
+  random identifier (ASCII letters, digits, `-` and `_`), the same across tool rounds,
+  follow-ups and replayed answers for that CLI process. A fresh CLI run gets a new value
+  regardless of session, key or account. Numeric `id` starts at 1 in each run.
+- A late notice can update an entry after text has resumed. If the run is parked, the
+  update goes with the next attached response. Don't count an update as a second stop.
+- `continued` is true only once another model message actually starts. The optional strings `category`,
+  `model` (the stopped model), and `continued_model` are omitted if unknown or invalid;
+  `continued_model` is also omitted if both models are the same. Categories are open
+  identifiers, not an enum. Identifiers are at most 96 ASCII bytes, start with a letter
+  or digit and can also contain `-`, `_` and `.`.
+- Treat this as display metadata, not message content or input to a model. The field
+  is absent when there is nothing new to report. Finish reasons are unchanged:
+  a run that ends refused still reports `content_filter` (Chat and Responses) or
+  `refusal` (Messages). Already sent text stays visible, with a blank line before new
+  text. Tool calls from a stopped attempt are not sent to the client.
+- Claude launch mode `cli` (the terminal transcript reader) detects the stop but does
+  not provide structured refusal details. A JSON answer formed from a stopped fragment
+  followed by a second whole value is not valid JSON; the gateway does not rebuild it.
+
 ### Discovering and approving new models
 
 In Desktop, open **Gateway → Server status → Model discovery** and choose **Enable hourly
