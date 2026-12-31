@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 
 use crate::stream::Usage;
 
+mod diagnostics;
+pub use diagnostics::{DiagnosticEvent, Diagnostics};
+
 /// Percentage of reported input tokens served from cache, rounded to tenths.
 pub fn cache_reuse_percent(input: u64, read: u64, creation: u64) -> Option<f64> {
     let total = input as u128 + read as u128 + creation as u128;
@@ -239,6 +242,10 @@ struct StatsInner {
     errors: BTreeMap<&'static str, u64>,
     run_ends: BTreeMap<&'static str, u64>,
     models: HashMap<String, u64>,
+    occupied: u64,
+    peak_slots: u64,
+    totals: Counts,
+    recent: std::collections::VecDeque<DiagnosticEvent>,
 }
 
 impl Default for Stats {

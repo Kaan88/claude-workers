@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::usage::{DiagnosticEvent, Diagnostics};
+
 fn n(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
@@ -68,6 +70,8 @@ pub struct Running {
     pub errors: BTreeMap<String, u64>,
     /// Why runs ended, by reason.
     pub run_ends: BTreeMap<String, u64>,
+    /// Absent on older gateways.
+    pub diagnostics: Option<Diagnostics>,
     pub locked_addresses: u64,
     pub models: Vec<String>,
     pub discovery: Option<Discovery>,
@@ -239,7 +243,7 @@ impl Running {
             slots: Slots {
                 max,
                 free,
-                in_use: max.saturating_sub(free),
+                in_use: v["slots"]["in_use"].as_u64().unwrap_or_else(|| max.saturating_sub(free)),
                 per_key_default: n(&v["slots"]["per_key_default"]),
             },
             waiting_for_tools: n(&v["parked"]).saturating_sub(n(&v["idle"])),
@@ -249,6 +253,7 @@ impl Running {
             busy_429: n(&v["stats"]["busy_429"]),
             errors: counts(&v["stats"]["errors"]),
             run_ends: counts(&v["stats"]["run_ends"]),
+            diagnostics: serde_json::from_value(v["diagnostics"].clone()).ok(),
             locked_addresses: n(&v["locked_addresses"]),
             models: strings(&v["models"]),
             discovery: serde_json::from_value(v["discovery"].clone()).ok(),

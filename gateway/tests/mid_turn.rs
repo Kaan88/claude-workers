@@ -803,7 +803,7 @@ fn an_older_claude_model_gets_the_words_in_a_fresh_run() {
         talk.send();
         assert_eq!(talk.heard(), (vec![WISH.to_owned()], 2), "{model}");
         assert!(talk.results().contains("Paris: 20"));
-        assert!(talk.g.log().contains("run restart: new user turn after tool results"));
+        assert!(talk.g.log().contains("run restart: cannot deliver mid-turn user words"));
         talk.end();
     }
     let mut script = script();

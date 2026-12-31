@@ -170,6 +170,20 @@ each run has `parked_secs` for either and `idle`.
 
 (After the `;`: the request that started the run, in numbers. See [Logs](#logs).)
 
+In the Windows app, **Gateway → Diagnostics** uses this same status. It shows
+current and peak slots, input cache reuse (weighted by tokens), HTTP errors,
+run endings and run restart reasons since the gateway started. A restart
+here means replacing a conversation run, not restarting the service.
+`slots.in_use` can exceed the limit temporarily after you lower it.
+
+The optional `diagnostics` object in `status --json` adds the peak, cache ratio,
+restart counts, memory and the latest 32 API errors and failed runs, newest first.
+An error can appear in both categories; a stream can also fail after HTTP 200.
+These events are in memory only. Gateway RSS (Windows: working set) excludes
+children. Linux service memory includes them and is shown only for a dedicated
+`model-gateway.service` cgroup. A dash means unavailable, not zero. Older
+gateways still show the counts they report.
+
 `--json` gives the whole status (`config`, `keys`, `limits`, `public`, `runs`, `slots`, `stats`
 and more). `usage` prints a total and tables by key, model, route, day and hour; when no gateway
 answers it reads the usage file:
@@ -1015,6 +1029,12 @@ or a different model starts a fresh run with the supplied messages and results.
 With no session header, an edit to the earlier messages alone leaves the
 waiting process in use. During a tool exchange a change to generation settings
 alone takes effect on a fresh run after the exchange.
+
+Reordering independent tool definitions alone does not restart a session or
+a waiting tool exchange. The gateway compares complete definitions, including
+descriptions and schemas, and keeps the order within a shared CLI name.
+It does not reorder tools sent to the CLI. For an exact retry of a lost reply,
+resend the request unchanged, including tool order.
 
 The comparison ignores trailing whitespace in assistant text and JSON
 formatting and object key order in tool arguments. Other text and the order of
@@ -2275,7 +2295,13 @@ saves `max-body`.
 
 <a id="logs"></a>
 Logs: one line per request (time, method, route, status, duration, bytes) and one per run end
-(the reason), on standard error. Nothing of a request or an answer is logged. Errors sent to the
+on standard error. Run ends and restart decisions include a reason, the eight-character
+status run ID, configured model (otherwise `unknown`) and elapsed seconds. A replacement
+does not imply a full gateway: global capacity, the key's limit and operator eviction
+have separate reasons, as do idle expiry and a timeout waiting for tools.
+`new user turn after tool results` is distinct from `cannot deliver mid-turn user words`:
+the latter means the run cannot accept recognized user words separately from tool data.
+Neither case moves user text into a tool result. No prompt or answer is logged. Errors sent to the
 client use the gateway's own fixed sentences, with the model's reply used when image generation
 ends without an image. The key and the secrets never appear in logs, errors, `Debug` output or
 the process list.

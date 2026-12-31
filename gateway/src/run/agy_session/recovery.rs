@@ -96,6 +96,7 @@ impl Exchange {
 }
 
 struct Lost {
+    report: String,
     exchange: Exchange,
     total: Usage,
     expires: Instant,
@@ -193,9 +194,9 @@ impl Claim {
         Some(c)
     }
 
-    pub(in crate::run) async fn usable(&self) -> Option<(String, Usage)> {
+    pub(in crate::run) async fn usable(&self) -> Option<(String, Usage, String)> {
         let lost = self.lost.as_ref().filter(|lost| lost.expires > Instant::now())?;
-        lost.owned.intact().await.then(|| (lost.owned.id.clone(), lost.total))
+        lost.owned.intact().await.then(|| (lost.owned.id.clone(), lost.total, lost.report.clone()))
     }
 
     pub(in crate::run) fn nonce(&self) -> Option<&str> {
@@ -342,7 +343,12 @@ impl Actor {
     pub(in crate::run) fn can_keep_exchange(&self, end: End) -> bool {
         matches!(
             end,
-            End::Evicted | End::FollowUpTimeout | End::CliGone | End::CliFailed | End::AgyThrottled | End::ClientGone
+            End::Evicted(..)
+                | End::FollowUpTimeout(_)
+                | End::CliGone
+                | End::CliFailed
+                | End::AgyThrottled
+                | End::ClientGone
         ) && !self.handle.cancelled.load(Ordering::SeqCst)
             && !*self.shutdown.borrow()
             && self.agy_exchange.as_ref().is_some_and(|e| !e.replaying)
@@ -364,6 +370,7 @@ impl Actor {
         r.active.remove(&self.handle.run_id);
         let replay_fits = !self.handle.agy_replay_too_long.load(Ordering::SeqCst);
         r.saved.push_back(Lost {
+            report: self.handle.report(),
             exchange,
             total,
             owned,

@@ -1579,6 +1579,62 @@ fn agy_recovery_survives_lost_processes_with_wal_and_no_repeated_tool() {
 }
 
 #[test]
+fn agy_recovery_accepts_reordered_tools_but_rejects_a_changed_schema() {
+    let g = agy_gateway(recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"})), &[]);
+    let first = two_tool_lookup_body();
+    let mut follow = lookup_result(&first, &g.chat(None, &first).json());
+    follow["tools"].as_array_mut().unwrap().reverse();
+    // Keep full replay over the limit so only recovery can succeed.
+    follow["messages"][2]["content"] = json!(format!("sunny {}", "x".repeat(AGY_BYTES)));
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+
+    let mut changed = follow.clone();
+    changed["tools"][0]["function"]["parameters"]["required"] = json!([]);
+    let denied = g.chat(None, &changed);
+    assert_eq!(denied.status, 400, "{}", denied.body);
+    assert_eq!(denied.json()["error"]["code"], "context_length_exceeded");
+    assert!(g.wait_log("Antigravity recovery refused: tools changed"));
+    let original = g.records();
+    assert_eq!(original.len(), 1);
+
+    let reply = g.chat(None, &follow);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(content(&reply.json()), "Recovered");
+    let records = g.records();
+    assert_eq!(records.len(), 2);
+    let resumed = records.into_iter().find(is_resume).unwrap();
+    assert_eq!(resumed["conversation"], original[0]["conversation"]);
+    assert!(resumed["prompt"].as_str().unwrap().contains("sunny"));
+}
+
+#[test]
+fn agy_recovery_cleans_the_idle_conversation_it_displaces_in_the_same_session() {
+    let scenarios = recover_scenarios(json!([{"text":"Recovered"}]), json!({"text":"Unexpected"}));
+    let g = Gateway::start(script(scenarios), &agy_args(), Some(KEY));
+    let send = |body: &Value| session(&g, KEY, "owner", body);
+    let first = lookup_body();
+    let mut follow = lookup_result(&first, &send(&first));
+    follow["messages"][2]["content"] = json!("x".repeat(AGY_BYTES));
+    let interrupted = g.records().pop().unwrap();
+    evict_lookups(&g);
+    g.assert_no_cli_left();
+    assert!(g.wait_log("run ended: the operator evicted the run waiting for tool results"));
+
+    let other = json!({"model":AGY_MODEL,"messages":[user("newcomer")]});
+    assert_eq!(content(&send(&other)), "New answer");
+    let idle = g.records().into_iter().find(|r| r["conversation"] != interrupted["conversation"]).unwrap();
+    assert!(Path::new(idle["db"].as_str().unwrap()).exists());
+
+    assert_eq!(content(&send(&follow)), "Recovered");
+    let resumed = g.records().into_iter().find(is_resume).unwrap();
+    assert_eq!(resumed["conversation"], interrupted["conversation"]);
+    assert_superseded_db_removed(&idle);
+    assert!(Path::new(interrupted["db"].as_str().unwrap()).exists());
+    assert!(!g.log().contains("run restart:"));
+}
+
+#[test]
 fn agy_recovery_checks_scope_history_ids_and_consumes_a_record_once() {
     use model_gateway::keys::{KeyFile, KeyOptions};
     let dir = unique_dir();
@@ -1864,7 +1920,7 @@ fn agy_recovery_accepts_the_users_words_after_results_and_ignores_shm_changes() 
     let record = g.records().pop().unwrap();
     evict_lookups(&g);
     g.assert_no_cli_left();
-    assert!(g.wait_log("run ended: it waited for tool results and a new request needed its slot"));
+    assert!(g.wait_log("run ended: the operator evicted the run waiting for tool results"));
     std::fs::write(format!("{}-shm", record["db"].as_str().unwrap()), "changed by a reader").unwrap();
 
     let reply = g.chat(None, &follow);
@@ -1967,7 +2023,7 @@ fn agy_recovery_retires_replayable_records_first() {
     assert_eq!(g.chat(None, &short).status, 200);
     evict_lookups(&g);
     g.assert_no_cli_left();
-    assert!(g.wait_log("run ended: it waited for tool results and a new request needed its slot"));
+    assert!(g.wait_log("run ended: the operator evicted the run waiting for tool results"));
     let answer = g.chat(None, &long);
     assert_eq!(answer.status, 200, "{}", answer.body);
     assert_eq!(content(&answer.json()), "Recovered");
@@ -1990,7 +2046,7 @@ fn agy_lost_process_explains_why_history_is_too_long_to_restart() {
     assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
     assert!(reply.body.contains("no matching Antigravity process") && reply.body.contains("cannot start again"));
     assert!(g.wait_log(
-        "Antigravity stopped while waiting for tool results: it waited for tool results and a new request needed its slot"
+        "Antigravity stopped while waiting for tool results: the operator evicted the run waiting for tool results"
     ));
     assert!(
         g.wait_log("Antigravity replay refused: no matching run for tool results and history exceeds the input limit")
@@ -2144,6 +2200,16 @@ fn edited_history_settings_and_other_session_or_key_start_from_their_own_message
         }
         send(key, id, &second);
         assert!(!g.records().iter().any(is_resume), "{case}");
+        let reason = match case {
+            "user" | "answer" | "system" => "history changed",
+            "model" => "model changed",
+            "effort" => "settings changed",
+            "tools" => "tools changed",
+            _ => "",
+        };
+        if !reason.is_empty() {
+            assert!(g.wait_log(&format!("run restart: {reason}")), "{case}: {}", g.log());
+        }
         if case == "key" {
             // The other key could not consume a's state either.
             send(a.expose(), id, &second);
@@ -2169,6 +2235,7 @@ fn missing_or_externally_changed_conversation_is_neither_resumed_nor_cleaned() {
             std::fs::write(db, "operator edit").unwrap()
         }
         session(&g, KEY, "test", &second);
+        assert!(g.wait_log("run restart: saved Antigravity conversation cannot resume run="));
         assert!(!g.records().iter().any(is_resume));
         assert!(g.records().iter().any(|r| r["prompt"].as_str().unwrap().contains("Earlier in this conversation")));
         if !missing {
@@ -2191,6 +2258,9 @@ fn not_found_before_init_retries_from_full_history_once() {
     let second = next_body(&first, &session(&g, KEY, "test", &first));
     let reply = session(&g, KEY, "test", &second);
     assert_eq!(reply["choices"][0]["message"]["content"], "Fresh answer");
+    let admin = model_gateway::admin::Client::new(&g.dir.join("state")).unwrap();
+    let status = admin.call(json!({"cmd":"status"})).unwrap();
+    assert_eq!(status["diagnostics"]["restarts"], json!({"saved Antigravity conversation cannot resume":1}));
     let records = g.records();
     assert_eq!(records.len(), 3);
     assert_eq!(records.iter().filter(|r| is_resume(r)).count(), 1);
@@ -2243,6 +2313,14 @@ fn with_lookup() -> Value {
 
 fn lookup_body() -> Value {
     json!({"model":AGY_MODEL, "tools":[weather_tool()], "messages":[user("Long history: forecast")]})
+}
+
+fn two_tool_lookup_body() -> Value {
+    let mut first = lookup_body();
+    let mut other = weather_tool();
+    other["function"]["name"] = json!("other_lookup");
+    first["tools"].as_array_mut().unwrap().push(other);
+    first
 }
 
 fn lookup_result(body: &Value, reply: &Value) -> Value {
@@ -2344,10 +2422,7 @@ fn changed_tool_arguments_schema_model_effort_or_system_restart_a_parked_run() {
 fn reformatted_tool_loop_stays_live_and_usage_is_split_even_across_user_turns() {
     let g = Gateway::start(script(with_lookup()), &agy_args(), Some(KEY));
     let send = |body: &Value| session(&g, KEY, "weather", body);
-    let mut first = lookup_body();
-    let mut other = weather_tool();
-    other["function"]["name"] = json!("other_lookup");
-    first["tools"].as_array_mut().unwrap().push(other);
+    let first = two_tool_lookup_body();
     let call = send(&first);
     assert_eq!(call["usage"]["prompt_tokens"], 140);
     assert_eq!(call["usage"]["completion_tokens"], 30);
@@ -2398,6 +2473,10 @@ fn a_newer_conversation_of_a_session_replaces_the_kept_one() {
     let resumed = records.iter().find(|r| is_resume(r)).expect("the newer conversation goes on");
     assert_eq!(resumed["conversation"], new["conversation"]);
     // The older one is cleaned up like any other the gateway gives up.
+    assert_superseded_db_removed(&old);
+}
+
+fn assert_superseded_db_removed(old: &Value) {
     let db = Path::new(old["db"].as_str().unwrap());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while db.exists() {

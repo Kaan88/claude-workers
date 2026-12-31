@@ -1359,7 +1359,9 @@ fn tool_calls_come_from_the_mcp_requests_and_the_run_goes_on() {
     assert_eq!(records[0]["exec_yield_ms"], "53000", "the script hands the turn back 30 s after that");
 
     // The second call arrives when the first is answered: the next response carries it.
-    let resp = gateway.chat(None, &for_codex(follow_up(&first, &s.calls, &[(0, "2 invoices")], false)));
+    let mut follow = for_codex(follow_up(&first, &s.calls, &[(0, "2 invoices")], false));
+    follow["tools"].as_array_mut().unwrap().reverse();
+    let resp = gateway.chat(None, &follow);
     assert_eq!(resp.status, 200);
     let v = resp.json();
     assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
