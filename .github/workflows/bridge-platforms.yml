@@ -50,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4 # the fake worker CLIs in the tests are Node scripts
+      - uses: actions/setup-node@v7 # the fake worker CLIs in the tests are Node scripts
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
